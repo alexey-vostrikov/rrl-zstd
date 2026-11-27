@@ -263,15 +263,31 @@ impl MatchGenerator {
             // match that is clearly longer.
             let repeat_candidate = self.repeat_candidate(literals_len);
             let hashed_candidate = self.hash_candidate();
+            // Track which candidate won: the reference extends a hashed match
+            // backwards into the literals, and does not extend a repeat match.
             let candidate = match (repeat_candidate, hashed_candidate) {
                 (Some(repeat), Some(hashed)) if repeat.1 + REP_MATCH_SLACK >= hashed.1 => {
-                    Some(repeat)
+                    Some((repeat.0, repeat.1, false))
                 }
-                (Some(repeat), None) => Some(repeat),
-                (_, hashed) => hashed,
+                (Some(repeat), None) => Some((repeat.0, repeat.1, false)),
+                (Some(repeat), Some(hashed)) => {
+                    let _ = repeat;
+                    Some((hashed.0, hashed.1, true))
+                }
+                (None, Some(hashed)) => Some((hashed.0, hashed.1, true)),
+                (None, None) => None,
             };
 
-            if let Some((offset, match_len)) = candidate {
+            if let Some((offset, mut match_len, hashed)) = candidate {
+                if hashed {
+                    let back = self.extend_backwards(offset, match_len, literals_len);
+                    if back > 0 {
+                        // The absorbed bytes were going to be literals; the match
+                        // now starts `back` earlier and ends at the same place.
+                        self.suffix_idx -= back;
+                        match_len += back;
+                    }
+                }
                 #[cfg(debug_assertions)]
                 self.debug_check_match(offset, match_len);
                 // For each index in the match we found we do not need to look for another match
@@ -342,6 +358,38 @@ impl MatchGenerator {
             }
         }
         candidate
+    }
+
+    /// Absorb the bytes before the cursor into the match when the same bytes also
+    /// precede the source - the reference's backward catch-up at `_offset`.
+    ///
+    /// Each absorbed byte is a literal that no longer has to be coded, and the
+    /// offset does not change, so the sequence is strictly cheaper unless it would
+    /// break the invariant that a match never runs past its own offset. Only a
+    /// hashed match gets this: the reference applies it on that path only.
+    fn extend_backwards(&self, offset: usize, match_len: usize, literals_len: usize) -> usize {
+        let last = self.window.last().unwrap();
+        let mut back = 0;
+        while back < literals_len && match_len + back < offset {
+            let target = last.data[self.suffix_idx - 1 - back];
+            let Some(source) = self.source_byte(offset + 1 + back) else {
+                break;
+            };
+            if target != source {
+                break;
+            }
+            back += 1;
+        }
+        back
+    }
+
+    /// The byte `distance` before the cursor, which may live in an older window
+    /// entry than the current one.
+    fn source_byte(&self, distance: usize) -> Option<u8> {
+        self.window.iter().rev().find_map(|entry| {
+            let index = (entry.base_offset + self.suffix_idx) as isize - distance as isize;
+            (index >= 0 && (index as usize) < entry.data.len()).then(|| entry.data[index as usize])
+        })
     }
 
     /// Keeps the longer match; on a tie the smaller offset wins, because a small

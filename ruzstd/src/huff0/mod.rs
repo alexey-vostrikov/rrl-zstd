@@ -26,7 +26,11 @@ pub fn round_trip(data: &[u8]) {
     let encoder_table = huff0_encoder::HuffmanTable::build_from_data(data);
     let mut encoder = huff0_encoder::HuffmanEncoder::new(&encoder_table, &mut writer);
 
-    encoder.encode(data, true);
+    if !encoder.encode(data, true) {
+        // The reference refuses to describe such a weight table as well and stores
+        // the literals raw instead; there is nothing to round-trip here.
+        return;
+    }
     let encoded = writer.dump();
     let mut decoder_table = HuffmanTable::new();
     let table_bytes = decoder_table.build_decoder(&encoded).unwrap();

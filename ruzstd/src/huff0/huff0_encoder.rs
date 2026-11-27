@@ -24,11 +24,15 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
     /// * Table description
     /// * Encoded data
     /// * Padding bits to fill up last byte
-    pub fn encode(&mut self, data: &[u8], with_table: bool) {
-        if with_table {
-            self.write_table();
+    ///
+    /// Returns `false` when the requested table description has no legal
+    /// representation; the caller is then expected to store the literals raw.
+    pub fn encode(&mut self, data: &[u8], with_table: bool) -> bool {
+        if with_table && !self.write_table() {
+            return false;
         }
         Self::encode_stream(self.table, self.writer, data);
+        true
     }
 
     /// Encodes the data using the provided table in 4 concatenated streams
@@ -36,7 +40,7 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
     /// * Table description
     /// * Jumptable
     /// * Encoded data in 4 streams, each padded to fill the last byte
-    pub fn encode4x(&mut self, data: &[u8], with_table: bool) {
+    pub fn encode4x(&mut self, data: &[u8], with_table: bool) -> bool {
         assert!(data.len() >= 4);
 
         // Split data in 4 equally sized parts (the last one might be a bit smaller than the rest)
@@ -47,8 +51,8 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
         let src4 = &data[split_size * 3..];
 
         // Write table description
-        if with_table {
-            self.write_table();
+        if with_table && !self.write_table() {
+            return false;
         }
 
         // Reserve space for the jump table, will be changed later
@@ -81,6 +85,7 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
         self.writer.change_bits(size_idx, size1 as u16, 16);
         self.writer.change_bits(size_idx + 16, size2 as u16, 16);
         self.writer.change_bits(size_idx + 32, size3 as u16, 16);
+        true
     }
 
     /// Encode one stream and pad it to fill the last byte
@@ -116,41 +121,287 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
         weights
     }
 
-    fn write_table(&mut self) {
-        // TODO strategy for determining this?
+    fn write_table(&mut self) -> bool {
+        // Port of the reference's `HUF_writeCTable`: the weight stream goes through
+        // FSE only when that beats the raw 4-bit packing (`hSize < maxSymbolValue/2`),
+        // otherwise the weights are stored as plain nibbles. A table where a single
+        // symbol owns the whole probability space is never emitted: every one of its
+        // transitions costs zero bits, so no decoder can ever find the end of the
+        // stream (that is also why the reference's compressors return an RLE marker
+        // for such input instead of a table).
         let weights = self.weights();
-        let weights = &weights[..weights.len() - 1]; // dont encode last weight
-        if weights.len() > 16 {
-            let size_idx = self.writer.index();
-            self.writer.write_bits(0u8, 8);
-            let idx_before = self.writer.index();
-            let mut encoder = FSEEncoder::new(
-                fse_encoder::build_table_from_data(weights.iter().copied(), 6, true),
-                self.writer,
-            );
-            encoder.encode_interleaved(weights);
-            let encoded_len = (self.writer.index() - idx_before) / 8;
-            assert!(encoded_len < 128);
-            self.writer.change_bits(size_idx, encoded_len as u8, 8);
-        } else {
-            self.writer.write_bits(weights.len() as u8 + 127, 8);
-            let pairs = weights.chunks_exact(2);
-            let remainder = pairs.remainder();
-            for pair in pairs.into_iter() {
-                let weight1 = pair[0];
-                let weight2 = pair[1];
-                assert!(weight1 < 16);
-                assert!(weight2 < 16);
-                self.writer.write_bits(weight2, 4);
-                self.writer.write_bits(weight1, 4);
+        let weights = &weights[..weights.len() - 1]; // the last weight is implied
+
+        // The FSE candidate is built into a scratch writer: whether it is used
+        // depends on its size, and the header byte before it must be known first.
+        let mut fse_bytes: Vec<u8> = Vec::new();
+        // `encode_interleaved` needs at least four symbols; shorter streams are
+        // never worth FSE anyway (`hSize < maxSymbolValue/2` cannot hold).
+        if weights.len() > 3 {
+            let table = fse_encoder::build_table_from_data(weights.iter().copied(), 6, false);
+            if !table.is_degenerate() {
+                let mut scratch = BitWriter::new();
+                let mut encoder = FSEEncoder::new(table, &mut scratch);
+                encoder.encode_interleaved(weights);
+                fse_bytes = scratch.dump();
             }
-            if !remainder.is_empty() {
-                let weight = remainder[0];
-                assert!(weight < 16);
-                self.writer.write_bits(weight << 4, 8);
+        }
+
+        // `hSize > 1` mirrors the reference's condition, `hSize < maxSymbolValue/2`
+        // is its compression-worthiness check. The raw packing can address at most
+        // 128 weights (header byte 128..=255); past that the FSE stream is used even
+        // when it is not smaller than the raw packing would have been.
+        let use_fse = if weights.len() > 128 {
+            // Neither the raw packing (>128 weights) nor a degenerate FSE table can
+            // express this stream: report failure so the caller stores literals raw,
+            // exactly like the reference's `HUF_writeCTable` error path.
+            if fse_bytes.is_empty() {
+                return false;
+            }
+            true
+        } else {
+            fse_bytes.len() > 1 && fse_bytes.len() < weights.len() / 2
+        };
+
+        if use_fse {
+            debug_assert!(fse_bytes.len() < 128);
+            self.writer.write_bits(fse_bytes.len() as u8, 8);
+            for byte in fse_bytes {
+                self.writer.write_bits(byte, 8);
+            }
+            return true;
+        }
+
+        self.writer.write_bits((weights.len() + 127) as u8, 8);
+        let pairs = weights.chunks_exact(2);
+        let remainder = pairs.remainder();
+        for pair in pairs.into_iter() {
+            let weight1 = pair[0];
+            let weight2 = pair[1];
+            assert!(weight1 < 16);
+            assert!(weight2 < 16);
+            self.writer.write_bits(weight2, 4);
+            self.writer.write_bits(weight1, 4);
+        }
+        if !remainder.is_empty() {
+            let weight = remainder[0];
+            assert!(weight < 16);
+            self.writer.write_bits(weight << 4, 8);
+        }
+        true
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Node {
+    /// Cumulative count of this node (or of the merged subtree).
+    count: u32,
+    /// Leaf symbol; for internal nodes the value is unused, as in the reference.
+    byte: u8,
+    parent: u16,
+    nb_bits: u8,
+}
+
+fn highbit32(x: u32) -> u32 {
+    x.ilog2()
+}
+
+/// Port of `HUF_sort`: stable sort of symbols by decreasing count into the leaf
+/// area of the node table (slot `symbol` -> sorted position).
+fn sort_symbols(nodes: &mut [Node], counts: &[usize]) {
+    #[derive(Clone, Copy)]
+    struct RankPos {
+        base: i32,
+        curr: i32,
+    }
+    let mut rank_position = alloc::vec![RankPos { base: 0, curr: 0 }; 32];
+    for &c in counts.iter() {
+        let lower_rank = highbit32(c as u32 + 1) as usize;
+        rank_position[lower_rank].base += 1;
+    }
+    for n in (1..32).rev() {
+        rank_position[n - 1].base += rank_position[n].base;
+        rank_position[n - 1].curr = rank_position[n - 1].base;
+    }
+    for (n, &c) in counts.iter().enumerate() {
+        let c = c as u32;
+        let r = (highbit32(c + 1) + 1) as usize;
+        let mut pos = rank_position[r].curr as usize;
+        rank_position[r].curr += 1;
+        // Insert within the rank: at most 256 symbols, insertion sort is fine,
+        // and it keeps equal counts in increasing symbol order like the reference.
+        // Leaves live at `pos + 1` (slot 0 is the merge-time barrier).
+        while pos > rank_position[r].base as usize && c > nodes[pos + 1].count {
+            nodes[pos + 1] = nodes[pos];
+            pos -= 1;
+        }
+        nodes[pos + 1].count = c;
+        nodes[pos + 1].byte = n as u8;
+    }
+}
+
+/// Port of `HUF_buildTree`. `nodes` layout matches the reference's `huffNode`:
+/// leaves occupy [0, 256), internal nodes start at 256 (`STARTNODE`), and the
+/// strong barrier sits one slot before the leaves (`nodes[0]`, shifted here by
+/// the extra leading slot used for the fake entry).
+fn build_tree(nodes: &mut [Node], max_symbol_value: u32) -> usize {
+    // Reference indices: leaves 0..=255, internal nodes from STARTNODE, the fake
+    // barrier at -1. `hi` maps a reference index onto our barrier-shifted array.
+    #[inline(always)]
+    fn hi(i: isize) -> usize {
+        (i + 1) as usize
+    }
+    const STARTNODE: isize = 256;
+
+    let mut non_null_rank = max_symbol_value as isize;
+    while nodes[hi(non_null_rank)].count == 0 {
+        non_null_rank -= 1;
+    }
+    let mut low_s = non_null_rank;
+    let node_root = STARTNODE + low_s - 1;
+    let mut low_n = STARTNODE;
+    let mut node_nb = STARTNODE;
+    nodes[hi(low_s)].parent = node_nb as u16;
+    nodes[hi(low_s - 1)].parent = node_nb as u16;
+    nodes[hi(node_nb)].count = nodes[hi(low_s)].count + nodes[hi(low_s - 1)].count;
+    node_nb += 1;
+    low_s -= 2;
+    for n in node_nb..=node_root {
+        nodes[hi(n)].count = 1 << 30;
+    }
+    nodes[hi(-1)].count = 1 << 31; // fake entry, strong barrier
+
+    while node_nb <= node_root {
+        let n1 = if nodes[hi(low_s)].count < nodes[hi(low_n)].count {
+            let r = low_s;
+            low_s -= 1;
+            r
+        } else {
+            let r = low_n;
+            low_n += 1;
+            r
+        };
+        let n2 = if nodes[hi(low_s)].count < nodes[hi(low_n)].count {
+            let r = low_s;
+            low_s -= 1;
+            r
+        } else {
+            let r = low_n;
+            low_n += 1;
+            r
+        };
+        nodes[hi(node_nb)].count = nodes[hi(n1)].count + nodes[hi(n2)].count;
+        nodes[hi(n1)].parent = node_nb as u16;
+        nodes[hi(n2)].parent = node_nb as u16;
+        node_nb += 1;
+    }
+
+    nodes[hi(node_root)].nb_bits = 0;
+    for n in (STARTNODE..node_root).rev() {
+        let p = nodes[hi(n)].parent as isize;
+        nodes[hi(n)].nb_bits = nodes[hi(p)].nb_bits + 1;
+    }
+    for n in 0..=non_null_rank {
+        let p = nodes[hi(n)].parent as isize;
+        nodes[hi(n)].nb_bits = nodes[hi(p)].nb_bits + 1;
+    }
+    non_null_rank as usize
+}
+
+/// Port of `HUF_setMaxHeight`: cap the tree depth, repay the Kraft overshoot
+/// by promoting the cheapest deep nodes, exactly like the reference.
+fn set_max_height(nodes: &mut [Node], last_non_null: usize, max_nb_bits_in: u32) -> usize {
+    let max_nb_bits = max_nb_bits_in as usize;
+    let largest_bits = nodes[last_non_null + 1].nb_bits as usize;
+    if largest_bits <= max_nb_bits {
+        return largest_bits;
+    }
+    let mut total_cost: i32 = 0;
+    let base_cost = 1i32 << (largest_bits - max_nb_bits);
+    let mut n = last_non_null as i32;
+    while nodes[n as usize + 1].nb_bits as usize > max_nb_bits {
+        total_cost += base_cost - (1i32 << (largest_bits - nodes[n as usize + 1].nb_bits as usize));
+        nodes[n as usize + 1].nb_bits = max_nb_bits as u8;
+        n -= 1;
+    }
+    while nodes[n as usize + 1].nb_bits as usize == max_nb_bits {
+        n -= 1;
+    }
+    total_cost >>= largest_bits - max_nb_bits;
+
+    const NO_SYMBOL: i32 = -1;
+    let mut rank_last = alloc::vec![NO_SYMBOL; 14];
+    {
+        let mut current_nb_bits = max_nb_bits;
+        let mut pos = n;
+        while pos >= 0 {
+            if nodes[pos as usize + 1].nb_bits as usize >= current_nb_bits {
+                pos -= 1;
+                continue;
+            }
+            current_nb_bits = nodes[pos as usize + 1].nb_bits as usize;
+            rank_last[max_nb_bits - current_nb_bits] = pos;
+            pos -= 1;
+        }
+    }
+    while total_cost > 0 {
+        let mut n_bits_to_decrease = (highbit32(total_cost as u32) + 1) as usize;
+        while n_bits_to_decrease > 1 {
+            let high_pos = rank_last[n_bits_to_decrease];
+            let low_pos = rank_last[n_bits_to_decrease - 1];
+            if high_pos == NO_SYMBOL {
+                n_bits_to_decrease -= 1;
+                continue;
+            }
+            if low_pos == NO_SYMBOL {
+                break;
+            }
+            let high_total = nodes[high_pos as usize + 1].count;
+            let low_total = 2 * nodes[low_pos as usize + 1].count;
+            if high_total <= low_total {
+                break;
+            }
+            n_bits_to_decrease -= 1;
+        }
+        if n_bits_to_decrease >= 14 {
+            n_bits_to_decrease = 13;
+        }
+        while rank_last[n_bits_to_decrease] == NO_SYMBOL {
+            n_bits_to_decrease += 1;
+        }
+        total_cost -= 1i32 << (n_bits_to_decrease - 1);
+        let idx = rank_last[n_bits_to_decrease] as usize + 1;
+        nodes[idx].nb_bits += 1;
+
+        if rank_last[n_bits_to_decrease - 1] == NO_SYMBOL {
+            rank_last[n_bits_to_decrease - 1] = rank_last[n_bits_to_decrease];
+        }
+        if rank_last[n_bits_to_decrease] == 0 {
+            rank_last[n_bits_to_decrease] = NO_SYMBOL;
+        } else {
+            rank_last[n_bits_to_decrease] -= 1;
+            if nodes[rank_last[n_bits_to_decrease] as usize + 1].nb_bits as usize
+                != max_nb_bits - n_bits_to_decrease
+            {
+                rank_last[n_bits_to_decrease] = NO_SYMBOL;
             }
         }
     }
+    while total_cost < 0 {
+        if rank_last[1] == NO_SYMBOL {
+            while nodes[n as usize + 1].nb_bits as usize == max_nb_bits {
+                n -= 1;
+            }
+            nodes[(n + 1) as usize + 1].nb_bits -= 1;
+            rank_last[1] = n + 1;
+            total_cost += 1;
+            continue;
+        }
+        nodes[(rank_last[1] + 1) as usize + 1].nb_bits -= 1;
+        rank_last[1] += 1;
+        total_cost += 1;
+    }
+    max_nb_bits
 }
 
 pub struct HuffmanTable {
@@ -171,26 +422,32 @@ impl HuffmanTable {
     }
 
     pub fn build_from_counts(counts: &[usize]) -> Self {
-        assert!(counts.len() <= 256);
-        let zeros = counts.iter().filter(|x| **x == 0).count();
-        let mut weights = distribute_weights(counts.len() - zeros);
-        let limit = weights.len().ilog2() as usize + 2;
-        redistribute_weights(&mut weights, limit);
+        // Ported from the reference's `HUF_buildCTable_wksp` (zstd 1.4.8):
+        // sort symbols by decreasing count, merge the two least frequent nodes
+        // until one root remains, then cap the tree depth at 11 bits like the
+        // reference does. The previous greedy weight distribution produced
+        // valid-but-degenerate trees for near-uniform histograms (one symbol at
+        // two bits, everything else at maximum depth); the degenerate weight
+        // vector in turn produced an FSE table where one symbol had the entire
+        // probability - a stream neither the reference decoder nor ours can
+        // terminate.
+        let mut nodes = alloc::vec![Node::default(); 2 * 256 + 2];
+        let max_symbol_value = counts.len() - 1;
+        sort_symbols(&mut nodes, counts);
+        let non_null_rank = build_tree(&mut nodes, max_symbol_value as u32);
+        let max_nb_bits = set_max_height(&mut nodes, non_null_rank, 11);
 
-        weights.reverse();
-        let mut counts_sorted = counts.iter().enumerate().collect::<Vec<_>>();
-        counts_sorted.sort_by_key(|(_, c1)| *c1);
-
-        let mut weights_distributed = alloc::vec![0; counts.len()];
-        for (idx, count) in counts_sorted {
-            if *count == 0 {
-                weights_distributed[idx] = 0;
-            } else {
-                weights_distributed[idx] = weights.pop().unwrap();
-            }
+        // Canonical code lengths per symbol, then translate to the weight space
+        // `build_from_weights` consumes (weight = max_nb_bits - nb_bits + 1).
+        let mut nb_bits = alloc::vec![0usize; counts.len()];
+        for n in 0..=non_null_rank {
+            nb_bits[nodes[n + 1].byte as usize] = nodes[n + 1].nb_bits as usize;
         }
-
-        Self::build_from_weights(&weights_distributed)
+        let weights = nb_bits
+            .iter()
+            .map(|&nb| if nb == 0 { 0 } else { max_nb_bits - nb + 1 })
+            .collect::<alloc::vec::Vec<usize>>();
+        Self::build_from_weights(&weights)
     }
 
     pub fn build_from_weights(weights: &[usize]) -> Self {
@@ -241,7 +498,7 @@ impl HuffmanTable {
                 // The code shifts by the difference of the weights to allow for enough unique values
                 current_code >>= entry.weight - current_weight;
                 // Encoding a symbol of this weight will take less bits than the previous weight
-                current_num_bits = max_num_bits - entry.weight + 1;
+                current_num_bits = max_num_bits - (entry.weight - 1);
                 // Run the next update when the weight changes again
                 current_weight = entry.weight;
             }
@@ -292,6 +549,7 @@ fn huffman() {
 }
 
 /// Distributes weights that add up to a clean power of two
+#[cfg(test)]
 fn distribute_weights(amount: usize) -> Vec<usize> {
     assert!(amount >= 2);
     assert!(amount <= 256);
@@ -342,6 +600,7 @@ fn distribute_weights(amount: usize) -> Vec<usize> {
 /// Sometimes distribute_weights generates weights that require too many bits to encode
 /// This redistributes the weights to have less variance by raising the lower weights while still maintaining the
 /// required attributes of the weight distribution
+#[cfg(test)]
 fn redistribute_weights(weights: &mut [usize], max_num_bits: usize) {
     let weight_sum_log = weights
         .iter()
@@ -476,8 +735,124 @@ fn from_data() {
     let counts = &[3, 0, 4, 1, 5];
     let table = HuffmanTable::build_from_counts(counts).codes;
 
-    let data = &[0, 2, 4, 4, 0, 3, 2, 2, 0, 2];
+    let data = &[0, 0, 0, 2, 2, 2, 2, 3, 4, 4, 4, 4, 4];
     let table2 = HuffmanTable::build_from_data(data).codes;
 
     assert_eq!(table, table2);
+}
+
+#[cfg(all(test, feature = "std"))]
+mod weight_table_regressions {
+    use super::{HuffmanEncoder, HuffmanTable};
+    use crate::bit_io::{BitReaderReversed, BitWriter};
+    use crate::encoding::{compress_to_vec, CompressionLevel};
+    use alloc::vec::Vec;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    /// Decodes a frame with the reference implementation.
+    fn reference_decodes(blob: &[u8], raw: &[u8]) -> bool {
+        let mut child = Command::new("zstd")
+            .args(["-d", "-q", "--stdout", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(blob).unwrap();
+        let out = child.wait_with_output().unwrap();
+        out.status.success() && out.stdout == raw
+    }
+
+    /// Round-trips one huffman block through our own decoder.
+    fn round_trips(data: &[u8]) -> bool {
+        if data.len() < 2 || data.iter().all(|x| *x == data[0]) {
+            return true;
+        }
+        let mut writer = BitWriter::new();
+        let encoder_table = HuffmanTable::build_from_data(data);
+        let mut encoder = HuffmanEncoder::new(&encoder_table, &mut writer);
+        if !encoder.encode(data, true) {
+            return true;
+        }
+        let encoded = writer.dump();
+        let mut decoder_table = super::super::huff0_decoder::HuffmanTable::new();
+        let Ok(table_bytes) = decoder_table.build_decoder(&encoded) else {
+            return false;
+        };
+        let mut br = BitReaderReversed::new(&encoded[table_bytes as usize..]);
+        let mut skipped = 0;
+        loop {
+            let v = br.get_bits(1);
+            skipped += 1;
+            if v == 1 || skipped > 8 {
+                break;
+            }
+        }
+        let mut decoder = super::super::huff0_decoder::HuffmanDecoder::new(&decoder_table);
+        decoder.init_state(&mut br);
+        let mut decoded = Vec::new();
+        while br.bits_remaining() > -(decoder_table.max_num_bits as isize) {
+            decoded.push(decoder.decode_symbol());
+            decoder.next_state(&mut br);
+        }
+        decoded == data
+    }
+
+    /// Deterministic LCG, so the failing cases are reproducible.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+    }
+
+    /// Ascending and uniform histograms produce near-uniform weight streams; those
+    /// used to hit a degenerate FSE table (`p == table_size`) whose stream carries
+    /// zero bits per symbol, so no decoder could find its end.
+    #[test]
+    fn uniform_and_ascending_histograms() {
+        for size in 2..512usize {
+            let uniform = alloc::vec![123u8; size];
+            assert!(round_trips(&uniform), "uniform size {size}", size = size);
+            let ascending: Vec<u8> = (0..size).map(|x| x as u8).collect();
+            assert!(
+                round_trips(&ascending),
+                "ascending size {size}",
+                size = size
+            );
+        }
+    }
+
+    /// Skewed literal histograms (the shape of the Huffman weight table with a
+    /// probability above one half) must be readable by the reference decoder.
+    #[test]
+    fn skewed_inputs_decode_with_reference() {
+        for hi in [7u64, 15, 31, 63, 127] {
+            for n in [12usize, 16, 20, 26, 34, 50] {
+                let mut rng = Lcg(0x1234_5678 ^ (hi * 1000 + n as u64));
+                let literals: Vec<u8> = (0..n)
+                    .map(|_| {
+                        let r = rng.next();
+                        if r % 10 < 6 {
+                            0
+                        } else {
+                            (rng.next() % (hi + 1)) as u8
+                        }
+                    })
+                    .collect();
+                let blob = compress_to_vec(literals.as_slice(), CompressionLevel::Fastest);
+                assert!(
+                    reference_decodes(&blob, &literals),
+                    "reference rejects hi={hi} n={n}",
+                    hi = hi,
+                    n = n
+                );
+            }
+        }
+    }
 }

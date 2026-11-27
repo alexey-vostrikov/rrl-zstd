@@ -145,9 +145,25 @@ impl FSETable {
             .all(|&code| self.states[code as usize].probability != 0)
     }
 
+    /// Whether some symbol owns the entire probability space. Every transition out
+    /// of such a state costs zero bits, so a stream built with this table has no
+    /// detectable end: the reference compressors refuse to emit one.
+    pub(crate) fn is_degenerate(&self) -> bool {
+        self.states
+            .iter()
+            .any(|st| st.probability as usize >= self.table_size)
+    }
+
     pub(crate) fn start_state(&self, symbol: u8) -> &State {
+        // The reference's `FSE_initCState2` starts each lane at the symbol's first
+        // state in spread order: the smallest *state index*, not the smallest
+        // target baseline. For tables where every symbol has probability at most
+        // half the table, the two coincide; with a 0-bit state (probability above
+        // half) the smallest-baseline entry is one spread step later, and the whole
+        // lane chain shifts by that offset - the decoder then stops one symbol late
+        // and reads the final symbol off the end.
         let states = &self.states[symbol as usize];
-        &states.states[0]
+        states.states.iter().min_by_key(|st| st.index).unwrap()
     }
 
     pub fn acc_log(&self) -> u8 {
@@ -321,103 +337,77 @@ fn build_table_from_counts(counts: &[usize], max_log: u8, avoid_0_numbit: bool) 
 }
 
 pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSETable {
+    // Ported from the reference's `FSE_buildDTable` (zstd 1.4.8): low-probability
+    // symbols take the top slots in reverse symbol order, the rest are spread with
+    // the reference's step skipping the low-probability area, and each state's
+    // `num_bits`/`baseline` come from the reference's `symbolNext` arithmetic. The
+    // encoder's state numbering must equal the decoder's slot by slot: the table
+    // description on the wire only carries probabilities, and the C decoder
+    // rebuilds the numbering itself. A hand-derived numbering agrees only while no
+    // probability exceeds half the table - and a sparse histogram (the Huffman
+    // weight table) always exceeds half there.
+    let table_size = 1usize << acc_log;
     let mut states = core::array::from_fn::<SymbolStates, 256, _>(|_| SymbolStates {
         states: Vec::new(),
         probability: 0,
     });
-
-    // distribute -1 symbols
-    let mut negative_idx = (1 << acc_log) - 1;
-    for (symbol, _prob) in probs
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(|prob| prob.1 == -1)
-    {
-        states[symbol].states.push(State {
-            num_bits: acc_log,
-            baseline: 0,
-            last_index: (1 << acc_log) - 1,
-            index: negative_idx,
-        });
-        states[symbol].probability = -1;
-        negative_idx -= 1;
-    }
-
-    // distribute other symbols
-
-    // Setup all needed states per symbol with their respective index
-    let mut idx = 0;
-    for (symbol, prob) in probs.iter().copied().enumerate() {
-        if prob <= 0 {
-            continue;
-        }
-        states[symbol].probability = prob;
-        let states = &mut states[symbol].states;
-        for _ in 0..prob {
-            states.push(State {
-                num_bits: 0,
-                baseline: 0,
-                last_index: 0,
-                index: idx,
-            });
-
-            idx = next_position(idx, 1 << acc_log);
-            while idx > negative_idx {
-                idx = next_position(idx, 1 << acc_log);
-            }
-        }
-        assert_eq!(states.len(), prob as usize);
-    }
-
-    // After all states know their index we can determine the numbits and baselines
-    for (symbol, prob) in probs.iter().copied().enumerate() {
-        if prob <= 0 {
-            continue;
-        }
-        let prob = prob as u32;
-        let state = &mut states[symbol];
-
-        // We process the states in their order in the table
-        state.states.sort_by_key(|l| l.index);
-
-        let prob_log = if prob.is_power_of_two() {
-            prob.ilog2()
+    let mut symbol_next = alloc::vec![0u32; probs.len()];
+    let mut table_symbol = alloc::vec![0u8; table_size];
+    let mut high_threshold = table_size - 1;
+    let mut has_negatives = false;
+    for (symbol, &prob) in probs.iter().enumerate() {
+        if prob == -1 {
+            has_negatives = true;
+            table_symbol[high_threshold] = symbol as u8;
+            symbol_next[symbol] = 1;
+            states[symbol].probability = -1;
+            high_threshold = high_threshold.saturating_sub(1);
         } else {
-            prob.ilog2() + 1
-        };
-        let rounded_up = 1u32 << prob_log;
+            symbol_next[symbol] = prob.max(0) as u32;
+            states[symbol].probability = prob;
+        }
+    }
+    // `highThreshold` underflowing means more than `tableSize` low-probability
+    // symbols: an impossible distribution; the assert keeps it out of the spread.
+    assert!(!has_negatives || high_threshold < table_size - 1 || table_size == 1);
 
-        // The lower states target double the amount of indexes -> numbits + 1
-        let double_states = rounded_up - prob;
-        let single_states = prob - double_states;
-        let num_bits = acc_log - prob_log as u8;
-        let mut baseline = (single_states as usize * (1 << (num_bits))) % (1 << acc_log);
-        for (idx, state) in state.states.iter_mut().enumerate() {
-            if (idx as u32) < double_states {
-                let num_bits = num_bits + 1;
-                state.baseline = baseline;
-                state.num_bits = num_bits;
-                state.last_index = baseline + ((1 << num_bits) - 1);
-
-                baseline += 1 << num_bits;
-                baseline %= 1 << acc_log;
-            } else {
-                state.baseline = baseline;
-                state.num_bits = num_bits;
-                state.last_index = baseline + ((1 << num_bits) - 1);
-                baseline += 1 << num_bits;
+    let mut position = 0usize;
+    for (symbol, &prob) in probs.iter().enumerate() {
+        if prob <= 0 {
+            continue;
+        }
+        for _ in 0..prob {
+            table_symbol[position] = symbol as u8;
+            position = next_position(position, table_size);
+            while position > high_threshold {
+                position = next_position(position, table_size);
             }
         }
+    }
+    assert_eq!(position, 0, "the state spread must end where it started");
 
-        // For encoding we use the states ordered by the indexes they target
+    for (slot, &symbol) in table_symbol.iter().enumerate() {
+        let symbol = symbol as usize;
+        let next_state = symbol_next[symbol];
+        symbol_next[symbol] += 1;
+        // The reference: nbBits = tableLog - highbit32(nextState),
+        // newState = (nextState << nbBits) - tableSize.
+        let num_bits = acc_log - next_state.ilog2() as u8;
+        let baseline = ((next_state as usize) << num_bits) - table_size;
+        states[symbol].states.push(State {
+            num_bits,
+            baseline,
+            last_index: baseline + (1 << num_bits) - 1,
+            index: slot,
+        });
+    }
+    for state in states.iter_mut() {
+        // Lookup by targeted index needs the ranges in order; the start state is
+        // the one with the smallest state index, like `FSE_initCState2`.
         state.states.sort_by_key(|l| l.baseline);
     }
 
-    FSETable {
-        table_size: 1 << acc_log,
-        states,
-    }
+    FSETable { table_size, states }
 }
 
 /// Calculate the position of the next entry of the table given the current

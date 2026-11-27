@@ -56,6 +56,13 @@ impl Matcher for MatchGeneratorDriver {
             CompressionLevel::Default => 1,
             CompressionLevel::Better | CompressionLevel::Best => 2,
         };
+        // `ZSTD_defaultCParameters` keeps the minimum match length per level: level 1
+        // (`ZSTD_fast`) uses 7, levels 3 and up use 5.
+        self.match_generator.min_match = match level {
+            CompressionLevel::Fastest => 6,
+            CompressionLevel::Default | CompressionLevel::Better | CompressionLevel::Best => 5,
+            CompressionLevel::Uncompressed => MIN_MATCH_LEN,
+        };
 
         self.match_generator.reset(|mut data, mut suffixes| {
             data.resize(data.capacity(), 0);
@@ -204,6 +211,18 @@ pub(crate) struct MatchGenerator {
     /// 0 for the fast strategy, 1 for lazy, 2 for lazy2 - the reference's
     /// `ZSTD_compressBlock_lazy_generic` depth parameter.
     lazy_depth: u8,
+    /// Shortest match we are willing to emit. The reference keeps this per level and
+    /// per source size in `ZSTD_defaultCParameters`, and uses the same number as the
+    /// hash key length (`mls` in `zstd_fast.c`). For sources up to 256 KB - the whole
+    /// corpus here - level 1 takes 6; the 7 only applies above 256 KB. Levels 3 and
+    /// up use 5 (4 for sources up to 128 KB).
+    ///
+    /// Below these values the structured ACL descriptors gain matches that cost more
+    /// in the sequences section than they save in literals: at 5 `acl-delegated-020`
+    /// is 9.6 % worse than the reference while at 6 it is 3.0 % worse and the corpus
+    /// total is at its best (24624 against 24632 at 5 and 24633 at 7). Level 1 uses
+    /// the reference's value for sources of this size.
+    min_match: usize,
     /// The three most recent match offsets, maintained exactly as the sequence
     /// writer maintains them, so that the matches chosen here can be written as
     /// repeat codes. See [`crate::encoding::offset_history`].
@@ -223,6 +242,7 @@ impl MatchGenerator {
             last_idx_in_sequence: 0,
             pending_long: None,
             lazy_depth: 0,
+            min_match: MIN_MATCH_LEN,
             rep: crate::encoding::offset_history::INITIAL_REP_OFFSETS,
         }
     }
@@ -283,7 +303,7 @@ impl MatchGenerator {
 
             // If the remaining data is smaller than the minimum match length we can stop and return a Literals{}
             let data_slice = &data_slice[self.suffix_idx..];
-            if data_slice.len() < MIN_MATCH_LEN {
+            if data_slice.len() < self.min_match {
                 let last_idx_in_sequence = self.last_idx_in_sequence;
                 self.last_idx_in_sequence = last_entry.data.len();
                 self.suffix_idx = last_entry.data.len();
@@ -317,7 +337,7 @@ impl MatchGenerator {
                     'lookahead: loop {
                         // The same tail bound as the main scan: candidates and
                         // registrations below MIN_MATCH_LEN would read past the slice.
-                        if ip + MIN_MATCH_LEN >= data_len {
+                        if ip + self.min_match >= data_len {
                             break 'lookahead;
                         }
                         ip += 1;
@@ -347,7 +367,7 @@ impl MatchGenerator {
                                 continue 'lookahead;
                             }
                         }
-                        if self.lazy_depth >= 2 && ip + MIN_MATCH_LEN < data_len {
+                        if self.lazy_depth >= 2 && ip + self.min_match < data_len {
                             ip += 1;
                             let lits = ip - self.last_idx_in_sequence;
                             let cur_hb = if hashed { hb(off) } else { 0 };
@@ -476,7 +496,7 @@ impl MatchGenerator {
                     // key length - a candidate that cannot state MIN_MATCH_LEN
                     // verified bytes is no candidate at all. (The cursor cap used
                     // to hide these collisions by truncating them below the bar.)
-                    if evaluated.1 >= MIN_MATCH_LEN {
+                    if evaluated.1 >= self.min_match {
                         candidate = Self::better(candidate, evaluated);
                     }
                 }
@@ -497,7 +517,7 @@ impl MatchGenerator {
         {
             let offset = offset as usize;
             let match_len = self.count_match_back_at(pos, offset);
-            if match_len >= MIN_MATCH_LEN {
+            if match_len >= self.min_match {
                 candidate = Self::better(candidate, (offset, match_len));
             }
         }
@@ -573,7 +593,7 @@ impl MatchGenerator {
         let match_slice = &entry.data[match_index..];
 
         let match_len = Self::common_prefix_len(match_slice, data_slice);
-        if match_len < MIN_MATCH_LEN {
+        if match_len < self.min_match {
             return None;
         }
         let offset = entry.base_offset + pos - match_index;
@@ -619,7 +639,7 @@ impl MatchGenerator {
         let last_idx = self.window.len() - 1;
         let last = &self.window[last_idx];
         let limit = last.data.len() - pos;
-        if limit < MIN_MATCH_LEN {
+        if limit < self.min_match {
             return 0;
         }
         // The reference checks four bytes before it counts anything
@@ -627,7 +647,7 @@ impl MatchGenerator {
         // pre-check of its own this function scanned far more than it matched:
         // on incompressible data the uncapped overlap scan cost the matcher a
         // second pass over every position (random-016k: 6.6 -> 12.7 ms debug).
-        for i in 0..offset.min(MIN_MATCH_LEN - 1) {
+        for i in 0..offset.min(self.min_match - 1) {
             let target = last.data[pos + i];
             let Some(source) = self.source_byte_at(pos, offset - i) else {
                 return 0;

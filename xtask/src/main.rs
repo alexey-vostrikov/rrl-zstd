@@ -218,13 +218,28 @@ fn require_zstd() {
     }
 }
 
+/// The match finder keeps a 128 KiB window (`MatchGeneratorDriver::new(1024 * 128, ..)` in
+/// `encoding::match_generator`), so our frames describe `windowLog = 17`. The reference has to be
+/// run with the same window: reading from stdin leaves the content size unknown, and C then
+/// declares its default window for the level (512 KiB at level 1). The declared window never
+/// changes a size here - every offset we emit is below 128 KiB - but an unequal declaration makes
+/// the frames differ in the descriptor byte and invites the wrong explanation for it.
+const REFERENCE_WINDOW_LOG: u32 = 17;
+
 fn c_size(raw: &[u8], level: i32) -> usize {
     // `--no-checksum` puts both sides on the same basis: our frame is built without the
     // `hash` feature and stores no checksum, and the xattr consumer does not want to pay
     // 4 bytes per blob for integrity the filesystem already provides. Comparing a checksummed
     // reference against an unchecksummed frame inflates every small-file gap by 4.
     let mut child = Command::new("zstd")
-        .args([&format!("-{level}"), "-q", "--no-check", "--stdout", "-"])
+        .args([
+            &format!("-{level}"),
+            "-q",
+            "--no-check",
+            &format!("--zstd=wlog={REFERENCE_WINDOW_LOG}"),
+            "--stdout",
+            "-",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

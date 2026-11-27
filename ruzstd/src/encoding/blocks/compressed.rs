@@ -3,86 +3,17 @@ use alloc::vec::Vec;
 use crate::{
     bit_io::BitWriter,
     encoding::frame_compressor::CompressState,
+    encoding::offset_history::code_offset,
     encoding::{Matcher, Sequence},
     fse::fse_encoder::{build_table_from_data, FSETable, State},
     huff0::huff0_encoder,
 };
 
-/// Initial repeat-offset history of a frame.
-///
-/// Must stay in sync with [`crate::decoding::scratch::ScratchState`]: the decoder
-/// starts from the same three values, and any mismatch would silently shift every
-/// repeat-offset code we emit.
-pub const INITIAL_REP_OFFSETS: [u32; 3] = [1, 4, 8];
-
-/// Turns a real match offset into the `of` value stored in a sequence, keeping the
-/// three-entry repeat-offset history exactly as the decoder will.
-///
-/// The decoder side is [`crate::decoding::sequence_execution::do_offset_history`];
-/// both are tested against each other, see the tests at the bottom of this file.
-#[derive(Debug, Clone)]
-pub(crate) struct OffsetHistory {
-    rep: [u32; 3],
-}
-
-impl OffsetHistory {
-    pub(crate) fn new(rep: [u32; 3]) -> Self {
-        Self { rep }
-    }
-
-    pub(crate) fn into_history(self) -> [u32; 3] {
-        self.rep
-    }
-
-    /// Pick the `of` value that decodes back to `offset` and advance the history
-    /// the way the decoder will when it reads that value.
-    ///
-    /// With a non-empty literal run, `of` 1..=3 refer to the history entries 0..3.
-    /// With an empty literal run the reference is shifted by one: `of` 1 and 2 mean
-    /// history entries 1 and 2, and `of` 3 means "history[0] - 1". That shift is
-    /// why encoding an offset of `history[0]` directly is impossible when the
-    /// literal run is empty - such an offset has to go out as a new offset.
-    pub(crate) fn encode(&mut self, offset: u32, lit_len: u32) -> u32 {
-        let [r0, r1, r2] = self.rep;
-        assert!(
-            offset > 0,
-            "matcher produced a zero offset, which has no zstd encoding"
-        );
-
-        if lit_len > 0 {
-            if offset == r0 {
-                1 // the only code that leaves the history untouched
-            } else if offset == r1 {
-                self.rep = [r1, r0, r2];
-                2
-            } else if offset == r2 {
-                self.rep = [r2, r0, r1];
-                3
-            } else {
-                self.rep = [offset, r0, r1];
-                offset + 3
-            }
-        } else if offset == r1 {
-            self.rep = [r1, r0, r2];
-            1
-        } else if offset == r2 {
-            self.rep = [r2, r0, r1];
-            2
-        } else if r0 > 1 && offset == r0 - 1 {
-            self.rep = [offset, r0, r1];
-            3
-        } else {
-            self.rep = [offset, r0, r1];
-            offset + 3
-        }
-    }
-}
-
 /// A block of [`crate::common::BlockType::Compressed`]
 pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec<u8>) {
     let mut literals_vec = Vec::new();
     let mut sequences = Vec::new();
-    let mut history = OffsetHistory::new(state.rep_offsets);
+    let mut rep_offsets = state.rep_offsets;
     state.matcher.start_matching(|seq| match seq {
         Sequence::Literals { literals } => literals_vec.extend_from_slice(literals),
         Sequence::Triple {
@@ -92,7 +23,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
         } => {
             literals_vec.extend_from_slice(literals);
             let ll = literals.len() as u32;
-            let of = history.encode(offset as u32, ll);
+            let of = code_offset(&mut rep_offsets, offset as u32, ll);
             sequences.push(crate::blocks::sequence_section::Sequence {
                 ll,
                 ml: match_len as u32,
@@ -100,7 +31,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             });
         }
     });
-    state.rep_offsets = history.into_history();
+    state.rep_offsets = rep_offsets;
 
     // literals section
 
@@ -445,117 +376,5 @@ fn compress_literals(
         Some(new_encoder_table)
     } else {
         None
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{OffsetHistory, INITIAL_REP_OFFSETS};
-    use crate::decoding::sequence_execution::do_offset_history;
-
-    /// Deterministic xorshift so that a failure is reproducible without pulling in
-    /// a random number generator.
-    struct Rng(u64);
-
-    impl Rng {
-        fn next(&mut self) -> u32 {
-            let mut x = self.0;
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            self.0 = x;
-            (x >> 32) as u32
-        }
-
-        fn below(&mut self, bound: u32) -> u32 {
-            self.next() % bound
-        }
-    }
-
-    /// The `of` value we emit has to be decoded back into the offset the matcher
-    /// produced, and both sides have to end up with the same history. Driving the
-    /// encoder and the real decoder function over the same stream of
-    /// (offset, literal length) pairs is what keeps them from drifting apart.
-    #[test]
-    fn encoded_offsets_decode_back_to_the_same_offsets() {
-        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
-        let mut encoder = OffsetHistory::new(INITIAL_REP_OFFSETS);
-        let mut decoder = INITIAL_REP_OFFSETS;
-
-        for step in 0..20_000 {
-            // Bias the pool towards the values currently in the history, so that
-            // all three repeat codes and the "history[0] - 1" corner are actually
-            // reached instead of drowning in new offsets.
-            let offset = match rng.below(10) {
-                0..=4 => {
-                    let pick = decoder[rng.below(3) as usize];
-                    if pick > 1 {
-                        pick
-                    } else {
-                        1 + rng.below(64)
-                    }
-                }
-                5 => decoder[0].saturating_sub(1).max(1),
-                6 => 1 + rng.below(3),
-                7 => decoder[rng.below(3) as usize] + 1,
-                _ => 1 + rng.below(4096),
-            };
-            let lit_len = if rng.below(4) == 0 {
-                0
-            } else {
-                1 + rng.below(40)
-            };
-
-            let of = encoder.encode(offset, lit_len);
-            let decoded = do_offset_history(of, lit_len, &mut decoder);
-
-            assert!(of > 0, "of must never be zero");
-            assert_eq!(
-                decoded, offset,
-                "step {step}: of={of} decoded to {decoded}, wanted {offset} (lit_len={lit_len})"
-            );
-            assert_eq!(encoder.rep, decoder, "step {step}: offset history diverged");
-        }
-    }
-
-    /// Repeat codes have to be preferred over a fresh offset, otherwise the whole
-    /// exercise is pointless: this pins the codes down example by example.
-    #[test]
-    fn repeat_codes_are_used_when_the_offset_is_in_the_history() {
-        let mut history = OffsetHistory::new([100, 200, 300]);
-
-        // Non-empty literal run: 1/2/3 address history entries 0/1/2 directly.
-        assert_eq!(history.encode(100, 5), 1); // history untouched
-        assert_eq!(history.encode(300, 5), 3); // shift -> [300, 100, 200]
-        assert_eq!(history.into_history(), [300, 100, 200]);
-
-        let mut history = OffsetHistory::new([100, 200, 300]);
-        assert_eq!(history.encode(300, 1), 3); // -> [300, 100, 200]
-
-        // Empty literal run shifts the reference by one: 1 and 2 address
-        // history entries 1 and 2, and 3 means "history[0] - 1".
-        let mut history = OffsetHistory::new([100, 200, 300]);
-        assert_eq!(history.encode(200, 0), 1);
-        assert_eq!(history.into_history(), [200, 100, 300]);
-
-        let mut history = OffsetHistory::new([100, 200, 300]);
-        assert_eq!(history.encode(300, 0), 2);
-        assert_eq!(history.into_history(), [300, 100, 200]);
-
-        let mut history = OffsetHistory::new([100, 200, 300]);
-        assert_eq!(history.encode(99, 0), 3);
-        assert_eq!(history.into_history(), [99, 100, 200]);
-
-        // history[0] itself cannot be addressed with an empty literal run.
-        let mut history = OffsetHistory::new([100, 200, 300]);
-        assert_eq!(history.encode(100, 0), 103);
-        assert_eq!(history.into_history(), [100, 100, 200]);
-    }
-
-    /// A freshly created frame must not inherit the history of the previous one.
-    #[test]
-    fn history_starts_from_the_decoder_initial_state() {
-        let scratch = crate::decoding::scratch::DecoderScratch::new(1024 * 128);
-        assert_eq!(INITIAL_REP_OFFSETS, scratch.offset_hist);
     }
 }

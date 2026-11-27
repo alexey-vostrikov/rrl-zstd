@@ -48,9 +48,14 @@ impl MatchGeneratorDriver {
 }
 
 impl Matcher for MatchGeneratorDriver {
-    fn reset(&mut self, _level: CompressionLevel) {
+    fn reset(&mut self, level: CompressionLevel) {
         let vec_pool = &mut self.vec_pool;
         let suffix_pool = &mut self.suffix_pool;
+        self.match_generator.lazy_depth = match level {
+            CompressionLevel::Fastest | CompressionLevel::Uncompressed => 0,
+            CompressionLevel::Default => 1,
+            CompressionLevel::Better | CompressionLevel::Best => 2,
+        };
 
         self.match_generator.reset(|mut data, mut suffixes| {
             data.resize(data.capacity(), 0);
@@ -195,6 +200,10 @@ pub(crate) struct MatchGenerator {
     /// The rest of a match longer than [`MAX_MATCH_LEN`]: (offset, remaining).
     /// Emitted as zero-literal sequences before any new match is searched.
     pending_long: Option<(usize, usize)>,
+    /// How far ahead to look for a better match before committing to one:
+    /// 0 for the fast strategy, 1 for lazy, 2 for lazy2 - the reference's
+    /// `ZSTD_compressBlock_lazy_generic` depth parameter.
+    lazy_depth: u8,
     /// The three most recent match offsets, maintained exactly as the sequence
     /// writer maintains them, so that the matches chosen here can be written as
     /// repeat codes. See [`crate::encoding::offset_history`].
@@ -213,6 +222,7 @@ impl MatchGenerator {
             suffix_idx: 0,
             last_idx_in_sequence: 0,
             pending_long: None,
+            lazy_depth: 0,
             rep: crate::encoding::offset_history::INITIAL_REP_OFFSETS,
         }
     }
@@ -284,25 +294,102 @@ impl MatchGenerator {
             }
 
             let literals_len = self.suffix_idx - self.last_idx_in_sequence;
+            let candidate = self.candidate_at(self.suffix_idx, literals_len);
 
-            // Repeat offsets are consulted before the hash tables: a match through
-            // the history is a symbol or two cheaper, so it only loses to a hashed
-            // match that is clearly longer.
-            let repeat_candidate = self.repeat_candidate(literals_len);
-            let hashed_candidate = self.hash_candidate();
-            // Track which candidate won: the reference extends a hashed match
-            // backwards into the literals, and does not extend a repeat match.
-            let candidate = match (repeat_candidate, hashed_candidate) {
-                (Some(repeat), Some(hashed)) if repeat.1 + REP_MATCH_SLACK >= hashed.1 => {
-                    Some((repeat.0, repeat.1, false))
-                }
-                (Some(repeat), None) => Some((repeat.0, repeat.1, false)),
-                (Some(repeat), Some(hashed)) => {
-                    let _ = repeat;
-                    Some((hashed.0, hashed.1, true))
-                }
-                (None, Some(hashed)) => Some((hashed.0, hashed.1, true)),
-                (None, None) => None,
+            // The lazy decision of the reference (`ZSTD_compressBlock_lazy_generic`
+            // with depth 1 or 2): after a match is found at the cursor, keep
+            // probing forward while each probe *improves the gain*, and commit to
+            // the best position found. Gain is `len * weight - log2(offset + 1)`
+            // with the reference's exact constants; a match through the offset
+            // history counts as offset zero. The cadence of the reference:
+            // every pass tries one position with the (x3/+1, x4/+4) constants;
+            // lazy2 tries one further position per pass with (x4/+1, x4/+7).
+            let candidate = if self.lazy_depth == 0 {
+                candidate
+            } else {
+                candidate.map(|(off, len, hashed)| {
+                    let mut off = off;
+                    let mut len = len;
+                    let mut hashed = hashed;
+                    let mut best_pos = self.suffix_idx;
+                    let mut ip = self.suffix_idx;
+                    let data_len = self.window.last().unwrap().data.len();
+                    'lookahead: loop {
+                        // The same tail bound as the main scan: candidates and
+                        // registrations below MIN_MATCH_LEN would read past the slice.
+                        if ip + MIN_MATCH_LEN >= data_len {
+                            break 'lookahead;
+                        }
+                        ip += 1;
+                        let lits = ip - self.last_idx_in_sequence;
+                        let hb = |o: usize| ((o + 1) as u32).ilog2() as usize;
+                        let cur_hb = if hashed { hb(off) } else { 0 };
+                        if let Some((ro, rl)) = self.repeat_candidate_at(ip, lits) {
+                            let gain2: i64 = (rl * 3) as i64;
+                            let gain1: i64 = (len * 3) as i64 - cur_hb as i64 + 1;
+                            if rl >= 4 && gain2 > gain1 {
+                                off = ro;
+                                len = rl;
+                                hashed = false;
+                                best_pos = ip;
+                                continue 'lookahead;
+                            }
+                        }
+                        if let Some(ho) = self.hash_candidate_at(ip) {
+                            let (ho, hl) = ho;
+                            let gain2: i64 = (hl * 4) as i64 - hb(ho) as i64;
+                            let gain1: i64 = (len * 4) as i64 - cur_hb as i64 + 4;
+                            if hl >= 4 && gain2 > gain1 {
+                                off = ho;
+                                len = hl;
+                                hashed = true;
+                                best_pos = ip;
+                                continue 'lookahead;
+                            }
+                        }
+                        if self.lazy_depth >= 2 && ip + MIN_MATCH_LEN < data_len {
+                            ip += 1;
+                            let lits = ip - self.last_idx_in_sequence;
+                            let cur_hb = if hashed { hb(off) } else { 0 };
+                            if let Some((ro, rl)) = self.repeat_candidate_at(ip, lits) {
+                                let gain2: i64 = (rl * 4) as i64;
+                                let gain1: i64 = (len * 4) as i64 - cur_hb as i64 + 1;
+                                if rl >= 4 && gain2 > gain1 {
+                                    off = ro;
+                                    len = rl;
+                                    hashed = false;
+                                    best_pos = ip;
+                                    continue 'lookahead;
+                                }
+                            }
+                            if let Some(ho) = self.hash_candidate_at(ip) {
+                                let (ho, hl) = ho;
+                                let gain2: i64 = (hl * 4) as i64 - hb(ho) as i64;
+                                let gain1: i64 = (len * 4) as i64 - cur_hb as i64 + 7;
+                                if hl >= 4 && gain2 > gain1 {
+                                    off = ho;
+                                    len = hl;
+                                    hashed = true;
+                                    best_pos = ip;
+                                    continue 'lookahead;
+                                }
+                            }
+                        }
+                        break 'lookahead;
+                    }
+                    if best_pos > self.suffix_idx {
+                        // The bytes between the cursor and the adopted position become
+                        // literals; they still register as suffixes.
+                        let last_entry = self.window.last_mut().unwrap();
+                        while self.suffix_idx < best_pos {
+                            last_entry
+                                .suffixes
+                                .insert(&last_entry.data[self.suffix_idx..], self.suffix_idx);
+                            self.suffix_idx += 1;
+                        }
+                    }
+                    (off, len, hashed)
+                })
             };
 
             if let Some((offset, mut match_len, hashed)) = candidate {
@@ -356,17 +443,42 @@ impl MatchGenerator {
         }
     }
 
-    /// Longest match found through the suffix store.
-    fn hash_candidate(&self) -> Option<(usize, usize)> {
-        let last_idx = self.window.len() - 1;
-        let last = &self.window[last_idx];
-        let data_slice = &last.data[self.suffix_idx..];
+    /// The match to write at this cursor: repeat offsets are consulted before
+    /// the hash tables - a match through the history is a symbol or two cheaper,
+    /// so it only loses to a hashed match that is clearly longer. The third tuple
+    /// element records which won: the reference extends a hashed match backwards
+    /// into the literals, and does not extend a repeat match.
+    fn candidate_at(&self, pos: usize, literals_len: usize) -> Option<(usize, usize, bool)> {
+        let repeat_candidate = self.repeat_candidate_at(pos, literals_len);
+        let hashed_candidate = self.hash_candidate_at(pos);
+        match (repeat_candidate, hashed_candidate) {
+            (Some(repeat), Some(hashed)) if repeat.1 + REP_MATCH_SLACK >= hashed.1 => {
+                Some((repeat.0, repeat.1, false))
+            }
+            (Some(repeat), None) => Some((repeat.0, repeat.1, false)),
+            (Some(_), Some(hashed)) => Some((hashed.0, hashed.1, true)),
+            (None, Some(hashed)) => Some((hashed.0, hashed.1, true)),
+            (None, None) => None,
+        }
+    }
+
+    fn hash_candidate_at(&self, pos: usize) -> Option<(usize, usize)> {
+        let last = self.window.last().unwrap();
+        let data_slice = &last.data[pos..];
 
         let mut candidate: Option<(usize, usize)> = None;
         for (entry_idx, entry) in self.window.iter().enumerate() {
             if let Some(match_index) = entry.suffixes.get(data_slice) {
-                if let Some(evaluated) = self.evaluate(entry_idx, match_index) {
-                    candidate = Self::better(candidate, evaluated);
+                if let Some(evaluated) = self.evaluate_at(entry_idx, match_index, pos) {
+                    // The store keys on eight bytes; a returned position may be a
+                    // bucket collision whose suffix diverges earlier. The length
+                    // actually verified is the one from the comparison, not the
+                    // key length - a candidate that cannot state MIN_MATCH_LEN
+                    // verified bytes is no candidate at all. (The cursor cap used
+                    // to hide these collisions by truncating them below the bar.)
+                    if evaluated.1 >= MIN_MATCH_LEN {
+                        candidate = Self::better(candidate, evaluated);
+                    }
                 }
             }
         }
@@ -379,12 +491,12 @@ impl MatchGenerator {
     /// empty; with an empty run the reference shifts by one, and history[0] ends
     /// up with no code at all. Those are exactly the offsets considered here, so
     /// every match returned can actually be encoded cheaply.
-    fn repeat_candidate(&self, literals_len: usize) -> Option<(usize, usize)> {
+    fn repeat_candidate_at(&self, pos: usize, literals_len: usize) -> Option<(usize, usize)> {
         let mut candidate: Option<(usize, usize)> = None;
         for offset in crate::encoding::offset_history::repeat_offsets(self.rep, literals_len as u32)
         {
             let offset = offset as usize;
-            let match_len = self.count_match_back(offset);
+            let match_len = self.count_match_back_at(pos, offset);
             if match_len >= MIN_MATCH_LEN {
                 candidate = Self::better(candidate, (offset, match_len));
             }
@@ -404,7 +516,7 @@ impl MatchGenerator {
         let mut back = 0;
         while back < literals_len {
             let target = last.data[self.suffix_idx - 1 - back];
-            let Some(source) = self.source_byte(offset + 1 + back) else {
+            let Some(source) = self.source_byte_at(self.suffix_idx, offset + 1 + back) else {
                 break;
             };
             if target != source {
@@ -417,9 +529,9 @@ impl MatchGenerator {
 
     /// The byte `distance` before the cursor, which may live in an older window
     /// entry than the current one.
-    fn source_byte(&self, distance: usize) -> Option<u8> {
+    fn source_byte_at(&self, pos: usize, distance: usize) -> Option<u8> {
         self.window.iter().rev().find_map(|entry| {
-            let index = (entry.base_offset + self.suffix_idx) as isize - distance as isize;
+            let index = (entry.base_offset + pos) as isize - distance as isize;
             (index >= 0 && (index as usize) < entry.data.len()).then(|| entry.data[index as usize])
         })
     }
@@ -441,11 +553,16 @@ impl MatchGenerator {
     }
 
     /// Length of the match at `match_index` of `entry`, and the offset it implies.
-    fn evaluate(&self, entry_idx: usize, match_index: usize) -> Option<(usize, usize)> {
+    fn evaluate_at(
+        &self,
+        entry_idx: usize,
+        match_index: usize,
+        pos: usize,
+    ) -> Option<(usize, usize)> {
         let last_idx = self.window.len() - 1;
         let entry = &self.window[entry_idx];
         let last = &self.window[last_idx];
-        let data_slice = &last.data[self.suffix_idx..];
+        let data_slice = &last.data[pos..];
 
         // The match may run past the cursor into the data it is about to
         // reproduce: zstd copies overlapping matches byte by byte, so comparing
@@ -459,7 +576,14 @@ impl MatchGenerator {
         if match_len < MIN_MATCH_LEN {
             return None;
         }
-        Some((entry.base_offset + self.suffix_idx - match_index, match_len))
+        let offset = entry.base_offset + pos - match_index;
+        if offset == 0 {
+            // The store can hold the current position itself (suffixes are
+            // registered up to the end of an emitted match). A match against
+            // its own target describes nothing.
+            return None;
+        }
+        Some((offset, match_len))
     }
 
     /// Verify in debug builds that the chosen match really describes the data.
@@ -488,13 +612,13 @@ impl MatchGenerator {
     ///
     /// The result is bounded by the end of the current entry only: a repeat may
     /// be longer than its offset, the decoder reproduces the tail byte by byte.
-    fn count_match_back(&self, offset: usize) -> usize {
+    fn count_match_back_at(&self, pos: usize, offset: usize) -> usize {
         if offset == 0 {
             return 0;
         }
         let last_idx = self.window.len() - 1;
         let last = &self.window[last_idx];
-        let limit = last.data.len() - self.suffix_idx;
+        let limit = last.data.len() - pos;
         if limit < MIN_MATCH_LEN {
             return 0;
         }
@@ -504,18 +628,18 @@ impl MatchGenerator {
         // on incompressible data the uncapped overlap scan cost the matcher a
         // second pass over every position (random-016k: 6.6 -> 12.7 ms debug).
         for i in 0..offset.min(MIN_MATCH_LEN - 1) {
-            let target = last.data[self.suffix_idx + i];
-            let Some(source) = self.source_byte(offset - i) else {
+            let target = last.data[pos + i];
+            let Some(source) = self.source_byte_at(pos, offset - i) else {
                 return 0;
             };
             if target != source {
                 return 0;
             }
         }
-        let cursor = &last.data[self.suffix_idx..self.suffix_idx + limit];
+        let cursor = &last.data[pos..pos + limit];
 
         // The window entries are contiguous: an entry holding data at distance
-        // `base_offset + suffix_idx` from the cursor. Find the one that starts at
+        // `base_offset + pos` from the cursor. Find the one that starts at
         // the byte we are interested in.
         let start = self
             .window
@@ -523,7 +647,7 @@ impl MatchGenerator {
             .enumerate()
             .rev()
             .find_map(|(idx, entry)| {
-                let index = (entry.base_offset + self.suffix_idx) as isize - offset as isize;
+                let index = (entry.base_offset + pos) as isize - offset as isize;
                 (index >= 0 && (index as usize) < entry.data.len()).then_some((idx, index as usize))
             });
         let Some((mut entry_idx, mut index)) = start else {

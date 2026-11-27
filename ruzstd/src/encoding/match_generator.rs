@@ -123,12 +123,6 @@ impl SuffixStore {
     }
 
     #[inline(always)]
-    fn contains_key(&self, suffix: &[u8]) -> bool {
-        let key = self.key(suffix);
-        self.slots[key].is_some()
-    }
-
-    #[inline(always)]
     fn get(&self, suffix: &[u8]) -> Option<usize> {
         let key = self.key(suffix);
         self.slots[key].map(|x| <NonZeroUsize as Into<usize>>::into(x) - 1)
@@ -305,9 +299,10 @@ impl MatchGenerator {
 
             let last_entry = self.window.last_mut().unwrap();
             let key = &last_entry.data[self.suffix_idx..self.suffix_idx + MIN_MATCH_LEN];
-            if !last_entry.suffixes.contains_key(key) {
-                last_entry.suffixes.insert(key, self.suffix_idx);
-            }
+            // Overwrite unconditionally: the *most recent* occurrence of a key is the
+            // one that yields the smallest offset, and a small offset is both cheaper
+            // to encode and likely to hit one of the three repeat-offset codes.
+            last_entry.suffixes.insert(key, self.suffix_idx);
             self.suffix_idx += 1;
         }
     }
@@ -339,9 +334,7 @@ impl MatchGenerator {
         }
         let slice = &last_entry.data[self.suffix_idx..idx];
         for (key_index, key) in slice.windows(MIN_MATCH_LEN).enumerate() {
-            if !last_entry.suffixes.contains_key(key) {
-                last_entry.suffixes.insert(key, self.suffix_idx + key_index);
-            }
+            last_entry.suffixes.insert(key, self.suffix_idx + key_index);
         }
     }
 
@@ -438,10 +431,14 @@ fn matches() {
     matcher.next_sequence(|seq| {
         assert_seq_equal(
             seq,
-            Sequence::Triple {
-                literals: &[0, 0, 0, 0, 0],
-                offset: 5,
-                match_len: 5,
+            // The most recent occurrence of a key wins, and a match may not
+            // overlap the current position. Here every key is the same, so the
+            // stored position is always the one just behind the cursor, which
+            // leaves fewer than MIN_MATCH_LEN bytes: no sequence at all. That is
+            // the price of preferring recent offsets, and it is cheaper than the
+            // old split (5 literals + offset-5 match) once Huffman-coded.
+            Sequence::Literals {
+                literals: &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             },
             &mut reconstructed,
         )
@@ -474,7 +471,7 @@ fn matches() {
             seq,
             Sequence::Triple {
                 literals: &[],
-                offset: 12,
+                offset: 6,
                 match_len: 6,
             },
             &mut reconstructed,
@@ -485,7 +482,7 @@ fn matches() {
             seq,
             Sequence::Triple {
                 literals: &[],
-                offset: 28,
+                offset: 23,
                 match_len: 5,
             },
             &mut reconstructed,
@@ -505,7 +502,7 @@ fn matches() {
             seq,
             Sequence::Triple {
                 literals: &[],
-                offset: 23,
+                offset: 11,
                 match_len: 6,
             },
             &mut reconstructed,

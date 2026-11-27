@@ -499,11 +499,18 @@ fn compress_literals(
     writer.write_bits(0u32, size_bits);
     let index_before = writer.index();
     let mut encoder = huff0_encoder::HuffmanEncoder::new(encoder_table, writer);
-    if size_format == 0 {
+    let table_written = if size_format == 0 {
         encoder.encode(literals, new_table)
     } else {
         encoder.encode4x(literals, new_table)
     };
+    // The weight table may have no legal description at all (a degenerate FSE
+    // table, see `HuffmanEncoder::write_table`); such literals are stored raw.
+    if !table_written {
+        writer.reset_to(reset_idx);
+        raw_literals(literals, writer);
+        return None;
+    }
     let encoded_len = (writer.index() - index_before) / 8;
     writer.change_bits(size_index, encoded_len as u64, size_bits);
     let total_len = (writer.index() - reset_idx) / 8;

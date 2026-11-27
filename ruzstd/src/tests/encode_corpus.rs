@@ -315,6 +315,9 @@ fn test_encode_corpus_lazy_levels() {
     }
 
     if !failures.is_empty() {
-        panic!("lazy level round-trip failures: {failures:?}", failures = failures);
+        panic!(
+            "lazy level round-trip failures: {failures:?}",
+            failures = failures
+        );
     }
 }

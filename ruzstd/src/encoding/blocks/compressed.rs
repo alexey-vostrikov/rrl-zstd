@@ -53,26 +53,15 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
     } else {
         encode_seqnum(sequences.len(), &mut writer);
 
-        // Choose the tables
-        // TODO store previously used tables
-        let ll_mode = choose_table(
-            state.fse_tables.ll_previous.as_ref(),
-            &state.fse_tables.ll_default,
-            sequences.iter().map(|seq| encode_literal_length(seq.ll).0),
-            9,
-        );
-        let ml_mode = choose_table(
-            state.fse_tables.ml_previous.as_ref(),
-            &state.fse_tables.ml_default,
-            sequences.iter().map(|seq| encode_match_len(seq.ml).0),
-            9,
-        );
-        let of_mode = choose_table(
-            state.fse_tables.of_previous.as_ref(),
-            &state.fse_tables.of_default,
-            sequences.iter().map(|seq| encode_offset(seq.of).0),
-            8,
-        );
+        // The symbol codes are needed twice - to choose a table and to write the
+        // bit stream - so build them once instead of walking the sequences twice.
+        let ll_codes = codes(&sequences, |s| encode_literal_length(s.ll).0);
+        let ml_codes = codes(&sequences, |s| encode_match_len(s.ml).0);
+        let of_codes = codes(&sequences, |s| encode_offset(s.of).0);
+
+        let ll_mode = choose_table(state.fse_tables.ll_previous.as_ref(), &ll_codes, 9);
+        let ml_mode = choose_table(state.fse_tables.ml_previous.as_ref(), &ml_codes, 9);
+        let of_mode = choose_table(state.fse_tables.of_previous.as_ref(), &of_codes, 8);
 
         writer.write_bits(encode_fse_table_modes(&ll_mode, &ml_mode, &of_mode), 8);
 
@@ -82,10 +71,13 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
 
         encode_sequences(
             &sequences,
+            &ll_codes,
+            &ml_codes,
+            &of_codes,
+            &ll_mode,
+            &ml_mode,
+            &of_mode,
             &mut writer,
-            ll_mode.as_ref(),
-            ml_mode.as_ref(),
-            of_mode.as_ref(),
         );
 
         if let FseTableMode::Encoded(table) = ll_mode {
@@ -101,46 +93,60 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
     writer.flush();
 }
 
+fn codes(
+    sequences: &[crate::blocks::sequence_section::Sequence],
+    code: impl Fn(crate::blocks::sequence_section::Sequence) -> u8,
+) -> Vec<u8> {
+    sequences.iter().map(|s| code(*s)).collect()
+}
+
 #[derive(Clone)]
 #[allow(clippy::large_enum_variant)]
 enum FseTableMode<'a> {
-    Predefined(&'a FSETable),
-    Encoded(FSETable),
+    /// The table from an earlier block in this frame: no description is written.
     RepeateLast(&'a FSETable),
+    /// One symbol for the whole block: the table description is that single byte
+    /// and every symbol costs zero bits, so no state is written either.
+    Rle(u8),
+    Encoded(FSETable),
 }
 
 impl FseTableMode<'_> {
-    pub fn as_ref(&self) -> &FSETable {
+    /// The table to run the state machine over, or `None` when the stream is RLE
+    /// and has no state machine at all.
+    fn table(&self) -> Option<&FSETable> {
         match self {
-            Self::Predefined(t) => t,
-            Self::RepeateLast(t) => t,
-            Self::Encoded(t) => t,
+            Self::Rle(_) => None,
+            Self::RepeateLast(t) => Some(t),
+            Self::Encoded(t) => Some(t),
         }
     }
 }
 
-fn choose_table<'a>(
-    previous: Option<&'a FSETable>,
-    default_table: &'a FSETable,
-    data: impl Iterator<Item = u8>,
-    max_log: u8,
-) -> FseTableMode<'a> {
-    // TODO check if the new table is better than the predefined and previous table
-    let use_new_table = true;
-    let use_previous_table = false;
-    if use_previous_table {
-        FseTableMode::RepeateLast(previous.unwrap())
-    } else if use_new_table {
-        FseTableMode::Encoded(build_table_from_data(data, max_log, true))
-    } else {
-        FseTableMode::Predefined(default_table)
+fn choose_table<'a>(previous: Option<&'a FSETable>, codes: &[u8], max_log: u8) -> FseTableMode<'a> {
+    // A block whose symbols are all the same needs no table at all: one byte
+    // describes the symbol and the symbol stream costs nothing. This is the common
+    // case for our data - a list of ACEs repeats one match length and often one
+    // literal length - and it saves both the table and a few bits per sequence.
+    if let Some(&only) = codes.first() {
+        if codes.iter().all(|&code| code == only) {
+            return FseTableMode::Rle(only);
+        }
     }
+    // A table from an earlier block in the same frame costs nothing to repeat and
+    // is good enough as long as it knows every symbol of this block.
+    if let Some(previous) = previous {
+        if previous.can_encode(codes) {
+            return FseTableMode::RepeateLast(previous);
+        }
+    }
+    FseTableMode::Encoded(build_table_from_data(codes.iter().copied(), max_log, false))
 }
 
 fn encode_table(mode: &FseTableMode<'_>, writer: &mut BitWriter<&mut Vec<u8>>) {
     match mode {
-        FseTableMode::Predefined(_) => {}
         FseTableMode::RepeateLast(_) => {}
+        FseTableMode::Rle(symbol) => writer.write_bits(u32::from(*symbol), 8),
         FseTableMode::Encoded(table) => table.write_table(writer),
     }
 }
@@ -152,7 +158,7 @@ fn encode_fse_table_modes(
 ) -> u8 {
     fn mode_to_bits(mode: &FseTableMode<'_>) -> u8 {
         match mode {
-            FseTableMode::Predefined(_) => 0,
+            FseTableMode::Rle(_) => 1,
             FseTableMode::Encoded(_) => 2,
             FseTableMode::RepeateLast(_) => 3,
         }
@@ -160,20 +166,25 @@ fn encode_fse_table_modes(
     mode_to_bits(ll_mode) << 6 | mode_to_bits(of_mode) << 4 | mode_to_bits(ml_mode) << 2
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_sequences(
     sequences: &[crate::blocks::sequence_section::Sequence],
+    ll_codes: &[u8],
+    ml_codes: &[u8],
+    of_codes: &[u8],
+    ll_mode: &FseTableMode<'_>,
+    ml_mode: &FseTableMode<'_>,
+    of_mode: &FseTableMode<'_>,
     writer: &mut BitWriter<&mut Vec<u8>>,
-    ll_table: &FSETable,
-    ml_table: &FSETable,
-    of_table: &FSETable,
 ) {
-    let sequence = sequences[sequences.len() - 1];
-    let (ll_code, ll_add_bits, ll_num_bits) = encode_literal_length(sequence.ll);
-    let (of_code, of_add_bits, of_num_bits) = encode_offset(sequence.of);
-    let (ml_code, ml_add_bits, ml_num_bits) = encode_match_len(sequence.ml);
-    let mut ll_state: &State = ll_table.start_state(ll_code);
-    let mut ml_state: &State = ml_table.start_state(ml_code);
-    let mut of_state: &State = of_table.start_state(of_code);
+    let last = sequences.len() - 1;
+    let sequence = sequences[last];
+    let (_, ll_add_bits, ll_num_bits) = encode_literal_length(sequence.ll);
+    let (_, of_add_bits, of_num_bits) = encode_offset(sequence.of);
+    let (_, ml_add_bits, ml_num_bits) = encode_match_len(sequence.ml);
+    let mut ll_state = ll_mode.table().map(|t| *t.start_state(ll_codes[last]));
+    let mut ml_state = ml_mode.table().map(|t| *t.start_state(ml_codes[last]));
+    let mut of_state = of_mode.table().map(|t| *t.start_state(of_codes[last]));
 
     writer.write_bits(ll_add_bits, ll_num_bits);
     writer.write_bits(ml_add_bits, ml_num_bits);
@@ -181,39 +192,24 @@ fn encode_sequences(
 
     // encode backwards so the decoder reads the first sequence first
     if sequences.len() > 1 {
-        for sequence in (0..=sequences.len() - 2).rev() {
-            let sequence = sequences[sequence];
-            let (ll_code, ll_add_bits, ll_num_bits) = encode_literal_length(sequence.ll);
-            let (of_code, of_add_bits, of_num_bits) = encode_offset(sequence.of);
-            let (ml_code, ml_add_bits, ml_num_bits) = encode_match_len(sequence.ml);
+        for idx in (0..last).rev() {
+            let sequence = sequences[idx];
+            let (_, ll_add_bits, ll_num_bits) = encode_literal_length(sequence.ll);
+            let (_, of_add_bits, of_num_bits) = encode_offset(sequence.of);
+            let (_, ml_add_bits, ml_num_bits) = encode_match_len(sequence.ml);
 
-            {
-                let next = of_table.next_state(of_code, of_state.index);
-                let diff = of_state.index - next.baseline;
-                writer.write_bits(diff as u64, next.num_bits as usize);
-                of_state = next;
-            }
-            {
-                let next = ml_table.next_state(ml_code, ml_state.index);
-                let diff = ml_state.index - next.baseline;
-                writer.write_bits(diff as u64, next.num_bits as usize);
-                ml_state = next;
-            }
-            {
-                let next = ll_table.next_state(ll_code, ll_state.index);
-                let diff = ll_state.index - next.baseline;
-                writer.write_bits(diff as u64, next.num_bits as usize);
-                ll_state = next;
-            }
+            write_transition(of_mode, of_codes[idx], &mut of_state, writer);
+            write_transition(ml_mode, ml_codes[idx], &mut ml_state, writer);
+            write_transition(ll_mode, ll_codes[idx], &mut ll_state, writer);
 
             writer.write_bits(ll_add_bits, ll_num_bits);
             writer.write_bits(ml_add_bits, ml_num_bits);
             writer.write_bits(of_add_bits, of_num_bits);
         }
     }
-    writer.write_bits(ml_state.index as u64, ml_table.table_size.ilog2() as usize);
-    writer.write_bits(of_state.index as u64, of_table.table_size.ilog2() as usize);
-    writer.write_bits(ll_state.index as u64, ll_table.table_size.ilog2() as usize);
+    write_state(ml_mode, ml_state, writer);
+    write_state(of_mode, of_state, writer);
+    write_state(ll_mode, ll_state, writer);
 
     let bits_to_fill = writer.misaligned();
     if bits_to_fill == 0 {
@@ -221,6 +217,38 @@ fn encode_sequences(
     } else {
         writer.write_bits(1u32, bits_to_fill);
     }
+}
+
+/// Writes the bits that move the decoder from `state` to the state for `code`.
+/// An RLE stream has no state and spends no bits here.
+fn write_transition(
+    mode: &FseTableMode<'_>,
+    code: u8,
+    state: &mut Option<State>,
+    writer: &mut BitWriter<&mut Vec<u8>>,
+) {
+    let (Some(table), Some(current)) = (mode.table(), state.as_mut()) else {
+        return;
+    };
+    let next = *table.next_state(code, current.index);
+    writer.write_bits(
+        (current.index - next.baseline) as u64,
+        next.num_bits as usize,
+    );
+    *current = next;
+}
+
+/// Writes the state the decoder starts from, which is the state we ended at
+/// because the stream is read backwards.
+fn write_state(
+    mode: &FseTableMode<'_>,
+    state: Option<State>,
+    writer: &mut BitWriter<&mut Vec<u8>>,
+) {
+    let (Some(table), Some(state)) = (mode.table(), state) else {
+        return;
+    };
+    writer.write_bits(state.index as u64, table.table_size.ilog2() as usize);
 }
 
 fn encode_seqnum(seqnum: usize, writer: &mut BitWriter<impl AsMut<Vec<u8>>>) {
@@ -376,5 +404,45 @@ fn compress_literals(
         Some(new_encoder_table)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod table_choice {
+    use super::{choose_table, FseTableMode};
+    use crate::fse::fse_encoder::build_table_from_data;
+
+    /// A stream of one repeated symbol needs no table at all.
+    #[test]
+    fn one_symbol_chooses_rle() {
+        let codes = [7u8; 500];
+        match choose_table(None, &codes, 9) {
+            FseTableMode::Rle(symbol) => assert_eq!(symbol, 7),
+            _ => panic!("expected an RLE table for a single-symbol stream"),
+        }
+    }
+
+    /// A table that already knows every symbol of the block is repeated instead of
+    /// written again, which is what makes multi-block frames cheaper.
+    #[test]
+    fn known_symbols_repeat_the_previous_table() {
+        let previous = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 9, false);
+        let codes = [1u8, 2, 3, 1, 2, 3];
+        assert!(matches!(
+            choose_table(Some(&previous), &codes, 9),
+            FseTableMode::RepeateLast(_)
+        ));
+    }
+
+    /// Repeating a table that never saw a symbol in this block would look up an
+    /// empty state list, so a fresh table is built instead.
+    #[test]
+    fn unseen_symbol_builds_a_new_table() {
+        let previous = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 9, false);
+        let codes = [1u8, 2, 9];
+        assert!(matches!(
+            choose_table(Some(&previous), &codes, 9),
+            FseTableMode::Encoded(_)
+        ));
     }
 }

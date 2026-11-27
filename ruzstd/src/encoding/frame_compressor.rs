@@ -12,7 +12,7 @@ use super::{
     block_header::BlockHeader, frame_header::FrameHeader, levels::*,
     match_generator::MatchGeneratorDriver, CompressionLevel, Matcher,
 };
-use crate::fse::fse_encoder::FSETable;
+use crate::fse::fse_encoder::{build_table_from_probabilities, FSETable};
 
 use crate::io::{Read, Write};
 
@@ -48,14 +48,26 @@ pub(crate) struct FseTables {
     pub(crate) ll_previous: Option<FSETable>,
     pub(crate) ml_previous: Option<FSETable>,
     pub(crate) of_previous: Option<FSETable>,
+    /// The `Predefined` distributions from RFC 8878, built once per frame. They cost
+    /// no description bytes, and the selection only reaches for them on blocks small
+    /// enough that a custom description cannot pay for itself.
+    pub(crate) ll_default: FSETable,
+    pub(crate) ml_default: FSETable,
+    pub(crate) of_default: FSETable,
 }
 
 impl FseTables {
     pub fn new() -> Self {
+        use super::blocks::compressed::{
+            LL_DEFAULT, LL_DEFAULT_LOG, ML_DEFAULT, ML_DEFAULT_LOG, OF_DEFAULT, OF_DEFAULT_LOG,
+        };
         Self {
             ll_previous: None,
             ml_previous: None,
             of_previous: None,
+            ll_default: build_table_from_probabilities(&LL_DEFAULT, LL_DEFAULT_LOG),
+            ml_default: build_table_from_probabilities(&ML_DEFAULT, ML_DEFAULT_LOG),
+            of_default: build_table_from_probabilities(&OF_DEFAULT, OF_DEFAULT_LOG),
         }
     }
 }

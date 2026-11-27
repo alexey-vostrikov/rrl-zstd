@@ -58,9 +58,33 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
         let ml_codes = codes(&sequences, |s| encode_match_len(s.ml).0);
         let of_codes = codes(&sequences, |s| encode_offset(s.of).0);
 
-        let ll_mode = choose_table(state.fse_tables.ll_previous.as_ref(), &ll_codes, 9);
-        let ml_mode = choose_table(state.fse_tables.ml_previous.as_ref(), &ml_codes, 9);
-        let of_mode = choose_table(state.fse_tables.of_previous.as_ref(), &of_codes, 8);
+        let ll_mode = choose_table(
+            state.fse_tables.ll_previous.as_ref(),
+            Some(&state.fse_tables.ll_default),
+            LL_DEFAULT_LOG,
+            &ll_codes,
+            9,
+        );
+        let ml_mode = choose_table(
+            state.fse_tables.ml_previous.as_ref(),
+            Some(&state.fse_tables.ml_default),
+            ML_DEFAULT_LOG,
+            &ml_codes,
+            9,
+        );
+        // The default offset table stops at code 28; a block with a larger code
+        // cannot be expressed by it at all.
+        let of_default = of_codes
+            .iter()
+            .all(|&code| code as usize <= 28)
+            .then_some(&state.fse_tables.of_default);
+        let of_mode = choose_table(
+            state.fse_tables.of_previous.as_ref(),
+            of_default,
+            OF_DEFAULT_LOG,
+            &of_codes,
+            8,
+        );
 
         writer.write_bits(encode_fse_table_modes(&ll_mode, &ml_mode, &of_mode), 8);
 
@@ -79,14 +103,29 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             &mut writer,
         );
 
-        if let FseTableMode::Encoded(table) = ll_mode {
-            state.fse_tables.ll_previous = Some(table)
+        // A later `Repeat` may only refer to a table this block emitted itself: the
+        // reference cancels its repeat mode on `Predefined` and `Rle`, and a decoder
+        // that tracks the same way must see the same state.
+        match ll_mode {
+            FseTableMode::Encoded(table) => state.fse_tables.ll_previous = Some(table),
+            FseTableMode::Predefined(_) | FseTableMode::Rle(_) => {
+                state.fse_tables.ll_previous = None
+            }
+            FseTableMode::RepeateLast(_) => {}
         }
-        if let FseTableMode::Encoded(table) = ml_mode {
-            state.fse_tables.ml_previous = Some(table)
+        match ml_mode {
+            FseTableMode::Encoded(table) => state.fse_tables.ml_previous = Some(table),
+            FseTableMode::Predefined(_) | FseTableMode::Rle(_) => {
+                state.fse_tables.ml_previous = None
+            }
+            FseTableMode::RepeateLast(_) => {}
         }
-        if let FseTableMode::Encoded(table) = of_mode {
-            state.fse_tables.of_previous = Some(table)
+        match of_mode {
+            FseTableMode::Encoded(table) => state.fse_tables.of_previous = Some(table),
+            FseTableMode::Predefined(_) | FseTableMode::Rle(_) => {
+                state.fse_tables.of_previous = None
+            }
+            FseTableMode::RepeateLast(_) => {}
         }
     }
     writer.flush();
@@ -102,6 +141,8 @@ fn codes(
 #[derive(Clone)]
 #[allow(clippy::large_enum_variant)]
 enum FseTableMode<'a> {
+    /// The default distribution from RFC 8878: no description bytes at all.
+    Predefined(&'a FSETable),
     /// The table from an earlier block in this frame: no description is written.
     RepeateLast(&'a FSETable),
     /// One symbol for the whole block: the table description is that single byte
@@ -110,41 +151,99 @@ enum FseTableMode<'a> {
     Encoded(FSETable),
 }
 
+/// The default distributions from RFC 8878, in the same form the reference keeps
+/// them: a normalized count per code, `-1` marking the low-probability states.
+///
+/// A block with a few dozen sequences pays 13-24 bytes for the descriptions of
+/// three custom tables; these cost nothing and are what the reference picks for
+/// exactly those blocks. The distributions are designed for text, so they are only
+/// a candidate for small blocks - the selection below is the reference's.
+pub(crate) const LL_DEFAULT: [i32; 36] = [
+    4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+    -1, -1, -1, -1,
+];
+pub(crate) const LL_DEFAULT_LOG: u8 = 6;
+pub(crate) const ML_DEFAULT: [i32; 53] = [
+    1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1,
+];
+pub(crate) const ML_DEFAULT_LOG: u8 = 6;
+/// `DefaultMaxOff`: the default offset table cannot express a code above 28.
+pub(crate) const OF_DEFAULT: [i32; 29] = [
+    1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
+];
+pub(crate) const OF_DEFAULT_LOG: u8 = 5;
+
 impl FseTableMode<'_> {
     /// The table to run the state machine over, or `None` when the stream is RLE
     /// and has no state machine at all.
     fn table(&self) -> Option<&FSETable> {
         match self {
             Self::Rle(_) => None,
-            Self::RepeateLast(t) => Some(t),
+            Self::RepeateLast(t) | Self::Predefined(t) => Some(t),
             Self::Encoded(t) => Some(t),
         }
     }
 }
 
-fn choose_table<'a>(previous: Option<&'a FSETable>, codes: &[u8], max_log: u8) -> FseTableMode<'a> {
-    // A block whose symbols are all the same needs no table at all: one byte
-    // describes the symbol and the symbol stream costs nothing. This is the common
-    // case for our data - a list of ACEs repeats one match length and often one
-    // literal length - and it saves both the table and a few bits per sequence.
-    if let Some(&only) = codes.first() {
-        if codes.iter().all(|&code| code == only) {
-            return FseTableMode::Rle(only);
+/// Port of the reference's `ZSTD_selectEncodingType` for the fast strategy, which is
+/// the strategy this encoder implements.
+///
+/// The reference does not measure here: it has a small, cheap rule. A block with a
+/// handful of sequences cannot pay for a table description, so it uses the default
+/// distribution; a block with many sequences cannot pay for the default distribution
+/// (it is designed for text, not for codes with a single dominant value), so it
+/// builds its own. `previous` is the table of the last block that emitted one - the
+/// caller clears it after `Predefined`/`Rle`, which is what the format requires for
+/// a later `Repeat` to be meaningful.
+fn choose_table<'a>(
+    previous: Option<&'a FSETable>,
+    default: Option<&'a FSETable>,
+    default_log: u8,
+    codes: &[u8],
+    max_log: u8,
+) -> FseTableMode<'a> {
+    let nb_seq = codes.len();
+    let mut counts = [0u32; 256];
+    let mut most_frequent = 0u32;
+    for &code in codes {
+        let seen = {
+            counts[code as usize] += 1;
+            counts[code as usize]
+        };
+        most_frequent = most_frequent.max(seen);
+    }
+
+    // One symbol for the whole block. RLE costs one byte and no bits; the default
+    // table costs 5-6 bits per symbol, which wins only for one or two sequences.
+    if most_frequent as usize == nb_seq {
+        return match (default, nb_seq <= 2) {
+            (Some(default), true) => FseTableMode::Predefined(default),
+            _ => FseTableMode::Rle(codes[0]),
+        };
+    }
+
+    if let Some(default) = default {
+        // Repeat before anything else: a repeated table costs no description and
+        // keeps the distribution of the block that produced it.
+        if let Some(previous) = previous {
+            if previous.can_encode(codes) && nb_seq < 1000 {
+                return FseTableMode::RepeateLast(previous);
+            }
+        }
+        // `dynamicFse_nbSeq_min` for the fast strategy: (1 << defaultLog) * (10 - 1) / 8.
+        let dynamic_min = ((1usize << default_log) * 9) >> 3;
+        if nb_seq < dynamic_min || (most_frequent as usize) < (nb_seq >> (default_log - 1)) {
+            return FseTableMode::Predefined(default);
         }
     }
-    // A table from an earlier block in the same frame costs nothing to repeat and
-    // is good enough as long as it knows every symbol of this block.
-    if let Some(previous) = previous {
-        if previous.can_encode(codes) {
-            return FseTableMode::RepeateLast(previous);
-        }
-    }
+
     FseTableMode::Encoded(build_table_from_data(codes.iter().copied(), max_log, false))
 }
 
 fn encode_table(mode: &FseTableMode<'_>, writer: &mut BitWriter<&mut Vec<u8>>) {
     match mode {
-        FseTableMode::RepeateLast(_) => {}
+        FseTableMode::RepeateLast(_) | FseTableMode::Predefined(_) => {}
         FseTableMode::Rle(symbol) => writer.write_bits(u32::from(*symbol), 8),
         FseTableMode::Encoded(table) => table.write_table(writer),
     }
@@ -157,6 +256,7 @@ fn encode_fse_table_modes(
 ) -> u8 {
     fn mode_to_bits(mode: &FseTableMode<'_>) -> u8 {
         match mode {
+            FseTableMode::Predefined(_) => 0,
             FseTableMode::Rle(_) => 1,
             FseTableMode::Encoded(_) => 2,
             FseTableMode::RepeateLast(_) => 3,
@@ -424,15 +524,39 @@ fn compress_literals(
 mod table_choice {
     use super::{choose_table, FseTableMode};
     use crate::fse::fse_encoder::build_table_from_data;
+    use alloc::vec::Vec;
 
     /// A stream of one repeated symbol needs no table at all.
     #[test]
     fn one_symbol_chooses_rle() {
         let codes = [7u8; 500];
-        match choose_table(None, &codes, 9) {
+        match choose_table(None, None, 6, &codes, 9) {
             FseTableMode::Rle(symbol) => assert_eq!(symbol, 7),
             _ => panic!("expected an RLE table for a single-symbol stream"),
         }
+    }
+
+    /// A block with a handful of sequences cannot pay for a description, so the
+    /// default distribution is used - the reference's rule for the fast strategy.
+    #[test]
+    fn few_sequences_choose_the_default_table() {
+        let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
+        let codes = [1u8, 2, 3, 1, 2, 3, 1, 2];
+        assert!(matches!(
+            choose_table(None, Some(&default), 6, &codes, 9),
+            FseTableMode::Predefined(_)
+        ));
+    }
+
+    /// A block big enough to amortise a description builds its own table.
+    #[test]
+    fn many_sequences_build_a_table() {
+        let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
+        let codes: Vec<u8> = (0..300).map(|i| (i % 5) as u8).collect();
+        assert!(matches!(
+            choose_table(None, Some(&default), 6, &codes, 9),
+            FseTableMode::Encoded(_)
+        ));
     }
 
     /// A table that already knows every symbol of the block is repeated instead of
@@ -440,9 +564,10 @@ mod table_choice {
     #[test]
     fn known_symbols_repeat_the_previous_table() {
         let previous = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 9, false);
+        let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
         let codes = [1u8, 2, 3, 1, 2, 3];
         assert!(matches!(
-            choose_table(Some(&previous), &codes, 9),
+            choose_table(Some(&previous), Some(&default), 6, &codes, 9),
             FseTableMode::RepeateLast(_)
         ));
     }
@@ -452,9 +577,10 @@ mod table_choice {
     #[test]
     fn unseen_symbol_builds_a_new_table() {
         let previous = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 9, false);
-        let codes = [1u8, 2, 9];
+        let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
+        let codes: Vec<u8> = (0..300).map(|i| [1u8, 2, 9][i % 3]).collect();
         assert!(matches!(
-            choose_table(Some(&previous), &codes, 9),
+            choose_table(Some(&previous), Some(&default), 6, &codes, 9),
             FseTableMode::Encoded(_)
         ));
     }

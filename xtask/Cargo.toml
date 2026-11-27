@@ -1,0 +1,11 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The only dependency is the workspace crate under test; nothing from crates.io. A benchmark
+# that needs a tree of external crates is a benchmark that breaks for reasons unrelated to
+# what it measures.
+[dependencies]
+ruzstd = { path = "../ruzstd", default-features = false, features = ["std"] }

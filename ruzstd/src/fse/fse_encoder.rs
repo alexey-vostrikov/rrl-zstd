@@ -135,6 +135,16 @@ impl FSETable {
         states.get(idx, self.table_size)
     }
 
+    /// Whether every symbol in `codes` has a non-zero probability in this table.
+    ///
+    /// Reusing a table for a block that contains a symbol it never saw would look
+    /// up an empty state list and panic, so this is checked before repeating.
+    pub(crate) fn can_encode(&self, codes: &[u8]) -> bool {
+        codes
+            .iter()
+            .all(|&code| self.states[code as usize].probability != 0)
+    }
+
     pub(crate) fn start_state(&self, symbol: u8) -> &State {
         let states = &self.states[symbol as usize];
         &states.states[0]
@@ -205,7 +215,7 @@ impl SymbolStates {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct State {
     /// How many bits the range of this state needs to be encoded as
     pub(crate) num_bits: u8,
@@ -416,30 +426,4 @@ fn next_position(mut p: usize, table_size: usize) -> usize {
     p += (table_size >> 1) + (table_size >> 3) + 3;
     p &= table_size - 1;
     p
-}
-
-const ML_DIST: &[i32] = &[
-    1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1,
-];
-
-const LL_DIST: &[i32] = &[
-    4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
-    -1, -1, -1, -1,
-];
-
-const OF_DIST: &[i32] = &[
-    1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
-];
-
-pub(crate) fn default_ml_table() -> FSETable {
-    build_table_from_probabilities(ML_DIST, 6)
-}
-
-pub(crate) fn default_ll_table() -> FSETable {
-    build_table_from_probabilities(LL_DIST, 6)
-}
-
-pub(crate) fn default_of_table() -> FSETable {
-    build_table_from_probabilities(OF_DIST, 5)
 }

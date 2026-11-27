@@ -77,10 +77,21 @@ fn gen_corpus(dir: &Path) {
     let random_1k = rng.bytes(1 << 10);
     let random_16k = rng.bytes(16 << 10);
 
+    // A perfectly periodic input. Every match has the same literal length, match
+    // length and offset code, which is the only way to reach the RLE table mode -
+    // on real descriptors the codes are merely *nearly* constant.
+    let mut periodic_16k = Vec::new();
+    while periodic_16k.len() < 16 << 10 {
+        periodic_16k.push(0xAA);
+        periodic_16k.extend(0u8..40);
+    }
+    periodic_16k.truncate(16 << 10);
+
     let mut total = 0usize;
     for (name, data) in items.iter().map(|(n, d)| (*n, d.clone())).chain([
         ("random-001k.bin", random_1k),
         ("random-016k.bin", random_16k),
+        ("periodic-016k.bin", periodic_16k),
     ]) {
         let path = dir.join(name);
         fs::write(&path, &data).expect("cannot write corpus file");

@@ -54,9 +54,15 @@ production scripts.
 |---|---|
 | `random-001k.bin` | incompressible input at a realistic small size |
 | `random-016k.bin` | the same at 16 KiB |
+| `periodic-016k.bin` | one 41-byte period repeated: every sequence has the same literal length, match length and offset code |
 
-These exist to catch the missing "store the block raw when compression loses" path. A codec
-that cannot be beaten by noise is a codec that never compares its output with its input.
+The random files exist to catch the missing "store the block raw when compression loses" path. A
+codec that cannot be beaten by noise is a codec that never compares its output with its input.
+
+`periodic-016k.bin` exists for the opposite reason: it is the only input where the RLE table mode
+is reachable. A real descriptor makes the codes merely *nearly* constant - 1809 of 1823 match
+lengths agree - so the RLE branch would be dead code without this file, and dead code in a
+bitstream writer fails only when someone finally reaches it.
 
 ## Reading the table
 

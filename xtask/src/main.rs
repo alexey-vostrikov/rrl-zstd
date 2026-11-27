@@ -154,15 +154,20 @@ fn compare(dir: &Path, level: i32) {
         let raw = fs::read(path).expect("cannot read corpus file");
         let reference = c_size(&raw, level);
 
+        // The harness level maps onto ours the way the API documents it:
+        // 1 -> Fastest (the fast strategy), 3 -> Default (lazy), 8 -> Better (lazy2).
+        let our_level = match level {
+            ..=2 => ruzstd::encoding::CompressionLevel::Fastest,
+            3..=5 => ruzstd::encoding::CompressionLevel::Default,
+            _ => ruzstd::encoding::CompressionLevel::Better,
+        };
+
         // Timed with the same allocation shape the caller will use: a fresh Vec each time.
         let mut elapsed_us = u128::MAX;
         let mut ours = Vec::new();
         for _ in 0..5 {
             let start = Instant::now();
-            ours = ruzstd::encoding::compress_to_vec(
-                raw.as_slice(),
-                ruzstd::encoding::CompressionLevel::Fastest,
-            );
+            ours = ruzstd::encoding::compress_to_vec(raw.as_slice(), our_level);
             elapsed_us = elapsed_us.min(start.elapsed().as_micros());
         }
 

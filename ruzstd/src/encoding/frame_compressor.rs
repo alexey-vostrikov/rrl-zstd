@@ -211,11 +211,14 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                     header.serialize(output);
                     output.extend_from_slice(&uncompressed_data);
                 }
-                CompressionLevel::Fastest => {
+                // The three compressed levels share the block pipeline; they
+                // differ in how far the matcher looks ahead, set per level in
+                // `Matcher::reset`.
+                CompressionLevel::Fastest
+                | CompressionLevel::Default
+                | CompressionLevel::Better
+                | CompressionLevel::Best => {
                     compress_fastest(&mut self.state, last_block, uncompressed_data, output)
-                }
-                _ => {
-                    unimplemented!();
                 }
             }
             drain.write_all(output).unwrap();

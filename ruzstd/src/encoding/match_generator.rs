@@ -14,6 +14,8 @@ use super::Sequence;
 
 const MIN_MATCH_LEN: usize = 5;
 
+const MAX_MATCH_LEN: usize = 131074;
+
 /// How many bytes shorter than the best hashed match a repeat-offset match may
 /// be and still win.
 ///
@@ -190,6 +192,9 @@ pub(crate) struct MatchGenerator {
     suffix_idx: usize,
     /// Gets updated when a new sequence is returned to point right behind that sequence
     last_idx_in_sequence: usize,
+    /// The rest of a match longer than [`MAX_MATCH_LEN`]: (offset, remaining).
+    /// Emitted as zero-literal sequences before any new match is searched.
+    pending_long: Option<(usize, usize)>,
     /// The three most recent match offsets, maintained exactly as the sequence
     /// writer maintains them, so that the matches chosen here can be written as
     /// repeat codes. See [`crate::encoding::offset_history`].
@@ -207,6 +212,7 @@ impl MatchGenerator {
             concat_window: Vec::new(),
             suffix_idx: 0,
             last_idx_in_sequence: 0,
+            pending_long: None,
             rep: crate::encoding::offset_history::INITIAL_REP_OFFSETS,
         }
     }
@@ -217,6 +223,7 @@ impl MatchGenerator {
         self.concat_window.clear();
         self.suffix_idx = 0;
         self.last_idx_in_sequence = 0;
+        self.pending_long = None;
         self.rep = crate::encoding::offset_history::INITIAL_REP_OFFSETS;
         self.window.drain(..).for_each(|entry| {
             reuse_space(entry.data, entry.suffixes);
@@ -229,6 +236,26 @@ impl MatchGenerator {
     /// * If no more matches can be found and no more bytes are left this returns false
     fn next_sequence(&mut self, mut handle_sequence: impl for<'a> FnMut(Sequence<'a>)) -> bool {
         loop {
+            // The tail of a long copy. A zero-literal sequence with the same offset
+            // is how the reference splits matches past the length code's reach.
+            if let Some((offset, remaining)) = self.pending_long.take() {
+                let chunk = remaining.min(MAX_MATCH_LEN);
+                #[cfg(debug_assertions)]
+                self.debug_check_match(offset, chunk);
+                self.suffix_idx += chunk;
+                self.last_idx_in_sequence = self.suffix_idx;
+                crate::encoding::offset_history::code_offset(&mut self.rep, offset as u32, 0);
+                if chunk < remaining {
+                    self.pending_long = Some((offset, remaining - chunk));
+                }
+                handle_sequence(Sequence::Triple {
+                    literals: &[],
+                    offset,
+                    match_len: chunk,
+                });
+                return true;
+            }
+
             let last_entry = self.window.last().unwrap();
             let data_slice = &last_entry.data;
 
@@ -280,7 +307,7 @@ impl MatchGenerator {
 
             if let Some((offset, mut match_len, hashed)) = candidate {
                 if hashed {
-                    let back = self.extend_backwards(offset, match_len, literals_len);
+                    let back = self.extend_backwards(offset, literals_len);
                     if back > 0 {
                         // The absorbed bytes were going to be literals; the match
                         // now starts `back` earlier and ends at the same place.
@@ -290,26 +317,31 @@ impl MatchGenerator {
                 }
                 #[cfg(debug_assertions)]
                 self.debug_check_match(offset, match_len);
-                // For each index in the match we found we do not need to look for another match
-                // But we still want them registered in the suffix store
+                // Register the whole match body, including the part past the
+                // chunk we emit now: the continuation sequences refer to the same
+                // periodic data.
                 self.add_suffixes_till(self.suffix_idx + match_len);
 
                 // All literals that were not included between this match and the last are now included here
                 let last_entry = self.window.last().unwrap();
                 let literals = &last_entry.data[self.last_idx_in_sequence..self.suffix_idx];
 
+                let chunk = match_len.min(MAX_MATCH_LEN);
                 // Update the indexes, all indexes upto and including the current index have been included in a sequence now
-                self.suffix_idx += match_len;
+                self.suffix_idx += chunk;
                 self.last_idx_in_sequence = self.suffix_idx;
                 crate::encoding::offset_history::code_offset(
                     &mut self.rep,
                     offset as u32,
                     literals.len() as u32,
                 );
+                if chunk < match_len {
+                    self.pending_long = Some((offset, match_len - chunk));
+                }
                 handle_sequence(Sequence::Triple {
                     literals,
                     offset,
-                    match_len,
+                    match_len: chunk,
                 });
 
                 return true;
@@ -365,12 +397,12 @@ impl MatchGenerator {
     ///
     /// Each absorbed byte is a literal that no longer has to be coded, and the
     /// offset does not change, so the sequence is strictly cheaper unless it would
-    /// break the invariant that a match never runs past its own offset. Only a
-    /// hashed match gets this: the reference applies it on that path only.
-    fn extend_backwards(&self, offset: usize, match_len: usize, literals_len: usize) -> usize {
+    /// reach the start of the window. Only a hashed match gets this: the
+    /// reference applies it on that path only.
+    fn extend_backwards(&self, offset: usize, literals_len: usize) -> usize {
         let last = self.window.last().unwrap();
         let mut back = 0;
-        while back < literals_len && match_len + back < offset {
+        while back < literals_len {
             let target = last.data[self.suffix_idx - 1 - back];
             let Some(source) = self.source_byte(offset + 1 + back) else {
                 break;
@@ -415,13 +447,13 @@ impl MatchGenerator {
         let last = &self.window[last_idx];
         let data_slice = &last.data[self.suffix_idx..];
 
-        // Into the current entry the match may not run past the cursor, otherwise
-        // it would describe a copy overlapping the data it produces.
-        let match_slice = if entry_idx == last_idx {
-            &entry.data[match_index..self.suffix_idx]
-        } else {
-            &entry.data[match_index..]
-        };
+        // The match may run past the cursor into the data it is about to
+        // reproduce: zstd copies overlapping matches byte by byte, so comparing
+        // the buffer against itself at `offset` distance states exactly the
+        // periodicity the decoder re-creates. This is what lets one sequence
+        // cover a long run instead of one match per period.
+        let _ = last_idx;
+        let match_slice = &entry.data[match_index..];
 
         let match_len = Self::common_prefix_len(match_slice, data_slice);
         if match_len < MIN_MATCH_LEN {
@@ -454,17 +486,31 @@ impl MatchGenerator {
 
     /// Number of bytes that match when starting `offset` bytes before the cursor.
     ///
-    /// The result never exceeds `offset`: like the hashed candidates, a match may
-    /// not overlap the bytes it will be copied to.
+    /// The result is bounded by the end of the current entry only: a repeat may
+    /// be longer than its offset, the decoder reproduces the tail byte by byte.
     fn count_match_back(&self, offset: usize) -> usize {
         if offset == 0 {
             return 0;
         }
         let last_idx = self.window.len() - 1;
         let last = &self.window[last_idx];
-        let limit = offset.min(last.data.len() - self.suffix_idx);
+        let limit = last.data.len() - self.suffix_idx;
         if limit < MIN_MATCH_LEN {
             return 0;
+        }
+        // The reference checks four bytes before it counts anything
+        // (`MEM_read32(repMatch) == MEM_read32(ip2)` in the rep path). Without a
+        // pre-check of its own this function scanned far more than it matched:
+        // on incompressible data the uncapped overlap scan cost the matcher a
+        // second pass over every position (random-016k: 6.6 -> 12.7 ms debug).
+        for i in 0..offset.min(MIN_MATCH_LEN - 1) {
+            let target = last.data[self.suffix_idx + i];
+            let Some(source) = self.source_byte(offset - i) else {
+                return 0;
+            };
+            if target != source {
+                return 0;
+            }
         }
         let cursor = &last.data[self.suffix_idx..self.suffix_idx + limit];
 
@@ -538,6 +584,8 @@ impl MatchGenerator {
         self.add_suffixes_till(len);
         self.suffix_idx = len;
         self.last_idx_in_sequence = len;
+        // The space is going to be stored raw; nothing may be pending into it.
+        self.pending_long = None;
     }
 
     /// Add a new window entry. Will panic if the last window entry hasn't been processed properly.
@@ -608,9 +656,13 @@ fn matches() {
                 match_len,
             } => {
                 reconstructed.extend_from_slice(literals);
-                let start = reconstructed.len() - offset;
-                let end = start + match_len;
-                reconstructed.extend_from_within(start..end);
+                // Byte by byte, like the decoder's `repeat_in_chunks`: a long
+                // copy may reach past the bytes that exist before the match,
+                // which is what reproducing the run means.
+                for _ in 0..match_len {
+                    let b = reconstructed[reconstructed.len() - offset];
+                    reconstructed.push(b);
+                }
             }
         }
     };
@@ -625,14 +677,16 @@ fn matches() {
     matcher.next_sequence(|seq| {
         assert_seq_equal(
             seq,
-            // The most recent occurrence of a key wins, and a match may not
-            // overlap the current position. Here every key is the same, so the
-            // stored position is always the one just behind the cursor, which
-            // leaves fewer than MIN_MATCH_LEN bytes: no sequence at all. That is
-            // the price of preferring recent offsets, and it is cheaper than the
-            // old split (5 literals + offset-5 match) once Huffman-coded.
-            Sequence::Literals {
-                literals: &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            // The most recent occurrence of a key wins, and a match may be
+            // longer than its offset: the decoder re-creates the run byte by
+            // byte, which is exactly a run of one repeated byte. Before long
+            // copies were allowed this encoded as pure literals (the mutation
+            // note in the skill), but one literal plus a nine-byte match at
+            // offset 1 is two symbols of description for the whole run.
+            Sequence::Triple {
+                literals: &[0],
+                offset: 1,
+                match_len: 9,
             },
             &mut reconstructed,
         )
@@ -654,19 +708,10 @@ fn matches() {
             seq,
             Sequence::Triple {
                 literals: &[1, 2, 3, 4, 5, 6],
+                // Two periods at once: a copy may be longer than its offset, and
+                // the decoder re-creates bytes 6..12 from the run it is producing.
                 offset: 6,
-                match_len: 6,
-            },
-            &mut reconstructed,
-        )
-    });
-    matcher.next_sequence(|seq| {
-        assert_seq_equal(
-            seq,
-            Sequence::Triple {
-                literals: &[],
-                offset: 6,
-                match_len: 6,
+                match_len: 12,
             },
             &mut reconstructed,
         )

@@ -36,14 +36,13 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
     // literals section
 
     let mut writer = BitWriter::from(output);
-    if literals_vec.len() > 1024 {
-        if let Some(table) =
-            compress_literals(&literals_vec, state.last_huff_table.as_ref(), &mut writer)
-        {
-            state.last_huff_table.replace(table);
-        }
-    } else {
-        raw_literals(&literals_vec, &mut writer);
+    // Always try Huffman and keep whichever is smaller: `compress_literals` rolls
+    // back to raw literals when the table does not pay for itself, so a length
+    // threshold on top of that only loses the cases where it would have paid.
+    if let Some(table) =
+        compress_literals(&literals_vec, state.last_huff_table.as_ref(), &mut writer)
+    {
+        state.last_huff_table.replace(table);
     }
 
     // sequences section

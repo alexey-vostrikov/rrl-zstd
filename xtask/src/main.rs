@@ -1,10 +1,11 @@
 //! Corpus generation and the comparison harness against the C implementation.
 //!
-//! Two commands:
+//! Two commands plus a debugging aid:
 //!
 //! ```text
 //! cargo run -p xtask -- gen-corpus [--dir corpus]
 //! cargo run -p xtask -- compare    [--dir corpus] [--level N]
+//! cargo run -p xtask -- blob FILE  # our frame on stdout, byte-identical to what compare measures
 //! ```
 //!
 //! `gen-corpus` is deterministic: the same seed produces the same bytes, so a size that moves
@@ -35,14 +36,32 @@ fn main() {
     match cmd {
         "gen-corpus" => gen_corpus(&dir),
         "compare" => compare(&dir, level),
+        "blob" => blob(&args),
         other => {
-            eprintln!("usage: xtask <gen-corpus|compare> [--dir DIR] [--level N]");
+            eprintln!("usage: xtask <gen-corpus|compare|blob> [--dir DIR] [--level N]");
             if !other.is_empty() {
                 eprintln!("unknown command: {other}");
             }
             std::process::exit(2);
         }
     }
+}
+
+/// Write our frame for one file to stdout, byte-identical to what `compare` measures.
+/// The byte-level budget diff against the C reference starts from this blob.
+fn blob(args: &[String]) {
+    let path = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with('-'))
+        .cloned()
+        .unwrap_or_else(|| panic!("blob FILE"));
+    let raw = fs::read(&path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
+    let ours = ruzstd::encoding::compress_to_vec(
+        raw.as_slice(),
+        ruzstd::encoding::CompressionLevel::Fastest,
+    );
+    std::io::stdout().write_all(&ours).unwrap();
 }
 
 fn flag(args: &[String], name: &str) -> Option<String> {
@@ -195,8 +214,12 @@ fn require_zstd() {
 }
 
 fn c_size(raw: &[u8], level: i32) -> usize {
+    // `--no-checksum` puts both sides on the same basis: our frame is built without the
+    // `hash` feature and stores no checksum, and the xattr consumer does not want to pay
+    // 4 bytes per blob for integrity the filesystem already provides. Comparing a checksummed
+    // reference against an unchecksummed frame inflates every small-file gap by 4.
     let mut child = Command::new("zstd")
-        .args([&format!("-{level}"), "-q", "--stdout", "-"])
+        .args([&format!("-{level}"), "-q", "--no-check", "--stdout", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

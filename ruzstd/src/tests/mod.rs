@@ -1445,3 +1445,123 @@ fn decode_buffer_repeats_overlapping_matches() {
         "смещение за пределы буфера обязано быть ошибкой"
     );
 }
+
+/// The block decoder's state machine and its two size guards, driven directly.
+///
+/// Nothing in the crate drives `BlockDecoder` on its own: the frame decoder goes through it,
+/// and the corpus only ever presents well-formed headers. So the guards that reject a
+/// truncated RLE byte, a reserved block type, an oversized block, and a body read before its
+/// header had never run.
+#[test]
+fn block_decoder_header_guards_and_state_machine() {
+    use crate::decoding::block_decoder::new as new_block_decoder;
+    use crate::decoding::errors::BlockHeaderReadError;
+    use crate::decoding::scratch::DecoderScratch;
+    use alloc::vec::Vec;
+
+    // Reserved block type (bits 1..2 == 11) is rejected at the header, not decoded.
+    let mut decoder = new_block_decoder();
+    let err = decoder.read_block_header(&[0b0000_0111u8, 0, 0][..]);
+    assert!(
+        matches!(err, Err(BlockHeaderReadError::FoundReservedBlock)),
+        "зарезервированный тип блока обязан отвергаться"
+    );
+
+    // The size field is 21 bits: five in the first byte above the type, then two whole bytes.
+    // 131 073 = 0x20001, one over Block_Maximum_Size (131 072), is what the guard exists for.
+    let mut decoder = new_block_decoder();
+    let oversized = [0b0000_1101u8, 0x00, 0x10];
+    let err = decoder.read_block_header(&oversized[..]);
+    assert!(
+        err.is_err(),
+        "размер блока больше предела обязан быть ошибкой заголовка"
+    );
+
+    // Two-body disorder: a body decoded before any header must say so rather than decode
+    // garbage. The decoder starts in `ReadyToDecodeNextHeader`.
+    let mut decoder = new_block_decoder();
+    let mut workspace = DecoderScratch::new(1 << 17);
+    let header = crate::blocks::block::BlockHeader {
+        last_block: true,
+        block_type: crate::blocks::block::BlockType::Raw,
+        decompressed_size: 4,
+        content_size: 4,
+    };
+    let mut empty: &[u8] = &[];
+    let err = decoder.decode_block_content(&header, &mut workspace, &mut empty);
+    // The variant matters, not just "an error": decoding a body first would otherwise read the
+    // empty source and report a read error, which looks like the same failure from a distance
+    // and hides a state machine that no longer checks its state.
+    assert!(
+        matches!(
+            err,
+            Err(crate::decoding::errors::DecodeBlockContentError::ExpectedHeaderOfPreviousBlock)
+        ),
+        "тело без заголовка обязано быть ExpectedHeaderOfPreviousBlock"
+    );
+
+    // A well-formed raw block: header, then body, then the buffer holds the bytes.
+    let mut decoder = new_block_decoder();
+    let mut workspace = DecoderScratch::new(1 << 17);
+    // last_block = 1, type = raw (00), size 5 in the 21-bit field: (5 & 0x1F) << 3 | 1.
+    let (header, consumed) = decoder
+        .read_block_header(&[0b0010_1001u8, 0, 0][..])
+        .expect("корректный заголовок raw-блока");
+    assert_eq!(3, consumed, "заголовок блока всегда 3 байта");
+    assert!(header.last_block, "бит last обязан быть прочитан");
+    assert_eq!(5, header.decompressed_size);
+
+    let mut body: &[u8] = b"hello";
+    decoder
+        .decode_block_content(&header, &mut workspace, &mut body)
+        .expect("raw-блок читается");
+    assert_eq!(5, workspace.buffer.len());
+    assert_eq!(b"hello", &workspace.buffer.drain()[..]);
+
+    // RLE block: one byte of source fills `decompressed_size` output bytes, and the decoder
+    // reports exactly one source byte consumed. A source without that byte is an error, which
+    // is the truncated-frame signature.
+    let mut decoder = new_block_decoder();
+    let mut workspace = DecoderScratch::new(1 << 17);
+    // last_block = 1, type = RLE (01), size 7: (7 << 3) | 1 | (1 << 1).
+    let (header, _) = decoder
+        .read_block_header(&[0b0011_1011u8, 0, 0][..])
+        .expect("заголовок rle-блока");
+    assert_eq!(7, header.decompressed_size);
+    let mut body: &[u8] = &[0x7E];
+    let used = decoder
+        .decode_block_content(&header, &mut workspace, &mut body)
+        .expect("rle-блок читается");
+    assert_eq!(1, used, "rle-блок тратит ровно один байт источника");
+    assert_eq!(7, workspace.buffer.len());
+    assert_eq!(alloc::vec![0x7Eu8; 7], workspace.buffer.drain());
+
+    let mut decoder = new_block_decoder();
+    let mut workspace = DecoderScratch::new(1 << 17);
+    let (header, _) = decoder
+        .read_block_header(&[0b0011_1011u8, 0, 0][..])
+        .expect("заголовок rle-блока");
+    let mut empty: &[u8] = &[];
+    assert!(
+        decoder
+            .decode_block_content(&header, &mut workspace, &mut empty)
+            .is_err(),
+        "rle-блок без байта источника обязан быть ошибкой"
+    );
+
+    // A truncated compressed block: its stated payload is not there, which must surface as
+    // MalformedSectionHeader rather than a panic or a short read.
+    let mut decoder = new_block_decoder();
+    let mut workspace = DecoderScratch::new(1 << 17);
+    // last_block = 1, type = compressed (10), size 8: (8 << 3) | 1 | (2 << 1).
+    let (header, _) = decoder
+        .read_block_header(&[0b0100_0101u8, 0, 0][..])
+        .expect("заголовок сжатого блока");
+    let mut body: &[u8] = &[0xFF, 0xFF];
+    let err = decoder.decode_block_content(&header, &mut workspace, &mut body);
+    assert!(
+        err.is_err(),
+        "сжатый блок короче заявленного обязан быть ошибкой"
+    );
+    let _: Vec<u8> = Vec::new();
+}

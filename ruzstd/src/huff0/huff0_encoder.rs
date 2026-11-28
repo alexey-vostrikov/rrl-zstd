@@ -432,6 +432,14 @@ impl HuffmanTable {
         // probability - a stream neither the reference decoder nor ours can
         // terminate.
         let mut nodes = alloc::vec![Node::default(); 2 * 256 + 2];
+        // `build_tree` walks the symbols from the top down until it finds a non-zero count, so an
+        // all-zero histogram drives it off the front of the array and panics with an index of
+        // `usize::MAX`. There is no tree for that input; say so here instead of leaving the
+        // caller to read an out-of-bounds message.
+        assert!(
+            counts.iter().any(|&count| count != 0),
+            "build_from_counts needs at least one non-zero count: an empty histogram has no tree"
+        );
         let max_symbol_value = counts.len() - 1;
         sort_symbols(&mut nodes, counts);
         let non_null_rank = build_tree(&mut nodes, max_symbol_value as u32);

@@ -1740,3 +1740,152 @@ fn matches() {
 
     assert_eq!(reconstructed, original_data);
 }
+
+#[test]
+fn short_eq_agrees_with_bytewise_over_every_length() {
+    // The dispatch covers the lengths the matcher actually asks about: 0 is the empty
+    // range, 1..=4 are single words, 5..=8 mix a word and a tail, and everything longer
+    // goes to the word-at-a-time prefix count. Each arm is a different expression, so a
+    // typo in one of them passes every test that only ever compares four bytes.
+    for len in 0..=16usize {
+        let a: Vec<u8> = (0..len).map(|i| i as u8 * 7 + 3).collect();
+
+        assert!(
+            MatchGenerator::short_eq(&a, &a),
+            "равные срезы длины {} обязаны совпасть",
+            len
+        );
+
+        // Differ in each position in turn, including the last one: a comparison that only
+        // looks at the first word would still pass the earlier positions.
+        for pos in 0..len {
+            let mut b = a.clone();
+            b[pos] ^= 0x40;
+            assert!(
+                !MatchGenerator::short_eq(&a, &b),
+                "различие в байте {} длины {} не замечено",
+                pos,
+                len
+            );
+        }
+    }
+}
+
+#[test]
+fn mismatch_chunks_agrees_with_bytewise() {
+    // Kept for reference and used by the tests only, but it is the slower implementation
+    // the fast one has to agree with; a divergence here would make the fast path
+    // unverifiable.
+    fn bytewise(xs: &[u8], ys: &[u8]) -> usize {
+        xs.iter().zip(ys).take_while(|(x, y)| x == y).count()
+    }
+
+    for len in 0..=40usize {
+        let a: Vec<u8> = (0..len).map(|i| (i * 13 + 5) as u8).collect();
+        assert_eq!(
+            bytewise(&a, &a),
+            MatchGenerator::mismatch_chunks::<4>(&a, &a),
+            "N=4, равные, длины {}",
+            len
+        );
+        assert_eq!(
+            bytewise(&a, &a),
+            MatchGenerator::mismatch_chunks::<8>(&a, &a),
+            "N=8, равные, длины {}",
+            len
+        );
+        assert_eq!(
+            bytewise(&a, &a),
+            MatchGenerator::common_prefix_len(&a, &a),
+            "words, равные, длины {}",
+            len
+        );
+
+        for pos in 0..len {
+            let mut b = a.clone();
+            b[pos] ^= 0xFF;
+            assert_eq!(
+                bytewise(&a, &b),
+                MatchGenerator::mismatch_chunks::<4>(&a, &b),
+                "N=4, различие в {pos}, длины {len}"
+            );
+            assert_eq!(
+                bytewise(&a, &b),
+                MatchGenerator::mismatch_chunks::<8>(&a, &b),
+                "N=8, различие в {pos}, длины {len}"
+            );
+            assert_eq!(
+                bytewise(&a, &b),
+                MatchGenerator::common_prefix_len(&a, &b),
+                "words, различие в {pos}, длины {len}"
+            );
+        }
+    }
+
+    // Different lengths: the prefix count is bounded by the shorter slice, and a slice of a
+    // different length is exactly what the window boundary produces.
+    let long: Vec<u8> = (0..32u8).collect();
+    let short: Vec<u8> = (0..17u8).collect();
+    assert_eq!(17, MatchGenerator::common_prefix_len(&long, &short));
+    assert_eq!(17, MatchGenerator::common_prefix_len(&short, &long));
+}
+
+/// A match longer than the length code can express is split into a first sequence and a
+/// `pending_long` remainder. Nothing in the corpus is long enough: the longest run there is
+/// a few kilobytes, and this needs more than 131 074 bytes in one match.
+///
+/// The remainder path has its own state (`pending_long` holds the offset and how much is
+/// left), its own re-encoding of the offset history, and its own loop exit in
+/// `next_sequence`. Getting it wrong does not corrupt this test's frame only - it desynchronises
+/// the rep history for everything after it.
+#[test]
+fn a_match_longer_than_the_length_code_is_split_and_round_trips() {
+    // One literal, then a run at offset 1 that no length code can express in one go.
+    let len = 300_000usize;
+    let data = alloc::vec![0xABu8; len];
+
+    let mut matcher = MatchGenerator::new(1 << 20);
+    matcher.add_data(data.clone(), SuffixStore::with_capacity(len), |_, _| {});
+
+    let mut reconstructed: Vec<u8> = Vec::new();
+    let mut triples = 0usize;
+    let mut total_match = 0usize;
+    while matcher.next_sequence(|seq| match seq {
+        Sequence::Literals { literals } => reconstructed.extend_from_slice(literals),
+        Sequence::Triple {
+            literals,
+            offset,
+            match_len,
+        } => {
+            triples += 1;
+            total_match += match_len;
+            assert!(
+                match_len <= 131_074,
+                "длина матча {} больше предела кода длины",
+                match_len
+            );
+            reconstructed.extend_from_slice(literals);
+            for _ in 0..match_len {
+                let b = reconstructed[reconstructed.len() - offset];
+                reconstructed.push(b);
+            }
+        }
+    }) {}
+
+    assert_eq!(data.len(), reconstructed.len(), "длина восстановления");
+    assert_eq!(
+        data, reconstructed,
+        "восстановление не совпало с исходником"
+    );
+    assert!(
+        triples >= 3,
+        "матч в {} байт обязан распасться минимум на три последовательности, получено {}",
+        len,
+        triples
+    );
+    assert_eq!(
+        len - 1,
+        total_match,
+        "все байты кроме первого должны уйти в матчи, а не раздуть литералы"
+    );
+}

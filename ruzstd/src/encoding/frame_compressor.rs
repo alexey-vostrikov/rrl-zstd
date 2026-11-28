@@ -651,7 +651,7 @@ mod tests {
         assert!(compressor.set_source(data).is_none());
         assert_eq!(
             Some(data),
-            compressor.source().map(|s| *s),
+            compressor.source().copied(),
             "source() обязан вернуть заданный источник"
         );
         assert!(compressor.source_mut().is_some());

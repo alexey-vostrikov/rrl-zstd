@@ -226,53 +226,52 @@ fn require_zstd() {
 /// the frames differ in the descriptor byte and invites the wrong explanation for it.
 const REFERENCE_WINDOW_LOG: u32 = 17;
 
-fn c_size(raw: &[u8], level: i32) -> usize {
-    // `--no-checksum` puts both sides on the same basis: our frame is built without the
-    // `hash` feature and stores no checksum, and the xattr consumer does not want to pay
-    // 4 bytes per blob for integrity the filesystem already provides. Comparing a checksummed
-    // reference against an unchecksummed frame inflates every small-file gap by 4.
+/// Run `zstd` with `input` on its stdin and return (succeeded, stdout).
+///
+/// The input is written from a separate thread: `zstd` starts producing output before
+/// it has consumed the whole input, and the two pipes (64 KiB each on Linux) deadlock
+/// if the payload does not fit into them - the parent blocks writing, the child blocks
+/// writing its result. That never showed on the corpus, where every frame is a couple
+/// of kilobytes, but a multi-megabyte file hangs `compare` forever.
+fn run_zstd(args: &[&str], input: &[u8]) -> (bool, Vec<u8>) {
     let mut child = Command::new("zstd")
-        .args([
-            &format!("-{level}"),
-            "-q",
-            "--no-check",
-            &format!("--zstd=wlog={REFERENCE_WINDOW_LOG}"),
-            "--stdout",
-            "-",
-        ])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .expect("cannot start zstd");
-    child
-        .stdin
-        .take()
-        .expect("no stdin")
-        .write_all(raw)
-        .expect("cannot write to zstd");
+    let mut stdin = child.stdin.take().expect("no stdin");
+    let payload = input.to_vec();
+    let writer = std::thread::spawn(move || {
+        // A broken pipe here means zstd exited early; the status below reports it.
+        let _ = stdin.write_all(&payload);
+    });
     let out = child.wait_with_output().expect("zstd did not finish");
-    out.stdout.len()
+    let _ = writer.join();
+    (out.status.success(), out.stdout)
+}
+
+fn c_size(raw: &[u8], level: i32) -> usize {
+    // `--no-check` puts both sides on the same basis: our frame is built without the
+    // `hash` feature and stores no checksum, and the xattr consumer does not want to pay
+    // 4 bytes per blob for integrity the filesystem already provides. Comparing a
+    // checksummed reference against an unchecksummed frame inflates every small-file
+    // gap by 4.
+    let level_arg = format!("-{level}");
+    let window_arg = format!("--zstd=wlog={REFERENCE_WINDOW_LOG}");
+    let (ok, stdout) = run_zstd(
+        &[&level_arg, "-q", "--no-check", &window_arg, "--stdout", "-"],
+        raw,
+    );
+    assert!(ok, "reference zstd failed on a corpus file");
+    assert!(!stdout.is_empty(), "reference zstd produced no output");
+    stdout.len()
 }
 
 fn decodes_with_c(ours: &[u8], raw: &[u8]) -> bool {
-    let mut child = Command::new("zstd")
-        .args(["-d", "-q", "--stdout", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("cannot start zstd");
-    child
-        .stdin
-        .take()
-        .expect("no stdin")
-        .write_all(ours)
-        .expect("cannot write to zstd");
-    match child.wait_with_output() {
-        Ok(out) => out.status.success() && out.stdout == raw,
-        Err(_) => false,
-    }
+    let (ok, stdout) = run_zstd(&["-d", "-q", "--stdout", "-"], ours);
+    ok && stdout == raw
 }
 
 /// A secedit security template. Real templates run to several kilobytes of privilege and

@@ -1889,3 +1889,249 @@ fn a_match_longer_than_the_length_code_is_split_and_round_trips() {
         "все байты кроме первого должны уйти в матчи, а не раздуть литералы"
     );
 }
+
+#[cfg(test)]
+mod window_and_store {
+    use super::{FastWindow, SuffixStore, MIN_MATCH_LEN, SLICE_SIZE};
+
+    /// Every field `FastWindow::new` sets, read back before the window has seen any data.
+    ///
+    /// The table is `1 << hlog` entries and `hlog` is 14 at level 1, so an off-by-one in the shift
+    /// halves or doubles the allocation. `dropped` and `cur_len` start at zero and `sized` starts
+    /// false; a window that believes it has already been sized picks the wrong key length for the
+    /// first block, and one with a non-zero `cur_len` returns history as if it were the block.
+    #[test]
+    fn a_fresh_fast_window_starts_empty_and_sized_for_level_one() {
+        let window = 2 * SLICE_SIZE;
+        let fresh = FastWindow::new(window, MIN_MATCH_LEN);
+
+        assert_eq!(14, fresh.hlog, "уровень 1 держит hashLog 14");
+        assert_eq!(
+            (1u32 << 14) as usize,
+            fresh.table.len(),
+            "таблица обязана быть 1 << hlog"
+        );
+        assert_eq!(0, fresh.dropped, "сдвиг начинается с нуля");
+        assert_eq!(0, fresh.cur_len, "блока ещё нет");
+        assert!(!fresh.sized, "окно ещё не видело данных");
+        assert_eq!(window, fresh.window, "окно запоминает свой размер");
+        assert_eq!(MIN_MATCH_LEN, fresh.mls, "ключ равен переданному mls");
+        assert_eq!(MIN_MATCH_LEN, fresh.min_emit);
+        assert_eq!(2, fresh.step_size, "уровень 1 шагает по два байта");
+        assert!(fresh.buf.is_empty());
+    }
+
+    /// The window keeps at most one block of history beyond what the block needs, and `dropped`
+    /// tracks how far the buffer has moved.
+    ///
+    /// `append` trims lazily: it holds a block more than the window needs. The absolute position
+    /// `dropped` is what makes trimming possible at all - table entries store absolute positions
+    /// and are rebased by subtracting it - so a wrong `dropped` silently points matches at the
+    /// wrong bytes instead of failing.
+    #[test]
+    fn appending_blocks_trims_history_and_keeps_absolute_positions() {
+        let window = 2 * SLICE_SIZE;
+        let mut w = FastWindow::new(window, MIN_MATCH_LEN);
+
+        // First block sets the key length from the block size: a full block is "large".
+        let block: alloc::vec::Vec<u8> = (0..SLICE_SIZE).map(|i| (i % 251) as u8).collect();
+        w.append(&block, window);
+        assert!(w.sized, "первый блок обязан пометить окно как размеченное");
+        assert_eq!(7, w.mls, "полный блок — это large, mls 7");
+        assert_eq!(SLICE_SIZE, w.buf.len(), "один блок без истории");
+        assert_eq!(0, w.dropped);
+
+        // Absolute position of the first byte is `dropped`; the buffer holds exactly the bytes
+        // from there on.
+        assert_eq!(
+            block[0], w.buf[0],
+            "buf[0] — это байт по абсолютной позиции dropped"
+        );
+        assert_eq!(block[7], w.buf[7]);
+
+        // A second block: still no trimming, because the buffer is at most window + block.
+        w.append(&block, window);
+        assert_eq!(2 * SLICE_SIZE, w.buf.len());
+        assert_eq!(0, w.dropped, "обрезать пока нечего");
+
+        // A third block overflows `window + block`, and the trim leaves exactly `window` bytes of
+        // history plus the block just appended.
+        w.append(&block, window);
+        assert_eq!(3 * SLICE_SIZE, w.buf.len());
+        assert_eq!(0, w.dropped, "при ровно window + block обрезки нет");
+
+        w.append(&block, window);
+        assert!(
+            w.buf.len() <= window + SLICE_SIZE,
+            "буфер не должен превышать окно плюс блок, получено {}",
+            w.buf.len()
+        );
+        // After the trim the buffer holds exactly the window: everything appended beyond it was
+        // dropped, and `dropped` is the absolute position of `buf[0]`.
+        assert_eq!(window, w.buf.len(), "после обрезки в буфере ровно окно");
+        assert_eq!(
+            4 * SLICE_SIZE - w.buf.len(),
+            w.dropped,
+            "сдвиг равен числу выброшенных байт"
+        );
+        assert_eq!(0, w.dropped % SLICE_SIZE, "выбрасываются целые блоки");
+
+        // And the invariant that makes absolute positions usable: byte `p` is `buf[p - dropped]`.
+        let absolute = w.dropped + 5;
+        assert_eq!(block[5], w.buf[absolute - w.dropped]);
+    }
+
+    /// `current` is the block being compressed, not the whole buffer.
+    #[test]
+    fn current_is_the_block_and_not_the_history() {
+        let mut w = FastWindow::new(2 * SLICE_SIZE, MIN_MATCH_LEN);
+        let history: alloc::vec::Vec<u8> = alloc::vec![b'H'; SLICE_SIZE];
+        let block: alloc::vec::Vec<u8> = alloc::vec![b'B'; 1000];
+
+        w.append(&history, 2 * SLICE_SIZE);
+        w.cur_len = 1000;
+        w.append(&block, 2 * SLICE_SIZE);
+        // `append` does not set `cur_len`; the caller does, and this test pins what `current`
+        // does with it.
+        w.cur_len = 1000;
+
+        assert_eq!(1000, w.current().len(), "current — ровно длина блока");
+        assert!(
+            w.current().iter().all(|&b| b == b'B'),
+            "current не должен содержать историю"
+        );
+    }
+
+    /// The store encodes `position + 1` so that zero means empty, and decodes by subtracting one.
+    ///
+    /// Twelve mutations survived here: the `+ 1` and `- 1` on both `slots` and `chain`, the `0`
+    /// test in `previous`, and the fills in `reset_slots`. A store that encodes position `p` as
+    /// `p` cannot distinguish position zero from an empty slot, and the search then treats the
+    /// first byte of the block as a match candidate without checking it.
+    #[test]
+    fn the_suffix_store_round_trips_positions_and_zero_means_empty() {
+        let mut store = SuffixStore::with_capacity(1024);
+        let key_bytes = [1u8, 2, 3, 4, 5, 6, 7, 8];
+
+        // Nothing inserted: every bucket is empty.
+        let key = store.short_key(&key_bytes);
+        assert_eq!(None, store.get_key(key), "пустой бакет не даёт позиции");
+        assert_eq!(None, store.previous(0), "пустая цепочка не даёт позиции");
+
+        // Position zero must survive the round trip - it is the case the offset encoding exists
+        // for.
+        store.insert(&key_bytes, 0, false);
+        assert_eq!(
+            Some(0),
+            store.get_key(key),
+            "позиция ноль обязана читаться как ноль, а не как пусто"
+        );
+
+        // A chained insert links the older position behind the newer one.
+        store.insert(&key_bytes, 7, true);
+        assert_eq!(Some(7), store.get_key(key), "в бакете лежит свежая позиция");
+        assert_eq!(
+            Some(0),
+            store.previous(7),
+            "цепочка ведёт к прежней позиции"
+        );
+        assert_eq!(None, store.previous(0), "цепочка обрывается нулём");
+
+        // Resetting keeps the allocation but forgets every entry, which is what a reused store
+        // needs between blocks.
+        store.reset_slots();
+        assert_eq!(None, store.get_key(key), "после сброса бакет пуст");
+        assert_eq!(None, store.previous(7), "после сброса цепочка пуста");
+        assert_eq!(1024, store.slots.len(), "сброс не трогает размер");
+        assert_eq!(1024, store.chain.len());
+
+        // `with_capacity` sizes both arrays alike and derives the log from the capacity.
+        let sized = SuffixStore::with_capacity(1 << 12);
+        assert_eq!(1 << 12, sized.slots.len());
+        assert_eq!(1 << 12, sized.chain.len());
+        assert_eq!(12, sized.len_log, "лог выводится из ёмкости");
+        assert!(
+            sized.slots.iter().all(|&s| s == 0),
+            "новая таблица обязана быть нулевой"
+        );
+    }
+
+    /// The key hashes the first five bytes, so a shorter suffix has to be zero-padded rather than
+    /// read past the block, and the same five bytes must always give the same key.
+    ///
+    /// The byte loop takes `8 * i` as the shift: turning it into a division or dropping the
+    /// multiplication by eight changes the key for the last few positions of every block only,
+    /// which is why the corpus never noticed.
+    #[test]
+    fn the_short_key_zero_pads_and_matches_the_full_load() {
+        let store = SuffixStore::with_capacity(1024);
+
+        // Eight bytes present: the fast path reads them as one word.
+        let full = [10u8, 20, 30, 40, 50, 60, 70, 80];
+        // The same first five bytes, but only five of them: the slow path builds the word by
+        // shifting each byte into place.
+        let short = &full[..MIN_MATCH_LEN];
+
+        assert_eq!(
+            store.short_key(&full[..]),
+            store.short_key(short),
+            "ключ считается по первым пяти байтам, остальные не участвуют"
+        );
+
+        // Padding means a five-byte suffix and a five-byte suffix followed by zeros agree, while
+        // changing any of the five changes the key.
+        let mut padded = [0u8; 8];
+        padded[..5].copy_from_slice(short);
+        assert_eq!(store.short_key(&full), store.short_key(&padded));
+
+        for position in 0..MIN_MATCH_LEN {
+            let mut changed = full;
+            changed[position] = changed[position].wrapping_add(1);
+            assert_ne!(
+                store.short_key(&full),
+                store.short_key(&changed),
+                "изменение байта {} обязано менять ключ",
+                position
+            );
+        }
+
+        // Keys stay inside the table: an index past `slots.len()` would panic on the first insert.
+        for byte in [0u8, 1, 0x7f, 0xff] {
+            let suffix = [byte; 8];
+            assert!(
+                store.short_key(&suffix) < store.slots.len(),
+                "ключ обязан попадать в таблицу"
+            );
+        }
+    }
+
+    /// The driver derives its window from the block count and rebuilds the generator when it
+    /// changes.
+    ///
+    /// `set_window_blocks` multiplies the block count by `slice_size`; a division there gives a
+    /// window of zero for every count above one, and the comparison then either rebuilds on every
+    /// call or never rebuilds at all.
+    #[test]
+    fn the_driver_window_follows_the_block_count() {
+        use super::MatchGeneratorDriver;
+        use crate::encoding::Matcher;
+
+        let slice = SLICE_SIZE;
+        let mut driver = MatchGeneratorDriver::new(slice, 2);
+        assert_eq!(2 * slice as u64, driver.window_size(), "окно — два блока");
+
+        // The same count is a no-op: the generator is kept, not rebuilt.
+        driver.set_window_blocks(2);
+        assert_eq!(2 * slice as u64, driver.window_size());
+
+        for blocks in 1..=4usize {
+            driver.set_window_blocks(blocks);
+            assert_eq!(
+                (blocks * slice) as u64,
+                driver.window_size(),
+                "окно обязано быть {} блоков",
+                blocks
+            );
+        }
+    }
+}

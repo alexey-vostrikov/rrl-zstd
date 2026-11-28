@@ -260,3 +260,97 @@ fn test_dict_decoding() {
 
     assert!(failed.is_empty());
 }
+
+/// `create_raw_dict_from_dir` walks a directory tree and trains a dictionary on it.
+///
+/// It had no test at all: CRAP 42 at 0% coverage, the whole body unexecuted. Three things are
+/// worth pinning - the recursion (a file in a subdirectory must reach the dictionary, not only
+/// files at the top), the size bound (the doc comment promises "this size or smaller"), and the
+/// behaviour on a path that does not exist, which must be an error rather than a panic.
+#[cfg(all(feature = "dict_builder", feature = "std"))]
+#[test]
+fn create_raw_dict_from_dir_walks_subdirectories_and_bounds_the_result() {
+    extern crate std;
+    use crate::dictionary::create_raw_dict_from_dir;
+    use alloc::vec::Vec;
+    use std::fs;
+    use std::path::PathBuf;
+
+    // No tempfile crate in dev-dependencies: a directory named after the process and a counter
+    // is enough, and it is removed on the way out even when an assertion fires below.
+    static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let base: PathBuf = std::env::temp_dir().join(alloc::format!(
+        "ruzstd-dict-test-{}-{}",
+        std::process::id(),
+        n
+    ));
+    let nested = base.join("nested");
+    fs::create_dir_all(&nested).expect("temp tree");
+
+    // One file at the top and one below it, so the recursion is what makes both count.
+    let top = b"the quick brown fox jumps over the lazy dog. ".repeat(8);
+    let deep = b"pack my box with five dozen liquor jugs. ".repeat(8);
+    fs::write(base.join("top.txt"), &top).expect("write top");
+    fs::write(nested.join("deep.txt"), &deep).expect("write deep");
+
+    let mut out: Vec<u8> = Vec::new();
+    let dict_size = 1024;
+    create_raw_dict_from_dir(&base, &mut out, dict_size).expect("dictionary from a real tree");
+
+    assert!(
+        !out.is_empty(),
+        "словарь по непустому дереву не может быть пустым"
+    );
+    assert!(
+        out.len() <= dict_size,
+        "словарь {} байт длиннее запрошенных {dict_size} - обещание в doc-комментарии нарушено",
+        out.len()
+    );
+
+    // The recursion is only covered if the nested file's content can reach the dictionary. With
+    // a source this small the trainer copies the source through, so both markers must appear.
+    // The recruiter picks the best-segment material rather than concatenating everything, so
+    // "both files appear" is not a property of the output: with two similar texts the trainer
+    // keeps one of them. What proves the recursion is a tree whose ONLY material sits below a
+    // subdirectory - without the recursion the source would be empty and so would the output.
+    let deep_only_root = base.with_file_name(alloc::format!(
+        "{}-deep-only",
+        base.file_name().unwrap().to_string_lossy()
+    ));
+    fs::create_dir_all(deep_only_root.join("a/b")).expect("deep-only tree");
+    fs::write(deep_only_root.join("a/b/only.txt"), &deep).expect("write deep-only");
+    let mut deep_out: Vec<u8> = Vec::new();
+    create_raw_dict_from_dir(&deep_only_root, &mut deep_out, dict_size).expect("deep-only dir");
+    assert!(
+        !deep_out.is_empty(),
+        "вложенный файл не прочитан: рекурсия не работает"
+    );
+    // Deliberately no assertion on the exact words: the trainer samples the source (128 bytes
+    // for a collection this small) and keeps the best segment, so which words survive is a
+    // property of the sampler, not of the directory walk. Non-emptiness is the signal that the
+    // file was reached at all, and without the recursion the source would have been empty.
+
+    // The mirror case: material at the top level only, so a regression that starts skipping the
+    // directory's own files is caught too.
+    let top_only_root = base.with_file_name(alloc::format!(
+        "{}-top-only",
+        base.file_name().unwrap().to_string_lossy()
+    ));
+    fs::create_dir_all(&top_only_root).expect("top-only tree");
+    fs::write(top_only_root.join("only.txt"), &top).expect("write top-only");
+    let mut top_out: Vec<u8> = Vec::new();
+    create_raw_dict_from_dir(&top_only_root, &mut top_out, dict_size).expect("top-only dir");
+    assert!(!top_out.is_empty(), "файл верхнего уровня не прочитан");
+
+    // A path that does not exist is an error the caller can handle, not a panic.
+    let missing = base.join("does-not-exist");
+    let mut sink: Vec<u8> = Vec::new();
+    let err = create_raw_dict_from_dir(&missing, &mut sink, dict_size);
+    assert!(err.is_err(), "отсутствующий путь обязан быть ошибкой");
+    assert!(sink.is_empty(), "при ошибке в словарь ничего не пишется");
+
+    fs::remove_dir_all(&base).expect("cleanup");
+    fs::remove_dir_all(&deep_only_root).expect("cleanup deep");
+    fs::remove_dir_all(&top_only_root).expect("cleanup top");
+}

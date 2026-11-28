@@ -10,3 +10,5 @@ ruzstd/fuzz/corpus
 .idea
 # Mutation runner scratch (ub-mode measurement, not part of the build)
 .metrics/
+# cargo-mutants output: results, logs and per-mutant scratch
+mutants.out/

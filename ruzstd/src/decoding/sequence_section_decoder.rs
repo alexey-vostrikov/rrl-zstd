@@ -540,3 +540,139 @@ fn test_ll_default() {
     assert!(table.decode[59].num_bits == 5);
     assert!(table.decode[59].base_line == 32);
 }
+
+/// The RLE mode of the sequence tables, which our own encoder never emits.
+///
+/// When a table holds a single symbol the format lets the block say so in one byte instead of
+/// describing a distribution, and `decode_sequences` then takes a second path
+/// (`decode_sequences_with_rle`) that also skips the state updates. Nothing exercised it: the
+/// encoder always chooses predefined or FSE tables - instrumented on three distinct corpora at
+/// two levels, `ll_rle`/`ml_rle`/`of_rle` were `None` every time - and the 200-frame test corpus
+/// has no such frame.
+///
+/// The source below is built by hand. Its layout is one byte per RLE table in the order the
+/// decoder reads them (ll, of, ml), then the bit stream: the data bits sit in the low bits and
+/// the padding marker above them, so `0x10` means "four zero bits, then the marker".
+///
+/// Measured vectors, not derived:
+///
+/// | ll \| of \| ml \| stream | sequence |
+/// |---|---|---|
+/// | 0 \| 0 \| 0 \| `0x01` | `(0, 3, 1)` - ml code 0 means length 3, of code 0 means offset 1 |
+/// | 16 \| 3 \| 0 \| `0x10` | `(16, 3, 8)` |
+/// | 16 \| 3 \| 0 \| `0x11` | `(17, 3, 8)` - the extra literal-length bit adds one |
+/// | 16 \| 3 \| 0 \| `0x12` | `(16, 3, 9)` - the extra offset bit adds one to `1 << 3` |
+#[test]
+fn rle_sequence_tables_decode_without_state_updates() {
+    use crate::blocks::sequence_section::SequencesHeader;
+    use crate::decoding::scratch::FSEScratch;
+
+    // Both low bits of the modes byte are reserved, then ml, of and ll take two bits each:
+    // `0b01_01_01_00` is RLE for all three tables.
+    const ALL_RLE: u8 = 0b01_01_01_00;
+
+    let decode = |num_sequences: u8, source: &[u8]| {
+        let mut header = SequencesHeader::new();
+        header
+            .parse_from_header(&[num_sequences, ALL_RLE])
+            .expect("заголовок последовательностей");
+        let mut scratch = FSEScratch::new();
+        let mut target = alloc::vec::Vec::new();
+        let result = decode_sequences(&header, source, &mut scratch, &mut target);
+        let sequences: alloc::vec::Vec<(u32, u32, u32)> =
+            target.iter().map(|s| (s.ll, s.ml, s.of)).collect();
+        (result, sequences)
+    };
+
+    // One sequence, all codes zero: the shortest possible stream.
+    let (result, sequences) = decode(1, &[0, 0, 0, 0x01]);
+    assert!(
+        result.is_ok(),
+        "минимальный RLE-поток обязан читаться: {:?}",
+        result
+    );
+    assert_eq!(
+        alloc::vec![(0, 3, 1)],
+        sequences,
+        "коды 0 дают длину 3 и смещение 1"
+    );
+
+    // The same table bytes, one and two bits set: the additional bits are added, not
+    // subtracted, and the offset is `extra + (1 << code)`.
+    for (stream, expected) in [
+        (0x10u8, (16u32, 3u32, 8u32)),
+        (0x11, (17, 3, 8)),
+        (0x12, (16, 3, 9)),
+        (0x1C, (16, 3, 14)),
+    ] {
+        let (result, sequences) = decode(1, &[16, 3, 0, stream]);
+        assert!(
+            result.is_ok(),
+            "поток {:02x} обязан читаться: {:?}",
+            stream,
+            result
+        );
+        assert_eq!(alloc::vec![expected], sequences, "поток {:02x}", stream);
+    }
+
+    // A match-length code with one extra bit, set: `ml_value + ml_add`, and this byte is one of
+    // the two streams that consume exactly one data bit (`0x02` is "one zero bit, then the
+    // marker"; `0x03` sets that bit).
+    for (stream, expected) in [(0x02u8, (0u32, 35u32, 1u32)), (0x03, (0, 36, 1))] {
+        let (result, sequences) = decode(1, &[0, 0, 32, stream]);
+        assert!(
+            result.is_ok(),
+            "поток {:02x} обязан читаться: {:?}",
+            stream,
+            result
+        );
+        assert_eq!(alloc::vec![expected], sequences, "поток {:02x}", stream);
+    }
+
+    // Two sequences: the loop runs twice and no state is carried between them, because every
+    // table is RLE. A loop bound that runs once, or one that runs three times, changes the
+    // count.
+    let (result, sequences) = decode(2, &[0, 0, 0, 0x01]);
+    assert!(
+        result.is_ok(),
+        "две последовательности обязаны читаться: {:?}",
+        result
+    );
+    assert_eq!(
+        alloc::vec![(0, 3, 1), (0, 3, 1)],
+        sequences,
+        "две последовательности из одной таблицы"
+    );
+
+    // A code above the format's maximum is refused rather than used. The variant is
+    // `MissingByteForRleMlTable`, which says the wrong thing - the byte is present, its value
+    // is too large - and the same wrong variant is returned for an oversized literal-length
+    // code. Recorded here so a change to the variant shows up, and noted in
+    // `docs/mutation-baseline.md` as a defect rather than frozen as correct.
+    let (result, sequences) = decode(1, &[0, 32, 0, 0x01]);
+    assert!(
+        matches!(result, Err(DecodeSequenceError::MissingByteForRleMlTable)),
+        "слишком большой код смещения обязан отвергаться, получено: {:?}",
+        result
+    );
+    assert!(
+        sequences.is_empty(),
+        "отвергнутый блок не даёт последовательностей"
+    );
+
+    // Missing the byte for a table is also refused, and that variant does name the table.
+    let (result, _) = decode(1, &[0, 0]);
+    assert!(
+        matches!(result, Err(DecodeSequenceError::MissingByteForRleMlTable)),
+        "без байта ml-таблицы обязан быть отказ, получено: {:?}",
+        result
+    );
+
+    // The padding guard: more than eight zero bits before the marker is not a valid end.
+    let (result, _) = decode(1, &[0, 0, 0, 0x00]);
+    assert!(
+        matches!(result, Err(DecodeSequenceError::ExtraPadding { .. })),
+        "поток без маркера обязан отвергаться, получено: {:?}",
+        result
+    );
+}

@@ -52,37 +52,41 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
     } else {
         encode_seqnum(sequences.len(), &mut writer);
 
-        // The symbol codes are needed twice - to choose a table and to write the
-        // bit stream - so build them once instead of walking the sequences twice.
-        let ll_codes = codes(&sequences, |s| encode_literal_length(s.ll).0);
-        let ml_codes = codes(&sequences, |s| encode_match_len(s.ml).0);
-        let of_codes = codes(&sequences, |s| encode_offset(s.of).0);
+        // Each sequence needs three FSE symbols plus the extra bits that go with
+        // them, and both the table choice and the bit stream need them. One pass
+        // computes everything; the previous version derived the codes here and then
+        // re-derived the extra bits inside `encode_sequences`, doing the same
+        // match on the same numbers twice for every sequence.
+        let codes = seq_codes(&sequences);
 
         let ll_mode = choose_table(
             state.fse_tables.ll_previous.as_ref(),
             Some(&state.fse_tables.ll_default),
             LL_DEFAULT_LOG,
-            &ll_codes,
+            &codes,
+            |c| c.ll,
             9,
         );
         let ml_mode = choose_table(
             state.fse_tables.ml_previous.as_ref(),
             Some(&state.fse_tables.ml_default),
             ML_DEFAULT_LOG,
-            &ml_codes,
+            &codes,
+            |c| c.ml,
             9,
         );
         // The default offset table stops at code 28; a block with a larger code
         // cannot be expressed by it at all.
-        let of_default = of_codes
+        let of_default = codes
             .iter()
-            .all(|&code| code as usize <= 28)
+            .all(|c| c.of as usize <= 28)
             .then_some(&state.fse_tables.of_default);
         let of_mode = choose_table(
             state.fse_tables.of_previous.as_ref(),
             of_default,
             OF_DEFAULT_LOG,
-            &of_codes,
+            &codes,
+            |c| c.of,
             8,
         );
 
@@ -92,16 +96,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
         encode_table(&of_mode, &mut writer);
         encode_table(&ml_mode, &mut writer);
 
-        encode_sequences(
-            &sequences,
-            &ll_codes,
-            &ml_codes,
-            &of_codes,
-            &ll_mode,
-            &ml_mode,
-            &of_mode,
-            &mut writer,
-        );
+        encode_sequences(&codes, &ll_mode, &ml_mode, &of_mode, &mut writer);
 
         // A later `Repeat` may only refer to a table this block emitted itself: the
         // reference cancels its repeat mode on `Predefined` and `Rle`, and a decoder
@@ -131,11 +126,45 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
     writer.flush();
 }
 
-fn codes(
-    sequences: &[crate::blocks::sequence_section::Sequence],
-    code: impl Fn(crate::blocks::sequence_section::Sequence) -> u8,
-) -> Vec<u8> {
-    sequences.iter().map(|s| code(*s)).collect()
+/// Everything one sequence contributes to the sequences section: three FSE symbols
+/// and the raw bits each of them carries.
+///
+/// `encode_literal_length`, `encode_match_len` and `encode_offset` all return that
+/// triple, and both the table choice and the bit writer need it, so it is computed
+/// once here instead of twice.
+#[derive(Clone, Copy)]
+struct SeqCode {
+    ll: u8,
+    ll_add: u32,
+    ll_bits: usize,
+    ml: u8,
+    ml_add: u32,
+    ml_bits: usize,
+    of: u8,
+    of_add: u32,
+    of_bits: usize,
+}
+
+fn seq_codes(sequences: &[crate::blocks::sequence_section::Sequence]) -> Vec<SeqCode> {
+    sequences
+        .iter()
+        .map(|s| {
+            let (ll, ll_add, ll_bits) = encode_literal_length(s.ll);
+            let (ml, ml_add, ml_bits) = encode_match_len(s.ml);
+            let (of, of_add, of_bits) = encode_offset(s.of);
+            SeqCode {
+                ll,
+                ll_add,
+                ll_bits,
+                ml,
+                ml_add,
+                ml_bits,
+                of,
+                of_add,
+                of_bits,
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone)]
@@ -200,13 +229,15 @@ fn choose_table<'a>(
     previous: Option<&'a FSETable>,
     default: Option<&'a FSETable>,
     default_log: u8,
-    codes: &[u8],
+    codes: &[SeqCode],
+    pick: impl Fn(&SeqCode) -> u8,
     max_log: u8,
 ) -> FseTableMode<'a> {
     let nb_seq = codes.len();
     let mut counts = [0u32; 256];
     let mut most_frequent = 0u32;
-    for &code in codes {
+    for code in codes {
+        let code = pick(code);
         let seen = {
             counts[code as usize] += 1;
             counts[code as usize]
@@ -219,7 +250,7 @@ fn choose_table<'a>(
     if most_frequent as usize == nb_seq {
         return match (default, nb_seq <= 2) {
             (Some(default), true) => FseTableMode::Predefined(default),
-            _ => FseTableMode::Rle(codes[0]),
+            _ => FseTableMode::Rle(pick(&codes[0])),
         };
     }
 
@@ -227,7 +258,7 @@ fn choose_table<'a>(
         // Repeat before anything else: a repeated table costs no description and
         // keeps the distribution of the block that produced it.
         if let Some(previous) = previous {
-            if previous.can_encode(codes) && nb_seq < 1000 {
+            if previous.can_encode(codes.iter().map(&pick)) && nb_seq < 1000 {
                 return FseTableMode::RepeateLast(previous);
             }
         }
@@ -238,7 +269,11 @@ fn choose_table<'a>(
         }
     }
 
-    FseTableMode::Encoded(build_table_from_data(codes.iter().copied(), max_log, false))
+    FseTableMode::Encoded(build_table_from_data(
+        codes.iter().map(pick),
+        max_log,
+        false,
+    ))
 }
 
 fn encode_table(mode: &FseTableMode<'_>, writer: &mut BitWriter<&mut Vec<u8>>) {
@@ -267,43 +302,32 @@ fn encode_fse_table_modes(
 
 #[allow(clippy::too_many_arguments)]
 fn encode_sequences(
-    sequences: &[crate::blocks::sequence_section::Sequence],
-    ll_codes: &[u8],
-    ml_codes: &[u8],
-    of_codes: &[u8],
+    codes: &[SeqCode],
     ll_mode: &FseTableMode<'_>,
     ml_mode: &FseTableMode<'_>,
     of_mode: &FseTableMode<'_>,
     writer: &mut BitWriter<&mut Vec<u8>>,
 ) {
-    let last = sequences.len() - 1;
-    let sequence = sequences[last];
-    let (_, ll_add_bits, ll_num_bits) = encode_literal_length(sequence.ll);
-    let (_, of_add_bits, of_num_bits) = encode_offset(sequence.of);
-    let (_, ml_add_bits, ml_num_bits) = encode_match_len(sequence.ml);
-    let mut ll_state = ll_mode.table().map(|t| *t.start_state(ll_codes[last]));
-    let mut ml_state = ml_mode.table().map(|t| *t.start_state(ml_codes[last]));
-    let mut of_state = of_mode.table().map(|t| *t.start_state(of_codes[last]));
+    let last = codes.len() - 1;
+    let code = codes[last];
+    let mut ll_state = ll_mode.table().map(|t| *t.start_state(code.ll));
+    let mut ml_state = ml_mode.table().map(|t| *t.start_state(code.ml));
+    let mut of_state = of_mode.table().map(|t| *t.start_state(code.of));
 
-    writer.write_bits(ll_add_bits, ll_num_bits);
-    writer.write_bits(ml_add_bits, ml_num_bits);
-    writer.write_bits(of_add_bits, of_num_bits);
+    writer.write_bits(code.ll_add, code.ll_bits);
+    writer.write_bits(code.ml_add, code.ml_bits);
+    writer.write_bits(code.of_add, code.of_bits);
 
     // encode backwards so the decoder reads the first sequence first
-    if sequences.len() > 1 {
-        for idx in (0..last).rev() {
-            let sequence = sequences[idx];
-            let (_, ll_add_bits, ll_num_bits) = encode_literal_length(sequence.ll);
-            let (_, of_add_bits, of_num_bits) = encode_offset(sequence.of);
-            let (_, ml_add_bits, ml_num_bits) = encode_match_len(sequence.ml);
+    if codes.len() > 1 {
+        for code in codes[..last].iter().rev() {
+            write_transition(of_mode, code.of, &mut of_state, writer);
+            write_transition(ml_mode, code.ml, &mut ml_state, writer);
+            write_transition(ll_mode, code.ll, &mut ll_state, writer);
 
-            write_transition(of_mode, of_codes[idx], &mut of_state, writer);
-            write_transition(ml_mode, ml_codes[idx], &mut ml_state, writer);
-            write_transition(ll_mode, ll_codes[idx], &mut ll_state, writer);
-
-            writer.write_bits(ll_add_bits, ll_num_bits);
-            writer.write_bits(ml_add_bits, ml_num_bits);
-            writer.write_bits(of_add_bits, of_num_bits);
+            writer.write_bits(code.ll_add, code.ll_bits);
+            writer.write_bits(code.ml_add, code.ml_bits);
+            writer.write_bits(code.of_add, code.of_bits);
         }
     }
     write_state(ml_mode, ml_state, writer);
@@ -529,15 +553,34 @@ fn compress_literals(
 
 #[cfg(test)]
 mod table_choice {
-    use super::{choose_table, FseTableMode};
+    use super::{choose_table, FseTableMode, SeqCode};
     use crate::fse::fse_encoder::build_table_from_data;
     use alloc::vec::Vec;
+
+    /// `choose_table` works on whole sequences; the tests only care about one of the
+    /// three symbols, so the rest are left at zero and that symbol is selected.
+    fn codes(values: &[u8]) -> alloc::vec::Vec<SeqCode> {
+        values
+            .iter()
+            .map(|&value| SeqCode {
+                ll: value,
+                ll_add: 0,
+                ll_bits: 0,
+                ml: 0,
+                ml_add: 0,
+                ml_bits: 0,
+                of: 0,
+                of_add: 0,
+                of_bits: 0,
+            })
+            .collect()
+    }
 
     /// A stream of one repeated symbol needs no table at all.
     #[test]
     fn one_symbol_chooses_rle() {
-        let codes = [7u8; 500];
-        match choose_table(None, None, 6, &codes, 9) {
+        let codes = codes(&[7u8; 500]);
+        match choose_table(None, None, 6, &codes, |c| c.ll, 9) {
             FseTableMode::Rle(symbol) => assert_eq!(symbol, 7),
             _ => panic!("expected an RLE table for a single-symbol stream"),
         }
@@ -548,9 +591,9 @@ mod table_choice {
     #[test]
     fn few_sequences_choose_the_default_table() {
         let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
-        let codes = [1u8, 2, 3, 1, 2, 3, 1, 2];
+        let codes = codes(&[1u8, 2, 3, 1, 2, 3, 1, 2]);
         assert!(matches!(
-            choose_table(None, Some(&default), 6, &codes, 9),
+            choose_table(None, Some(&default), 6, &codes, |c| c.ll, 9),
             FseTableMode::Predefined(_)
         ));
     }
@@ -559,9 +602,9 @@ mod table_choice {
     #[test]
     fn many_sequences_build_a_table() {
         let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
-        let codes: Vec<u8> = (0..300).map(|i| (i % 5) as u8).collect();
+        let codes = codes(&(0..300).map(|i| (i % 5) as u8).collect::<Vec<u8>>());
         assert!(matches!(
-            choose_table(None, Some(&default), 6, &codes, 9),
+            choose_table(None, Some(&default), 6, &codes, |c| c.ll, 9),
             FseTableMode::Encoded(_)
         ));
     }
@@ -572,9 +615,9 @@ mod table_choice {
     fn known_symbols_repeat_the_previous_table() {
         let previous = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 9, false);
         let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
-        let codes = [1u8, 2, 3, 1, 2, 3];
+        let codes = codes(&[1u8, 2, 3, 1, 2, 3]);
         assert!(matches!(
-            choose_table(Some(&previous), Some(&default), 6, &codes, 9),
+            choose_table(Some(&previous), Some(&default), 6, &codes, |c| c.ll, 9),
             FseTableMode::RepeateLast(_)
         ));
     }
@@ -585,9 +628,9 @@ mod table_choice {
     fn unseen_symbol_builds_a_new_table() {
         let previous = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 9, false);
         let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
-        let codes: Vec<u8> = (0..300).map(|i| [1u8, 2, 9][i % 3]).collect();
+        let codes = codes(&(0..300).map(|i| [1u8, 2, 9][i % 3]).collect::<Vec<u8>>());
         assert!(matches!(
-            choose_table(Some(&previous), Some(&default), 6, &codes, 9),
+            choose_table(Some(&previous), Some(&default), 6, &codes, |c| c.ll, 9),
             FseTableMode::Encoded(_)
         ));
     }

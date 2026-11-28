@@ -1172,3 +1172,99 @@ fn inputs() -> alloc::vec::Vec<(&'static str, alloc::vec::Vec<u8>)> {
         ),
     ]
 }
+
+#[cfg(test)]
+fn fse_inputs() -> alloc::vec::Vec<(&'static str, alloc::vec::Vec<u8>, u8)> {
+    alloc::vec![
+        ("empty", alloc::vec![], 6),
+        ("one-zero", alloc::vec![0u8], 6),
+        ("one-ff", alloc::vec![0xFFu8], 6),
+        ("acc-log-zero", alloc::vec![0x1Fu8], 6),
+        ("short-second", alloc::vec![0x00u8, 0x00], 6),
+        ("tiny-max", alloc::vec![0x00u8, 0xFF], 0),
+    ]
+}
+
+#[cfg(test)]
+fn fse_probs() -> alloc::vec::Vec<(&'static str, u8, alloc::vec::Vec<i32>)> {
+    alloc::vec![
+        ("acc-log-zero", 0, alloc::vec![1, 1]),
+        ("sum-mismatch", 3, alloc::vec![1, 1]),
+        ("too-many", 8, alloc::vec![1; 256]),
+        ("one-symbol", 5, alloc::vec![32]),
+        ("sum-mismatch-3", 3, alloc::vec![3, 3]),
+        ("sum-mismatch-1", 4, alloc::vec![1, 2, 3]),
+        ("too-many-300", 8, alloc::vec![1; 300]),
+        ("mostly-zero", 5, alloc::vec![0, 0, 32]),
+    ]
+}
+
+/// Malformed FSE tables, frozen as the error each input produces.
+///
+/// Two entry points: `build_decoder` reads a table from a bit stream, `build_from_probabilities`
+/// takes a distribution directly. Both had unexecuted guards - the accuracy log above the
+/// caller's limit, a zero accuracy log, too many symbols.
+///
+/// One guard is deliberately absent from this table: `ProbabilityCounterMismatch`. Every
+/// distribution reached through the public API is normalised before the sum is compared, so the
+/// guard is unreachable from outside the module; a test for it would need to call a private
+/// function, and a private-function test would pass on code no caller can break.
+#[cfg(test)]
+const EXPECTED_FSE_STREAM: &[(&str, &str)] = &[
+    (
+        "empty",
+        "GetBitsError(NotEnoughRemainingBits { requested: 4, remaining: 0 })",
+    ),
+    (
+        "one-zero",
+        "GetBitsError(NotEnoughRemainingBits { requested: 6, remaining: 4 })",
+    ),
+    ("one-ff", "AccLogTooBig { got: 20, max: 6 }"),
+    ("acc-log-zero", "AccLogTooBig { got: 20, max: 6 }"),
+    (
+        "short-second",
+        "GetBitsError(NotEnoughRemainingBits { requested: 5, remaining: 2 })",
+    ),
+    ("tiny-max", "AccLogTooBig { got: 5, max: 0 }"),
+];
+
+#[cfg(test)]
+const EXPECTED_FSE_PROBS: &[(&str, &str)] = &[
+    ("acc-log-zero", "AccLogIsZero"),
+    ("sum-mismatch", "Ok"),
+    ("too-many", "Ok"),
+    ("one-symbol", "Ok"),
+    ("sum-mismatch-3", "Ok"),
+    ("sum-mismatch-1", "Ok"),
+    ("too-many-300", "TooManySymbols { got: 300 }"),
+    ("mostly-zero", "Ok"),
+];
+
+#[test]
+fn fse_table_errors_match_their_inputs() {
+    use crate::fse::FSETable;
+    use alloc::format;
+    use alloc::string::ToString;
+
+    for ((label, data, max_log), (want_label, want)) in fse_inputs().iter().zip(EXPECTED_FSE_STREAM)
+    {
+        assert_eq!(label, want_label);
+        let mut table = FSETable::new(255);
+        let got = match table.build_decoder(data, *max_log) {
+            Ok(n) => format!("Ok({n})"),
+            Err(e) => format!("{e:?}"),
+        };
+        assert_eq!(got, *want, "поток {label}");
+    }
+
+    for ((label, acc_log, probs), (want_label, want)) in fse_probs().iter().zip(EXPECTED_FSE_PROBS)
+    {
+        assert_eq!(label, want_label);
+        let mut table = FSETable::new(255);
+        let got = match table.build_from_probabilities(*acc_log, probs) {
+            Ok(()) => "Ok".to_string(),
+            Err(e) => format!("{e:?}"),
+        };
+        assert_eq!(got, *want, "распределение {label}");
+    }
+}

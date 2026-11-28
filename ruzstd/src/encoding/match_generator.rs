@@ -777,12 +777,13 @@ impl MatchGenerator {
 
     fn hash_candidate_at<const SIMPLE: bool>(&self, pos: usize) -> Option<(usize, usize)> {
         let last_idx = self.window.len() - 1;
+        let last = &self.window[last_idx];
         // The key bytes always come from the cursor in the current entry; older
-        // entries are only consulted for their stored positions.
-        let data_slice = &self.window[last_idx].data[pos..];
-        // Hash once: every entry must agree on the key, and the entries are only
-        // consulted for the positions they hold.
-        let key = self.window[last_idx].suffixes.short_key(data_slice);
+        // entries are only consulted for their stored positions. Both the cursor
+        // slice and the cursor's position in the window are resolved once: they were
+        // re-derived inside the probe loop, per chain step.
+        let cursor = &last.data[pos..];
+        let key = last.suffixes.short_key(cursor);
         let mut candidate: Option<(usize, usize)> = None;
         // The incumbent's gain, kept rather than recomputed: `better` evaluated both
         // sides of the comparison on every chain step, and this loop is the hottest
@@ -794,7 +795,10 @@ impl MatchGenerator {
         // then had to beat, paying a walk of `chain_depth` in both entries for
         // candidates that mostly lose. Starting from the newest makes the cheap
         // candidate set the bar, and the older entry's probes are rejected on one byte.
-        for (entry_idx, entry) in self.window.iter().enumerate().rev() {
+        for entry in self.window.iter().rev() {
+            // The cursor's position expressed in this entry's numbering: one add per
+            // entry, where the distance used to be computed inside `evaluate_at`.
+            let cursor_in_entry = entry.base_offset + pos;
             let mut next = entry.suffixes.get_key(key);
             let mut walked = 0u8;
             // Walk `chain_depth` older occurrences: the bucket head may be a hash
@@ -808,7 +812,12 @@ impl MatchGenerator {
             // there it probes one byte further.
             let mut bar = candidate.map(|(_, len)| len).unwrap_or(self.min_match);
             while let Some(match_index) = next {
-                if !self.probe_byte_matches(entry_idx, match_index, pos, bar.saturating_sub(1)) {
+                if !Self::probe_byte_matches(
+                    cursor,
+                    &entry.data,
+                    match_index,
+                    bar.saturating_sub(1),
+                ) {
                     if SIMPLE || walked >= self.chain_depth {
                         break;
                     }
@@ -816,7 +825,9 @@ impl MatchGenerator {
                     next = entry.suffixes.previous(match_index);
                     continue;
                 }
-                if let Some(evaluated) = self.evaluate_at(entry_idx, match_index, pos) {
+                if let Some(evaluated) =
+                    self.evaluate_at(cursor, cursor_in_entry, &entry.data, match_index)
+                {
                     // The store keys on five bytes; a returned position may be a
                     // bucket collision whose suffix diverges earlier. The length
                     // actually verified is the one from the comparison, not the
@@ -951,47 +962,46 @@ impl MatchGenerator {
     /// A candidate whose byte at `bar` differs cannot be longer than `bar`, so the
     /// full comparison would only confirm the bar is unbeaten. Out of range counts as
     /// "no": there is nothing to gain from a candidate that ends earlier.
+    ///
+    /// Takes the two slices rather than the entry index: this runs once per chain step,
+    /// and resolving `window[entry_idx]` and `window.last()` inside it was two lookups
+    /// through the entry vector for a single byte comparison.
     #[inline(always)]
     fn probe_byte_matches(
-        &self,
-        entry_idx: usize,
+        cursor: &[u8],
+        entry_data: &[u8],
         match_index: usize,
-        pos: usize,
         bar: usize,
     ) -> bool {
-        let entry = &self.window[entry_idx];
-        let last = self.window.last().unwrap();
-        let Some(target) = last.data.get(pos + bar) else {
+        let Some(target) = cursor.get(bar) else {
             return false;
         };
-        entry.data.get(match_index + bar) == Some(target)
+        entry_data.get(match_index + bar) == Some(target)
     }
 
     /// Length of the match at `match_index` of `entry`, and the offset it implies.
+    /// `cursor_in_entry` is the cursor's position *in the candidate's own entry*, which
+    /// is what the distance is measured in: entries are numbered from their own start,
+    /// so an older entry's distance is its `base_offset` plus the cursor's position.
     fn evaluate_at(
         &self,
-        entry_idx: usize,
+        cursor: &[u8],
+        cursor_in_entry: usize,
+        entry_data: &[u8],
         match_index: usize,
-        pos: usize,
     ) -> Option<(usize, usize)> {
-        let last_idx = self.window.len() - 1;
-        let entry = &self.window[entry_idx];
-        let last = &self.window[last_idx];
-        let data_slice = &last.data[pos..];
-
         // The match may run past the cursor into the data it is about to
         // reproduce: zstd copies overlapping matches byte by byte, so comparing
         // the buffer against itself at `offset` distance states exactly the
         // periodicity the decoder re-creates. This is what lets one sequence
         // cover a long run instead of one match per period.
-        let _ = last_idx;
-        let match_slice = &entry.data[match_index..];
+        let match_slice = &entry_data[match_index..];
 
-        let match_len = Self::common_prefix_len(match_slice, data_slice);
+        let match_len = Self::common_prefix_len(match_slice, cursor);
         if match_len < self.min_match {
             return None;
         }
-        let offset = entry.base_offset + pos - match_index;
+        let offset = cursor_in_entry - match_index;
         if offset == 0 {
             // The store can hold the current position itself (suffixes are
             // registered up to the end of an emitted match). A match against

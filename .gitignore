@@ -8,3 +8,5 @@ fuzz_decodecorpus
 perf.data*
 ruzstd/fuzz/corpus
 .idea
+# Mutation runner scratch (ub-mode measurement, not part of the build)
+.metrics/

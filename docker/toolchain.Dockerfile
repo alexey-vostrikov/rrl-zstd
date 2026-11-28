@@ -16,7 +16,7 @@ RUN apt-get update \
 # always works: it counts instructions instead of sampling and therefore does not need
 # perf events at all. Both are development tools; neither ends up in a shipped binary.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends linux-perf valgrind \
+    && apt-get install -y --no-install-recommends linux-perf valgrind bpftrace bpftool \
     && rm -rf /var/lib/apt/lists/*
 
 # Debian ships the binary under a kernel-versioned name and the metapackage does not

@@ -57,10 +57,15 @@ fn blob(args: &[String]) {
         .cloned()
         .unwrap_or_else(|| panic!("blob FILE"));
     let raw = fs::read(&path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
-    let ours = ruzstd::encoding::compress_to_vec(
-        raw.as_slice(),
-        ruzstd::encoding::CompressionLevel::Fastest,
-    );
+    // `--level N` so the profiler can look at the other levels; without it this is
+    // level 1, which is what `compare` measures.
+    let level = match flag(args, "--level").as_deref() {
+        Some("1") | None => ruzstd::encoding::CompressionLevel::Fastest,
+        Some("3") => ruzstd::encoding::CompressionLevel::Default,
+        Some("8") => ruzstd::encoding::CompressionLevel::Better,
+        Some(other) => panic!("no such level: {other}"),
+    };
+    let ours = ruzstd::encoding::compress_to_vec(raw.as_slice(), level);
     std::io::stdout().write_all(&ours).unwrap();
 }
 

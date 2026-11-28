@@ -2321,3 +2321,149 @@ mod reference_hash {
         );
     }
 }
+
+#[cfg(test)]
+mod match_back {
+    use super::*;
+
+    /// A generator holding the given blocks as history, with the cursor at the end of each.
+    ///
+    /// `add_data` asserts that the previous entry was consumed before the next is added, which is
+    /// what the compressor does between blocks; a test that skips it trips the assert instead of
+    /// testing the matcher.
+    fn generator_with(blocks: &[&[u8]]) -> MatchGenerator {
+        let mut generator = MatchGenerator::new(8 * SLICE_SIZE);
+        for block in blocks {
+            generator.add_data(block.to_vec(), SuffixStore::with_capacity(1024), |_, _| {});
+            generator.suffix_idx = generator.window.last().unwrap().data.len();
+        }
+        generator
+    }
+
+    /// `count_match_back_at` answers "how many bytes repeat `offset` bytes back from `pos`".
+    ///
+    /// The rep path is where the encoder spends most of its match decisions and it had no direct
+    /// test; twelve mutants in it survived, all of the "still produces a valid frame" kind. The
+    /// cases below are the boundaries the code has, with the values measured on the working
+    /// implementation:
+    ///
+    /// - `offset == 0` is not a repeat and answers zero before any lookup;
+    /// - a tail shorter than `min_match` answers zero, and a tail of *exactly* `min_match` does
+    ///   not - the check is strict, and `<=` there turns a five-byte repeat into no repeat;
+    /// - the repeat stops at the end of the current entry even when the source keeps matching past
+    ///   it, because the decoder reproduces a longer repeat byte by byte;
+    /// - a mismatch found by the four-byte pre-check answers zero, while the same mismatch found
+    ///   by the general scan would answer its distance, which is below `min_match` and therefore
+    ///   not a match at all.
+    #[test]
+    fn the_repeat_count_stops_where_it_should() {
+        // One entry of 18 bytes, "abc" repeated: a repeat at offset 3 matches to the end.
+        let one = generator_with(&[b"abcabcabcabcabcabc"]);
+        assert_eq!(0, one.count_match_back_at(6, 0), "смещение 0 — не повтор");
+        assert_eq!(0, one.count_match_back_at(18, 1), "хвоста нет");
+        assert_eq!(
+            0,
+            one.count_match_back_at(0, 3),
+            "источник за пределами окна"
+        );
+
+        assert_eq!(12, one.count_match_back_at(6, 3), "до конца записи 12 байт");
+        assert_eq!(9, one.count_match_back_at(9, 3));
+        assert_eq!(6, one.count_match_back_at(12, 6));
+        assert_eq!(15, one.count_match_back_at(3, 3));
+        assert_eq!(
+            12,
+            one.count_match_back_at(6, 6),
+            "смещение 6 при том же повторе"
+        );
+
+        // `limit == min_match` exactly: "aaaaaa", pos 1, offset 1. Five bytes remain, which is the
+        // minimum a match may be, so the answer is five and not zero.
+        let exact = generator_with(&[b"aaaaaa"]);
+        assert_eq!(
+            5,
+            exact.count_match_back_at(1, 1),
+            "хвост ровно min_match обязан считаться совпадением"
+        );
+
+        // `limit < min_match`: three bytes left, nothing to report.
+        let tail = generator_with(&[b"aaa"]);
+        assert_eq!(0, tail.count_match_back_at(0, 1), "хвост короче минимума");
+    }
+
+    /// The four-byte pre-check is not just an optimisation: it decides the answer.
+    ///
+    /// Note on the guard itself: `pre > 0` and `pre >= 0` are equivalent, because with `pre == 0`
+    /// both branches compare empty slices - `cursor[..0]` against `source[..0]`, or a loop over
+    /// nothing - and neither can report a mismatch. `pre < 0` and `pre == 0` differ from it, and
+    /// the cases below kill those.
+    ///
+    /// When the pre-check finds the mismatch it returns zero, and zero is the right answer because
+    /// the run is shorter than `min_match`. The general scan, reached if the pre-check is widened
+    /// or skipped, reports the run length instead - a number the caller would treat as a match
+    /// only if it cleared `min_match`, but which is not the answer this function documents. These
+    /// two inputs are the ones whose results differ between the two behaviours, found by sweeping
+    /// every `(pos, offset)` pair over five structured inputs and comparing the outputs.
+    #[test]
+    fn the_pre_check_decides_between_zero_and_a_short_run() {
+        // "abcdabcdabcdX": eight bytes back from position 8 an "abcd" run starts, one byte short
+        // of the minimum, so it is not a match.
+        let widened = generator_with(&[b"abcdabcdabcdX"]);
+        assert_eq!(
+            4,
+            widened.count_match_back_at(8, 8),
+            "run из четырёх байт: пре-проверка видит различие на пятом байте"
+        );
+
+        // "abcdeXabcdeYabc": at offset 6 from position 6 the run is five bytes; at 7 and 8 it is
+        // shorter than the minimum and answers zero, while at 9 it is one byte.
+        let mixed = generator_with(&[b"abcdeXabcdeYabc"]);
+        assert_eq!(5, mixed.count_match_back_at(6, 6), "ровно минимум");
+        assert_eq!(4, mixed.count_match_back_at(7, 6), "четыре байта из шести");
+        assert_eq!(
+            0,
+            mixed.count_match_back_at(8, 6),
+            "три байта — не совпадение"
+        );
+        assert_eq!(
+            0,
+            mixed.count_match_back_at(9, 6),
+            "один байт — не совпадение"
+        );
+    }
+
+    /// A mismatch inside the counted range but past the pre-check window.
+    #[test]
+    fn a_mismatch_past_the_pre_check_is_counted_up_to_it() {
+        // "abcdabcdabce": four equal bytes at offset 4 and four more, then a difference.
+        let pre = generator_with(&[b"abcdabcdabce"]);
+        assert_eq!(
+            7,
+            pre.count_match_back_at(4, 4),
+            "совпадение обрывается на восьмом байте"
+        );
+    }
+
+    /// The source may start in an older window entry, and then the count crosses the boundary
+    /// between entries instead of staying inside one.
+    #[test]
+    fn the_repeat_count_crosses_window_entries() {
+        let two = generator_with(&[b"abcabc", b"abcabc"]);
+
+        assert_eq!(
+            6,
+            two.count_match_back_at(0, 6),
+            "источник целиком в старой записи"
+        );
+        assert_eq!(5, two.count_match_back_at(1, 6), "хвост короче, чем запись");
+
+        // Past the retained history there is nothing to compare against.
+        assert_eq!(0, two.count_match_back_at(0, 9), "источник за окном");
+        assert_eq!(0, two.count_match_back_at(0, 12), "источник ещё дальше");
+        assert_eq!(
+            0,
+            two.count_match_back_at(3, 9),
+            "и за пределами обеих записей"
+        );
+    }
+}

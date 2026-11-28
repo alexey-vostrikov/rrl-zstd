@@ -80,6 +80,14 @@ pub(crate) struct CompressState<M: Matcher> {
     /// Repeat-offset history. Lives for the whole frame and is reset at its start:
     /// the decoder resets it at the frame boundary too.
     pub(crate) rep_offsets: [u32; 3],
+    /// Literals of the block being written, gathered so the literals section can see
+    /// them as one run. Held across blocks: one allocation per frame instead of one per
+    /// 128 KiB.
+    pub(crate) literals: alloc::vec::Vec<u8>,
+    /// Raw sequences of the block being written.
+    pub(crate) sequences: alloc::vec::Vec<crate::blocks::sequence_section::Sequence>,
+    /// The same sequences as symbols and extra bits.
+    pub(crate) codes: alloc::vec::Vec<crate::encoding::blocks::compressed::SeqCode>,
 }
 
 impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
@@ -97,6 +105,9 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
                 last_huff_table: None,
                 fse_tables: FseTables::new(),
                 rep_offsets: super::offset_history::INITIAL_REP_OFFSETS,
+                literals: alloc::vec::Vec::new(),
+                sequences: alloc::vec::Vec::new(),
+                codes: alloc::vec::Vec::new(),
             },
             #[cfg(feature = "hash")]
             hasher: XxHash64::with_seed(0),
@@ -136,6 +147,9 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 last_huff_table: None,
                 fse_tables: FseTables::new(),
                 rep_offsets: super::offset_history::INITIAL_REP_OFFSETS,
+                literals: alloc::vec::Vec::new(),
+                sequences: alloc::vec::Vec::new(),
+                codes: alloc::vec::Vec::new(),
             },
             compression_level,
             #[cfg(feature = "hash")]

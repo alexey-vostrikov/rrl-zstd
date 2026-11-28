@@ -842,4 +842,114 @@ mod tests {
         );
         assert_eq!(16, rb.len(), "неудачное чтение не должно удлинять буфер");
     }
+
+    /// `extend_from_within` copies a range of already-written bytes onto the tail, including the
+    /// case where the copy wraps around the end of the buffer. It delegates to an unchecked
+    /// routine with two branches - continuous write section and wrapped one - and both were
+    /// reachable only through paths no test took, so twelve mutations of the offset arithmetic
+    /// survived.
+    ///
+    /// The check is a comparison against a plain `Vec` over every legal (start, len) pair for two
+    /// capacities and both head/tail orders. A wrong branch or an off-by-one in the wrap shows up
+    /// as a difference in the bytes, not as a crash, which is exactly why it survived.
+    #[test]
+    fn extend_from_within_agrees_with_a_vec_for_every_range() {
+        // Second family: a tail that sits next to the end of the buffer, with the head still at
+        // zero, so the copy has to wrap its destination. `copy_bytes_overshooting` is asked for
+        // `after_tail` bytes first and the rest on the wrap, and the split only differs from a
+        // single copy when the tail is close to the capacity.
+        for cap in [8usize, 17] {
+            for near_end in [1usize, 2, 3] {
+                let mut rb = RingBuffer::new();
+                rb.reserve(cap);
+                let written = cap - near_end;
+                for i in 0..written {
+                    rb.push_back((i as u8).wrapping_mul(11));
+                }
+                let expect: alloc::vec::Vec<u8> =
+                    (0..written).map(|i| (i as u8).wrapping_mul(11)).collect();
+                assert_eq!(expect.len(), rb.len());
+
+                for start in 0..=expect.len() {
+                    for len in 0..=(expect.len() - start).min(rb.free()) {
+                        let mut copy = RingBuffer::new();
+                        copy.reserve(cap);
+                        for i in 0..written {
+                            copy.push_back((i as u8).wrapping_mul(11));
+                        }
+                        let mut want = expect.clone();
+                        copy.extend_from_within(start, len);
+                        want.extend_from_slice(&expect[start..start + len]);
+                        let mut got: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+                        for i in 0..copy.len() {
+                            got.push(copy.get(i).expect("байт по индексу"));
+                        }
+                        assert_eq!(
+                            want, got,
+                            "хвост у конца: cap={} near_end={} start={} len={}",
+                            cap, near_end, start, len
+                        );
+                    }
+                }
+            }
+        }
+
+        for cap in [8usize, 17] {
+            for read in 0..cap {
+                for extra in [0usize, 1, 3] {
+                    // Full buffer, then drop `read` bytes: head moves forward, tail stays behind.
+                    // A fresh buffer per (start, len) pair: `RingBuffer` is not `Clone`, and the
+                    // layout is part of what is under test, so it is rebuilt the same way.
+                    let fill = |read: usize, extra: usize| {
+                        let mut rb = RingBuffer::new();
+                        rb.reserve(cap);
+                        for i in 0..cap {
+                            rb.push_back((i as u8).wrapping_mul(7));
+                        }
+                        rb.drop_first_n(read);
+                        for k in 0..extra {
+                            rb.push_back(200u8.wrapping_add(k as u8));
+                        }
+                        rb
+                    };
+
+                    let mut expect: alloc::vec::Vec<u8> =
+                        (0..cap).map(|i| (i as u8).wrapping_mul(7)).collect();
+                    expect.drain(..read);
+                    for k in 0..extra {
+                        expect.push(200u8.wrapping_add(k as u8));
+                    }
+                    let rb = fill(read, extra);
+
+                    assert_eq!(
+                        expect.len(),
+                        rb.len(),
+                        "раскладка cap={} read={} extra={}",
+                        cap,
+                        read,
+                        extra
+                    );
+
+                    for start in 0..=expect.len() {
+                        for len in 0..=(expect.len() - start).min(rb.free()) {
+                            let mut copy = fill(read, extra);
+                            let mut want = expect.clone();
+                            copy.extend_from_within(start, len);
+                            want.extend_from_slice(&expect[start..start + len]);
+
+                            let mut got: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+                            for i in 0..copy.len() {
+                                got.push(copy.get(i).expect("байт по индексу"));
+                            }
+                            assert_eq!(
+                                want, got,
+                                "cap={} read={} extra={} start={} len={}",
+                                cap, read, extra, start, len
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

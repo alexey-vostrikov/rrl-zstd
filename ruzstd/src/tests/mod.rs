@@ -1068,3 +1068,107 @@ fn sequence_display_names_all_three_fields() {
     };
     assert_eq!(format!("{seq}"), "LL: 7, ML: 11, OF: 42");
 }
+
+/// Malformed Huffman weight headers, frozen as the error each one produces.
+///
+/// `read_weights` has a dozen separate guards - empty source, header longer than the input, a
+/// weight above the format limit, no weights at all - and the corpus contains none of them,
+/// because a valid file never reaches one. Each guard is the difference between a clear error
+/// and a slice panic deep inside a decoder, so they are worth pinning one by one.
+///
+/// The expectations were recorded from one run, not written by hand: which guard fires first
+/// depends on the order of checks in the function, and hand-written guesses were wrong on
+/// `one-zero` and `header-128-only`.
+#[cfg(test)]
+const EXPECTED_HUFF0: &[(&str, &str)] = &[
+    ("empty", "SourceIsEmpty"),
+    (
+        "one-zero",
+        "FSETableError(GetBitsError(NotEnoughRemainingBits { requested: 4, remaining: 0 }))",
+    ),
+    (
+        "one-one",
+        "NotEnoughBytesForWeights { got_bytes: 0, expected_bytes: 1 }",
+    ),
+    (
+        "header-1-only",
+        "NotEnoughBytesForWeights { got_bytes: 0, expected_bytes: 1 }",
+    ),
+    (
+        "header-127-only",
+        "NotEnoughBytesForWeights { got_bytes: 0, expected_bytes: 127 }",
+    ),
+    (
+        "header-128-only",
+        "NotEnoughBytesInSource { got: 0, need: 1 }",
+    ),
+    ("header-136", "NotEnoughBytesInSource { got: 2, need: 5 }"),
+    ("header-200", "NotEnoughBytesInSource { got: 4, need: 37 }"),
+    ("header-255", "NotEnoughBytesInSource { got: 8, need: 64 }"),
+    ("raw-one-weight", "Ok(2)"),
+    ("raw-two-weights", "Ok(3)"),
+    ("raw-short", "NotEnoughBytesInSource { got: 1, need: 7 }"),
+    (
+        "four-stream",
+        "FSETableError(AccLogTooBig { got: 20, max: 6 })",
+    ),
+    ("zero-weight", "MissingWeights"),
+    ("all-high", "NotEnoughBytesInSource { got: 2, need: 4 }"),
+    ("leftover-3", "Ok(3)"),
+    ("leftover-5", "Ok(4)"),
+    ("deep-weights", "WeightBiggerThanMaxNumBits { got: 12 }"),
+];
+
+#[test]
+fn huffman_weight_headers_report_the_expected_error() {
+    use crate::huff0::HuffmanTable;
+    use alloc::format;
+
+    let cases = inputs();
+    assert_eq!(
+        cases.len(),
+        EXPECTED_HUFF0.len(),
+        "число случаев изменилось"
+    );
+    for ((label, data), (want_label, want)) in cases.iter().zip(EXPECTED_HUFF0) {
+        assert_eq!(label, want_label);
+        let mut table = HuffmanTable::new();
+        let got = match table.build_decoder(data) {
+            Ok(n) => format!("Ok({n})"),
+            Err(e) => format!("{e:?}"),
+        };
+        assert_eq!(got, *want, "вход {label}");
+    }
+}
+
+#[cfg(test)]
+fn inputs() -> alloc::vec::Vec<(&'static str, alloc::vec::Vec<u8>)> {
+    alloc::vec![
+        ("empty", alloc::vec![]),
+        ("one-zero", alloc::vec![0u8]),
+        ("one-one", alloc::vec![1u8]),
+        ("header-1-only", alloc::vec![1u8]),
+        ("header-127-only", alloc::vec![127u8]),
+        ("header-128-only", alloc::vec![128u8]),
+        ("header-136", alloc::vec![136u8, 0, 0]),
+        ("header-200", alloc::vec![200u8, 0, 0, 0, 0]),
+        ("header-255", alloc::vec![255u8, 0, 0, 0, 0, 0, 0, 0, 0]),
+        ("raw-one-weight", alloc::vec![128u8, 0x10]),
+        ("raw-two-weights", alloc::vec![130u8, 0x10, 0x20]),
+        ("raw-short", alloc::vec![140u8, 0x10]),
+        (
+            "four-stream",
+            alloc::vec![5u8, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0]
+        ),
+        // Weights whose sum forces a leftover that is not a power of two, and a max_bits above
+        // the format limit - both are properties of the weight vector, not of the bit stream.
+        ("zero-weight", alloc::vec![128u8, 0x00]),
+        ("all-high", alloc::vec![134u8, 0xFF, 0xF0]),
+        ("leftover-3", alloc::vec![131u8, 0x11, 0x10]),
+        ("leftover-5", alloc::vec![132u8, 0x11, 0x22, 0x00]),
+        (
+            "deep-weights",
+            alloc::vec![140u8, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC]
+        ),
+    ]
+}

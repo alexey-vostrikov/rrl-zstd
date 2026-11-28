@@ -557,6 +557,15 @@ fn compress_literals(
 ) -> Option<huff0_encoder::HuffmanTable> {
     let reset_idx = writer.index();
 
+    // A block whose bytes are all matches has no literals at all. An empty histogram has no
+    // Huffman tree to build - `build_from_data` would walk an all-zero count array backwards and
+    // index out of bounds - and there is nothing to compress, so write the raw form directly:
+    // a one-byte header declaring zero literals, exactly as `ZSTD_noCompressLiterals` does.
+    if literals.is_empty() {
+        raw_literals(literals, writer);
+        return None;
+    }
+
     let new_encoder_table = huff0_encoder::HuffmanTable::build_from_data(literals);
 
     let (encoder_table, new_table) = if let Some(_table) = last_table {

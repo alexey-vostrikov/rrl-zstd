@@ -2666,3 +2666,68 @@ fn frame_decoder_dictionary_registration() {
         "content_size обязан остаться прежним"
     );
 }
+/// A block made entirely of matches has no literals, and compressing one must not panic.
+///
+/// `compress_literals` built a Huffman table from the literals histogram unconditionally. With
+/// zero literals that histogram is all zeros, `build_tree` walks it backwards looking for a
+/// non-zero count and runs off the front of the array, and the encoder panicked with
+/// "index out of bounds: the len is 514 but the index is 18446744073709551615". The reference
+/// writes a one-byte raw header declaring zero literals instead, and so does the code now.
+///
+/// Both fixtures crashed the encoder before the fix and both are ordinary data: a block of
+/// alternating bytes, and a block of a counter-derived sequence, contain no literal bytes because
+/// every byte is covered by a match.
+#[test]
+fn a_block_without_literals_compresses_and_round_trips() {
+    extern crate std;
+    use crate::encoding::{CompressionLevel, FrameCompressor};
+    use std::io::Read;
+
+    let cases: [(&str, alloc::vec::Vec<u8>); 2] = [
+        (
+            "alternating bytes",
+            (0..200 * 1024)
+                .map(|i| if i % 2 == 0 { b'a' } else { b'b' })
+                .collect(),
+        ),
+        (
+            "counter-derived bytes",
+            (0..200 * 1024u32)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+                .collect(),
+        ),
+    ];
+
+    for (label, source) in cases {
+        let mut compressed: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        let mut compressor = FrameCompressor::new(CompressionLevel::Fastest);
+        compressor.set_source(source.as_slice());
+        compressor.set_drain(&mut compressed);
+        compressor.compress();
+        assert!(
+            !compressed.is_empty(),
+            "{}: сжатие обязано дать кадр, а не панику",
+            label
+        );
+
+        let mut decoder = crate::decoding::StreamingDecoder::new(compressed.as_slice()).unwrap();
+        let mut decoded: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        decoder.read_to_end(&mut decoded).unwrap();
+        assert_eq!(source, decoded, "{label}: данные обязаны совпасть");
+    }
+
+    // And the invariant is stated where the tree is built: an empty histogram has no tree, so it
+    // fails with a sentence instead of an out-of-bounds index.
+    let panic = std::panic::catch_unwind(|| {
+        crate::huff0::huff0_encoder::HuffmanTable::build_from_counts(&[0usize; 4]);
+    });
+    let message = *panic
+        .err()
+        .and_then(|e| e.downcast::<&'static str>().ok())
+        .expect("пустая гистограмма обязана падать");
+    assert!(
+        message.contains("empty histogram has no tree"),
+        "сообщение обязано называть причину, получено: {}",
+        message
+    );
+}

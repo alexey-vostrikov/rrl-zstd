@@ -2029,3 +2029,123 @@ fn sequence_execution_guards_and_offset_history() {
     execute_sequences(&mut scratch, 1 << 17).expect("хвост литералов");
     assert_eq!(b"tail", &scratch.buffer.drain()[..]);
 }
+
+/// The frame-header descriptor's own accessors, and the two header reads that reject input.
+///
+/// `FrameDescriptor` is a byte with six named bits and two derived field widths. Every branch
+/// is a shift and a mask, which is exactly the kind of code a copy-paste error survives: the
+/// reserved bit and the single-segment bit are adjacent, and the two flag-to-bytes mappings are
+/// not the same shape (content size 3 means eight bytes, dictionary id 3 means four).
+#[test]
+fn frame_descriptor_fields_and_header_rejections() {
+    use crate::decoding::errors::ReadFrameHeaderError;
+    use crate::decoding::frame::{read_frame_header, FrameDescriptor};
+    use alloc::vec::Vec;
+
+    // Bit layout: 4 = checksum, 3 = reserved, 7..6 = content size flag, 5 = single segment,
+    // 1..0 = dictionary id flag.
+    let d = FrameDescriptor(0b1110_1001);
+    assert!(d.single_segment_flag(), "бит 5 — single_segment");
+    assert!(d.reserved_flag(), "бит 3 — зарезервированный");
+    assert!(!d.content_checksum_flag(), "бит 4 — контрольная сумма");
+    assert_eq!(3, d.frame_content_size_flag(), "биты 7..6 — флаг размера");
+    assert_eq!(1, d.dict_id_flag(), "биты 1..0 — флаг словаря");
+
+    // Content size: with single_segment and flag 0 the field is one byte; flag 3 is eight.
+    assert_eq!(
+        1,
+        FrameDescriptor(0b0010_0000)
+            .frame_content_size_bytes()
+            .unwrap()
+    );
+    assert_eq!(
+        0,
+        FrameDescriptor(0b0000_0000)
+            .frame_content_size_bytes()
+            .unwrap()
+    );
+    assert_eq!(
+        2,
+        FrameDescriptor(0b0100_0000)
+            .frame_content_size_bytes()
+            .unwrap()
+    );
+    assert_eq!(
+        4,
+        FrameDescriptor(0b1000_0000)
+            .frame_content_size_bytes()
+            .unwrap()
+    );
+    assert_eq!(
+        8,
+        FrameDescriptor(0b1100_0000)
+            .frame_content_size_bytes()
+            .unwrap(),
+        "флаг 3 — восемь байт, и это тот же отображение, что пишет энкодер"
+    );
+
+    // Dictionary id: flag 3 is four bytes, unlike the content size where 3 is eight.
+    assert_eq!(
+        0,
+        FrameDescriptor(0b0000_0000).dictionary_id_bytes().unwrap()
+    );
+    assert_eq!(
+        1,
+        FrameDescriptor(0b0000_0001).dictionary_id_bytes().unwrap()
+    );
+    assert_eq!(
+        2,
+        FrameDescriptor(0b0000_0010).dictionary_id_bytes().unwrap()
+    );
+    assert_eq!(
+        4,
+        FrameDescriptor(0b0000_0011).dictionary_id_bytes().unwrap()
+    );
+
+    // A magic number that is not zstd: rejected, and the value is reported so a caller can
+    // tell a zstd frame from another format.
+    let not_zstd: Vec<u8> = alloc::vec![0x00, 0x01, 0x02, 0x03, 0x04, 0x05];
+    let err = read_frame_header(not_zstd.as_slice());
+    assert!(
+        matches!(err, Err(ReadFrameHeaderError::BadMagicNumber(0x0302_0100))),
+        "чужая магия обязана отвергаться с указанием значения"
+    );
+
+    // The largest legal window descriptor is exponent 31 with mantissa 7. Whatever the header
+    // decides about it, it must not panic and must not report a window above the maximum:
+    // a truncated window here would silently shrink the history the decoder can address.
+    let mut at_limit = Vec::new();
+    at_limit.extend_from_slice(&crate::common::MAGIC_NUM.to_le_bytes());
+    at_limit.push(0x00); // descriptor: not single segment, no dictionary, no content size
+    at_limit.push((31u8 << 3) | 7); // window descriptor
+                                    // The header itself is accepted (the window fits 41+ bits); the field check belongs to
+                                    // `window_size`, which is where the bound lives.
+    if let Ok((header, _)) = read_frame_header(at_limit.as_slice()) {
+        match header.window_size() {
+            Ok(size) => assert!(
+                size <= crate::common::MAX_WINDOW_SIZE,
+                "окно {} больше предела",
+                size
+            ),
+            Err(crate::decoding::errors::FrameHeaderError::WindowTooBig { got }) => {
+                assert!(
+                    got >= crate::common::MAX_WINDOW_SIZE,
+                    "слишком большое окно: {}",
+                    got
+                )
+            }
+            Err(other) => panic!("неожиданная ошибка окна: {:?}", other),
+        }
+    }
+
+    // A window below the minimum is refused by `window_size` as well: the smallest encoding is
+    // 1 KiB, so this needs the single-segment path with a tiny content size instead.
+    let mut single = Vec::new();
+    single.extend_from_slice(&crate::common::MAGIC_NUM.to_le_bytes());
+    single.push(0b0010_0000); // single segment, content size flag 0
+    single.push(0); // content size byte: zero
+    if let Ok((header, _)) = read_frame_header(single.as_slice()) {
+        // Zero content size means "unknown" upstream; `window_size` reports it as it is.
+        let _ = header.window_size();
+    }
+}

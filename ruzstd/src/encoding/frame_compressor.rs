@@ -620,4 +620,116 @@ mod tests {
             }
         }
     }
+
+    /// The accessor set on `FrameCompressor`, and `new_with_matcher`.
+    ///
+    /// Nine one-line wrappers that nothing called: `source`/`drain` and their `_mut`/`take_`
+    /// variants, plus the level getter/setter and `replace_matcher`. They exist so a caller can
+    /// drive the compressor without giving up ownership, and a wrapper that returns the wrong
+    /// field - or `take_*` that leaves the field set - is invisible to the corpus tests, which
+    /// only ever call `set_source`, `compress` and `drain`.
+    ///
+    /// `new_with_matcher` is the constructor for a caller who brings their own matcher; every
+    /// other test uses `new`, so this path had never been built.
+    #[test]
+    fn accessors_and_custom_matcher_constructor() {
+        use super::super::match_generator::{MatchGeneratorDriver, SLICE_SIZE};
+        use super::super::Matcher;
+        use super::CompressionLevel;
+
+        let data: &[u8] = b"the quick brown fox";
+        let mut compressor =
+            FrameCompressor::<&[u8], Vec<u8>, MatchGeneratorDriver>::new(CompressionLevel::Fastest);
+
+        // Nothing set yet: every accessor says so instead of panicking.
+        assert!(compressor.source().is_none(), "источник не задан");
+        assert!(compressor.drain().is_none(), "сток не задан");
+        assert!(compressor.source_mut().is_none());
+        assert!(compressor.drain_mut().is_none());
+
+        // set_source returns the previous value, which is None the first time and Some after.
+        assert!(compressor.set_source(data).is_none());
+        assert_eq!(
+            Some(data),
+            compressor.source().map(|s| *s),
+            "source() обязан вернуть заданный источник"
+        );
+        assert!(compressor.source_mut().is_some());
+
+        compressor.set_drain(Vec::new());
+        assert!(
+            compressor.drain().is_some(),
+            "drain() обязан вернуть заданный сток"
+        );
+
+        // take_* hands the value over and clears the slot - otherwise a second compress would
+        // write into a drain the caller has already claimed.
+        let taken = compressor.take_source().expect("источник был задан");
+        assert_eq!(data, taken);
+        assert!(
+            compressor.source().is_none(),
+            "take_source обязан очистить слот"
+        );
+        assert!(
+            compressor.take_source().is_none(),
+            "второй take_source даёт None"
+        );
+
+        assert!(compressor.take_drain().is_some());
+        assert!(
+            compressor.drain().is_none(),
+            "take_drain обязан очистить слот"
+        );
+
+        // `CompressionLevel` has no `PartialEq`, so the level is matched, not compared.
+        assert!(matches!(
+            compressor.compression_level(),
+            CompressionLevel::Fastest
+        ));
+        let old = compressor.set_compression_level(CompressionLevel::Best);
+        assert!(
+            matches!(old, CompressionLevel::Fastest),
+            "сеттер обязан вернуть прежний уровень"
+        );
+        assert!(matches!(
+            compressor.compression_level(),
+            CompressionLevel::Best
+        ));
+
+        // replace_matcher swaps and hands the old matcher back. The old one keeps the window
+        // it was built with, which is how a caller can tell the swap apart from a reset.
+        let replacement = MatchGeneratorDriver::new(SLICE_SIZE, 4);
+        let old_matcher = compressor.replace_matcher(replacement);
+        assert_eq!(
+            2 * SLICE_SIZE as u64,
+            old_matcher.window_size(),
+            "прежний матчер обязан сохранить своё окно"
+        );
+        assert_eq!(
+            4 * SLICE_SIZE as u64,
+            compressor
+                .replace_matcher(MatchGeneratorDriver::new(SLICE_SIZE, 1))
+                .window_size(),
+            "replace_matcher обязан вернуть тот матчер, что стоял до вызова"
+        );
+
+        // Built with a caller-supplied matcher instead of the default one.
+        let mut custom = FrameCompressor::new_with_matcher(
+            MatchGeneratorDriver::new(SLICE_SIZE, 2),
+            CompressionLevel::Fastest,
+        );
+        assert!(
+            matches!(custom.compression_level(), CompressionLevel::Fastest),
+            "new_with_matcher обязан запомнить уровень"
+        );
+        custom.set_source(data);
+        custom.set_drain(Vec::new());
+        custom.compress();
+        let out = custom.take_drain().expect("сток");
+        assert_eq!(
+            &[0x28, 0xb5, 0x2f, 0xfd],
+            &out[..4],
+            "кадр обязан начинаться с магии"
+        );
+    }
 }

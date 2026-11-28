@@ -139,10 +139,14 @@ impl FSETable {
     ///
     /// Reusing a table for a block that contains a symbol it never saw would look
     /// up an empty state list and panic, so this is checked before repeating.
-    pub(crate) fn can_encode(&self, codes: &[u8]) -> bool {
+    /// Whether every symbol a stream will use has a state in this table.
+    ///
+    /// Takes any iterator of symbols: the sequence section derives its symbols from
+    /// one struct per sequence, the Huffman weight writer from a plain byte slice.
+    pub(crate) fn can_encode(&self, codes: impl Iterator<Item = u8>) -> bool {
         codes
-            .iter()
-            .all(|&code| self.states[code as usize].probability != 0)
+            .into_iter()
+            .all(|code| self.states[code as usize].probability != 0)
     }
 
     /// Whether some symbol owns the entire probability space. Every transition out

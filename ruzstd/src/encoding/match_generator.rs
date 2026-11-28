@@ -777,21 +777,37 @@ impl MatchGenerator {
         if limit < self.min_match {
             return 0;
         }
+        let cursor = &last.data[pos..pos + limit];
+
         // The reference checks four bytes before it counts anything
         // (`MEM_read32(repMatch) == MEM_read32(ip2)` in the rep path). Without a
-        // pre-check of its own this function scanned far more than it matched:
-        // on incompressible data the uncapped overlap scan cost the matcher a
-        // second pass over every position (random-016k: 6.6 -> 12.7 ms debug).
-        for i in 0..offset.min(self.min_match - 1) {
-            let target = last.data[pos + i];
-            let Some(source) = self.source_byte_at(pos, offset - i) else {
-                return 0;
-            };
-            if target != source {
-                return 0;
+        // pre-check of its own this function scanned far more than it matched: on
+        // incompressible data the uncapped overlap scan cost the matcher a second
+        // pass over every position (random-016k: 6.6 -> 12.7 ms debug).
+        //
+        // The common case is the source sitting in this very entry, and then the
+        // check is one word comparison. Resolving the window entry first would be
+        // worse: most calls are rejected here and would pay for that scan.
+        let pre = offset.min(self.min_match - 1).min(limit);
+        if pre > 0 {
+            if offset <= pos {
+                let source = &last.data[pos - offset..pos - offset + pre];
+                if !Self::short_eq(&cursor[..pre], source) {
+                    return 0;
+                }
+            } else {
+                // The source starts in an older entry: follow the entries byte by
+                // byte, as the boundary logic below does.
+                for i in 0..pre {
+                    let Some(source) = self.source_byte_at(pos, offset - i) else {
+                        return 0;
+                    };
+                    if cursor[i] != source {
+                        return 0;
+                    }
+                }
             }
         }
-        let cursor = &last.data[pos..pos + limit];
 
         // The window entries are contiguous: an entry holding data at distance
         // `base_offset + pos` from the cursor. Find the one that starts at
@@ -825,6 +841,48 @@ impl MatchGenerator {
             index = 0;
         }
         matched
+    }
+
+    /// Compare two equally long runs of a few bytes without going through libc.
+    ///
+    /// `a == b` on slices compiles to a `memcmp` call, and for the four bytes this
+    /// compares the call costs more than the comparison: measured on the 1.1 MB book,
+    /// slice equality added 10.7 M instructions where the byte loop it replaced had
+    /// used 4.5 M. Widening to the largest integer that fits keeps it inline.
+    #[inline(always)]
+    fn short_eq(a: &[u8], b: &[u8]) -> bool {
+        debug_assert_eq!(a.len(), b.len());
+        match a.len() {
+            0 => true,
+            1 => a[0] == b[0],
+            2 => u16::from_le_bytes([a[0], a[1]]) == u16::from_le_bytes([b[0], b[1]]),
+            3 => {
+                u16::from_le_bytes([a[0], a[1]]) == u16::from_le_bytes([b[0], b[1]]) && a[2] == b[2]
+            }
+            4 => {
+                u32::from_le_bytes([a[0], a[1], a[2], a[3]])
+                    == u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+            }
+            5..=8 => {
+                let mut i = 0;
+                while i + 4 <= a.len() {
+                    let x = u32::from_le_bytes([a[i], a[i + 1], a[i + 2], a[i + 3]]);
+                    let y = u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+                    if x != y {
+                        return false;
+                    }
+                    i += 4;
+                }
+                while i < a.len() {
+                    if a[i] != b[i] {
+                        return false;
+                    }
+                    i += 1;
+                }
+                true
+            }
+            _ => Self::common_prefix_len(a, b) == a.len(),
+        }
     }
 
     /// Find the common prefix length between two byte slices

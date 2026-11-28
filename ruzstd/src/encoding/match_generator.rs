@@ -205,7 +205,14 @@ impl SuffixStore {
 
     #[inline(always)]
     fn get(&self, suffix: &[u8]) -> Option<usize> {
-        let key = self.short_key(suffix);
+        self.get_key(self.short_key(suffix))
+    }
+
+    /// Look up an already computed key. The key depends only on the bytes at the
+    /// cursor, so the search computes it once and asks every window entry with it -
+    /// otherwise each entry hashes the same five bytes again.
+    #[inline(always)]
+    fn get_key(&self, key: usize) -> Option<usize> {
         match self.slots[key] {
             0 => None,
             encoded => Some(encoded as usize - 1),
@@ -563,9 +570,12 @@ impl MatchGenerator {
         // The key bytes always come from the cursor in the current entry; older
         // entries are only consulted for their stored positions.
         let data_slice = &self.window[last_idx].data[pos..];
+        // Hash once: every entry must agree on the key, and the entries are only
+        // consulted for the positions they hold.
+        let key = self.window[last_idx].suffixes.short_key(data_slice);
         let mut candidate: Option<(usize, usize)> = None;
         for (entry_idx, entry) in self.window.iter().enumerate() {
-            let mut next = entry.suffixes.get(data_slice);
+            let mut next = entry.suffixes.get_key(key);
             let mut walked = 0u8;
             // Walk `chain_depth` older occurrences: the bucket head may be a hash
             // collision from a nearby position, hiding the real match behind it.

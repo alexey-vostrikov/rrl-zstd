@@ -3058,3 +3058,76 @@ fn literals_of_a_single_byte_are_stored_as_rle() {
     decoder.read_to_end(&mut decoded).unwrap();
     assert_eq!(source, decoded, "данные обязаны совпасть");
 }
+
+/// A fixed input compressed to fixed sizes, on every level.
+///
+/// The round-trip tests answer "does the decoder recover the bytes", which stays true when the
+/// encoder picks worse matches: a broken `count_forward` or a hash that returns a constant still
+/// produces a valid frame, only a larger one. Mutation testing showed the consequence - every
+/// mutant that changes the choice of matches survived, and one file alone had fourteen of them.
+///
+/// These sizes are the crate's own, and they are worse than the reference on the same input
+/// (zstd 1.4.8 with `wlog=17`: 908, 845, 762, 714 bytes), which is why the assertion is on this
+/// crate's numbers rather than on parity: the test guards against a silent change in compressed
+/// size, and improving the encoder is expected to update the table deliberately.
+///
+/// The frames were checked against zstd 1.4.8: it decompresses all four and returns the input.
+#[test]
+fn a_fixed_input_compresses_to_fixed_sizes() {
+    use crate::encoding::{CompressionLevel, FrameCompressor};
+    use std::format;
+
+    // Deterministic and structured: repeated words, a number every seventh word, a newline every
+    // fortieth. Written out rather than generated from the encoder's own constants, so a change
+    // to those constants moves only one side of the comparison.
+    let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let words = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
+    let mut state: u64 = 12_345;
+    for i in 0..600usize {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        data.extend_from_slice(words[(state >> 33) as usize % words.len()].as_bytes());
+        data.push(b' ');
+        if i % 7 == 0 {
+            data.extend_from_slice(format!("{i}").as_bytes());
+        }
+        if i % 40 == 0 {
+            data.push(b'\n');
+        }
+    }
+    assert_eq!(
+        3859,
+        data.len(),
+        "вход обязан быть тем же, на котором сняты размеры"
+    );
+
+    let cases = [
+        ("fastest", CompressionLevel::Fastest, 927usize),
+        ("default", CompressionLevel::Default, 863),
+        ("better", CompressionLevel::Better, 806),
+        ("best", CompressionLevel::Best, 806),
+    ];
+
+    for (name, level, expected) in cases {
+        let mut out: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        let mut compressor = FrameCompressor::new(level);
+        compressor.set_source(data.as_slice());
+        compressor.set_drain(&mut out);
+        compressor.compress();
+        assert_eq!(
+            expected,
+            out.len(),
+            "{}: размер кадра изменился; если сжатие улучшено намеренно, обновите таблицу",
+            name
+        );
+
+        // The frame still has to decode, or the size assertion above would be satisfied by a
+        // compressor that produced garbage.
+        let mut decoder = crate::decoding::StreamingDecoder::new(out.as_slice())
+            .expect("кадр обязан читаться собственным декодером");
+        let mut round: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut round).expect("кадр обязан распаковываться");
+        assert_eq!(data, round, "{}: байты обязаны совпасть", name);
+    }
+}

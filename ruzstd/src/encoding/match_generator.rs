@@ -55,6 +55,11 @@ fn fast_hash(buf: &[u8], at: usize, mls: usize, hlog: u32) -> usize {
         4 => (2_654_435_761u64, 32),
         5 => (889_523_592_379, 40),
         6 => (227_718_039_650_203, 48),
+        // `ZSTD_hash8` multiplies without the pre-shift, which the formula above expresses as a
+        // shift of 64. Sharing the hash7 prime here was wrong: the reference's constants differ
+        // for 7 and 8, and a future level that asks for an eight-byte key would have silently
+        // hashed with the wrong prime.
+        8 => (0xCF1B_BCDC_B7A5_6463, 64),
         _ => (58_295_818_150_454_627, 56),
     };
     (((value << (64 - shift)).wrapping_mul(prime)) >> (64 - hlog)) as usize
@@ -2149,5 +2154,170 @@ mod window_and_store {
                 blocks
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod reference_hash {
+    use super::fast_hash;
+
+    /// Values of `ZSTD_hashPtr` computed from the C source (zstd 1.4.8,
+    /// `lib/compress/zstd_compress_internal.h`) by an independent model of the same arithmetic,
+    /// not by calling `fast_hash`. The buffer is the byte sequence 0..=19 and `hlog` is 14.
+    ///
+    /// Every branch of the `match` is pinned, which is what the round trip could not do: a hash
+    /// that returns a constant, or that uses the wrong prime, still produces a valid frame - just
+    /// a larger one - so the survivors here were 8 of 8.
+    #[test]
+    fn the_hash_matches_the_reference_constants() {
+        let buf: alloc::vec::Vec<u8> = (0..20u8).collect();
+        let cases: [(usize, [usize; 3]); 5] = [
+            (4, [3958, 4057, 4253]),
+            (5, [1513, 1370, 1082]),
+            (6, [3144, 11096, 10616]),
+            (7, [11726, 14923, 4934]),
+            (8, [5406, 15864, 4011]),
+        ];
+
+        for (mls, expected) in cases {
+            let got = [
+                fast_hash(&buf, 0, mls, 14),
+                fast_hash(&buf, 4, mls, 14),
+                fast_hash(&buf, 12, mls, 14),
+            ];
+            assert_eq!(
+                expected, got,
+                "mls {}: хеш обязан совпасть с ZSTD_hashPtr эталона",
+                mls
+            );
+        }
+    }
+
+    /// The key reads at most eight bytes and zero-pads past the end of the buffer, so a hash at
+    /// the last byte is well defined instead of a panic or a read of the neighbouring allocation.
+    #[test]
+    fn the_hash_zero_pads_at_the_end_of_the_buffer() {
+        let buf: alloc::vec::Vec<u8> = (0..20u8).collect();
+
+        // One byte left: the word is that byte followed by seven zeros, whatever `mls` asks for.
+        // All the levels agree here because the pre-shift moves the zero bytes out of the way.
+        let tail = fast_hash(&buf, 19, 7, 14);
+        assert_eq!(6083, tail, "хеш последнего байта");
+
+        // A buffer shorter than the read is padded rather than read past.
+        let short = [19u8];
+        assert_eq!(
+            tail,
+            fast_hash(&short, 0, 7, 14),
+            "один байт и буфер без хвоста дают один и тот же ключ"
+        );
+
+        // And the key never leaves the table it indexes.
+        for at in 0..buf.len() {
+            for mls in 4..=8 {
+                for hlog in [10u32, 14, 17] {
+                    assert!(
+                        fast_hash(&buf, at, mls, hlog) < (1usize << hlog),
+                        "at {}, mls {}, hlog {}: ключ обязан попадать в таблицу",
+                        at,
+                        mls,
+                        hlog
+                    );
+                }
+            }
+        }
+    }
+
+    /// The hash is a function of the first `mls` bytes and of nothing after them: changing a byte
+    /// past the key length must not move the key, and changing one inside it must.
+    #[test]
+    fn the_hash_reads_exactly_the_key_bytes() {
+        let base: alloc::vec::Vec<u8> = (0..20u8).collect();
+
+        for mls in [5usize, 6, 7] {
+            let h = fast_hash(&base, 0, mls, 14);
+
+            // A byte after the key window does not participate.
+            let mut later = base.clone();
+            later[mls] = later[mls].wrapping_add(1);
+            assert_eq!(
+                h,
+                fast_hash(&later, 0, mls, 14),
+                "mls {}: байт за пределами ключа не участвует",
+                mls
+            );
+
+            // A byte inside it does.
+            let mut inside = base.clone();
+            inside[0] = inside[0].wrapping_add(1);
+            assert_ne!(
+                h,
+                fast_hash(&inside, 0, mls, 14),
+                "mls {}: первый байт ключа обязан участвовать",
+                mls
+            );
+        }
+    }
+
+    /// `count_forward` measures the common prefix and stops at `end`, the end of the block.
+    ///
+    /// The two loops meet at a boundary the round trip never exercises: when the overlap is empty
+    /// (`limit == 0`) the byte loop must not read at all, and `matched < limit` versus `<=` differs
+    /// precisely there - with `<=` it reads one byte past the block and reports a one-byte match
+    /// where there is none.
+    #[test]
+    fn count_forward_stops_at_the_end_of_the_block() {
+        use super::count_forward;
+
+        // Empty block: the overlap is zero length even though the bytes behind it are equal.
+        let buf = b"abcdefghabcdefgh";
+        assert_eq!(
+            0,
+            count_forward(buf, 0, 8, 8),
+            "пустой блок не даёт совпадения, даже если байты за концом равны"
+        );
+
+        // Eight bytes equal, then a difference in the first byte of the second word.
+        let mut word = alloc::vec::Vec::new();
+        word.extend_from_slice(b"01234567");
+        word.extend_from_slice(b"0123456X");
+        assert_eq!(
+            7,
+            count_forward(&word, 0, 8, 16),
+            "семь байт совпадают, восьмой различается"
+        );
+        assert_eq!(
+            7,
+            count_forward(&word, 8, 0, 16),
+            "то же в обратную сторону"
+        );
+
+        // The first word differs immediately.
+        let mut early = alloc::vec::Vec::new();
+        early.extend_from_slice(b"X1234567");
+        early.extend_from_slice(b"01234567");
+        assert_eq!(
+            0,
+            count_forward(&early, 0, 8, 16),
+            "расхождение в первом байте"
+        );
+
+        // A short tail after whole words is compared byte by byte.
+        let mut tail = alloc::vec::Vec::new();
+        tail.extend_from_slice(b"abcdefghijkl");
+        tail.extend_from_slice(b"abcdefghijkX");
+        assert_eq!(
+            11,
+            count_forward(&tail, 0, 12, 24),
+            "одиннадцать байт совпадают, двенадцатый нет"
+        );
+
+        // And the whole overlap is counted when the bytes are equal throughout.
+        let same = [b'z'; 24];
+        assert_eq!(
+            12,
+            count_forward(&same, 0, 12, 24),
+            "совпадение до самого конца блока"
+        );
     }
 }

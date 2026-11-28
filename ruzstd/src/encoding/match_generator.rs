@@ -2474,9 +2474,34 @@ mod fast_strategy {
     use crate::encoding::{CompressionLevel, Matcher, Sequence};
 
     /// A sequence as `(literals, match_len, offset)`; the closing literal run has `match_len` 0.
-    type Seq = (usize, usize, usize);
+    pub(super) type Seq = (usize, usize, usize);
 
     /// The sequences the fast strategy emits for a block, with no regard for how they are coded.
+    pub(super) fn sequences_at(data: &[u8], level: CompressionLevel) -> alloc::vec::Vec<Seq> {
+        sequences_with(data, level)
+    }
+
+    /// The sequences any level emits for a block.
+    pub(super) fn sequences_with(data: &[u8], level: CompressionLevel) -> alloc::vec::Vec<Seq> {
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 4);
+        driver.reset(level);
+        let mut space = driver.get_next_space();
+        space.clear();
+        space.extend_from_slice(data);
+        driver.commit_space(space);
+
+        let mut out = alloc::vec::Vec::new();
+        driver.start_matching(|sequence| match sequence {
+            Sequence::Triple {
+                literals,
+                offset,
+                match_len,
+            } => out.push((literals.len(), match_len, offset)),
+            Sequence::Literals { literals } => out.push((literals.len(), 0, 0)),
+        });
+        out
+    }
+
     fn sequences(data: &[u8]) -> alloc::vec::Vec<Seq> {
         let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 4);
         driver.reset(CompressionLevel::Fastest);
@@ -2499,7 +2524,7 @@ mod fast_strategy {
 
     /// Inputs chosen so every branch of the loop is reached: the rep path, both hash probes, the
     /// backward catch-up, the follow-on loop over `rep[1]`, and the trailing literal run.
-    fn inputs() -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
+    pub(super) fn inputs() -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
         let mut cases: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
         let mut push = |v: &[u8]| cases.push(v.to_vec());
 
@@ -2586,7 +2611,7 @@ mod fast_strategy {
         cases
     }
 
-    fn digest(sequences: &[Seq]) -> u64 {
+    pub(super) fn digest(sequences: &[Seq]) -> u64 {
         use std::format;
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for (literals, match_len, offset) in sequences {
@@ -2869,5 +2894,176 @@ mod match_verification {
 
         let conservative = generator_cut_at(b"abcabcabcabc", 6);
         conservative.debug_check_match(5, 3);
+    }
+}
+
+#[cfg(test)]
+mod lazy_strategy {
+    use super::fast_strategy::{digest, inputs, sequences_at};
+    use crate::encoding::CompressionLevel;
+
+    /// The same grid as the fast strategy, at level 3.
+    ///
+    /// Level 3 runs the lazy matcher with `lazy_depth` 2, a different loop: it looks ahead two
+    /// positions and weighs each candidate against the current best by a gain formula
+    /// (`len * 4 - highbit(offset)`), where the fast strategy takes the first match it finds. None
+    /// of that is visible to the round trip, and none of it was tested - six mutants in the
+    /// lookahead survived the fast-strategy tests simply because that loop never ran at level 1.
+    ///
+    /// The digests are measured values, like the fast grid's: a deliberate change to the matcher
+    /// updates them.
+    #[test]
+    fn the_lazy_strategy_sequences_are_unchanged_over_the_grid() {
+        let all = inputs();
+        let expected: [u64; 91] = [
+            8968897823674875979,
+            1518957881788236721,
+            6632152193894783158,
+            283625988550580351,
+            9984079830129138123,
+            13536655857154367136,
+            15588574835650420969,
+            1673693688308495103,
+            6415451535302725564,
+            17538866325211311007,
+            12796417959293292003,
+            17797914899544298649,
+            15031723799208489973,
+            319969428653707325,
+            4992880967197564168,
+            16552510084182010301,
+            9468858803998310943,
+            16552510084182010301,
+            5756290450864365690,
+            691180009923394996,
+            5756290450864365690,
+            9468858803998310943,
+            15891990150378846105,
+            9468858803998310943,
+            691180009923394996,
+            11253422391215590771,
+            691180009923394996,
+            15891990150378846105,
+            12293686499303944974,
+            15891990150378846105,
+            11253422391215590771,
+            16111766619934475057,
+            16111766619934475057,
+            14404527561422219468,
+            2050758203535381610,
+            6940975855701227117,
+            4499060252316365816,
+            12919510649330264678,
+            6175067289519491966,
+            6549509652370164003,
+            15427081548674217953,
+            2593232325882079174,
+            2606039022225412325,
+            10326226249459306311,
+            3615289334694769772,
+            4632979170189182871,
+            6555077963385049690,
+            9361151007424298395,
+            1673693688308495103,
+            9174686443634792645,
+            9891187926323694497,
+            1474287512914778568,
+            17236216784946145000,
+            15943263587290381873,
+            1920978422835916441,
+            7030877330473828735,
+            12718195029353584528,
+            512492922304543992,
+            8242303439493093989,
+            5423146944985367554,
+            4740968125021159370,
+            13626939744251205410,
+            9763475773157019361,
+            3132610312917980685,
+            2524466430305867747,
+            7983622736621489255,
+            15944341024166944053,
+            8380147268439694060,
+            10728064974093052035,
+            2484921910379791375,
+            1773997103393078017,
+            7057247777796691868,
+            17120935727943470391,
+            4055644376251734672,
+            5452166708108925337,
+            15984126536478929666,
+            8067464498975055173,
+            12375347140294547078,
+            7280651916326247401,
+            17650295724279082144,
+            7801306236697433686,
+            13940018054987131042,
+            16288606683250889084,
+            17809658178231075871,
+            7801306236697433686,
+            14664213713420787696,
+            1405063809628411971,
+            17673340206154408271,
+            9098318610529689463,
+            7995787956020770138,
+            7095739940680261824,
+        ];
+
+        assert_eq!(91, all.len(), "сетка входов изменилась");
+        for (index, data) in all.iter().enumerate() {
+            assert_eq!(
+                expected[index],
+                digest(&sequences_at(data, CompressionLevel::Better)),
+                "вход {}: последовательности ленивой стратегии изменились",
+                index
+            );
+        }
+    }
+
+    /// What the lookahead check does *not* cover, stated so it is not mistaken for debt later.
+    ///
+    /// Three mutants in the lookahead survive every input tried: `lits` computed as `ip + ..`
+    /// instead of `ip - ..` at both sites, and the block-end guard `lazy_depth >= 2 && ip +
+    /// min_match < data_len` turned into `||` or into `<=`. The first is provably equivalent: on
+    /// entry `ip == suffix_idx == last_idx_in_sequence` and the loop increments `ip` before
+    /// computing `lits`, so `lits` is 1 (and 2 on the lazy2 pass) whichever way it is computed,
+    /// and `repeat_offsets` only distinguishes zero from non-zero. The two guard variants are not
+    /// proved equivalent, only unobserved: entering one extra lookahead iteration past the block
+    /// end finds no candidate, because every lookup there is bounded by `min_match` and the data
+    /// left is shorter than that.
+    ///
+    /// And on the real descriptors, where the lazy loop actually has something to choose between.
+    #[test]
+    fn the_lazy_strategy_sequences_on_real_descriptors_are_unchanged() {
+        let cases: [(&str, &[u8], u64); 4] = [
+            (
+                "392-байтовый дескриптор",
+                include_bytes!("../../tests/fixtures/fast-delegated-012.bin"),
+                14788293210172875344,
+            ),
+            (
+                "624-байтовый дескриптор",
+                include_bytes!("../../tests/fixtures/fast-delegated-020.bin"),
+                5625212712742393815,
+            ),
+            (
+                "1508-байтовый дескриптор",
+                include_bytes!("../../tests/fixtures/fast-delegated-050.bin"),
+                4064465996749432673,
+            ),
+            (
+                "шаблон GPO",
+                include_bytes!("../../tests/fixtures/fast-gpttmpl.inf"),
+                11094875629629519770,
+            ),
+        ];
+        for (name, bytes, expected) in cases {
+            assert_eq!(
+                expected,
+                digest(&sequences_at(bytes, CompressionLevel::Better)),
+                "{}: последовательности изменились",
+                name
+            );
+        }
     }
 }

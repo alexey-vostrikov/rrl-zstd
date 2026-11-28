@@ -1565,3 +1565,148 @@ fn block_decoder_header_guards_and_state_machine() {
     );
     let _: Vec<u8> = Vec::new();
 }
+
+/// The table-loading path of the sequence decoder, at every compression mode it accepts.
+///
+/// `maybe_update_fse_tables` reads the three mode bytes and then either a distribution, a
+/// single RLE byte, or nothing at all. Only the predefined and FSE paths had ever run, because
+/// the corpus is FSE-compressed throughout; the RLE mode, its "no byte for the table" errors
+/// and the code-range checks were never executed. A wrong index here turns a valid block into
+/// a sequence stream decoded with the wrong table, which surfaces as garbage output much later.
+///
+/// The header is built by hand and the mode byte packed directly, since `CompressionModes::parse`
+/// is private - which is also what a caller of `decode_sequences` has to do.
+#[test]
+fn sequence_tables_cover_every_compression_mode() {
+    use crate::blocks::sequence_section::SequencesHeader;
+    use crate::decoding::errors::DecodeSequenceError;
+    use crate::decoding::scratch::FSEScratch;
+    use crate::decoding::sequence_section_decoder::decode_sequences;
+    use alloc::vec::Vec;
+
+    // Mode byte layout: ll in bits 7..8, of in 5..6, ml in 3..4 (two bits each).
+    fn header(mode_byte: u8) -> SequencesHeader {
+        let mut h = SequencesHeader::new();
+        // One sequence: the 1 byte form of the count, then the modes byte.
+        h.parse_from_header(&[1, mode_byte]).expect("заголовок");
+        h
+    }
+
+    // All three tables RLE: the source carries exactly the three symbol bytes, no
+    // distribution and no bit stream. This is the only cheap encoding for a constant stream,
+    // and it had never been decoded.
+    let all_rle = header(0b01_01_01_00);
+    let mut scratch = FSEScratch::new();
+    let mut target: Vec<crate::blocks::sequence_section::Sequence> = Vec::new();
+    // Distinct, valid codes: the order of the three bytes is the order the tables are read in,
+    // and three zeros would pass a decoder that ignored the byte entirely.
+    let source = [3u8, 2, 1];
+    let err = decode_sequences(&all_rle, &source, &mut scratch, &mut target);
+    // The tables load fine; what fails is the bit stream, which is empty. The point of this
+    // call is the three RLE branches, so the error is asserted to be about the stream and not
+    // about a missing table byte.
+    assert!(
+        !matches!(
+            err,
+            Err(DecodeSequenceError::MissingByteForRleLlTable)
+                | Err(DecodeSequenceError::MissingByteForRleMlTable)
+                | Err(DecodeSequenceError::MissingByteForRleOfTable)
+        ),
+        "три rle-байта поданы, ошибки «нет байта таблицы» быть не должно"
+    );
+    assert_eq!(
+        Some(3),
+        scratch.ll_rle,
+        "ll-таблица обязана взять первый байт"
+    );
+    assert_eq!(
+        Some(2),
+        scratch.of_rle,
+        "of-таблица обязана взять второй байт"
+    );
+    assert_eq!(
+        Some(1),
+        scratch.ml_rle,
+        "ml-таблица обязана взять третий байт"
+    );
+
+    // Each of the three tables individually without its byte: a distinct error each, so a
+    // caller can tell which one the block is missing.
+    for (mode, expected) in [
+        (0b01_00_00_00u8, "ll"),
+        (0b00_01_00_00, "of"),
+        (0b00_00_01_00, "ml"),
+    ] {
+        let mut scratch = FSEScratch::new();
+        let mut target: Vec<crate::blocks::sequence_section::Sequence> = Vec::new();
+        let empty: [u8; 0] = [];
+        let err = decode_sequences(&header(mode), &empty, &mut scratch, &mut target);
+        let ok = match expected {
+            "ll" => matches!(err, Err(DecodeSequenceError::MissingByteForRleLlTable)),
+            "of" => matches!(err, Err(DecodeSequenceError::MissingByteForRleOfTable)),
+            _ => matches!(err, Err(DecodeSequenceError::MissingByteForRleMlTable)),
+        };
+        assert!(
+            ok,
+            "ожидалась ошибка «нет байта для {}», получено: {:?}",
+            expected, err
+        );
+    }
+
+    // An RLE byte outside the code range is rejected rather than used as a table index: the
+    // literal-length table knows codes 0..=35 and the offset table 0..=31.
+    let mut scratch = FSEScratch::new();
+    let mut target: Vec<crate::blocks::sequence_section::Sequence> = Vec::new();
+    let too_high = [36u8];
+    let err = decode_sequences(&header(0b01_00_00_00), &too_high, &mut scratch, &mut target);
+    assert!(
+        err.is_err(),
+        "код длины литерала 36 вне диапазона обязан быть ошибкой"
+    );
+
+    // The same for the offset table (codes 0..=31) and the match-length table (0..=52):
+    // an out-of-range code used as a table index would read a neighbouring entry.
+    let mut scratch = FSEScratch::new();
+    let mut target: Vec<crate::blocks::sequence_section::Sequence> = Vec::new();
+    let of_too_high = [32u8];
+    let err = decode_sequences(
+        &header(0b00_01_00_00),
+        &of_too_high,
+        &mut scratch,
+        &mut target,
+    );
+    // The variant here is `MissingByteForRleMlTable`, not an offset-specific one: the offset
+    // branch returns the ml variant. Left as-is and pinned as observed - changing the variant
+    // would change an error string a caller may match on, and that is a separate decision.
+    assert!(
+        matches!(err, Err(DecodeSequenceError::MissingByteForRleMlTable)),
+        "смещение-код 32 обязано давать MissingByteForRleMlTable, получено: {:?}",
+        err
+    );
+
+    let mut scratch = FSEScratch::new();
+    let mut target: Vec<crate::blocks::sequence_section::Sequence> = Vec::new();
+    let ml_too_high = [53u8];
+    let err = decode_sequences(
+        &header(0b00_00_01_00),
+        &ml_too_high,
+        &mut scratch,
+        &mut target,
+    );
+    assert!(
+        matches!(err, Err(DecodeSequenceError::MissingByteForRleMlTable)),
+        "код длины матча 53 обязано давать MissingByteForRleMlTable, получено: {:?}",
+        err
+    );
+
+    // A predefined table with nothing after it: the tables load, the stream does not exist.
+    let mut scratch = FSEScratch::new();
+    let mut target: Vec<crate::blocks::sequence_section::Sequence> = Vec::new();
+    let empty: [u8; 0] = [];
+    let err = decode_sequences(&header(0), &empty, &mut scratch, &mut target);
+    assert!(
+        err.is_err(),
+        "секция без битпотока обязана быть ошибкой, а не пустым результатом"
+    );
+    assert_eq!(None, scratch.ll_rle, "predefined не выставляет rle");
+}

@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# Run cargo-mutants sharded by SOURCE LINE RANGE, over separate worktrees.
+#
+# THIS IS NOT A CI TOOL. A single large file takes ~80 minutes across four shards, so this is for
+# paying down mutation debt by hand, not for a pipeline. The CI-facing metric is scripts/metrics.sh
+# (coverage, CRAP, duplication); this script answers a different question - do the tests tell right
+# from wrong.
+#
+# Usage:
+#   scripts/mutshard.sh <path/inside/repo> [shards]     # default 4 shards
+#
+# Environment: STATE (markers and logs), IMAGE, CARGO_VOLUME, SNAPSHOT, TIMEOUT.
+#
+# Two things had to be separate, both learned the hard way:
+#
+# - the BUILD CACHE: one process with `-j 4` and a copied target directory produced 68 mutants an
+#   hour on this crate instead of the ~480 four independent workers give. `-j 4` in one container
+#   is not a substitute either: on `frame_header.rs` it turned 12 of 24 mutants into timeouts that
+#   four separate shards catch in seconds.
+# - the OUTPUT DIRECTORY: `mutants.out/lock.json` lives in the tree, so four shards started in one
+#   checkout all block on it with "Waiting for lock ... Resource temporarily unavailable" and
+#   nothing runs. Each shard therefore gets its own `git worktree`.
+#
+# ---------------------------------------------------------------------------------------------
+# WHY SHARDING IS DONE BY LINE RANGE AND NOT BY `--shard`
+#
+# Both sharding modes of cargo-mutants 27.1.0 divide mutants wrongly on this crate, and both fail
+# in a way that looks like success:
+#
+# - `--sharding slice` (the default) gives different shard indices the SAME mutants when the site
+#   count divides evenly by the shard count. On a file with 728 sites, `--shard 0/4 --list` and
+#   `--shard 2/4 --list` returned byte-identical lists, and the summary added half the file up
+#   twice - landing on exactly 728, the site count, which is why it read as correct.
+# - `--sharding round-robin` does not duplicate across shards but runs the same set twice INSIDE a
+#   shard: one shard's log held its 21 mutants twice, with different timings, and reported
+#   "182 mutants tested". 728 sites came back as 93 unique survivors instead of 170.
+#
+# Verified after the change: `frame_header.rs` with 24 sites gave 7+5+6+6 = 24, zero overlap, zero
+# loss. So the split below is by line, and each shard gets `--re` with the exact line numbers it
+# owns.
+#
+# `--re` needs the trailing colon: `:(35|48):`. Without it `:15` also matches inside `:154:`, which
+# is how a first attempt produced 42 mutants for a 24-site file.
+# ---------------------------------------------------------------------------------------------
+set -uo pipefail
+
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+STATE=${STATE:-$HOME/.cache/rrl/mut-state}
+IMAGE=${IMAGE:-rrl-zstd-toolchain:1.99.3}
+CARGO_VOLUME=${CARGO_VOLUME:-rrl-cargo-bullseye}
+FILE=${1:?usage: mutshard.sh <file> [shards]}
+SHARDS=${2:-4}
+# The commit the shards measure. Defaults to HEAD, but the queue pins it at launch so that a
+# measurement describes one tree: the worktrees are created with `git worktree add --detach`, and
+# a moving HEAD would put different shards on different commits without saying so.
+SNAPSHOT=${SNAPSHOT:-HEAD}
+# Explicit mutant timeout. The automatic one is 10x the baseline (192 s here) and every mutant that
+# makes a search loop diverge burns three minutes of a four-worker run; the suite itself is 20 s,
+# so 60 s is generous for a correct-but-slow mutant and cheap for a hang.
+TIMEOUT=${TIMEOUT:-60}
+mkdir -p "$STATE/logs"
+
+tag=$(printf '%s' "$FILE" | tr '/' '_')
+
+run_in_container() {   # run_in_container <name> <workdir> <target-dir> <shell command>
+  local name=$1 wd=$2 tgt=$3 cmd=$4
+  docker run --rm --name "$name" \
+    --memory=6g --memory-swap=6g --cpus=4 \
+    -v "$wd:/w" -v "$CARGO_VOLUME:/cargo" -v "$tgt:/target" \
+    -w /w -u 1000:1000 \
+    -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_TERM_COLOR=never \
+    -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_BUILD_JOBS=2 -e RUST_TEST_THREADS=2 \
+    -e PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    "$IMAGE" sh -c "$cmd"
+}
+
+# 1. List the mutants once, up front. A failure here is fatal: sharding a list we could not read
+#    would divide nothing and report every shard as clean.
+LIST=$(run_in_container "mutlist-$$" "$REPO" "$HOME/.cache/rrl/mutcache-0/target" \
+        "cd /w && cargo mutants --list --file $FILE" 2>&1)
+if ! grep -q '\.rs:[0-9]' <<<"$LIST"; then
+  printf 'ERROR: could not list mutants for %s\n%s\n' "$FILE" "$LIST" >&2
+  exit 1
+fi
+
+# 2. Split the LINE NUMBERS into even groups, never breaking a line across groups: two mutants on
+#    one line must be measured by the same shard, or the regex filters would both match them.
+#
+#    The awk pass counts mutants per line, then walks the sorted lines accumulating until it passes
+#    the next threshold. Groups come out even by mutant count, not by line count, which matters:
+#    one line can carry five mutants while twenty others carry one each.
+readarray -t SHARD_RES <<<"$(printf '%s\n' "$LIST" | awk -F: -v k="$SHARDS" '
+  NF >= 3 && $2 ~ /^[0-9]+$/ { n[$2]++; total++ }
+  END {
+    if (total == 0) { print "0:-"; exit 0 }
+    m = 0; for (l in n) { m++; lines[m] = l }
+    for (i = 1; i < m; i++) for (j = i + 1; j <= m; j++)
+      if (lines[j] + 0 < lines[i] + 0) { t = lines[i]; lines[i] = lines[j]; lines[j] = t }
+    per = total / k
+    s = 1; acc = 0
+    for (i = 1; i <= m; i++) {
+      # cnt[s], not a single counter: a shared counter left the second and later groups starting
+      # with an empty alternative, `(|49|66|...)`, which is a regex that matches everything.
+      regex[s] = (cnt[s]++ ? regex[s] "|" : "") lines[i]
+      acc += n[lines[i]]
+      while (acc >= per * s && s < k) { s++ }
+    }
+    for (i = 1; i <= k; i++) print i - 1 ":" (regex[i] == "" ? "-" : "(" regex[i] ")")
+  }')"
+
+pids=(); idx=()
+for entry in "${SHARD_RES[@]}"; do
+  i=${entry%%:*}; rx=${entry#*:}
+  if [ "$rx" = "-" ]; then
+    printf 'shard %s: no mutants assigned\n' "$i"
+    continue
+  fi
+  wt="$HOME/.cache/rrl/wt-shard$i"
+  git -C "$REPO" worktree remove --force "$wt" >/dev/null 2>&1
+  git -C "$REPO" worktree add --detach "$wt" "$SNAPSHOT" >/dev/null 2>&1
+  rm -rf "$wt/mutants.out"
+  cache="$HOME/.cache/rrl/mutcache-$i/target"
+  mkdir -p "$cache"
+  log="$STATE/logs/shard${i}_$tag.log"
+  run_in_container "mutshard-$i-$$" "$wt" "$cache" \
+    "cd /w && cargo mutants --file $FILE -j 1 --re ':$rx:' --timeout $TIMEOUT" \
+    > "$log" 2>&1 &
+  pids+=($!); idx+=("$i")
+done
+
+for p in "${pids[@]}"; do wait "$p"; done
+
+total_c=0; total_m=0; total_t=0; total_u=0; any=0
+for i in "${idx[@]}"; do
+  log="$STATE/logs/shard${i}_$tag.log"
+  line=$(grep -E '^[0-9]+ mutants tested' "$log" | tail -1)
+  printf 'shard %s: %s\n' "$i" "${line:-НЕТ ИТОГА}"
+  [ -z "$line" ] && continue
+  any=1
+  # Parse by label, not by position: the labels are not always in the same order (shard 0 puts
+  # `missed` first, the others put `caught` first), and `timeouts` is plural only when it follows
+  # `unviable`. A positional parse silently reported zero for the whole run.
+  c=$(grep -oE '[0-9]+ caught' <<<"$line" | grep -oE '[0-9]+');   c=${c:-0}
+  m=$(grep -oE '[0-9]+ missed' <<<"$line" | grep -oE '[0-9]+');   m=${m:-0}
+  t=$(grep -oE '[0-9]+ timeouts?' <<<"$line" | grep -oE '[0-9]+'); t=${t:-0}
+  u=$(grep -oE '[0-9]+ unviable' <<<"$line" | grep -oE '[0-9]+'); u=${u:-0}
+  total_c=$((total_c + c)); total_m=$((total_m + m)); total_t=$((total_t + t)); total_u=$((total_u + u))
+done
+
+# Zero shards with a result is a failure of the run, not a clean file.
+#
+# results.tsv is written by the QUEUE, not here: the queue is the only place that knows the
+# snapshot, and two writers gave every first file two rows, one of them without a commit. This
+# script prints; the caller records.
+if [ "$any" = 0 ]; then
+  printf '%s\tERROR нет ни одного итога\n' "$FILE"
+  exit 1
+fi
+
+# The sum must equal the site count. A shortfall means the split lost mutants, a surplus means it
+# measured some twice - both are failures of the tool, not of the code under test, and both have
+# already happened once here.
+SITES=$(printf '%s\n' "$LIST" | grep -c '\.rs:[0-9]')
+TESTED=$((total_c + total_m + total_t + total_u))
+[ "$TESTED" -eq "$SITES" ] || printf 'ВНИМАНИЕ: измерено %s из %s сайтов\n' "$TESTED" "$SITES" >&2
+
+printf '%s\tcaught=%s missed=%s timeout=%s unviable=%s score=%s sites=%s\n' \
+  "$FILE" "$total_c" "$total_m" "$total_t" "$total_u" \
+  "$(awk -v c="$total_c" -v m="$total_m" -v t="$total_t" 'BEGIN{ if (c+m+t==0) print "n/a"; else printf "%.3f", c/(c+m+t) }')" \
+  "$SITES"

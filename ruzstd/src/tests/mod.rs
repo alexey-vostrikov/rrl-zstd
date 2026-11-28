@@ -1943,3 +1943,89 @@ fn frame_header_field_widths_and_window_exponent() {
         "флаг не добавляет байтов в заголовок"
     );
 }
+
+/// Sequence execution: the three ways it refuses, and the offset history it maintains.
+///
+/// `execute_sequences` turns a decoded sequence list into bytes. Every one of its guards is a
+/// response to a corrupted block - literals shorter than the sequence asks for, an offset of
+/// zero, more output than the block may produce - and the corpus contains none of them because
+/// a valid frame never does. A missing guard turns corruption into a panic or into a buffer
+/// that has silently grown past its window.
+#[test]
+fn sequence_execution_guards_and_offset_history() {
+    use crate::blocks::sequence_section::Sequence;
+    use crate::decoding::errors::ExecuteSequencesError;
+    use crate::decoding::scratch::DecoderScratch;
+    use crate::decoding::sequence_execution::execute_sequences;
+
+    fn seq(ll: u32, ml: u32, of: u32) -> Sequence {
+        Sequence { ll, ml, of }
+    }
+
+    // Literals shorter than the sequence asks for: named error, not a slice panic.
+    let mut scratch = DecoderScratch::new(1 << 17);
+    scratch.literals_buffer.extend_from_slice(b"ab");
+    scratch.sequences.push(seq(5, 0, 1));
+    let err = execute_sequences(&mut scratch, 1 << 17);
+    assert!(
+        matches!(
+            err,
+            Err(ExecuteSequencesError::NotEnoughBytesForSequence { wanted: 5, have: 2 })
+        ),
+        "литералов меньше запрошенного обязано быть ошибкой, получено: {:?}",
+        err
+    );
+
+    // Offset zero does not exist in the format; `do_offset_history` maps the three rep codes
+    // and otherwise subtracts three, so an `of` of 3 with an empty history lands on zero.
+    let mut scratch = DecoderScratch::new(1 << 17);
+    scratch.literals_buffer.extend_from_slice(b"a");
+    scratch.offset_hist = [0, 0, 0];
+    scratch.sequences.push(seq(1, 4, 3));
+    let err = execute_sequences(&mut scratch, 1 << 17);
+    assert!(
+        matches!(err, Err(ExecuteSequencesError::ZeroOffset)),
+        "нулевое смещение обязано быть ошибкой, получено: {:?}",
+        err
+    );
+
+    // More output than the block may produce: the guard exists so a corrupted block cannot
+    // grow the decode buffer without bound.
+    let mut scratch = DecoderScratch::new(1 << 17);
+    scratch.literals_buffer.extend_from_slice(b"abcdefgh");
+    scratch.sequences.push(seq(8, 100, 1));
+    let err = execute_sequences(&mut scratch, 32);
+    assert!(
+        matches!(
+            err,
+            Err(ExecuteSequencesError::TooManyBytesGenerated { max: 32, .. })
+        ),
+        "выход больше предела блока обязан быть ошибкой, получено: {:?}",
+        err
+    );
+
+    // The happy path, with a rep code: `of` 1..=3 names the history entries, and executing the
+    // sequence rotates that history - which is the state the next block depends on.
+    // The literals go in first, so the buffer holds enough for the rep to read from: a repeat
+    // at offset 4 needs four bytes already decoded.
+    let mut scratch = DecoderScratch::new(1 << 17);
+    scratch.offset_hist = [4, 8, 16];
+    scratch.literals_buffer.extend_from_slice(b"abcdefgh");
+    scratch.sequences.push(seq(8, 3, 1));
+    execute_sequences(&mut scratch, 1 << 17).expect("корректная последовательность");
+    assert_eq!(b"abcdefghefg", &scratch.buffer.drain()[..]);
+    assert_eq!(
+        4, scratch.offset_hist[0],
+        "rep-код ставит своё смещение в голову истории"
+    );
+    assert_eq!(
+        8, scratch.offset_hist[1],
+        "прежняя голова сдвигается на второе место"
+    );
+
+    // A literal-only tail is flushed even when no sequence consumes it.
+    let mut scratch = DecoderScratch::new(1 << 17);
+    scratch.literals_buffer.extend_from_slice(b"tail");
+    execute_sequences(&mut scratch, 1 << 17).expect("хвост литералов");
+    assert_eq!(b"tail", &scratch.buffer.drain()[..]);
+}

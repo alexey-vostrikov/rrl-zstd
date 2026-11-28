@@ -784,7 +784,17 @@ impl MatchGenerator {
         // consulted for the positions they hold.
         let key = self.window[last_idx].suffixes.short_key(data_slice);
         let mut candidate: Option<(usize, usize)> = None;
-        for (entry_idx, entry) in self.window.iter().enumerate() {
+        // The incumbent's gain, kept rather than recomputed: `better` evaluated both
+        // sides of the comparison on every chain step, and this loop is the hottest
+        // code at the lazy levels.
+        let mut best_gain = i64::MIN;
+        // Newest entry first. The window holds blocks in chronological order, so the
+        // oldest entry's positions are the furthest away and the most expensive to
+        // encode; walking it first raised the bar with a candidate that a nearer one
+        // then had to beat, paying a walk of `chain_depth` in both entries for
+        // candidates that mostly lose. Starting from the newest makes the cheap
+        // candidate set the bar, and the older entry's probes are rejected on one byte.
+        for (entry_idx, entry) in self.window.iter().enumerate().rev() {
             let mut next = entry.suffixes.get_key(key);
             let mut walked = 0u8;
             // Walk `chain_depth` older occurrences: the bucket head may be a hash
@@ -817,7 +827,11 @@ impl MatchGenerator {
                         // candidate from each, so the comparison stays even on the
                         // simple path: the older entry is examined too, and skipping it
                         // costs bytes (measured: 67 on the corpus).
-                        candidate = Self::better(candidate, evaluated);
+                        let gain = Self::gain(evaluated.0, evaluated.1);
+                        if gain > best_gain {
+                            best_gain = gain;
+                            candidate = Some(evaluated);
+                        }
                         bar = bar.max(evaluated.1);
                     }
                 }
@@ -916,15 +930,20 @@ impl MatchGenerator {
         current: Option<(usize, usize)>,
         candidate: (usize, usize),
     ) -> Option<(usize, usize)> {
-        let gain = |offset: usize, len: usize| -> i64 {
-            (len * 4) as i64 - ((offset + 1) as u32).ilog2() as i64
-        };
         match current {
-            Some((offset, len)) if gain(offset, len) >= gain(candidate.0, candidate.1) => {
+            Some((offset, len))
+                if Self::gain(offset, len) >= Self::gain(candidate.0, candidate.1) =>
+            {
                 Some((offset, len))
             }
             _ => Some(candidate),
         }
+    }
+
+    /// What a match is worth: the literals it saves, minus the bits its offset costs.
+    #[inline(always)]
+    fn gain(offset: usize, len: usize) -> i64 {
+        (len * 4) as i64 - ((offset + 1) as u32).ilog2() as i64
     }
 
     /// Whether the candidate agrees with the cursor at distance `bar`.

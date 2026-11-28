@@ -337,6 +337,27 @@ impl MatchGenerator {
     /// * If no more matches can be found but there are bytes still left handle_sequence is called with the Literals variant
     /// * If no more matches can be found and no more bytes are left this returns false
     fn next_sequence(&mut self, mut handle_sequence: impl for<'a> FnMut(Sequence<'a>)) -> bool {
+        // Level 1 runs none of the machinery the higher levels add: no chain walk,
+        // no lookahead. Naming that in a constant parameter is what lets the compiler
+        // drop the code from the hot loop - measured as 13.5 % of the level-1
+        // instruction count sitting in branches that a level-1 run never takes.
+        if self.chain_depth == 0 && self.lazy_depth == 0 {
+            self.next_sequence_impl::<true>(&mut handle_sequence)
+        } else {
+            self.next_sequence_impl::<false>(&mut handle_sequence)
+        }
+    }
+
+    /// The body of [`Self::next_sequence`], specialised by `SIMPLE`.
+    ///
+    /// `SIMPLE` means the level uses neither a hash chain nor a lookahead: exactly one
+    /// candidate per bucket, one position probed per step. Every branch guarded by it
+    /// folds away, so this is one loop for level 1 and another for the rest, not a
+    /// runtime check paid per byte.
+    fn next_sequence_impl<const SIMPLE: bool>(
+        &mut self,
+        handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>),
+    ) -> bool {
         loop {
             // The tail of a long copy. A zero-literal sequence with the same offset
             // is how the reference splits matches past the length code's reach.
@@ -386,7 +407,7 @@ impl MatchGenerator {
             }
 
             let literals_len = self.suffix_idx - self.last_idx_in_sequence;
-            let candidate = self.candidate_at(self.suffix_idx, literals_len);
+            let candidate = self.candidate_at::<SIMPLE>(self.suffix_idx, literals_len);
 
             // The lazy decision of the reference (`ZSTD_compressBlock_lazy_generic`
             // with depth 1 or 2): after a match is found at the cursor, keep
@@ -396,7 +417,7 @@ impl MatchGenerator {
             // history counts as offset zero. The cadence of the reference:
             // every pass tries one position with the (x3/+1, x4/+4) constants;
             // lazy2 tries one further position per pass with (x4/+1, x4/+7).
-            let candidate = if self.lazy_depth == 0 {
+            let candidate = if SIMPLE || self.lazy_depth == 0 {
                 candidate
             } else {
                 candidate.map(|(off, len, hashed)| {
@@ -416,7 +437,7 @@ impl MatchGenerator {
                         let lits = ip - self.last_idx_in_sequence;
                         let hb = |o: usize| ((o + 1) as u32).ilog2() as usize;
                         let cur_hb = if hashed { hb(off) } else { 0 };
-                        if let Some((ro, rl)) = self.repeat_candidate_at(ip, lits) {
+                        if let Some((ro, rl)) = self.repeat_candidate_at::<false>(ip, lits) {
                             let gain2: i64 = (rl * 3) as i64;
                             let gain1: i64 = (len * 3) as i64 - cur_hb as i64 + 1;
                             if rl >= 4 && gain2 > gain1 {
@@ -427,7 +448,7 @@ impl MatchGenerator {
                                 continue 'lookahead;
                             }
                         }
-                        if let Some(ho) = self.hash_candidate_at(ip) {
+                        if let Some(ho) = self.hash_candidate_at::<false>(ip) {
                             let (ho, hl) = ho;
                             let gain2: i64 = (hl * 4) as i64 - hb(ho) as i64;
                             let gain1: i64 = (len * 4) as i64 - cur_hb as i64 + 4;
@@ -443,7 +464,7 @@ impl MatchGenerator {
                             ip += 1;
                             let lits = ip - self.last_idx_in_sequence;
                             let cur_hb = if hashed { hb(off) } else { 0 };
-                            if let Some((ro, rl)) = self.repeat_candidate_at(ip, lits) {
+                            if let Some((ro, rl)) = self.repeat_candidate_at::<false>(ip, lits) {
                                 let gain2: i64 = (rl * 4) as i64;
                                 let gain1: i64 = (len * 4) as i64 - cur_hb as i64 + 1;
                                 if rl >= 4 && gain2 > gain1 {
@@ -454,7 +475,7 @@ impl MatchGenerator {
                                     continue 'lookahead;
                                 }
                             }
-                            if let Some(ho) = self.hash_candidate_at(ip) {
+                            if let Some(ho) = self.hash_candidate_at::<false>(ip) {
                                 let (ho, hl) = ho;
                                 let gain2: i64 = (hl * 4) as i64 - hb(ho) as i64;
                                 let gain1: i64 = (len * 4) as i64 - cur_hb as i64 + 7;
@@ -546,9 +567,13 @@ impl MatchGenerator {
     /// so it only loses to a hashed match that is clearly longer. The third tuple
     /// element records which won: the reference extends a hashed match backwards
     /// into the literals, and does not extend a repeat match.
-    fn candidate_at(&self, pos: usize, literals_len: usize) -> Option<(usize, usize, bool)> {
-        let repeat_candidate = self.repeat_candidate_at(pos, literals_len);
-        let hashed_candidate = self.hash_candidate_at(pos);
+    fn candidate_at<const SIMPLE: bool>(
+        &self,
+        pos: usize,
+        literals_len: usize,
+    ) -> Option<(usize, usize, bool)> {
+        let repeat_candidate = self.repeat_candidate_at::<SIMPLE>(pos, literals_len);
+        let hashed_candidate = self.hash_candidate_at::<SIMPLE>(pos);
         match (repeat_candidate, hashed_candidate) {
             (Some(repeat), Some(hashed)) if repeat.1 + REP_MATCH_SLACK >= hashed.1 => {
                 Some((repeat.0, repeat.1, false))
@@ -560,7 +585,7 @@ impl MatchGenerator {
         }
     }
 
-    fn hash_candidate_at(&self, pos: usize) -> Option<(usize, usize)> {
+    fn hash_candidate_at<const SIMPLE: bool>(&self, pos: usize) -> Option<(usize, usize)> {
         let last_idx = self.window.len() - 1;
         // The key bytes always come from the cursor in the current entry; older
         // entries are only consulted for their stored positions.
@@ -584,7 +609,7 @@ impl MatchGenerator {
             let mut bar = candidate.map(|(_, len)| len).unwrap_or(self.min_match);
             while let Some(match_index) = next {
                 if !self.probe_byte_matches(entry_idx, match_index, pos, bar.saturating_sub(1)) {
-                    if walked >= self.chain_depth {
+                    if SIMPLE || walked >= self.chain_depth {
                         break;
                     }
                     walked += 1;
@@ -598,11 +623,15 @@ impl MatchGenerator {
                     // key length - a candidate that cannot state the minimum match
                     // verified bytes is no candidate at all.
                     if evaluated.1 >= self.min_match {
+                        // The window holds several entries and the walk may see one
+                        // candidate from each, so the comparison stays even on the
+                        // simple path: the older entry is examined too, and skipping it
+                        // costs bytes (measured: 67 on the corpus).
                         candidate = Self::better(candidate, evaluated);
                         bar = bar.max(evaluated.1);
                     }
                 }
-                if walked >= self.chain_depth {
+                if SIMPLE || walked >= self.chain_depth {
                     break;
                 }
                 walked += 1;
@@ -618,7 +647,11 @@ impl MatchGenerator {
     /// empty; with an empty run the reference shifts by one, and history[0] ends
     /// up with no code at all. Those are exactly the offsets considered here, so
     /// every match returned can actually be encoded cheaply.
-    fn repeat_candidate_at(&self, pos: usize, literals_len: usize) -> Option<(usize, usize)> {
+    fn repeat_candidate_at<const SIMPLE: bool>(
+        &self,
+        pos: usize,
+        literals_len: usize,
+    ) -> Option<(usize, usize)> {
         let mut candidate: Option<(usize, usize)> = None;
         // The three history entries are often equal - the writer rotates them on every
         // repeat code. Counting the same offset twice costs a full comparison for

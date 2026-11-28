@@ -949,6 +949,24 @@ fn streaming_decoder_accessors_and_the_error_path() {
 /// down, where the cause is no longer visible.
 #[test]
 fn sequences_header_length_forms_and_their_truncation_guards() {
+    // An empty source is a distinct refusal from a short one: it names 1 byte as the need while
+    // having got 0. Only the short case had a test.
+    let mut h = SequencesHeader::new();
+    let err = h.parse_from_header(&[]).unwrap_err();
+    assert_eq!(
+        "source must have at least 1 bytes to parse header; got 0 bytes",
+        alloc::format!("{err}"),
+        "пустой источник обязан сообщать ровно это"
+    );
+
+    // The constructor's initial state: no sequences. Nothing read it back before, so setting it
+    // to one instead of zero was invisible to every test.
+    let fresh = SequencesHeader::new();
+    assert_eq!(
+        0, fresh.num_sequences,
+        "новый заголовок объявляет ноль последовательностей"
+    );
+
     use crate::blocks::sequence_section::{ModeType, SequencesHeader};
     use crate::decoding::errors::SequencesHeaderParseError;
 
@@ -1621,6 +1639,20 @@ fn sequence_tables_cover_every_compression_mode() {
 
     // Mode byte layout: ll in bits 7..8, of in 5..6, ml in 3..4 (two bits each).
     fn header(mode_byte: u8) -> SequencesHeader {
+        // A first byte of 0 means "no sequences" in a single byte, and it must not be routed
+        // through the one-byte-count arm that requires a second byte.
+        let mut h = SequencesHeader::new();
+        assert!(
+            h.parse_from_header(&[0]).is_ok(),
+            "нулевой счётчик обязан читаться одним байтом"
+        );
+        assert_eq!(
+            1,
+            h.parse_from_header(&[0]).unwrap(),
+            "нулевой счётчик занимает один байт"
+        );
+        assert_eq!(0, h.num_sequences);
+
         let mut h = SequencesHeader::new();
         // One sequence: the 1 byte form of the count, then the modes byte.
         h.parse_from_header(&[1, mode_byte]).expect("заголовок");
@@ -1758,12 +1790,41 @@ fn literals_section_header_forms() {
     use crate::blocks::literals_section::{LiteralsSection, LiteralsSectionType};
     use crate::decoding::errors::LiteralsSectionParseError;
 
-    // Raw, size_format 0|2: one byte, 5-bit size from the top bits.
+    // The constructor's initial state: a raw section of size zero with neither a compressed
+    // size nor a stream count. Nothing read these back before, so flipping any of the three
+    // would have gone unnoticed.
+    let fresh = LiteralsSection::new();
+    assert_eq!(0, fresh.regenerated_size, "новый раздел пуст");
+    assert!(
+        fresh.compressed_size.is_none(),
+        "у нового раздела нет сжатого размера"
+    );
+    assert!(
+        fresh.num_streams.is_none(),
+        "у нового раздела нет числа потоков"
+    );
+    assert!(
+        matches!(fresh.ls_type, LiteralsSectionType::Raw),
+        "новый раздел по умолчанию raw"
+    );
+
+    // Raw, size_format 0: one byte, 5-bit size from the top bits.
     let mut s = LiteralsSection::new();
     assert_eq!(1, s.parse_from_header(&[0b1000_0000]).unwrap());
     assert!(matches!(s.ls_type, LiteralsSectionType::Raw));
     assert_eq!(16, s.regenerated_size, "5-битный размер: 0x80 >> 3");
     assert!(s.compressed_size.is_none());
+
+    // Raw, size_format 2 takes the same one-byte form as 0 - the field only uses one bit -
+    // and that arm had never been taken: every raw header in the corpus uses size_format 0.
+    let mut s = LiteralsSection::new();
+    // Type raw is the low two bits (00); size_format is bits 3..2, so 0b10 sits there:
+    // 0b1010_1000 -> size 0b10101 = 21, and the header is one byte like size_format 0.
+    assert_eq!(1, s.parse_from_header(&[0b1010_1000]).unwrap());
+    assert_eq!(
+        21, s.regenerated_size,
+        "size_format 2: 5-битный размер, 0xA8 >> 3"
+    );
 
     // Raw, size_format 1: two bytes, 12-bit size.
     let mut s = LiteralsSection::new();
@@ -1787,6 +1848,15 @@ fn literals_section_header_forms() {
     assert!(matches!(s.ls_type, LiteralsSectionType::Compressed));
     assert_eq!(3, used, "compressed/0 занимает три байта");
     assert_eq!(Some(1), s.num_streams, "size_format 0 — один поток");
+
+    // Compressed, size_format 1: three bytes like format 0, but four streams rather than one.
+    // Only format 0 and 2..3 had been fed; the "1..=3 -> four streams" arm as a whole was
+    // never entered from the value 1.
+    let mut s = LiteralsSection::new();
+    let used = s.parse_from_header(&[0b0000_0110, 0x00, 0x00]).unwrap();
+    assert!(matches!(s.ls_type, LiteralsSectionType::Compressed));
+    assert_eq!(3, used, "compressed/1 занимает три байта");
+    assert_eq!(Some(4), s.num_streams, "size_format 1 — четыре потока");
 
     // Compressed, size_format 2: four bytes, four streams.
     let mut s = LiteralsSection::new();

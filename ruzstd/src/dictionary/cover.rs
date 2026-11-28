@@ -62,19 +62,24 @@ pub struct Context {
     pub frequencies: HashMap<KMer, usize>,
 }
 
-/// Returns the highest scoring segment in an epoch
-/// as a slice of that epoch.
+/// Returns the highest scoring segment of one epoch.
+///
+/// `epoch` is the slice of the collection being mined - its `segment_size` chunks are the
+/// candidates. `collection_sample` is the representative sample the k-mers are scored against;
+/// the two are different buffers, and passing the sample as the epoch (or the reverse) makes the
+/// choice degenerate.
 pub fn pick_best_segment(
     params: &DictParams,
     ctx: &mut Context,
-    collection_sample: &'_ [u8],
+    epoch: &'_ [u8],
+    collection_sample: &[u8],
 ) -> Segment {
-    let mut segments = collection_sample
-        .chunks(params.segment_size as usize)
-        .peekable();
-    let mut best_segment: &[u8] = segments.peek().expect("at least one segment");
-    let mut top_segment_score: usize = 0;
-    // Iterate over segments and score each segment, keeping track of the best segment
+    let mut segments = epoch.chunks(params.segment_size as usize);
+    let first = segments.next().expect("an epoch is at least one segment");
+    let mut best_segment: &[u8] = first;
+    let mut top_segment_score: usize = score_segment(ctx, collection_sample, first);
+    // Score the remaining segments, keeping the best one. The first is scored up front so the
+    // borrow of `epoch` that names the winner does not fight with the iterator.
     for segment in segments {
         let segment_score = score_segment(ctx, collection_sample, segment);
         if segment_score > top_segment_score {
@@ -212,7 +217,7 @@ mod tests {
         let mut ctx = Context {
             frequencies: std::collections::HashMap::new(),
         };
-        let best = pick_best_segment(&params, &mut ctx, &collection);
+        let best = pick_best_segment(&params, &mut ctx, &collection, &collection);
 
         assert_eq!(segment_size, best.raw.len(), "сегмент размера segment_size");
         assert!(

@@ -530,6 +530,19 @@ impl HuffmanTable {
         }
         Some(sum)
     }
+
+    /// True when every byte in `data` has a code in this table.
+    ///
+    /// `can_encode` compares two tables and cannot tell "this symbol does not occur" from "this
+    /// symbol has a zero-length code", because both look like a zero. A table built for a single
+    /// symbol is exactly the second case, and the caller needs the first question answered about
+    /// the bytes it is about to write.
+    pub fn covers(&self, data: &[u8]) -> bool {
+        data.iter().all(|&byte| {
+            let index = byte as usize;
+            index < self.codes.len() && self.codes[index].1 > 0
+        })
+    }
 }
 
 /// Assert that the provided value is greater than zero, and returns index of the first set bit

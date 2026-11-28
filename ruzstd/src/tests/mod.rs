@@ -1337,3 +1337,111 @@ fn frame_decoder_counters_and_decode_all_refusals() {
         err
     );
 }
+
+/// `DecodeBuffer`'s window bookkeeping: how much can be drained, and what draining leaves.
+///
+/// The decoder drains decoded output as it goes, and it must never drain so much that a later
+/// match could refer to bytes it no longer holds. That invariant is entirely in these four
+/// methods - `can_drain_to_window_size`, `can_drain`, `drain_to_window_size`, `read_all` - and
+/// they were never called by a test: the corpus goes through `read`, which uses a different
+/// path.
+///
+/// Asserted against lengths rather than internal indices: the buffer is a ring under the hood,
+/// so an assertion on its fields would encode the layout instead of the contract.
+#[test]
+fn decode_buffer_window_accounting() {
+    use crate::decoding::decode_buffer::DecodeBuffer;
+
+    let mut buf = DecodeBuffer::new(16);
+
+    // Nothing pushed: nothing to drain, and the window is not exceeded.
+    assert_eq!(0, buf.len());
+    assert_eq!(0, buf.can_drain());
+    assert!(
+        buf.can_drain_to_window_size().is_none(),
+        "пустой буфер не превышает окно"
+    );
+
+    buf.push(b"0123456789");
+    assert_eq!(10, buf.len());
+    assert_eq!(10, buf.can_drain());
+    assert!(
+        buf.can_drain_to_window_size().is_none(),
+        "10 байт при окне 16 нечего отдавать"
+    );
+
+    // Twenty bytes against a window of sixteen: four are drainable and no more, otherwise the
+    // last match of the block would refer to bytes already handed to the caller.
+    buf.push(b"abcdefghij");
+    assert_eq!(20, buf.len());
+    assert_eq!(
+        Some(4),
+        buf.can_drain_to_window_size(),
+        "отдавать можно ровно излишек над окном"
+    );
+    let drained = buf.drain_to_window_size().expect("излишек есть");
+    assert_eq!(b"0123", &drained[..], "отдан не первый излишек");
+    assert_eq!(16, buf.len(), "после слива обязано остаться ровно окно");
+    assert!(
+        buf.can_drain_to_window_size().is_none(),
+        "после слива окно не превышено"
+    );
+    assert_eq!(b"456789abcdefghij", &buf.drain()[..], "остаток не совпал");
+
+    // read_all takes what fits, not what was asked: a short target is a normal read, not an error.
+    let mut buf = DecodeBuffer::new(64);
+    buf.push(b"xyz");
+    let mut small = [0u8; 2];
+    assert_eq!(2, buf.read_all(&mut small).expect("короткое чтение"));
+    assert_eq!(b"xy", &small);
+    assert_eq!(1, buf.len(), "прочитано ровно два байта");
+
+    let mut big = [0u8; 8];
+    assert_eq!(1, buf.read_all(&mut big).expect("дочитывание остатка"));
+    assert_eq!(b'z', big[0]);
+    assert_eq!(0, buf.read_all(&mut big).expect("пустой буфер"));
+
+    // extend_and_fill writes a constant run and counts it.
+    let mut buf = DecodeBuffer::new(64);
+    buf.extend_and_fill(0x5A, 5);
+    assert_eq!(5, buf.len());
+    assert_eq!(b"ZZZZZ", &buf.drain()[..]);
+}
+
+/// A match may be longer than its offset: the decoder re-creates the run byte by byte.
+///
+/// This is the rule that lets a 300 KB run of one byte encode as one sequence, and it is the
+/// one the encoder relies on for its long matches. The chunked path exists because a run of n
+/// bytes at offset k is copied in k-byte pieces, and the last piece is shorter.
+#[test]
+fn decode_buffer_repeats_overlapping_matches() {
+    use crate::decoding::decode_buffer::DecodeBuffer;
+
+    let mut buf = DecodeBuffer::new(4096);
+    buf.push(b"ab");
+
+    // offset 2, length 8: the copy reads bytes it is itself writing.
+    buf.repeat(2, 8).expect("перекрывающееся копирование");
+    assert_eq!(10, buf.len());
+    assert_eq!(b"ababababab", &buf.drain()[..]);
+
+    // Offset 1 is the degenerate case: one byte repeated for the whole length.
+    let mut buf = DecodeBuffer::new(4096);
+    buf.push(b"Q");
+    buf.repeat(1, 32).expect("прогон из одного байта");
+    assert_eq!(33, buf.len());
+    assert!(
+        buf.drain().iter().all(|b| *b == b'Q'),
+        "прогон не из того байта"
+    );
+
+    // An offset larger than what the buffer holds is an error the caller can see, not a panic.
+    // It is the signature of a truncated frame or a corrupted dictionary id.
+    let mut buf = DecodeBuffer::new(4096);
+    buf.push(b"xy");
+    let err = buf.repeat(5, 3);
+    assert!(
+        err.is_err(),
+        "смещение за пределы буфера обязано быть ошибкой"
+    );
+}

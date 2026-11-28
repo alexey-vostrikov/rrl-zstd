@@ -232,4 +232,217 @@ mod tests {
         let mut serialized_header = Vec::new();
         header.serialize(&mut serialized_header);
     }
+
+    /// Every field the header writes, read back by the parser that consumes it.
+    ///
+    /// The two existing tests cover one combination - single segment, no checksum, no dictionary,
+    /// content size 1 - and leave the rest of `descriptor` and `serialize` asserted by nothing.
+    /// Sixteen mutations survived there: the checksum bit, the single-segment bit, all three
+    /// dictionary-id widths, all four content-size widths, and the window exponent arithmetic.
+    ///
+    /// The expected bytes below are measured, not derived by hand: they are what this encoder
+    /// produces, and the assertions are on the fields the parser reconstructs, plus the encoded
+    /// length, so a wrong width shows up even where the value happens to survive it.
+    #[test]
+    fn every_header_field_survives_a_round_trip_through_the_parser() {
+        use super::FrameHeader;
+        use crate::decoding::frame::read_frame_header;
+        use alloc::vec::Vec;
+
+        // (label, header, expected bytes, expected used length)
+        let cases: Vec<(&str, FrameHeader, &[u8], u8)> = alloc::vec![
+            // Content size 1 fits in the descriptor alone: single segment, so the window equals
+            // the content size and no window descriptor byte is written.
+            (
+                "single segment, size 1",
+                FrameHeader {
+                    frame_content_size: Some(1),
+                    single_segment: true,
+                    content_checksum: false,
+                    dictionary_id: None,
+                    window_size: None,
+                },
+                &[0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x01],
+                6,
+            ),
+            // The checksum flag is bit 2 of the descriptor: 0x20 becomes 0x24.
+            (
+                "single segment, size 255, checksum",
+                FrameHeader {
+                    frame_content_size: Some(255),
+                    single_segment: true,
+                    content_checksum: true,
+                    dictionary_id: None,
+                    window_size: None,
+                },
+                &[0x28, 0xB5, 0x2F, 0xFD, 0x24, 0xFF],
+                6,
+            ),
+            // 256 needs the two-byte form, and that form stores `value - 256`: 0x0000.
+            (
+                "single segment, size 256, two-byte form",
+                FrameHeader {
+                    frame_content_size: Some(256),
+                    single_segment: true,
+                    content_checksum: false,
+                    dictionary_id: None,
+                    window_size: None,
+                },
+                &[0x28, 0xB5, 0x2F, 0xFD, 0x60, 0x00, 0x00],
+                7,
+            ),
+            (
+                "single segment, size 70000, four-byte form",
+                FrameHeader {
+                    frame_content_size: Some(70_000),
+                    single_segment: true,
+                    content_checksum: false,
+                    dictionary_id: None,
+                    window_size: None,
+                },
+                &[0x28, 0xB5, 0x2F, 0xFD, 0xA0, 0x70, 0x11, 0x01, 0x00],
+                9,
+            ),
+            // Dictionary id widths: the flag names 1, 2 or 4 bytes, and the id follows whole.
+            (
+                "dictionary id, one byte",
+                FrameHeader {
+                    frame_content_size: Some(5),
+                    single_segment: true,
+                    content_checksum: false,
+                    dictionary_id: Some(0x42),
+                    window_size: None,
+                },
+                &[0x28, 0xB5, 0x2F, 0xFD, 0x21, 0x42, 0x05],
+                7,
+            ),
+            (
+                "dictionary id, two bytes",
+                FrameHeader {
+                    frame_content_size: Some(5),
+                    single_segment: true,
+                    content_checksum: false,
+                    dictionary_id: Some(0x1234),
+                    window_size: None,
+                },
+                &[0x28, 0xB5, 0x2F, 0xFD, 0x22, 0x34, 0x12, 0x05],
+                8,
+            ),
+            (
+                "dictionary id, four bytes",
+                FrameHeader {
+                    frame_content_size: Some(5),
+                    single_segment: true,
+                    content_checksum: false,
+                    dictionary_id: Some(0x1234_5678),
+                    window_size: None,
+                },
+                &[0x28, 0xB5, 0x2F, 0xFD, 0x23, 0x78, 0x56, 0x34, 0x12, 0x05],
+                10,
+            ),
+            // Window descriptor: exponent in bits 7..3, mantissa always zero here. A request for
+            // 1024 is rounded up to 2048, which is the `else { 1 }` arm of the exponent: the
+            // format's minimum window is 1 KiB and exponent zero would claim less.
+            (
+                "window 1024 rounds up to 2048",
+                FrameHeader {
+                    frame_content_size: None,
+                    single_segment: false,
+                    content_checksum: false,
+                    dictionary_id: None,
+                    window_size: Some(1024),
+                },
+                &[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x08],
+                6,
+            ),
+            (
+                "window 4096",
+                FrameHeader {
+                    frame_content_size: None,
+                    single_segment: false,
+                    content_checksum: false,
+                    dictionary_id: None,
+                    window_size: Some(4096),
+                },
+                &[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x10],
+                6,
+            ),
+            // 131072 is exactly 2^17: exponent 7, and the content size rides along.
+            (
+                "window 131072 and content size",
+                FrameHeader {
+                    frame_content_size: Some(1000),
+                    single_segment: false,
+                    content_checksum: false,
+                    dictionary_id: None,
+                    window_size: Some(131_072),
+                },
+                &[0x28, 0xB5, 0x2F, 0xFD, 0x40, 0x38, 0xE8, 0x02],
+                8,
+            ),
+        ];
+
+        for (label, header, expected_bytes, expected_used) in cases {
+            // `serialize` takes the header by value, so the fields the parser is compared
+            // against are copied out first.
+            let frame_content_size = header.frame_content_size;
+            let dictionary_id = header.dictionary_id;
+            let content_checksum = header.content_checksum;
+            let single_segment = header.single_segment;
+            let window_size = header.window_size;
+
+            let mut encoded: Vec<u8> = Vec::new();
+            header.serialize(&mut encoded);
+            assert_eq!(
+                expected_bytes,
+                encoded.as_slice(),
+                "{}: байты заголовка",
+                label
+            );
+
+            let (parsed, used) = read_frame_header(encoded.as_slice())
+                .unwrap_or_else(|e| panic!("{}: заголовок обязан читаться, ошибка {:?}", label, e));
+            assert_eq!(expected_used, used, "{}: длина заголовка", label);
+            // When the field is absent the parser reports 0 rather than nothing: the descriptor
+            // already says the size is unknown, and `frame_content_size` has no option type.
+            assert_eq!(
+                frame_content_size.unwrap_or(0),
+                parsed.frame_content_size(),
+                "{}: размер содержимого",
+                label
+            );
+            assert_eq!(
+                dictionary_id.map(|id| id as u32),
+                parsed.dictionary_id(),
+                "{}: идентификатор словаря",
+                label
+            );
+            assert_eq!(
+                content_checksum,
+                parsed.descriptor.content_checksum_flag(),
+                "{}: флаг контрольной суммы",
+                label
+            );
+            assert_eq!(
+                single_segment,
+                parsed.descriptor.single_segment_flag(),
+                "{}: флаг одного сегмента",
+                label
+            );
+
+            // Without a single segment the window comes from the descriptor, and it is rounded up
+            // to a power of two because the mantissa is never written.
+            let expected_window = if single_segment {
+                frame_content_size.unwrap_or(0)
+            } else {
+                window_size.expect("окно").next_power_of_two().max(2048)
+            };
+            assert_eq!(
+                expected_window,
+                parsed.window_size().expect("окно"),
+                "{}: окно",
+                label
+            );
+        }
+    }
 }

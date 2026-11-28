@@ -1268,3 +1268,72 @@ fn fse_table_errors_match_their_inputs() {
         assert_eq!(got, *want, "распределение {label}");
     }
 }
+
+/// `FrameDecoder`'s counters, and the two ways `decode_all` can refuse to finish.
+///
+/// The counters answer 0 / 0 / `true` before a frame is initialised - a state no corpus test
+/// exercises, because they all call `init` first. Getting that wrong makes a caller loop forever
+/// on a decoder that has nothing to do, so the empty state is worth pinning explicitly.
+///
+/// `decode_all` has two refusals: a skippable frame that claims more bytes than the input holds,
+/// and an output buffer too small for the frame. Both are the difference between a clear error
+/// and a silently truncated result.
+#[test]
+fn frame_decoder_counters_and_decode_all_refusals() {
+    use crate::decoding::errors::FrameDecoderError;
+    use crate::decoding::FrameDecoder;
+    use std::fs;
+
+    // The empty decoder: nothing read, nothing decoded, and finished in the sense that there is
+    // no work pending.
+    let fresh = FrameDecoder::new();
+    assert_eq!(
+        0,
+        fresh.bytes_read_from_source(),
+        "свежий декодер ничего не читал"
+    );
+    assert_eq!(
+        0,
+        fresh.blocks_decoded(),
+        "свежий декодер ничего не декодировал"
+    );
+    assert!(
+        fresh.is_finished(),
+        "свежий декодер не должен считаться незаконченным"
+    );
+    assert_eq!(0, fresh.can_collect());
+
+    let content = fs::read("./decodecorpus_files/z000088.zst").unwrap();
+    let mut input: &[u8] = &content;
+    let mut decoder = FrameDecoder::new();
+    decoder.init(&mut input).unwrap();
+
+    assert!(
+        decoder.bytes_read_from_source() > 0,
+        "после init счётчик прочитанных байт обязан быть ненулевым"
+    );
+    assert_eq!(0, decoder.blocks_decoded(), "init не декодирует блоки");
+
+    // An output buffer of one byte cannot hold this frame: the decoder says so instead of
+    // returning a short result that looks like a complete frame.
+    let mut tiny = [0u8; 1];
+    let err = decoder.decode_all(&content[..], &mut tiny);
+    assert!(
+        matches!(err, Err(FrameDecoderError::TargetTooSmall)),
+        "маленький выход обязан дать TargetTooSmall, получено: {:?}",
+        err
+    );
+
+    // A skippable frame whose length runs past the end of the input: `decode_all` must stop with
+    // an error rather than slicing out of bounds.
+    let mut skippable = alloc::vec::Vec::new();
+    skippable.extend_from_slice(&[0x50, 0x2A, 0x4D, 0x18]); // magic
+    skippable.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // claims 4 GiB
+    let mut out = [0u8; 16];
+    let err = FrameDecoder::new().decode_all(&skippable, &mut out);
+    assert!(
+        matches!(err, Err(FrameDecoderError::FailedToSkipFrame)),
+        "пропуск за конец входа обязан быть FailedToSkipFrame, получено: {:?}",
+        err
+    );
+}

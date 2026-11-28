@@ -6,6 +6,7 @@
 //! The task here is to efficiently find matches in the already encoded data for the current suffix of the not yet encoded data.
 
 use alloc::vec::Vec;
+use core::convert::TryFrom;
 use core::num::NonZeroUsize;
 
 use super::CompressionLevel;
@@ -158,27 +159,25 @@ impl SuffixStore {
 
     #[inline(always)]
     fn short_key(&self, suffix: &[u8]) -> usize {
-        self.raw_key(&suffix[..MIN_MATCH_LEN]) % self.slots.len()
-    }
-
-    #[inline(always)]
-    fn raw_key(&self, suffix: &[u8]) -> usize {
-        let s0 = suffix[0] as u64;
-        let s1 = suffix[1] as u64;
-        let s2 = suffix[2] as u64;
-        let s3 = suffix[3] as u64;
-        let s4 = suffix[4] as u64;
-
-        const POLY: u64 = 0xCF3BCCDCABu64;
-
-        let s0 = (s0 << 24).wrapping_mul(POLY);
-        let s1 = (s1 << 32).wrapping_mul(POLY);
-        let s2 = (s2 << 40).wrapping_mul(POLY);
-        let s3 = (s3 << 48).wrapping_mul(POLY);
-        let s4 = (s4 << 56).wrapping_mul(POLY);
-
-        let index = s0 ^ s1 ^ s2 ^ s3 ^ s4;
-        (index >> (64 - self.len_log)) as usize
+        // Reference `ZSTD_hash5`: one multiply of the five bytes read as a 64-bit
+        // word, high bits taken. The previous version multiplied five bytes
+        // separately and mixed them with xor.
+        const PRIME5: u64 = 889523592379;
+        // One unaligned 64-bit load covers the five bytes whenever the suffix has
+        // eight of them; only the last few positions of a block take the byte loop.
+        let u = match suffix.get(..8).and_then(|b| <[u8; 8]>::try_from(b).ok()) {
+            Some(bytes) => u64::from_le_bytes(bytes),
+            None => {
+                // Only the last few positions of a block have fewer than eight
+                // bytes left; the five needed bytes are always in bounds here.
+                let mut u = 0u64;
+                for (i, &byte) in suffix[..MIN_MATCH_LEN].iter().enumerate() {
+                    u |= (byte as u64) << (8 * i);
+                }
+                u
+            }
+        };
+        ((u << 24).wrapping_mul(PRIME5) >> (64 - self.len_log)) as usize
     }
 }
 

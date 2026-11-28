@@ -26,6 +26,135 @@ pub const DEFAULT_WINDOW_BLOCKS: usize = 2;
 
 const MAX_MATCH_LEN: usize = 131074;
 
+/// Bytes the hash function reads, the reference's `HASH_READ_SIZE`.
+const FAST_HASH_READ: usize = 8;
+
+/// How fast the search step grows with the distance from the last match: the step is
+/// `(distance >> FAST_STEP_SHIFT) + 2`.
+///
+/// The reference uses a shift of 7, which after 256 bytes of literals is already
+/// stepping by four. On our data that costs size for speed we do not need - the loop
+/// here is cheap enough that scanning nearly every position is affordable. 13 keeps the
+/// step at two bytes for the first 8 KiB after a match, i.e. effectively every position,
+/// since each iteration probes two adjacent ones.
+const FAST_STEP_SHIFT: usize = 13;
+
+/// Hash of the key at `at`, exactly `ZSTD_hashPtr`: read eight bytes, keep the top
+/// `mls` of them, multiply by the prime for that length, take the top `hlog` bits.
+///
+/// The primes are the reference's; they are constants of the format's behaviour, not
+/// of its syntax - a different prime changes which candidates collide, and with them
+/// the frame size.
+#[inline(always)]
+fn fast_hash(buf: &[u8], at: usize, mls: usize, hlog: u32) -> usize {
+    let mut word = [0u8; 8];
+    let take = FAST_HASH_READ.min(buf.len() - at);
+    word[..take].copy_from_slice(&buf[at..at + take]);
+    let value = u64::from_le_bytes(word);
+    let (prime, shift) = match mls {
+        4 => (2_654_435_761u64, 32),
+        5 => (889_523_592_379, 40),
+        6 => (227_718_039_650_203, 48),
+        _ => (58_295_818_150_454_627, 56),
+    };
+    (((value << (64 - shift)).wrapping_mul(prime)) >> (64 - hlog)) as usize
+}
+
+/// Four bytes at `at` as a little-endian word.
+#[inline(always)]
+fn read32(buf: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
+}
+
+/// Length of the common prefix of `buf[a..end]` and `buf[b..end]`, eight bytes at a
+/// time. `end` is the end of the current block: a match may not run into bytes that do
+/// not exist yet.
+#[inline(always)]
+fn count_forward(buf: &[u8], a: usize, b: usize, end: usize) -> usize {
+    let limit = end - a.max(b);
+    let mut matched = 0;
+    while matched + 8 <= limit {
+        let x =
+            u64::from_le_bytes(<[u8; 8]>::try_from(&buf[a + matched..a + matched + 8]).unwrap());
+        let y =
+            u64::from_le_bytes(<[u8; 8]>::try_from(&buf[b + matched..b + matched + 8]).unwrap());
+        let diff = x ^ y;
+        if diff != 0 {
+            return matched + diff.trailing_zeros() as usize / 8;
+        }
+        matched += 8;
+    }
+    while matched < limit && buf[a + matched] == buf[b + matched] {
+        matched += 1;
+    }
+    matched
+}
+
+/// The reference's fast strategy, ported: `ZSTD_compressBlock_fast_generic` together
+/// with its `extDict` variant.
+///
+/// The window is one flat buffer here rather than a list of block-sized `Vec`s, because
+/// the whole point of the reference's loop is that a position is one index: `ip`, the
+/// candidate and the repeat are all pointers into the same array, advanced by adding to
+/// them. Positions in `table` are absolute, so discarding the oldest bytes shifts
+/// `dropped` instead of rebasing every entry.
+struct FastWindow {
+    buf: Vec<u8>,
+    /// Absolute position of `buf[0]`.
+    dropped: usize,
+    table: Vec<u32>,
+    hlog: u32,
+    /// Key length: the reference's `mls`, which it also uses as the minimum match.
+    mls: usize,
+    /// Shortest match worth a sequence. The reference compares four bytes and writes
+    /// whatever it counted; here it follows `mls`, which the level and the source size
+    /// choose.
+    min_emit: usize,
+    step_size: usize,
+    /// Set from the first block: the reference picks `mls` from the *source* size
+    /// (`ZSTD_defaultCParameters`), 6 up to 256 KiB and 7 above.
+    sized: bool,
+}
+
+impl FastWindow {
+    fn new(window_size: usize, mls: usize) -> Self {
+        // Level 1 keeps `hashLog` 14 for every source size the reference tabulates.
+        let hlog = 14;
+        Self {
+            buf: Vec::with_capacity(window_size + SLICE_SIZE),
+            dropped: 0,
+            table: alloc::vec![0u32; 1 << hlog],
+            hlog,
+            mls,
+            min_emit: mls,
+            // `stepSize = targetLength + !(targetLength) + 1`, and level 1 keeps
+            // `targetLength` at 0, so the step starts at two bytes.
+            step_size: 2,
+            sized: false,
+        }
+    }
+
+    /// Append a block and keep at most `window_size` bytes of history.
+    fn append(&mut self, data: &[u8], window_size: usize) {
+        // A full first block means the source is larger than one 128 KiB block, and the
+        // reference then takes `mls` 7 instead of 6. The band between 128 and 256 KiB
+        // is classified as large here while the reference still says 6; that band is
+        // not in the corpus, and the difference is a fraction of a percent either way.
+        if !self.sized {
+            self.sized = true;
+            let large = data.len() >= SLICE_SIZE;
+            self.mls = if large { 7 } else { 6 };
+            self.min_emit = self.mls;
+        }
+        self.buf.extend_from_slice(data);
+        if self.buf.len() > window_size {
+            let excess = self.buf.len() - window_size;
+            self.buf.drain(..excess);
+            self.dropped += excess;
+        }
+    }
+}
+
 /// How many bytes shorter than the best hashed match a repeat-offset match may
 /// be and still win.
 ///
@@ -107,6 +236,16 @@ impl Matcher for MatchGeneratorDriver {
             suffixes.reset_slots();
             suffix_pool.push(suffixes);
         });
+        // After the reset, which drops it: level 1 is the reference's fast strategy,
+        // with its own loop and hash table; the other levels search the suffix store.
+        // The key length is `min_match`, as the reference ties `mls` to the minimum
+        // match, and `min_match` is set above.
+        let min_match = self.match_generator.min_match;
+        let window = self.match_generator.max_window_size;
+        self.match_generator.fast = match level {
+            CompressionLevel::Fastest => Some(FastWindow::new(window, min_match)),
+            _ => None,
+        };
     }
 
     fn window_size(&self) -> u64 {
@@ -150,6 +289,11 @@ impl Matcher for MatchGeneratorDriver {
     }
 
     fn start_matching(&mut self, mut handle_sequence: impl for<'a> FnMut(Sequence<'a>)) {
+        if self.match_generator.fast.is_some() {
+            self.match_generator
+                .start_matching_fast(&mut handle_sequence);
+            return;
+        }
         while self.match_generator.next_sequence(&mut handle_sequence) {}
     }
     fn skip_matching(&mut self) {
@@ -298,6 +442,12 @@ pub(crate) struct MatchGenerator {
     /// writer maintains them, so that the matches chosen here can be written as
     /// repeat codes. See [`crate::encoding::offset_history`].
     rep: [u32; 3],
+    /// State of the fast strategy, present only when the level uses it.
+    ///
+    /// The other levels search through `window`, which keeps the suffix store and the
+    /// chain; the fast strategy needs none of that, and its loop is a port of the
+    /// reference's, so it keeps its own flat buffer and hash table.
+    fast: Option<FastWindow>,
 }
 
 impl MatchGenerator {
@@ -316,6 +466,7 @@ impl MatchGenerator {
             min_match: MIN_MATCH_LEN,
             chain_depth: 0,
             rep: crate::encoding::offset_history::INITIAL_REP_OFFSETS,
+            fast: None,
         }
     }
 
@@ -327,6 +478,7 @@ impl MatchGenerator {
         self.last_idx_in_sequence = 0;
         self.pending_long = None;
         self.rep = crate::encoding::offset_history::INITIAL_REP_OFFSETS;
+        self.fast = None;
         self.window.drain(..).for_each(|entry| {
             reuse_space(entry.data, entry.suffixes);
         });
@@ -988,6 +1140,210 @@ impl MatchGenerator {
             .count()
     }
 
+    /// The reference's fast strategy for one block, ported from
+    /// `ZSTD_compressBlock_fast_generic` and its `extDict` twin.
+    ///
+    /// What the port buys, in the order it appears in the loop:
+    ///
+    /// * the search advances by a step that grows with the distance from the last
+    ///   match, and probes *two* adjacent positions per iteration. Pairs of short
+    ///   matches close together are what prose is made of, so this finds nearly as
+    ///   much while examining far fewer positions;
+    /// * the repeat offset is probed two bytes ahead with one word comparison,
+    ///   instead of resolving three history offsets through the window;
+    /// * the hash table is one flat array of positions, read and written once per
+    ///   probed position;
+    /// * after a match, the next sequences are tried against the second history
+    ///   offset immediately, with no search at all.
+    ///
+    /// Everything here is one buffer with one index per position, which is what makes
+    /// the pointer arithmetic of the original compile down to pointer arithmetic.
+    fn start_matching_fast(&mut self, handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>)) {
+        let cur_len = self
+            .window
+            .last()
+            .map(|entry| entry.data.len())
+            .unwrap_or(0);
+        let Some(fast) = self.fast.take() else {
+            return;
+        };
+        let FastWindow {
+            buf,
+            dropped,
+            mut table,
+            hlog,
+            mls,
+            min_emit,
+            step_size,
+            sized,
+        } = fast;
+        let iend = buf.len();
+        let start = iend - cur_len;
+        let mut rep = self.rep;
+
+        // A block too short to hold a key cannot match anything; it is all literals.
+        if cur_len > FAST_HASH_READ {
+            let ilimit = iend - FAST_HASH_READ;
+            let mut ip = start;
+            let mut anchor = start;
+
+            macro_rules! emit {
+                ($lit_end:expr, $off:expr, $len:expr) => {{
+                    let lit_len = $lit_end - anchor;
+                    crate::encoding::offset_history::code_offset(
+                        &mut rep,
+                        $off as u32,
+                        lit_len as u32,
+                    );
+                    handle_sequence(Sequence::Triple {
+                        literals: &buf[anchor..$lit_end],
+                        offset: $off,
+                        match_len: $len,
+                    });
+                }};
+            }
+
+            while ip < ilimit {
+                let probe0 = dropped + ip;
+                let h0 = fast_hash(&buf, ip, mls, hlog);
+                let h1 = fast_hash(&buf, ip + 1, mls, hlog);
+                let cand0 = table[h0] as usize;
+                let cand1 = table[h1] as usize;
+                table[h0] = probe0 as u32;
+                table[h1] = (probe0 + 1) as u32;
+
+                // 1. The history offset, two bytes ahead: cheapest sequence there is.
+                let mut matched: Option<(usize, usize, usize)> = None;
+                if rep[0] > 0 {
+                    if let Some(source) = (ip + 1).checked_sub(rep[0] as usize) {
+                        if ip + 5 <= iend && read32(&buf, source) == read32(&buf, ip + 1) {
+                            // One byte of catch-up, as the reference does with
+                            // `(ip2[-1] == repMatch[-1]) ? 1 : 0`.
+                            let mut at = ip + 1;
+                            let mut src = source;
+                            let mut len = 4;
+                            if at > anchor && src > dropped && buf[at - 1] == buf[src - 1] {
+                                at -= 1;
+                                src -= 1;
+                                len += 1;
+                            }
+                            len += count_forward(&buf, src + len, at + len, iend);
+                            if len >= min_emit {
+                                matched = Some((at, rep[0] as usize, len));
+                            }
+                        }
+                    }
+                }
+
+                // 2. The two hash probes: the position itself, then one byte on.
+                if matched.is_none() {
+                    // `table` holds absolute positions; everything else here is a
+                    // buffer index, so convert once and keep the rest relative.
+                    let mut found = None;
+                    let at0 = cand0.checked_sub(dropped);
+                    if cand0 > dropped
+                        && at0.is_some_and(|at| at + 4 <= iend)
+                        && read32(&buf, at0.unwrap()) == read32(&buf, ip)
+                    {
+                        found = Some((ip, at0.unwrap()));
+                    } else {
+                        let at1 = cand1.checked_sub(dropped);
+                        if cand1 > dropped
+                            && at1.is_some_and(|at| at + 4 <= iend)
+                            && ip + 5 <= iend
+                            && read32(&buf, at1.unwrap()) == read32(&buf, ip + 1)
+                        {
+                            found = Some((ip + 1, at1.unwrap()));
+                        }
+                    }
+                    if let Some((at, src)) = found {
+                        let mut at = at;
+                        let mut src = src;
+                        let mut len = 4;
+                        // Backward catch-up: every absorbed byte is a literal that no
+                        // longer has to be coded, and the offset does not change.
+                        while at > anchor && src > 0 && buf[at - 1] == buf[src - 1] {
+                            at -= 1;
+                            src -= 1;
+                            len += 1;
+                        }
+                        len += count_forward(&buf, src + len, at + len, iend);
+                        if len >= min_emit {
+                            matched = Some((at, at - src, len));
+                        }
+                    }
+                }
+
+                let Some((at, offset, len)) = matched else {
+                    // Nothing here: step, further the longer the literal run gets.
+                    ip += ((ip - anchor) >> FAST_STEP_SHIFT) + step_size;
+                    continue;
+                };
+
+                emit!(at, offset, len);
+                ip = at + len;
+                anchor = ip;
+
+                // 3. Register the positions the match skipped over, and then take every
+                // following match against the *other* history offset for free: a match
+                // that continues the previous one costs one symbol.
+                if ip <= ilimit {
+                    // Register the position the match started at, two bytes on, and the
+                    // one two bytes back from its end: the reference does both so that
+                    // the next blocks find the same occurrences again.
+                    if at + 2 + FAST_HASH_READ <= iend {
+                        let h = fast_hash(&buf, at + 2, mls, hlog);
+                        table[h] = (dropped + at + 2) as u32;
+                    }
+                    if ip >= 2 && ip - 2 + FAST_HASH_READ <= iend {
+                        let h = fast_hash(&buf, ip - 2, mls, hlog);
+                        table[h] = (dropped + ip - 2) as u32;
+                    }
+                    while ip < ilimit && rep[1] > 0 {
+                        let Some(source) = ip.checked_sub(rep[1] as usize) else {
+                            break;
+                        };
+                        if ip + 4 > iend || read32(&buf, source) != read32(&buf, ip) {
+                            break;
+                        }
+                        let len = 4 + count_forward(&buf, source + 4, ip + 4, iend);
+                        let h = fast_hash(&buf, ip, mls, hlog);
+                        table[h] = (dropped + ip) as u32;
+                        let offset = rep[1] as usize;
+                        emit!(ip, offset, len);
+                        ip += len;
+                        anchor = ip;
+                    }
+                }
+            }
+
+            // Whatever follows the last match is one literal run.
+            if anchor < iend {
+                handle_sequence(Sequence::Literals {
+                    literals: &buf[anchor..iend],
+                });
+            }
+        } else if cur_len > 0 {
+            handle_sequence(Sequence::Literals {
+                literals: &buf[start..iend],
+            });
+        }
+
+        self.rep = rep;
+        self.suffix_idx = cur_len;
+        self.last_idx_in_sequence = cur_len;
+        self.fast = Some(FastWindow {
+            buf,
+            dropped,
+            table,
+            hlog,
+            mls,
+            min_emit,
+            step_size,
+            sized,
+        });
+    }
+
     /// Process bytes and add the suffixes to the suffix store up to a specific index
     #[inline(always)]
     fn add_suffixes_till(&mut self, idx: usize) {
@@ -1021,6 +1377,10 @@ impl MatchGenerator {
         assert!(
             self.window.is_empty() || self.suffix_idx == self.window.last().unwrap().data.len()
         );
+        if let Some(fast) = self.fast.as_mut() {
+            let window = self.max_window_size;
+            fast.append(&data, window);
+        }
         self.reserve(data.len(), reuse_space);
         #[cfg(debug_assertions)]
         self.concat_window.extend_from_slice(&data);

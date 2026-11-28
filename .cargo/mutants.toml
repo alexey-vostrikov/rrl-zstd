@@ -1,0 +1,24 @@
+# Mutation testing for ruzstd, kept in the repo so the run is reproducible from one command.
+#
+# `cargo mutants` in `.cargo/mutants.toml`, not `.cargo-mutants.toml`: the latter is silently
+# ignored and the run quietly falls back to the whole crate with default settings.
+#
+# Two deliberate settings, both visible here so a reader does not have to trust the shell history:
+#
+# - `additional_cargo_test_args = ["--lib"]`. The full suite on one mutant is 74 s where `--lib`
+#   is 17 s, and the integration and doc tests add little for these modules. The cost is stated
+#   rather than hidden: a mutant that only an integration test catches is reported MISSED, so the
+#   numbers answer "do the unit tests notice", not "does anyone notice".
+# - features mirror `scripts/metrics.sh`. The dictionary builder and the fuzz exports are compiled
+#   in the same configuration the coverage run measures, so the two reports describe one crate.
+#
+# Not set here: `jobs` and `timeout`. The schema has no `jobs` key on purpose (a core count is a
+# property of the machine, and this file is committed); the test timeout is derived from the
+# measured baseline.
+features = ["dict_builder", "fuzz_exports"]
+additional_cargo_test_args = ["--lib"]
+copy_target = true
+# The build directory is copied into every mutant's scratch tree; debug info is most of it and is
+# worth nothing here (failures are read from test output), so the harness sets
+# CARGO_PROFILE_DEV_DEBUG=0 and this flag keeps the copy small.
+build_timeout_multiplier = 4.0

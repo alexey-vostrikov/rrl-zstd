@@ -127,9 +127,57 @@ pub struct FSETable {
     pub(super) states: [SymbolStates; 256],
     /// Sum of all states.states.len()
     pub(crate) table_size: usize,
+    /// The same table in the layout the reference encodes from: one flat array of
+    /// slots plus two constants per symbol. Looked up by arithmetic, never searched.
+    fast: FastEncoding,
+}
+
+/// `FSE_buildCTable_wksp`'s compression tables: `FSE_symbolCompressionTransform` and
+/// the `stateTable` it indexes.
+///
+/// The encoder's question is "given that I am in this state, which bits do I write for
+/// this symbol and where do I land". The reference answers it as
+/// `nbBits = (value + deltaNbBits) >> 16` and
+/// `next = stateTable[(value >> nbBits) + deltaFindState]` - two array reads and no
+/// search. The per-symbol representation above needs a binary search over up to
+/// `1 << tableLog` entries to answer the same, and it runs once per symbol per
+/// sequence.
+#[derive(Debug, Clone)]
+struct FastEncoding {
+    /// `state_table[i]` is the slot the encoder moves to.
+    state_table: Vec<u16>,
+    /// Per symbol: `(delta_nb_bits, delta_find_state)`.
+    delta: Vec<(u32, i32)>,
 }
 
 impl FSETable {
+    /// Bits to write and the slot to move to, from a state the encoder is in.
+    ///
+    /// `slot` is the state's index in `0..table_size`; the reference works with
+    /// `table_size + slot`, which is why the value is offset here.
+    #[inline(always)]
+    pub(crate) fn transition(&self, symbol: u8, slot: usize) -> (u64, usize, usize) {
+        let (delta_nb_bits, delta_find_state) = self.fast.delta[symbol as usize];
+        let value = (self.table_size + slot) as u32;
+        let num_bits = ((value + delta_nb_bits) >> 16) as usize;
+        let bits = (value & ((1u32 << num_bits) - 1)) as u64;
+        let index = ((value >> num_bits) as i32 + delta_find_state) as usize;
+        (bits, num_bits, self.fast.state_table[index] as usize)
+    }
+
+    /// The slot a lane starts from, per `FSE_initCState2`.
+    ///
+    /// The reference picks the symbol's smallest state index - saving the cost of that
+    /// symbol - and computes it arithmetically from the same constants.
+    #[inline(always)]
+    pub(crate) fn start_slot(&self, symbol: u8) -> usize {
+        let (delta_nb_bits, delta_find_state) = self.fast.delta[symbol as usize];
+        let num_bits = (delta_nb_bits + (1 << 15)) >> 16;
+        let value = (num_bits << 16) - delta_nb_bits;
+        let index = ((value >> num_bits) as i32 + delta_find_state) as usize;
+        self.fast.state_table[index] as usize
+    }
+
     pub(crate) fn next_state(&self, symbol: u8, idx: usize) -> &State {
         let states = &self.states[symbol as usize];
         states.get(idx, self.table_size)
@@ -573,7 +621,74 @@ pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
         state.states.sort_by_key(|l| l.baseline);
     }
 
-    FSETable { table_size, states }
+    // The same table in the reference's encoding layout. `table_symbol` already holds
+    // the spread the reference builds, so this is the second half of
+    // `FSE_buildCTable_wksp`: slots grouped by symbol, then one constant pair per
+    // symbol.
+    // 256 entries, not `probs.len()`: the caller may present a short slice while
+    // the spread still names symbols up to 255 (the Huffman weight table does).
+    // The block sizes come from the spread itself, not from `probs`: a table built for
+    // the Huffman weights is described by a shorter slice than the symbols it names, so
+    // summing `probs` leaves slots unaccounted for and the blocks overrun the table.
+    // Counting `table_symbol` makes the two halves consistent by construction.
+    let mut blocks = alloc::vec![0u16; 256];
+    for &symbol in table_symbol.iter() {
+        blocks[symbol as usize] += 1;
+    }
+    let mut next_slot = alloc::vec![0u16; 256];
+    let mut total = 0u16;
+    for (symbol, &count) in blocks.iter().enumerate() {
+        next_slot[symbol] = total;
+        total += count;
+    }
+    debug_assert_eq!(
+        total as usize, table_size,
+        "the spread must cover the table"
+    );
+    let mut state_table = alloc::vec![0u16; table_size];
+    for (slot, &symbol) in table_symbol.iter().enumerate() {
+        let at = next_slot[symbol as usize] as usize;
+        state_table[at] = slot as u16;
+        next_slot[symbol as usize] += 1;
+    }
+
+    let mut delta = alloc::vec![(0u32, 0i32); 256];
+    let mut running = 0i32;
+    for (symbol, &occurrences) in blocks.iter().enumerate() {
+        delta[symbol] = match occurrences as i32 {
+            0 => {
+                // Unused by any transition; the reference fills it so that
+                // `FSE_getMaxNbBits` has an answer.
+                ((((acc_log + 1) as u32) << 16) - table_size as u32, 0)
+            }
+            -1 | 1 => {
+                // `deltaFindState = total - 1` with `total` taken *before* the count is
+                // added, as the reference does: the symbol's block in `stateTable`
+                // starts one entry before where `value >> nbBits` lands.
+                let find_state = running - 1;
+                running += 1;
+                (((acc_log as u32) << 16) - table_size as u32, find_state)
+            }
+            count => {
+                let count = count as u32;
+                let max_bits_out = acc_log - (count - 1).ilog2() as u8;
+                let min_state_plus = count << max_bits_out;
+                let find_state = running - count as i32;
+                running += count as i32;
+                (((max_bits_out as u32) << 16) - min_state_plus, find_state)
+            }
+        };
+    }
+    debug_assert_eq!(
+        running as usize, table_size,
+        "the spread must cover the table"
+    );
+
+    FSETable {
+        table_size,
+        states,
+        fast: FastEncoding { state_table, delta },
+    }
 }
 
 /// Calculate the position of the next entry of the table given the current
@@ -582,4 +697,56 @@ fn next_position(mut p: usize, table_size: usize) -> usize {
     p += (table_size >> 1) + (table_size >> 3) + 3;
     p &= table_size - 1;
     p
+}
+
+#[cfg(test)]
+mod fast_layout {
+    use super::*;
+
+    /// The arithmetic transition must agree with the per-symbol representation entry
+    /// for entry: same bits, same count, same next slot. Checked over every state of
+    /// every symbol, for a table with a low-probability symbol and one dominant one.
+    #[test]
+    fn start_slot_matches_the_smallest_index() {
+        let probs = &[0, 0, -1, 3, 2, 2, (1 << 6) - 8];
+        let table = build_table_from_probabilities(probs, 6);
+        for (symbol, &probability) in probs.iter().enumerate() {
+            if probability <= 0 {
+                continue;
+            }
+            let old = table.start_state(symbol as u8);
+            assert_eq!(
+                table.start_slot(symbol as u8),
+                old.index,
+                "start slot for symbol {symbol}"
+            );
+        }
+    }
+
+    #[test]
+    fn transition_matches_the_state_list() {
+        let probs = &[0, 0, -1, 3, 2, 2, (1 << 6) - 8];
+        let table = build_table_from_probabilities(probs, 6);
+        let table_size = table.table_size;
+
+        for (symbol, &probability) in probs.iter().enumerate() {
+            if probability <= 0 {
+                continue;
+            }
+            for slot in 0..table_size {
+                let old = table.next_state(symbol as u8, slot);
+                let (bits, num_bits, next_slot) = table.transition(symbol as u8, slot);
+                assert_eq!(
+                    num_bits, old.num_bits as usize,
+                    "num_bits at {symbol}/{slot}"
+                );
+                assert_eq!(
+                    bits,
+                    (slot - old.baseline) as u64,
+                    "bits at {symbol}/{slot}"
+                );
+                assert_eq!(next_slot, old.index, "next slot at {symbol}/{slot}");
+            }
+        }
+    }
 }

@@ -5,7 +5,7 @@ use crate::{
     encoding::frame_compressor::CompressState,
     encoding::offset_history::code_offset,
     encoding::{Matcher, Sequence},
-    fse::fse_encoder::{build_table_from_histogram, FSETable, State},
+    fse::fse_encoder::{build_table_from_histogram, FSETable},
     huff0::huff0_encoder,
 };
 
@@ -388,9 +388,9 @@ fn encode_sequences(
 ) {
     let last = codes.len() - 1;
     let code = codes[last];
-    let mut ll_state = ll_mode.table().map(|t| *t.start_state(code.ll));
-    let mut ml_state = ml_mode.table().map(|t| *t.start_state(code.ml));
-    let mut of_state = of_mode.table().map(|t| *t.start_state(code.of));
+    let mut ll_state = ll_mode.table().map(|t| t.start_slot(code.ll));
+    let mut ml_state = ml_mode.table().map(|t| t.start_slot(code.ml));
+    let mut of_state = of_mode.table().map(|t| t.start_slot(code.of));
 
     writer.write_bits(code.ll_add, code.ll_bits as usize);
     writer.write_bits(code.ml_add, code.ml_bits as usize);
@@ -425,31 +425,26 @@ fn encode_sequences(
 fn write_transition(
     mode: &FseTableMode<'_>,
     code: u8,
-    state: &mut Option<State>,
+    state: &mut Option<usize>,
     writer: &mut BitWriter<&mut Vec<u8>>,
 ) {
-    let (Some(table), Some(current)) = (mode.table(), state.as_mut()) else {
+    let (Some(table), Some(slot)) = (mode.table(), state.as_mut()) else {
         return;
     };
-    let next = *table.next_state(code, current.index);
-    writer.write_bits(
-        (current.index - next.baseline) as u64,
-        next.num_bits as usize,
-    );
-    *current = next;
+    // One arithmetic step and two array reads, where this used to search the symbol's
+    // state list for the entry covering the current value.
+    let (bits, num_bits, next) = table.transition(code, *slot);
+    writer.write_bits(bits, num_bits);
+    *slot = next;
 }
 
 /// Writes the state the decoder starts from, which is the state we ended at
 /// because the stream is read backwards.
-fn write_state(
-    mode: &FseTableMode<'_>,
-    state: Option<State>,
-    writer: &mut BitWriter<&mut Vec<u8>>,
-) {
-    let (Some(table), Some(state)) = (mode.table(), state) else {
+fn write_state(mode: &FseTableMode<'_>, slot: Option<usize>, writer: &mut BitWriter<&mut Vec<u8>>) {
+    let (Some(table), Some(slot)) = (mode.table(), slot) else {
         return;
     };
-    writer.write_bits(state.index as u64, table.table_size.ilog2() as usize);
+    writer.write_bits(slot as u64, table.table_size.ilog2() as usize);
 }
 
 fn encode_seqnum(seqnum: usize, writer: &mut BitWriter<impl AsMut<Vec<u8>>>) {

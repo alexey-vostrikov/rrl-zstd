@@ -2731,3 +2731,143 @@ fn a_block_without_literals_compresses_and_round_trips() {
         message
     );
 }
+
+/// The window-size formula of a frame header, including its two bounds.
+///
+/// `windowSize = 2^(10+exponent) + (2^(10+exponent)/8) * mantissa`. Two mutation families had
+/// survived here because no test ever used a non-zero mantissa: turning the division into a
+/// multiplication, and accepting the exact maximum. The maximum is representable - exponent 31
+/// with mantissa 7 gives `2^41 + 7 * 2^38` - so that comparison is a real boundary rather than a
+/// theoretical one.
+///
+/// The header is built through the parser rather than by struct literal: its fields are private,
+/// and going through `read_frame_header` also exercises the byte layout that carries the
+/// descriptor.
+#[test]
+fn window_size_follows_the_descriptor_formula_and_its_bounds() {
+    use crate::decoding::errors::FrameHeaderError;
+    use crate::decoding::frame::read_frame_header;
+
+    // Magic, then a descriptor with every flag clear - which means the window descriptor byte
+    // follows - then that byte: exponent in bits 7..3, mantissa in 2..0.
+    let window_of = |wd: u8| {
+        let bytes = [0x28, 0xB5, 0x2F, 0xFD, 0x00, wd];
+        let mut source: &[u8] = &bytes;
+        let (header, used) = read_frame_header(&mut source).expect("заголовок");
+        assert_eq!(6, used, "магия, дескриптор и байт окна");
+        header.window_size()
+    };
+
+    // Exponent 0, mantissa 0 -> 2^10, the minimum.
+    assert_eq!(1024, window_of(0b0000_0000).unwrap());
+
+    // Exponent 7 -> base 2^17 = 131072, mantissa 3 -> 131072/8*3 = 49152.
+    assert_eq!(
+        180_224,
+        window_of(0b0011_1011).unwrap(),
+        "мантисса 3 обязана добавлять 3/8 базы, а не умножать на 3"
+    );
+
+    // Exponent 1 -> base 2048, mantissa 7 -> adds 7/8 of it = 1792 -> 3840.
+    assert_eq!(3840, window_of(0b0000_1111).unwrap());
+
+    // The largest descriptor: base 2^41 plus 7 * 2^38 is exactly the crate's maximum window, and
+    // it must be rejected, so the comparison there cannot be `<=`.
+    let max = (1u64 << 41) + 7 * (1u64 << 38);
+    let err = window_of(0b1111_1111);
+    assert!(
+        matches!(err, Err(FrameHeaderError::WindowTooBig { got }) if got == max),
+        "ровно максимальное окно обязано отвергаться, получено: {:?}",
+        err
+    );
+
+    // One step below the maximum is accepted: exponent 31, mantissa 6.
+    assert_eq!(
+        (1u64 << 41) + 6 * (1u64 << 38),
+        window_of(0b1111_1110).unwrap()
+    );
+}
+
+/// A decoder that has no frame yet must behave as empty, and its block counter must be honest.
+///
+/// Three separate mutations survived here:
+///
+/// - `read` and `collect_to_writer` before `init` return 0. Returning 1 instead is invisible
+///   unless someone asks an uninitialised decoder for data, which no test did.
+/// - `blocks_decoded` counts the blocks a frame actually contained. A counter that never
+///   increments, or one that starts at 1, both look fine until the number is read.
+/// - `reset` puts the counter back to zero, so a stale count cannot survive into the next frame.
+///
+/// The source is built from incompressible bytes so the encoder emits several 128 KiB blocks
+/// rather than one - a single-block frame cannot tell "counts blocks" apart from "counts one".
+#[test]
+fn the_block_counter_tracks_blocks_and_an_uninitialised_decoder_is_empty() {
+    extern crate std;
+    use crate::decoding::{BlockDecodingStrategy, FrameDecoder};
+    use crate::encoding::{CompressionLevel, FrameCompressor};
+    use std::io::Read;
+
+    // 400 KiB of a counter-derived sequence: no long matches, so it lands in several blocks.
+    let source: alloc::vec::Vec<u8> = (0..400 * 1024u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let mut compressed: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut compressor = FrameCompressor::new(CompressionLevel::Fastest);
+    compressor.set_source(source.as_slice());
+    compressor.set_drain(&mut compressed);
+    compressor.compress();
+
+    // Before any frame: no blocks, and asking for data yields nothing rather than one byte.
+    let mut decoder = FrameDecoder::new();
+    assert_eq!(0, decoder.blocks_decoded(), "без кадра блоков ноль");
+    let mut sink = [0u8; 16];
+    assert_eq!(
+        0,
+        decoder.read(&mut sink).unwrap(),
+        "read до init обязан вернуть 0"
+    );
+    let mut out: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    assert_eq!(
+        0,
+        decoder.collect_to_writer(&mut out).unwrap(),
+        "collect_to_writer до init обязан вернуть 0"
+    );
+
+    // Decode the whole frame through `decode_blocks`, one of the two loops that counts blocks.
+    let mut input = compressed.as_slice();
+    decoder.init(&mut input).expect("заголовок кадра");
+    let mut decoded: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    decoder
+        .decode_blocks(&mut input, BlockDecodingStrategy::All)
+        .expect("декодирование");
+    let blocks = decoder.blocks_decoded();
+    assert!(
+        blocks >= 2,
+        "фикстура обязана давать несколько блоков, получено {}",
+        blocks
+    );
+    assert!(decoder.is_finished(), "кадр обязан быть завершён");
+    decoder
+        .collect_to_writer(&mut decoded)
+        .expect("слив остатка");
+    assert_eq!(source, decoded, "данные обязаны совпасть");
+
+    // `reset` on the same decoder clears the counter: a stale count must not carry over.
+    let mut input2 = compressed.as_slice();
+    decoder.reset(&mut input2).expect("повторный заголовок");
+    assert_eq!(0, decoder.blocks_decoded(), "reset обязан обнулить счётчик");
+
+    // And the second counting loop - the one inside `decode_from_to` - counts the same way.
+    let mut input3 = compressed.as_slice();
+    decoder.reset(&mut input3).expect("заголовок");
+    let reader = input3;
+    let mut target = alloc::vec![0u8; source.len() + 64];
+    decoder
+        .decode_from_to(reader, &mut target[..])
+        .expect("декодирование порциями");
+    assert_eq!(
+        blocks,
+        decoder.blocks_decoded(),
+        "оба пути обязаны насчитывать одинаково"
+    );
+}

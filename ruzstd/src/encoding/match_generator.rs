@@ -542,7 +542,23 @@ impl MatchGenerator {
             let mut walked = 0u8;
             // Walk `chain_depth` older occurrences: the bucket head may be a hash
             // collision from a nearby position, hiding the real match behind it.
+            // The bar is the best length seen so far in this walk, and a candidate has
+            // to reach it, not beat it: an equal-length candidate still wins on the
+            // smaller offset. Probing the last byte the bar requires is enough - if it
+            // differs the full comparison would only confirm the candidate is shorter.
+            // The reference filters the same way in `ZSTD_HcFindBestMatch`
+            // (`if (match[ml] == ip[ml])`), but with a strict comparison behind it, so
+            // there it probes one byte further.
+            let mut bar = candidate.map(|(_, len)| len).unwrap_or(self.min_match);
             while let Some(match_index) = next {
+                if !self.probe_byte_matches(entry_idx, match_index, pos, bar.saturating_sub(1)) {
+                    if walked >= self.chain_depth {
+                        break;
+                    }
+                    walked += 1;
+                    next = entry.suffixes.previous(match_index);
+                    continue;
+                }
                 if let Some(evaluated) = self.evaluate_at(entry_idx, match_index, pos) {
                     // The store keys on five bytes; a returned position may be a
                     // bucket collision whose suffix diverges earlier. The length
@@ -551,6 +567,7 @@ impl MatchGenerator {
                     // verified bytes is no candidate at all.
                     if evaluated.1 >= self.min_match {
                         candidate = Self::better(candidate, evaluated);
+                        bar = bar.max(evaluated.1);
                     }
                 }
                 if walked >= self.chain_depth {
@@ -635,6 +652,27 @@ impl MatchGenerator {
             }
             _ => Some(candidate),
         }
+    }
+
+    /// Whether the candidate agrees with the cursor at distance `bar`.
+    ///
+    /// A candidate whose byte at `bar` differs cannot be longer than `bar`, so the
+    /// full comparison would only confirm the bar is unbeaten. Out of range counts as
+    /// "no": there is nothing to gain from a candidate that ends earlier.
+    #[inline(always)]
+    fn probe_byte_matches(
+        &self,
+        entry_idx: usize,
+        match_index: usize,
+        pos: usize,
+        bar: usize,
+    ) -> bool {
+        let entry = &self.window[entry_idx];
+        let last = self.window.last().unwrap();
+        let Some(target) = last.data.get(pos + bar) else {
+            return false;
+        };
+        entry.data.get(match_index + bar) == Some(target)
     }
 
     /// Length of the match at `match_index` of `entry`, and the offset it implies.

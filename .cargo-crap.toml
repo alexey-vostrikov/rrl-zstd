@@ -1,0 +1,17 @@
+# CRAP sampling for the ruzstd crate.
+#
+# Two exclusions, both because the functions listed here are scored against coverage they
+# cannot have, not because they are harmless:
+#
+# - `fuzz/` — `cargo fuzz` entry points. They are not shipped code, no test target ever runs
+#   them, and at 0% coverage with CC up to 6 they hold the top of the report for no reason:
+#   six functions, and one of them (`decode_ruzstd_writer`) sits above the threshold on the
+#   strength of never being called. The A/B on one LCOV file moves the count of functions
+#   above the threshold 87 -> 86 and leaves no `fuzz/` row behind.
+# - `src/io_nostd.rs` — the no_std I/O layer. It is compiled only when the `std` feature is
+#   off, and the test targets need `std` for file access, so the standard measurement run
+#   never builds it. Every function there scores `coverage = null`, which `cargo-crap` treats
+#   as 0% and turns CC 7 into CRAP 56 — a measurement artefact, not debt. Measuring the
+#   no_std path needs a separate run without `--all-features`/with `--no-default-features`;
+#   that is recorded in docs/metrics-baseline.md as an open gap rather than scored here.
+exclude = ["**/fuzz/**", "src/io_nostd.rs"]

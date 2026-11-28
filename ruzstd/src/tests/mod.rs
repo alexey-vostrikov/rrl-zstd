@@ -1108,6 +1108,12 @@ const EXPECTED_HUFF0: &[(&str, &str)] = &[
     ("raw-one-weight", "Ok(2)"),
     ("raw-two-weights", "Ok(3)"),
     ("raw-short", "NotEnoughBytesInSource { got: 1, need: 7 }"),
+    ("fse-zero-9", "MissingWeights"),
+    ("fse-ff-9", "WeightBiggerThanMaxNumBits { got: 15 }"),
+    ("fse-mixed-9", "Ok(6)"),
+    ("fse-zero-33", "MissingWeights"),
+    ("fse-ramp-33", "WeightBiggerThanMaxNumBits { got: 14 }"),
+    ("fse-max-128", "LeftoverIsNotAPowerOf2 { got: 32256 }"),
     (
         "four-stream",
         "FSETableError(AccLogTooBig { got: 20, max: 6 })",
@@ -1156,6 +1162,35 @@ fn inputs() -> alloc::vec::Vec<(&'static str, alloc::vec::Vec<u8>)> {
         ("raw-one-weight", alloc::vec![128u8, 0x10]),
         ("raw-two-weights", alloc::vec![130u8, 0x10, 0x20]),
         ("raw-short", alloc::vec![140u8, 0x10]),
+        // Headers 128..=254 mean "FSE-compressed weights", with (header - 127) bytes following.
+        // That branch had never run: the earlier inputs all fail sooner, on the raw-weight or
+        // the byte-count guard.
+        ("fse-zero-9", alloc::vec![136u8, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        (
+            "fse-ff-9",
+            alloc::vec![136u8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+        ),
+        (
+            "fse-mixed-9",
+            alloc::vec![136u8, 0x10, 0x00, 0x20, 0x00, 0x30, 0x00, 0x40, 0x00, 0x00],
+        ),
+        ("fse-zero-33", {
+            let mut v = alloc::vec![160u8];
+            v.extend(core::iter::repeat_n(0u8, 33));
+            v
+        }),
+        ("fse-ramp-33", {
+            let mut v = alloc::vec![160u8];
+            for i in 0..33u8 {
+                v.push(i.wrapping_mul(7));
+            }
+            v
+        }),
+        ("fse-max-128", {
+            let mut v = alloc::vec![254u8];
+            v.extend(core::iter::repeat_n(0x5Au8, 128));
+            v
+        }),
         (
             "four-stream",
             alloc::vec![5u8, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0]

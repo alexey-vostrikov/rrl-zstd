@@ -25,6 +25,87 @@ fn assert_fastest_does_not_exceed_raw(len: usize) {
     );
 }
 
+/// Each block is decided on its own: a run of zeros becomes an RLE block, random bytes
+/// become a raw block, and text becomes a compressed one, all inside one frame.
+///
+/// This is the property that keeps a pathological descriptor from growing: the decision
+/// is per block and made after compressing, not per frame from a guess about the input.
+#[test]
+fn block_types_are_chosen_per_block() {
+    let mut data = Vec::new();
+    data.extend(core::iter::repeat_n(0u8, 128 * 1024));
+    data.extend(xorshift(128 * 1024));
+    data.extend(core::iter::repeat_n(b"hello world ".as_slice(), 4000).flatten());
+
+    let frame = compress_to_vec(data.as_slice(), CompressionLevel::Fastest);
+    let kinds = block_types(&frame);
+
+    assert_eq!(kinds.len(), 3, "expected three blocks, got {kinds:?}");
+    assert_eq!(kinds[0], BlockKind::Rle, "the zero run should be RLE");
+    assert_eq!(kinds[1], BlockKind::Raw, "random bytes should stay raw");
+    assert_eq!(kinds[2], BlockKind::Compressed, "text should compress");
+
+    // And the frame still describes the input exactly.
+    extern crate std;
+    use std::io::Read;
+    let mut decoded = Vec::new();
+    let mut decoder = crate::decoding::StreamingDecoder::new(frame.as_slice()).unwrap();
+    decoder.read_to_end(&mut decoded).unwrap();
+    assert_eq!(decoded, data, "the frame does not decode to its input");
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum BlockKind {
+    Raw,
+    Rle,
+    Compressed,
+    Reserved,
+}
+
+/// Walk the frame's blocks and report their types, skipping the frame header.
+fn block_types(frame: &[u8]) -> Vec<BlockKind> {
+    let mut at = 4; // magic number
+    let descriptor = frame[at];
+    at += 1;
+    let single_segment = (descriptor >> 5) & 1 == 1;
+    if !single_segment {
+        at += 1; // window descriptor
+    }
+    at += match descriptor & 3 {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        _ => 4,
+    };
+    at += match descriptor >> 6 {
+        0 => usize::from(single_segment),
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+
+    let mut kinds = Vec::new();
+    loop {
+        let header =
+            u32::from(frame[at]) | u32::from(frame[at + 1]) << 8 | u32::from(frame[at + 2]) << 16;
+        at += 3;
+        let last = header & 1 == 1;
+        let kind = match (header >> 1) & 3 {
+            0 => BlockKind::Raw,
+            1 => BlockKind::Rle,
+            2 => BlockKind::Compressed,
+            _ => BlockKind::Reserved,
+        };
+        let size = (header >> 3) as usize;
+        kinds.push(kind);
+        at += if kind == BlockKind::Rle { 1 } else { size };
+        if last {
+            break;
+        }
+    }
+    kinds
+}
+
 fn xorshift(len: usize) -> Vec<u8> {
     let mut state = 0x1234_5678_9ABC_DEF0u64;
     let mut data = Vec::with_capacity(len);

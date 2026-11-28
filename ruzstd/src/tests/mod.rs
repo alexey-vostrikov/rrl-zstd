@@ -2333,3 +2333,170 @@ fn scratch_reset_and_dictionary_init() {
     assert_eq!(Some(6), dest.ml_rle);
     assert_eq!(Some(7), dest.of_rle);
 }
+
+/// Repeating from dictionary content, which is the path a dictionary-compressed frame takes.
+///
+/// Before the output has grown past the window, an offset may reach *back into the dictionary*,
+/// which is not in the buffer at all. Three cases: the offset points past the whole dictionary
+/// (a named error), the match starts in the dictionary and continues inside the buffer (the
+/// dictionary part is copied, the rest repeated), and the match lies entirely inside the
+/// dictionary (one copy, no repeat). Without a dictionary the corpus never takes any of them,
+/// and `read_all`/`drain_to_window_size_writer` - the two drain variants `read` does not use -
+/// were never called either.
+#[test]
+fn decode_buffer_dictionary_repeats_and_drain_variants() {
+    use crate::decoding::decode_buffer::DecodeBuffer;
+    use crate::decoding::errors::DecodeBufferError;
+
+    // Offset beyond the dictionary: the frame refers to bytes nobody has.
+    let mut buf = DecodeBuffer::new(4096);
+    buf.dict_content.extend_from_slice(b"abc");
+    let err = buf.repeat(10, 2);
+    assert!(
+        matches!(
+            err,
+            Err(DecodeBufferError::NotEnoughBytesInDictionary { got: 3, need: 10 })
+        ),
+        "смещение за пределы словаря обязано быть ошибкой, получено: {:?}",
+        err
+    );
+
+    // Match starts in the dictionary and continues into the output: the dictionary *tail* is
+    // copied first, then the rest is a normal repeat from what just arrived. The dictionary is
+    // longer than the offset on purpose - with `len == offset` both "last bytes" and "first
+    // bytes" would be the whole slice, and a mix-up between them would pass.
+    let mut buf = DecodeBuffer::new(4096);
+    buf.dict_content.extend_from_slice(b"ABCDWXYZ");
+    buf.repeat(4, 6).expect("совпадение из словаря и дальше");
+    assert_eq!(b"WXYZWX", &buf.drain()[..]);
+
+    // Match entirely inside the dictionary: one slice from the tail, nothing repeated.
+    let mut buf = DecodeBuffer::new(4096);
+    buf.dict_content.extend_from_slice(b"ABCDWXYZ");
+    buf.repeat(2, 2).expect("совпадение целиком в словаре");
+    assert_eq!(b"YZ", &buf.drain()[..]);
+
+    // The two drain variants: one writes into a writer, the other stops at the window.
+    use std::io::Write;
+    let mut buf = DecodeBuffer::new(8);
+    buf.push(b"0123456789abcdef");
+    let mut sink: Vec<u8> = Vec::new();
+    let written = buf
+        .drain_to_window_size_writer(&mut sink)
+        .expect("слив в писатель");
+    assert_eq!(8, written, "слив обязан отдать ровно излишек над окном");
+    assert_eq!(b"01234567", &sink[..]);
+    assert_eq!(8, buf.len(), "в буфере обязано остаться окно");
+
+    // With nothing above the window the writer variant reports zero and writes nothing.
+    let mut sink: Vec<u8> = Vec::new();
+    assert_eq!(0, buf.drain_to_window_size_writer(&mut sink).unwrap());
+    assert!(sink.is_empty());
+    let _ = sink.flush();
+}
+
+/// FSE normalisation must tile the table exactly, and the ceiling is a ceiling only when it fits.
+///
+/// Two separate rules meet here, and confusing them is how a normalisation test ends up
+/// asserting the wrong thing:
+///
+/// * `table_size`, the sum of every symbol's state count, must equal `2^acc_log` for the log
+///   that was *chosen*. The widths have to cover the table with no gap and no overlap, or the
+///   encoder addresses a slot belonging to no symbol.
+/// * `max_log` is a request, not a promise. When the alphabet cannot fit - 255 symbols into a
+///   32-slot table - the log is raised to what the alphabet needs, because a table too small
+///   for its symbols cannot be built at all. That mirrors the reference's `FSE_optimalTableLog`,
+///   which raises to `FSE_minTableLog` and clamps at 12.
+///
+/// The sweep matters because the corpus only produces ordinary distributions: many symbols
+/// against a small table is what makes the first rounding pass overshoot, which is the only
+/// path into `fse_normalize_m2`.
+#[test]
+fn fse_normalisation_always_tiles_the_table() {
+    use crate::fse::fse_encoder::build_table_from_histogram;
+
+    for max_log in 5u8..=8 {
+        for n_symbols in [2usize, 5, 17, 31, 32, 33, 63, 64, 65, 100, 200, 255] {
+            for each in [1u32, 3, 1000] {
+                let mut counts = [0u32; 256];
+                for c in counts.iter_mut().take(n_symbols) {
+                    *c = each;
+                }
+                let table = build_table_from_histogram(&counts, max_log, true);
+                let acc_log = table.acc_log();
+
+                assert!(
+                    acc_log <= 12,
+                    "acc_log {} выше формата: символов {} по {}",
+                    acc_log,
+                    n_symbols,
+                    each
+                );
+                assert_eq!(
+                    1usize << acc_log,
+                    table.table_size,
+                    "потолок {}, символов {} по {}: таблица не покрыта",
+                    max_log,
+                    n_symbols,
+                    each
+                );
+                // The table must be able to name every symbol that occurs: one slot per symbol
+                // is the floor, and a log below that is a table that silently drops symbols.
+                assert!(
+                    (1usize << acc_log) >= n_symbols,
+                    "таблица {} слотов на {} символов: слоты кончатся",
+                    1usize << acc_log,
+                    n_symbols
+                );
+
+                // Where the alphabet does fit, the requested ceiling is honoured exactly - for
+                // a long input, which is the case that does not get reduced for being short.
+                if each == 1000 && n_symbols <= 2 {
+                    assert_eq!(
+                        max_log, acc_log,
+                        "потолок {} не соблюдён при {} символах",
+                        max_log, n_symbols
+                    );
+                }
+            }
+        }
+
+        // Skewed families: a few heavy symbols over a long tail of light ones. Equal counts
+        // balance out - the rounding errors cancel - so a sweep of equal counts never makes the
+        // first pass overshoot. That overshoot is the only way into the secondary
+        // normalisation, and it needs a distribution whose light symbols each round up to one
+        // slot while the heavy one cannot absorb the excess.
+        for tail in [8usize, 16, 32, 64, 100] {
+            for heavy in [1u32, 4, 50, 400] {
+                for light in [1u32, 3, 7] {
+                    let mut counts = [0u32; 256];
+                    counts[0] = heavy * 100;
+                    for c in counts.iter_mut().skip(1).take(tail) {
+                        *c = light;
+                    }
+                    let table = build_table_from_histogram(&counts, max_log, true);
+                    assert_eq!(
+                        1usize << table.acc_log(),
+                        table.table_size,
+                        "неравномерное: потолок {}, хвост {}, тяжёлый {}, лёгкий {}",
+                        max_log,
+                        tail,
+                        heavy,
+                        light
+                    );
+                }
+            }
+        }
+    }
+
+    // A single symbol: one symbol carries the whole table, and the caller is expected to use
+    // RLE mode instead. It must still tile.
+    let mut counts = [0u32; 256];
+    counts[7] = 500;
+    let table = build_table_from_histogram(&counts, 5, false);
+    assert_eq!(
+        1usize << table.acc_log(),
+        table.table_size,
+        "односимвольная таблица тоже обязана покрывать слоты"
+    );
+}

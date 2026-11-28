@@ -2871,3 +2871,61 @@ fn the_block_counter_tracks_blocks_and_an_uninitialised_decoder_is_empty() {
         "оба пути обязаны насчитывать одинаково"
     );
 }
+
+/// A raw block and an RLE block, decoded end to end from hand-built frame bytes.
+///
+/// RLE is the block type the corpus never produces: `zstd -1` writes raw blocks for such input,
+/// so nothing decoded one and two mutations of the block header survived - `content_size` for RLE
+/// (one byte on the wire, N bytes on the way out) and the size the body reader consumes. Both are
+/// pinned by reading a frame whose only block is RLE.
+///
+/// The frame is laid out by hand: magic, a descriptor with every flag clear, a window descriptor
+/// for 1 KiB, then one last-block header whose value packs `last | (type << 1) | (size << 3)`.
+#[test]
+fn raw_and_rle_blocks_decode_from_hand_built_frames() {
+    use crate::decoding::{BlockDecodingStrategy, FrameDecoder};
+
+    // length 1000, type RLE (1), last block (1): 1 | 2 | 1000 << 3 = 8003.
+    let rle_header: [u8; 3] = [0x43, 0x1F, 0x00];
+    let mut frame: alloc::vec::Vec<u8> = alloc::vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00];
+    frame.extend_from_slice(&rle_header);
+    frame.push(0x5A); // the single byte the body carries
+
+    let mut source = frame.as_slice();
+    let mut decoder = FrameDecoder::new();
+    decoder.init(&mut source).expect("заголовок");
+    let mut out: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    decoder
+        .decode_blocks(&mut source, BlockDecodingStrategy::All)
+        .expect("декодирование RLE");
+    decoder.collect_to_writer(&mut out).expect("слив");
+    assert_eq!(
+        alloc::vec![0x5A; 1000],
+        out,
+        "RLE-блок обязан развернуть один байт в тысячу"
+    );
+
+    // The same frame as a raw block: 1 | (0 << 1) | 1000 << 3 = 8001, and the body is 1000 bytes.
+    let raw_header: [u8; 3] = [0x41, 0x1F, 0x00];
+    let body: alloc::vec::Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+    let mut frame: alloc::vec::Vec<u8> = alloc::vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00];
+    frame.extend_from_slice(&raw_header);
+    frame.extend_from_slice(&body);
+
+    let mut source = frame.as_slice();
+    // A decoder with no frame pending reports finished - there is nothing left to read - which is
+    // how the state machine distinguishes "done" from "mid-frame".
+    let mut decoder = FrameDecoder::new();
+    assert!(decoder.is_finished(), "без кадра читать нечего");
+    decoder.init(&mut source).expect("заголовок");
+    let mut out: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    decoder
+        .decode_blocks(&mut source, BlockDecodingStrategy::All)
+        .expect("декодирование raw");
+    decoder.collect_to_writer(&mut out).expect("слив");
+    assert_eq!(body, out, "raw-блок обязан отдать свои байты как есть");
+    assert!(
+        decoder.is_finished(),
+        "кадр из одного последнего блока закончен"
+    );
+}

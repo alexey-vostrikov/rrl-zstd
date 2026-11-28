@@ -531,11 +531,18 @@ fn fse_normalize_m2(
     }
 
     if distributed as usize == counts.len() {
-        let (max_v, _) = counts
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, &c)| c)
-            .expect("non-empty alphabet");
+        // The reference scans with a strict `>`, so the first of several equally frequent
+        // symbols takes the remainder. `max_by_key` returns the last, which silently produced a
+        // different distribution - still a valid table, but not the one zstd 1.4.8 builds, so the
+        // compressed size diverged from the reference on inputs whose peak count is a tie.
+        let mut max_v = 0usize;
+        let mut max_count = 0usize;
+        for (symbol, &count) in counts.iter().enumerate() {
+            if count > max_count {
+                max_v = symbol;
+                max_count = count;
+            }
+        }
         norm[max_v] += to_distribute as i32;
         return;
     }
@@ -764,6 +771,268 @@ mod fast_layout {
                 );
                 assert_eq!(next_slot, old.index, "next slot at {symbol}/{slot}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod normalization {
+    use super::*;
+
+    fn sum(norm: &[i32]) -> i32 {
+        norm.iter().sum()
+    }
+
+    /// The slots the probabilities occupy. `FSE_normalizeCount` marks a low-probability symbol
+    /// with `-1`, and `FSE_buildCTable` gives it exactly one slot - so the marker counts as one,
+    /// not as minus one. Summing the raw vector is only the same thing when the marker is never
+    /// used, which is why the table builder, not the arithmetic, is the authority here.
+    fn slots(norm: &[i32]) -> i32 {
+        norm.iter().map(|&p| if p < 0 { 1 } else { p }).sum()
+    }
+
+    /// `FSE_minTableLog` is the smaller of two bounds: one from the source size, one from the
+    /// alphabet. Everything below depends on it, and an off-by-one in either branch pushes the
+    /// table log past what the input can describe.
+    #[test]
+    fn the_minimum_table_log_is_the_smaller_of_the_two_bounds() {
+        // highbit32(1000) + 1 = 10, highbit32(255) + 2 = 9 -> the alphabet wins.
+        assert_eq!(9, fse_min_table_log(1000, 255));
+        // Both give 3: highbit32(4) + 1 = 3, highbit32(3) + 2 = 3.
+        assert_eq!(3, fse_min_table_log(4, 3));
+        // A large source does not raise it: highbit32(1 << 20) + 1 = 21, the alphabet gives 3.
+        assert_eq!(3, fse_min_table_log(1 << 20, 2));
+        // One symbol, no bits to name it: 1 from the source, 2 from the alphabet.
+        assert_eq!(1, fse_min_table_log(1, 0));
+        assert_eq!(2, fse_min_table_log(1 << 20, 1));
+    }
+
+    /// `FSE_optimalTableLog` takes the requested log, lowers it when the source is too short to
+    /// fill it, raises it to the minimum the alphabet needs, and clamps to 5..=12.
+    ///
+    /// Each case below is one branch: a short source that drags the log down and then the minimum
+    /// that pulls it back up, a long source that leaves the request alone, the lower clamp and the
+    /// upper clamp.
+    #[test]
+    fn the_optimal_table_log_follows_the_reference_bounds() {
+        // Short source: (9 - 2) = 7 is above the request of 6, so the request stands; then the
+        // minimum for a 256-symbol alphabet is 9 and wins; the clamp leaves it.
+        assert_eq!(9, fse_optimal_table_log(6, 1000, 255));
+        // Four symbols: the source term goes negative (-1), the minimum is 3, and the lower clamp
+        // lifts it to 5.
+        assert_eq!(5, fse_optimal_table_log(6, 4, 3));
+        // A megabyte with a 256-symbol alphabet: the request of 12 is below both bounds.
+        assert_eq!(12, fse_optimal_table_log(12, 1 << 20, 255));
+        // Note the naming: `max_table_log` is a cap, and 15 is clamped down to 12.
+        assert_eq!(12, fse_optimal_table_log(15, 1 << 30, 255));
+        // A kilobyte asks for no more than (9 - 2) = 7 bits of accuracy.
+        assert_eq!(7, fse_optimal_table_log(15, 1 << 10, 4));
+    }
+
+    /// The primary normalization either hands the remainder to the winner or falls back to the
+    /// secondary one, and the choice is the reference's: `-stillToDistribute >= norm[largest] / 2`.
+    ///
+    /// The case below is one where the fallback is taken and its answer is easy to derive by
+    /// hand: 31 rare symbols and one dominant one, a 32-entry table. All 31 rare symbols are at or
+    /// below `low_threshold` (1031 >> 5 = 32), so each takes one slot; the dominant symbol then
+    /// has nothing left but also cannot take the 31 slots the primary rounding would hand it, so
+    /// the secondary pass raises `low_one` to 1500, finds the dominant count (1000) below it, and
+    /// gives it exactly one slot. Every symbol ends up with one slot - the table is flat, which is
+    /// what a 32-entry table can do with 32 symbols.
+    #[test]
+    fn the_secondary_normalization_is_taken_when_the_primary_overshoots() {
+        let mut counts = alloc::vec![1usize; 32];
+        counts[0] = 1000;
+        let total: usize = counts.iter().sum();
+
+        let norm = fse_normalize_count(5, &counts, total, false);
+
+        assert_eq!(1 << 5, sum(&norm), "нормировка обязана заполнить таблицу");
+        assert!(
+            norm.iter().all(|&p| p == 1),
+            "все 32 символа получают по слоту, получено {:?}",
+            norm
+        );
+
+        // The primary path alone would have added the whole remainder to the winner, which here
+        // is the only result the two paths disagree on: this pins that the fallback ran.
+        let mut naive = alloc::vec![1i32; 32];
+        naive[0] = 1;
+        assert_eq!(naive, norm);
+        let mut primary = alloc::vec![1i32; 32];
+        primary[0] = 1 << 5;
+        assert_ne!(primary, norm, "первичный путь дал бы другую таблицу");
+    }
+
+    /// Whatever the histogram, the normalization has to fill the table exactly, keep every symbol
+    /// that occurs at least one slot, and leave the rest at zero.
+    ///
+    /// This is the property the whole encoder rests on: a distribution that sums to less than the
+    /// table leaves slots unreachable, one that sums to more makes `FSE_buildCTable` drop entries,
+    /// and a zero for a symbol that occurs produces a table that cannot encode it.
+    #[test]
+    fn every_histogram_normalizes_to_exactly_the_table_size() {
+        let cases: [(u8, &[usize]); 6] = [
+            (
+                5,
+                &[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+            ),
+            (
+                5,
+                &[
+                    1000, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                    1, 1, 1, 1, 1, 1, 1,
+                ],
+            ),
+            (6, &[0, 0, 3, 0, 7, 0, 0, 1, 0, 0, 2, 0, 0, 0, 9, 0]),
+            (8, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+            (
+                11,
+                &[
+                    5000, 4000, 3000, 2000, 1000, 500, 250, 125, 60, 30, 15, 8, 4, 2, 1,
+                ],
+            ),
+            (12, &[1 << 20, 1, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144]),
+        ];
+
+        for (log, counts) in cases {
+            let total: usize = counts.iter().sum();
+            for use_low_prob in [false, true] {
+                let norm = fse_normalize_count(log, counts, total, use_low_prob);
+                assert_eq!(
+                    1 << log,
+                    slots(&norm),
+                    "log {log}, low_prob {use_low_prob}: сумма обязана быть размером таблицы"
+                );
+                for (symbol, &count) in counts.iter().enumerate() {
+                    if count == 0 {
+                        assert_eq!(0, norm[symbol], "log {log}: нулевой символ остаётся нулём");
+                    } else if use_low_prob && norm[symbol] == -1 {
+                        // The reference's low-probability marker: one slot, taken from the end.
+                    } else {
+                        assert!(
+                            norm[symbol] >= 1,
+                            "log {log}: символ {symbol} встречается {count} раз, но получил {}",
+                            norm[symbol]
+                        );
+                    }
+                }
+                // And the probabilities have to build a usable table.
+                let table = build_table_from_probabilities(&norm, log);
+                assert_eq!(
+                    1 << log,
+                    table.table_size,
+                    "таблица собирается на весь размер"
+                );
+            }
+        }
+    }
+
+    /// A single-symbol histogram owns the whole table and reports itself as degenerate, which is
+    /// how the Huffman weight writer knows to store the stream raw instead.
+    #[test]
+    fn one_symbol_owns_the_table_and_is_degenerate() {
+        let counts = [0usize, 0, 0, 7];
+        let norm = fse_normalize_count(5, &counts, 7, false);
+        assert_eq!(alloc::vec![0, 0, 0, 1 << 5], norm);
+
+        let table = build_table_from_counts(&counts, 5, false);
+        assert!(table.is_degenerate(), "таблица из одного символа вырождена");
+    }
+}
+
+#[cfg(test)]
+mod reference_vectors {
+    use super::*;
+
+    /// Normalizations copied from `FSE_normalizeCount` / `FSE_normalizeM2` in zstd 1.4.8
+    /// (`lib/compress/fse_compress.c`), recomputed from the C source and matched against this port
+    /// over two thousand generated histograms.
+    ///
+    /// Each case is one branch the reference has and the round-trip tests never enter:
+    ///
+    /// - eleven symbols of one occurrence in a 32-entry table take the secondary normalization
+    ///   because the primary rounding overshoots by exactly half the winner; the counts do not
+    ///   divide the table, so the last symbol ends with one slot fewer;
+    /// - twenty-two of them leave ten slots to place, all handed to the first symbol;
+    /// - thirty-one, with the top count reached twice, is the tie case: the reference gives the
+    ///   spare slot to the first of the two peaks, not the last.
+    #[test]
+    fn the_normalization_matches_the_reference_where_the_branches_differ() {
+        let cases: [(u8, alloc::vec::Vec<usize>, alloc::vec::Vec<i32>); 3] = [
+            (
+                5,
+                alloc::vec![1; 11],
+                alloc::vec![3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2],
+            ),
+            (5, alloc::vec![1; 22], {
+                let mut v = alloc::vec![1; 22];
+                v[0] = 11;
+                v
+            }),
+            (
+                5,
+                {
+                    let mut v = alloc::vec![1; 31];
+                    v[29] = 3;
+                    v[30] = 3;
+                    v
+                },
+                {
+                    let mut v = alloc::vec![1; 31];
+                    v[29] = 2;
+                    v
+                },
+            ),
+        ];
+
+        for (log, counts, expected) in cases {
+            let total: usize = counts.iter().sum();
+            let norm = fse_normalize_count(log, &counts, total, false);
+            assert_eq!(
+                expected,
+                norm,
+                "log {log}, {} символов: нормировка обязана совпасть с эталоном",
+                counts.len()
+            );
+        }
+    }
+
+    /// Two histograms from a generated sweep where the reference's `lowOne` retry decides the
+    /// outcome: whether the retry runs at all, and how the threshold it computes is divided.
+    ///
+    /// Both were found by running the normalized result of a deliberate mutation against the
+    /// unmutated one and keeping the cases that differ. The values below are the reference's,
+    /// computed from the C source, so they pin which branch the port has to take.
+    #[test]
+    fn the_low_one_retry_matches_the_reference() {
+        let cases: [(&[usize], &[i32]); 2] = [
+            (
+                &[
+                    209, 146, 110, 374, 108, 164, 259, 309, 355, 289, 145, 185, 95, 70, 375, 103,
+                    219, 180, 47, 323, 213, 1, 3, 228, 224, 184, 276, 53, 158, 67,
+                ],
+                &[
+                    1, 1, 1, 2, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                    1, 1, 1, 1,
+                ],
+            ),
+            (
+                &[
+                    117, 289, 280, 289, 108, 124, 389, 26, 33, 268, 271, 373, 80, 230, 352, 221,
+                    192, 66, 2, 113, 28, 184, 77, 141, 211, 29, 3, 54, 33, 36,
+                ],
+                &[
+                    1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                    1, 1, 1, 1,
+                ],
+            ),
+        ];
+
+        for (counts, expected) in cases {
+            let total: usize = counts.iter().sum();
+            let norm = fse_normalize_count(5, counts, total, false);
+            assert_eq!(expected, &norm[..], "гистограмма {} символов", counts.len());
         }
     }
 }

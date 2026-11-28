@@ -2789,3 +2789,85 @@ mod fast_strategy {
         }
     }
 }
+
+#[cfg(test)]
+mod match_verification {
+    use super::*;
+
+    /// A generator holding one block, with the cursor placed at `cursor`.
+    ///
+    /// `debug_check_match` measures `unprocessed = last.len - suffix_idx` and compares
+    /// `concat_window[len - unprocessed - offset ..]` against `last.data[suffix_idx..]`, so the
+    /// cursor is what decides whether the check runs at all.
+    fn generator_cut_at(data: &[u8], cursor: usize) -> MatchGenerator {
+        let mut generator = MatchGenerator::new(8 * SLICE_SIZE);
+        generator.add_data(data.to_vec(), SuffixStore::with_capacity(1024), |_, _| {});
+        generator.suffix_idx = cursor;
+        generator
+    }
+
+    /// A match whose offset really does describe the data passes the check.
+    ///
+    /// "abcabcabcabc" with the cursor at 6 and offset 3: the six bytes before the cursor repeat at
+    /// distance three, and the check compares exactly those against the six after the cursor. This
+    /// is the sum of two arithmetic steps - where the source starts, and what is compared - so a
+    /// `-` turned into `+` or `/` in the start index panics here on an out-of-range slice.
+    #[test]
+    fn a_match_that_describes_the_data_passes_the_check() {
+        let generator = generator_cut_at(b"abcabcabcabc", 6);
+        generator.debug_check_match(3, 3);
+        generator.debug_check_match(3, 6);
+    }
+
+    /// A match that does not describe the data trips the assertion, at the exact boundary where the
+    /// check is still performed.
+    ///
+    /// The cursor is 8 over a 12-byte block and the offset is 4 with a match of 3: `unprocessed +
+    /// offset + match_len` is exactly 11, one byte short of the retained window, so the guard lets
+    /// the comparison through. The bytes at distance four are "bca" where the block holds "cab",
+    /// so the assertion must fire. If the guard were `<=`, `==` or built with `*` instead of `+`,
+    /// the check would be skipped and this test would pass silently - which is why it is written as
+    /// a `should_panic`.
+    #[test]
+    #[should_panic(expected = "does not describe the data")]
+    fn a_match_that_does_not_describe_the_data_trips_the_check() {
+        let generator = generator_cut_at(b"abcabcabcabc", 8);
+        generator.debug_check_match(4, 3);
+    }
+
+    /// A match whose window is exhausted exactly at `match_len` bytes is still compared, and the
+    /// assertion still fires when the bytes differ.
+    ///
+    /// Cursor 8 over a 12-byte block with offset 4 and a match of 4 gives `4 + 4 + 4 == 12`: the
+    /// guard's `<` is false by exactly zero, so the comparison runs and finds "bcab" where the
+    /// block holds "cabc". With `<=` the guard would swallow this case and return silently - the
+    /// check would never run for the largest match it is supposed to cover.
+    #[test]
+    #[should_panic(expected = "does not describe the data")]
+    fn a_match_at_the_exact_window_boundary_is_still_checked() {
+        let generator = generator_cut_at(b"abcabcabcabc", 8);
+        generator.debug_check_match(4, 4);
+    }
+
+    /// A match reaching past the retained window is skipped, not compared against whatever happens
+    /// to sit at the wrong place in the buffer.
+    ///
+    /// With an offset of 20 over a 12-byte block the source is outside the window: the guard must
+    /// return before the subtraction, because `len - unprocessed - offset` would underflow. Turning
+    /// the guard's `<` into `>` or `==` reaches that subtraction and panics.
+    ///
+    /// The third case is the conservative edge: cursor 6 with offset 5 leaves the source inside the
+    /// buffer (start 1) yet the guard still skips it, because `unprocessed + offset + match_len`
+    /// exceeds the whole description. Pinned as behaviour - the guard protects the subtraction, not
+    /// the reachability of the source - and it is what tells `+` from `-` there: with `-` the guard
+    /// passes, the comparison runs and the differing bytes trip the assertion.
+    #[test]
+    fn a_match_reaching_past_the_retained_window_is_not_checked() {
+        let generator = generator_cut_at(b"abcabcabcabc", 8);
+        generator.debug_check_match(20, 3);
+        generator.debug_check_match(usize::MAX / 2, 1);
+
+        let conservative = generator_cut_at(b"abcabcabcabc", 6);
+        conservative.debug_check_match(5, 3);
+    }
+}

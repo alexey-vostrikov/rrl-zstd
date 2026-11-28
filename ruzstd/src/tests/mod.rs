@@ -1710,3 +1710,236 @@ fn sequence_tables_cover_every_compression_mode() {
     );
     assert_eq!(None, scratch.ll_rle, "predefined не выставляет rle");
 }
+
+/// The literals-section header in every form the format defines.
+///
+/// Four types times four size formats, and the byte count differs per combination: 1, 2 or 3
+/// bytes for raw and RLE, 3, 4 or 5 for compressed and treeless. Only the shapes the corpus
+/// happens to contain had ever been parsed, so a wrong byte count for one combination would
+/// shift every following section by a byte - and the block would decode into garbage rather
+/// than fail.
+#[test]
+fn literals_section_header_forms() {
+    use crate::blocks::literals_section::{LiteralsSection, LiteralsSectionType};
+    use crate::decoding::errors::LiteralsSectionParseError;
+
+    // Raw, size_format 0|2: one byte, 5-bit size from the top bits.
+    let mut s = LiteralsSection::new();
+    assert_eq!(1, s.parse_from_header(&[0b1000_0000]).unwrap());
+    assert!(matches!(s.ls_type, LiteralsSectionType::Raw));
+    assert_eq!(16, s.regenerated_size, "5-битный размер: 0x80 >> 3");
+    assert!(s.compressed_size.is_none());
+
+    // Raw, size_format 1: two bytes, 12-bit size.
+    let mut s = LiteralsSection::new();
+    assert_eq!(2, s.parse_from_header(&[0b1000_0100, 0x01]).unwrap());
+    // (0b1000_0100 >> 4) + (1 << 4) = 8 + 16
+    assert_eq!(24, s.regenerated_size, "12-битный размер");
+
+    // Raw, size_format 3: three bytes, 20-bit size.
+    let mut s = LiteralsSection::new();
+    assert_eq!(3, s.parse_from_header(&[0b1000_1100, 0x01, 0x00]).unwrap());
+    assert_eq!(24, s.regenerated_size, "20-битный размер");
+
+    // RLE shares the raw layout but its own type value.
+    let mut s = LiteralsSection::new();
+    assert_eq!(1, s.parse_from_header(&[0b1000_0001]).unwrap());
+    assert!(matches!(s.ls_type, LiteralsSectionType::RLE));
+
+    // Compressed, size_format 0: three bytes, single stream.
+    let mut s = LiteralsSection::new();
+    let used = s.parse_from_header(&[0b0000_0010, 0x00, 0x00]).unwrap();
+    assert!(matches!(s.ls_type, LiteralsSectionType::Compressed));
+    assert_eq!(3, used, "compressed/0 занимает три байта");
+    assert_eq!(Some(1), s.num_streams, "size_format 0 — один поток");
+
+    // Compressed, size_format 2: four bytes, four streams.
+    let mut s = LiteralsSection::new();
+    let used = s
+        .parse_from_header(&[0b0000_1010, 0x00, 0x00, 0x00])
+        .unwrap();
+    assert_eq!(4, used, "compressed/2 занимает четыре байта");
+    assert_eq!(Some(4), s.num_streams, "size_format 2 — четыре потока");
+    assert!(
+        s.compressed_size.is_some(),
+        "сжатый размер обязан появиться"
+    );
+
+    // Compressed, size_format 3: five bytes.
+    let mut s = LiteralsSection::new();
+    let used = s
+        .parse_from_header(&[0b0000_1110, 0x00, 0x00, 0x00, 0x00])
+        .unwrap();
+    assert_eq!(5, used, "compressed/3 занимает пять байт");
+
+    // Treeless is the same layout as compressed, using the previous tree.
+    let mut s = LiteralsSection::new();
+    let used = s.parse_from_header(&[0b0000_0011, 0x00, 0x00]).unwrap();
+    assert!(matches!(s.ls_type, LiteralsSectionType::Treeless));
+    assert_eq!(3, used);
+
+    // A header shorter than its own declared length: the guard turns what would be a slice
+    // panic into a named error.
+    let mut s = LiteralsSection::new();
+    let err = s.parse_from_header(&[0b0000_1110, 0x00]);
+    assert!(
+        matches!(
+            err,
+            Err(LiteralsSectionParseError::NotEnoughBytes { have: 2, need: 5 })
+        ),
+        "короткий заголовок обязан дать NotEnoughBytes, получено: {:?}",
+        err
+    );
+
+    // `header_bytes_needed` agrees with what `parse_from_header` consumes, which is the
+    // invariant a caller relies on to know how far to advance before reading literals.
+    for first in [
+        0b1000_0000u8,
+        0b1000_0100,
+        0b1000_1100,
+        0b0000_0010,
+        0b0000_1010,
+        0b0000_1110,
+    ] {
+        let needed = LiteralsSection::new().header_bytes_needed(first).unwrap();
+        let padding = [0u8; 8];
+        let mut buf = alloc::vec![first];
+        buf.extend_from_slice(&padding);
+        let mut s = LiteralsSection::new();
+        assert_eq!(
+            needed,
+            s.parse_from_header(&buf).unwrap(),
+            "header_bytes_needed разошёлся с parse_from_header на 0x{first:02x}"
+        );
+    }
+}
+
+/// Frame-header serialisation across the field sizes the format distinguishes.
+///
+/// The descriptor packs the dictionary-id and content-size field widths into two bits each,
+/// and the width is derived from the value itself (`find_min_size`: 1, 2, 4 or 8 bytes, with
+/// 2 using an offset of 256). The window descriptor is a separate byte whose exponent comes
+/// from the window size. Only one shape had ever been serialised - single segment, one-byte
+/// size, no dictionary - because that is what the encoder writes.
+#[test]
+fn frame_header_field_widths_and_window_exponent() {
+    use crate::decoding::frame::read_frame_header;
+    use crate::encoding::frame_header::FrameHeader;
+    use alloc::vec::Vec;
+
+    fn bytes(header: FrameHeader) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        header.serialize(&mut out);
+        out
+    }
+
+    // `serialize` writes the magic number itself, so its output is already a parseable frame
+    // header. The indices below are therefore offset by four: 0..4 magic, 4 descriptor,
+    // 5 window descriptor.
+
+    // Window exponents: 1 KiB is the smallest legal window and lands on the `else` branch
+    // (`log <= 10` -> exponent 1), everything above shifts by ten.
+    for (window, exponent) in [(1024u64, 1u8), (2048, 1), (1 << 17, 7), (1 << 18, 8)] {
+        let out = bytes(FrameHeader {
+            frame_content_size: None,
+            single_segment: false,
+            content_checksum: false,
+            dictionary_id: None,
+            window_size: Some(window),
+        });
+        assert_eq!(
+            exponent << 3,
+            out[5],
+            "экспонента окна {window} не совпала: {:02x?}",
+            out
+        );
+    }
+
+    // Content size across every width. The round trip through the decoder's own header parser
+    // is the real check: a wrong field width shifts what follows and the size reads back wrong.
+    for size in [1u64, 255, 256, 65_535, 65_536, 1 << 32] {
+        let out = bytes(FrameHeader {
+            frame_content_size: Some(size),
+            single_segment: true,
+            content_checksum: false,
+            dictionary_id: None,
+            window_size: None,
+        });
+        let (parsed, _) = read_frame_header(
+            &bytes(FrameHeader {
+                frame_content_size: Some(size),
+                single_segment: true,
+                content_checksum: false,
+                dictionary_id: None,
+                window_size: None,
+            })[..],
+        )
+        .expect("заголовок обязан разбираться обратно");
+        assert_eq!(
+            size,
+            parsed.frame_content_size(),
+            "размер содержимого {size} не пережил round-trip: {:02x?}",
+            out
+        );
+    }
+
+    // A dictionary id uses the same width derivation, in two other descriptor bits.
+    for id in [1u64, 256, 65_536, u32::MAX as u64] {
+        let out = bytes(FrameHeader {
+            frame_content_size: Some(1024),
+            single_segment: true,
+            content_checksum: false,
+            dictionary_id: Some(id),
+            window_size: None,
+        });
+        let (parsed, _) = read_frame_header(
+            &bytes(FrameHeader {
+                frame_content_size: Some(1024),
+                single_segment: true,
+                content_checksum: false,
+                dictionary_id: Some(id),
+                window_size: None,
+            })[..],
+        )
+        .expect("заголовок со словарём разбирается");
+        // The decoder reports the id as `u32` here, the encoder takes `u64`: narrowing on the
+        // way out is the crate's own choice, so the comparison does the same.
+        assert_eq!(
+            Some(id as u32),
+            parsed.dictionary_id(),
+            "идентификатор словаря {id} не пережил round-trip: {:02x?}",
+            out
+        );
+        assert_eq!(
+            1024,
+            parsed.frame_content_size(),
+            "размер не пережил соседства со словарём"
+        );
+    }
+
+    // The checksum flag is its own descriptor bit and adds no bytes of its own.
+    let with = bytes(FrameHeader {
+        frame_content_size: Some(64),
+        single_segment: true,
+        content_checksum: true,
+        dictionary_id: None,
+        window_size: None,
+    });
+    let without = bytes(FrameHeader {
+        frame_content_size: Some(64),
+        single_segment: true,
+        content_checksum: false,
+        dictionary_id: None,
+        window_size: None,
+    });
+    assert_eq!(
+        with[4] ^ without[4],
+        0x04,
+        "бит контрольной суммы обязан отличаться ровно одним битом"
+    );
+    assert_eq!(
+        with.len(),
+        without.len(),
+        "флаг не добавляет байтов в заголовок"
+    );
+}

@@ -128,11 +128,15 @@ impl FrameHeader {
 
         if let Some(frame_content_size) = self.frame_content_size {
             let field_size = find_min_size(frame_content_size);
+            // `Frame_Content_Size_flag` names the width, it is not the width: 1, 2, 4 and 8
+            // bytes are flags 0, 1, 2 and 3. Writing the width itself put 8 into a two-bit
+            // field, so a frame for content of 4 GiB or more hit the catch-all and panicked -
+            // `find_min_size` returns 8 there and no arm matched it.
             let flag_value: u8 = match field_size {
                 1 => 0,
                 2 => 1,
                 4 => 2,
-                3 => 8,
+                8 => 3,
                 _ => panic!(),
             };
 

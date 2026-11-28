@@ -1036,3 +1036,111 @@ mod reference_vectors {
         }
     }
 }
+
+#[cfg(test)]
+mod table_description {
+    use super::*;
+    use crate::bit_io::BitWriter;
+
+    /// The table description `write_table` emits has to be readable by the decoder's
+    /// `build_decoder`, and the probabilities have to survive the trip unchanged.
+    ///
+    /// Nothing else checks this in isolation: the table is written and read only as part of a
+    /// frame, where a wrong description usually surfaces as a decode failure several steps later.
+    /// The three branches of the value encoding - below the threshold, above the mask, and in
+    /// between - each take a different number of bits, and so does the run-length encoding of
+    /// zeros (one to three zeros in a single field, or the `3` continuation marker).
+    #[test]
+    fn a_written_table_reads_back_with_the_same_probabilities() {
+        let cases: [&[usize]; 10] = [
+            // A flat histogram: every symbol has the same probability, no zeros at all.
+            &[7, 7, 7, 7, 7, 7, 7, 7],
+            // One dominant symbol and a long tail, which is where the zero runs appear.
+            &[500, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+            // Sparse alphabet: long runs of zeros between the used symbols.
+            &[100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 50, 0, 0, 0, 0, 30],
+            // Two symbols only.
+            &[600, 400],
+            // A symbol with the minimum non-zero count, which is the `-1` low-probability marker
+            // once the table is large enough.
+            &[1000, 1, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233],
+            // A single symbol per every other position.
+            &[3, 0, 3, 0, 3, 0, 3, 0, 3, 0, 3, 0, 3],
+            // The case where `value == mask` exactly: the value fits in `bits_to_write - 1` bits,
+            // so it takes the short branch, and reading it as the long one would give a different
+            // probability. Found by scanning histograms, not by guessing.
+            &[10, 13, 16, 19, 22, 25],
+            &[11, 14, 17, 20, 23, 26],
+            // `value == mask` with a non-zero `low_threshold`, which is the boundary between the
+            // two long branches. Both produce a readable description: writing `value + low` gives
+            // a number with the top bit set, which the decoder reads back by subtracting `low`,
+            // and that number cannot overflow `bits_to_write` (see the note in the module above).
+            // Kept because the boundary deserves coverage even though it is not a defect.
+            &[52, 56, 71, 192, 75],
+            &[
+                31, 61, 69, 66, 168, 51, 188, 183, 142, 124, 78, 191, 184, 184, 161, 198,
+            ],
+        ];
+
+        for (case, counts) in cases.iter().enumerate() {
+            let table = build_table_from_counts(counts, 6, false);
+            let expected: alloc::vec::Vec<i32> = table.states[..counts.len()]
+                .iter()
+                .map(|st| st.probability)
+                .collect();
+
+            let mut writer = BitWriter::new();
+            table.write_table(&mut writer);
+            let bytes = writer.dump();
+
+            let mut decoder_table = crate::fse::fse_decoder::FSETable::new(counts.len() as u8 - 1);
+            let consumed = decoder_table.build_decoder(&bytes, 6).unwrap_or_else(|e| {
+                panic!(
+                    "описание таблицы обязано читаться, случай {}: {:?}",
+                    case, e
+                )
+            });
+
+            assert!(
+                consumed <= bytes.len(),
+                "случай {}: декодер не может прочитать больше, чем записано",
+                case
+            );
+            assert_eq!(
+                expected, decoder_table.symbol_probabilities,
+                "случай {}: вероятности обязаны пережить запись и чтение",
+                case
+            );
+        }
+    }
+
+    /// `acc_log` is the log of the table size, and `write_table` stores it as `acc_log - 5`
+    /// because the format reserves four bits for `tableLog - FSE_MIN_TABLELOG`.
+    #[test]
+    fn the_accuracy_log_round_trips_through_the_header() {
+        for log in 5..=9u8 {
+            let counts: alloc::vec::Vec<usize> =
+                (0..(1usize << log) / 2).map(|i| 1 + (i * 7) % 13).collect();
+            let table = build_table_from_counts(&counts, log, false);
+            assert_eq!(
+                log,
+                table.acc_log(),
+                "размер таблицы обязан соответствовать запрошенному логу"
+            );
+
+            let mut writer = BitWriter::new();
+            table.write_table(&mut writer);
+            let bytes = writer.dump();
+
+            let mut decoder_table = crate::fse::fse_decoder::FSETable::new(255);
+            decoder_table
+                .build_decoder(&bytes, log)
+                .unwrap_or_else(|e| panic!("лог {}: описание обязано читаться: {:?}", log, e));
+            assert_eq!(
+                log, decoder_table.accuracy_log,
+                "лог {}: декодер обязан прочитать тот же лог",
+                log
+            );
+        }
+    }
+}

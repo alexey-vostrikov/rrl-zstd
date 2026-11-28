@@ -111,9 +111,15 @@ struct FastWindow {
     /// choose.
     min_emit: usize,
     step_size: usize,
+    /// How far back a match may reach: the window the frame declares. Trimming lazily
+    /// means the buffer can hold more than this, so the bound is checked rather than
+    /// assumed - an offset past the declared window decodes into garbage.
+    window: usize,
     /// Set from the first block: the reference picks `mls` from the *source* size
     /// (`ZSTD_defaultCParameters`), 6 up to 256 KiB and 7 above.
     sized: bool,
+    /// Length of the block being compressed: the part of `buf` that is not history yet.
+    cur_len: usize,
 }
 
 impl FastWindow {
@@ -130,8 +136,16 @@ impl FastWindow {
             // `stepSize = targetLength + !(targetLength) + 1`, and level 1 keeps
             // `targetLength` at 0, so the step starts at two bytes.
             step_size: 2,
+            window: window_size,
             sized: false,
+            cur_len: 0,
         }
+    }
+
+    /// The block being compressed: what matching operates on, and what a raw block has
+    /// to reproduce verbatim.
+    fn current(&self) -> &[u8] {
+        &self.buf[self.buf.len() - self.cur_len..]
     }
 
     /// Append a block and keep at most `window_size` bytes of history.
@@ -147,7 +161,12 @@ impl FastWindow {
             self.min_emit = self.mls;
         }
         self.buf.extend_from_slice(data);
-        if self.buf.len() > window_size {
+        // Trim once the buffer holds a block more than the window needs, not on every
+        // block: each trim moves the whole window, so trimming half as often halves the
+        // copying. Any bound at or above `window_size` keeps the window valid; this one
+        // is a policy choice, not a correctness one.
+        let limit = window_size + data.len();
+        if self.buf.len() > limit {
             let excess = self.buf.len() - window_size;
             self.buf.drain(..excess);
             self.dropped += excess;
@@ -261,12 +280,23 @@ impl Matcher for MatchGeneratorDriver {
     }
 
     fn get_last_space(&mut self) -> &[u8] {
+        if let Some(fast) = self.match_generator.fast.as_ref() {
+            return fast.current();
+        }
         self.match_generator.window.last().unwrap().data.as_slice()
     }
 
     fn commit_space(&mut self, space: Vec<u8>) {
         let vec_pool = &mut self.vec_pool;
         let suffix_pool = &mut self.suffix_pool;
+        if self.match_generator.fast.is_some() {
+            // The fast strategy copies the block into its own buffer, so the caller's
+            // vector goes straight back to the pool - and it is not zeroed, because the
+            // next reader overwrites it before looking at it.
+            self.match_generator.commit_fast(&space);
+            vec_pool.push(space);
+            return;
+        }
         const SUFFIX_STORE_MIN_CAPACITY: usize = 1024;
         let requested_suffix_store_size =
             usize::max(SUFFIX_STORE_MIN_CAPACITY, space.len().next_power_of_two());
@@ -1159,14 +1189,10 @@ impl MatchGenerator {
     /// Everything here is one buffer with one index per position, which is what makes
     /// the pointer arithmetic of the original compile down to pointer arithmetic.
     fn start_matching_fast(&mut self, handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>)) {
-        let cur_len = self
-            .window
-            .last()
-            .map(|entry| entry.data.len())
-            .unwrap_or(0);
         let Some(fast) = self.fast.take() else {
             return;
         };
+        let cur_len = fast.cur_len;
         let FastWindow {
             buf,
             dropped,
@@ -1175,7 +1201,9 @@ impl MatchGenerator {
             mls,
             min_emit,
             step_size,
+            window,
             sized,
+            cur_len: _,
         } = fast;
         let iend = buf.len();
         let start = iend - cur_len;
@@ -1215,7 +1243,12 @@ impl MatchGenerator {
                 // 1. The history offset, two bytes ahead: cheapest sequence there is.
                 let mut matched: Option<(usize, usize, usize)> = None;
                 if rep[0] > 0 {
-                    if let Some(source) = (ip + 1).checked_sub(rep[0] as usize) {
+                    // A repeat may not reach past the declared window either, even
+                    // though the buffer holds more than it.
+                    if let Some(source) = (ip + 1)
+                        .checked_sub(rep[0] as usize)
+                        .filter(|source| *source + window > ip)
+                    {
                         if ip + 5 <= iend && read32(&buf, source) == read32(&buf, ip + 1) {
                             // One byte of catch-up, as the reference does with
                             // `(ip2[-1] == repMatch[-1]) ? 1 : 0`.
@@ -1242,14 +1275,14 @@ impl MatchGenerator {
                     let mut found = None;
                     let at0 = cand0.checked_sub(dropped);
                     if cand0 > dropped
-                        && at0.is_some_and(|at| at + 4 <= iend)
+                        && at0.is_some_and(|at| at + 4 <= iend && at + window >= ip)
                         && read32(&buf, at0.unwrap()) == read32(&buf, ip)
                     {
                         found = Some((ip, at0.unwrap()));
                     } else {
                         let at1 = cand1.checked_sub(dropped);
                         if cand1 > dropped
-                            && at1.is_some_and(|at| at + 4 <= iend)
+                            && at1.is_some_and(|at| at + 4 <= iend && at + window >= ip)
                             && ip + 5 <= iend
                             && read32(&buf, at1.unwrap()) == read32(&buf, ip + 1)
                         {
@@ -1340,7 +1373,9 @@ impl MatchGenerator {
             mls,
             min_emit,
             step_size,
+            window,
             sized,
+            cur_len,
         });
     }
 
@@ -1358,11 +1393,32 @@ impl MatchGenerator {
 
     /// Skip matching for the whole current window entry
     fn skip_matching(&mut self) {
+        if self.fast.is_some() {
+            // The fast strategy has no suffix store to fill; the block is already in its
+            // buffer and simply will not be searched (an RLE block has nothing to find).
+            self.suffix_idx = 0;
+            self.last_idx_in_sequence = 0;
+            self.pending_long = None;
+            return;
+        }
         let len = self.window.last().unwrap().data.len();
         self.add_suffixes_till(len);
         self.suffix_idx = len;
         self.last_idx_in_sequence = len;
         // The space is going to be stored raw; nothing may be pending into it.
+        self.pending_long = None;
+    }
+
+    /// Hand a block to the fast strategy, which needs no window entry and no suffix
+    /// store. Separate from [`Self::add_data`] so the slow path keeps its arguments.
+    fn commit_fast(&mut self, data: &[u8]) {
+        if let Some(fast) = self.fast.as_mut() {
+            let window = self.max_window_size;
+            fast.append(data, window);
+            fast.cur_len = data.len();
+        }
+        self.suffix_idx = 0;
+        self.last_idx_in_sequence = 0;
         self.pending_long = None;
     }
 
@@ -1374,13 +1430,17 @@ impl MatchGenerator {
         suffixes: SuffixStore,
         reuse_space: impl FnMut(Vec<u8>, SuffixStore),
     ) {
+        if self.fast.is_some() {
+            // Level 1 keeps neither a window entry nor a suffix store: everything its
+            // search needs lives in `FastWindow`. Maintaining both meant copying every
+            // block twice and zeroing a block-sized buffer per commit for data that
+            // nothing would read.
+            self.commit_fast(&data);
+            return;
+        }
         assert!(
             self.window.is_empty() || self.suffix_idx == self.window.last().unwrap().data.len()
         );
-        if let Some(fast) = self.fast.as_mut() {
-            let window = self.max_window_size;
-            fast.append(&data, window);
-        }
         self.reserve(data.len(), reuse_space);
         #[cfg(debug_assertions)]
         self.concat_window.extend_from_slice(&data);

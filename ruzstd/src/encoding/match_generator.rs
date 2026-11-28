@@ -226,20 +226,28 @@ impl Matcher for MatchGeneratorDriver {
     fn reset(&mut self, level: CompressionLevel) {
         let vec_pool = &mut self.vec_pool;
         let suffix_pool = &mut self.suffix_pool;
+        // 0 is the fast strategy, 1 lazy, 2 lazy2 - the reference's `depth`. The code
+        // only compares it against zero and against two, so the level's value is the
+        // strategy and not a count; naming the strategy keeps that visible.
         self.match_generator.lazy_depth = match level {
             CompressionLevel::Fastest | CompressionLevel::Uncompressed => 0,
             CompressionLevel::Default => 4,
-            CompressionLevel::Better | CompressionLevel::Best => 16,
+            CompressionLevel::Better | CompressionLevel::Best => 2,
         };
         // How many older occurrences of the same bucket to walk. The reference spells
-        // this as `searchLog` (1 for level 8, i.e. two candidates); the values here are
-        // measured on real text and form the ladder the levels are supposed to have:
-        // fast (0) < lazy 4 < lazy2 16. Both are far above the reference because our
-        // store keeps a single slot per bucket, so a collision hides the real match.
+        // this as `searchLog` and gives level 8 a searchLog of 3, i.e. `1 << 3` = 8
+        // candidates; ours is not a port but a measurement, because our store keeps one
+        // slot per bucket and a collision hides the real match behind the chain.
+        //
+        // Swept on the 1.1 MB book at level 8 against the reference's 300 821:
+        // 4 -> 324 610, 8 -> 313 952, 16 -> 305 428, 20 -> 303 268, 24 -> 301 674,
+        // 32 -> 299 200, 48 -> 296 641. Size keeps improving and so does the time; 24
+        // is where the book clears the one-percent criterion with margin while the 13.9
+        // MB book still finishes under 700 ms (658 against 596 at 16).
         self.match_generator.chain_depth = match level {
             CompressionLevel::Fastest | CompressionLevel::Uncompressed => 0,
             CompressionLevel::Default => 4,
-            CompressionLevel::Better | CompressionLevel::Best => 16,
+            CompressionLevel::Better | CompressionLevel::Best => 24,
         };
         // `ZSTD_defaultCParameters` keeps the minimum match length per level: level 1
         // (`ZSTD_fast`) uses 7, levels 3 and up use 5.

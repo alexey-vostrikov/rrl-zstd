@@ -268,6 +268,29 @@ impl State {
     }
 }
 
+/// Same table as [`build_table_from_data`], from a histogram that is already counted.
+///
+/// The caller walks the codes once and keeps the three histograms; recounting here
+/// would be a fourth pass over the same symbols. The widening to `usize` is what the
+/// normalization works in, and it is a 256-entry copy rather than a scan of the block.
+pub fn build_table_from_histogram(
+    counts: &[u32; 256],
+    max_log: u8,
+    avoid_0_numbit: bool,
+) -> FSETable {
+    let mut last = 0;
+    for (idx, count) in counts.iter().copied().enumerate() {
+        if count > 0 {
+            last = idx;
+        }
+    }
+    let mut wide = [0usize; 256];
+    for (dst, src) in wide[..=last].iter_mut().zip(&counts[..=last]) {
+        *dst = *src as usize;
+    }
+    build_table_from_counts(&wide[..=last], max_log, avoid_0_numbit)
+}
+
 pub fn build_table_from_data(
     data: impl Iterator<Item = u8>,
     max_log: u8,

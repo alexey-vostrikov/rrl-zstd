@@ -2929,3 +2929,132 @@ fn raw_and_rle_blocks_decode_from_hand_built_frames() {
         "кадр из одного последнего блока закончен"
     );
 }
+
+/// A block with many sequences and a large sequence stream takes the unrolled decode path.
+///
+/// `decode_sequences_without_rle` has two loops: a fast one that decodes four sequences per
+/// iteration and only runs while more than four sequences remain AND more than 32 bytes are left
+/// in the stream, and a checked one for the tail. Nothing exercised the fast loop, so its bounds
+/// - `seq_idx < n - UNROLL` and the `byte_idx() > 32` guard - were free to change.
+///
+/// The fixture is a text file big enough to need many sequences per block but with enough
+/// distinct words to keep the literals stream long: 300 KiB of numbered records. The assertion is
+/// the round trip, which is what makes the ordering of those two loops observable at all.
+#[test]
+fn a_large_text_block_round_trips_through_the_unrolled_sequence_loop() {
+    extern crate std;
+    use crate::encoding::{CompressionLevel, FrameCompressor};
+    use std::io::Read;
+
+    const WORDS: [&str; 8] = [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
+    ];
+    let mut source: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut i = 0usize;
+    while source.len() < 300 * 1024 {
+        source.extend_from_slice(alloc::format!("record {}: ", i).as_bytes());
+        for k in 0..6 {
+            source.extend_from_slice(WORDS[(i + k) % WORDS.len()].as_bytes());
+            source.push(b' ');
+        }
+        source.push(b'\n');
+        i += 1;
+    }
+
+    for level in [
+        CompressionLevel::Fastest,
+        CompressionLevel::Better,
+        CompressionLevel::Best,
+    ] {
+        let mut compressed: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        let mut compressor = FrameCompressor::new(level);
+        compressor.set_source(source.as_slice());
+        compressor.set_drain(&mut compressed);
+        compressor.compress();
+        let mut decoder = crate::decoding::StreamingDecoder::new(compressed.as_slice()).unwrap();
+        let mut decoded: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        decoder.read_to_end(&mut decoded).unwrap();
+        assert_eq!(source.len(), decoded.len(), "длина обязана совпасть");
+        assert_eq!(source, decoded, "данные обязаны совпасть байт в байт");
+    }
+}
+
+/// A one-symbol FSE histogram has to produce a table, not an abort.
+///
+/// Two defects stacked here. `FSE_highbit32` in the reference returns 0 for an input of 0, and the
+/// code relied on that when the alphabet holds a single symbol; our `u32::ilog2` panicked on zero.
+/// And `fse_normalize_count` gave that symbol the whole table and then added the still-to-
+/// distribute remainder to it again, producing a probability twice the table size, which then
+/// underflowed `tableLog - highbit32(nextState)` while the spread was built.
+///
+/// Pinned through the public surface: the table must tile its accuracy log exactly, which is the
+/// invariant the second defect broke, and a symbol stream must survive the encoder.
+#[test]
+fn a_single_symbol_fse_table_builds_and_tiles() {
+    use crate::bit_io::BitWriter;
+    use crate::fse::fse_encoder::{build_table_from_data, FSEEncoder};
+
+    for symbol in [0u8, 5, 255] {
+        for count in [1usize, 2, 64, 5000] {
+            let table = build_table_from_data(core::iter::repeat_n(symbol, count), 6, false);
+            assert_eq!(
+                1usize << table.acc_log(),
+                table.table_size,
+                "символ {} при {} вхождениях: таблица обязана покрывать свой лог целиком",
+                symbol,
+                count
+            );
+
+            // And the stream still encodes. `encode_interleaved` needs at least four symbols:
+            // it starts from the last two and walks backwards in pairs.
+            let data = alloc::vec![symbol; count.max(4)];
+            let mut writer = BitWriter::new();
+            let mut encoder = FSEEncoder::new(table, &mut writer);
+            encoder.encode_interleaved(&data);
+            assert!(
+                !writer.dump().is_empty(),
+                "поток из одного символа обязан дать байты"
+            );
+        }
+    }
+}
+
+/// RLE literals: a block whose literals are all one byte must round-trip and stay small.
+///
+/// The reference stores such literals as an RLE section - one byte on the wire, the rest
+/// regenerated - and skips building a tree. Ours went to Huffman, where a one-symbol histogram has
+/// a zero-length code, so a treeless block inherited the previous table and the encoder aborted on
+/// a symbol it had no code for. This fixture reaches that state through the ordinary encoder.
+#[test]
+fn literals_of_a_single_byte_are_stored_as_rle() {
+    extern crate std;
+    use crate::encoding::{CompressionLevel, FrameCompressor};
+    use std::io::Read;
+
+    // Records whose payload is one repeated byte, separated by a few distinct bytes: the matcher
+    // turns the payload into matches, leaving a literals section of a single value.
+    let mut source: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    for i in 0..4000u32 {
+        source.extend_from_slice(alloc::format!("{}\n", i).as_bytes());
+        source.extend(core::iter::repeat_n(b'5', 200));
+        source.push(b'\n');
+    }
+
+    let mut compressed: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut compressor = FrameCompressor::new(CompressionLevel::Fastest);
+    compressor.set_source(source.as_slice());
+    compressor.set_drain(&mut compressed);
+    compressor.compress();
+    assert!(!compressed.is_empty(), "сжатие обязано дать кадр");
+    assert!(
+        compressed.len() < source.len() / 4,
+        "однородные литералы обязаны сжиматься, получено {} из {}",
+        compressed.len(),
+        source.len()
+    );
+
+    let mut decoder = crate::decoding::StreamingDecoder::new(compressed.as_slice()).unwrap();
+    let mut decoded: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    decoder.read_to_end(&mut decoded).unwrap();
+    assert_eq!(source, decoded, "данные обязаны совпасть");
+}

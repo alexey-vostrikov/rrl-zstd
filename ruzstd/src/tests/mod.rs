@@ -2500,3 +2500,64 @@ fn fse_normalisation_always_tiles_the_table() {
         "односимвольная таблица тоже обязана покрывать слоты"
     );
 }
+
+/// The dictionary API on `FrameDecoder`: registering one, forcing one, and the two refusals.
+///
+/// `add_dict` and `force_dict` are how a caller supplies a dictionary for a frame that names
+/// one. Both refusals matter: forcing a dictionary before a frame header has been read has
+/// nothing to attach it to, and forcing an id that was never registered must say which id is
+/// missing rather than silently decode with no dictionary - which would produce garbage instead
+/// of an error.
+#[test]
+fn frame_decoder_dictionary_registration() {
+    extern crate std;
+    use crate::decoding::errors::FrameDecoderError;
+    use crate::decoding::FrameDecoder;
+    use std::fs;
+
+    let raw = fs::read("./dict_tests/dictionary").expect("словарь из репозитория");
+    let dict = crate::decoding::dictionary::Dictionary::decode_dict(&raw).expect("словарь");
+    let dict_id = dict.id;
+
+    // Before any frame header there is no decoder state to attach a dictionary to.
+    let mut decoder = FrameDecoder::new();
+    let err = decoder.force_dict(dict_id);
+    assert!(
+        matches!(err, Err(FrameDecoderError::NotYetInitialized)),
+        "force_dict до init обязан быть NotYetInitialized"
+    );
+
+    // Registering is just a lookup-table insert and cannot fail.
+    decoder
+        .add_dict(dict)
+        .expect("регистрация словаря не может падать");
+
+    // A header has to be read first: `force_dict` refuses before `init` regardless of what is
+    // registered, which is the order the state machine enforces.
+    let content = fs::read("./decodecorpus_files/z000088.zst").expect("кадр из корпуса");
+    let mut input: &[u8] = &content;
+    decoder.init(&mut input).expect("заголовок кадра");
+
+    // An id that was never registered names itself in the error.
+    let missing = dict_id.wrapping_add(1);
+    let err = decoder.force_dict(missing);
+    assert!(
+        matches!(err, Err(FrameDecoderError::DictNotProvided { dict_id }) if dict_id == missing),
+        "незарегистрированный id обязан попасть в ошибку"
+    );
+
+    // The registered one applies.
+    decoder
+        .force_dict(dict_id)
+        .expect("зарегистрированный словарь обязан применяться");
+
+    // This frame declares no dictionary, so forcing one must not change what its header said
+    // about the content size.
+    let before = decoder.content_size();
+    decoder.force_dict(dict_id).expect("повторное применение");
+    assert_eq!(
+        before,
+        decoder.content_size(),
+        "content_size обязан остаться прежним"
+    );
+}

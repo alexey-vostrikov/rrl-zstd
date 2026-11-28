@@ -226,12 +226,27 @@ pub(super) struct SymbolStates {
 }
 
 impl SymbolStates {
-    fn get(&self, idx: usize, max_idx: usize) -> &State {
-        let start_search_at = (idx * self.states.len()) / max_idx;
-        self.states[start_search_at..]
-            .iter()
-            .find(|state| state.contains(idx))
-            .unwrap()
+    /// The entry whose range covers `idx`.
+    ///
+    /// The entries are sorted by `baseline` and their ranges partition
+    /// `0..max_idx`, so the answer is a binary search - the previous form estimated a
+    /// start position with a division and scanned from there, and this runs three
+    /// times per sequence written (once per FSE stream).
+    fn get(&self, idx: usize, _max_idx: usize) -> &State {
+        let at = self.states.partition_point(|state| state.baseline <= idx);
+        // `partition_point` returns the count of entries that start at or below `idx`;
+        // the covering entry is the last of them. An `idx` below the first baseline
+        // cannot happen: the entries begin at zero.
+        let state = &self.states[at.saturating_sub(1)];
+        // The search is only as good as the invariant it relies on: the entries are
+        // sorted and their ranges partition the table. Checked where it is free.
+        debug_assert!(
+            state.contains(idx),
+            "state search missed: idx {idx} not in [{}, {}]",
+            state.baseline,
+            state.last_index
+        );
+        state
     }
 }
 

@@ -1,0 +1,62 @@
+[Unicode]
+Unicode=yes
+[System Access]
+MinimumPasswordAge = 1
+MaximumPasswordAge = 60
+MinimumPasswordLength = 12
+PasswordComplexity = 1
+PasswordHistorySize = 24
+LockoutBadCount = 5
+ResetLockoutCount = 15
+LockoutDuration = 15
+RequireLogonToChangePassword = 0
+ClearTextPassword = 0
+EnableAdminAccount = 0
+EnableGuestAccount = 0
+[Event Audit]
+AuditSystemEvents = 3
+AuditLogonEvents = 3
+AuditObjectAccess = 2
+AuditPrivilegeUse = 3
+AuditPolicyChange = 3
+AuditAccountManage = 3
+AuditProcessTracking = 0
+AuditDSAccess = 2
+AuditAccountLogon = 3
+[Registry Values]
+MACHINE\System\CurrentControlSet\Control\Lsa\LimitBlankPasswordUse=4,1
+MACHINE\System\CurrentControlSet\Control\Lsa\RestrictAnonymous=4,1
+MACHINE\System\CurrentControlSet\Services\LanmanServer\Parameters\RequireSecuritySignature=4,1
+MACHINE\System\CurrentControlSet\Services\LanmanServer\Parameters\EnableSecuritySignature=4,1
+MACHINE\System\CurrentControlSet\Services\LanmanWorkstation\Parameters\RequireSecuritySignature=4,1
+MACHINE\Software\Microsoft\Windows\CurrentVersion\Policies\System\ConsentPromptBehaviorAdmin=4,1
+MACHINE\Software\Microsoft\Windows\CurrentVersion\Policies\System\EnableLUA=4,1
+[Privilege Rights]
+SeAssignPrimaryTokenPrivilege = *S-1-5-20,*S-1-5-19
+SeAuditPrivilege = *S-1-5-19,*S-1-5-20
+SeBackupPrivilege = *S-1-5-32-544,*S-1-5-32-551
+SeBatchLogonRight = *S-1-5-32-544,*S-1-5-32-559
+SeChangeNotifyPrivilege = *S-1-1-0,*S-1-5-11,*S-1-5-32-544
+SeCreateGlobalPrivilege = *S-1-5-19,*S-1-5-20,*S-1-5-32-544
+SeDebugPrivilege = *S-1-5-32-544
+SeDenyNetworkLogonRight = *S-1-5-32-546
+SeDenyRemoteInteractiveLogonRight = *S-1-5-32-546
+SeEnableDelegationPrivilege = *S-1-5-32-544
+SeImpersonatePrivilege = *S-1-5-19,*S-1-5-20,*S-1-5-32-544,*S-1-5-32-555
+SeInteractiveLogonRight = *S-1-5-32-544,*S-1-5-32-555
+SeLoadDriverPrivilege = *S-1-5-32-544
+SeNetworkLogonRight = *S-1-1-0,*S-1-5-11,*S-1-5-32-544
+SeRemoteInteractiveLogonRight = *S-1-5-32-544,*S-1-5-32-555
+SeRestorePrivilege = *S-1-5-32-544,*S-1-5-32-551
+SeSecurityPrivilege = *S-1-5-32-544
+SeShutdownPrivilege = *S-1-5-32-544,*S-1-5-32-549
+SeSystemEnvironmentPrivilege = *S-1-5-32-544
+SeSystemtimePrivilege = *S-1-5-32-544,*S-1-5-32-549
+SeTakeOwnershipPrivilege = *S-1-5-32-544
+SeTcbPrivilege = *S-1-5-18
+[Group Membership]
+*S-1-5-32-544__Members = *S-1-5-21-1041538422-176691946-3890690068-500
+*S-1-5-32-555__Members = *S-1-5-21-1041538422-176691946-3890690068-1602
+[Version]
+signature="$CHICAGO$"
+Revision=1

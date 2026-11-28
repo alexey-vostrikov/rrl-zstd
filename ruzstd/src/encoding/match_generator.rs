@@ -7,7 +7,6 @@
 
 use alloc::vec::Vec;
 use core::convert::TryFrom;
-use core::num::NonZeroUsize;
 
 use super::CompressionLevel;
 use super::Matcher;
@@ -124,17 +123,17 @@ impl Matcher for MatchGeneratorDriver {
 /// This stores the index of a suffix of a string by hashing the first few bytes of that suffix
 /// This means that collisions just overwrite and that you need to check validity after a get
 struct SuffixStore {
-    // We use NonZeroUsize to enable niche optimization here.
-    // On store we do +1 and on get -1
-    // This is ok since usize::MAX is never a valid offset
-    slots: Vec<Option<NonZeroUsize>>,
+    /// Most recent position per hash bucket, stored as `position + 1` so that zero
+    /// means "empty". Four bytes per slot: the store is indexed on every position of
+    /// every block, so its size decides how much of it stays in cache.
+    slots: Vec<u32>,
     len_log: u32,
 }
 
 impl SuffixStore {
     fn with_capacity(capacity: usize) -> Self {
         Self {
-            slots: alloc::vec![None; capacity],
+            slots: alloc::vec![0; capacity],
             len_log: capacity.ilog2(),
         }
     }
@@ -142,19 +141,22 @@ impl SuffixStore {
     /// Forget every stored suffix but keep the allocation, so a reused store does
     /// not leak entries from the previous block.
     fn reset_slots(&mut self) {
-        self.slots.fill(None);
+        self.slots.fill(0);
     }
 
     #[inline(always)]
     fn insert(&mut self, suffix: &[u8], idx: usize) {
         let key = self.short_key(suffix);
-        self.slots[key] = Some(NonZeroUsize::new(idx + 1).unwrap());
+        self.slots[key] = (idx + 1) as u32;
     }
 
     #[inline(always)]
     fn get(&self, suffix: &[u8]) -> Option<usize> {
         let key = self.short_key(suffix);
-        self.slots[key].map(|x| <NonZeroUsize as Into<usize>>::into(x) - 1)
+        match self.slots[key] {
+            0 => None,
+            encoded => Some(encoded as usize - 1),
+        }
     }
 
     #[inline(always)]
@@ -169,9 +171,10 @@ impl SuffixStore {
             Some(bytes) => u64::from_le_bytes(bytes),
             None => {
                 // Only the last few positions of a block have fewer than eight
-                // bytes left; the five needed bytes are always in bounds here.
+                // bytes left, and the very last ones have fewer than five: pad with
+                // zeros instead of reading past the block.
                 let mut u = 0u64;
-                for (i, &byte) in suffix[..MIN_MATCH_LEN].iter().enumerate() {
+                for (i, &byte) in suffix.iter().take(MIN_MATCH_LEN).enumerate() {
                     u |= (byte as u64) << (8 * i);
                 }
                 u
@@ -482,19 +485,19 @@ impl MatchGenerator {
     }
 
     fn hash_candidate_at(&self, pos: usize) -> Option<(usize, usize)> {
-        let last = self.window.last().unwrap();
-        let data_slice = &last.data[pos..];
-
+        let last_idx = self.window.len() - 1;
+        // The key bytes always come from the cursor in the current entry; older
+        // entries are only consulted for their stored positions.
+        let data_slice = &self.window[last_idx].data[pos..];
         let mut candidate: Option<(usize, usize)> = None;
         for (entry_idx, entry) in self.window.iter().enumerate() {
             if let Some(match_index) = entry.suffixes.get(data_slice) {
                 if let Some(evaluated) = self.evaluate_at(entry_idx, match_index, pos) {
-                    // The store keys on eight bytes; a returned position may be a
+                    // The store keys on five bytes; a returned position may be a
                     // bucket collision whose suffix diverges earlier. The length
                     // actually verified is the one from the comparison, not the
-                    // key length - a candidate that cannot state MIN_MATCH_LEN
-                    // verified bytes is no candidate at all. (The cursor cap used
-                    // to hide these collisions by truncating them below the bar.)
+                    // key length - a candidate that cannot state the minimum match
+                    // verified bytes is no candidate at all.
                     if evaluated.1 >= self.min_match {
                         candidate = Self::better(candidate, evaluated);
                     }
@@ -694,11 +697,45 @@ impl MatchGenerator {
     /// Find the common prefix length between two byte slices
     #[inline(always)]
     fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
-        Self::mismatch_chunks::<8>(a, b)
+        Self::common_prefix_len_words(a, b)
+    }
+
+    /// Common prefix length, comparing eight bytes at a time as one word.
+    ///
+    /// Fully safe: `chunks_exact(8)` gives slices the compiler knows are eight
+    /// bytes long, and `u64::from_le_bytes` on a `[u8; 8]` copies them into a
+    /// register. The length then comes from `trailing_zeros` of the xor, so the
+    /// mismatch position is exact without looking at single bytes. This is what
+    /// the reference's `ZSTD_count` does with two `MEM_read64` calls; the safe
+    /// version compiles to the same instructions, because the bounds check on the
+    /// chunks is proven by the iterator.
+    fn common_prefix_len_words(a: &[u8], b: &[u8]) -> usize {
+        let limit = a.len().min(b.len());
+        let a = &a[..limit];
+        let b = &b[..limit];
+
+        let mut offset = 0;
+        let mut a_chunks = a.chunks_exact(8);
+        let mut b_chunks = b.chunks_exact(8);
+        while let (Some(x), Some(y)) = (a_chunks.next(), b_chunks.next()) {
+            let xw = u64::from_le_bytes(<[u8; 8]>::try_from(x).expect("chunk of eight"));
+            let yw = u64::from_le_bytes(<[u8; 8]>::try_from(y).expect("chunk of eight"));
+            let diff = xw ^ yw;
+            if diff != 0 {
+                return offset + (diff.trailing_zeros() as usize / 8);
+            }
+            offset += 8;
+        }
+        // Tail: fewer than eight bytes left, or one slice ran out earlier.
+        let mut tail = core::iter::zip(&a[offset..], &b[offset..]);
+        offset + tail.by_ref().take_while(|(x, y)| x == y).count()
     }
 
     /// Find the common prefix length between two byte slices with a configurable chunk length
-    /// This enables vectorization optimizations
+    /// This enables vectorization optimizations. Kept for the reference of the previous
+    /// implementation (and used by its tests); the matcher itself uses
+    /// [`Self::common_prefix_len_words`].
+    #[allow(dead_code)]
     fn mismatch_chunks<const N: usize>(xs: &[u8], ys: &[u8]) -> usize {
         let off = core::iter::zip(xs.chunks_exact(N), ys.chunks_exact(N))
             .take_while(|(x, y)| x == y)

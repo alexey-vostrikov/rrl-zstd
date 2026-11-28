@@ -1297,6 +1297,11 @@ impl MatchGenerator {
                             let mut at = ip + 1;
                             let mut src = source;
                             let mut len = 4;
+                            // `at > anchor` is always true here and is kept as documentation of
+                            // what the catch-up must not do: `at` is `ip + 1` while `anchor <= ip`
+                            // holds everywhere (every emit sets `anchor = ip`, and `ip` only grows
+                            // between emits), so `at >= anchor + 1`. A mutation of this comparison
+                            // therefore cannot be killed - it is equivalent, not untested.
                             if at > anchor && src > dropped && buf[at - 1] == buf[src - 1] {
                                 at -= 1;
                                 src -= 1;

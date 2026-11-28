@@ -17,9 +17,52 @@
 Группы: `g1` — ringbuffer, dictionary, match_generator, compressed, block_header, decode_buffer,
 literals_section_decoder, huff0/mod; `g2` — block_decoder, decode_buffer, frame, frame_decoder,
 scratch; `g3` — literals_section, sequence_section, sequence_execution,
-sequence_section_decoder, huff0_decoder, fse, streaming_decoder.
+sequence_section_decoder, huff0_decoder, fse, streaming_decoder. Полный замер — три прогона,
+около 70 минут на шести ядрах.
 
-## Итог по файлам
+## Итог по файлам (полный прогон, все три группы)
+
+| файл | убито | выжило | UNCOVERED | сайтов | score | полнота |
+|---|---:|---:|---:|---:|---:|---:|
+| `decoding/dictionary.rs` | 3 | 44 | 0 | 47 | 0.064 | 1.000 |
+| `decoding/ringbuffer.rs` | 84 | 26 | 1 | 111 | 0.764 | 0.991 |
+| `decoding/sequence_section_decoder.rs` | 65 | 23 | 0 | 88 | 0.739 | 1.000 |
+| `fse/mod.rs` | 13 | 17 | 0 | 30 | 0.433 | 1.000 |
+| `decoding/frame_decoder.rs` | 25 | 16 | 1 | 42 | 0.610 | 0.976 |
+| `huff0/mod.rs` | 10 | 15 | 0 | 25 | 0.400 | 1.000 |
+| `fse/fse_decoder.rs` | 93 | 15 | 2 | 110 | 0.861 | 0.982 |
+| `huff0/huff0_decoder.rs` | 90 | 14 | 0 | 104 | 0.865 | 1.000 |
+| `decoding/block_decoder.rs` | 18 | 12 | 1 | 31 | 0.600 | 0.968 |
+| `decoding/decode_buffer.rs` | 28 | 11 | 2 | 41 | 0.718 | 0.951 |
+| `decoding/literals_section_decoder.rs` | 35 | 7 | 1 | 43 | 0.833 | 0.977 |
+| `decoding/sequence_execution.rs` | 41 | 6 | 0 | 47 | 0.872 | 1.000 |
+| `decoding/frame.rs` | 46 | 4 | 0 | 50 | 0.920 | 1.000 |
+| `blocks/literals_section.rs` | 38 | 4 | 0 | 42 | 0.905 | 1.000 |
+| `blocks/sequence_section.rs` | 28 | 4 | 0 | 32 | 0.875 | 1.000 |
+| `decoding/streaming_decoder.rs` | 8 | 1 | 0 | 9 | 0.889 | 1.000 |
+| `decoding/scratch.rs` | 2 | 0 | 0 | 2 | 1.000 | 1.000 |
+| **итого** | **627** | **219** | **8** | **854** | **0.741** | **0.991** |
+
+Полнота 0.991: восемь сайтов не исполняются ни одним тестом, и они видны в `UNCOVERED` — это
+честная дыра покрытия, а не выжившая мутация.
+
+**69 из 219 выживших — мутации внутри тестовых функций** (`fse/mod.rs` 17, `huff0/mod.rs` 15,
+`decoding/dictionary.rs` 35, `sequence_section_decoder` 3 — по названиям функций `round_trip`,
+`roundtrip`, `tables_equal`, `test_ll_default`, `truncated_dictionary`). Убить их нельзя по
+построению, и считать их долгом тестов неверно: инструмент мутирует и код тестов. Продуктовых
+выживших, таким образом, около 150, а не 219.
+
+Числа `dictionary.rs` сняты ДО того, как `truncated_dictionary` начал утверждать хоть что-то:
+35 из 44 выживших — это фикстура того самого теста, который выбрасывал результат. Повторный
+замер по `dictionary.rs` и `ringbuffer.rs` на текущем дереве запущен отдельно, его результат
+пойдёт в следующую редакцию этой таблицы.
+
+## Итог по файлам (первый, частичный прогон: 14 файлов)
+
+Первый замер успел закрыть 14 файлов до того, как были дописаны остальные группы; он и стал
+базовой линией для работы. Числа того прогона — 608 сайтов, 440 убито, 163 выжило, 5
+UNCOVERED, score 0.730. Разница с полной таблицей выше — это `ringbuffer`, `huff0/mod`,
+`fse_decoder` и `match_generator`, добравшиеся позже.
 
 | файл | убито | выжило | UNCOVERED | сайтов | score | полнота |
 |---|---:|---:|---:|---:|---:|---:|
@@ -38,9 +81,6 @@ sequence_section_decoder, huff0_decoder, fse, streaming_decoder.
 | `decoding/streaming_decoder.rs` | 8 | 1 | 0 | 9 | 0.889 | 1.000 |
 | `decoding/scratch.rs` | 2 | 0 | 0 | 2 | 1.000 | 1.000 |
 | **итого** | **440** | **163** | **5** | **608** | **0.730** | **0.992** |
-
-Полнота 0.992: пять сайтов не исполняются ни одним тестом, и они видны в `UNCOVERED` — это
-честная дыра покрытия, а не выжившая мутация.
 
 ## literals_section.rs (детально)
 
@@ -96,21 +136,28 @@ sequence_section_decoder, huff0_decoder, fse, streaming_decoder.
 
 | место | выживших | чего не хватает |
 |---|---:|---|
-| `sequence_section_decoder::decode_sequences_without_rle` | 13 | ни один тест не заходит в развёрнутый путь: нужны > 4 последовательностей И > 32 байт в потоке; границы `seq_idx < n - UNROLL`, `byte_idx() > 32` и `&&` между ними |
+| `decoding/ringbuffer.rs` | 26 | границы кольца: `head`/`tail` без оборота, `extend_from_reader` на пустом источнике, разветвление `as_slices` на ровной границе; часть закрыта ранее, полный список — в повторном замере |
+| `sequence_section_decoder::decode_sequences_without_rle` | 13 → теперь часть убита | развёрнутый путь достигнут тестом на 300 КиБ текста; `seq_idx < n - UNROLL` остаётся эквивалентным, потому что ограничение по байтам срабатывает раньше |
 | `huff0_decoder::read_weights`, `build_table_from_weights` | 10 | ветви разбора весов, которых не даёт ни один вход в таблице |
 | `literals_section_decoder::decompress_literals` | 7 | ветви по числу потоков и типу секции |
 | `sequence_execution::execute_sequences`, `do_offset_history` | 6 | повторные смещения и история из словаря |
 | `decode_buffer::repeat_from_dict` | 4 | копирование из словаря при декодировании |
 | `frame_decoder::decode_blocks/decode_from_to/decode_all*` | 13 | границы стратегий `UptoBlocks`/`UptoBytes` и поведение на `last_block` |
+| `fse/fse_decoder.rs` | 15 | редкие формы таблиц и пути ошибок разбора |
 | `blocks/*::parse_from_header` | 6 | редкие размерные формы (частично уже закрыто `5072c09`) |
 
 ## Ограничения замера
 
-- Прогон снят на копиях дерева до коммитов `5072c09`, `b1edc27`, `112d0ba`, `745be36`. Часть
-  выживших в `literals_section`, `sequence_section`, `dictionary` и `frame_decoder` уже убита
-  этими коммитами; таблица выше — состояние ДО правок, повторный замер нужен отдельным шагом.
+- Полный прогон снят на копиях дерева до коммитов `5072c09`, `b1edc27`, `112d0ba`, `745be36`,
+  `ba0978a`, `f19ac73`. Часть выживших в `literals_section`, `sequence_section`, `dictionary`,
+  `frame_decoder` и `sequence_section_decoder` уже убита этими коммитами; таблица выше —
+  состояние ДО правок. Повторный замер по `dictionary.rs` и `ringbuffer.rs` на текущем дереве
+  запущен; полный повторный замер — отдельный шаг, его числа пойдут в следующую редакцию.
 - `--max-workers 3` и общий `CARGO_HOME` внутри группы: числа сравнимы внутри группы, но не
   между прогонами при разной загрузке машины.
 - lcov брался с того же коммита, что и копия дерева; иначе `UNCOVERED` был бы ложным.
 - Откат мутаций проверялся сравнением с сохранённым текстом файла, а не `git diff`: один
   скрипт отката обнулил файл (`open(w)` вычисляется раньше `read()`), файл восстановлен из git.
+- Инструмент мутирует и `#[test]`-функции, поэтому в знаменателе score есть мутанты, убить
+  которых невозможно в принципе. При чтении числа это надо держать в голове: 69 из 219
+  выживших — ровно этот случай, продуктовых около 150.

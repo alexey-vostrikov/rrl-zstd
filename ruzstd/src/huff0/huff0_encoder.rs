@@ -877,3 +877,159 @@ mod weight_table_regressions {
         }
     }
 }
+
+#[cfg(test)]
+mod height_cap {
+    use super::*;
+
+    /// A histogram whose counts are Fibonacci numbers makes the deepest possible Huffman tree -
+    /// every merge is forced, so `n` symbols give a tree `n - 1` levels deep. That is the only
+    /// shape found here that drives `set_max_height` past its fast return at all, and it is why
+    /// the correction below had no coverage: ordinary text produces trees far shallower than the
+    /// 11-bit cap.
+    fn fibonacci_counts(n: usize) -> alloc::vec::Vec<usize> {
+        let mut counts = alloc::vec![1usize, 1];
+        while counts.len() < n {
+            let len = counts.len();
+            counts.push(counts[len - 1] + counts[len - 2]);
+        }
+        counts.truncate(n);
+        counts
+    }
+
+    /// Capping the depth has to leave a *complete* code: every slot of the `1 << max_nb_bits`
+    /// table reachable, which is exactly what a Kraft sum of `1 << max_nb_bits` means.
+    ///
+    /// This is the invariant the whole correction exists to preserve. Promotion of deep nodes
+    /// adds a bit to one symbol, which halves its contribution to the sum, so the loop has to add
+    /// the same amount back by shortening something else. `build_from_weights` refuses a weight
+    /// vector whose Kraft sum is not a power of two with "This is an internal error" - a panic,
+    /// not a wrong answer - so a bug here shows up as a crash while compressing, and only on
+    /// histograms extreme enough to need the correction.
+    #[test]
+    fn capping_the_depth_keeps_the_code_complete() {
+        for n in 12..=30usize {
+            let counts = fibonacci_counts(n);
+            let mut nodes = alloc::vec![Node::default(); 2 * 256 + 2];
+            sort_symbols(&mut nodes, &counts);
+            let non_null_rank = build_tree(&mut nodes, (counts.len() - 1) as u32);
+
+            let deepest_before = (0..=non_null_rank)
+                .map(|i| nodes[i + 1].nb_bits)
+                .max()
+                .unwrap();
+            let max_nb_bits = set_max_height(&mut nodes, non_null_rank, 11);
+
+            assert_eq!(11, max_nb_bits, "n={}: предел обязан быть 11", n);
+            let deepest_after = (0..=non_null_rank)
+                .map(|i| nodes[i + 1].nb_bits)
+                .max()
+                .unwrap();
+            assert!(
+                deepest_after as usize <= 11,
+                "n={}: самая длинная ветвь обязана уложиться в 11 бит, было {}, стало {}",
+                n,
+                deepest_before,
+                deepest_after
+            );
+            assert_eq!(
+                11, deepest_after,
+                "n={n}: коррекция обязана занять весь предел, иначе код перестанет быть полным"
+            );
+
+            // Kraft: sum of 2^(max - nb_bits) over the symbols must be exactly 2^max.
+            let kraft: u64 = (0..=non_null_rank)
+                .map(|i| 1u64 << (11 - nodes[i + 1].nb_bits as usize))
+                .sum();
+            assert_eq!(
+                1u64 << 11,
+                kraft,
+                "n={}: сумма Крафта обязана быть ровно 2^11, иначе дерево неполное",
+                n
+            );
+
+            // Only histograms deep enough to need the correction are interesting; the shallower
+            // ones return early and would make this test pass for the wrong reason.
+            if n >= 14 {
+                assert!(
+                    deepest_before as usize > 11,
+                    "n={}: гистограмма обязана требовать коррекции, иначе случай не тот",
+                    n
+                );
+            }
+        }
+    }
+
+    /// The exact lengths the correction produces, not only their Kraft sum.
+    ///
+    /// A complete Kraft sum leaves freedom: promoting one symbol and shortening another keeps the
+    /// code valid while changing which symbols get short codes. Those variants compress worse and
+    /// are invisible to both the round trip and the Kraft check, so the lengths themselves are
+    /// pinned here. Taken from this port at commit 54f550b; the reference caps at 11 bits the same
+    /// way (`HUF_setMaxHeight`).
+    #[test]
+    fn the_capped_lengths_are_these() {
+        let cases: [(usize, &[u8]); 4] = [
+            (14, &[11, 11, 11, 11, 10, 10, 8, 7, 6, 5, 4, 3, 2, 1]),
+            (16, &[11, 11, 11, 11, 11, 11, 10, 9, 9, 7, 6, 5, 4, 3, 2, 1]),
+            (
+                20,
+                &[
+                    11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 10, 9, 8, 8, 6, 5, 4, 3, 2, 1,
+                ],
+            ),
+            (
+                24,
+                &[
+                    11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 10, 9, 9, 8, 6, 5, 4,
+                    3, 2, 1,
+                ],
+            ),
+        ];
+
+        for (n, expected) in cases {
+            let counts = fibonacci_counts(n);
+            let mut nodes = alloc::vec![Node::default(); 2 * 256 + 2];
+            sort_symbols(&mut nodes, &counts);
+            let non_null_rank = build_tree(&mut nodes, (counts.len() - 1) as u32);
+            set_max_height(&mut nodes, non_null_rank, 11);
+
+            let mut lengths = alloc::vec![0u8; n];
+            for i in 0..=non_null_rank {
+                lengths[nodes[i + 1].byte as usize] = nodes[i + 1].nb_bits;
+            }
+            assert_eq!(
+                expected,
+                &lengths[..],
+                "n={}: длины кодов изменились; если сжатие улучшено намеренно, обновите таблицу",
+                n
+            );
+        }
+    }
+
+    /// And the capped table still encodes and decodes the data it was built from.
+    ///
+    /// A complete Kraft sum is necessary but not sufficient: the lengths have to correspond to
+    /// actual codes, and a table built from capped lengths must survive the round trip. The data
+    /// realises every Fibonacci count - one copy of the rarest symbol, two of the next, and so on -
+    /// which is what makes the tree degenerate in the first place.
+    #[test]
+    fn a_capped_table_round_trips() {
+        for n in 14..=22usize {
+            let counts = fibonacci_counts(n);
+            let data: alloc::vec::Vec<u8> = counts
+                .iter()
+                .enumerate()
+                .flat_map(|(symbol, &count)| alloc::vec![symbol as u8; count])
+                .collect();
+
+            let table = HuffmanTable::build_from_data(&data);
+            assert!(
+                table.covers(&data),
+                "n={}: таблица обязана покрывать все байты, из которых построена",
+                n
+            );
+            super::super::round_trip(&data);
+        }
+    }
+}

@@ -268,72 +268,196 @@ pub fn build_table_from_data(
 }
 
 fn build_table_from_counts(counts: &[usize], max_log: u8, avoid_0_numbit: bool) -> FSETable {
-    let mut probs = [0; 256];
-    let probs = &mut probs[..counts.len()];
-    let mut min_count = 0;
-    for (idx, count) in counts.iter().copied().enumerate() {
-        probs[idx] = count as i32;
-        if count > 0 && (count < min_count || min_count == 0) {
-            min_count = count;
+    let total: usize = counts.iter().sum();
+    assert!(total > 0, "an empty symbol stream has no table");
+    let max_symbol_value = counts.len() - 1;
+
+    // Reference pipeline: pick the table log first (`FSE_optimalTableLog`), then
+    // normalize the counts into it (`FSE_normalizeCount`). The previous code
+    // rescaled the histogram by dividing until the largest count fit into the
+    // alphabet size and then clamped the winner to half the table, which cost a
+    // full extra bit per occurrence on blocks whose codes are dominated by one
+    // symbol - exactly the shape of the ACL and protocol traces.
+    let acc_log = fse_optimal_table_log(max_log, total, max_symbol_value);
+    // `useLowProbCount` follows the reference: zstd asks for it once the stream is
+    // long enough (2048 symbols), and the Huffman weight writer never does.
+    let use_low_prob_count = !avoid_0_numbit && total >= 2048;
+    let probs = fse_normalize_count(acc_log, counts, total, use_low_prob_count);
+    build_table_from_probabilities(&probs, acc_log)
+}
+
+/// `FSE_minTableLog`: the smallest log that can still represent every symbol.
+fn fse_min_table_log(src_size: usize, max_symbol_value: usize) -> u8 {
+    let min_bits_src = highbit32(src_size as u32) as u8 + 1;
+    let min_bits_symbols = highbit32(max_symbol_value as u32) as u8 + 2;
+    min_bits_src.min(min_bits_symbols)
+}
+
+/// `FSE_optimalTableLog`: accuracy is reduced for short inputs, because a larger
+/// table would only spend bits on describing itself.
+fn fse_optimal_table_log(max_table_log: u8, src_size: usize, max_symbol_value: usize) -> u8 {
+    const MIN_TABLE_LOG: u8 = 5;
+    let max_bits_src = highbit32((src_size - 1) as u32) as i32 - 2;
+    let mut table_log = max_table_log as i32;
+    let min_bits = fse_min_table_log(src_size, max_symbol_value) as i32;
+    if max_bits_src < table_log {
+        table_log = max_bits_src;
+    }
+    if min_bits > table_log {
+        table_log = min_bits;
+    }
+    table_log.clamp(MIN_TABLE_LOG as i32, 12) as u8
+}
+
+fn highbit32(x: u32) -> u32 {
+    x.ilog2()
+}
+
+/// `FSE_normalizeCount`, including the `FSE_normalizeM2` fallback the reference uses
+/// when the primary rounding would overshoot by more than half the winner.
+fn fse_normalize_count(
+    table_log: u8,
+    counts: &[usize],
+    total: usize,
+    use_low_prob_count: bool,
+) -> Vec<i32> {
+    const RTB_TABLE: [u64; 8] = [0, 473195, 504333, 520860, 550000, 700000, 750000, 830000];
+    let mut norm = alloc::vec![0i32; counts.len()];
+    let low_prob_count: i32 = if use_low_prob_count { -1 } else { 1 };
+    let scale = 62 - table_log as u64;
+    let step = ((1u64 << 62) / total as u64) as u128;
+    let v_step = 1u64 << (scale - 20);
+    let mut still_to_distribute: i32 = 1 << table_log;
+    let mut largest = 0usize;
+    let mut largest_p: i32 = 0;
+    let low_threshold = total >> table_log;
+
+    for (s, &count) in counts.iter().enumerate() {
+        if count == total {
+            // Reference returns 0 here (RLE); `choose_table` never sends such a
+            // stream to a table, but keep the shape well-defined.
+            norm[s] = 1 << table_log;
+            continue;
+        }
+        if count == 0 {
+            norm[s] = 0;
+            continue;
+        }
+        if count <= low_threshold {
+            norm[s] = low_prob_count;
+            still_to_distribute -= 1;
+        } else {
+            let scaled = (count as u128 * step) >> scale;
+            let mut proba = scaled as i32;
+            if proba < 8 {
+                let rest_to_beat = v_step * RTB_TABLE[proba as usize];
+                let rest = (count as u128 * step) as u64 - ((proba as u64) << scale);
+                if rest > rest_to_beat {
+                    proba += 1;
+                }
+            }
+            if proba > largest_p {
+                largest_p = proba;
+                largest = s;
+            }
+            norm[s] = proba;
+            still_to_distribute -= proba;
         }
     }
 
-    // shift all probabilities down so that the lowest are 1
-    min_count -= 1;
-    let mut max_prob = 0i32;
-    for prob in probs.iter_mut() {
-        if *prob > 0 {
-            *prob -= min_count as i32;
+    if -still_to_distribute >= (norm[largest] >> 1) {
+        fse_normalize_m2(&mut norm, table_log, counts, total, low_prob_count);
+    } else {
+        norm[largest] += still_to_distribute;
+    }
+    norm
+}
+
+/// `FSE_normalizeM2`: secondary normalization for the corner case above.
+fn fse_normalize_m2(
+    norm: &mut [i32],
+    table_log: u8,
+    counts: &[usize],
+    total_in: usize,
+    low_prob_count: i32,
+) {
+    const NOT_YET_ASSIGNED: i32 = -2;
+    let mut total = total_in;
+    let mut distributed: u32 = 0;
+    let low_threshold = total_in >> table_log;
+    let mut low_one = (total_in * 3) >> (table_log + 1);
+
+    for s in 0..counts.len() {
+        if counts[s] == 0 {
+            norm[s] = 0;
+            continue;
         }
-        max_prob = max_prob.max(*prob);
+        if counts[s] <= low_threshold {
+            norm[s] = low_prob_count;
+            distributed += 1;
+            total -= counts[s];
+            continue;
+        }
+        if counts[s] <= low_one {
+            norm[s] = 1;
+            distributed += 1;
+            total -= counts[s];
+            continue;
+        }
+        norm[s] = NOT_YET_ASSIGNED;
+    }
+    let mut to_distribute = (1u32 << table_log) - distributed;
+    if to_distribute == 0 {
+        return;
     }
 
-    if max_prob > 0 && max_prob as usize > probs.len() {
-        let divisor = max_prob / (probs.len() as i32);
-        for prob in probs.iter_mut() {
-            if *prob > 0 {
-                *prob = (*prob / divisor).max(1)
+    if (total / to_distribute as usize) > low_one {
+        low_one = (total * 3) / (to_distribute as usize * 2);
+        for s in 0..counts.len() {
+            if norm[s] == NOT_YET_ASSIGNED && counts[s] <= low_one {
+                norm[s] = 1;
+                distributed += 1;
+                total -= counts[s];
             }
         }
+        to_distribute = (1u32 << table_log) - distributed;
     }
 
-    // normalize probabilities to a 2^x
-    let sum = probs.iter().sum::<i32>();
-    assert!(sum > 0);
-    let sum = sum as usize;
-    let acc_log = (sum.ilog2() as u8 + 1).max(5);
-    let acc_log = u8::min(acc_log, max_log);
+    if distributed as usize == counts.len() {
+        let (max_v, _) = counts
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, &c)| c)
+            .expect("non-empty alphabet");
+        norm[max_v] += to_distribute as i32;
+        return;
+    }
 
-    if sum < 1 << acc_log {
-        // just raise the maximum probability as much as possible
-        // TODO is this optimal?
-        let diff = (1 << acc_log) - sum;
-        let max = probs.iter_mut().max().unwrap();
-        *max += diff as i32;
-    } else {
-        // decrease the smallest ones to 1 first
-        let mut diff = sum - (1 << acc_log);
-        while diff > 0 {
-            let min = probs.iter_mut().filter(|prob| **prob > 1).min().unwrap();
-            let decrease = usize::min(*min as usize - 1, diff);
-            diff -= decrease;
-            *min -= decrease as i32;
+    if total == 0 {
+        let mut s = 0;
+        while to_distribute > 0 {
+            if norm[s] > 0 {
+                to_distribute -= 1;
+                norm[s] += 1;
+            }
+            s = (s + 1) % counts.len();
+        }
+        return;
+    }
+
+    let v_step_log = 62 - table_log as u64;
+    let mid = (1u64 << (v_step_log - 1)) - 1;
+    let r_step = (((1u128 << v_step_log) * to_distribute as u128) + mid as u128) / total as u128;
+    let mut tmp_total = mid;
+    for s in 0..counts.len() {
+        if norm[s] == NOT_YET_ASSIGNED {
+            let end = tmp_total + (counts[s] as u128 * r_step) as u64;
+            let s_start = (tmp_total >> v_step_log) as u32;
+            let s_end = (end >> v_step_log) as u32;
+            norm[s] = s_end.saturating_sub(s_start).max(1) as i32;
+            tmp_total = end;
         }
     }
-    let max = probs.iter_mut().max().unwrap();
-    if avoid_0_numbit && *max > 1 << (acc_log - 1) {
-        let redistribute = *max - (1 << (acc_log - 1));
-        *max -= redistribute;
-        let max = *max;
-
-        // find first occurence of the second_max to avoid lifting the last zero
-        let second_max = *probs.iter_mut().filter(|x| **x != max).max().unwrap();
-        let second_max = probs.iter_mut().find(|x| **x == second_max).unwrap();
-        *second_max += redistribute;
-        assert!(*second_max <= max);
-    }
-
-    build_table_from_probabilities(probs, acc_log)
 }
 
 pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSETable {

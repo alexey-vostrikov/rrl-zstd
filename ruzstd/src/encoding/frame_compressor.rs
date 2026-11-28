@@ -732,4 +732,105 @@ mod tests {
             "кадр обязан начинаться с магии"
         );
     }
+
+    /// A multi-block frame marks only its last block, and the frame says how many blocks it has.
+    ///
+    /// `compress` reads block by block and sets `last_block` when the source returns zero bytes;
+    /// a block that fills the buffer exactly is *not* the last one, and the next read is what
+    /// discovers the end. Twelve mutants lived in that loop: `last_block = true` where it should
+    /// be false, `read_bytes == len` turned into `!=`, the initial `read_bytes` set to one, and
+    /// the empty-input block written with a size of one. All of them change how many bytes the
+    /// frame carries, and none of them was noticed because the existing tests compress either
+    /// one short block or data that is a whole number of blocks.
+    ///
+    /// The frame here is two full blocks plus a partial third, so the loop runs three times and
+    /// the boundary cases - full block, partial block, source exhausted - all occur.
+    #[test]
+    fn multi_block_frames_mark_only_the_last_block() {
+        use super::super::match_generator::SLICE_SIZE;
+        use crate::decoding::{BlockDecodingStrategy, FrameDecoder};
+
+        let block = SLICE_SIZE;
+        let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        // Distinct filler per block so a truncated or duplicated block shows up as a mismatch.
+        for i in 0..2 * block {
+            data.push((i % 251) as u8);
+        }
+        data.extend(core::iter::repeat_n(0xA5u8, 1000));
+
+        let mut output: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        let mut compressor = FrameCompressor::new(super::CompressionLevel::Uncompressed);
+        compressor.set_source(data.as_slice());
+        compressor.set_drain(&mut output);
+        compressor.compress();
+
+        // Three blocks: two full and one partial. If the loop ended a block early the count
+        // would be lower, and the decoded bytes would be shorter.
+        let mut decoder = FrameDecoder::new();
+        let mut source = output.as_slice();
+        decoder.reset(&mut source).expect("заголовок");
+        let mut decoded: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        while !decoder.is_finished() {
+            decoder
+                .decode_blocks(&mut source, BlockDecodingStrategy::All)
+                .expect("декодирование");
+            decoder.collect_to_writer(&mut decoded).expect("слив");
+        }
+        assert_eq!(
+            3,
+            decoder.blocks_decoded(),
+            "кадр обязан состоять из трёх блоков"
+        );
+        assert_eq!(data.len(), decoded.len(), "длина обязана совпасть");
+        assert_eq!(data, decoded, "данные обязаны совпасть");
+
+        // The reference must agree, which also checks the content checksum written at the end.
+        let mut from_reference: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        zstd::stream::copy_decode(output.as_slice(), &mut from_reference)
+            .expect("эталон обязан прочитать кадр");
+        assert_eq!(data, from_reference, "эталон обязан вернуть те же байты");
+    }
+
+    /// An empty source still produces a valid frame: one raw block of size zero.
+    ///
+    /// That branch writes `BlockType::Raw` with `block_size: 0` and is taken before the level
+    /// dispatch, so a wrong size or a missing block header leaves the decoder reading a byte that
+    /// is not there. Both the size and the type were free to change.
+    #[test]
+    fn an_empty_source_produces_a_valid_empty_frame() {
+        use crate::decoding::{BlockDecodingStrategy, FrameDecoder};
+
+        let empty: &[u8] = &[];
+        let mut output: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        let mut compressor = FrameCompressor::new(super::CompressionLevel::Fastest);
+        compressor.set_source(empty);
+        compressor.set_drain(&mut output);
+        compressor.compress();
+
+        let mut decoder = FrameDecoder::new();
+        let mut source = output.as_slice();
+        decoder.reset(&mut source).expect("заголовок");
+        let mut decoded: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        while !decoder.is_finished() {
+            decoder
+                .decode_blocks(&mut source, BlockDecodingStrategy::All)
+                .expect("декодирование пустого кадра");
+            decoder.collect_to_writer(&mut decoded).expect("слив");
+        }
+        assert!(decoded.is_empty(), "пустой вход обязан дать пустой выход");
+        assert_eq!(1, decoder.blocks_decoded(), "ровно один блок, пустой");
+
+        let mut from_reference: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        zstd::stream::copy_decode(output.as_slice(), &mut from_reference)
+            .expect("эталон обязан прочитать пустой кадр");
+        assert!(from_reference.is_empty());
+    }
+
+    /// A window of zero blocks is refused, not silently treated as one.
+    #[test]
+    #[should_panic(expected = "window blocks must be between")]
+    fn zero_window_blocks_are_refused() {
+        let _: FrameCompressor<&[u8], alloc::vec::Vec<u8>, _> =
+            FrameCompressor::with_window_blocks(super::CompressionLevel::Fastest, 0);
+    }
 }

@@ -130,11 +130,33 @@ impl Dictionary {
 fn truncated_dictionary() {
     use alloc::vec;
 
-    // First case: Valid dictionary magic number, but missing the 4-byte dictionary ID.
-    let raw = [0x37, 0xA4, 0x30, 0xEC];
-    let _ = Dictionary::decode_dict(&raw);
+    // Fewer than eight bytes: not even the magic number and the id fit. This test used to call
+    // `decode_dict` and drop the result, which is why thirty-five mutations of its own fixture
+    // bytes survived - a test that asserts nothing cannot fail, whatever the code does.
+    let raw = [0x37u8, 0xA4, 0x30, 0xEC];
+    assert!(
+        matches!(
+            Dictionary::decode_dict(&raw),
+            Err(DictionaryDecodeError::NotEnoughBytes)
+        ),
+        "четырёх байт мало даже для магии и идентификатора"
+    );
 
-    // Second case: Valid dictionary magic number, non-zero dictionary ID, table bytes known to parse successfully. But fewer than 12 bytes remain for the 3 offset-history u32 values..
+    // Enough bytes for the id, but the magic number belongs to something else: the first byte is
+    // flipped and the rest of the window is the real magic, so only the comparison can refuse it.
+    let mut bad_magic = raw.to_vec();
+    bad_magic[0] = 0x00;
+    bad_magic.extend_from_slice(&[0x01, 0x21, 0x23, 0x47]);
+    assert!(
+        matches!(
+            Dictionary::decode_dict(&bad_magic),
+            Err(DictionaryDecodeError::BadMagicNum { .. })
+        ),
+        "чужая магия обязана отвергаться"
+    );
+
+    // Valid magic, non-zero id, entropy tables known to parse - but three bytes short of the
+    // twelve that the three offset-history words need.
     let mut raw = vec![0u8; 8];
     raw[0] = 0x37;
     raw[1] = 0xA4;
@@ -153,11 +175,39 @@ fn truncated_dictionary() {
         18, 12, 12, 15, 16, 11, 69, 37, 225, 48, 20, 12, 6, 2, 161, 80, 40, 20, 44, 137, 145, 204,
         46, 0, 0, 0, 0, 0, 116, 253, 16, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
-
     raw.extend_from_slice(&raw_tables);
 
-    // Fewer than 12 bytes remain for the 3 offset-history u32 values.
+    // Eleven of the twelve offset-history bytes: still one short, and it says so.
     raw.extend_from_slice(&[3, 0, 0, 0, 10, 0, 0, 0, 0xEF, 0xCD, 0xAB]);
+    assert!(
+        matches!(
+            Dictionary::decode_dict(&raw),
+            Err(DictionaryDecodeError::NotEnoughBytes)
+        ),
+        "одиннадцати байт истории мало"
+    );
 
-    let _ = Dictionary::decode_dict(&raw);
+    // The twelfth byte completes the dictionary. The offsets are the three little-endian words
+    // from the fixture, in order, and there is no content after them.
+    raw.push(0);
+    let dict = Dictionary::decode_dict(&raw).expect("полный словарь");
+    assert_eq!(0x4723_2101, dict.id, "идентификатор из байт 4..8");
+    assert_eq!(
+        [3, 10, 0x00AB_CDEF],
+        dict.offset_hist,
+        "история смещений идёт в порядке слов"
+    );
+    assert!(
+        dict.dict_content.is_empty(),
+        "ровно двенадцать байт истории: содержимого после них нет"
+    );
+
+    // Anything past the twelve bytes is the dictionary content, verbatim.
+    raw.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+    let dict = Dictionary::decode_dict(&raw).expect("словарь с содержимым");
+    assert_eq!(
+        alloc::vec![0xAA, 0xBB, 0xCC],
+        dict.dict_content,
+        "содержимое — это всё после истории смещений"
+    );
 }

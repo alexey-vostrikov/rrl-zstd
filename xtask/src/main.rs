@@ -218,13 +218,15 @@ fn require_zstd() {
     }
 }
 
-/// The match finder keeps a 128 KiB window (`MatchGeneratorDriver::new(1024 * 128, ..)` in
-/// `encoding::match_generator`), so our frames describe `windowLog = 17`. The reference has to be
+/// The match finder keeps two 128 KiB slices (`MatchGeneratorDriver::new(1024 * 128, 2)`
+/// in `encoding::match_generator`), so our frames describe `windowLog = 18`. Matching
+/// against the previous block is worth ~6 percentage points on prose: with a single
+/// slice the matcher could not refer to anything before the current 128 KiB block. The reference has to be
 /// run with the same window: reading from stdin leaves the content size unknown, and C then
 /// declares its default window for the level (512 KiB at level 1). The declared window never
 /// changes a size here - every offset we emit is below 128 KiB - but an unequal declaration makes
 /// the frames differ in the descriptor byte and invites the wrong explanation for it.
-const REFERENCE_WINDOW_LOG: u32 = 17;
+const REFERENCE_WINDOW_LOG: u32 = 18;
 
 /// Run `zstd` with `input` on its stdin and return (succeeded, stdout).
 ///

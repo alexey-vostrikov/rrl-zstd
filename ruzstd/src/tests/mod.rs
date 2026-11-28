@@ -2149,3 +2149,187 @@ fn frame_descriptor_fields_and_header_rejections() {
         let _ = header.window_size();
     }
 }
+
+/// Literal decoding at the type level, and the guards that reject an inconsistent header.
+///
+/// Raw and RLE are one line each, but their return values differ (regenerated size vs one byte
+/// consumed) and a caller uses that number to advance in the block. The compressed path has
+/// four guards that only fire on a corrupted or truncated section: no compressed size, no
+/// stream count, `Treeless` with no previous tree, a jump table that claims more bytes than the
+/// source has, and padding longer than a byte.
+#[test]
+fn literal_decoding_types_and_guards() {
+    use crate::blocks::literals_section::{LiteralsSection, LiteralsSectionType};
+    use crate::decoding::errors::DecompressLiteralsError;
+    use crate::decoding::literals_section_decoder::decode_literals;
+    use crate::decoding::scratch::HuffmanScratch;
+    use alloc::vec::Vec;
+
+    fn scratch() -> HuffmanScratch {
+        HuffmanScratch::new()
+    }
+
+    // Raw: the source is the literals, and the returned count is the size, not the bytes used.
+    let mut section = LiteralsSection::new();
+    section.ls_type = LiteralsSectionType::Raw;
+    section.regenerated_size = 5;
+    section.compressed_size = None;
+    section.num_streams = None;
+    let mut target: Vec<u8> = Vec::new();
+    assert_eq!(
+        5,
+        decode_literals(&section, &mut scratch(), b"hello", &mut target).unwrap()
+    );
+    assert_eq!(b"hello", &target[..]);
+
+    // RLE: one source byte, repeated; the count returned is one because one byte was consumed.
+    let mut section = LiteralsSection::new();
+    section.ls_type = LiteralsSectionType::RLE;
+    section.regenerated_size = 4;
+    let mut target: Vec<u8> = Vec::new();
+    assert_eq!(
+        1,
+        decode_literals(&section, &mut scratch(), &[0x5A], &mut target).unwrap()
+    );
+    assert_eq!(alloc::vec![0x5Au8; 4], target);
+
+    // Compressed without a compressed size: the header the caller passed is inconsistent.
+    let mut section = LiteralsSection::new();
+    section.ls_type = LiteralsSectionType::Compressed;
+    section.regenerated_size = 4;
+    section.compressed_size = None;
+    section.num_streams = Some(1);
+    let mut target: Vec<u8> = Vec::new();
+    let err = decode_literals(&section, &mut scratch(), b"abc", &mut target);
+    assert!(
+        matches!(err, Err(DecompressLiteralsError::MissingCompressedSize)),
+        "отсутствие сжатого размера обязано быть ошибкой"
+    );
+
+    // Compressed without a stream count.
+    let mut section = LiteralsSection::new();
+    section.ls_type = LiteralsSectionType::Compressed;
+    section.regenerated_size = 4;
+    section.compressed_size = Some(3);
+    section.num_streams = None;
+    let mut target: Vec<u8> = Vec::new();
+    let err = decode_literals(&section, &mut scratch(), b"abc", &mut target);
+    assert!(
+        matches!(err, Err(DecompressLiteralsError::MissingNumStreams)),
+        "отсутствие числа потоков обязано быть ошибкой"
+    );
+
+    // Treeless with no table from a previous block: the format says this is corruption, and
+    // the decoder must say so rather than decode against an empty table.
+    let mut section = LiteralsSection::new();
+    section.ls_type = LiteralsSectionType::Treeless;
+    section.regenerated_size = 4;
+    section.compressed_size = Some(2);
+    section.num_streams = Some(1);
+    let mut target: Vec<u8> = Vec::new();
+    let err = decode_literals(&section, &mut scratch(), &[0xFF, 0xFF], &mut target);
+    assert!(
+        matches!(err, Err(DecompressLiteralsError::UninitializedHuffmanTable)),
+        "treeless без таблицы обязано быть ошибкой, получено: {:?}",
+        err
+    );
+
+    // Four streams with fewer than the six jump-table bytes.
+    let mut section = LiteralsSection::new();
+    section.ls_type = LiteralsSectionType::Compressed;
+    section.regenerated_size = 16;
+    section.compressed_size = Some(2);
+    section.num_streams = Some(4);
+    let mut target: Vec<u8> = Vec::new();
+    // A one-weight table (header 128, one nibble) so the tree parses and the code moves on to
+    // the jump table, which is where the guard lives.
+    let err = decode_literals(&section, &mut scratch(), &[128, 0x10], &mut target);
+    assert!(
+        err.is_err(),
+        "четыре потока без таблицы переходов обязаны быть ошибкой"
+    );
+}
+
+/// Scratch state transfer from a dictionary, and `reset` dropping all of it.
+///
+/// A frame that names a dictionary starts from the dictionary's entropy tables, offset history
+/// and content; the next frame must not. Both directions live in these two methods, and only
+/// the decode path had ever used them - a stale table carried from one frame into the next
+/// decodes into garbage, which is why `reset` clears every field rather than the obvious ones.
+///
+/// The dictionary is the one in `dict_tests/`, which the crate already ships for its own dict
+/// test: a real file is a better fixture than a hand-made one here, because the tables in it
+/// are the shapes a Huffman or FSE reader can actually produce.
+#[test]
+fn scratch_reset_and_dictionary_init() {
+    extern crate std;
+    use crate::decoding::dictionary::Dictionary;
+    use crate::decoding::scratch::{DecoderScratch, FSEScratch};
+    use std::fs;
+
+    let raw = fs::read("./dict_tests/dictionary").expect("словарь из репозитория");
+    let dict = Dictionary::decode_dict(&raw).expect("словарь разбирается");
+    assert_ne!(0, dict.id, "у словаря обязан быть ненулевой id");
+    assert!(!dict.dict_content.is_empty(), "у словаря есть содержимое");
+
+    // `init_from_dict` copies the tables, the history and the content.
+    let mut scratch = DecoderScratch::new(1 << 17);
+    scratch.init_from_dict(&dict);
+    assert_eq!(
+        dict.offset_hist, scratch.offset_hist,
+        "история смещений обязана переехать из словаря"
+    );
+    assert_eq!(
+        dict.fse.offsets.symbol_probabilities, scratch.fse.offsets.symbol_probabilities,
+        "FSE-таблица смещений обязана переехать из словаря"
+    );
+    assert_eq!(
+        dict.huf.table.max_num_bits, scratch.huf.table.max_num_bits,
+        "Huffman-таблица обязана переехать из словаря"
+    );
+
+    // `reset` must drop everything that would leak into the next frame.
+    scratch.offset_hist = [99, 99, 99];
+    scratch.literals_buffer.extend_from_slice(b"leftover");
+    scratch
+        .sequences
+        .push(crate::blocks::sequence_section::Sequence {
+            ll: 1,
+            ml: 1,
+            of: 1,
+        });
+    scratch.fse.ll_rle = Some(3);
+    scratch.reset(1 << 17);
+
+    assert_eq!(
+        [1, 4, 8],
+        scratch.offset_hist,
+        "reset обязан вернуть начальную историю смещений"
+    );
+    assert!(
+        scratch.literals_buffer.is_empty(),
+        "литералы обязаны очиститься"
+    );
+    assert!(
+        scratch.sequences.is_empty(),
+        "последовательности обязаны очиститься"
+    );
+    assert_eq!(0, scratch.buffer.len(), "буфер обязан очиститься");
+    assert_eq!(None, scratch.fse.ll_rle, "rle-метка обязана сброситься");
+    assert_eq!(
+        0, scratch.huf.table.max_num_bits,
+        "Huffman-таблица обязана сброситься: иначе следующий кадр декодируется её таблицей"
+    );
+
+    // `FSEScratch::reinit_from` is the same transfer at the table level, used by the dictionary
+    // path for callers that hold an FSEScratch rather than a whole dictionary.
+    let mut source = FSEScratch::new();
+    source.ll_rle = Some(5);
+    source.ml_rle = Some(6);
+    source.of_rle = Some(7);
+    let mut dest = FSEScratch::new();
+    dest.reinit_from(&source);
+    assert_eq!(Some(5), dest.ll_rle);
+    assert_eq!(Some(6), dest.ml_rle);
+    assert_eq!(Some(7), dest.of_rle);
+}

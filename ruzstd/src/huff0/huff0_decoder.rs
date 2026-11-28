@@ -399,3 +399,240 @@ fn highest_bit_set(x: u32) -> u32 {
     assert!(x > 0);
     u32::BITS - x.leading_zeros()
 }
+
+/// Corrupted table descriptions, one per error the decoder can report.
+///
+/// The error *types* were covered only by `errors_messages.rs`, which formats them; whether the
+/// decoder actually raises them on bad input was not tested anywhere. That matters more than it
+/// sounds: a check that is wrong or missing does not produce a wrong message, it produces a frame
+/// that decodes into garbage, or a panic on truncated input.
+///
+/// Each byte string below is the shortest one found by searching random tables (200 000 tries)
+/// for the variant it names, and is written out as a literal so the test does not depend on a
+/// generator. That search is also why the list has a hole - see the note on
+/// `NotEnoughBytesToDecompressWeights`.
+#[cfg(test)]
+mod corrupted_tables {
+    use super::*;
+    use crate::decoding::errors::{FSETableError, HuffmanTableError};
+
+    fn decode(bytes: &[u8]) -> HuffmanTableError {
+        let mut table = HuffmanTable::new();
+        match table.build_decoder(bytes) {
+            Ok(bytes_used) => panic!(
+                "описание из {} байт не должно читаться (прочитано {})",
+                bytes.len(),
+                bytes_used
+            ),
+            Err(e) => e,
+        }
+    }
+
+    /// Every reachable variant, with the input that reaches it.
+    ///
+    /// Grouped by what the check protects: the length of the description (`SourceIsEmpty`,
+    /// `NotEnoughBytesForWeights`, `NotEnoughBytesInSource`), the FSE stream inside it
+    /// (`FSETableUsedTooManyBytes`, `FSETableError`), the weights it decodes
+    /// (`ExtraPadding`, `TooManyWeights`, `MissingWeights`), and the tree they describe
+    /// (`LeftoverIsNotAPowerOf2`, `WeightBiggerThanMaxNumBits`, `MaxBitsTooHigh`).
+    #[test]
+    fn a_corrupted_description_reports_the_specific_error() {
+        // Empty input: there is not even a header byte.
+        assert!(matches!(decode(&[]), HuffmanTableError::SourceIsEmpty));
+
+        // Header below 128 says "FSE-compressed weights, this many bytes follow", and the claim is
+        // larger than the rest of the buffer.
+        match decode(&[0x79]) {
+            HuffmanTableError::NotEnoughBytesForWeights {
+                got_bytes,
+                expected_bytes,
+            } => {
+                assert_eq!(0, got_bytes, "после заголовка не осталось ни одного байта");
+                assert_eq!(0x79, expected_bytes, "заголовок обещал 121 байт");
+            }
+            other => panic!("ожидалось NotEnoughBytesForWeights, получено {:?}", other),
+        }
+
+        // The FSE table description inside claims more bytes than the header reserved for the
+        // whole weight stream.
+        match decode(&[0x00, 0xb0, 0x63, 0x35]) {
+            HuffmanTableError::FSETableUsedTooManyBytes {
+                used,
+                available_bytes,
+            } => {
+                assert_eq!(0, available_bytes, "заголовок 0 не оставил места");
+                assert!(used > 0, "описание таблицы что-то заняло: {}", used);
+            }
+            other => panic!("ожидалось FSETableUsedTooManyBytes, получено {:?}", other),
+        }
+
+        // The FSE table itself is invalid: its accuracy log does not fit the field.
+        match decode(&[0x01, 0xe9]) {
+            HuffmanTableError::FSETableError(FSETableError::AccLogTooBig { .. }) => {}
+            other => panic!("ожидалось AccLogTooBig, получено {:?}", other),
+        }
+
+        // The interleaved weight stream ends before the reserved length is consumed.
+        match decode(&[0x02, 0x80, 0xeb]) {
+            HuffmanTableError::ExtraPadding { skipped_bits } => {
+                assert!(
+                    skipped_bits > 8,
+                    "паддинг обязан быть длиннее байта, получено {}",
+                    skipped_bits
+                );
+            }
+            other => panic!("ожидалось ExtraPadding, получено {:?}", other),
+        }
+
+        // A weight stream that decodes to more than 255 weights. The format has one slot per
+        // symbol with the last weight inferred, so 256 is already one too many - the boundary
+        // itself, not just "some large number", which is why the input below is the one that
+        // lands on exactly 256 rather than the shortest one that errors.
+        //
+        // Note on the check's reachable values: it sits at the bottom of a loop that pushes two
+        // weights per iteration (the second one only after its state update), so by the time the
+        // check runs the length is always even. That makes `>= 255` an equivalent mutant - 255 is
+        // odd and can never be the length there - while `> 256` is not, and this case kills it.
+        match decode(&[
+            0x04, 0xf0, 0xd3, 0xa6, 0x99, 0x9e, 0x2d, 0x67, 0xeb, 0x90, 0x0b, 0x31, 0x79, 0x81,
+        ]) {
+            HuffmanTableError::TooManyWeights { got } => {
+                assert_eq!(256, got, "граница проверки: ровно 256 весов");
+            }
+            other => panic!("ожидалось TooManyWeights, получено {:?}", other),
+        }
+
+        // Weights that never reach the count the header promised.
+        match decode(&[0x81, 0x00]) {
+            HuffmanTableError::MissingWeights => {}
+            other => panic!("ожидалось MissingWeights, получено {:?}", other),
+        }
+
+        // The weights do not fill the code space: their Kraft sum is not a power of two, so no
+        // complete Huffman tree exists.
+        match decode(&[0x81, 0x26]) {
+            HuffmanTableError::LeftoverIsNotAPowerOf2 { got } => {
+                assert_ne!(0, got, "остаток обязан быть ненулевым");
+            }
+            other => panic!("ожидалось LeftoverIsNotAPowerOf2, получено {:?}", other),
+        }
+
+        // A single weight larger than the eleven bits the format allows.
+        match decode(&[0x80, 0xe9]) {
+            HuffmanTableError::WeightBiggerThanMaxNumBits { got } => {
+                // `got` is the weight itself, not the code length: 0xe is the nibble from the
+                // description, and the limit is 11.
+                assert_eq!(0x0e, got, "вес из описания");
+                assert!(got > 11, "вес обязан превышать предел 11, получено {}", got);
+            }
+            other => panic!("ожидалось WeightBiggerThanMaxNumBits, получено {:?}", other),
+        }
+
+        // A tree whose deepest code exceeds eleven bits, rejected before the ranks are built.
+        match decode(&[
+            0x90, 0x7b, 0xa7, 0xa2, 0xa7, 0x62, 0x8a, 0x05, 0x43, 0xab, 0xea, 0x45, 0x25, 0x45,
+            0xd1, 0x0e, 0x8c, 0xe7,
+        ]) {
+            HuffmanTableError::MaxBitsTooHigh { got } => {
+                assert!(got > 11, "глубина обязана превышать 11, получено {}", got);
+            }
+            other => panic!("ожидалось MaxBitsTooHigh, получено {:?}", other),
+        }
+
+        // A weight stream longer than its header says, so the bits run out mid-symbol.
+        match decode(&[0xc1]) {
+            HuffmanTableError::NotEnoughBytesInSource { got, need } => {
+                assert!(
+                    need > got,
+                    "нужно больше, чем есть: got {}, need {}",
+                    got,
+                    need
+                );
+            }
+            other => panic!("ожидалось NotEnoughBytesInSource, получено {:?}", other),
+        }
+    }
+
+    /// A table with every symbol present is the largest legal one: 256 weights, of which the last
+    /// is inferred, so the description carries 255 - exactly the number the `> 255` check must let
+    /// through. Without this case the check could be tightened by one and no test would notice.
+    #[test]
+    fn the_largest_legal_table_is_accepted() {
+        use crate::bit_io::BitWriter;
+        use crate::huff0::huff0_encoder::{HuffmanEncoder, HuffmanTable as EncoderTable};
+
+        // Every byte value, with frequencies that differ: a uniform alphabet gives every symbol
+        // the same weight, and then neither this encoder nor the reference can describe the table
+        // (the FSE candidate is degenerate and raw packing addresses at most 128 weights). Varied
+        // counts keep all 256 symbols present while making the weights describable.
+        let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        for symbol in 0..=255u16 {
+            for _ in 0..(1 + symbol % 7) {
+                data.push(symbol as u8);
+            }
+        }
+
+        let encoder_table = EncoderTable::build_from_data(&data);
+        let mut writer = BitWriter::new();
+        let mut encoder = HuffmanEncoder::new(&encoder_table, &mut writer);
+        assert!(
+            encoder.encode(&data, true),
+            "таблица на все 256 символов обязана записываться"
+        );
+        let encoded = writer.dump();
+
+        let mut decoder_table = HuffmanTable::new();
+        decoder_table
+            .build_decoder(&encoded)
+            .expect("таблица на 255 весов обязана читаться: это предел формата, а не нарушение");
+        assert_eq!(
+            255,
+            decoder_table.weights.len(),
+            "описание несёт 255 весов, последний символ выводится из суммы"
+        );
+
+        // And the described table decodes the data it was built from. `round_trip` is used rather
+        // than a hand-written loop because the bitstream is read backwards and starts with a
+        // padding marker that has to be skipped first - my own first version of this test skipped
+        // that step and decoded eight garbage symbols before the real data.
+        super::super::round_trip(&data);
+    }
+
+    /// `NotEnoughBytesToDecompressWeights` cannot be produced, and the reason is arithmetic, not
+    /// a missing test.
+    ///
+    /// In `read_weights`, for a header below 128, the length of the weight stream is checked
+    /// first (`header <= source[1..].len()`). The number of bytes the FSE header consumed is
+    /// checked next (`consumed <= header`). The remaining slice is `source[1..][consumed..]`,
+    /// whose length is `source.len() - 1 - consumed`, and the length to decompress is
+    /// `header - consumed`. Since `source.len() - 1 >= header`, the first is at least the second:
+    /// the condition `compressed_weights.len() < compressed_length` is never true.
+    ///
+    /// The assertion below states that invariant rather than pretending to test the branch. A
+    /// search over 200 000 random descriptions produced every other variant and never this one.
+    #[test]
+    fn the_weights_length_check_cannot_fire() {
+        for source_len in 2..40usize {
+            for header in 0..128u8 {
+                let available_after_header = source_len - 1;
+                if header as usize > available_after_header {
+                    // Rejected earlier by NotEnoughBytesForWeights.
+                    continue;
+                }
+                for consumed in 0..=header as usize {
+                    let remaining = available_after_header - consumed;
+                    let needed = header as usize - consumed;
+                    assert!(
+                        remaining >= needed,
+                        "source {} , header {}, consumed {}: осталось {} при нужде {}",
+                        source_len,
+                        header,
+                        consumed,
+                        remaining,
+                        needed
+                    );
+                }
+            }
+        }
+    }
+}

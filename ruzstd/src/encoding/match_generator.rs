@@ -53,8 +53,18 @@ impl Matcher for MatchGeneratorDriver {
         let suffix_pool = &mut self.suffix_pool;
         self.match_generator.lazy_depth = match level {
             CompressionLevel::Fastest | CompressionLevel::Uncompressed => 0,
-            CompressionLevel::Default => 1,
-            CompressionLevel::Better | CompressionLevel::Best => 2,
+            CompressionLevel::Default => 4,
+            CompressionLevel::Better | CompressionLevel::Best => 16,
+        };
+        // How many older occurrences of the same bucket to walk. The reference spells
+        // this as `searchLog` (1 for level 8, i.e. two candidates); the values here are
+        // measured on real text and form the ladder the levels are supposed to have:
+        // fast (0) < lazy 4 < lazy2 16. Both are far above the reference because our
+        // store keeps a single slot per bucket, so a collision hides the real match.
+        self.match_generator.chain_depth = match level {
+            CompressionLevel::Fastest | CompressionLevel::Uncompressed => 0,
+            CompressionLevel::Default => 4,
+            CompressionLevel::Better | CompressionLevel::Best => 16,
         };
         // `ZSTD_defaultCParameters` keeps the minimum match length per level: level 1
         // (`ZSTD_fast`) uses 7, levels 3 and up use 5.
@@ -127,6 +137,15 @@ struct SuffixStore {
     /// means "empty". Four bytes per slot: the store is indexed on every position of
     /// every block, so its size decides how much of it stays in cache.
     slots: Vec<u32>,
+    /// Previous position with the same bucket key (`position + 1`, zero ends the
+    /// chain). Indexed by position, so it is sized like `slots`: a block never has
+    /// more positions than its own length, and the store is at least that big.
+    ///
+    /// Without this the store keeps only the newest occurrence per bucket, and a
+    /// *hash collision* (different bytes, same bucket) silently hides the real
+    /// match behind it. The reference never has that problem because its `chainTable`
+    /// links the older occurrence behind the newer one.
+    chain: Vec<u32>,
     len_log: u32,
 }
 
@@ -134,6 +153,7 @@ impl SuffixStore {
     fn with_capacity(capacity: usize) -> Self {
         Self {
             slots: alloc::vec![0; capacity],
+            chain: alloc::vec![0; capacity],
             len_log: capacity.ilog2(),
         }
     }
@@ -142,11 +162,17 @@ impl SuffixStore {
     /// not leak entries from the previous block.
     fn reset_slots(&mut self) {
         self.slots.fill(0);
+        self.chain.fill(0);
     }
 
     #[inline(always)]
-    fn insert(&mut self, suffix: &[u8], idx: usize) {
+    fn insert(&mut self, suffix: &[u8], idx: usize, chained: bool) {
         let key = self.short_key(suffix);
+        if chained {
+            if let Some(slot) = self.chain.get_mut(idx) {
+                *slot = self.slots[key];
+            }
+        }
         self.slots[key] = (idx + 1) as u32;
     }
 
@@ -154,6 +180,15 @@ impl SuffixStore {
     fn get(&self, suffix: &[u8]) -> Option<usize> {
         let key = self.short_key(suffix);
         match self.slots[key] {
+            0 => None,
+            encoded => Some(encoded as usize - 1),
+        }
+    }
+
+    /// Next older position in the same bucket, or `None` when the chain ends.
+    #[inline(always)]
+    fn previous(&self, idx: usize) -> Option<usize> {
+        match self.chain.get(idx).copied().unwrap_or(0) {
             0 => None,
             encoded => Some(encoded as usize - 1),
         }
@@ -225,6 +260,11 @@ pub(crate) struct MatchGenerator {
     /// total is at its best (24624 against 24632 at 5 and 24633 at 7). Level 1 uses
     /// the reference's value for sources of this size.
     min_match: usize,
+    /// How many older occurrences of the same bucket the search walks. The reference's
+    /// `searchLog`: 0 for the fast strategy, 1 for level 8 (`lazy2`) - i.e. two
+    /// candidates per lookup. Matters because a bucket collision at a nearby position
+    /// otherwise hides the real match behind it.
+    chain_depth: u8,
     /// The three most recent match offsets, maintained exactly as the sequence
     /// writer maintains them, so that the matches chosen here can be written as
     /// repeat codes. See [`crate::encoding::offset_history`].
@@ -245,6 +285,7 @@ impl MatchGenerator {
             pending_long: None,
             lazy_depth: 0,
             min_match: MIN_MATCH_LEN,
+            chain_depth: 0,
             rep: crate::encoding::offset_history::INITIAL_REP_OFFSETS,
         }
     }
@@ -404,9 +445,11 @@ impl MatchGenerator {
                         // literals; they still register as suffixes.
                         let last_entry = self.window.last_mut().unwrap();
                         while self.suffix_idx < best_pos {
-                            last_entry
-                                .suffixes
-                                .insert(&last_entry.data[self.suffix_idx..], self.suffix_idx);
+                            last_entry.suffixes.insert(
+                                &last_entry.data[self.suffix_idx..],
+                                self.suffix_idx,
+                                self.chain_depth > 0,
+                            );
                             self.suffix_idx += 1;
                         }
                     }
@@ -460,7 +503,11 @@ impl MatchGenerator {
             // Overwrite unconditionally: the *most recent* occurrence of a key is the
             // one that yields the smallest offset, and a small offset is both cheaper
             // to encode and likely to hit one of the three repeat-offset codes.
-            suffixes.insert(&data[self.suffix_idx..], self.suffix_idx);
+            suffixes.insert(
+                &data[self.suffix_idx..],
+                self.suffix_idx,
+                self.chain_depth > 0,
+            );
             self.suffix_idx += 1;
         }
     }
@@ -491,7 +538,11 @@ impl MatchGenerator {
         let data_slice = &self.window[last_idx].data[pos..];
         let mut candidate: Option<(usize, usize)> = None;
         for (entry_idx, entry) in self.window.iter().enumerate() {
-            if let Some(match_index) = entry.suffixes.get(data_slice) {
+            let mut next = entry.suffixes.get(data_slice);
+            let mut walked = 0u8;
+            // Walk `chain_depth` older occurrences: the bucket head may be a hash
+            // collision from a nearby position, hiding the real match behind it.
+            while let Some(match_index) = next {
                 if let Some(evaluated) = self.evaluate_at(entry_idx, match_index, pos) {
                     // The store keys on five bytes; a returned position may be a
                     // bucket collision whose suffix diverges earlier. The length
@@ -502,6 +553,11 @@ impl MatchGenerator {
                         candidate = Self::better(candidate, evaluated);
                     }
                 }
+                if walked >= self.chain_depth {
+                    break;
+                }
+                walked += 1;
+                next = entry.suffixes.previous(match_index);
             }
         }
         candidate
@@ -753,7 +809,7 @@ impl MatchGenerator {
         let WindowEntry { data, suffixes, .. } = self.window.last_mut().unwrap();
         let mut index = start;
         while index + MIN_MATCH_LEN <= idx {
-            suffixes.insert(&data[index..], index);
+            suffixes.insert(&data[index..], index, self.chain_depth > 0);
             index += 1;
         }
     }

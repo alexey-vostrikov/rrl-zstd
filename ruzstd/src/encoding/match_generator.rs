@@ -3067,3 +3067,73 @@ mod lazy_strategy {
         }
     }
 }
+
+#[cfg(test)]
+mod window_eviction {
+    use super::*;
+
+    /// A generator that holds blocks and reports what it kept.
+    fn push_block(generator: &mut MatchGenerator, byte: u8, len: usize) {
+        generator.add_data(
+            alloc::vec![byte; len],
+            SuffixStore::with_capacity(1024),
+            |_, _| {},
+        );
+        generator.suffix_idx = generator.window.last().unwrap().data.len();
+    }
+
+    /// The window keeps at most `max_window_size` bytes and evicts the oldest entry to make room.
+    ///
+    /// `reserve` is a single `while` loop, and every mutant in it changes where that loop stops:
+    /// `>` into `>=` evicts one entry too many at the exact boundary, `+` into `-` or `*` stops it
+    /// from evicting at all or empties the window, and `-=` into `+=` or `/=` leaves `window_size`
+    /// out of step with the entries. All of it is invisible to the round trip - the encoder just
+    /// looks further or less far back - so the assertions here are on the accounting itself.
+    #[test]
+    fn the_window_evicts_the_oldest_entry_and_keeps_the_accounting() {
+        let mut generator = MatchGenerator::new(300);
+
+        // Three blocks of 100 exactly fill the window: nothing is evicted yet.
+        for &byte in b"abc" {
+            push_block(&mut generator, byte, 100);
+        }
+        assert_eq!(3, generator.window.len(), "окно держит три записи");
+        assert_eq!(300, generator.window_size, "объём окна — сумма записей");
+
+        // A fourth block cannot fit: exactly one entry goes, the oldest.
+        push_block(&mut generator, b'd', 100);
+        assert_eq!(
+            3,
+            generator.window.len(),
+            "четвёртая запись вытесняет первую"
+        );
+        assert_eq!(300, generator.window_size, "объём остаётся в пределе");
+        assert_eq!(
+            b'b', generator.window[0].data[0],
+            "вытесняется самая старая запись, а не любая"
+        );
+
+        // The debug mirror of the window is trimmed by the same amount, or the offset
+        // arithmetic in `debug_check_match` would point at the wrong bytes.
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            300,
+            generator.concat_window.len(),
+            "отладочная копия окна обязана урезаться вместе с окном"
+        );
+
+        // And a block larger than a third of the window evicts until it fits.
+        push_block(&mut generator, b'e', 200);
+        assert!(
+            generator.window_size <= 300,
+            "объём обязан уложиться в предел, получено {}",
+            generator.window_size
+        );
+        assert_eq!(
+            2,
+            generator.window.len(),
+            "после записи на 200 байт остаются она и одна предыдущая"
+        );
+        assert_eq!(300, generator.window_size);
+    }
+}

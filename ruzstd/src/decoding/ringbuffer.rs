@@ -594,33 +594,10 @@ unsafe fn copy_bytes_overshooting(
     );
 }
 
-#[allow(dead_code)]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn copy_without_checks(
-    m1_ptr: *const u8,
-    m2_ptr: *const u8,
-    f1_ptr: *mut u8,
-    f2_ptr: *mut u8,
-    m1_in_f1: usize,
-    m2_in_f1: usize,
-    m1_in_f2: usize,
-    m2_in_f2: usize,
-) {
-    f1_ptr.copy_from_nonoverlapping(m1_ptr, m1_in_f1);
-    f1_ptr
-        .add(m1_in_f1)
-        .copy_from_nonoverlapping(m2_ptr, m2_in_f1);
-
-    f2_ptr.copy_from_nonoverlapping(m1_ptr.add(m1_in_f1), m1_in_f2);
-    f2_ptr
-        .add(m1_in_f2)
-        .copy_from_nonoverlapping(m2_ptr.add(m2_in_f1), m2_in_f2);
-}
-
 #[cfg(test)]
 mod tests {
     use super::RingBuffer;
+    use alloc::vec::Vec;
 
     #[test]
     fn smoke() {
@@ -760,5 +737,109 @@ mod tests {
         rb.extend_from_within(0, 4);
         assert_eq!(b"11", rb.as_slices().0);
         assert_eq!(b"111111", rb.as_slices().1);
+    }
+
+    /// `push_back` and `get` against a plain `Vec` that does the same thing.
+    ///
+    /// Both were `#[allow(dead_code)]` with no caller anywhere in the crate, so neither had ever
+    /// run. They are kept rather than deleted because `get` answers `None` outside the readable
+    /// range - a contract a caller depends on, not a copy of another function.
+    ///
+    /// Written against a model instead of `cap`/`tail`: the ring grows its capacity on demand and
+    /// keeps one slot as a sentinel, so an assertion on the internal indices would encode today's
+    /// growth policy rather than the behaviour. The loop is long enough to wrap the buffer
+    /// several times over, which is the case that matters.
+    #[test]
+    fn push_back_and_get_match_a_plain_vec_across_wraps() {
+        let mut rb = RingBuffer::new();
+        rb.reserve(4);
+        let mut model: Vec<u8> = Vec::new();
+
+        for i in 0..200u32 {
+            let byte = (i % 251) as u8;
+            rb.push_back(byte);
+            model.push(byte);
+            assert_eq!(model.len(), rb.len(), "длина после push_back {i}");
+
+            // Every readable index still holds what the model says, and one past the end is
+            // `None` rather than a byte from the free region or a panic.
+            for (idx, want) in model.iter().enumerate() {
+                assert_eq!(Some(*want), rb.get(idx), "get({idx}) после push_back {i}");
+            }
+            assert_eq!(None, rb.get(model.len()), "get(len) должен быть None");
+            assert_eq!(
+                None,
+                rb.get(usize::MAX - 1),
+                "get(далеко за концом) должен быть None"
+            );
+        }
+    }
+
+    /// `extend` with an empty slice must not touch capacity or length.
+    ///
+    /// The early return exists because `reserve(0)` followed by a null source pointer would
+    /// still go through the copy arithmetic; the corpus never passes an empty slice, so the
+    /// branch had never run.
+    #[test]
+    fn extending_with_an_empty_slice_changes_nothing() {
+        let mut rb = RingBuffer::new();
+        rb.reserve(8);
+        let cap = rb.cap;
+        rb.extend(b"abc");
+        rb.extend(b"");
+
+        assert_eq!(3, rb.len());
+        assert_eq!(cap, rb.cap, "пустой extend не должен перевыделять буфер");
+        assert_eq!(b"abc", rb.as_slices().0);
+    }
+
+    /// The guard in `extend_from_within` is the only thing keeping the unsafe callee honest.
+    ///
+    /// Without it the copy reads past the readable range, so the panic is part of the contract
+    /// and not an accident.
+    #[test]
+    #[should_panic(expected = "must respect start")]
+    fn extend_from_within_rejects_a_range_past_the_end() {
+        let mut rb = RingBuffer::new();
+        rb.reserve(16);
+        rb.extend(b"0123456789");
+        // 8 + 4 = 12 > len 10: one byte short of the bound.
+        rb.extend_from_within(8, 4);
+    }
+
+    /// `extend_from_reader` splits the destination when the free region wraps.
+    ///
+    /// The single-copy branch runs for every decode corpus file; the split one only when the
+    /// ring has already wrapped, which is why it sat at 0% while the crate was at 91%.
+    #[test]
+    fn extend_from_reader_fills_across_the_wrap() {
+        let mut rb = RingBuffer::new();
+        rb.reserve(15);
+        assert_eq!(17, rb.cap);
+        rb.extend(b"0123456789");
+        // head = 2, tail = 10. Nine bytes lie free before `head`, but one slot is the sentinel,
+        // so eight are usable - and only seven of those sit before the end of the buffer.
+        rb.drop_first_n(2);
+        assert_eq!(8, rb.free());
+
+        let mut src: &[u8] = b"abcdefgh";
+        rb.extend_from_reader(&mut src, 8)
+            .expect("reader has 8 bytes");
+
+        assert_eq!(16, rb.len());
+        // Seven bytes land before the end of the buffer, the eighth wraps to the start.
+        assert_eq!(b"23456789abcdefg", rb.as_slices().0);
+        assert_eq!(b"h", rb.as_slices().1);
+        assert_eq!(Some(b'h'), rb.get(15));
+
+        // A reader too short for the request is an error, not a short fill that still claims the
+        // bytes: the length must stay where the last successful read left it.
+        let mut short: &[u8] = b"xy";
+        let err = rb.extend_from_reader(&mut short, 5);
+        assert!(
+            err.is_err(),
+            "нехватка байт у читателя обязана быть ошибкой"
+        );
+        assert_eq!(16, rb.len(), "неудачное чтение не должно удлинять буфер");
     }
 }

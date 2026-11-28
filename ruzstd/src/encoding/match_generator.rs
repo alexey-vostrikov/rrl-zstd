@@ -203,11 +203,6 @@ impl SuffixStore {
         self.slots[key] = (idx + 1) as u32;
     }
 
-    #[inline(always)]
-    fn get(&self, suffix: &[u8]) -> Option<usize> {
-        self.get_key(self.short_key(suffix))
-    }
-
     /// Look up an already computed key. The key depends only on the bytes at the
     /// cursor, so the search computes it once and asks every window entry with it -
     /// otherwise each entry hashes the same five bytes again.

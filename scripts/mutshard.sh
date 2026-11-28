@@ -39,8 +39,16 @@
 # loss. So the split below is by line, and each shard gets `--re` with the exact line numbers it
 # owns.
 #
-# `--re` needs the trailing colon: `:(35|48):`. Without it `:15` also matches inside `:154:`, which
-# is how a first attempt produced 42 mutants for a 24-site file.
+# The filter is anchored on `.rs`: `--re '\.rs:(35|48):'`, and both boundaries matter:
+#
+# - without the leading `\.rs:` the line number also matches a COLUMN number: `:50:` is a substring
+#   of `:636:50:`, so the shard that owns line 50 also pulled in every mutant whose column is 50.
+#   On `match_generator.rs` that inflated the four shards to 249+178+176+176 = 779 for 711 sites,
+#   and the extra mutants would have been counted twice.
+# - without the trailing `:` the line number matches a prefix: `:15` hits `:154:`.
+#
+# Both were found by measuring, not by reading. The guard at the end of this script compares the
+# measured total against the listed site count for the same reason.
 # ---------------------------------------------------------------------------------------------
 set -uo pipefail
 
@@ -82,6 +90,7 @@ if ! grep -q '\.rs:[0-9]' <<<"$LIST"; then
   printf 'ERROR: could not list mutants for %s\n%s\n' "$FILE" "$LIST" >&2
   exit 1
 fi
+SITES=$(printf '%s\n' "$LIST" | grep -c '\.rs:[0-9]')
 
 # 2. Split the LINE NUMBERS into even groups, never breaking a line across groups: two mutants on
 #    one line must be measured by the same shard, or the regex filters would both match them.
@@ -108,6 +117,25 @@ readarray -t SHARD_RES <<<"$(printf '%s\n' "$LIST" | awk -F: -v k="$SHARDS" '
     for (i = 1; i <= k; i++) print i - 1 ":" (regex[i] == "" ? "-" : "(" regex[i] ")")
   }')"
 
+# 3. Pre-flight: verify the split before spending an hour. Each shard's own `--list` with its filter
+#    must find exactly the mutants assigned to it, and the four counts must sum to the total. This
+#    is cheap (a source parse, no build) and it is the check that would have caught both the column
+#    collision and the off-by-prefix match before either cost a run.
+PREFLIGHT=0
+for entry in "${SHARD_RES[@]}"; do
+  i=${entry%%:*}; rx=${entry#*:}
+  [ "$rx" = "-" ] && continue
+  n=$(run_in_container "mutcheck-$i-$$" "$REPO" "$HOME/.cache/rrl/mutcache-0/target" \
+        "cd /w && cargo mutants --list --file $FILE --re '\\.rs:$rx:' 2>/dev/null" 2>&1 | grep -c '\.rs:[0-9]')
+  PREFLIGHT=$((PREFLIGHT + n))
+done
+if [ "$PREFLIGHT" -ne "$SITES" ]; then
+  printf 'ERROR: pre-flight found %s mutants across shards, the file lists %s\n' "$PREFLIGHT" "$SITES" >&2
+  printf '       refusing to run: a split that does not add up measures some mutants twice\n' >&2
+  exit 1
+fi
+printf 'pre-flight: %s mutants split over %s shards, sums to the site count\n' "$PREFLIGHT" "$SHARDS"
+
 pids=(); idx=()
 for entry in "${SHARD_RES[@]}"; do
   i=${entry%%:*}; rx=${entry#*:}
@@ -123,7 +151,7 @@ for entry in "${SHARD_RES[@]}"; do
   mkdir -p "$cache"
   log="$STATE/logs/shard${i}_$tag.log"
   run_in_container "mutshard-$i-$$" "$wt" "$cache" \
-    "cd /w && cargo mutants --file $FILE -j 1 --re ':$rx:' --timeout $TIMEOUT" \
+    "cd /w && cargo mutants --file $FILE -j 1 --re '\\.rs:$rx:' --timeout $TIMEOUT" \
     > "$log" 2>&1 &
   pids+=($!); idx+=("$i")
 done
@@ -160,7 +188,6 @@ fi
 # The sum must equal the site count. A shortfall means the split lost mutants, a surplus means it
 # measured some twice - both are failures of the tool, not of the code under test, and both have
 # already happened once here.
-SITES=$(printf '%s\n' "$LIST" | grep -c '\.rs:[0-9]')
 TESTED=$((total_c + total_m + total_t + total_u))
 [ "$TESTED" -eq "$SITES" ] || printf 'ВНИМАНИЕ: измерено %s из %s сайтов\n' "$TESTED" "$SITES" >&2
 

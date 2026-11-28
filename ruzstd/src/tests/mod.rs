@@ -873,3 +873,70 @@ fn verbose_disabled() {
     // was a runtime test of something no run can change.
     const { assert!(!VERBOSE) };
 }
+
+/// The accessor set on `StreamingDecoder`, and the `read` path that reports a broken frame.
+///
+/// Five of these are one-line wrappers and the error arm is the only branch in `read` that the
+/// corpus never takes: every file there decodes, so a frame that fails halfway was never tried.
+/// The accessors are not busywork - they are the only way for a caller to get the reader back
+/// without dropping the decoder, and a wrapper that returns the wrong field is invisible.
+#[test]
+fn streaming_decoder_accessors_and_the_error_path() {
+    use std::fs;
+    use std::io::Read;
+
+    let content = fs::read("./decodecorpus_files/z000088.zst").unwrap();
+
+    let mut stream = crate::decoding::StreamingDecoder::new(&content[..]).unwrap();
+    // `new` already consumed the frame header, so the reader is shorter than the file by that
+    // much - what matters is that both accessors name the same reader.
+    assert!(
+        stream.get_ref().len() < content.len(),
+        "init обязан прочитать заголовок, иначе reader не сдвинулся"
+    );
+    assert_eq!(
+        stream.get_ref().len(),
+        stream.get_mut().len(),
+        "get_ref и get_mut вернули разные reader-ы"
+    );
+
+    let mut out: Vec<u8> = Vec::new();
+    Read::read_to_end(&mut stream, &mut out).unwrap();
+    assert!(!out.is_empty(), "кадр из корпуса не декодировался");
+    assert!(
+        stream.decoder.is_finished(),
+        "после read_to_end кадр должен быть закончен"
+    );
+
+    // into_parts hands back both halves; the decoder must still report the frame as done.
+    let (reader, decoder) = stream.into_parts();
+    assert!(decoder.is_finished());
+    assert!(
+        reader.len() <= content.len(),
+        "reader из into_parts длиннее исходного кадра"
+    );
+
+    // into_inner and into_frame_decoder are the two one-at-a-time variants.
+    let stream = crate::decoding::StreamingDecoder::new(&content[..]).unwrap();
+    let inner = stream.into_inner();
+    assert!(
+        inner.len() < content.len() && !inner.is_empty(),
+        "into_inner вернул reader, не совпадающий с тем, что читал init"
+    );
+
+    let stream = crate::decoding::StreamingDecoder::new(&content[..]).unwrap();
+    let decoder = stream.into_frame_decoder();
+    assert!(
+        !decoder.is_finished(),
+        "до чтения кадр не может считаться законченным"
+    );
+
+    // A frame cut in half: the header parses, the payload does not. `read` must surface the
+    // decoder's error rather than reporting a clean end of stream - a silent `Ok(0)` here would
+    // look like a truncated file that is simply shorter than expected.
+    let truncated = &content[..content.len() / 2];
+    let mut broken = crate::decoding::StreamingDecoder::new(truncated).expect("заголовок цел");
+    let mut sink: Vec<u8> = Vec::new();
+    let err = Read::read_to_end(&mut broken, &mut sink);
+    assert!(err.is_err(), "обрезанный кадр обязан быть ошибкой чтения");
+}

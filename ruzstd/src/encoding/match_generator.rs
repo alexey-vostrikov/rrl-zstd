@@ -2467,3 +2467,325 @@ mod match_back {
         );
     }
 }
+
+#[cfg(test)]
+mod fast_strategy {
+    use super::*;
+    use crate::encoding::{CompressionLevel, Matcher, Sequence};
+
+    /// A sequence as `(literals, match_len, offset)`; the closing literal run has `match_len` 0.
+    type Seq = (usize, usize, usize);
+
+    /// The sequences the fast strategy emits for a block, with no regard for how they are coded.
+    fn sequences(data: &[u8]) -> alloc::vec::Vec<Seq> {
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 4);
+        driver.reset(CompressionLevel::Fastest);
+        let mut space = driver.get_next_space();
+        space.clear();
+        space.extend_from_slice(data);
+        driver.commit_space(space);
+
+        let mut out = alloc::vec::Vec::new();
+        driver.start_matching(|sequence| match sequence {
+            Sequence::Triple {
+                literals,
+                offset,
+                match_len,
+            } => out.push((literals.len(), match_len, offset)),
+            Sequence::Literals { literals } => out.push((literals.len(), 0, 0)),
+        });
+        out
+    }
+
+    /// Inputs chosen so every branch of the loop is reached: the rep path, both hash probes, the
+    /// backward catch-up, the follow-on loop over `rep[1]`, and the trailing literal run.
+    fn inputs() -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
+        let mut cases: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+        let mut push = |v: &[u8]| cases.push(v.to_vec());
+
+        push(b"abcdefgh_abcdefgh_abcdefgh_");
+        push(b"aaaaabaaaaabaaaaabaaaaab");
+        push(b"XYabcdefghXYabcdefghZZZZabcd");
+        push(b"zzabcdefghabcdefghabcdefghzz");
+        push(b"0123456789012345678");
+        push(b"the quick brown fox jumps over the lazy dog the quick brown");
+        push(b"..abcdefgh..abcdefgh");
+        push(b"aaa");
+        push(b"aaaaaaa");
+        push(b"ababababababababab");
+        push(b"abcabcabcabcabcabcabcabc");
+        push(b"XabcdefghYabcdefghZabcdefgh");
+        push(b"aaaaaaaaaabbbbbbbbbb");
+        push(b"0123456789abcdef0123456789abcdef0123456789abcdef");
+
+        // Pseudo-random inputs with a repeat planted at a chosen distance.
+        let mut state: u64 = 0x243F_6A88_85A3_08D3;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for distance in [4usize, 5, 6, 7, 8, 9, 12, 16, 24, 33] {
+            for extra in [0usize, 1, 3] {
+                let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+                for _ in 0..(distance + extra + 20) {
+                    v.push((next() % 26) as u8 + b'a');
+                }
+                let len = v.len();
+                let startat = len - 24;
+                for k in 0..8 {
+                    v.push(v[startat + k]);
+                }
+                push(&v);
+            }
+        }
+        // Repeats at the very start of the block, so the backward catch-up has nothing to absorb.
+        for prefix in [0usize, 1, 2, 5] {
+            let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+            v.resize(prefix, b'Q');
+            v.extend_from_slice(b"abcdefghijkl");
+            v.extend_from_slice(b"..");
+            v.extend_from_slice(b"abcdefghijkl");
+            v.extend_from_slice(b"abcdefghijkl");
+            push(&v);
+        }
+        // Period-p repetition over a tiny alphabet: offset 1 fires immediately, and the follow-on
+        // loop then works against the other history offsets.
+        for period in [1usize, 2, 3, 4, 5, 6, 8] {
+            for repeat in [3usize, 6, 10, 20] {
+                let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+                let base: alloc::vec::Vec<u8> = (0..period).map(|i| b'a' + i as u8).collect();
+                for _ in 0..repeat {
+                    v.extend_from_slice(&base);
+                }
+                push(&v);
+            }
+        }
+        // Small-alphabet pseudo-random, which produces short accidental repeats everywhere.
+        for alphabet in [2usize, 3, 4] {
+            for len in [24usize, 40, 64, 100] {
+                let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+                for _ in 0..len {
+                    v.push(b'a' + (next() % alphabet as u64) as u8);
+                }
+                push(&v);
+            }
+        }
+        // Long runs, so the step after a miss matters.
+        for run in [40usize, 80, 200] {
+            let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+            for i in 0..run {
+                v.push((next() % 200) as u8);
+                if i % 37 == 0 {
+                    v.extend_from_slice(b"pattern");
+                }
+            }
+            push(&v);
+        }
+        cases
+    }
+
+    fn digest(sequences: &[Seq]) -> u64 {
+        use std::format;
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for (literals, match_len, offset) in sequences {
+            for byte in format!("({literals}@{match_len}off{offset});").as_bytes() {
+                hash ^= *byte as u64;
+                hash = hash.wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        hash
+    }
+
+    /// The sequence list of the fast strategy, for ten inputs, written out.
+    ///
+    /// This is the observable behaviour that the round-trip tests cannot see: a wrong offset, a
+    /// missed catch-up byte or a match that should have been one byte longer all still decode to
+    /// the right bytes, only less compactly. The values were measured on the working
+    /// implementation; a deliberate improvement to the matcher updates them.
+    #[test]
+    fn the_fast_strategy_emits_these_sequences() {
+        let cases: [(&[u8], &[Seq]); 10] = [
+            (b"abcdefgh_abcdefgh_abcdefgh_", &[(9, 18, 9)]),
+            (b"aaaaabaaaaabaaaaabaaaaab", &[(6, 18, 6)]),
+            (b"XYabcdefghXYabcdefghZZZZabcd", &[(10, 10, 10), (8, 0, 0)]),
+            (b"zzabcdefghabcdefghabcdefghzz", &[(10, 16, 8), (2, 0, 0)]),
+            (b"0123456789012345678", &[(10, 9, 10)]),
+            (
+                b"the quick brown fox jumps over the lazy dog the quick brown",
+                &[(44, 15, 44)],
+            ),
+            (b"..abcdefgh..abcdefgh", &[(10, 10, 10)]),
+            (b"aaa", &[(3, 0, 0)]),
+            (b"ababababababababab", &[(2, 16, 2)]),
+            (b"XabcdefghYabcdefghZabcdefgh", &[(10, 8, 9), (1, 8, 9)]),
+        ];
+
+        for (data, expected) in cases {
+            let got = sequences(data);
+            assert_eq!(
+                expected,
+                &got[..],
+                "вход {:?}: список последовательностей изменился",
+                core::str::from_utf8(data).unwrap_or("<не текст>")
+            );
+        }
+    }
+
+    /// The same check over 91 generated inputs, as a digest so the table stays one screenful.
+    ///
+    /// The individual digests matter less than the fact that the whole grid is pinned: it covers
+    /// period-1 to period-8 repetition, small alphabets, planted repeats at ten distances, and long
+    /// noisy runs. Several mutants in this loop survive every input here as well, and those are
+    /// named in `docs/mutation-baseline.md` rather than pretended to be covered.
+    /// Two real ACL descriptions, which reach branches the generated inputs do not.
+    ///
+    /// Found by running the grid above against each surviving mutant and keeping the inputs whose
+    /// output differs. Neither is a contrived shape: the first is the first 392 bytes of a
+    /// delegated-rights descriptor, the second a 624-byte one, and both live in
+    /// `ruzstd/tests/fixtures/` so the test does not depend on the corpus directory being present.
+    ///
+    /// Specifically, the longer one only fails on a run whose match extends backwards by exactly
+    /// one byte into the literal run, and the shorter one only on a match of exactly `min_match`
+    /// bytes - both of which the generated grid happens to miss.
+    #[test]
+    fn two_real_descriptors_reach_the_branches_the_grid_misses() {
+        let short = include_bytes!("../../tests/fixtures/fast-delegated-012.bin");
+        let long = include_bytes!("../../tests/fixtures/fast-delegated-020.bin");
+
+        // Digests measured on the working implementation, in the same format as the grid above.
+        assert_eq!(
+            1262571186460419261u64,
+            digest(&sequences(short)),
+            "дескриптор на 392 байта: последовательности изменились"
+        );
+        assert_eq!(
+            1448079027611586772u64,
+            digest(&sequences(long)),
+            "дескриптор на 624 байта: последовательности изменились"
+        );
+
+        let bigger = include_bytes!("../../tests/fixtures/fast-delegated-050.bin");
+        let text = include_bytes!("../../tests/fixtures/fast-gpttmpl.inf");
+        assert_eq!(
+            13046578485940178611u64,
+            digest(&sequences(bigger)),
+            "дескриптор на 1508 байт: последовательности изменились"
+        );
+        assert_eq!(
+            13878398062364073057u64,
+            digest(&sequences(text)),
+            "текстовый шаблон: последовательности изменились"
+        );
+    }
+
+    #[test]
+    fn the_fast_strategy_sequences_are_unchanged_over_the_grid() {
+        let all = inputs();
+        let expected: [u64; 91] = [
+            8968897823674875979,
+            1518957881788236721,
+            6632152193894783158,
+            283625988550580351,
+            9984079830129138123,
+            13536655857154367136,
+            15588574835650420969,
+            1673693688308495103,
+            3668733617649209051,
+            17538866325211311007,
+            12796417959293292003,
+            17797914899544298649,
+            15031723799208489973,
+            319969428653707325,
+            670107091248059021,
+            16552510084182010301,
+            9468858803998310943,
+            16552510084182010301,
+            13801015216657241619,
+            2968909490600427737,
+            13801015216657241619,
+            9468858803998310943,
+            15891990150378846105,
+            9468858803998310943,
+            2968909490600427737,
+            16313772029738046767,
+            2968909490600427737,
+            15891990150378846105,
+            12293686499303944974,
+            15891990150378846105,
+            16313772029738046767,
+            14664213713420787696,
+            14664213713420787696,
+            14404527561422219468,
+            2050758203535381610,
+            16216626443951956948,
+            4499060252316365816,
+            12919510649330264678,
+            13187327402893907215,
+            6549509652370164003,
+            15427081548674217953,
+            2593232325882079174,
+            5772670872021334248,
+            9761412604831933602,
+            3615289334694769772,
+            4632979170189182871,
+            6555077963385049690,
+            9361151007424298395,
+            1673693688308495103,
+            17236216784946145000,
+            9891187926323694497,
+            1474287512914778568,
+            17236216784946145000,
+            15943263587290381873,
+            1920978422835916441,
+            7030877330473828735,
+            15644317169965795997,
+            512492922304543992,
+            8242303439493093989,
+            5423146944985367554,
+            11706893871440708187,
+            13626939744251205410,
+            9763475773157019361,
+            3132610312917980685,
+            2524466430305867747,
+            7983622736621489255,
+            15944341024166944053,
+            8380147268439694060,
+            10728064974093052035,
+            2484921910379791375,
+            1773997103393078017,
+            7057247777796691868,
+            17120935727943470391,
+            4055644376251734672,
+            5452166708108925337,
+            15984126536478929666,
+            8067464498975055173,
+            3112161255656096604,
+            11295513376508014583,
+            7187572629909947595,
+            7801306236697433686,
+            13940018054987131042,
+            7381101221998963225,
+            13673453665072931112,
+            7801306236697433686,
+            14664213713420787696,
+            9761412604831933602,
+            14493862288203956421,
+            9098318610529689463,
+            7995787956020770138,
+            7095739940680261824,
+        ];
+
+        assert_eq!(91, all.len(), "сетка входов изменилась");
+        for (index, data) in all.iter().enumerate() {
+            assert_eq!(
+                expected[index],
+                digest(&sequences(data)),
+                "вход {}: {:02x?}… последовательности изменились",
+                index,
+                &data[..core::cmp::min(8, data.len())]
+            );
+        }
+    }
+}

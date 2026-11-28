@@ -1979,6 +1979,22 @@ mod window_and_store {
         // And the invariant that makes absolute positions usable: byte `p` is `buf[p - dropped]`.
         let absolute = w.dropped + 5;
         assert_eq!(block[5], w.buf[absolute - w.dropped]);
+
+        // A second trim: `dropped` accumulates, it is not reset to the latest excess. One trim
+        // cannot tell `dropped += excess` from `dropped = excess`, and with the second one the
+        // absolute positions stored in `table` would be off by the first trim.
+        w.append(&block, window);
+        w.append(&block, window);
+        // Six blocks went in, the buffer keeps the last two, so four were dropped; the counter
+        // accumulates across trims rather than holding the latest excess.
+        assert_eq!(
+            4 * SLICE_SIZE,
+            w.dropped,
+            "сдвиг накапливается по всем обрезкам"
+        );
+        assert_eq!(window, w.buf.len(), "после каждой обрезки в буфере окно");
+        // The whole window just kept is the last two blocks that were appended and not dropped.
+        assert_eq!(block, &w.buf[w.buf.len() - SLICE_SIZE..]);
     }
 
     /// `current` is the block being compressed, not the whole buffer.

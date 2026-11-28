@@ -172,6 +172,10 @@ fn observed() -> Vec<(&'static str, String, Option<String>)> {
         "HuffmanDecoderError::GetBitsError" => HuffmanDecoderError::GetBitsError(bits()),
     );
     shown!(v;
+        "GetBitsError::TooManyBits" => GetBitsError::TooManyBits {
+            num_requested_bits: 65,
+            limit: 64,
+        },
         "BlockType::Raw" => BlockType::Raw,
         "BlockType::RLE" => BlockType::RLE,
         "BlockType::Compressed" => BlockType::Compressed,
@@ -293,6 +297,11 @@ const EXPECTED: &[(&str, &str, Option<&str>)] = &[
     ("HuffmanTableError::WeightBiggerThanMaxNumBits", "Cant have weight: 20 bigger than max_num_bits: 11", None),
     ("HuffmanTableError::MaxBitsTooHigh", "max_bits derived from weights is: 20 should be lower than: 11", None),
     ("HuffmanDecoderError::GetBitsError", "NotEnoughRemainingBits { requested: 8, remaining: 3 }", Some("Can't read 8 bits, only have 3 bits left")),
+    (
+        "GetBitsError::TooManyBits",
+        "Cant serve this request. The reader is limited to 64 bits, requested 65 bits",
+        None,
+    ),
     ("BlockType::Raw", "Raw", None),
     ("BlockType::RLE", "RLE", None),
     ("BlockType::Compressed", "Compressed", None),

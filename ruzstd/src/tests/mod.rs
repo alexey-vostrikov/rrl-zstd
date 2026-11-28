@@ -940,3 +940,131 @@ fn streaming_decoder_accessors_and_the_error_path() {
     let err = Read::read_to_end(&mut broken, &mut sink);
     assert!(err.is_err(), "обрезанный кадр обязан быть ошибкой чтения");
 }
+
+/// Header parsing at every length prefix the format defines, including the short reads.
+///
+/// The three width forms (1 byte, 2 bytes, 4 bytes) each have their own "not enough bytes" guard,
+/// and none of them had ever fired: the corpus has valid headers only, so a truncated one was
+/// never parsed. A guard that is wrong here turns a truncated block into a slice panic further
+/// down, where the cause is no longer visible.
+#[test]
+fn sequences_header_length_forms_and_their_truncation_guards() {
+    use crate::blocks::sequence_section::{ModeType, SequencesHeader};
+    use crate::decoding::errors::SequencesHeaderParseError;
+
+    // 1 byte form: 1..=127 sequences, then one byte of modes.
+    assert_eq!(
+        2,
+        SequencesHeader::new().parse_from_header(&[1, 0]).unwrap()
+    );
+    assert_eq!(
+        2,
+        SequencesHeader::new()
+            .parse_from_header(&[127, 0b1110_1000])
+            .unwrap()
+    );
+    // Truncated right after the count byte.
+    assert!(matches!(
+        SequencesHeader::new().parse_from_header(&[1]),
+        Err(SequencesHeaderParseError::NotEnoughBytes {
+            need_at_least: 2,
+            got: 1
+        })
+    ));
+
+    // 2 byte form: (first - 128) << 8 + second sequences, then one byte of modes.
+    assert_eq!(
+        3,
+        SequencesHeader::new()
+            .parse_from_header(&[128, 1, 0])
+            .unwrap()
+    );
+    // Its truncation guard, before and after the count is known to be non-zero.
+    assert!(matches!(
+        SequencesHeader::new().parse_from_header(&[128]),
+        Err(SequencesHeaderParseError::NotEnoughBytes {
+            need_at_least: 2,
+            got: 1
+        })
+    ));
+    assert!(matches!(
+        SequencesHeader::new().parse_from_header(&[128, 1]),
+        Err(SequencesHeaderParseError::NotEnoughBytes {
+            need_at_least: 3,
+            got: 2
+        })
+    ));
+    // The 2 byte form can encode zero too (first byte 128, second 0), and then there is no
+    // modes byte at all, so two bytes are enough. Without this the caller would be asked for a
+    // third byte that the writer never emitted.
+    let mut two_byte_zero = SequencesHeader::new();
+    assert_eq!(
+        2,
+        two_byte_zero.parse_from_header(&[128, 0]).unwrap(),
+        "нулевое число последовательностей не требует байта режимов"
+    );
+    assert!(
+        two_byte_zero.modes.is_none(),
+        "при нулевом счёте режимов нет"
+    );
+    assert_eq!(0, two_byte_zero.num_sequences);
+
+    // 4 byte form: 0x7F00 + little endian u16, then modes.
+    assert_eq!(
+        4,
+        SequencesHeader::new()
+            .parse_from_header(&[255, 0, 0, 0])
+            .unwrap()
+    );
+    assert!(matches!(
+        SequencesHeader::new().parse_from_header(&[255, 0, 0]),
+        Err(SequencesHeaderParseError::NotEnoughBytes {
+            need_at_least: 4,
+            got: 3
+        })
+    ));
+
+    // The mode byte is split into three independent two-bit fields, read from the top down.
+    // `CompressionModes::parse` is private, so the modes come from a parsed header - which is
+    // also the only way a caller ever gets them.
+    let mut mixed = SequencesHeader::new();
+    mixed.parse_from_header(&[1, 0b11_10_01_00]).unwrap();
+    let modes = mixed
+        .modes
+        .expect("режимы обязаны быть при ненулевом счёте");
+    assert!(matches!(modes.ll_mode(), ModeType::Repeat));
+    assert!(matches!(modes.of_mode(), ModeType::FSECompressed));
+    assert!(matches!(modes.ml_mode(), ModeType::RLE));
+
+    let mut all_predefined = SequencesHeader::new();
+    all_predefined.parse_from_header(&[1, 0]).unwrap();
+    let modes = all_predefined.modes.expect("режимы");
+    assert!(matches!(modes.ll_mode(), ModeType::Predefined));
+    assert!(matches!(modes.of_mode(), ModeType::Predefined));
+    assert!(matches!(modes.ml_mode(), ModeType::Predefined));
+}
+
+/// `decode_mode` is public and takes a raw `u8`; the four legal values are the only ones the
+/// format can produce, so anything else is a programming error and must not be silently mapped.
+#[test]
+#[should_panic(expected = "This can never happen")]
+fn decode_mode_rejects_a_value_above_three() {
+    crate::blocks::sequence_section::CompressionModes::decode_mode(4);
+}
+
+/// `Sequence`'s `Display` is the only human-readable rendering of a decoded sequence.
+///
+/// It is used when a caller prints a sequence, and nothing else checks the field order; swapping
+/// LL and ML here would read as a plausible message with the numbers in the wrong places.
+#[test]
+fn sequence_display_names_all_three_fields() {
+    use crate::blocks::sequence_section::Sequence;
+    use alloc::format;
+
+    let seq = Sequence {
+        ll: 7,
+        ml: 11,
+        of: 42,
+    };
+    assert_eq!(format!("{seq}"), "LL: 7, ML: 11, OF: 42");
+}

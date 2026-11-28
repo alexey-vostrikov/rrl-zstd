@@ -77,3 +77,56 @@ fn test_bitreader_normal() {
         );
     }
 }
+
+/// The bookkeeping around the read position: `bits_read`, `return_bits`, and the request limit.
+///
+/// `return_bits` exists so a decoder can un-read a few bits it speculatively consumed; a wrong
+/// subtraction there silently shifts every following symbol. The `n > idx` guard is the only
+/// thing keeping it from wrapping `idx` past zero, and `get_bits(65)` is the other half of the
+/// same contract: the reader is 64 bits wide and says so instead of returning garbage.
+#[test]
+fn bit_reader_position_bookkeeping() {
+    use crate::bit_io::BitReader;
+    use crate::bit_io::GetBitsError;
+
+    // The reader is LSB-first: `get_bits(4)` on the first byte yields its four low bits.
+    let data = [0b1010_0101u8, 0b0000_1111];
+    let mut br = BitReader::new(&data[..]);
+    assert_eq!(0, br.bits_read(), "новый ридер ничего не прочитал");
+
+    let first = br.get_bits(4).unwrap();
+    assert_eq!(0b0101, first, "четыре младших бита первого байта");
+    assert_eq!(4, br.bits_read());
+
+    // Give three back: the next read must see the bits that were at positions 1..4, which is
+    // the value shifted down by one - a wrong subtraction would return 0 or shift the stream.
+    br.return_bits(3);
+    assert_eq!(1, br.bits_read());
+    assert_eq!(
+        (first >> 1) & 0b111,
+        br.get_bits(3).unwrap(),
+        "return_bits не вернул биты"
+    );
+
+    // Asking for more bits than a u64 can hold is refused, not truncated.
+    assert!(matches!(
+        br.get_bits(65),
+        Err(GetBitsError::TooManyBits {
+            num_requested_bits: 65,
+            limit: 64
+        })
+    ));
+}
+
+/// Returning more bits than were read would wrap `idx` and make the reader report a position
+/// outside the input.
+#[test]
+#[should_panic(expected = "Cant return this many bits")]
+fn return_bits_refuses_more_than_were_read() {
+    use crate::bit_io::BitReader;
+
+    let data = [0xFFu8];
+    let mut br = BitReader::new(&data[..]);
+    br.get_bits(2).unwrap();
+    br.return_bits(3);
+}

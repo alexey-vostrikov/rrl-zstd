@@ -12,6 +12,7 @@ use super::{
     block_header::BlockHeader, frame_header::FrameHeader, levels::*,
     match_generator::MatchGeneratorDriver, CompressionLevel, Matcher,
 };
+use crate::encoding::match_generator::MAX_WINDOW_BLOCKS;
 use crate::fse::fse_encoder::{build_table_from_probabilities, FSETable};
 
 use crate::io::{Read, Write};
@@ -89,7 +90,10 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             compressed_data: None,
             compression_level,
             state: CompressState {
-                matcher: MatchGeneratorDriver::new(1024 * 128, 2),
+                matcher: MatchGeneratorDriver::new(
+                    crate::encoding::match_generator::SLICE_SIZE,
+                    crate::encoding::match_generator::DEFAULT_WINDOW_BLOCKS,
+                ),
                 last_huff_table: None,
                 fse_tables: FseTables::new(),
                 rep_offsets: super::offset_history::INITIAL_REP_OFFSETS,
@@ -97,6 +101,27 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             #[cfg(feature = "hash")]
             hasher: XxHash64::with_seed(0),
         }
+    }
+
+    /// Like [`Self::new`], but with the match window sized in 128 KiB blocks.
+    ///
+    /// The window decides how far back a match may point. Two blocks are the default;
+    /// one block is cheaper and faster but cannot refer to the previous block at all,
+    /// which costs several percent on text; four blocks buy a fraction of a percent
+    /// for roughly double the time. The frame header describes the window this
+    /// produces, so the decoder allocates exactly that much.
+    ///
+    /// Panics if `blocks` is zero or above [`MAX_WINDOW_BLOCKS`].
+    pub fn with_window_blocks(compression_level: CompressionLevel, blocks: usize) -> Self {
+        assert!(
+            (1..=MAX_WINDOW_BLOCKS).contains(&blocks),
+            "window blocks must be between 1 and {max}, got {blocks}",
+            max = MAX_WINDOW_BLOCKS,
+            blocks = blocks
+        );
+        let mut compressor = Self::new(compression_level);
+        compressor.state.matcher.set_window_blocks(blocks);
+        compressor
     }
 }
 
@@ -301,6 +326,43 @@ mod tests {
     use crate::common::MAGIC_NUM;
     use crate::decoding::FrameDecoder;
     use alloc::vec::Vec;
+
+    /// The window in the frame header must follow the number of blocks the matcher
+    /// keeps: the decoder allocates exactly that much history, and a frame that
+    /// declares less than it uses would decode into garbage.
+    #[test]
+    fn window_blocks_change_the_declared_window() {
+        let block = super::super::match_generator::SLICE_SIZE;
+        for blocks in 1..=super::super::match_generator::MAX_WINDOW_BLOCKS {
+            let data = vec![0u8; block * blocks + 1024];
+            let mut output: Vec<u8> = Vec::new();
+            let mut compressor =
+                FrameCompressor::with_window_blocks(super::CompressionLevel::Fastest, blocks);
+            compressor.set_source(data.as_slice());
+            compressor.set_drain(&mut output);
+            compressor.compress();
+
+            // Window descriptor sits right after the magic and the frame header
+            // descriptor, which is `0x00` here (no content size, no dictionary).
+            let descriptor = output[5];
+            let exponent = descriptor >> 3;
+            let window_log = 10 + exponent as u32;
+            let expected_log = (block * blocks).next_power_of_two().ilog2();
+            assert_eq!(
+                window_log, expected_log,
+                "{blocks} block(s) should declare windowLog {expected_log}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "window blocks must be between")]
+    fn window_blocks_are_bounded() {
+        let _: FrameCompressor<&[u8], Vec<u8>, _> = FrameCompressor::with_window_blocks(
+            super::CompressionLevel::Fastest,
+            super::super::match_generator::MAX_WINDOW_BLOCKS + 1,
+        );
+    }
 
     #[test]
     fn frame_starts_with_magic_num() {

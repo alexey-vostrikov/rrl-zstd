@@ -14,6 +14,16 @@ use super::Sequence;
 
 const MIN_MATCH_LEN: usize = 5;
 
+/// The largest window the built-in matcher will build: eight blocks, i.e. a 1 MiB
+/// window (`windowLog = 20`). Larger windows cost memory and decode time without
+/// paying for themselves on the data this crate targets.
+pub const MAX_WINDOW_BLOCKS: usize = 8;
+
+/// The window the built-in matcher uses unless told otherwise: two blocks (256 KiB,
+/// `windowLog = 18`). One block cannot reach into the previous block at all, which on
+/// prose costs several percent; four double the time for a fraction of a percent.
+pub const DEFAULT_WINDOW_BLOCKS: usize = 2;
+
 const MAX_MATCH_LEN: usize = 131074;
 
 /// How many bytes shorter than the best hashed match a repeat-offset match may
@@ -34,7 +44,24 @@ pub struct MatchGeneratorDriver {
     slice_size: usize,
 }
 
+/// A block is one 128 KiB slice. Our own matcher keeps several so it can point at the
+/// data before the current block, which the format allows and prose needs.
+pub(crate) const SLICE_SIZE: usize = 1024 * 128;
+
 impl MatchGeneratorDriver {
+    /// Replace the window with `blocks` slices of [`SLICE_SIZE`]. Must be called before
+    /// the compressor has seen any data: the window is rebuilt from scratch.
+    pub(crate) fn set_window_blocks(&mut self, blocks: usize) {
+        debug_assert!(
+            (1..=MAX_WINDOW_BLOCKS).contains(&blocks),
+            "window blocks out of range"
+        );
+        let window = blocks * self.slice_size;
+        if self.match_generator.max_window_size != window {
+            self.match_generator = MatchGenerator::new(window);
+        }
+    }
+
     /// slice_size says how big the slices should be that are allocated to work with
     /// max_slices_in_window says how many slices should at most be used while looking for matches
     pub(crate) fn new(slice_size: usize, max_slices_in_window: usize) -> Self {

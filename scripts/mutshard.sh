@@ -82,15 +82,36 @@ run_in_container() {   # run_in_container <name> <workdir> <target-dir> <shell c
     "$IMAGE" sh -c "$cmd"
 }
 
-# 1. List the mutants once, up front. A failure here is fatal: sharding a list we could not read
-#    would divide nothing and report every shard as clean.
-LIST=$(run_in_container "mutlist-$$" "$REPO" "$HOME/.cache/rrl/mutcache-0/target" \
+# 1. List the mutants once, up front, and DEDUPLICATE. A failure here is fatal: sharding a list we
+#    could not read would divide nothing and report every shard as clean.
+#
+#    The deduplication is not defensive - it is required by this crate. `ruzstd/src/lib.rs` declares
+#    `mod huff0` and `mod fse` TWICE, under complementary `cfg`:
+#
+#        #[cfg(feature = "fuzz_exports")]          pub mod fse;
+#        #[cfg(not(feature = "fuzz_exports"))]     pub(crate) mod fse;
+#
+#    cargo-mutants does not evaluate `cfg` when it walks the module tree, so it visits each of those
+#    files twice and lists every mutant twice. Measured: `huff0_encoder.rs` lists 728 lines that are
+#    364 unique mutants repeated exactly once; `fse_encoder.rs` 754 / 377. Every other file in the
+#    crate lists clean, because no other module is declared twice.
+#
+#    This one fact explains a whole afternoon of wrong conclusions, so it is worth writing down: the
+#    doubled list was mistaken for broken sharding. With a doubled list `[A; A]`, `--sharding slice`
+#    into four contiguous chunks gives chunk 0 = A[0:182] and chunk 2 = A[364:546] = A[0:182], and
+#    `round-robin` gives every shard the same set twice whenever the half-length divides by the
+#    shard count (364 = 4 x 91). Both "defects" were this duplication, not the shard modes.
+LIST_RAW=$(run_in_container "mutlist-$$" "$REPO" "$HOME/.cache/rrl/mutcache-0/target" \
         "cd /w && cargo mutants --list --file $FILE" 2>&1)
-if ! grep -q '\.rs:[0-9]' <<<"$LIST"; then
-  printf 'ERROR: could not list mutants for %s\n%s\n' "$FILE" "$LIST" >&2
+if ! grep -q '\.rs:[0-9]' <<<"$LIST_RAW"; then
+  printf 'ERROR: could not list mutants for %s\n%s\n' "$FILE" "$LIST_RAW" >&2
   exit 1
 fi
+LIST=$(printf '%s\n' "$LIST_RAW" | grep '\.rs:[0-9]' | sed 's/[[:space:]]*$//' | sort -u)
 SITES=$(printf '%s\n' "$LIST" | grep -c '\.rs:[0-9]')
+LISTED=$(printf '%s\n' "$LIST_RAW" | grep -c '\.rs:[0-9]')
+[ "$LISTED" -eq "$SITES" ] && DUP=1 || DUP=$((LISTED / SITES))
+printf 'sites: %s unique (%s listed, x%s from the doubled module tree)\n' "$SITES" "$LISTED" "$DUP"
 
 # 2. Split the LINE NUMBERS into even groups, never breaking a line across groups: two mutants on
 #    one line must be measured by the same shard, or the regex filters would both match them.
@@ -126,7 +147,8 @@ for entry in "${SHARD_RES[@]}"; do
   i=${entry%%:*}; rx=${entry#*:}
   [ "$rx" = "-" ] && continue
   n=$(run_in_container "mutcheck-$i-$$" "$REPO" "$HOME/.cache/rrl/mutcache-0/target" \
-        "cd /w && cargo mutants --list --file $FILE --re '\\.rs:$rx:' 2>/dev/null" 2>&1 | grep -c '\.rs:[0-9]')
+        "cd /w && cargo mutants --list --file $FILE --re '\\.rs:$rx:' 2>/dev/null" 2>&1 \
+        | grep '\.rs:[0-9]' | sed 's/[[:space:]]*$//' | sort -u | grep -c '\.rs:[0-9]')
   PREFLIGHT=$((PREFLIGHT + n))
 done
 if [ "$PREFLIGHT" -ne "$SITES" ]; then
@@ -163,6 +185,14 @@ for i in "${idx[@]}"; do
   log="$STATE/logs/shard${i}_$tag.log"
   line=$(grep -E '^[0-9]+ mutants tested' "$log" | tail -1)
   printf 'shard %s: %s\n' "$i" "${line:-НЕТ ИТОГА}"
+  # Keep the per-mutant record before the next file overwrites the worktree. The log only itemises
+  # failures, so `outcomes.json` is the only place a later question about one mutant can be answered.
+  if [ -d "$HOME/.cache/rrl/wt-shard$i/mutants.out" ]; then
+    mkdir -p "$STATE/out/$tag/shard$i"
+    cp -f "$HOME/.cache/rrl/wt-shard$i/mutants.out"/{caught,missed,timeout,unviable}.txt \
+          "$HOME/.cache/rrl/wt-shard$i/mutants.out/outcomes.json" \
+          "$STATE/out/$tag/shard$i/" 2>/dev/null
+  fi
   [ -z "$line" ] && continue
   any=1
   # Parse by label, not by position: the labels are not always in the same order (shard 0 puts
@@ -185,11 +215,33 @@ if [ "$any" = 0 ]; then
   exit 1
 fi
 
-# The sum must equal the site count. A shortfall means the split lost mutants, a surplus means it
-# measured some twice - both are failures of the tool, not of the code under test, and both have
-# already happened once here.
+# The summary counts RUNS, not mutants, and for a module declared twice a run is doubled. So for
+# those files the summary's numbers are `DUP` times the truth for every category.
+#
+# Failures are itemised in the log, so `missed` and `timeout` can be counted directly and exactly;
+# `caught` is then what remains of the site count. This is not an estimate: on five of the six
+# affected files the halved summary and this derivation agree to the mutant, and the one file where
+# they differ (`huff0_decoder`, 271 caught is odd) differs by exactly one mutant that is caught in
+# one configuration and missed in the other - which the derivation records as missed, the honest
+# answer, since the tests only pin the behaviour in one of the two builds.
 TESTED=$((total_c + total_m + total_t + total_u))
-[ "$TESTED" -eq "$SITES" ] || printf 'ВНИМАНИЕ: измерено %s из %s сайтов\n' "$TESTED" "$SITES" >&2
+if [ "$DUP" -gt 1 ]; then
+  tmp=/tmp/uniq_fail_$$.txt
+  cat "$STATE"/logs/shard*_"$tag".log 2>/dev/null \
+    | grep -E '^(MISSED|TIMEOUT)[[:space:]]+.*\.rs:[0-9]' \
+    | sed -E 's/[[:space:]]+in [0-9]+s build.*$//' | sort -u > "$tmp"
+  u_m=$(grep -c '^MISSED' "$tmp"); u_t=$(grep -c '^TIMEOUT' "$tmp")
+  rm -f "$tmp"
+  u_u=$((total_u / DUP))
+  u_c=$((SITES - u_m - u_t - u_u))
+  printf 'unique: caught=%s missed=%s timeout=%s unviable=%s of %s sites\n' "$u_c" "$u_m" "$u_t" "$u_u" "$SITES"
+  total_c=$u_c; total_m=$u_m; total_t=$u_t; total_u=$u_u
+else
+  [ "$TESTED" -eq "$SITES" ] || printf 'ВНИМАНИЕ: измерено %s из %s сайтов\n' "$TESTED" "$SITES" >&2
+fi
+if [ $((total_c + total_m + total_t + total_u)) -ne "$SITES" ]; then
+  printf 'ВНИМАНИЕ: сумма по категориям не равна числу сайтов\n' >&2
+fi
 
 printf '%s\tcaught=%s missed=%s timeout=%s unviable=%s score=%s sites=%s\n' \
   "$FILE" "$total_c" "$total_m" "$total_t" "$total_u" \

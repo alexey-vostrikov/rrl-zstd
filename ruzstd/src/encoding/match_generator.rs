@@ -29,6 +29,33 @@ pub const MAX_WINDOW_BLOCKS: usize = 8;
 /// prose costs several percent; four double the time for a fraction of a percent.
 pub const DEFAULT_WINDOW_BLOCKS: usize = 2;
 
+/// How many positions the lazy search actually visited, counted only under `cfg(test)`.
+///
+/// The skip this counts is invisible in the output - a block of noise is stored raw whether the
+/// search visits every position or a few hundred of them - so size and round-trip assertions
+/// cannot tell the two apart. Counting the visits is what makes a regression test possible: the
+/// test can state that half a megabyte of noise is crossed in far fewer probes than it has bytes,
+/// which fails if the step is removed or stops growing.
+#[cfg(all(test, feature = "std"))]
+pub(crate) mod probe_stats {
+    use std::thread_local;
+
+    thread_local! {
+        static VISITED: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    }
+
+    /// One visited position. Per thread, because the test harness runs tests in parallel and a
+    /// shared counter would attribute another test's work to this one.
+    pub fn bump() {
+        VISITED.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Take the count and reset it, so a test sees only its own work.
+    pub fn take() -> u64 {
+        VISITED.with(|c| c.replace(0))
+    }
+}
+
 const MAX_MATCH_LEN: usize = 131074;
 
 /// Bytes the hash function reads, the reference's `HASH_READ_SIZE`.
@@ -744,12 +771,29 @@ impl MatchGenerator {
             // Overwrite unconditionally: the *most recent* occurrence of a key is the
             // one that yields the smallest offset, and a small offset is both cheaper
             // to encode and likely to hit one of the three repeat-offset codes.
+            #[cfg(all(test, feature = "std"))]
+            probe_stats::bump();
             suffixes.insert(
                 &data[self.suffix_idx..],
                 self.suffix_idx,
                 self.chain_depth > 0,
             );
-            self.suffix_idx += 1;
+            // The reference's step when the probe found nothing
+            // (`ZSTD_compressBlock_lazy_generic`: `ip += ((ip-anchor) >> kSearchStrength) + 1`
+            // with `kSearchStrength` 8). The further the cursor has travelled since the last
+            // match, the larger the step, so a block with nothing to find is crossed in a few
+            // hundred probes instead of one per byte: measured on 8.4 MB of random data the
+            // level-3 scan drops from 442 ms to a few ms, and the output there is a raw block
+            // either way.
+            //
+            // The bytes the step jumps over are *not* registered, exactly as in the reference,
+            // which only inserts the positions it probes. Registering them would cost the walk
+            // this step exists to avoid.
+            //
+            // Clamped to the block end: the loop's own bound checks expect a position at most
+            // one past the last byte, and `&data[self.suffix_idx..]` above would panic otherwise.
+            let step = ((self.suffix_idx - self.last_idx_in_sequence) >> 8) + 1;
+            self.suffix_idx = (self.suffix_idx + step).min(data.len());
         }
     }
 

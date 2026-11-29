@@ -100,7 +100,13 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             state: CompressState {
                 matcher: MatchGeneratorDriver::new(
                     crate::encoding::match_generator::SLICE_SIZE,
-                    crate::encoding::match_generator::DEFAULT_WINDOW_BLOCKS,
+                    // The window comes from the parameter table now, so a caller that overrides
+                    // parameters gets one consistent set rather than a level's window with
+                    // something else's search.
+                    crate::encoding::parameters::CompressionParameters::from_level(
+                        compression_level,
+                    )
+                    .window_blocks,
                 ),
                 last_huff_table: None,
                 fse_tables: FseTables::new(),

@@ -12,3 +12,5 @@ ruzstd/fuzz/corpus
 .metrics/
 # cargo-mutants output: results, logs and per-mutant scratch
 mutants.out/
+# scratch frames for section-level diffs
+.cmp/

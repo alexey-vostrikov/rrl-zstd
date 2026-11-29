@@ -32,13 +32,13 @@ printf 'encoder\tlevel\twindow\traw\tsize\tus\tstatus\n'
 for L in 1 3 8; do
   run "$REPO" "$HOME/.cache/rrl/target-zstd" \
     "cd /w && cargo run -q --release -p ruzstd --example bench -- $L sized $CORPUS /book/\$(basename "$BOOK") 2>/dev/null" \
-    | awk -v L="$L" '{printf "ours\t%s\t256K\t%s\t%s\t%s\t%s\n", L, $2, $3, $4, $6}'
+    | awk -v L="$L" '{printf "ours\t%s\t256K\t%s\t%s\t%s\t%s\n", L, $2, $3, $4, $5}'
 done
 
 for L in 1 3 8; do
   run "$REPO" "$HOME/.cache/rrl/target-zstd" \
     "cd /w && cargo run -q --release -p ruzstd --example bench -- $L unsized $CORPUS /book/\$(basename "$BOOK") 2>/dev/null" \
-    | awk -v L="$L" '{printf "ours-unsized\t%s\t256K\t%s\t%s\t%s\t%s\n", L, $2, $3, $4, $6}'
+    | awk -v L="$L" '{printf "ours-unsized\t%s\t256K\t%s\t%s\t%s\t%s\n", L, $2, $3, $4, $5}'
 done
 
 for L in 1; do
@@ -46,6 +46,10 @@ for L in 1; do
     "cd /w && cargo run -q --release -p ruzstd --example bench -- $L sized $CORPUS /book/\$(basename "$BOOK") 2>/dev/null" \
     | awk '{printf "upstream\tignored\t128K\t%s\t%s\t%s\t%s\n", $2, $3, $4, $6}'
 done
+
+# The upstream checkout keeps its own `bench`, which still prints six columns (median of five,
+# then min) - its numbers are read from $4/$6 above and are not comparable with ours in method,
+# only in basis.
 
 # C on the host, with the file path so the size is known. `zstd -b` prints to stderr.
 for W in 17 18; do

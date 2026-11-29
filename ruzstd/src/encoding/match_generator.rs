@@ -8,11 +8,16 @@
 use alloc::vec::Vec;
 use core::convert::TryFrom;
 
+use super::parameters::CompressionParameters;
 use super::CompressionLevel;
 use super::Matcher;
 use super::Sequence;
 
-const MIN_MATCH_LEN: usize = 5;
+/// Shortest match the format can express, and the floor for [`CompressionParameters::min_match`].
+///
+/// Read from outside this module because the parameter type states the level-0 value in terms of
+/// it rather than repeating the number.
+pub(crate) const MIN_MATCH_LEN: usize = 5;
 
 /// The largest window the built-in matcher will build: eight blocks, i.e. a 1 MiB
 /// window (`windowLog = 20`). Larger windows cost memory and decode time without
@@ -227,40 +232,17 @@ impl MatchGeneratorDriver {
     }
 }
 
-impl Matcher for MatchGeneratorDriver {
-    fn reset(&mut self, level: CompressionLevel) {
+impl MatchGeneratorDriver {
+    /// Reset for a specific set of parameters rather than for a level.
+    ///
+    /// `reset` is a thin wrapper over this, so the level path and the explicit path cannot drift
+    /// apart. This is the entry point a parameter search uses: it has no level to name.
+    pub(crate) fn reset_with(&mut self, parameters: &CompressionParameters) {
         let vec_pool = &mut self.vec_pool;
         let suffix_pool = &mut self.suffix_pool;
-        // 0 is the fast strategy, 1 lazy, 2 lazy2 - the reference's `depth`. The code
-        // only compares it against zero and against two, so the value is the strategy
-        // and not a count. `Default` used to say 4, which behaved exactly like 2 and
-        // invited the reading that the level has a second, independent knob here.
-        self.match_generator.lazy_depth = match level {
-            CompressionLevel::Fastest | CompressionLevel::Uncompressed => 0,
-            CompressionLevel::Default | CompressionLevel::Better | CompressionLevel::Best => 2,
-        };
-        // How many older occurrences of the same bucket to walk. The reference spells
-        // this as `searchLog` and gives level 8 a searchLog of 3, i.e. `1 << 3` = 8
-        // candidates; ours is not a port but a measurement, because our store keeps one
-        // slot per bucket and a collision hides the real match behind the chain.
-        //
-        // Swept on the 1.1 MB book at level 8 against the reference's 300 821:
-        // 4 -> 324 610, 8 -> 313 952, 16 -> 305 428, 20 -> 303 268, 24 -> 301 674,
-        // 32 -> 299 200, 48 -> 296 641. Size keeps improving and so does the time; 24
-        // is where the book clears the one-percent criterion with margin while the 13.9
-        // MB book still finishes under 700 ms (658 against 596 at 16).
-        self.match_generator.chain_depth = match level {
-            CompressionLevel::Fastest | CompressionLevel::Uncompressed => 0,
-            CompressionLevel::Default => 4,
-            CompressionLevel::Better | CompressionLevel::Best => 24,
-        };
-        // `ZSTD_defaultCParameters` keeps the minimum match length per level: level 1
-        // (`ZSTD_fast`) uses 7, levels 3 and up use 5.
-        self.match_generator.min_match = match level {
-            CompressionLevel::Fastest => 6,
-            CompressionLevel::Default | CompressionLevel::Better | CompressionLevel::Best => 5,
-            CompressionLevel::Uncompressed => MIN_MATCH_LEN,
-        };
+        self.match_generator.lazy_depth = parameters.strategy.lazy_depth();
+        self.match_generator.chain_depth = parameters.chain_depth;
+        self.match_generator.min_match = parameters.min_match;
 
         self.match_generator.reset(|mut data, mut suffixes| {
             data.resize(data.capacity(), 0);
@@ -268,16 +250,22 @@ impl Matcher for MatchGeneratorDriver {
             suffixes.reset_slots();
             suffix_pool.push(suffixes);
         });
-        // After the reset, which drops it: level 1 is the reference's fast strategy,
-        // with its own loop and hash table; the other levels search the suffix store.
-        // The key length is `min_match`, as the reference ties `mls` to the minimum
-        // match, and `min_match` is set above.
+        // After the reset, which drops it: the fast strategy keeps its own loop and hash table,
+        // the others search the suffix store. The key length is `min_match`, as the reference ties
+        // `mls` to the minimum match.
         let min_match = self.match_generator.min_match;
         let window = self.match_generator.max_window_size;
-        self.match_generator.fast = match level {
-            CompressionLevel::Fastest => Some(FastWindow::new(window, min_match)),
-            _ => None,
+        self.match_generator.fast = if parameters.strategy.uses_fast_window() {
+            Some(FastWindow::new(window, min_match))
+        } else {
+            None
         };
+    }
+}
+
+impl Matcher for MatchGeneratorDriver {
+    fn reset(&mut self, level: CompressionLevel) {
+        self.reset_with(&CompressionParameters::from_level(level));
     }
 
     fn window_size(&self) -> u64 {

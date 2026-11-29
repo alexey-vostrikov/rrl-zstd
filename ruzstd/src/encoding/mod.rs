@@ -5,12 +5,14 @@ pub(crate) mod blocks;
 pub(crate) mod frame_header;
 pub(crate) mod match_generator;
 pub(crate) mod offset_history;
+pub mod parameters;
 pub(crate) mod util;
 
 mod frame_compressor;
 mod levels;
 pub use frame_compressor::FrameCompressor;
 pub use match_generator::MatchGeneratorDriver;
+pub use parameters::{CompressionParameters, Strategy};
 
 use crate::io::{Read, Write};
 use alloc::vec::Vec;

@@ -75,6 +75,9 @@ impl FseTables {
 
 pub(crate) struct CompressState<M: Matcher> {
     pub(crate) matcher: M,
+    /// What the matcher was configured with. Held here rather than recomputed in `compress` so a
+    /// caller that chose parameters by source size keeps them across a reuse of the compressor.
+    pub(crate) parameters: crate::encoding::parameters::CompressionParameters,
     pub(crate) last_huff_table: Option<crate::huff0::huff0_encoder::HuffmanTable>,
     pub(crate) fse_tables: FseTables,
     /// Repeat-offset history. Lives for the whole frame and is reset at its start:
@@ -93,6 +96,8 @@ pub(crate) struct CompressState<M: Matcher> {
 impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
     /// Create a new `FrameCompressor`
     pub fn new(compression_level: CompressionLevel) -> Self {
+        let parameters =
+            crate::encoding::parameters::CompressionParameters::from_level(compression_level);
         Self {
             uncompressed_data: None,
             compressed_data: None,
@@ -103,11 +108,9 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
                     // The window comes from the parameter table now, so a caller that overrides
                     // parameters gets one consistent set rather than a level's window with
                     // something else's search.
-                    crate::encoding::parameters::CompressionParameters::from_level(
-                        compression_level,
-                    )
-                    .window_blocks,
+                    parameters.window_blocks,
                 ),
+                parameters,
                 last_huff_table: None,
                 fse_tables: FseTables::new(),
                 rep_offsets: super::offset_history::INITIAL_REP_OFFSETS,
@@ -138,6 +141,32 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         );
         let mut compressor = Self::new(compression_level);
         compressor.state.matcher.set_window_blocks(blocks);
+        compressor.state.parameters.window_blocks = blocks;
+        compressor
+    }
+
+    /// Like [`Self::new`], but told how many bytes the source will produce.
+    ///
+    /// The size selects a parameter row the way the reference's `ZSTD_defaultCParameters` does:
+    /// a 1.5 KB descriptor and a 13.9 MB book want different minimum match lengths, and using one
+    /// row for both is what made small frames 7 % worse than the reference while large ones came
+    /// out ahead. It also caps the advertised window at the source size, because the decoder sizes
+    /// its buffer from the header.
+    ///
+    /// The size must be exact. A caller that passes a smaller number than it actually writes gets
+    /// a window too small for its own data, which the decoder will reject - the same contract the
+    /// reference states for `ZSTD_CCtx_setPledgedSrcSize`.
+    pub fn with_source_size(compression_level: CompressionLevel, src_size: u64) -> Self {
+        let parameters = crate::encoding::parameters::CompressionParameters::for_size(
+            compression_level,
+            Some(src_size),
+        );
+        let mut compressor = Self::new(compression_level);
+        compressor
+            .state
+            .matcher
+            .set_window_blocks(parameters.window_blocks);
+        compressor.state.parameters = parameters;
         compressor
     }
 }
@@ -150,6 +179,9 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             compressed_data: None,
             state: CompressState {
                 matcher,
+                parameters: crate::encoding::parameters::CompressionParameters::from_level(
+                    compression_level,
+                ),
                 last_huff_table: None,
                 fse_tables: FseTables::new(),
                 rep_offsets: super::offset_history::INITIAL_REP_OFFSETS,
@@ -186,7 +218,11 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
     /// [Read::take] function
     pub fn compress(&mut self) {
         // Clearing buffers to allow re-using of the compressor
-        self.state.matcher.reset(self.compression_level);
+        // Not `reset(level)`: the parameters may have been chosen for a specific source size, and
+        // going back to the level's row here would silently discard that choice.
+        self.state
+            .matcher
+            .reset_with_parameters(&self.state.parameters, self.compression_level);
         self.state.last_huff_table = None;
         self.state.rep_offsets = super::offset_history::INITIAL_REP_OFFSETS;
         // Repeat-table mode refers to a table from an earlier block of the same

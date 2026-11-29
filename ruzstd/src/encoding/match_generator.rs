@@ -768,6 +768,44 @@ impl MatchGenerator {
                     match_len: chunk,
                 });
 
+                // The reference's `check immediate repcode` loop (`zstd_lazy.c`, right after
+                // `_storeSequence`): the second repeat offset often continues the match the
+                // previous one ended with, and each such continuation is stored as a sequence
+                // with *no* literals, swapping the two repeat offsets. This is what keeps the
+                // reference's literal count near zero on data with long periodic matches - on
+                // 8.6 MB of a log it emits 4 167 literal bytes in 44 222 sequences where we
+                // emitted 16 600 in 43 583, and the gap is the whole of that file's deficit.
+                //
+                // Skipped when the match was cut at `MAX_MATCH_LEN`, because the remainder is
+                // already queued in `pending_long` and the cursor does not point past the chunk.
+                if !SIMPLE && self.lazy_depth > 0 && chunk == match_len {
+                    loop {
+                        let offset_2 = self.rep[1] as usize;
+                        let Some(len) = self.rep_match_at(offset_2) else {
+                            break;
+                        };
+                        let chunk = len.min(MAX_MATCH_LEN);
+                        self.add_suffixes_till(self.suffix_idx + chunk);
+                        self.suffix_idx += chunk;
+                        self.last_idx_in_sequence = self.suffix_idx;
+                        // Zero literals: the history rotates the way the reference's explicit
+                        // swap does (`offset = offset_2; offset_2 = offset_1; offset_1 = offset`).
+                        crate::encoding::offset_history::code_offset(
+                            &mut self.rep,
+                            offset_2 as u32,
+                            0,
+                        );
+                        handle_sequence(Sequence::Triple {
+                            literals: &[],
+                            offset: offset_2,
+                            match_len: chunk,
+                        });
+                        if chunk < len {
+                            break;
+                        }
+                    }
+                }
+
                 return true;
             }
 
@@ -903,6 +941,42 @@ impl MatchGenerator {
             }
         }
         candidate
+    }
+
+    /// Longest match at the cursor through an existing repeat offset, over the whole window.
+    ///
+    /// The reference's `check immediate repcode` loop tests `MEM_read32(ip) == MEM_read32(ip -
+    /// offset_2)` and then counts; the distance may reach into an older window entry, so every
+    /// entry is tried the way `hash_candidate_at` tries them. Returns the longest match at or
+    /// above the minimum length, because a shorter one is not worth a sequence here.
+    fn rep_match_at(&self, offset: usize) -> Option<usize> {
+        if offset == 0 {
+            return None;
+        }
+        let last = self.window.last()?;
+        if self.suffix_idx >= last.data.len() {
+            return None;
+        }
+        let cursor = &last.data[self.suffix_idx..];
+        let mut best: Option<usize> = None;
+        for entry in self.window.iter().rev() {
+            let cursor_in_entry = entry.base_offset + self.suffix_idx;
+            if cursor_in_entry < offset {
+                continue;
+            }
+            let source = cursor_in_entry - offset;
+            if source >= entry.data.len() {
+                continue;
+            }
+            let len = Self::common_prefix_len(&entry.data[source..], cursor);
+            // The reference tests four bytes and accepts whatever it counts, independent of
+            // `minMatch`; keeping the comparison at four is also worth 1 075 bytes on the log
+            // over requiring `min_match`.
+            if len >= 4 && best.is_none_or(|b| len > b) {
+                best = Some(len);
+            }
+        }
+        best
     }
 
     /// Best match that can be written as a repeat code.
@@ -3044,7 +3118,7 @@ mod lazy_strategy {
             8067464498975055173,
             12375347140294547078,
             7280651916326247401,
-            8540927131960780360,
+            10837279225483886139,
             7801306236697433686,
             13940018054987131042,
             16288606683250889084,
@@ -3093,17 +3167,17 @@ mod lazy_strategy {
             (
                 "624-байтовый дескриптор",
                 include_bytes!("../../tests/fixtures/fast-delegated-020.bin"),
-                10212379888060686036,
+                10479253704501200376,
             ),
             (
                 "1508-байтовый дескриптор",
                 include_bytes!("../../tests/fixtures/fast-delegated-050.bin"),
-                7386123226995395230,
+                17078387986630209668,
             ),
             (
                 "шаблон GPO",
                 include_bytes!("../../tests/fixtures/fast-gpttmpl.inf"),
-                1995435897641300900,
+                17441891992879107883,
             ),
         ];
         for (name, bytes, expected) in cases {

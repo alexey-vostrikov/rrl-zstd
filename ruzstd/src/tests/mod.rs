@@ -3109,6 +3109,10 @@ fn a_fixed_input_compresses_to_fixed_sizes() {
         "вход обязан быть тем же, на котором сняты размеры"
     );
 
+    // `default` moved to 847, `better` and `best` to 794, when the immediate-repeat-offset loop
+    // after a sequence was ported: it is a large win where matches are long and periodic
+    // (`log.txt` level 3 -33 %) and costs a couple of bytes on this short structured input.
+    //
     // `default` moved to 845, `better` and `best` to 793, when the catch-up before a match was
     // given the literal run as it stands after the lookahead instead of the value from before it
     // (see `extend_backwards` at the call site). 845 is what the reference produces on this input
@@ -3122,9 +3126,9 @@ fn a_fixed_input_compresses_to_fixed_sizes() {
     // reference's; see `docs/mutation-baseline.md` and the note next to the sort.
     let cases = [
         ("fastest", CompressionLevel::Fastest, 927usize),
-        ("default", CompressionLevel::Default, 845),
-        ("better", CompressionLevel::Better, 793),
-        ("best", CompressionLevel::Best, 793),
+        ("default", CompressionLevel::Default, 847),
+        ("better", CompressionLevel::Better, 794),
+        ("best", CompressionLevel::Best, 794),
     ];
 
     for (name, level, expected) in cases {

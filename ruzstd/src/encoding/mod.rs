@@ -65,6 +65,17 @@ pub enum CompressionLevel {
     /// The same `lazy2` search as [`Self::Better`]: the reference levels past 9
     /// add optimal parsing over a chain, which this crate does not implement.
     Best,
+    /// The reference's greedy search (`ZSTD_compressBlock_greedy`, which is
+    /// `ZSTD_compressBlock_lazy_generic` with depth 0 in zstd 1.4.8): it walks the
+    /// suffix-store chain at the cursor and commits to what it finds, with no lookahead,
+    /// and it checks the first repeat offset one byte ahead before searching at all.
+    ///
+    /// Roughly equivalent to Zstd level 5, which is the one level whose row in
+    /// `ZSTD_defaultCParameters` selects `ZSTD_greedy` for large sources. Placed after
+    /// [`Self::Best`] in this list on purpose: the ordering here is not the reference's
+    /// level numbering, and giving greedy a level number would invite the reading that it
+    /// compresses better than [`Self::Better`], which is a measurement, not a definition.
+    Greedy,
 }
 
 /// Trait used by the encoder that users can use to extend the matching facilities with their own algorithm

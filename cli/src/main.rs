@@ -43,6 +43,7 @@ enum Commands {
         /// - 2: Default
         /// - 3: Better
         /// - 4: Best
+        /// - 5: Greedy
         #[arg(
             short,
             long,
@@ -109,6 +110,7 @@ fn compress(input: PathBuf, output: PathBuf, level: u8) -> color_eyre::Result<()
         2 => CompressionLevel::Default,
         3 => CompressionLevel::Better,
         4 => CompressionLevel::Best,
+        5 => CompressionLevel::Greedy,
         _ => {
             unimplemented!("unsupported compression level: {}", level);
         }

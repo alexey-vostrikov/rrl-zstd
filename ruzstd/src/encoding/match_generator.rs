@@ -221,6 +221,47 @@ impl FastWindow {
 /// match is at least as long.
 const REP_MATCH_SLACK: usize = 0;
 
+/// Whether the greedy path runs the reference's repeat test one byte *ahead* of the cursor.
+///
+/// `ZSTD_compressBlock_lazy_generic` opens with `start = ip + 1` and, for `dictMode ==
+/// ZSTD_noDict`, tests `MEM_read32(ip+1-offset_1) == MEM_read32(ip+1)`; at `depth == 0` a hit
+/// jumps straight to `_storeSequence`, so the match wins without any hash search at the cursor.
+/// That is the reference's greedy, and it is not the lookahead check the lazy path runs at the
+/// cursor: this one reads one byte further and preempts the search instead of competing with it.
+///
+/// Kept **on**, and measured rather than assumed. On this line the same test in the *lazy* path
+/// was measured harmful (+8.9 % of size on the corpus, ZSTD-1.25), and that verdict does not
+/// transfer: at depth 0 the test replaces the search instead of competing with it, so its effect is
+/// a different one. Frame sizes with the test off -> on, on the twelve acceptance inputs at the
+/// greedy level:
+///
+/// ```text
+/// jsonl.jsonl        432 983 ->   326 235   -24.65 %
+/// log.txt             37 938 ->    42 067   +10.88 %
+/// data.xml         2 272 798 -> 2 295 511    +1.00 %
+/// doc.pdf            423 828 ->   411 454    -2.92 %
+/// photo.jpg        4 376 496 -> 4 379 741    +0.07 %
+/// image.bmp       16 029 522 ->16 029 520    -0.00 %
+/// old.doc            111 204 ->   111 276    +0.06 %
+/// random.bin       8 388 813 -> 8 388 813     0.00 %
+/// repeat.txt             637 ->       615    -3.45 %
+/// sharedStrings   16 534 733 ->16 539 489    +0.03 %
+/// sheet1.xml       2 323 010 -> 2 283 415    -1.70 %
+/// book             9 730 857 -> 9 730 431    -0.00 %
+/// total           60 662 819 ->60 538 567    -0.20 %
+/// ```
+///
+/// So it is a wash in total with a +11 % / -25 % split between two files, not the +8.9 % loss the
+/// lazy path showed: the reference's greedy has this test, and it is left in. The reason the two
+/// big movers are the two they are is visible in the sequences: the test fires on the frame's very
+/// first position, where the history still holds the initial offset 1, so on a run of one byte it
+/// spends a sequence where the hash chain had a longer match (see
+/// `the_greedy_strategy_is_not_the_lazy_one`), and on a log whose records repeat at a fixed
+/// distance it is what keeps the match going past each record boundary. `log.txt` still comes out
+/// at 42 067 against 44 114 for our lazy2 at level 8, and `jsonl.jsonl` at 326 235 against
+/// 321 686.
+const GREEDY_REP_AHEAD: bool = true;
+
 /// This is the default implementation of the `Matcher` trait. It allocates and reuses the buffers when possible.
 pub struct MatchGeneratorDriver {
     vec_pool: Vec<Vec<u8>>,
@@ -277,9 +318,11 @@ impl MatchGeneratorDriver {
             suffixes.reset_slots();
             suffix_pool.push(suffixes);
         });
-        // After the reset, which drops it: the fast strategy keeps its own loop and hash table,
-        // the others search the suffix store. The key length is `min_match`, as the reference ties
-        // `mls` to the minimum match.
+        // After the reset, which drops them: the fast strategy keeps its own loop and hash table,
+        // the others search the suffix store, and greedy is the only one that tests the repeat
+        // offset ahead of the cursor. The key length is `min_match`, as the reference ties `mls` to
+        // the minimum match.
+        self.match_generator.greedy = parameters.strategy.is_greedy();
         let min_match = self.match_generator.min_match;
         let window = self.match_generator.max_window_size;
         self.match_generator.fast = if parameters.strategy.uses_fast_window() {
@@ -487,6 +530,12 @@ pub(crate) struct MatchGenerator {
     /// 0 for the fast strategy, 1 for lazy, 2 for lazy2 - the reference's
     /// `ZSTD_compressBlock_lazy_generic` depth parameter.
     lazy_depth: u8,
+    /// Whether this is the reference's greedy loop rather than fast or lazy.
+    ///
+    /// Greedy shares `lazy_depth` 0 with the fast strategy, so the depth cannot say it: it runs
+    /// the suffix-store scan like lazy, without the lookahead, and it is the only strategy that
+    /// tests the first repeat offset one byte ahead of the cursor.
+    greedy: bool,
     /// Shortest match we are willing to emit. The reference keeps this per level and
     /// per source size in `ZSTD_defaultCParameters`, and uses the same number as the
     /// hash key length (`mls` in `zstd_fast.c`). For sources up to 256 KB - the whole
@@ -529,6 +578,7 @@ impl MatchGenerator {
             last_idx_in_sequence: 0,
             pending_long: None,
             lazy_depth: 0,
+            greedy: false,
             min_match: MIN_MATCH_LEN,
             chain_depth: 0,
             rep: crate::encoding::offset_history::INITIAL_REP_OFFSETS,
@@ -545,6 +595,7 @@ impl MatchGenerator {
         self.pending_long = None;
         self.rep = crate::encoding::offset_history::INITIAL_REP_OFFSETS;
         self.fast = None;
+        self.greedy = false;
         self.window.drain(..).for_each(|entry| {
             reuse_space(entry.data, entry.suffixes);
         });
@@ -624,8 +675,40 @@ impl MatchGenerator {
                 return true;
             }
 
+            // Whether a stored sequence is followed by the reference's "check immediate repcode"
+            // loop. The lazy levels run it; so does greedy, which is the point of the loop: on data
+            // with long periodic matches greedy would otherwise end every match at the first byte
+            // where the hash chain has nothing better, and lose to its own lazy sibling.
+            let chase_reps = self.greedy || (!SIMPLE && self.lazy_depth > 0);
+
+            // The reference's depth-0 pre-search test: `start = ip + 1`, and for `noDict`
+            // `MEM_read32(ip+1-offset_1) == MEM_read32(ip+1)` jumps straight to `_storeSequence`.
+            // One byte is skipped into the literals, and no hash search runs at the cursor.
+            if self.greedy && GREEDY_REP_AHEAD {
+                let offset_1 = self.rep[0] as usize;
+                if let Some(len) = self.rep_match_from(self.suffix_idx + 1, offset_1) {
+                    self.store_match(
+                        handle_sequence,
+                        self.suffix_idx + 1,
+                        offset_1,
+                        len,
+                        chase_reps,
+                    );
+                    return true;
+                }
+            }
+
             let literals_len = self.suffix_idx - self.last_idx_in_sequence;
-            let candidate = self.candidate_at::<SIMPLE>(self.suffix_idx, literals_len);
+            // Greedy searches the hash chain and nothing else. The reference's depth-0 path has no
+            // repeat-offset probe at the cursor either: its rep handling is the `ip + 1` test above
+            // and the follow-on loop after each sequence, and adding the three-at-the-cursor probe
+            // that the lazy levels use would make this something the reference does not have.
+            let candidate = if self.greedy {
+                self.hash_candidate_at::<SIMPLE>(self.suffix_idx)
+                    .map(|(offset, len)| (offset, len, true))
+            } else {
+                self.candidate_at::<SIMPLE>(self.suffix_idx, literals_len)
+            };
 
             // The lazy decision of the reference (`ZSTD_compressBlock_lazy_generic`
             // with depth 1 or 2): after a match is found at the cursor, keep
@@ -741,71 +824,13 @@ impl MatchGenerator {
                 }
                 #[cfg(debug_assertions)]
                 self.debug_check_match(offset, match_len);
-                // Register the whole match body, including the part past the
-                // chunk we emit now: the continuation sequences refer to the same
-                // periodic data.
-                self.add_suffixes_till(self.suffix_idx + match_len);
-
-                // All literals that were not included between this match and the last are now included here
-                let last_entry = self.window.last().unwrap();
-                let literals = &last_entry.data[self.last_idx_in_sequence..self.suffix_idx];
-
-                let chunk = match_len.min(MAX_MATCH_LEN);
-                // Update the indexes, all indexes upto and including the current index have been included in a sequence now
-                self.suffix_idx += chunk;
-                self.last_idx_in_sequence = self.suffix_idx;
-                crate::encoding::offset_history::code_offset(
-                    &mut self.rep,
-                    offset as u32,
-                    literals.len() as u32,
-                );
-                if chunk < match_len {
-                    self.pending_long = Some((offset, match_len - chunk));
-                }
-                handle_sequence(Sequence::Triple {
-                    literals,
+                self.store_match(
+                    handle_sequence,
+                    self.suffix_idx,
                     offset,
-                    match_len: chunk,
-                });
-
-                // The reference's `check immediate repcode` loop (`zstd_lazy.c`, right after
-                // `_storeSequence`): the second repeat offset often continues the match the
-                // previous one ended with, and each such continuation is stored as a sequence
-                // with *no* literals, swapping the two repeat offsets. This is what keeps the
-                // reference's literal count near zero on data with long periodic matches - on
-                // 8.6 MB of a log it emits 4 167 literal bytes in 44 222 sequences where we
-                // emitted 16 600 in 43 583, and the gap is the whole of that file's deficit.
-                //
-                // Skipped when the match was cut at `MAX_MATCH_LEN`, because the remainder is
-                // already queued in `pending_long` and the cursor does not point past the chunk.
-                if !SIMPLE && self.lazy_depth > 0 && chunk == match_len {
-                    loop {
-                        let offset_2 = self.rep[1] as usize;
-                        let Some(len) = self.rep_match_at(offset_2) else {
-                            break;
-                        };
-                        let chunk = len.min(MAX_MATCH_LEN);
-                        self.add_suffixes_till(self.suffix_idx + chunk);
-                        self.suffix_idx += chunk;
-                        self.last_idx_in_sequence = self.suffix_idx;
-                        // Zero literals: the history rotates the way the reference's explicit
-                        // swap does (`offset = offset_2; offset_2 = offset_1; offset_1 = offset`).
-                        crate::encoding::offset_history::code_offset(
-                            &mut self.rep,
-                            offset_2 as u32,
-                            0,
-                        );
-                        handle_sequence(Sequence::Triple {
-                            literals: &[],
-                            offset: offset_2,
-                            match_len: chunk,
-                        });
-                        if chunk < len {
-                            break;
-                        }
-                    }
-                }
-
+                    match_len,
+                    chase_reps,
+                );
                 return true;
             }
 
@@ -836,6 +861,82 @@ impl MatchGenerator {
             // one past the last byte, and `&data[self.suffix_idx..]` above would panic otherwise.
             let step = ((self.suffix_idx - self.last_idx_in_sequence) >> 8) + 1;
             self.suffix_idx = (self.suffix_idx + step).min(data.len());
+        }
+    }
+
+    /// Store one match at `match_start` and then run the reference's `check immediate repcode`
+    /// loop over `rep[1]`.
+    ///
+    /// `match_start` is the cursor itself for the lazy and greedy hash paths, and one byte past it
+    /// for greedy's forward repeat test, which is why it is a parameter rather than read from
+    /// `self.suffix_idx`. The literals of the sequence are everything between the previous
+    /// sequence's end and `match_start`.
+    ///
+    /// The follow-on loop (`zstd_lazy.c`, right after `_storeSequence`): the second repeat offset
+    /// often continues the match the previous one ended with, and each such continuation is stored
+    /// as a sequence with *no* literals, swapping the two repeat offsets. This is what keeps the
+    /// reference's literal count near zero on data with long periodic matches - on 8.6 MB of a log
+    /// it emits 4 167 literal bytes in 44 222 sequences where we emitted 16 600 in 43 583, and the
+    /// gap is the whole of that file's deficit.
+    fn store_match(
+        &mut self,
+        handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>),
+        match_start: usize,
+        offset: usize,
+        match_len: usize,
+        chase_reps: bool,
+    ) {
+        // Register the whole match body, including the part past the chunk we emit now: the
+        // continuation sequences refer to the same periodic data.
+        self.add_suffixes_till(match_start + match_len);
+
+        // All literals that were not included between this match and the last are now included here
+        let last_entry = self.window.last().unwrap();
+        let literals = &last_entry.data[self.last_idx_in_sequence..match_start];
+
+        let chunk = match_len.min(MAX_MATCH_LEN);
+        // Update the indexes, all indexes upto and including the current index have been included in a sequence now
+        self.suffix_idx = match_start + chunk;
+        self.last_idx_in_sequence = self.suffix_idx;
+        crate::encoding::offset_history::code_offset(
+            &mut self.rep,
+            offset as u32,
+            literals.len() as u32,
+        );
+        if chunk < match_len {
+            self.pending_long = Some((offset, match_len - chunk));
+        }
+        handle_sequence(Sequence::Triple {
+            literals,
+            offset,
+            match_len: chunk,
+        });
+
+        // Skipped when the match was cut at `MAX_MATCH_LEN`: the remainder is already queued in
+        // `pending_long` and the cursor does not point past the chunk.
+        if !chase_reps || chunk != match_len {
+            return;
+        }
+        loop {
+            let offset_2 = self.rep[1] as usize;
+            let Some(len) = self.rep_match_at(offset_2) else {
+                break;
+            };
+            let chunk = len.min(MAX_MATCH_LEN);
+            self.add_suffixes_till(self.suffix_idx + chunk);
+            self.suffix_idx += chunk;
+            self.last_idx_in_sequence = self.suffix_idx;
+            // Zero literals: the history rotates the way the reference's explicit swap does
+            // (`offset = offset_2; offset_2 = offset_1; offset_1 = offset`).
+            crate::encoding::offset_history::code_offset(&mut self.rep, offset_2 as u32, 0);
+            handle_sequence(Sequence::Triple {
+                literals: &[],
+                offset: offset_2,
+                match_len: chunk,
+            });
+            if chunk < len {
+                break;
+            }
         }
     }
 
@@ -950,17 +1051,25 @@ impl MatchGenerator {
     /// entry is tried the way `hash_candidate_at` tries them. Returns the longest match at or
     /// above the minimum length, because a shorter one is not worth a sequence here.
     fn rep_match_at(&self, offset: usize) -> Option<usize> {
+        self.rep_match_from(self.suffix_idx, offset)
+    }
+
+    /// Longest match through `offset` starting at `pos` instead of at the cursor.
+    ///
+    /// `pos` exists because the reference's greedy tests its repeat offset at `ip + 1` before it
+    /// searches; everything else asks at the cursor, which is [`Self::rep_match_at`].
+    fn rep_match_from(&self, pos: usize, offset: usize) -> Option<usize> {
         if offset == 0 {
             return None;
         }
         let last = self.window.last()?;
-        if self.suffix_idx >= last.data.len() {
+        if pos >= last.data.len() {
             return None;
         }
-        let cursor = &last.data[self.suffix_idx..];
+        let cursor = &last.data[pos..];
         let mut best: Option<usize> = None;
         for entry in self.window.iter().rev() {
-            let cursor_in_entry = entry.base_offset + self.suffix_idx;
+            let cursor_in_entry = entry.base_offset + pos;
             if cursor_in_entry < offset {
                 continue;
             }

@@ -3102,9 +3102,15 @@ fn a_fixed_input_compresses_to_fixed_sizes() {
         "вход обязан быть тем же, на котором сняты размеры"
     );
 
+    // `default` moved 863 -> 862 when `sort_symbols` was fixed to compare against the
+    // predecessor instead of the free slot below it (see that function). Huffman assigns the same
+    // number of bits either way - the tree costs what the histogram costs - but which symbol gets
+    // which length changes, and the resulting stream compresses marginally differently. On the
+    // corpus that fix costs 26 bytes over the three levels while making the tree provably the
+    // reference's; see `docs/mutation-baseline.md` and the note next to the sort.
     let cases = [
         ("fastest", CompressionLevel::Fastest, 927usize),
-        ("default", CompressionLevel::Default, 863),
+        ("default", CompressionLevel::Default, 862),
         ("better", CompressionLevel::Better, 806),
         ("best", CompressionLevel::Best, 806),
     ];

@@ -3,12 +3,13 @@
 #
 #   scripts/entropy-matrix.sh <dir-with-inputs> [ours|c|all]
 #
-# Output: TSV `encoder, level, file, raw, size, median_us, ok`. One file per line, no aggregation -
+# Output: TSV `encoder, level, file, raw, size, mean_us, ok`. One file per line, no aggregation -
 # the point of the exercise is to see which shapes of data behave differently, and a total would
 # hide exactly that.
 #
-# The time bases differ and the difference is stated rather than hidden: our side is a median of
-# five in-process runs from `examples/bench`, C is `zstd -b`'s own in-process measurement. Neither
+# The time bases differ and the difference is stated rather than hidden: our side is the mean of
+# ten in-process runs from `examples/bench` after discarding the fastest and the slowest, C is
+# `zstd -b`'s own in-process measurement over `-i2` passes. Neither
 # includes process startup, so they are comparable; the CLI `-c` path is deliberately not used,
 # because it streams and produces a different frame on large inputs.
 set -uo pipefail
@@ -32,7 +33,7 @@ if [ "$WHICH" = all ] || [ "$WHICH" = ours ]; then
       -e PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
       "$IMAGE" \
       sh -c "cd /w && cargo run -q --release -p ruzstd --example bench -- $L sized $(printf '/x/%s ' "${FILES[@]}") 2>/dev/null" \
-      | awk -v L="$L" 'NF>=6 { n=split($1,p,"/"); printf "ours\t%s\t%s\t%s\t%s\t%s\t%s\n", L, p[n], $2, $3, $4, $6 }'
+      | awk -v L="$L" 'NF>=5 { n=split($1,p,"/"); printf "ours\t%s\t%s\t%s\t%s\t%s\t%s\n", L, p[n], $2, $3, $4, $5 }'
   done
 fi
 

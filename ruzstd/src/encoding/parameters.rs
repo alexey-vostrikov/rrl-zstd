@@ -351,6 +351,7 @@ mod tests {
             (CompressionLevel::Default, 5, 4, Strategy::Lazy { depth: 2 }),
             (CompressionLevel::Better, 5, 24, Strategy::Lazy { depth: 2 }),
             (CompressionLevel::Best, 5, 24, Strategy::Lazy { depth: 2 }),
+            (CompressionLevel::Greedy, 5, 3, Strategy::Greedy),
         ];
         for (level, min_match, chain_depth, strategy) in cases {
             let p = CompressionParameters::from_level(level);
@@ -372,6 +373,7 @@ mod tests {
             CompressionLevel::Uncompressed,
             CompressionLevel::Fastest,
             CompressionLevel::Default,
+            CompressionLevel::Greedy,
             CompressionLevel::Better,
             CompressionLevel::Best,
         ] {
@@ -393,6 +395,37 @@ mod tests {
         assert_eq!(0, fastest.strategy.lazy_depth());
         assert!(!uncompressed.strategy.uses_fast_window());
         assert!(fastest.strategy.uses_fast_window());
+    }
+
+    /// Greedy shares `lazy_depth` 0 with the fast strategy and with the no-op one, so the depth
+    /// cannot say which loop runs. Anything that went by the depth alone - a parameter search
+    /// reporting the strategy, or the matcher choosing its loop - would run the fast loop for the
+    /// greedy level, which is a different table and a different search entirely.
+    #[test]
+    fn greedy_is_neither_fast_nor_lazy_at_depth_zero() {
+        let greedy = CompressionParameters::from_level(CompressionLevel::Greedy);
+        assert!(greedy.strategy.is_greedy());
+        assert_eq!(0, greedy.strategy.lazy_depth());
+        assert!(!greedy.strategy.uses_fast_window());
+        assert!(
+            greedy.chain_depth > 0,
+            "greedy walks the chain; a depth of zero would be the fast loop"
+        );
+        for level in [
+            CompressionLevel::Uncompressed,
+            CompressionLevel::Fastest,
+            CompressionLevel::Default,
+            CompressionLevel::Better,
+            CompressionLevel::Best,
+        ] {
+            assert!(
+                !CompressionParameters::from_level(level)
+                    .strategy
+                    .is_greedy(),
+                "{:?} is not greedy",
+                level
+            );
+        }
     }
 
     /// The boundaries are inclusive on the smaller side, exactly as the reference's comparisons
@@ -484,6 +517,7 @@ mod tests {
             CompressionLevel::Uncompressed,
             CompressionLevel::Fastest,
             CompressionLevel::Default,
+            CompressionLevel::Greedy,
             CompressionLevel::Better,
             CompressionLevel::Best,
         ] {
@@ -510,6 +544,7 @@ mod tests {
             CompressionLevel::Uncompressed,
             CompressionLevel::Fastest,
             CompressionLevel::Default,
+            CompressionLevel::Greedy,
             CompressionLevel::Better,
             CompressionLevel::Best,
         ] {

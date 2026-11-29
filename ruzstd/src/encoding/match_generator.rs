@@ -727,7 +727,11 @@ impl MatchGenerator {
 
             if let Some((offset, mut match_len, hashed)) = candidate {
                 if hashed {
-                    let back = self.extend_backwards(offset, literals_len);
+                    // The budget is the literal run as it stands *now*. The lookahead above may
+                    // have moved the cursor forward, and the run it started from is stale by then;
+                    // passing the stale value capped the catch-up short.
+                    let run = self.suffix_idx - self.last_idx_in_sequence;
+                    let back = self.extend_backwards(offset, run);
                     if back > 0 {
                         // The absorbed bytes were going to be literals; the match
                         // now starts `back` earlier and ends at the same place.
@@ -3040,7 +3044,7 @@ mod lazy_strategy {
             8067464498975055173,
             12375347140294547078,
             7280651916326247401,
-            17650295724279082144,
+            8540927131960780360,
             7801306236697433686,
             13940018054987131042,
             16288606683250889084,
@@ -3089,17 +3093,17 @@ mod lazy_strategy {
             (
                 "624-байтовый дескриптор",
                 include_bytes!("../../tests/fixtures/fast-delegated-020.bin"),
-                5625212712742393815,
+                10212379888060686036,
             ),
             (
                 "1508-байтовый дескриптор",
                 include_bytes!("../../tests/fixtures/fast-delegated-050.bin"),
-                4064465996749432673,
+                7386123226995395230,
             ),
             (
                 "шаблон GPO",
                 include_bytes!("../../tests/fixtures/fast-gpttmpl.inf"),
-                11094875629629519770,
+                1995435897641300900,
             ),
         ];
         for (name, bytes, expected) in cases {

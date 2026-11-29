@@ -414,6 +414,47 @@ pub(crate) mod fse;
 Два файла не дали итога (`blocks/block.rs`, `decoding/scratch.rs`) — прогон по ним не сообщил сводку,
 разбирать отдельно.
 
+### Выжившие и таймауты по функциям
+
+Считано из логов шардов, дедуплицировано по описанию мутации (`sort -u`), поэтому суммы совпадают
+с итогами выше: `match_generator` даёт 70 + 42 = 112, ровно как в таблице. Самые крупные очаги:
+
+| файл | функция | выжило | таймаут |
+|---|---|---:|---:|
+| `encoding/match_generator.rs` | `start_matching_fast` | 24 | 3 |
+| | `next_sequence_impl` | 11 | 20 |
+| | `count_match_back_at` | 11 | 0 |
+| | `short_eq` | 8 | 2 |
+| `huff0/huff0_encoder.rs` | `set_max_height` | 49 | 5 |
+| | `HuffmanTable::can_encode` | 7 | 0 |
+| | `weight_table_regressions::round_trips` | 7 | 0 |
+| `io_nostd.rs` | (без имени функции) | 40 | 0 |
+| | `Read::read_exact` / `Write::write_all` / `Read::read_to_end` | 11 | 0 |
+| `fse/fse_encoder.rs` | `fse_normalize_m2` | 15 | 3 |
+| | `build_table_from_probabilities` | 6 | 0 |
+| `encoding/blocks/compressed.rs` | `choose_table` | 9 | 0 |
+| | `compress_literals` | 7 | 0 |
+| | `encode_seqnum` | 7 | 0 |
+| `decoding/sequence_section_decoder.rs` | `decode_sequences_without_rle` | 15 | 0 |
+| `dictionary/reservoir.rs` | `Reservoir::fill` | 22 | 2 |
+| `decoding/literals_section_decoder.rs` | `decompress_literals` | 12 | 0 |
+| `dictionary/mod.rs` | `create_raw_dict_from_source` | 10 | 1 |
+| `decoding/dictionary.rs` | `Dictionary::decode_dict` | 8 | 0 |
+| `fse/mod.rs`, `huff0/mod.rs` | `round_trip` (тестовая функция) | 13 + 7 | 0 |
+
+Три вывода, которые эта разбивка делает явными:
+
+- **`io_nostd.rs` — 55 мутантов, 0 пойманных.** Модуль не покрыт тестами вообще; это не долг
+  отдельного мутанта, а отсутствующая область. Требует тестов на `Read`/`Write` адаптеры, а не
+  точечных правок.
+- **Мутации внутри `#[test]`-функций** (`round_trip` в `fse/mod.rs` и `huff0/mod.rs`,
+  `weight_table_regressions::round_trips` в `huff0_encoder.rs`) считаются выжившими, но это долг
+  не библиотеки, а самих тестов: мутируется тело теста. Исключать их из общего счёта надо
+  осознанно, с записью в конфигурации, а не молча.
+- **Таймауты сосредоточены в двух местах**: `next_sequence_impl` (20) и `build_table_from_weights`
+  в `huff0_decoder` (6). Это мутанты, заводящие цикл: чтобы они перешли в счёт, тесту нужно
+  доказывать завершение, а не только результат.
+
 ### Подробности по `match_generator.rs`
 
 **Перезамер на снимке `858fd89`: 591 поймано, 70 выжило, 42 таймаута, 8 unviable, score 0.841.**

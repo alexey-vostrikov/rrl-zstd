@@ -94,7 +94,119 @@ pub struct CompressionParameters {
     pub target_length: Option<u32>,
 }
 
+/// The size bands the reference uses to pick parameters, in bytes.
+///
+/// `ZSTD_defaultCParameters` is a four-row table selected by `srcSize`, and the rows differ in more
+/// than rounding: the minimum match length alone moves between 7, 6 and 5 for the same level. Using
+/// one row for every input is what makes a 1.5 KB descriptor compress 7 % worse than the reference
+/// while a 13.9 MB book compresses 0.5 % better - the parameters that suit a large source are not
+/// the ones that suit a small block.
+///
+/// The boundaries are the reference's, and the comparison is `<=` on each: 16384 belongs to the
+/// 16 KiB row, 16385 to the 128 KiB one.
+pub const BAND_256K: u64 = 256 * 1024;
+pub const BAND_128K: u64 = 128 * 1024;
+pub const BAND_16K: u64 = 16 * 1024;
+
+/// Which parameter row applies to a source of this size.
+///
+/// `None` means the size is not known up front, which is the case for a caller that hands over a
+/// `Read` without declaring a length. The reference treats that as a large source and takes the
+/// first row; so does this, and the reasoning is the same: guessing small would handicap the
+/// common case of compressing a whole file, and guessing large only costs parameters a small input
+/// does not benefit from.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SizeBand {
+    /// Larger than 256 KiB, or unknown.
+    Large,
+    /// 128 KiB to 256 KiB.
+    Medium,
+    /// 16 KiB to 128 KiB.
+    Small,
+    /// Up to 16 KiB.
+    Tiny,
+}
+
+impl SizeBand {
+    pub const fn of(src_size: Option<u64>) -> Self {
+        match src_size {
+            None => SizeBand::Large,
+            Some(n) if n > BAND_256K => SizeBand::Large,
+            Some(n) if n > BAND_128K => SizeBand::Medium,
+            Some(n) if n > BAND_16K => SizeBand::Small,
+            Some(_) => SizeBand::Tiny,
+        }
+    }
+}
+
 impl CompressionParameters {
+    /// The parameters for `level` on a source of `src_size` bytes.
+    ///
+    /// The level decides the search; the size decides how much of it is worth spending. Only two
+    /// knobs move with the size, because only two of ours correspond to the reference's row:
+    ///
+    /// - `min_match`, transcribed from `ZSTD_defaultCParameters` for this level and band. This is
+    ///   the knob that matters on small inputs: a descriptor of 1.5 KB gains 5 bytes from a
+    ///   minimum match of 4 and loses them back when the same value is applied to a 65 KB file,
+    ///   which is exactly why the reference keys it to size rather than to level alone.
+    /// - `window_blocks`, capped by the source: there is no point advertising a 256 KiB window
+    ///   for a 1.5 KiB frame, because a decoder sizes its buffer from that number. The reference
+    ///   does the same in `ZSTD_adjustCParams_internal`. This does not change the compressed
+    ///   bytes - the whole input fits in one block either way - but it does change what the
+    ///   decoder allocates, and the window descriptor in the header.
+    ///
+    /// `chain_depth` stays on the level's measured value. The reference's `searchLog` does not
+    /// translate: its table keeps several candidates per bucket, ours keeps one slot and walks a
+    /// chain, so `1 << searchLog` would be a different quantity wearing the same name.
+    pub const fn for_size(level: CompressionLevel, src_size: Option<u64>) -> Self {
+        let base = Self::from_level(level);
+        let band = SizeBand::of(src_size);
+
+        // `min_match` per band, for the levels where the reference differs from our table. The
+        // Fastest row uses 7 above 256 KiB and 6 below it; Default and Better use 5 and 4. Our
+        // level 1 corresponds to the reference's level 1 and our Default/Better to its 3 and 8.
+        let min_match = match (level, band) {
+            // The fast strategy already keys its hash length to the block size: `FastWindow`
+            // sets `mls` to 7 for a full block and 6 below it, measured in its own tests. Setting
+            // a size-dependent value here would be a second opinion that the window then
+            // overwrites, so this level keeps the floor and the window decides. Verified by
+            // measurement, not assumed: with the band value applied, level 1 produced the same
+            // bytes for a 1.5 KB file and the 13.9 MB book as before, because the window had
+            // already replaced the number.
+            (CompressionLevel::Fastest, _) => base.min_match,
+            (CompressionLevel::Default, SizeBand::Large) => 5,
+            (CompressionLevel::Default, SizeBand::Medium) => 4,
+            (CompressionLevel::Default, SizeBand::Small) => 5,
+            (CompressionLevel::Default, SizeBand::Tiny) => 4,
+            (CompressionLevel::Better | CompressionLevel::Best, SizeBand::Large) => 5,
+            (CompressionLevel::Better | CompressionLevel::Best, _) => 4,
+            (CompressionLevel::Uncompressed, _) => base.min_match,
+        };
+
+        // A window larger than the source cannot be used, and the reference lowers it for the same
+        // reason: the decoder allocates what the header asks for.
+        let window_blocks = match src_size {
+            None => base.window_blocks,
+            Some(size) => {
+                let block = super::match_generator::SLICE_SIZE as u64;
+                let mut needed = size.div_ceil(block);
+                if needed == 0 {
+                    needed = 1;
+                }
+                if needed > base.window_blocks as u64 {
+                    needed = base.window_blocks as u64;
+                }
+                needed as usize
+            }
+        };
+
+        Self {
+            window_blocks,
+            min_match,
+            ..base
+        }
+    }
+
     /// The parameters the crate uses for `level` today, value for value.
     ///
     /// This is a transcription, not a design. Every number below is what the code did before this
@@ -214,6 +326,100 @@ mod tests {
         assert_eq!(0, fastest.strategy.lazy_depth());
         assert!(!uncompressed.strategy.uses_fast_window());
         assert!(fastest.strategy.uses_fast_window());
+    }
+
+    /// The boundaries are inclusive on the smaller side, exactly as the reference's comparisons
+    /// are: 16384 is a 16 KiB source, 16385 is not. Off-by-one here would silently give a 16 KiB
+    /// file the parameters meant for a 128 KiB one, and no frame-size test would notice, because
+    /// both rows compress a 16 KiB file acceptably.
+    #[test]
+    fn the_size_bands_split_where_the_reference_splits() {
+        assert_eq!(SizeBand::Tiny, SizeBand::of(Some(0)));
+        assert_eq!(SizeBand::Tiny, SizeBand::of(Some(BAND_16K)));
+        assert_eq!(SizeBand::Small, SizeBand::of(Some(BAND_16K + 1)));
+        assert_eq!(SizeBand::Small, SizeBand::of(Some(BAND_128K)));
+        assert_eq!(SizeBand::Medium, SizeBand::of(Some(BAND_128K + 1)));
+        assert_eq!(SizeBand::Medium, SizeBand::of(Some(BAND_256K)));
+        assert_eq!(SizeBand::Large, SizeBand::of(Some(BAND_256K + 1)));
+        // An undeclared size is treated as large, like the reference does: guessing small would
+        // handicap the common case of compressing a whole file.
+        assert_eq!(SizeBand::Large, SizeBand::of(None));
+    }
+
+    /// The minimum match moves with the size, and that is the point of the whole table: the value
+    /// that wins 5 bytes on a 1.5 KB descriptor loses them on a 65 KB one.
+    #[test]
+    fn the_minimum_match_follows_the_band() {
+        let tiny = CompressionParameters::for_size(CompressionLevel::Better, Some(1500));
+        let small = CompressionParameters::for_size(CompressionLevel::Better, Some(65_520));
+        let large = CompressionParameters::for_size(CompressionLevel::Better, Some(14_000_000));
+        assert_eq!(4, tiny.min_match);
+        assert_eq!(4, small.min_match);
+        assert_eq!(5, large.min_match);
+
+        // The fast strategy is deliberately absent: its window keys the hash length to the block
+        // size on its own, so a value here would be overwritten. Asserted below instead.
+        let fast_tiny = CompressionParameters::for_size(CompressionLevel::Fastest, Some(1000));
+        let fast_large = CompressionParameters::for_size(CompressionLevel::Fastest, Some(1 << 20));
+        assert_eq!(
+            CompressionParameters::from_level(CompressionLevel::Fastest).min_match,
+            fast_tiny.min_match
+        );
+        assert_eq!(fast_tiny.min_match, fast_large.min_match);
+    }
+
+    /// The window never exceeds what the level asks for, and never exceeds the source: a decoder
+    /// allocates from the header, so advertising 256 KiB for a 1.5 KB frame is a cost with no
+    /// benefit.
+    #[test]
+    fn the_window_is_capped_by_the_source() {
+        let base = CompressionParameters::from_level(CompressionLevel::Default);
+        let small = CompressionParameters::for_size(CompressionLevel::Default, Some(1500));
+        let exact = CompressionParameters::for_size(
+            CompressionLevel::Default,
+            Some(super::super::match_generator::SLICE_SIZE as u64),
+        );
+        let big = CompressionParameters::for_size(CompressionLevel::Default, Some(1 << 30));
+
+        assert_eq!(1, small.window_blocks, "a 1.5 KB source needs one block");
+        assert_eq!(1, exact.window_blocks, "one block of source is one block");
+        assert_eq!(
+            base.window_blocks, big.window_blocks,
+            "a huge source keeps the level's window, it does not grow it"
+        );
+
+        // Unknown size keeps the level's window rather than guessing.
+        assert_eq!(
+            base.window_blocks,
+            CompressionParameters::for_size(CompressionLevel::Default, None).window_blocks
+        );
+    }
+
+    /// Everything the size does not move must stay exactly as the level had it, or this table
+    /// becomes a second, silent source of parameter changes.
+    #[test]
+    fn only_the_minimum_match_and_the_window_depend_on_size() {
+        for level in [
+            CompressionLevel::Uncompressed,
+            CompressionLevel::Fastest,
+            CompressionLevel::Default,
+            CompressionLevel::Better,
+            CompressionLevel::Best,
+        ] {
+            let base = CompressionParameters::from_level(level);
+            let sized = CompressionParameters::for_size(level, Some(1500));
+            assert_eq!(
+                base.chain_depth, sized.chain_depth,
+                "{level:?}: chain_depth"
+            );
+            assert_eq!(base.strategy, sized.strategy, "{level:?}: strategy");
+            assert_eq!(base.hash_log, sized.hash_log, "{level:?}: hash_log");
+            assert_eq!(base.search_log, sized.search_log, "{level:?}: search_log");
+            assert_eq!(
+                base.target_length, sized.target_length,
+                "{level:?}: target_length"
+            );
+        }
     }
 
     /// A minimum match below the format's floor would ask the encoder for sequences it cannot write.

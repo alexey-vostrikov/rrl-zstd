@@ -268,6 +268,14 @@ impl Matcher for MatchGeneratorDriver {
         self.reset_with(&CompressionParameters::from_level(level));
     }
 
+    fn reset_with_parameters(
+        &mut self,
+        parameters: &CompressionParameters,
+        _level: CompressionLevel,
+    ) {
+        self.reset_with(parameters);
+    }
+
     fn window_size(&self) -> u64 {
         self.match_generator.max_window_size as u64
     }

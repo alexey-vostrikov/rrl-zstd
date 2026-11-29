@@ -95,6 +95,19 @@ pub trait Matcher {
     fn start_matching(&mut self, handle_sequence: impl for<'a> FnMut(Sequence<'a>));
     /// Reset this matcher so it can be used for the next new frame
     fn reset(&mut self, level: CompressionLevel);
+
+    /// Reset for explicit parameters instead of a level.
+    ///
+    /// The default ignores the parameters and falls back to the level, which is what a matcher
+    /// with no tunable search should do. `MatchGeneratorDriver` overrides it, because it is the
+    /// matcher whose behaviour the parameters describe.
+    fn reset_with_parameters(
+        &mut self,
+        _parameters: &CompressionParameters,
+        level: CompressionLevel,
+    ) {
+        self.reset(level);
+    }
     /// The size of the window the decoder will need to execute all sequences produced by this matcher
     ///
     /// May change after a call to reset with a different compression level

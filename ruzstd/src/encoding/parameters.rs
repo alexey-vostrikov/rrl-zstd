@@ -32,6 +32,19 @@ pub enum Strategy {
     ///
     /// `depth` 2 is `lazy2`, which is what every level above the first uses here.
     Lazy { depth: u8 },
+    /// The reference's `ZSTD_compressBlock_greedy`, which in 1.4.8 is
+    /// `ZSTD_compressBlock_lazy_generic` with `depth == 0`.
+    ///
+    /// It walks the same bucket chain as [`Strategy::Lazy`] and commits to what it finds at the
+    /// cursor without looking ahead. What makes it a variant rather than `Lazy { depth: 0 }` is
+    /// the other half of the reference's depth-0 path: before searching, it tests the *first*
+    /// repeat offset one byte ahead of the cursor and, on a hit, stores that match immediately
+    /// with no hash search at all. The bytes up to that byte become the literals of the sequence.
+    ///
+    /// Unlike [`Strategy::Fast`] it searches the suffix store, so it keeps a chain and can find a
+    /// match behind a bucket collision; unlike [`Strategy::Lazy`] it never pays for a second
+    /// probe.
+    Greedy,
     /// No matching at all: literals are emitted as they are.
     ///
     /// [`CompressionLevel::Uncompressed`] is the only user. Note that it is *not* [`Strategy::Fast`]
@@ -47,8 +60,16 @@ impl Strategy {
     pub const fn lazy_depth(self) -> u8 {
         match self {
             Strategy::Lazy { depth } => depth,
-            Strategy::Fast | Strategy::None => 0,
+            Strategy::Greedy | Strategy::Fast | Strategy::None => 0,
         }
+    }
+
+    /// Whether this strategy is the reference's greedy loop.
+    ///
+    /// Kept as its own question rather than derived from `lazy_depth() == 0`: the fast strategy
+    /// and the no-op strategy share that depth, and neither runs the greedy loop.
+    pub const fn is_greedy(self) -> bool {
+        matches!(self, Strategy::Greedy)
     }
 
     /// Whether this strategy keeps a [`super::match_generator::FastWindow`].
@@ -178,6 +199,11 @@ impl CompressionParameters {
             (CompressionLevel::Default, SizeBand::Medium) => 4,
             (CompressionLevel::Default, SizeBand::Small) => 5,
             (CompressionLevel::Default, SizeBand::Tiny) => 4,
+            // The reference's greedy row is its level 5, and its `minMatch` climbs with the size
+            // the same way: 4 up to 128 KiB, then 5. Measured with `ZSTD_getCParams(5, ..)` in
+            // the 1.4.8 tree, not read off the table by eye.
+            (CompressionLevel::Greedy, SizeBand::Large | SizeBand::Medium) => 5,
+            (CompressionLevel::Greedy, _) => 4,
             (CompressionLevel::Better | CompressionLevel::Best, SizeBand::Large) => 5,
             (CompressionLevel::Better | CompressionLevel::Best, _) => 4,
             (CompressionLevel::Uncompressed, _) => base.min_match,
@@ -197,7 +223,10 @@ impl CompressionParameters {
         let window_cap = match (level, src_size.is_some()) {
             (CompressionLevel::Fastest, true) => 4, // windowLog 19
             (
-                CompressionLevel::Default | CompressionLevel::Better | CompressionLevel::Best,
+                CompressionLevel::Default
+                | CompressionLevel::Greedy
+                | CompressionLevel::Better
+                | CompressionLevel::Best,
                 true,
             ) => {
                 16 // windowLog 21
@@ -243,6 +272,22 @@ impl CompressionParameters {
             // `searchLog` of 3 from the reference does not mean the same thing. 4 is the value the
             // size sweep landed on for this level.
             CompressionLevel::Default => (5, 4, Strategy::Lazy { depth: 2 }),
+            // The reference's greedy, which is its level 5 for sources above 256 KiB and its
+            // level 4 below that. `ZSTD_getCParams(5, 8_600_000, 0)` on the 1.4.8 tree gives
+            // `minMatch` 5, `searchLog` 2, `targetLength` 2, strategy `ZSTD_greedy`.
+            //
+            // `searchLog` 2 is the number that matters: `ZSTD_HcFindBestMatch_generic` walks at
+            // most `nbAttempts = 1 << searchLog` chain entries, i.e. four. This store's chain walk
+            // probes the bucket head and then up to `chain_depth` older entries, so four probes is
+            // `chain_depth` 3. A larger tree band below 256 KiB uses `searchLog` 3; the depth is
+            // kept on the level rather than the band because only `min_match` and the window are
+            // allowed to move with the size here (see `only_the_minimum_match_and_the_window`).
+            //
+            // `targetLength` 2 is inert on this path in 1.4.8: it is read by the optimal parser
+            // (`zstd_opt.c`) and as the fast loop's step size (`zstd_fast.c`), and nothing in
+            // `ZSTD_HcFindBestMatch_generic` looks at it. It stays `None` rather than being
+            // carried as a number that would do nothing.
+            CompressionLevel::Greedy => (5, 3, Strategy::Greedy),
             // 24 is where the 1.1 MB book clears the one-percent criterion with margin while the
             // 13.9 MB book still finishes under 700 ms; see the comment on the field.
             CompressionLevel::Better | CompressionLevel::Best => {

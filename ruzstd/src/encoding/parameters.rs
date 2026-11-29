@@ -183,6 +183,28 @@ impl CompressionParameters {
             (CompressionLevel::Uncompressed, _) => base.min_match,
         };
 
+        // The reference raises the window with the source and then caps it per level:
+        // `ZSTD_getCParams` returns `windowLog = min(log2(srcSize), 19)` for level 1 and
+        // `min(log2(srcSize), 21)` for levels 3 and 8. Copied, and it is the largest single lever
+        // left on real data: on 8.6 MB of JSONL the window alone takes 442 526 to 319 579
+        // (-28 %, against the reference's 402 961) and on 20.6 MB of XML 2 523 870 to 2 207 557
+        // (-12.5 %, against its 2 507 976). The 13.9 MB book gains 0.4 %. It costs time - the
+        // search now walks sixteen window entries instead of two - and that cost is measured in
+        // `docs/entropy-baseline.md` rather than waved away.
+        //
+        // Unknown size keeps the old cap. The declared window is a memory promise the decoder
+        // pays for, and "not declared" is not evidence that the source is large.
+        let window_cap = match (level, src_size.is_some()) {
+            (CompressionLevel::Fastest, true) => 4, // windowLog 19
+            (
+                CompressionLevel::Default | CompressionLevel::Better | CompressionLevel::Best,
+                true,
+            ) => {
+                16 // windowLog 21
+            }
+            _ => base.window_blocks,
+        };
+
         // A window larger than the source cannot be used, and the reference lowers it for the same
         // reason: the decoder allocates what the header asks for.
         let window_blocks = match src_size {
@@ -193,8 +215,8 @@ impl CompressionParameters {
                 if needed == 0 {
                     needed = 1;
                 }
-                if needed > base.window_blocks as u64 {
-                    needed = base.window_blocks as u64;
+                if needed > window_cap as u64 {
+                    needed = window_cap as u64;
                 }
                 needed as usize
             }
@@ -372,23 +394,37 @@ mod tests {
     /// allocates from the header, so advertising 256 KiB for a 1.5 KB frame is a cost with no
     /// benefit.
     #[test]
-    fn the_window_is_capped_by_the_source() {
+    fn the_window_follows_the_source_size_up_to_the_reference_cap() {
         let base = CompressionParameters::from_level(CompressionLevel::Default);
         let small = CompressionParameters::for_size(CompressionLevel::Default, Some(1500));
         let exact = CompressionParameters::for_size(
             CompressionLevel::Default,
             Some(super::super::match_generator::SLICE_SIZE as u64),
         );
-        let big = CompressionParameters::for_size(CompressionLevel::Default, Some(1 << 30));
+        // `ZSTD_getCParams`: `windowLog = min(log2(srcSize), 21)` for level 3. Sixteen 128 KiB
+        // blocks is 2 MiB, i.e. windowLog 21.
+        let two_meg = CompressionParameters::for_size(CompressionLevel::Default, Some(2 << 20));
+        let huge = CompressionParameters::for_size(CompressionLevel::Default, Some(1 << 30));
 
         assert_eq!(1, small.window_blocks, "a 1.5 KB source needs one block");
         assert_eq!(1, exact.window_blocks, "one block of source is one block");
         assert_eq!(
-            base.window_blocks, big.window_blocks,
-            "a huge source keeps the level's window, it does not grow it"
+            16, two_meg.window_blocks,
+            "2 MiB of source is sixteen blocks"
+        );
+        assert_eq!(
+            16, huge.window_blocks,
+            "the cap holds, the window does not grow further"
         );
 
-        // Unknown size keeps the level's window rather than guessing.
+        // Level 1 caps at windowLog 19, four blocks, as the reference's level 1 does.
+        assert_eq!(
+            4,
+            CompressionParameters::for_size(CompressionLevel::Fastest, Some(1 << 30)).window_blocks
+        );
+
+        // Unknown size keeps the level's window rather than guessing: the header's window is a
+        // promise the decoder pays for, and an undeclared size is not evidence of a large source.
         assert_eq!(
             base.window_blocks,
             CompressionParameters::for_size(CompressionLevel::Default, None).window_blocks

@@ -178,11 +178,24 @@ const FAST_HASH_READ: usize = 8;
 /// How fast the search step grows with the distance from the last match: the step is
 /// `(distance >> FAST_STEP_SHIFT) + 2`.
 ///
-/// The reference uses a shift of 7, which after 256 bytes of literals is already
-/// stepping by four. On our data that costs size for speed we do not need - the loop
-/// here is cheap enough that scanning nearly every position is affordable. 13 keeps the
-/// step at two bytes for the first 8 KiB after a match, i.e. effectively every position,
-/// since each iteration probes two adjacent ones.
+/// The reference uses `kSearchStrength` 8, which after 256 bytes of literals is already stepping
+/// by four. This crate used 13 - two bytes for the first 8 KiB after a match, i.e. nearly every
+/// position, since each iteration probes two adjacent ones - on the theory that denser searching
+/// buys size. It does not: `docs/fast-step.md` has the measurement across nine inputs, where the
+/// frames are byte-identical on seven and the dense step costs up to 13x the loop iterations on
+/// incompressible data. The reference's 8 is the default now, and 13 is one feature flag away.
+#[cfg(not(feature = "fast-step-13"))]
+const FAST_STEP_SHIFT: usize = 8;
+
+/// This crate's original step, selectable for comparison and for anyone who prefers it.
+///
+/// It was the default until `ZSTD-1.26.6` was measured. The premise for choosing 13 - "we search
+/// more densely and get a smaller frame" - turned out to be false: across nine inputs at levels 1
+/// and 2 the two steps produce identical sizes on seven, and the two that differ do so by 4430 and
+/// 440 bytes on 6.3 MB and 130 KB (the total at step 8 is 6899 bytes *smaller*, not larger). What
+/// the dense step does cost is loop iterations, and on incompressible input that is 13x: 1 279 040
+/// against 95 488 on `random.bin`, for a byte-identical frame. See `docs/fast-step.md`.
+#[cfg(feature = "fast-step-13")]
 const FAST_STEP_SHIFT: usize = 13;
 
 /// The reference's fast-loop step from `targetLength`: `targetLength + !(targetLength) + 1`.

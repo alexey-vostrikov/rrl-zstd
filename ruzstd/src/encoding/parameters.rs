@@ -1149,6 +1149,49 @@ mod tests {
         }
     }
 
+    /// Level 9 changes its strategy at the 16 KiB boundary, and that is the row's fact, not an
+    /// implementation detail of the matcher.
+    ///
+    /// The `<= 16 KB` row serves level 9 with `btlazy2`; every larger band serves it with `lazy2`.
+    /// The numbers on either side are pinned because the tree's tables are sized from them:
+    /// `hashLog` buckets, `chainLog` nodes doubled into the two child arrays, and `searchLog` the
+    /// `1 << searchLog` comparisons a descent may make.
+    #[test]
+    fn level_nine_switches_to_the_tree_at_sixteen_kib() {
+        let tiny = CompressionParameters::for_size(CompressionLevel::numeric(9), Some(16_384));
+        assert_eq!(
+            Strategy::BtLazy2,
+            tiny.strategy,
+            "16 КиБ - последний ряд с деревом"
+        );
+        assert_eq!(
+            (Some(14), Some(15), Some(5)),
+            (tiny.hash_log, tiny.chain_log, tiny.search_log),
+            "hashLog, chainLog, searchLog ряда"
+        );
+        assert_eq!(31, tiny.chain_depth, "1 << searchLog - 1");
+        assert_eq!(5, tiny.min_match, "minMatch 4 поднят до пола формата");
+        assert_eq!(1, tiny.window_blocks, "вход целиком в одном блоке");
+        assert_eq!(
+            2,
+            tiny.strategy.lazy_depth(),
+            "тот же ленивый просмотр вперёд"
+        );
+
+        // One byte more and the row is the `<= 128 KB` one, whose level 9 is `lazy2`.
+        let small = CompressionParameters::for_size(CompressionLevel::numeric(9), Some(16_385));
+        assert_eq!(
+            Strategy::Lazy { depth: 2 },
+            small.strategy,
+            "16 385 - уже lazy2"
+        );
+        assert_eq!(
+            (Some(16), Some(15), Some(5)),
+            (small.hash_log, small.chain_log, small.search_log),
+            "hashLog, chainLog, searchLog соседнего ряда"
+        );
+    }
+
     /// A source with no declared size takes the large row, as the reference does with
     /// `ZSTD_CONTENTSIZE_UNKNOWN`.
     #[test]

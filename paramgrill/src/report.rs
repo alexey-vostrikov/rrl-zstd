@@ -59,8 +59,17 @@ impl Entry {
 
     /// The single-run line: `/* Custom Level */       { ... },     /* R:... */`.
     pub fn custom_line(&self) -> String {
+        self.line_with_label("Custom Level")
+    }
+
+    /// The same shape with a caller-chosen label, for a total row.
+    ///
+    /// `BMK_printWinner` prints `/* %s */` with the level's name or `Custom Level`, so a different
+    /// label is what the reference itself would do for a run that has no level - and a reader of
+    /// the row can still tell which line it is.
+    pub fn line_with_label(&self, label: &str) -> String {
         format!(
-            "/* Custom Level */       {{{} }},     /* R:{:5.3} at {:5.1} MB/s - {:5.1} MB/s */",
+            "/* {label:<12} */       {{{} }},     /* R:{:5.3} at {:5.1} MB/s - {:5.1} MB/s */",
             self.values(),
             self.ratio,
             self.compress_mbps,

@@ -911,6 +911,11 @@ impl MatchGenerator {
                         let lits = ip - self.last_idx_in_sequence;
                         let hb = |o: usize| ((o + 1) as u32).ilog2() as usize;
                         let cur_hb = if hashed { hb(off) } else { 0 };
+                        // The reference's repeat test updates the candidate and falls through:
+                        // it never continues the loop. Continuing skips the position the hash
+                        // search would have examined, and on repetitive input that position is
+                        // where the long match lives - measured on `log.txt` it cost 19 331
+                        // literal bytes at level 8 against the reference's 4 283.
                         if let Some((ro, rl)) = self.repeat_candidate_at::<false>(ip, lits) {
                             let gain2: i64 = (rl * 3) as i64;
                             let gain1: i64 = (len * 3) as i64 - cur_hb as i64 + 1;
@@ -919,9 +924,11 @@ impl MatchGenerator {
                                 len = rl;
                                 hashed = false;
                                 best_pos = ip;
-                                continue 'lookahead;
                             }
                         }
+                        // `gain1` reads the candidate, so it is recomputed after the repeat
+                        // test may have replaced it; a repeat candidate counts as offset zero.
+                        let cur_hb = if hashed { hb(off) } else { 0 };
                         if let Some(ho) = self.hash_candidate_at::<false>(ip) {
                             let (ho, hl) = ho;
                             let gain2: i64 = (hl * 4) as i64 - hb(ho) as i64;
@@ -938,6 +945,7 @@ impl MatchGenerator {
                             ip += 1;
                             let lits = ip - self.last_idx_in_sequence;
                             let cur_hb = if hashed { hb(off) } else { 0 };
+                            // Same rule as the first level: update, do not continue.
                             if let Some((ro, rl)) = self.repeat_candidate_at::<false>(ip, lits) {
                                 let gain2: i64 = (rl * 4) as i64;
                                 let gain1: i64 = (len * 4) as i64 - cur_hb as i64 + 1;
@@ -946,9 +954,9 @@ impl MatchGenerator {
                                     len = rl;
                                     hashed = false;
                                     best_pos = ip;
-                                    continue 'lookahead;
                                 }
                             }
+                            let cur_hb = if hashed { hb(off) } else { 0 };
                             if let Some(ho) = self.hash_candidate_at::<false>(ip) {
                                 let (ho, hl) = ho;
                                 let gain2: i64 = (hl * 4) as i64 - hb(ho) as i64;

@@ -78,7 +78,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
         // Mirroring only half of that cost 6 460 bytes on `log.txt` at level 3: the
         // literal-length table repeats a distribution that shifts from block to block,
         // so it saved a ~100-byte description and paid about a bit per symbol.
-        let (repeat_allowed, dynamic_mult) = match state.parameters.strategy {
+        let (compare_costs, dynamic_mult) = match state.parameters.strategy {
             crate::encoding::parameters::Strategy::Fast => (false, 9),
             crate::encoding::parameters::Strategy::DFast => (false, 8),
             crate::encoding::parameters::Strategy::Greedy => (false, 7),
@@ -94,10 +94,9 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
                 counts: &hist.ll,
                 most_frequent: hist.ll_max,
                 first: first_ll,
-                pick: |c| c.ll,
             },
             9,
-            repeat_allowed,
+            compare_costs,
             dynamic_mult,
         );
         let ml_mode = choose_table(
@@ -109,10 +108,9 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
                 counts: &hist.ml,
                 most_frequent: hist.ml_max,
                 first: first_ml,
-                pick: |c| c.ml,
             },
             9,
-            repeat_allowed,
+            compare_costs,
             dynamic_mult,
         );
         // The default offset table stops at code 28; a block with a larger code
@@ -130,10 +128,9 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
                 counts: &hist.of,
                 most_frequent: hist.of_max,
                 first: first_of,
-                pick: |c| c.of,
             },
             8,
-            repeat_allowed,
+            compare_costs,
             dynamic_mult,
         );
 
@@ -336,8 +333,107 @@ struct Stream<'a> {
     most_frequent: u32,
     /// The symbol of the first sequence.
     first: u8,
-    /// Which of the three symbols of a sequence this stream is.
-    pick: fn(&SeqCode) -> u8,
+}
+
+/// `kInverseProbabilityLog256` from `zstd_compress_sequences.c`: `-log2(p / 256)` in
+/// units of 1/256 of a bit.
+///
+/// The reference compares candidate tables by estimated cost, and this table is how it
+/// turns a probability into bits without a floating point unit. Reproduced value for
+/// value: the comparison only has to be right relative to itself, but a different
+/// rounding would occasionally pick a different table and change the frame.
+const INVERSE_PROBABILITY_LOG_256: [u32; 256] = [
+    0, 2048, 1792, 1642, 1536, 1453, 1386, 1329, 1280, 1236, 1197, 1162, 1130, 1100, 1073, 1047,
+    1024, 1001, 980, 960, 941, 923, 906, 889, 874, 859, 844, 830, 817, 804, 791, 779, 768, 756,
+    745, 734, 724, 714, 704, 694, 685, 676, 667, 658, 650, 642, 633, 626, 618, 610, 603, 595, 588,
+    581, 574, 567, 561, 554, 548, 542, 535, 529, 523, 517, 512, 506, 500, 495, 489, 484, 478, 473,
+    468, 463, 458, 453, 448, 443, 438, 434, 429, 424, 420, 415, 411, 407, 402, 398, 394, 390, 386,
+    382, 377, 373, 370, 366, 362, 358, 354, 350, 347, 343, 339, 336, 332, 329, 325, 322, 318, 315,
+    311, 308, 305, 302, 298, 295, 292, 289, 286, 282, 279, 276, 273, 270, 267, 264, 261, 258, 256,
+    253, 250, 247, 244, 241, 239, 236, 233, 230, 228, 225, 222, 220, 217, 215, 212, 209, 207, 204,
+    202, 199, 197, 194, 192, 190, 187, 185, 182, 180, 178, 175, 173, 171, 168, 166, 164, 162, 159,
+    157, 155, 153, 151, 149, 146, 144, 142, 140, 138, 136, 134, 132, 130, 128, 126, 123, 121, 119,
+    117, 115, 114, 112, 110, 108, 106, 104, 102, 100, 98, 96, 94, 93, 91, 89, 87, 85, 83, 82, 80,
+    78, 76, 74, 73, 71, 69, 67, 66, 64, 62, 61, 59, 57, 55, 54, 52, 50, 49, 47, 46, 44, 42, 41, 39,
+    37, 36, 34, 33, 31, 30, 28, 26, 25, 23, 22, 20, 19, 17, 16, 14, 13, 11, 10, 8, 7, 5, 4, 2, 1,
+];
+
+/// `ZSTD_entropyCost`: the bits `counts` would take with a table built for them.
+///
+/// Used for the fresh-table side of the comparison: the built table is not measured
+/// directly, because part of its cost is the description written before the stream.
+fn entropy_cost(counts: &[u32; 256], max: usize, total: usize) -> usize {
+    let mut cost: u64 = 0;
+    for &count in counts.iter().take(max + 1) {
+        let mut norm = (256 * count as u64 / total as u64) as usize;
+        if count != 0 && norm == 0 {
+            norm = 1;
+        }
+        cost += count as u64 * INVERSE_PROBABILITY_LOG_256[norm] as u64;
+    }
+    (cost >> 8) as usize
+}
+
+/// `ZSTD_crossEntropyCost`: the bits `counts` would take with `table`'s distribution.
+fn cross_entropy_cost(table: &FSETable, norm_log: u8, counts: &[u32; 256], max: usize) -> usize {
+    let shift = 8 - norm_log as usize;
+    let mut cost: u64 = 0;
+    for (symbol, &count) in counts.iter().enumerate().take(max + 1) {
+        if count == 0 {
+            continue;
+        }
+        let probability = table.probability(symbol);
+        let norm = if probability < 0 {
+            1
+        } else {
+            probability as usize
+        };
+        cost += count as u64 * INVERSE_PROBABILITY_LOG_256[norm << shift] as u64;
+    }
+    (cost >> 8) as usize
+}
+
+/// `ZSTD_fseBitCost`: the bits `counts` would take with `table`, or `None` when the
+/// table gives some symbol a probability of zero and cannot encode it at all.
+fn fse_bit_cost(table: &FSETable, counts: &[u32; 256], max: usize) -> Option<usize> {
+    let log = table.acc_log() as usize;
+    // `FSE_bitCost` works from the state transitions; the same number falls out of the
+    // slot count: `tableLog - log2(probability)`. The fixed point is 1/256 of a bit, and
+    // the shift keeps the probability inside the 256-entry table when `tableLog` exceeds
+    // eight.
+    let shift = 8i32 - log as i32;
+    let mut cost: u64 = 0;
+    for (symbol, &count) in counts.iter().enumerate().take(max + 1) {
+        if count == 0 {
+            continue;
+        }
+        let probability = table.probability(symbol);
+        let slots = if probability < 0 {
+            1
+        } else {
+            probability as usize
+        };
+        let norm = if shift >= 0 {
+            slots << shift as usize
+        } else {
+            slots >> (-shift) as usize
+        };
+        if norm == 0 || norm > 255 {
+            // Either the table has no slot for this symbol (it cannot encode it), or the
+            // symbol's slot count is the whole table, which no block reaching this code
+            // has - a single-symbol block is answered by RLE earlier.
+            return None;
+        }
+        cost += count as u64 * INVERSE_PROBABILITY_LOG_256[norm] as u64;
+    }
+    Some((cost >> 8) as usize)
+}
+
+/// `ZSTD_NCountCost`: the bytes the table description takes, in bits.
+fn ncount_bits(table: &FSETable) -> usize {
+    let mut writer = BitWriter::new();
+    table.write_table(&mut writer);
+    writer.index()
 }
 
 fn choose_table<'a>(
@@ -346,7 +442,7 @@ fn choose_table<'a>(
     default_log: u8,
     stream: &Stream<'_>,
     max_log: u8,
-    repeat_allowed: bool,
+    compare_costs: bool,
     dynamic_mult: usize,
 ) -> FseTableMode<'a> {
     let nb_seq = stream.codes.len();
@@ -361,16 +457,40 @@ fn choose_table<'a>(
         };
     }
 
-    if let Some(default) = default {
-        // Repeat before anything else: a repeated table costs no description and
-        // keeps the distribution of the block that produced it.
-        if repeat_allowed {
-            if let Some(previous) = previous {
-                if previous.can_encode(stream.codes.iter().map(stream.pick)) && nb_seq < 1000 {
-                    return FseTableMode::RepeateLast(previous);
-                }
-            }
+    let mut max = 0usize;
+    for (symbol, &count) in stream.counts.iter().enumerate() {
+        if count > 0 {
+            max = symbol;
         }
+    }
+
+    if let Some(default) = default {
+        if compare_costs {
+            // `ZSTD_lazy` and above: estimate what each of the three choices would cost
+            // and take the cheapest, which is what `ZSTD_selectEncodingType` does above
+            // `ZSTD_lazy`. The units are the reference's: bits, with `ncount_bits`
+            // counting the table description and `entropy_cost` assuming an ideal table.
+            let encoded = build_table_from_histogram(stream.counts, max_log, false);
+            let compressed = ncount_bits(&encoded) + entropy_cost(stream.counts, max, nb_seq);
+            let basic = cross_entropy_cost(default, default_log, stream.counts, max);
+            // `ERROR(GENERIC)` in the reference is a huge number, so an unusable repeat
+            // simply loses every comparison; `None` says the same thing.
+            let repeat = previous.and_then(|table| fse_bit_cost(table, stream.counts, max));
+            match repeat {
+                Some(repeat) if basic <= repeat && basic <= compressed => {
+                    return FseTableMode::Predefined(default)
+                }
+                Some(repeat) if repeat <= compressed => {
+                    return FseTableMode::RepeateLast(
+                        previous.expect("a repeat cost implies a table"),
+                    )
+                }
+                None if basic <= compressed => return FseTableMode::Predefined(default),
+                _ => {}
+            }
+            return FseTableMode::Encoded(encoded);
+        }
+
         // `dynamicFse_nbSeq_min` = `((1 << defaultLog) * (10 - strategy)) >> 3`. The
         // multiplier is the reference's hedge against building a table for a block that
         // cannot repay its description, and it shrinks as the strategy gets slower
@@ -729,7 +849,7 @@ mod table_choice {
         default_log: u8,
         codes: &[SeqCode],
         max_log: u8,
-        repeat_allowed: bool,
+        compare_costs: bool,
         dynamic_mult: usize,
     ) -> FseTableMode<'a> {
         let mut counts = [0u32; 256];
@@ -748,10 +868,9 @@ mod table_choice {
                 counts: &counts,
                 most_frequent,
                 first,
-                pick: |c| c.ll,
             },
             max_log,
-            repeat_allowed,
+            compare_costs,
             dynamic_mult,
         )
     }
@@ -773,7 +892,7 @@ mod table_choice {
         let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
         let codes = codes(&[1u8, 2, 3, 1, 2, 3, 1, 2]);
         assert!(matches!(
-            choose_ll(None, Some(&default), 6, &codes, 9, true, 9),
+            choose_ll(None, Some(&default), 6, &codes, 9, false, 9),
             FseTableMode::Predefined(_)
         ));
     }
@@ -784,7 +903,7 @@ mod table_choice {
         let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
         let codes = codes(&(0..300).map(|i| (i % 5) as u8).collect::<Vec<u8>>());
         assert!(matches!(
-            choose_ll(None, Some(&default), 6, &codes, 9, true, 9),
+            choose_ll(None, Some(&default), 6, &codes, 9, false, 9),
             FseTableMode::Encoded(_)
         ));
     }
@@ -839,7 +958,7 @@ mod table_choice {
         let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
         let codes = codes(&(0..300).map(|i| [1u8, 2, 9][i % 3]).collect::<Vec<u8>>());
         assert!(matches!(
-            choose_ll(Some(&previous), Some(&default), 6, &codes, 9, true, 9),
+            choose_ll(Some(&previous), Some(&default), 6, &codes, 9, false, 9),
             FseTableMode::Encoded(_)
         ));
     }

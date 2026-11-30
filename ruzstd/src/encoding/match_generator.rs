@@ -293,9 +293,13 @@ struct DFastWindow {
     hbits_l: u32,
     hbits_s: u32,
     /// Short-table key length: the reference's `mls`, i.e. `minMatch` for this strategy.
+    ///
+    /// There is deliberately no minimum-emitted-length beside it, unlike
+    /// [`FastWindow::min_emit`]: dfast's repeat path writes a four-byte match, and the two
+    /// hash paths are already bounded by their own pre-checks (four bytes for the short
+    /// table, eight for the long one). A floor here is not a size knob, it is a different
+    /// sequence stream - see the comment in `start_matching_dfast`.
     mls: usize,
-    /// Shortest match worth a sequence here; see [`FastWindow::min_emit`].
-    min_emit: usize,
     /// How far back a match may reach: the window the frame declares.
     window: usize,
     /// Length of the block being compressed.
@@ -320,7 +324,6 @@ impl DFastWindow {
             hbits_l,
             hbits_s,
             mls,
-            min_emit: mls,
             window: window_size,
             cur_len: 0,
         }
@@ -1859,7 +1862,6 @@ impl MatchGenerator {
             hbits_l,
             hbits_s,
             mls,
-            min_emit,
             window,
             cur_len,
         } = dfast;
@@ -1916,10 +1918,17 @@ impl MatchGenerator {
                         .filter(|source| *source + window > ip)
                     {
                         if read32(&buf, source) == read32(&buf, ip + 1) {
+                            // Stored whatever its length: the reference's check is one word
+                            // comparison, so four equal bytes are already a sequence, and C
+                            // writes it (`ZSTD_storeSeq(..., 0, mLength-MINMATCH)` with no
+                            // length test). Holding this to `min_emit` - five bytes for the
+                            // level-3 row - threw those away and cost 14 % of the frame on
+                            // `log.txt` at a two-megabyte window: a rejected four-byte repeat
+                            // is not "one byte less than a match", it is a different search
+                            // trajectory, and the next candidate the tables offer is a far,
+                            // five-byte one. See `the_four_byte_repeat_offset_is_a_sequence`.
                             let len = 4 + count_forward(&buf, source + 4, ip + 5, iend);
-                            if len >= min_emit {
-                                found = Some((ip + 1, rep0, len));
-                            }
+                            found = Some((ip + 1, rep0, len));
                         }
                     }
                 }
@@ -2077,7 +2086,6 @@ impl MatchGenerator {
             hbits_l,
             hbits_s,
             mls,
-            min_emit,
             window,
             cur_len,
         });
@@ -3769,8 +3777,13 @@ mod lazy_strategy {
     /// decode to the same bytes - so the witness is the sequence list:
     ///
     /// - the sequences of the whole grid hash to one digest, pinned below;
-    /// - dfast and fast disagree on 28 of the 91 inputs;
-    /// - dfast continues a match through the second repeat offset with no literals on 9 of them;
+    /// - dfast and fast disagree on 29 of the 91 inputs;
+    /// - dfast continues a match through the second repeat offset with no literals on 10 of them;
+    /// - a **four-byte** repeat is a sequence like any other, which is what the reference's
+    ///   `ZSTD_storeSeq(..., 0, mLength-MINMATCH)` does with no length test. On
+    ///   `aaaaabaaaaabaaaaabaaaaab` the stream used to be one 18-byte match at offset 6; it is now
+    ///   `(7, 4, 1)` followed by the same 13-byte tail at offset 6, because the repeat at the
+    ///   initial offset 1 wins the one-byte-ahead check the way it does in `zstd_double_fast.c`;
     /// - `ABCDExxxABCDEQQQABCDEZZZyyyy` is a match only the *short* table finds: the eight-byte
     ///   keys of the two occurrences differ at the seventh byte, and fast (whose key is `mls`
     ///   bytes, 6 or 7) misses it entirely while dfast emits a five-byte match at offset 8;
@@ -3802,15 +3815,15 @@ mod lazy_strategy {
 
         assert_eq!(91, all.len(), "сетка входов изменилась");
         assert_eq!(
-            17_408_222_788_298_527_144u64, acc,
+            6_273_303_994_544_268_635u64, acc,
             "последовательности dfast по сетке изменились"
         );
         assert_eq!(
-            28, differ,
+            29, differ,
             "dfast и fast теперь расходятся на другом числе входов"
         );
         assert_eq!(
-            9, continuations,
+            10, continuations,
             "dfast перестал продолжать матч по второму повторному смещению"
         );
 
@@ -4017,5 +4030,62 @@ mod window_eviction {
         let fast = driver.match_generator.fast.as_ref().expect("fast");
         assert_eq!(14, fast.hlog);
         assert!(!fast.fixed_mls, "the named level keeps the block-size rule");
+    }
+}
+
+#[cfg(test)]
+mod dfast_short_repeat {
+    use super::fast_strategy::sequences_at;
+    use crate::encoding::{compress_to_vec, CompressionLevel};
+
+    /// A repeat-offset match is stored whatever its length, and that is not a size knob.
+    ///
+    /// `zstd_double_fast.c` opens its loop with one word comparison at `ip+1` against
+    /// `offset_1` and stores the result with `ZSTD_storeSeq(..., 0, mLength-MINMATCH)`: four
+    /// equal bytes are already a sequence, with no test against `minMatch`. Our port asked for
+    /// `min_emit` (five bytes on the level-3 row) first, so the four-byte repeats became
+    /// literals - and that was not "one byte less than a match" but a different search
+    /// trajectory: the loop then stepped, and the candidate the tables offered next could be a
+    /// far, five-byte one. On `log.txt` at a two-megabyte window the two trajectories land
+    /// `+16.7 %` apart (50 148 -> 42 896 bytes), while the same input at a one-megabyte window,
+    /// where those far candidates are out of reach, barely moves (42 955 -> 42 880). With the
+    /// test gone the sequence stream matches the reference's exactly: 44 222 sequences,
+    /// 4 167 literal bytes, mean match length 194.4, identical offsets, at both window sizes.
+    ///
+    /// The witness is the sequence list, not the round trip: both streams decode to the same
+    /// bytes, so only the list can tell them apart.
+    #[test]
+    fn the_four_byte_repeat_offset_is_a_sequence() {
+        // The 16-byte alphabet twice: a 16-byte match at offset 16, which leaves `rep[0]` at 16.
+        // `qr` breaks the run, then the four bytes of the window's second..sixth come back - four
+        // equal bytes at the repeat offset with the fifth different, so nothing but the repeat
+        // check can find them.
+        let data = b"ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOPqrCDEF!ABCDEFGHIJKLMNOP";
+        assert_eq!(55, data.len());
+        assert_eq!(
+            &[(16, 16, 16), (2, 4, 16), (1, 16, 23)],
+            sequences_at(data, CompressionLevel::DoubleFast).as_slice(),
+            "четырёхбайтовое повторное смещение перестало быть последовательностью"
+        );
+    }
+
+    /// The same rule seen from the outside: on this input dfast used to come out no better than
+    /// fast (45 bytes, the same frame), and now it is strictly smaller.
+    ///
+    /// This is the smallest reproduction of the defect found. The full one is `log.txt` at a
+    /// two-megabyte window, where the rule is worth 7 252 bytes; the effect needs a megabyte of
+    /// history for the far candidates to exist, so nothing shorter than the real input carries
+    /// the whole 16.7 %, and this pins the rule itself.
+    #[test]
+    fn the_short_repeat_makes_dfast_beat_fast() {
+        let data = b"ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOPqrCDEF!ABCDEFGHIJKLMNOP";
+        let dfast = compress_to_vec(data.as_slice(), CompressionLevel::DoubleFast);
+        let fast = compress_to_vec(data.as_slice(), CompressionLevel::Fastest);
+        assert!(
+            dfast.len() < fast.len(),
+            "dfast {} Б не лучше fast {} Б: четырёхбайтовое повторное смещение не сохранено",
+            dfast.len(),
+            fast.len()
+        );
     }
 }

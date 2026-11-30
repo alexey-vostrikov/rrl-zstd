@@ -76,6 +76,16 @@ pub enum CompressionLevel {
     /// level numbering, and giving greedy a level number would invite the reading that it
     /// compresses better than [`Self::Better`], which is a measurement, not a definition.
     Greedy,
+    /// The reference's `ZSTD_dfast`, ported from `ZSTD_compressBlock_doubleFast_generic`:
+    /// two hash tables, one keyed on eight bytes and one on the minimum match length, with
+    /// the long candidate preferred and the short one only accepted after the long table
+    /// has been probed one byte further on.
+    ///
+    /// Equivalent to Zstd level 3, whose row in `ZSTD_defaultCParameters` is the `dfast`
+    /// row this port takes its parameters from (`windowLog` 21, `hashLog` 17,
+    /// `chainLog` 16, `minMatch` 5). Levels 1 and 2 are `ZSTD_fast` in zstd 1.4.8 and stay
+    /// on [`Self::Fastest`], which ports that strategy.
+    DoubleFast,
 }
 
 /// Trait used by the encoder that users can use to extend the matching facilities with their own algorithm

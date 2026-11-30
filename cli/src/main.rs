@@ -111,6 +111,7 @@ fn compress(input: PathBuf, output: PathBuf, level: u8) -> color_eyre::Result<()
         3 => CompressionLevel::Better,
         4 => CompressionLevel::Best,
         5 => CompressionLevel::Greedy,
+        6 => CompressionLevel::DoubleFast,
         _ => {
             unimplemented!("unsupported compression level: {}", level);
         }

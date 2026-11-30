@@ -5,7 +5,10 @@ use crate::{
     encoding::frame_compressor::CompressState,
     encoding::offset_history::code_offset,
     encoding::{Matcher, Sequence},
-    fse::fse_encoder::{build_table_from_histogram, FSETable},
+    fse::fse_encoder::{
+        build_table_from_histogram, build_table_from_probabilities, description_bits,
+        normalize_histogram, FSETable,
+    },
     huff0::huff0_encoder,
 };
 
@@ -435,6 +438,10 @@ fn fse_bit_cost(table: &FSETable, counts: &[u32; 256], max: usize) -> Option<usi
 }
 
 /// `ZSTD_NCountCost`: the bytes the table description takes, in bits.
+///
+/// Kept for the tests below, which check the distribution-based estimate against a built table -
+/// the estimate replaced the build in `choose_table`, so this is what keeps the two honest.
+#[cfg(test)]
 fn ncount_bits(table: &FSETable) -> usize {
     let mut writer = BitWriter::new();
     table.write_table(&mut writer);
@@ -475,8 +482,14 @@ fn choose_table<'a>(
             // and take the cheapest, which is what `ZSTD_selectEncodingType` does above
             // `ZSTD_lazy`. The units are the reference's: bits, with `ncount_bits`
             // counting the table description and `entropy_cost` assuming an ideal table.
-            let encoded = build_table_from_histogram(stream.counts, max_log, false);
-            let compressed = ncount_bits(&encoded) + entropy_cost(stream.counts, max, nb_seq);
+            // The cost of the encoded option, without building its transitions: the description
+            // bits come from the distribution and the payload from the counts. The table itself is
+            // built at the end, and only if this option wins - on small blocks the predefined or
+            // repeat table usually does, and building a table to measure it and then discarding it
+            // was a third of the encode.
+            let (probs, acc_log) = normalize_histogram(stream.counts, max_log, false);
+            let compressed =
+                description_bits(&probs, acc_log) + entropy_cost(stream.counts, max, nb_seq);
             let basic = cross_entropy_cost(default, default_log, stream.counts, max);
             // `ERROR(GENERIC)` in the reference is a huge number, so an unusable repeat
             // simply loses every comparison; `None` says the same thing.
@@ -493,7 +506,7 @@ fn choose_table<'a>(
                 None if basic <= compressed => return FseTableMode::Predefined(default),
                 _ => {}
             }
-            return FseTableMode::Encoded(encoded);
+            return FseTableMode::Encoded(build_table_from_probabilities(&probs, acc_log));
         }
 
         // `dynamicFse_nbSeq_min` = `((1 << defaultLog) * (10 - strategy)) >> 3`. The
@@ -981,5 +994,46 @@ mod table_choice {
             choose_ll(Some(&previous), Some(&default), 6, &codes, 9, false, 9),
             FseTableMode::Encoded(_)
         ));
+    }
+
+    /// The encoded option's cost is now measured from the distribution instead of from a built
+    /// table, so that a table is built only for the option that wins. The two numbers must be the
+    /// same bits: this pins the estimate against the real description written by
+    /// `FSETable::write_table`, across the shapes the corpus produces - one dominant symbol, a
+    /// flat distribution, and zeros in between.
+    ///
+    /// Without this the estimate could drift from the writer and `choose_table` would start
+    /// preferring a table that costs more than it thought, which shows up as a frame a few bytes
+    /// larger and nothing failing.
+    #[test]
+    fn the_cost_of_an_encoded_table_is_what_the_writer_writes() {
+        let shapes: [&[u8]; 4] = [
+            &[1u8; 64],
+            &(0..64u8).map(|i| i % 2).collect::<Vec<u8>>(),
+            &(0..64u8).map(|i| i % 7).collect::<Vec<u8>>(),
+            &[
+                0u8, 0, 0, 0, 1, 1, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9, 9, 10, 11, 12, 12,
+            ],
+        ];
+        for shape in shapes {
+            for max_log in [5u8, 6, 9] {
+                for counts in [
+                    shape.to_vec(),
+                    shape.iter().cycle().take(600).copied().collect(),
+                ] {
+                    let mut histogram = [0u32; 256];
+                    for symbol in &counts {
+                        histogram[*symbol as usize] += 1;
+                    }
+                    let (probs, acc_log) = super::normalize_histogram(&histogram, max_log, false);
+                    let table = super::build_table_from_probabilities(&probs, acc_log);
+                    assert_eq!(
+                        super::description_bits(&probs, acc_log),
+                        super::ncount_bits(&table),
+                        "estimate and writer disagree for {counts:?} at max_log {max_log}"
+                    );
+                }
+            }
+        }
     }
 }

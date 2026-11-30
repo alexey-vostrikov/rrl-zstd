@@ -30,11 +30,11 @@ fn level_from_name(name: &str) -> CompressionLevel {
     match name {
         "0" => CompressionLevel::Uncompressed,
         other => {
-            let number: u8 = other
+            // Signed, because the reference's axis is: -1..-999 are the fast levels, 0 is the
+            // default and 1..=22 are the table rows. Panics outside that range, which is the point.
+            let number: i32 = other
                 .parse()
                 .unwrap_or_else(|_| panic!("unknown level {}", other));
-            // Panics for 10 and above, which is the point: the reference numbering this harness
-            // is comparing against stops at 9 in this crate.
             CompressionLevel::numeric(number)
         }
     }

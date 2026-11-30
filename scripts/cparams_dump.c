@@ -1,7 +1,7 @@
 /*
- * Dump `ZSTD_getCParams(level, srcSize, 0)` for levels 1..9 over the source sizes the parameter
- * table is transcribed from. The output is `docs/cparams-1.4.8.tsv`, and the test
- * `every_numeric_row_matches_the_reference_dump` reads that file as its oracle.
+ * Dump `ZSTD_getCParams(level, srcSize, 0)` for every level this crate tabulates over the source
+ * sizes the parameter table is transcribed from. The output is `docs/cparams-1.4.8.tsv`, and the
+ * test `every_numeric_row_matches_the_reference_dump` reads that file as its oracle.
  *
  * This is not a test of the reference: it is the reference answering, so that the table in
  * `ruzstd/src/encoding/parameters.rs` can be checked against numbers instead of eyeballed.
@@ -13,6 +13,13 @@
  *
  * The comment header at the top of the committed TSV is added by hand after the redirect;
  * keeping the dump itself free of prose means a diff of the file shows only numbers.
+ *
+ * Levels -10..22. The reference answers differently in three regions, and all three are here:
+ *
+ *   * negative - row 0 of the table (the "base for negative levels" row) with
+ *     `targetLength = -level`, which the fast loop reads as its step;
+ *   * 0        - row 0 unchanged;
+ *   * 1..22    - the level's own row.
  *
  * The sizes cover all four rows of `ZSTD_defaultCParameters` and both sides of every boundary:
  * 1024 and 16384 (<= 16 KB), 100000 and 131072 (<= 128 KB), 200000 and 262144 (<= 256 KB, the
@@ -45,7 +52,7 @@ int main(void)
                                   200000ULL, 262144ULL, 300000ULL, 8600000ULL, 20600000ULL};
     printf("size\tlevel\tW\tC\tH\tS\tL\tTL\tstrategy\n");
     for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
-        for (int level = 1; level <= 9; level++) {
+        for (int level = -10; level <= 22; level++) {
             ZSTD_compressionParameters p = ZSTD_getCParams(level, sizes[i], 0);
             printf("%llu\t%d\t%u\t%u\t%u\t%u\t%u\t%u\t%s\n",
                    sizes[i], level, p.windowLog, p.chainLog, p.hashLog,

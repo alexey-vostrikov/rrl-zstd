@@ -464,7 +464,7 @@ pub fn uncovered_note() -> String {
 }
 
 /// A level's default row, resolved for the source size - the seed a table starts from.
-pub fn seed_params(level: u8, src_size: u64) -> Params {
+pub fn seed_params(level: i32, src_size: u64) -> Params {
     let numeric = CompressionLevel::numeric(level);
     let parameters = CompressionParameters::for_size(numeric, Some(src_size));
     let mut params = Params::new();
@@ -498,6 +498,9 @@ fn strategy_number(strategy: ruzstd::encoding::Strategy) -> u32 {
         ruzstd::encoding::Strategy::Lazy { depth: 1 } => 4,
         ruzstd::encoding::Strategy::Lazy { .. } => 5,
         ruzstd::encoding::Strategy::BtLazy2 => 6,
+        ruzstd::encoding::Strategy::BtOpt => 7,
+        ruzstd::encoding::Strategy::BtUltra => 8,
+        ruzstd::encoding::Strategy::BtUltra2 => 9,
         ruzstd::encoding::Strategy::None => 0,
     }
 }

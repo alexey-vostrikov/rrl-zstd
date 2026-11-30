@@ -58,18 +58,25 @@ pub fn compress_to_vec<R: Read>(source: R, level: CompressionLevel) -> Vec<u8> {
 /// entry that would make sense there, and rounding such a number to a nearby level is exactly
 /// the silent fallback that makes a comparison report two other levels as a match.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct NumericLevel(u8);
+pub struct NumericLevel(i32);
 
 impl NumericLevel {
-    /// Lowest level `ZSTD_defaultCParameters` tabulates.
-    pub const MIN: u8 = 1;
-    /// Highest level this crate implements. Level 10 and above are `btlazy2`/`btopt`/`btultra2`
-    /// in the reference; its `btlazy2` row is served here (see
-    /// [`super::parameters::Strategy::BtLazy2`]), the optimal parsers above it are not.
-    pub const MAX: u8 = 9;
+    /// Lowest level the reference accepts: `ZSTD_minCLevel()`, which is `-ZSTD_TARGETLENGTH_MAX`
+    /// and therefore -999.
+    pub const MIN: i32 = -999;
+    /// Highest level `ZSTD_defaultCParameters` tabulates: `ZSTD_MAX_CLEVEL`, 22.
+    ///
+    /// Every level in `MIN..=MAX` resolves to a row and to a set of parameters. Some rows name the
+    /// optimal parsers, which this crate does not implement - *which* levels those are depends on
+    /// the source size, because the four rows disagree: at or below 16 KiB level 11 is already
+    /// `btopt`, while at 8.6 MB levels 10 to 15 are `lazy2`/`btlazy2`. So "is this level
+    /// runnable" is a question about the resolved parameters, not about the number; ask
+    /// [`super::parameters::Strategy::is_implemented`] on them, and expect the matcher to refuse
+    /// the rest by name.
+    pub const MAX: i32 = 22;
 
-    /// The level, or `None` when it is outside 1..=9.
-    pub const fn new(level: u8) -> Option<Self> {
+    /// The level, or `None` when it is outside -999..=22.
+    pub const fn new(level: i32) -> Option<Self> {
         if level >= Self::MIN && level <= Self::MAX {
             Some(Self(level))
         } else {
@@ -77,8 +84,8 @@ impl NumericLevel {
         }
     }
 
-    /// The number, 1 to 9.
-    pub const fn get(self) -> u8 {
+    /// The number, -999 to 22.
+    pub const fn get(self) -> i32 {
         self.0
     }
 }
@@ -86,18 +93,24 @@ impl NumericLevel {
 /// The number a [`NumericLevel`] refused. Returned by `TryFrom<u8>` so a caller that validates
 /// its own input can report the offending value instead of catching a panic.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct InvalidCompressionLevel(pub u8);
+pub struct InvalidCompressionLevel(pub i32);
 
 impl core::fmt::Display for InvalidCompressionLevel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "compression level {} is outside 1..=9", self.0)
+        write!(
+            f,
+            "compression level {} is outside {}..={}",
+            self.0,
+            NumericLevel::MIN,
+            NumericLevel::MAX
+        )
     }
 }
 
-impl TryFrom<u8> for NumericLevel {
+impl TryFrom<i32> for NumericLevel {
     type Error = InvalidCompressionLevel;
 
-    fn try_from(level: u8) -> Result<Self, Self::Error> {
+    fn try_from(level: i32) -> Result<Self, Self::Error> {
         Self::new(level).ok_or(InvalidCompressionLevel(level))
     }
 }
@@ -159,18 +172,23 @@ pub enum CompressionLevel {
     /// or below 16 KiB but `dfast` in the other two; level 5 is `lazy` only at or below 16 KiB.
     /// `min_match` and the window follow the same row.
     ///
-    /// Construct it through [`CompressionLevel::numeric`], which panics outside 1..=9, or
+    /// Construct it through [`CompressionLevel::numeric`], which panics outside -999..=22, or
     /// `NumericLevel::try_from`, which reports the refused number.
     Numeric(NumericLevel),
 }
 
 impl CompressionLevel {
-    /// The reference's level `level`, panicking when it is outside 1..=9.
+    /// The reference's level `level`, panicking when it is outside -999..=22.
     ///
     /// A panic, not a fallback to a nearby level or to the default. A caller that asks for
-    /// level 0 or level 10 has made a mistake, and quietly compressing at some other level
-    /// would make a parity table read as "our level N" when it measured a different row.
-    pub fn numeric(level: u8) -> Self {
+    /// level 23 has made a mistake, and quietly compressing at some other level would make a
+    /// parity table read as "our level N" when it measured a different row.
+    ///
+    /// Every level in the range resolves: negative ones to row 0 with the fast loop's step set
+    /// from `-level`, and 0 to 22 to their own rows. Levels 16..=22 name the optimal parsers, so
+    /// their parameters are exact but *running* them panics in the matcher - see
+    /// [`super::parameters::Strategy::is_implemented`].
+    pub fn numeric(level: i32) -> Self {
         match NumericLevel::new(level) {
             Some(level) => CompressionLevel::Numeric(level),
             None => panic!("{}", InvalidCompressionLevel(level)),
@@ -184,7 +202,7 @@ impl CompressionLevel {
     /// return for them.
     pub fn number(self) -> Option<u8> {
         match self {
-            CompressionLevel::Numeric(level) => Some(level.get()),
+            CompressionLevel::Numeric(level) => u8::try_from(level.get()).ok(),
             _ => None,
         }
     }

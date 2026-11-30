@@ -54,6 +54,9 @@ fn strategy_number(strategy: &ruzstd::encoding::Strategy) -> u32 {
         ruzstd::encoding::Strategy::Lazy { depth: 1 } => 4,
         ruzstd::encoding::Strategy::Lazy { .. } => 5,
         ruzstd::encoding::Strategy::BtLazy2 => 6,
+        ruzstd::encoding::Strategy::BtOpt => 7,
+        ruzstd::encoding::Strategy::BtUltra => 8,
+        ruzstd::encoding::Strategy::BtUltra2 => 9,
     }
 }
 

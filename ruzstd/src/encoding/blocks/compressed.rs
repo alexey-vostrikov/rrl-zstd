@@ -89,8 +89,14 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             crate::encoding::parameters::Strategy::Greedy => (false, 7),
             crate::encoding::parameters::Strategy::Lazy { .. } => (true, 9),
             // `ZSTD_btlazy2` sits above `ZSTD_lazy` in the reference's strategy ordering, so it
-            // takes the same cost comparison `lazy`/`lazy2` do.
-            crate::encoding::parameters::Strategy::BtLazy2 => (true, 9),
+            // takes the same cost comparison `lazy`/`lazy2` do. The three optimal parsers are
+            // above *it*, and are listed for the same reason: this branch is never reached for
+            // them - the matcher refuses an unimplemented strategy before a block is encoded - but
+            // a match that fell through to the wrong table mode would be a silent difference.
+            crate::encoding::parameters::Strategy::BtLazy2
+            | crate::encoding::parameters::Strategy::BtOpt
+            | crate::encoding::parameters::Strategy::BtUltra
+            | crate::encoding::parameters::Strategy::BtUltra2 => (true, 9),
             crate::encoding::parameters::Strategy::None => (false, 9),
         };
         let ll_mode = choose_table(

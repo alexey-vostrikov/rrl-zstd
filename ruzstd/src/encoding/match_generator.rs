@@ -79,6 +79,20 @@ const FAST_HASH_READ: usize = 8;
 /// since each iteration probes two adjacent ones.
 const FAST_STEP_SHIFT: usize = 13;
 
+/// The reference's fast-loop step from `targetLength`: `targetLength + !(targetLength) + 1`.
+///
+/// A zero target length steps by two bytes, which is what every level row above 0 carries. The
+/// negative levels are the interesting case: `ZSTD_getCParams_internal` gives them row 0 and
+/// `targetLength = -level`, so `--fast=5` scans every sixth byte where level 0 scans every second.
+/// That is the whole mechanism of the negative levels, and the reason their frames are bigger and
+/// faster rather than merely different.
+const fn fast_step_size(target_length: Option<u32>) -> usize {
+    match target_length {
+        Some(0) | None => 2,
+        Some(length) => length as usize + 1,
+    }
+}
+
 /// The reference's `kSearchStrength`, `8`: the dfast search step is
 /// `((ip - anchor) >> DFAST_STEP_SHIFT) + 1`.
 ///
@@ -217,6 +231,22 @@ impl FastWindow {
     /// A window whose table is `1 << hlog` entries, with `mls` either fixed by the parameter row
     /// (`fixed_mls`) or re-derived from the first block's size.
     fn with_hash_log(window_size: usize, mls: usize, hlog: u32, fixed_mls: bool) -> Self {
+        Self::with_hash_log_and_step(window_size, mls, hlog, fixed_mls, 2)
+    }
+
+    /// The same window with the fast loop's step given explicitly.
+    ///
+    /// `stepSize = targetLength + !(targetLength) + 1` in `zstd_fast.c`, so a row with
+    /// `targetLength` 0 steps by two bytes and a row with `targetLength` 5 steps by six. That is
+    /// the only place `targetLength` is read in the whole reference, and it is what negative levels
+    /// are: row 0 with `targetLength = -level`, i.e. a sparser scan of the same window.
+    fn with_hash_log_and_step(
+        window_size: usize,
+        mls: usize,
+        hlog: u32,
+        fixed_mls: bool,
+        step_size: usize,
+    ) -> Self {
         Self {
             buf: Vec::with_capacity(window_size + SLICE_SIZE),
             dropped: 0,
@@ -224,9 +254,7 @@ impl FastWindow {
             hlog,
             mls,
             min_emit: mls,
-            // `stepSize = targetLength + !(targetLength) + 1`, and every row this crate reaches
-            // keeps `targetLength` at 0 on the fast path, so the step starts at two bytes.
-            step_size: 2,
+            step_size,
             window: window_size,
             sized: false,
             fixed_mls,
@@ -756,6 +784,18 @@ impl MatchGeneratorDriver {
     /// `reset` is a thin wrapper over this, so the level path and the explicit path cannot drift
     /// apart. This is the entry point a parameter search uses: it has no level to name.
     pub(crate) fn reset_with(&mut self, parameters: &CompressionParameters) {
+        // Fail before touching any state: a strategy this crate cannot run is a configuration
+        // error, and the whole point of naming `btopt`, `btultra` and `btultra2` in `Strategy` is
+        // that a level built from them says so instead of quietly running a weaker search under
+        // the same number.
+        assert!(
+            parameters.strategy.is_implemented(),
+            "compression strategy {:?} is not implemented: this crate has fast, dfast, greedy, \
+             lazy, lazy2 and btlazy2. Levels 16..=22 of ZSTD_defaultCParameters are built from the \
+             optimal parsers (btopt, btultra, btultra2), so those levels translate exactly and \
+             cannot be run; level 15 (btlazy2) is the deepest one that works",
+            parameters.strategy
+        );
         let vec_pool = &mut self.vec_pool;
         let suffix_pool = &mut self.suffix_pool;
         self.match_generator.lazy_depth = parameters.strategy.lazy_depth();
@@ -780,7 +820,13 @@ impl MatchGeneratorDriver {
             // reference's language, so its `min_match` is the key length for the whole frame
             // (`fixed_mls`); the named level keeps the window's own block-size heuristic.
             Some(match parameters.hash_log {
-                Some(hash_log) => FastWindow::with_hash_log(window, min_match, hash_log, true),
+                Some(hash_log) => FastWindow::with_hash_log_and_step(
+                    window,
+                    min_match,
+                    hash_log,
+                    true,
+                    fast_step_size(parameters.target_length),
+                ),
                 None => FastWindow::new(window, min_match),
             })
         } else {
@@ -3826,7 +3872,9 @@ mod fast_strategy {
 
         for level in [5u8, 7] {
             let mut driver = MatchGeneratorDriver::new(BLOCK, 4);
-            driver.reset(CompressionLevel::Numeric(NumericLevel::new(level).unwrap()));
+            driver.reset(CompressionLevel::Numeric(
+                NumericLevel::new(i32::from(level)).unwrap(),
+            ));
             let mut covered_total = 0usize;
             for (block_no, chunk) in data.chunks(BLOCK).enumerate() {
                 let mut out: alloc::vec::Vec<(usize, usize, usize)> = alloc::vec::Vec::new();

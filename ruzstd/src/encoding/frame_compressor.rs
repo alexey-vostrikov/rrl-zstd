@@ -588,15 +588,62 @@ mod tests {
     /// reach the loops; this is the end-to-end check that the loops actually run. 16 385 bytes is
     /// one past the 16 KiB boundary on purpose: the rows on either side ask for different
     /// strategies, and an off-by-one there is exactly what a size-keyed table breaks on.
+    /// Levels 16 to 22 are the optimal parsers; the matcher must refuse them by name rather than
+    /// run a weaker search under the same level number.
+    #[test]
+    fn levels_with_an_unimplemented_parser_are_refused() {
+        let data: Vec<u8> = (0..4096usize).map(|i| (i % 251) as u8).collect();
+        for level in [16i32, 18, 22] {
+            let result = std::panic::catch_unwind(|| {
+                let mut output: Vec<u8> = Vec::new();
+                let mut compressor = FrameCompressor::with_source_size(
+                    super::CompressionLevel::numeric(level),
+                    data.len() as u64,
+                );
+                compressor.set_source(data.as_slice());
+                compressor.set_drain(&mut output);
+                compressor.compress();
+            });
+            let panic = result.expect_err("level {level} must not compress");
+            let message = panic
+                .downcast_ref::<alloc::string::String>()
+                .cloned()
+                .or_else(|| {
+                    panic
+                        .downcast_ref::<&str>()
+                        .map(alloc::string::ToString::to_string)
+                })
+                .unwrap_or_default();
+            assert!(
+                message.contains("not implemented") && message.contains("bt"),
+                "level {} panicked with '{}', which does not name the missing parser",
+                level,
+                message
+            );
+        }
+    }
+
     #[test]
     fn every_numeric_level_compresses_and_round_trips() {
         // Repeats short and long, so fast, dfast, greedy and lazy all find something.
         let data: Vec<u8> = (0..200_000usize)
             .map(|i| ((i % 251) as u8).wrapping_add(((i / 1000) % 7) as u8))
             .collect();
-        for level in 1..=9u8 {
+        // Every runnable level on the reference's whole axis: the negative ones (row 0 with a
+        // widening fast step), 0, and 1..=15. Levels 16..=22 name the optimal parsers and are
+        // refused by name in `levels_with_an_unimplemented_parser_are_refused`.
+        for level in -10..=22i32 {
             for size in [1000usize, 16_385, 200_000] {
                 let source = &data[..size];
+                let parameters = crate::encoding::CompressionParameters::for_size(
+                    super::CompressionLevel::numeric(level),
+                    Some(source.len() as u64),
+                );
+                if !parameters.strategy.is_implemented() {
+                    // Which levels need the optimal parser depends on the source size, so the skip
+                    // is decided on the resolved strategy rather than on the number.
+                    continue;
+                }
                 let mut output: Vec<u8> = Vec::new();
                 let mut compressor = FrameCompressor::with_source_size(
                     super::CompressionLevel::numeric(level),
@@ -610,8 +657,11 @@ mod tests {
                 let mut decoded = Vec::with_capacity(source.len());
                 decoder.decode_all_to_vec(&output, &mut decoded).unwrap();
                 assert_eq!(source, decoded.as_slice(), "level {level}, {size} bytes");
+                // A very sparse step can lose on a small, incompressible slice: `--fast=10` on a
+                // kilobyte of noise is bigger than its input in the reference too. Only levels at
+                // or above 0 are held to "smaller than the source".
                 assert!(
-                    output.len() < source.len(),
+                    level < 0 || output.len() < source.len(),
                     "level {}, {} bytes: the frame must be smaller than the source",
                     level,
                     size

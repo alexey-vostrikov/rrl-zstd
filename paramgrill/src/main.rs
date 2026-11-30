@@ -462,7 +462,7 @@ fn run_job(job: &Job, options: &Options) -> Result<RunResult, String> {
     let (parameters, level) = match options.mode() {
         Mode::Custom(params) => (params_map::translate(params)?.parameters, None),
         Mode::Level(number) => {
-            let numeric = CompressionLevel::numeric(*number);
+            let numeric = CompressionLevel::numeric(i32::from(*number));
             (
                 CompressionParameters::for_size(numeric, Some(raw_len)),
                 Some(*number),
@@ -561,7 +561,7 @@ fn generate_table(options: &Options) {
 
     let constraints = table::constraints(level1_speed);
     let seeds: Vec<Params> = (1..=table::LEVELS)
-        .map(|level| table::seed_params(level, raw_len))
+        .map(|level| table::seed_params(i32::from(level), raw_len))
         .collect();
     let builder = table::Builder::new(
         table::LEVELS,
@@ -657,7 +657,7 @@ fn optimise_job(job: &Job, options: &Options, mut constraint: Constraint) {
 
     // Level mode: the level's own numbers are the thing to beat, not a wall to satisfy.
     let level_target = constraint.level.map(|level| {
-        let numeric = CompressionLevel::numeric(level);
+        let numeric = CompressionLevel::numeric(i32::from(level));
         let parameters = CompressionParameters::for_size(numeric, Some(raw_len));
         match bench::measure(job, parameters, None) {
             Ok((measured, _)) => measured,
@@ -869,7 +869,7 @@ impl Totals {
 /// descriptor compress 7 % worse than the reference. A row printed from `from_level` alone would
 /// describe a large source no matter what was compressed.
 fn level_params(number: u8, src_size: u64) -> Params {
-    let level = CompressionLevel::numeric(number);
+    let level = CompressionLevel::numeric(i32::from(number));
     let parameters = CompressionParameters::for_size(level, Some(src_size));
     let mut params = Params::new();
     // The window is reported as the log the frame advertises, which is what a reader comparing
@@ -903,6 +903,9 @@ fn strategy_number(strategy: ruzstd::encoding::Strategy) -> u32 {
         ruzstd::encoding::Strategy::Lazy { depth: 1 } => 4,
         ruzstd::encoding::Strategy::Lazy { .. } => 5,
         ruzstd::encoding::Strategy::BtLazy2 => 6,
+        ruzstd::encoding::Strategy::BtOpt => 7,
+        ruzstd::encoding::Strategy::BtUltra => 8,
+        ruzstd::encoding::Strategy::BtUltra2 => 9,
         ruzstd::encoding::Strategy::None => 0,
     }
 }

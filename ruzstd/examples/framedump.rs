@@ -27,14 +27,12 @@ fn main() {
         std::process::exit(2);
     }
     let outdir = &args[0];
-    let number: u8 = args[1]
+    let number: i32 = args[1]
         .parse()
         .unwrap_or_else(|_| panic!("level must be a number, got {}", args[1]));
-    let level = if number == 0 {
-        CompressionLevel::Uncompressed
-    } else {
-        CompressionLevel::numeric(number)
-    };
+    // Level 0 is the reference's "default", not its "no compression": `numeric(0)` resolves to
+    // level 3's row. `Uncompressed` has no number and is asked for by name elsewhere.
+    let level = CompressionLevel::numeric(number);
     fs::create_dir_all(outdir).unwrap_or_else(|e| panic!("cannot create {}: {e}", outdir));
 
     for path in &args[2..] {

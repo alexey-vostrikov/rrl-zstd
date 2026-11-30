@@ -39,6 +39,25 @@ On the compression side:
 - [x] Checksums
 - [ ] Dictionaries
 
+## Command line
+
+With the `cli` feature, which is not in the default set, the crate builds a binary named `zstd`
+that takes the reference's arguments, so a script written for the C tool runs unchanged:
+
+```sh
+cargo build --release -p ruzstd --features cli
+target/release/zstd -19 -o data.zst data
+target/release/zstd -d data.zst
+target/release/zstd --fast=3 < data > data.zst
+```
+
+Every key `zstd -H` documents is either honoured, accepted with a note saying it changes nothing
+here, or refused with the effect it would have had - `--long`, `-B#`, `--no-check` and dictionaries
+change the frame, so they are refused rather than quietly ignored. Levels 16..=22 are refused too:
+they name the optimal parsers, and level 9 (or up to 15 above 256 KiB) is the deepest that runs.
+`cargo test --features cli -p ruzstd --test cli` runs the checks ported from the reference's
+`tests/playTests.sh`.
+
 ## Dictionary Generation
 When the `dict_builder` feature is enabled, the `dictionary` module
 provides the ability to create new dictionaries. 

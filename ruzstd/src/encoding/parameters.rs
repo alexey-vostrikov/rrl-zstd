@@ -45,6 +45,18 @@ pub enum Strategy {
     /// match behind a bucket collision; unlike [`Strategy::Lazy`] it never pays for a second
     /// probe.
     Greedy,
+    /// The reference's `ZSTD_dfast`, ported from `ZSTD_compressBlock_doubleFast_generic`.
+    ///
+    /// Two hash tables instead of one: a long one keyed on eight bytes (`hashLog` bits) and a short
+    /// one keyed on `minMatch` bytes (`chainLog` bits). A candidate from the long table is tried
+    /// first; when only the short table hits, the long table is probed one byte further on before
+    /// the short candidate is accepted. Every probed position is written into both tables, and
+    /// unlike [`Strategy::Fast`] the loop has no growing step term from `targetLength` - in 1.4.8
+    /// `targetLength` is not read by `zstd_double_fast.c` at all.
+    ///
+    /// It keeps a flat window and its own tables, like [`Strategy::Fast`], so it is not a depth of
+    /// the suffix-store search: `lazy_depth` is 0 and `chain_depth` is 0 for it.
+    DFast,
     /// No matching at all: literals are emitted as they are.
     ///
     /// [`CompressionLevel::Uncompressed`] is the only user. Note that it is *not* [`Strategy::Fast`]
@@ -60,7 +72,7 @@ impl Strategy {
     pub const fn lazy_depth(self) -> u8 {
         match self {
             Strategy::Lazy { depth } => depth,
-            Strategy::Greedy | Strategy::Fast | Strategy::None => 0,
+            Strategy::Greedy | Strategy::Fast | Strategy::DFast | Strategy::None => 0,
         }
     }
 
@@ -75,6 +87,14 @@ impl Strategy {
     /// Whether this strategy keeps a [`super::match_generator::FastWindow`].
     pub const fn uses_fast_window(self) -> bool {
         matches!(self, Strategy::Fast)
+    }
+
+    /// Whether this strategy keeps a [`super::match_generator::DFastWindow`].
+    ///
+    /// Separate from [`Self::uses_fast_window`] because the two windows are different state - one
+    /// table against two - and a single flag would let the wrong loop read the wrong tables.
+    pub const fn uses_dfast_window(self) -> bool {
+        matches!(self, Strategy::DFast)
     }
 }
 
@@ -206,6 +226,13 @@ impl CompressionParameters {
             (CompressionLevel::Greedy, _) => 4,
             (CompressionLevel::Better | CompressionLevel::Best, SizeBand::Large) => 5,
             (CompressionLevel::Better | CompressionLevel::Best, _) => 4,
+            // The reference's dfast rows drop `minMatch` to 4 below 256 KiB. That is not taken
+            // here: this crate's floor is 5 (`match_generator::MIN_MATCH_LEN`, asserted by
+            // `no_level_asks_for_a_match_shorter_than_the_format_allows`), and dfast uses the
+            // number as its short-table key length, so a 4 would change which bytes that table
+            // hashes as well as the shortest sequence written. The large-source value is kept for
+            // every band and the divergence is written down rather than hidden.
+            (CompressionLevel::DoubleFast, _) => base.min_match,
             (CompressionLevel::Uncompressed, _) => base.min_match,
         };
 
@@ -224,6 +251,7 @@ impl CompressionParameters {
             (CompressionLevel::Fastest, true) => 4, // windowLog 19
             (
                 CompressionLevel::Default
+                | CompressionLevel::DoubleFast
                 | CompressionLevel::Greedy
                 | CompressionLevel::Better
                 | CompressionLevel::Best,
@@ -293,6 +321,27 @@ impl CompressionParameters {
             CompressionLevel::Better | CompressionLevel::Best => {
                 (5, 24, Strategy::Lazy { depth: 2 })
             }
+            // The reference's `ZSTD_dfast`, which in zstd 1.4.8 is the strategy of levels 3 and 4
+            // (`ZSTD_defaultCParameters`, row "any srcSize > 256 KB": `{21, 16, 17, 1, 5, 0,
+            // ZSTD_dfast}` for level 3 and `{21, 18, 18, 1, 5, 0, ZSTD_dfast}` for level 4). Levels
+            // 1 and 2 of that table are `ZSTD_fast`, not `dfast` - the two read the same, one hash
+            // table, and our own `Fast` is the port of level 1. The dfast row is transcribed from
+            // `ZSTD_getCParams(3, 8_600_000, 0)` and `(3, 20_600_000, 0)`, which return the same
+            // numbers because both sources fall in the same band:
+            //
+            // ```text
+            // size 8.6 MB / 20.6 MB, level 3 (dfast), from ZSTD_getCParams in the 1.4.8 tree:
+            //   windowLog 21  hashLog 17  chainLog 16  searchLog 1  minMatch 5  targetLength 0
+            // ```
+            //
+            // `hashLog` sizes the *long* (eight-byte) table and `chainLog` the *short*
+            // (`minMatch`-byte) one - in `zstd_double_fast.c` `hashLong` is `ms->hashTable` with
+            // `hBitsL = hashLog` and `hashSmall` is `ms->chainTable` with `hBitsS = chainLog`. The
+            // two are not symmetric (17 against 16) and are not derived from one another.
+            // `searchLog` 1 is inert here: nothing in `ZSTD_compressBlock_doubleFast_generic` walks
+            // a chain or counts attempts. `targetLength` 0 likewise: the function does not read it,
+            // it hashes `minMatch` bytes and searches with a fixed `(distance >> kSearchStrength)`.
+            CompressionLevel::DoubleFast => (5, 0, Strategy::DFast),
             // Level 0 emits literals and never searches.
             CompressionLevel::Uncompressed => {
                 (super::match_generator::MIN_MATCH_LEN, 0, Strategy::None)
@@ -374,6 +423,7 @@ mod tests {
             CompressionLevel::Fastest,
             CompressionLevel::Default,
             CompressionLevel::Greedy,
+            CompressionLevel::DoubleFast,
             CompressionLevel::Better,
             CompressionLevel::Best,
         ] {
@@ -518,6 +568,7 @@ mod tests {
             CompressionLevel::Fastest,
             CompressionLevel::Default,
             CompressionLevel::Greedy,
+            CompressionLevel::DoubleFast,
             CompressionLevel::Better,
             CompressionLevel::Best,
         ] {
@@ -545,6 +596,7 @@ mod tests {
             CompressionLevel::Fastest,
             CompressionLevel::Default,
             CompressionLevel::Greedy,
+            CompressionLevel::DoubleFast,
             CompressionLevel::Better,
             CompressionLevel::Best,
         ] {

@@ -297,6 +297,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 // `Matcher::reset`.
                 CompressionLevel::Fastest
                 | CompressionLevel::Default
+                | CompressionLevel::DoubleFast
                 | CompressionLevel::Greedy
                 | CompressionLevel::Better
                 | CompressionLevel::Best => {

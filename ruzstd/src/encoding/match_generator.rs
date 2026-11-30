@@ -85,6 +85,12 @@ pub mod counters {
     pub static SUFFIX_INSERTS: AtomicU64 = AtomicU64::new(0);
     /// Positions the fast loop skipped over by its growing step, i.e. never examined.
     pub static SKIPPED: AtomicU64 = AtomicU64::new(0);
+    /// Calls into the cross-entry match count.
+    pub static BACK_SCANS: AtomicU64 = AtomicU64::new(0);
+    /// Window entries examined while locating the entry a scan starts in.
+    pub static BACK_LOCATE_STEPS: AtomicU64 = AtomicU64::new(0);
+    /// Bytes actually counted by those calls, i.e. the answer, summed.
+    pub static BACK_SCAN_BYTES: AtomicU64 = AtomicU64::new(0);
 
     /// A reading of all four, in the order they are declared.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -93,6 +99,9 @@ pub mod counters {
         pub probes: u64,
         pub suffix_inserts: u64,
         pub skipped: u64,
+        pub back_scans: u64,
+        pub back_locate_steps: u64,
+        pub back_scan_bytes: u64,
     }
 
     pub fn snapshot() -> Snapshot {
@@ -101,6 +110,9 @@ pub mod counters {
             probes: PROBES.load(Ordering::Relaxed),
             suffix_inserts: SUFFIX_INSERTS.load(Ordering::Relaxed),
             skipped: SKIPPED.load(Ordering::Relaxed),
+            back_scans: BACK_SCANS.load(Ordering::Relaxed),
+            back_locate_steps: BACK_LOCATE_STEPS.load(Ordering::Relaxed),
+            back_scan_bytes: BACK_SCAN_BYTES.load(Ordering::Relaxed),
         }
     }
 
@@ -109,6 +121,27 @@ pub mod counters {
         PROBES.store(0, Ordering::Relaxed);
         SUFFIX_INSERTS.store(0, Ordering::Relaxed);
         SKIPPED.store(0, Ordering::Relaxed);
+        BACK_SCANS.store(0, Ordering::Relaxed);
+        BACK_LOCATE_STEPS.store(0, Ordering::Relaxed);
+        BACK_SCAN_BYTES.store(0, Ordering::Relaxed);
+    }
+
+    /// One call into the cross-entry match count.
+    #[inline(always)]
+    pub fn back_scan() {
+        BACK_SCANS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One window entry examined while locating where a scan starts.
+    #[inline(always)]
+    pub fn back_locate_step() {
+        BACK_LOCATE_STEPS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Bytes one scan actually counted.
+    #[inline(always)]
+    pub fn back_scan_bytes(n: usize) {
+        BACK_SCAN_BYTES.fetch_add(n as u64, Ordering::Relaxed);
     }
 
     /// One turn of the loop.
@@ -148,6 +181,9 @@ pub mod counters {
         pub probes: u64,
         pub suffix_inserts: u64,
         pub skipped: u64,
+        pub back_scans: u64,
+        pub back_locate_steps: u64,
+        pub back_scan_bytes: u64,
     }
 
     pub fn snapshot() -> Snapshot {
@@ -155,6 +191,15 @@ pub mod counters {
     }
 
     pub fn reset() {}
+
+    #[inline(always)]
+    pub fn back_scan() {}
+
+    #[inline(always)]
+    pub fn back_locate_step() {}
+
+    #[inline(always)]
+    pub fn back_scan_bytes(_n: usize) {}
 
     #[inline(always)]
     pub fn iteration() {}
@@ -2066,6 +2111,7 @@ impl MatchGenerator {
     /// The result is bounded by the end of the current entry only: a repeat may
     /// be longer than its offset, the decoder reproduces the tail byte by byte.
     fn count_match_back_at(&self, pos: usize, offset: usize) -> usize {
+        counters::back_scan();
         if offset == 0 {
             return 0;
         }
@@ -2094,14 +2140,40 @@ impl MatchGenerator {
                     return 0;
                 }
             } else {
-                // The source starts in an older entry: follow the entries byte by
-                // byte, as the boundary logic below does.
-                for (i, &target) in cursor[..pre].iter().enumerate() {
-                    let Some(source) = self.source_byte_at(pos, offset - i) else {
+                // The source starts in an older entry. Locate it once and compare a slice, the
+                // way the whole count below does, rather than resolving each byte separately:
+                // `source_byte_at` walks the window, so per-byte resolution paid that walk up to
+                // `pre` times for one answer.
+                //
+                // Only when the pre-check range straddles an entry boundary does it fall back to
+                // per-byte resolution, and that cannot change an answer: the bytes compared are
+                // the same either way.
+                let located = self
+                    .window
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(idx, entry)| {
+                        let index = (entry.base_offset + pos) as isize - offset as isize;
+                        (index >= 0 && (index as usize) < entry.data.len())
+                            .then_some((idx, index as usize))
+                    });
+                let Some((entry_idx, index)) = located else {
+                    return 0;
+                };
+                let entry = &self.window[entry_idx];
+                if index + pre <= entry.data.len() {
+                    if !Self::short_eq(&cursor[..pre], &entry.data[index..index + pre]) {
                         return 0;
-                    };
-                    if target != source {
-                        return 0;
+                    }
+                } else {
+                    for (i, &target) in cursor[..pre].iter().enumerate() {
+                        let Some(source) = self.source_byte_at(pos, offset - i) else {
+                            return 0;
+                        };
+                        if target != source {
+                            return 0;
+                        }
                     }
                 }
             }
@@ -2110,12 +2182,20 @@ impl MatchGenerator {
         // The window entries are contiguous: an entry holding data at distance
         // `base_offset + pos` from the cursor. Find the one that starts at
         // the byte we are interested in.
+        //
+        // A partition point over `base_offset` looked like the obvious win here - the entries are
+        // ordered, and the scan examined 7.8 of them per call on `data.xml` at level 7. It measured
+        // worse: 142.7 G instructions in this function against 121.8 G, and 205.9 G for the run
+        // against 184.9 G. With sixteen entries the binary search's branches cost more than the
+        // linear scan it replaces, which is also why the reference does not search here at all -
+        // it compares against a contiguous buffer. The scan stays (see docs/match-count.md).
         let start = self
             .window
             .iter()
             .enumerate()
             .rev()
             .find_map(|(idx, entry)| {
+                counters::back_locate_step();
                 let index = (entry.base_offset + pos) as isize - offset as isize;
                 (index >= 0 && (index as usize) < entry.data.len()).then_some((idx, index as usize))
             });
@@ -2138,6 +2218,7 @@ impl MatchGenerator {
             entry_idx += 1;
             index = 0;
         }
+        counters::back_scan_bytes(matched);
         matched
     }
 

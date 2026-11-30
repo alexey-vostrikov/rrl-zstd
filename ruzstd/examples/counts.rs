@@ -34,7 +34,7 @@ fn main() {
     }
 
     println!(
-        "level\tfile\traw\tsize\titerations\tprobes\tsuffix_inserts\tskipped\titerations_per_byte"
+        "level\tfile\traw\tsize\titerations\tprobes\tsuffix_inserts\tskipped\tback_scans\tback_locate_steps\tback_scan_bytes\tlookups_per_scan"
     );
     for path in &args[1..] {
         let raw = match fs::read(path) {
@@ -53,7 +53,7 @@ fn main() {
         compressor.compress();
         let snapshot = counters::snapshot();
         println!(
-            "{level}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}",
+            "{level}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}",
             path,
             raw.len(),
             out.len(),
@@ -61,7 +61,10 @@ fn main() {
             snapshot.probes,
             snapshot.suffix_inserts,
             snapshot.skipped,
-            snapshot.iterations as f64 / raw.len().max(1) as f64
+            snapshot.back_scans,
+            snapshot.back_locate_steps,
+            snapshot.back_scan_bytes,
+            snapshot.back_locate_steps as f64 / snapshot.back_scans.max(1) as f64
         );
     }
 }

@@ -22,7 +22,8 @@ set -uo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 DIR=${1:?usage: entropy-matrix.sh <dir> [ours|c|all]}
 WHICH=${2:-all}
-IMAGE=${IMAGE:-rrl-zstd-toolchain:1.99.3}
+. "$REPO/scripts/image.sh"
+ensure_image
 ZSTD_BENCH=${ZSTD_BENCH:-$HOME/.hermes/cache/scratch/zstd-src/programs/zstd}
 
 mapfile -t FILES < <(find "$DIR" -maxdepth 1 -type f \( -name '*.xml' -o -name '*.jsonl' -o -name '*.txt' -o -name '*.bin' -o -name '*.pdf' -o -name '*.jpg' -o -name '*.bmp' -o -name '*.doc' \) -printf '%f\n' | sort)

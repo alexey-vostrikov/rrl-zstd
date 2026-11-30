@@ -3,7 +3,8 @@
 # and the four counts must sum to the file's site count.
 set -uo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-IMAGE=rrl-zstd-toolchain:1.99.3
+. "$REPO/scripts/image.sh"
+ensure_image
 K=${K:-4}
 FILE=${1:?usage: check-split.sh <file>}
 run() { docker run --rm -v "$REPO:/w" -v rrl-cargo-bullseye:/cargo -w /w -u 1000:1000 \

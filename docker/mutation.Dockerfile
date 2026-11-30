@@ -1,6 +1,7 @@
 # Mutation measurement for the ruzstd crate.
 #
-# A separate image, and not a layer over `rrl-zstd-toolchain`, because of the Python version:
+# A separate image, and not a layer over `rust:1.99.1-bullseye` (the toolchain image,
+# `docker/toolchain.Dockerfile`), because of the Python version:
 # the `mutator` runner needs Python >= 3.11 for tree-sitter 0.24, and the toolchain image is
 # bullseye with 3.9. That is not a preference - `pip install mutator` refuses to resolve on
 # 3.9. The rust version stays pinned to the same 1.99.1 so the code under mutation is the

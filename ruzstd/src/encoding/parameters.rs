@@ -588,6 +588,37 @@ mod tests {
         }
     }
 
+    /// The dfast row, spelled out: `ZSTD_getCParams(3, 8_600_000, 0)` and
+    /// `(3, 20_600_000, 0)` on the 1.4.8 tree both return
+    /// `windowLog 21, hashLog 17, chainLog 16, searchLog 1, minMatch 5, targetLength 0`, i.e. the
+    /// `{ 21, 16, 17, 1, 5, 0, ZSTD_dfast }` row of `ZSTD_defaultCParameters`.
+    ///
+    /// The numbers that land in [`CompressionParameters`] are the ones the matcher reads: the
+    /// minimum match (which dfast also uses as its short-table key length) and the window. The two
+    /// table sizes are constants of the strategy - `zstd_double_fast.c` takes them from `hashLog`
+    /// and `chainLog`, and they differ - so they are asserted where they live, in
+    /// `match_generator`.
+    #[test]
+    fn the_dfast_level_carries_the_reference_level_three_row() {
+        let base = CompressionParameters::from_level(CompressionLevel::DoubleFast);
+        assert_eq!(Strategy::DFast, base.strategy);
+        assert_eq!(5, base.min_match, "minMatch of the level-3 dfast row");
+        assert_eq!(
+            0, base.chain_depth,
+            "dfast has no chain: a depth here would put it on the suffix-store path"
+        );
+        assert_eq!(0, base.strategy.lazy_depth());
+        assert!(!base.strategy.uses_fast_window());
+        assert!(base.strategy.uses_dfast_window());
+        assert!(!base.strategy.is_greedy());
+
+        // windowLog 21 is sixteen 128 KiB blocks, and the source size caps it exactly as it caps
+        // the other levels at that window.
+        let large = CompressionParameters::for_size(CompressionLevel::DoubleFast, Some(1 << 30));
+        assert_eq!(16, large.window_blocks, "windowLog 21");
+        assert_eq!(5, large.min_match);
+    }
+
     /// A minimum match below the format's floor would ask the encoder for sequences it cannot write.
     #[test]
     fn no_level_asks_for_a_match_shorter_than_the_format_allows() {

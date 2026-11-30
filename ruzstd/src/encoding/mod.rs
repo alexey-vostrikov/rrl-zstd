@@ -12,7 +12,7 @@ mod frame_compressor;
 mod levels;
 pub use frame_compressor::FrameCompressor;
 pub use match_generator::MatchGeneratorDriver;
-pub use parameters::{CompressionParameters, Strategy};
+pub use parameters::{CompressionParameters, Strategy, MAX_WINDOW_BLOCKS};
 
 use crate::io::{Read, Write};
 use alloc::vec::Vec;

@@ -199,6 +199,33 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         compressor
     }
 
+    /// Build a compressor from explicit parameters rather than from a level.
+    ///
+    /// The parameters are what `paramgrill` searches over: every field of
+    /// [`CompressionParameters`] is settable, so a caller can name a `windowLog`, a `chainLog` and a
+    /// strategy that no level in the table produces. `src_size` is the pledge described on
+    /// [`Self::with_source_size`] - `None` keeps the unknown-size path.
+    ///
+    /// The window is quantised to whole 128 KiB blocks, which is the matcher's granularity: a
+    /// `window_log` below 17 collapses to one block, and the reference's 10-16 have no equivalent
+    /// here. Callers that report the reference's columns should say so rather than pretend the
+    /// value was honoured.
+    pub fn with_parameters(
+        parameters: crate::encoding::parameters::CompressionParameters,
+        src_size: Option<u64>,
+    ) -> Self {
+        let mut compressor = Self::new(CompressionLevel::Numeric(
+            crate::encoding::NumericLevel::new(9).expect("level 9 is in range"),
+        ));
+        compressor
+            .state
+            .matcher
+            .set_window_blocks(parameters.window_blocks);
+        compressor.state.parameters = parameters;
+        compressor.state.src_size = src_size;
+        compressor
+    }
+
     /// Like [`Self::new`], but told how many bytes the source will produce.
     ///
     /// The size selects a parameter row the way the reference's `ZSTD_defaultCParameters` does:

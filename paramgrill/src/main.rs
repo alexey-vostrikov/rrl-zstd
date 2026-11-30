@@ -12,6 +12,7 @@
 mod bench;
 mod datagen;
 mod input;
+mod mapping;
 mod memo;
 mod optimizer;
 mod params;
@@ -23,7 +24,7 @@ use ruzstd::encoding::{CompressionLevel, CompressionParameters};
 use input::Job;
 use optimizer::{Candidate, Constraint, Optimizer};
 use params::{Params, Rng, Var};
-use report::Entry;
+use report::{Columns, Entry};
 
 /// How many levels seed the search; `--no-seed` narrows it to one.
 const SEED_LEVELS: u8 = 9;
@@ -52,6 +53,8 @@ struct Options {
     optimise: Option<Constraint>,
     /// `--no-seed`: seed from one level only.
     no_seed: bool,
+    /// `--display=`: which columns a printed row carries.
+    display: Columns,
 }
 
 fn main() {
@@ -60,6 +63,13 @@ fn main() {
         Ok(jobs) => jobs,
         Err(error) => fail(&error),
     };
+    // Every run, before any measurement: which of the reference's parameters this build honours,
+    // which it translates, and which it does not read at all. A run without this report would be a
+    // run whose row looks complete and is not.
+    for line in mapping::report() {
+        eprintln!("{line}");
+    }
+
     if let Some(target) = options.target_speed {
         // `-T` is an input to `BMK_init_level_constraints`, which is `ZSTD-3.5`. Recording it and
         // saying so beats accepting the flag and ignoring it in silence.
@@ -70,6 +80,16 @@ fn main() {
     }
 
     if let Some(constraint) = options.optimise {
+        let vary = variables_for(&options);
+        for line in mapping::search_report(&vary) {
+            eprintln!("{line}");
+        }
+        if options.display != Columns::all() {
+            eprintln!(
+                "note: --display= narrows the printed row; the parse-back check is skipped, because \
+                 a row with columns missing is not a row the reference's parser would accept"
+            );
+        }
         for job in &jobs {
             optimise_job(job, &options, constraint);
         }
@@ -83,9 +103,12 @@ fn main() {
             Ok(result) => result,
             Err(error) => fail(&error),
         };
-        print_entry(&entry, completeness.as_deref());
+        print_entry(&entry, completeness.as_deref(), &options.display);
         totals.add(&entry, job.raw_len());
         for note in notes_for(&options.mode) {
+            eprintln!("note: {note}");
+        }
+        for note in unused_notes_for(&options.mode) {
             eprintln!("note: {note}");
         }
     }
@@ -113,11 +136,27 @@ fn print_banner(job: &Job, options: &Options) {
 ///
 /// A format that only *looks* right is the failure this catches: the row would print and then be
 /// rejected by every tool that compares against `paramgrill.c`.
-fn print_entry(entry: &Entry, completeness: Option<&str>) {
-    let line = match entry.level {
-        Some(_) => entry.level_line(),
-        None => entry.custom_line(),
+fn print_entry(entry: &Entry, completeness: Option<&str>, columns: &Columns) {
+    let line = if columns.is_full() {
+        match entry.level {
+            Some(_) => entry.level_line(),
+            None => entry.custom_line(),
+        }
+    } else {
+        match entry.level {
+            Some(_) => entry.level_line_with(columns),
+            None => entry.line_with_label_and("Custom Level", columns),
+        }
     };
+    if !columns.is_full() {
+        // A narrow row is the reader's choice and cannot be parsed back as a full one; the point of
+        // the check is that a *complete* row round-trips.
+        println!("{line}");
+        if let Some(note) = completeness {
+            eprintln!("note: {note}");
+        }
+        return;
+    }
     match Entry::parse(&line) {
         Ok(parsed) => {
             if parsed.params.with_minimums() != entry.params.with_minimums()
@@ -147,6 +186,7 @@ fn parse_options() -> Options {
     let mut separate_files = false;
     let mut optimise = None;
     let mut no_seed = false;
+    let mut display = Columns::all();
     let mut index = 0;
 
     while index < args.len() {
@@ -181,6 +221,11 @@ fn parse_options() -> Options {
                     Err(_) => fail(&format!("--zstd {other}: expected a level number")),
                 },
                 None => fail("--zstd needs a level"),
+            }
+        } else if let Some(spec) = arg.strip_prefix("--display=") {
+            match Columns::parse(spec) {
+                Ok(columns) => display = columns,
+                Err(error) => fail(&error),
             }
         } else if arg == "--no-seed" {
             no_seed = true;
@@ -236,6 +281,7 @@ fn parse_options() -> Options {
         separate_files,
         optimise,
         no_seed,
+        display,
     }
 }
 
@@ -313,7 +359,8 @@ fn usage() -> ! {
          \x20           -t#   stop after # seconds; an incomplete row says so\n\
          \x20           -T#   level-1 target speed, for the level table (not built here)\n\
          \x20           -s    one job per file, plus a total row\n\
-         \x20           --no-seed   seed the search from level 1 only\n"
+         \x20           --no-seed   seed the search from level 1 only\n\
+         \x20           --display=wlog,mml   print only these columns (names as in the table)\n"
     );
     std::process::exit(0)
 }
@@ -321,6 +368,23 @@ fn usage() -> ! {
 fn fail(message: &str) -> ! {
     eprintln!("paramgrill: {message}");
     std::process::exit(1);
+}
+
+/// What a search may move: everything `-S` did not name.
+///
+/// `strategy` is excluded because the loop over strategies moves it wholesale rather than one step
+/// at a time, and it is reported separately by `mapping::search_report`.
+fn variables_for(options: &Options) -> Vec<Var> {
+    let fixed = match &options.mode {
+        Mode::Custom(params) => *params,
+        // `--zstd=level=N` names no `-S`, so the search is free over everything that exists.
+        Mode::Level(_) => Params::new(),
+    };
+    fixed
+        .free_variables()
+        .into_iter()
+        .filter(|var| *var != Var::Strat)
+        .collect()
 }
 
 fn build_jobs(options: &Options) -> Result<Vec<Job>, String> {
@@ -341,6 +405,20 @@ fn notes_for(mode: &Mode) -> Vec<String> {
         Mode::Custom(params) => params_map::translate(params)
             .map(|translated| translated.notes)
             .unwrap_or_default(),
+        Mode::Level(_) => Vec::new(),
+    }
+}
+
+/// The parameters the caller named that the chosen strategy does not read.
+///
+/// Only for a set the caller wrote: a level's row carries numbers its own strategy ignores by
+/// construction, and reporting those would be noise rather than honesty.
+fn unused_notes_for(mode: &Mode) -> Vec<String> {
+    match mode {
+        Mode::Custom(params) => {
+            let strategy = params.get(Var::Strat).unwrap_or(Var::Strat.min());
+            params.unused_notes(strategy)
+        }
         Mode::Level(_) => Vec::new(),
     }
 }
@@ -467,13 +545,7 @@ fn optimise_job(job: &Job, options: &Options, mut constraint: Constraint) {
         .map(|block| block.len() as u64)
         .max()
         .unwrap_or(1);
-    // What may move: everything `-S` did not name. `strat` is excluded because the loop over
-    // strategies moves it wholesale rather than one step at a time.
-    let vary: Vec<Var> = fixed
-        .free_variables()
-        .into_iter()
-        .filter(|var| *var != Var::Strat)
-        .collect();
+    let vary = variables_for(options);
     let mut optimizer = Optimizer::new(
         constraint,
         level_target,
@@ -521,7 +593,7 @@ fn optimise_job(job: &Job, options: &Options, mut constraint: Constraint) {
         compress_mbps: winner.measured.c_speed_mbps(),
         decompress_mbps: winner.measured.d_speed_mbps(),
     };
-    print_entry(&entry, None);
+    print_entry(&entry, None, &options.display);
     println!("--zstd={}", zstd_line(&winner.params));
     eprintln!(
         "note: {} parameter sets measured ({} seeds + {} in the search, {memo_hits} memo hits, {memo_entries} memo entries)",

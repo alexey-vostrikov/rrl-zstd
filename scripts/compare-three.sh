@@ -16,7 +16,8 @@ set -uo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 UPSTREAM=${UPSTREAM:-$HOME/.cache/rrl/wt-upstream}
 BOOK=${BOOK:-$HOME/.hermes/cache/scratch/book/Kempbell_Tysyachelikiy-geroy.rLNS2Q.522513.fb2}
-IMAGE=${IMAGE:-rrl-zstd-toolchain:1.99.3}
+. "$REPO/scripts/image.sh"
+ensure_image
 ZSTD_BENCH=${ZSTD_BENCH:-$HOME/.hermes/cache/scratch/zstd-src/programs/zstd}
 
 CORPUS=$(cd "$REPO" && ls corpus/*.bin corpus/*.inf corpus/*.bat corpus/*.vbs corpus/*.ps1 | tr '\n' ' ')

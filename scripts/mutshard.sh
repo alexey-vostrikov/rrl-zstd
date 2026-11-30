@@ -83,7 +83,8 @@ set -uo pipefail
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 STATE=${STATE:-$HOME/.cache/rrl/mut-state}
-IMAGE=${IMAGE:-rrl-zstd-toolchain:1.99.3}
+. "$REPO/scripts/image.sh"
+ensure_image
 CARGO_VOLUME=${CARGO_VOLUME:-rrl-cargo-bullseye}
 FILE=${1:?usage: mutshard.sh <file> [shards]}
 SHARDS=${2:-4}

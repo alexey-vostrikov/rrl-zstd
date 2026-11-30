@@ -16,7 +16,8 @@
 set -euo pipefail
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-IMAGE=${IMAGE:-rrl-zstd-toolchain:1.99.3}
+. "$REPO/scripts/image.sh"
+ensure_image
 CARGO_VOLUME=${CARGO_VOLUME:-rrl-cargo-bullseye}
 TARGET=${TARGET:-$HOME/.cache/rrl/target-zstd-cov}
 OUT=${OUT:-$REPO/target/metrics}

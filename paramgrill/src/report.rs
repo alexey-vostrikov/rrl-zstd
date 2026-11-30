@@ -83,6 +83,13 @@ impl Columns {
     pub fn is_full(&self) -> bool {
         self.shown.iter().all(|shown| *shown)
     }
+
+    /// The same choice with the dictionary column off - a table row never carries it.
+    pub fn without_dictionary(&self) -> Self {
+        let mut out = *self;
+        out.shown[COLUMNS - 1] = false;
+        out
+    }
 }
 
 /// One measured row.
@@ -158,7 +165,12 @@ impl Entry {
         )
     }
 
-    /// The table-row line: `   { ... },   /* level  1:  R=... */`.
+    /// The table-row line - `BMK_print_cLevelEntry`, which is *seven* columns.
+    ///
+    /// The reference's table has no dictionary column: `BMK_print_cLevelEntry` prints
+    /// `v <= strt_ind`, while the single-run line (`BMK_displayOneResult`) prints all eight. The
+    /// strategy is padded to 13 and the closing brace follows one space later, which is what makes
+    /// a table row one character wider than the custom row's strategy field.
     pub fn level_line(&self) -> String {
         self.level_line_with(&Columns::all())
     }
@@ -168,10 +180,23 @@ impl Entry {
         let level = self.level.unwrap_or(0);
         format!(
             "   {{{} }},   /* level {level:2}:  R={:5.3} at {:5.1} MB/s - {:5.1} MB/s */",
-            self.values_with(columns),
+            self.values_with(&columns.without_dictionary()),
             self.ratio,
             self.compress_mbps,
             self.decompress_mbps
+        )
+    }
+
+    /// The empty row the reference prints for a level nothing claimed - level 0, always.
+    ///
+    /// `ZSTD`'s own level 0 is "no compression": it has `strategy_max = 0`, so no configuration can
+    /// claim it, and `BMK_displayOneResult` renders the zeroed winner. Printing the minimums
+    /// instead - which is what a `Params::new()` would give - would read as a configuration nobody
+    /// measured and nobody chose.
+    pub fn empty_level_line(level: u8) -> String {
+        format!(
+            "   {{  0,  0,  0,  0,  0,  0,{} }},   /* level {level:2}:  R=0.000 at   0.0 MB/s -   0.0 MB/s */",
+            strategy_name(0)
         )
     }
 
@@ -207,9 +232,15 @@ impl Entry {
             };
             params.set(var, value);
         }
-        // `forceAttachDict` follows; it is not used, but its absence would mean the row was cut.
-        if columns.next().is_none() {
-            return Err("the row has no forceAttachDict column".to_string());
+        // `forceAttachDict` follows a single-run row and is absent from a table row - the reference
+        // prints seven columns there. Either shape parses; what must not happen is a row cut short
+        // in the middle of its seven parameters, which is caught above.
+        if let Some(dictionary) = columns.next() {
+            let raw = dictionary.trim();
+            if !raw.is_empty() {
+                raw.parse::<i32>()
+                    .map_err(|_| format!("'{raw}' is not a forceAttachDict value"))?;
+            }
         }
 
         let comment = &line[close..];
@@ -274,8 +305,9 @@ mod tests {
     /// `tests/paramgrill -Sw16c15h16s2l5t0S2 corpus/acl-single-domain-1818.bin`
     const REFERENCE_CUSTOM: &str = "/* Custom Level */       { 16, 15, 16,  2,  5,  0,ZSTD_dfast   ,  0 },     /* R:29.850 at 1916.9 MB/s - 4030.2 MB/s */";
 
-    /// A row of `ZSTD_defaultCParameters` as `BMK_print_cLevelEntry` writes it.
-    const REFERENCE_TABLE_ROW: &str = "   { 19, 13, 14,  1,  7,  0,ZSTD_fast    ,  0 },   /* level  1:  R=4.174 at 512.0 MB/s - 1200.0 MB/s */";
+    /// A row of the reference's own generated table, captured from
+    /// `tests/paramgrill -t45 <file>` on zstd 1.4.8: seven columns, no dictionary one.
+    const REFERENCE_TABLE_ROW: &str = "   { 19, 13, 14,  1,  7,  0,ZSTD_fast     },   /* level  1:  R=176.118 at 5848.1 MB/s - 16425.4 MB/s */";
 
     #[test]
     fn our_custom_line_is_the_reference_line() {

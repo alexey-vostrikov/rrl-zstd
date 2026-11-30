@@ -445,14 +445,19 @@ impl BtTree {
         }
     }
 
-    /// A tree for one block, with the tables sized from the row and the block length.
+    /// The tables, sized from the row for the **whole window** rather than for one block.
     ///
-    /// The node array is `max(1 << chain_log, next_power_of_two(len))` slots: a node array shorter
-    /// than the block would alias positions, and the reference avoids that by raising `chainLog`
-    /// with `windowLog` in `ZSTD_adjustCParams_internal`. Ours is derived the same way, so the
-    /// raise only fires for a block larger than the row's window.
-    fn prepare(&mut self, len: usize) {
-        let nodes = (1usize << self.chain_log).max(len.next_power_of_two());
+    /// The node array is a ring of `max(1 << chain_log, block)` slots. It used to be sized for the
+    /// current block and rebuilt on every block, which made the tree forget everything before the
+    /// block it was searching - harmless while `btlazy2` was only reachable for sources of one block
+    /// or less, and wrong for levels 13..=15, whose window is many blocks (see `ZSTD-1.26.11`).
+    ///
+    /// The ring is the reference's own arrangement: `chainTable` is `1 << chainLog` nodes indexed by
+    /// `position & btMask`, and the descent stops at `btLow`, which is the same mask expressed as a
+    /// distance. A shorter node array than one block would alias positions inside the block, so the
+    /// block length is a floor here as well.
+    fn prepare(&mut self) {
+        let nodes = (1usize << self.chain_log).max(SLICE_SIZE.next_power_of_two());
         if self.smaller.len() != nodes {
             self.smaller = alloc::vec![0; nodes];
             self.larger = alloc::vec![0; nodes];
@@ -467,6 +472,19 @@ impl BtTree {
         } else {
             self.hash.fill(0);
         }
+        self.next_to_update = 0;
+    }
+
+    /// Empty the tree without resizing it, for a window that has been rebased.
+    ///
+    /// The ring is addressed by positions inside one contiguous buffer. When that buffer is trimmed
+    /// its indices move, so every stored position becomes meaningless at once - and the reference
+    /// avoids the problem by never reindexing, because its window buffer is the frame's own. Here
+    /// the buffer is ours, so the tree is restarted at the trim instead of carrying stale indices.
+    fn reset(&mut self) {
+        self.smaller.fill(0);
+        self.larger.fill(0);
+        self.hash.fill(0);
         self.next_to_update = 0;
     }
 
@@ -850,6 +868,9 @@ impl MatchGeneratorDriver {
         self.match_generator.search_log = parameters.search_log.unwrap_or(0);
         // The tree's tables are the row's `hashLog` and `chainLog`; the node array is sized for a
         // block in `add_data`, which is when the block's length is known.
+        // A new frame starts a new window: the tree's positions refer to `bt_buf`, and keeping
+        // either across a `reset_with` would point at bytes from the previous frame.
+        self.match_generator.bt_buf.clear();
         self.match_generator.bt = if parameters.strategy.uses_bt_tree() {
             Some(BtTree::new(
                 parameters.hash_log.unwrap_or(0),
@@ -858,6 +879,9 @@ impl MatchGeneratorDriver {
         } else {
             None
         };
+        if let Some(tree) = self.match_generator.bt.as_mut() {
+            tree.prepare();
+        }
     }
 }
 
@@ -1130,6 +1154,12 @@ pub(crate) struct MatchGenerator {
     /// `Lazy { depth: 2 }` and differs only in where a candidate comes from, so the state lives
     /// beside the suffix store rather than inside a second loop.
     bt: Option<BtTree>,
+    /// The window's bytes, contiguous, for the tree to address.
+    ///
+    /// [`Self::window`] keeps the blocks apart, and the tree needs them joined: a descent compares
+    /// bytes at two positions that may sit in different blocks, and a `&[u8]` per block cannot
+    /// answer that. Empty unless the strategy uses a tree.
+    bt_buf: Vec<u8>,
     /// The reference's `searchLog`: how many nodes a tree descent may visit (`1 << search_log`,
     /// the reference's `nbCompares` and `cutValue`). Not read by the chain walk, which derives its
     /// own depth in the parameters; `0` when the row has no `searchLog`.
@@ -1156,6 +1186,7 @@ impl MatchGenerator {
             fast: None,
             dfast: None,
             bt: None,
+            bt_buf: Vec::new(),
             search_log: 0,
         }
     }
@@ -1571,10 +1602,14 @@ impl MatchGenerator {
     fn bt_candidate_at(&mut self, pos: usize) -> Option<(usize, usize)> {
         let nb_compares = 1u32 << self.search_log;
         let min_match = self.min_match;
-        let Self { bt, window, .. } = self;
+        let Self {
+            bt, window, bt_buf, ..
+        } = self;
         let tree = bt.as_mut()?;
-        let data = &window.last()?.data;
-        tree.best_match(data, pos, min_match, nb_compares)
+        // The position is an index into the block; the tree addresses the whole window, which is
+        // `bt_buf`. Everything before this block is history the tree may point into.
+        let block_start = bt_buf.len().checked_sub(window.last()?.data.len())?;
+        tree.best_match(bt_buf, block_start + pos, min_match, nb_compares)
     }
 
     /// The search this level runs at an arbitrary position of the lookahead.
@@ -2648,9 +2683,22 @@ impl MatchGenerator {
         }
 
         let len = data.len();
-        // The tree is per block: its indices are positions in this entry.
+        // The tree spans the whole window, not this block: its positions index `bt_buf`, which holds
+        // the blocks joined. Levels 13..=15 have a window of many blocks, and a tree rebuilt per
+        // block searched only inside the block it was standing in - twice the frame size on
+        // `log.txt` (ZSTD-1.26.11).
         if let Some(tree) = self.bt.as_mut() {
-            tree.prepare(len);
+            self.bt_buf.extend_from_slice(&data);
+            // Trimmed on the same schedule as the fast window: one block of slack, then cut back to
+            // the window. The trim moves every index, so the ring is restarted with it - cheap and
+            // rare, once per window's worth of input, against the alternative of rebasing millions
+            // of nodes.
+            let limit = self.max_window_size + data.len();
+            if self.bt_buf.len() > limit {
+                let excess = self.bt_buf.len() - self.max_window_size;
+                self.bt_buf.drain(..excess);
+                tree.reset();
+            }
         }
         self.window.push(WindowEntry {
             data,
@@ -4681,7 +4729,7 @@ mod bt_tree {
     fn the_insert_reports_the_reference_skip() {
         let data = alloc::vec![b'x'; 4096];
         let mut tree = BtTree::new(6, 6);
-        tree.prepare(data.len());
+        tree.prepare();
 
         // Position 0 is never a candidate - the descent stops at index 0, as the reference's does -
         // so the first two inserts find an empty tree and advance by one.
@@ -4702,6 +4750,58 @@ mod bt_tree {
         );
     }
 
+    /// The tree reaches back into the block before the one it is searching.
+    ///
+    /// This is what `ZSTD-1.26.11` was about. The tree used to be rebuilt for every block, so a
+    /// match that started in an earlier block of the window was invisible to it: levels 13..=15,
+    /// whose window is many blocks, produced a frame twice the reference's size. The check needs no
+    /// tree internals - two identical blocks, and the second one must be one match of the first.
+    #[test]
+    fn the_tree_reaches_into_the_previous_block() {
+        // Periodic enough for the tree to have a bucket to descend, varied enough that the match
+        // is the whole block and not a longer run.
+        let block: alloc::vec::Vec<u8> = (0..2000usize)
+            .map(|i| ((i % 97) as u8).wrapping_add(((i / 97) % 5) as u8))
+            .collect();
+
+        let parameters = CompressionParameters {
+            window_blocks: 2,
+            min_match: 5,
+            chain_depth: 31,
+            strategy: Strategy::BtLazy2,
+            hash_log: Some(16),
+            chain_log: Some(17),
+            search_log: Some(5),
+            target_length: Some(0),
+        };
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, parameters.window_blocks);
+        driver.reset_with(&parameters);
+
+        let mut sequences: alloc::vec::Vec<Seq> = alloc::vec::Vec::new();
+        for _ in 0..2 {
+            let mut space = driver.get_next_space();
+            space.clear();
+            space.extend_from_slice(&block);
+            driver.commit_space(space);
+            sequences.clear();
+            driver.start_matching(|sequence| match sequence {
+                Sequence::Triple {
+                    offset, match_len, ..
+                } => sequences.push((0, match_len, offset)),
+                Sequence::Literals { literals } => sequences.push((literals.len(), 0, 0)),
+            });
+        }
+
+        let found = sequences
+            .iter()
+            .find(|(_, length, offset)| *offset == block.len() && *length >= block.len() / 2);
+        assert!(
+            found.is_some(),
+            "the second block must match the first at its own length; sequences: {:?}",
+            sequences
+        );
+    }
+
     /// A search descends from the newest occupant of the bucket to an older position with the
     /// same five bytes, which is the whole point of the tree.
     ///
@@ -4716,7 +4816,7 @@ mod bt_tree {
         assert_eq!(81, data.len(), "вход на котором снято число");
 
         let mut tree = BtTree::new(8, 8);
-        tree.prepare(data.len());
+        tree.prepare();
         tree.update_tree(&data, 41, 8);
 
         assert_eq!(

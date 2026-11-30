@@ -183,20 +183,6 @@ impl FSETable {
         states.get(idx, self.table_size)
     }
 
-    /// Whether every symbol in `codes` has a non-zero probability in this table.
-    ///
-    /// Reusing a table for a block that contains a symbol it never saw would look
-    /// up an empty state list and panic, so this is checked before repeating.
-    /// Whether every symbol a stream will use has a state in this table.
-    ///
-    /// Takes any iterator of symbols: the sequence section derives its symbols from
-    /// one struct per sequence, the Huffman weight writer from a plain byte slice.
-    pub(crate) fn can_encode(&self, codes: impl Iterator<Item = u8>) -> bool {
-        codes
-            .into_iter()
-            .all(|code| self.states[code as usize].probability != 0)
-    }
-
     /// Whether some symbol owns the entire probability space. Every transition out
     /// of such a state costs zero bits, so a stream built with this table has no
     /// detectable end: the reference compressors refuse to emit one.
@@ -220,6 +206,15 @@ impl FSETable {
 
     pub fn acc_log(&self) -> u8 {
         self.table_size.ilog2() as u8
+    }
+
+    /// The normalized probability of `symbol`, in table slots, or `-1` for a symbol the
+    /// table gives the low-probability state.
+    ///
+    /// The table-selection code compares what a table would cost to what a fresh one would,
+    /// and that needs the per-symbol weights, not the flat state array.
+    pub(crate) fn probability(&self, symbol: usize) -> i32 {
+        self.states[symbol].probability
     }
 
     pub(crate) fn write_table<V: AsMut<Vec<u8>>>(&self, writer: &mut BitWriter<V>) {

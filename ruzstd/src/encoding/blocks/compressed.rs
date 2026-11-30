@@ -68,6 +68,23 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             Some(code) => (code.ll, code.ml, code.of),
             None => (0, 0, 0),
         };
+        // The reference splits the table decision by strategy, and the split is not
+        // cosmetic. Below `ZSTD_lazy` it uses plain heuristics, and there a repeated
+        // table is only ever offered when `repeatMode` is `FSE_repeat_valid` - which in
+        // 1.4.8 only a dictionary can produce (`ZSTD_dictNCountRepeat`). A plain frame
+        // therefore never repeats a table at these levels. `ZSTD_lazy` and above compare
+        // estimated bit costs instead, and repeat there when it is cheaper.
+        //
+        // Mirroring only half of that cost 6 460 bytes on `log.txt` at level 3: the
+        // literal-length table repeats a distribution that shifts from block to block,
+        // so it saved a ~100-byte description and paid about a bit per symbol.
+        let (repeat_allowed, dynamic_mult) = match state.parameters.strategy {
+            crate::encoding::parameters::Strategy::Fast => (false, 9),
+            crate::encoding::parameters::Strategy::DFast => (false, 8),
+            crate::encoding::parameters::Strategy::Greedy => (false, 7),
+            crate::encoding::parameters::Strategy::Lazy { .. } => (true, 9),
+            crate::encoding::parameters::Strategy::None => (false, 9),
+        };
         let ll_mode = choose_table(
             state.fse_tables.ll_previous.as_ref(),
             Some(&state.fse_tables.ll_default),
@@ -80,6 +97,8 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
                 pick: |c| c.ll,
             },
             9,
+            repeat_allowed,
+            dynamic_mult,
         );
         let ml_mode = choose_table(
             state.fse_tables.ml_previous.as_ref(),
@@ -93,6 +112,8 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
                 pick: |c| c.ml,
             },
             9,
+            repeat_allowed,
+            dynamic_mult,
         );
         // The default offset table stops at code 28; a block with a larger code
         // cannot be expressed by it at all.
@@ -112,6 +133,8 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
                 pick: |c| c.of,
             },
             8,
+            repeat_allowed,
+            dynamic_mult,
         );
 
         writer.write_bits(encode_fse_table_modes(&ll_mode, &ml_mode, &of_mode), 8);
@@ -323,6 +346,8 @@ fn choose_table<'a>(
     default_log: u8,
     stream: &Stream<'_>,
     max_log: u8,
+    repeat_allowed: bool,
+    dynamic_mult: usize,
 ) -> FseTableMode<'a> {
     let nb_seq = stream.codes.len();
     let most_frequent = stream.most_frequent;
@@ -339,13 +364,18 @@ fn choose_table<'a>(
     if let Some(default) = default {
         // Repeat before anything else: a repeated table costs no description and
         // keeps the distribution of the block that produced it.
-        if let Some(previous) = previous {
-            if previous.can_encode(stream.codes.iter().map(stream.pick)) && nb_seq < 1000 {
-                return FseTableMode::RepeateLast(previous);
+        if repeat_allowed {
+            if let Some(previous) = previous {
+                if previous.can_encode(stream.codes.iter().map(stream.pick)) && nb_seq < 1000 {
+                    return FseTableMode::RepeateLast(previous);
+                }
             }
         }
-        // `dynamicFse_nbSeq_min` for the fast strategy: (1 << defaultLog) * (10 - 1) / 8.
-        let dynamic_min = ((1usize << default_log) * 9) >> 3;
+        // `dynamicFse_nbSeq_min` = `((1 << defaultLog) * (10 - strategy)) >> 3`. The
+        // multiplier is the reference's hedge against building a table for a block that
+        // cannot repay its description, and it shrinks as the strategy gets slower
+        // because a slower strategy tends to emit fewer, more predictable sequences.
+        let dynamic_min = ((1usize << default_log) * dynamic_mult) >> 3;
         if nb_seq < dynamic_min || (most_frequent as usize) < (nb_seq >> (default_log - 1)) {
             return FseTableMode::Predefined(default);
         }
@@ -699,6 +729,8 @@ mod table_choice {
         default_log: u8,
         codes: &[SeqCode],
         max_log: u8,
+        repeat_allowed: bool,
+        dynamic_mult: usize,
     ) -> FseTableMode<'a> {
         let mut counts = [0u32; 256];
         let mut most_frequent = 0;
@@ -719,6 +751,8 @@ mod table_choice {
                 pick: |c| c.ll,
             },
             max_log,
+            repeat_allowed,
+            dynamic_mult,
         )
     }
 
@@ -726,7 +760,7 @@ mod table_choice {
     #[test]
     fn one_symbol_chooses_rle() {
         let codes = codes(&[7u8; 500]);
-        match choose_ll(None, None, 6, &codes, 9) {
+        match choose_ll(None, None, 6, &codes, 9, true, 9) {
             FseTableMode::Rle(symbol) => assert_eq!(symbol, 7),
             _ => panic!("expected an RLE table for a single-symbol stream"),
         }
@@ -739,7 +773,7 @@ mod table_choice {
         let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
         let codes = codes(&[1u8, 2, 3, 1, 2, 3, 1, 2]);
         assert!(matches!(
-            choose_ll(None, Some(&default), 6, &codes, 9),
+            choose_ll(None, Some(&default), 6, &codes, 9, true, 9),
             FseTableMode::Predefined(_)
         ));
     }
@@ -750,7 +784,7 @@ mod table_choice {
         let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
         let codes = codes(&(0..300).map(|i| (i % 5) as u8).collect::<Vec<u8>>());
         assert!(matches!(
-            choose_ll(None, Some(&default), 6, &codes, 9),
+            choose_ll(None, Some(&default), 6, &codes, 9, true, 9),
             FseTableMode::Encoded(_)
         ));
     }
@@ -763,9 +797,38 @@ mod table_choice {
         let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
         let codes = codes(&[1u8, 2, 3, 1, 2, 3]);
         assert!(matches!(
-            choose_ll(Some(&previous), Some(&default), 6, &codes, 9),
+            choose_ll(Some(&previous), Some(&default), 6, &codes, 9, true, 9),
             FseTableMode::RepeateLast(_)
         ));
+    }
+
+    /// `ZSTD_lazy` and below never repeat a table in a plain frame, and this is the
+    /// branch that says so: the reference only offers `set_repeat` there when
+    /// `repeatMode` is `FSE_repeat_valid`, and in 1.4.8 only a dictionary can set that
+    /// (`ZSTD_dictNCountRepeat`). A block whose symbols the previous table could encode
+    /// perfectly still builds a new one, which is what level 3 does on `log.txt`.
+    #[test]
+    fn a_repeatable_stream_builds_a_table_when_repeat_is_closed() {
+        let previous = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 9, false);
+        let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
+        // Long enough that the `dynamicFse_nbSeq_min` heuristic cannot send the block to the
+        // default table: 300 sequences against a floor of 72 at `defaultNormLog` 6 and
+        // multiplier 9.
+        let codes = codes(&(0..300).map(|i| [1u8, 2, 3][i % 3]).collect::<Vec<u8>>());
+        assert!(
+            matches!(
+                choose_ll(Some(&previous), Some(&default), 6, &codes, 9, true, 9),
+                FseTableMode::RepeateLast(_)
+            ),
+            "с открытым повтором таблица должна повторяться"
+        );
+        assert!(
+            matches!(
+                choose_ll(Some(&previous), Some(&default), 6, &codes, 9, false, 9),
+                FseTableMode::Encoded(_)
+            ),
+            "с закрытым повтором таблица должна строиться заново"
+        );
     }
 
     /// Repeating a table that never saw a symbol in this block would look up an
@@ -776,7 +839,7 @@ mod table_choice {
         let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
         let codes = codes(&(0..300).map(|i| [1u8, 2, 9][i % 3]).collect::<Vec<u8>>());
         assert!(matches!(
-            choose_ll(Some(&previous), Some(&default), 6, &codes, 9),
+            choose_ll(Some(&previous), Some(&default), 6, &codes, 9, true, 9),
             FseTableMode::Encoded(_)
         ));
     }

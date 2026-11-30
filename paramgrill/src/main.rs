@@ -1,32 +1,32 @@
-//! `paramgrill` for the ruzstd encoder: measure parameter sets and print them in the reference's
-//! own format.
+//! `paramgrill` for the ruzstd encoder: measure parameter sets, search for better ones, and print
+//! the result in the reference's own format.
 //!
-//! Ported from `tests/paramgrill.c` (zstd 1.4.8). Covered here: the single-run mode of `ZSTD-3.2`
-//! (`-S<params>`, `--zstd=...`) and the input modes of `ZSTD-3.3` (`-B`, `-P`, `-T`, `-t`, `-s`,
-//! several files). The search (`--optimize`) and the level table belong to `ZSTD-3.4`/`ZSTD-3.5`.
+//! Ported from `tests/paramgrill.c` (zstd 1.4.8). Covered here: the single run (`-S`, `--zstd=`),
+//! the input modes (`-B`, `-P`, `-T`, `-t`, `-s`) and the search (`--optimize=...`) as far as this
+//! crate's parameter space allows. The level table is `ZSTD-3.5`.
 //!
-//! Measurement is the crate's own harness, not a port of `benchfn.c`: one warm compressor reused
-//! across blocks and runs, several repetitions, the median - the arrangement `zstd -b` uses, which
-//! is what makes our speed column comparable with the reference's at all.
+//! Measurement is this crate's own harness, not a port of `benchfn.c`: one warm compressor reused
+//! across blocks and repetitions, the median of several runs - the arrangement `zstd -b` uses, which
+//! is what makes the speed column comparable with the reference's at all.
 
+mod bench;
 mod datagen;
 mod input;
+mod memo;
+mod optimizer;
 mod params;
 mod params_map;
 mod report;
 
-use std::time::Instant;
-
-use ruzstd::decoding::StreamingDecoder;
-use ruzstd::encoding::{CompressionLevel, CompressionParameters, FrameCompressor};
+use ruzstd::encoding::{CompressionLevel, CompressionParameters};
 
 use input::Job;
-use params::{Params, Var};
+use optimizer::{Candidate, Constraint, Optimizer};
+use params::{Params, Rng, Var};
 use report::Entry;
 
-/// Repetitions per job. The reference benchmarks until a timer expires; a fixed count with a median
-/// is the smallest arrangement that still reports a typical run rather than the luckiest.
-const RUNS: usize = 5;
+/// How many levels seed the search; `--no-seed` narrows it to one.
+const SEED_LEVELS: u8 = 9;
 
 enum Mode {
     /// `-S` / `--zstd=wlog=..`: explicit parameters, printed as a custom row.
@@ -48,6 +48,10 @@ struct Options {
     target_speed: Option<u32>,
     /// `-s`: one job per file instead of one job over all of them.
     separate_files: bool,
+    /// `--optimize=...`: search instead of measuring one set.
+    optimise: Option<Constraint>,
+    /// `--no-seed`: seed from one level only.
+    no_seed: bool,
 }
 
 fn main() {
@@ -65,45 +69,21 @@ fn main() {
         );
     }
 
+    if let Some(constraint) = options.optimise {
+        for job in &jobs {
+            optimise_job(job, &options, constraint);
+        }
+        return;
+    }
+
     let mut totals = Totals::default();
     for job in &jobs {
-        // The reference prints `using <name>:` before a result; both the generated sample and a
-        // `-s` run get one so a reader knows which row is which without counting lines.
-        match (&job.banner, options.separate_files) {
-            (Some(banner), _) => println!("{banner}"),
-            (None, true) => println!("using {}:", job.label),
-            (None, false) => {}
-        }
-        if job.blocks.len() > 1 {
-            println!("blocks: {}", job.block_sizes());
-        }
+        print_banner(job, &options);
         let (entry, completeness) = match run_job(job, &options) {
             Ok(result) => result,
             Err(error) => fail(&error),
         };
-        let line = match entry.level {
-            Some(_) => entry.level_line(),
-            None => entry.custom_line(),
-        };
-        // Read the line back with the same parser that reads the reference's output. A format that
-        // only *looks* right is the failure this catches: the row would print and then be rejected
-        // by every tool that compares against `paramgrill.c`.
-        match Entry::parse(&line) {
-            Ok(parsed) => {
-                if parsed.params.with_minimums() != entry.params.with_minimums()
-                    || (parsed.ratio - entry.ratio).abs() > 5e-4
-                {
-                    fail(&format!("the printed row does not read back: {line}"));
-                }
-            }
-            Err(error) => fail(&format!(
-                "the printed row is not parseable ({error}): {line}"
-            )),
-        }
-        println!("{line}");
-        if let Some(note) = completeness {
-            eprintln!("note: {note}");
-        }
+        print_entry(&entry, completeness.as_deref());
         totals.add(&entry, job.raw_len());
         for note in notes_for(&options.mode) {
             eprintln!("note: {note}");
@@ -116,6 +96,46 @@ fn main() {
     }
 }
 
+fn print_banner(job: &Job, options: &Options) {
+    // The reference prints `using <name>:` before a result; both the generated sample and a `-s`
+    // run get one so a reader knows which row is which without counting lines.
+    match (&job.banner, options.separate_files) {
+        (Some(banner), _) => println!("{banner}"),
+        (None, true) => println!("using {}:", job.label),
+        (None, false) => {}
+    }
+    if job.blocks.len() > 1 {
+        println!("blocks: {}", job.block_sizes());
+    }
+}
+
+/// Print a row, after checking that the same parser that reads the reference's output can read it.
+///
+/// A format that only *looks* right is the failure this catches: the row would print and then be
+/// rejected by every tool that compares against `paramgrill.c`.
+fn print_entry(entry: &Entry, completeness: Option<&str>) {
+    let line = match entry.level {
+        Some(_) => entry.level_line(),
+        None => entry.custom_line(),
+    };
+    match Entry::parse(&line) {
+        Ok(parsed) => {
+            if parsed.params.with_minimums() != entry.params.with_minimums()
+                || (parsed.ratio - entry.ratio).abs() > 5e-4
+            {
+                fail(&format!("the printed row does not read back: {line}"));
+            }
+        }
+        Err(error) => fail(&format!(
+            "the printed row is not parseable ({error}): {line}"
+        )),
+    }
+    println!("{line}");
+    if let Some(note) = completeness {
+        eprintln!("note: {note}");
+    }
+}
+
 fn parse_options() -> Options {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut mode: Option<Mode> = None;
@@ -125,11 +145,15 @@ fn parse_options() -> Options {
     let mut time_limit_s: Option<f64> = None;
     let mut target_speed = None;
     let mut separate_files = false;
+    let mut optimise = None;
+    let mut no_seed = false;
     let mut index = 0;
 
     while index < args.len() {
         let arg = &args[index];
-        if let Some(spec) = arg.strip_prefix("-S") {
+        if let Some(spec) = arg.strip_prefix("--optimize=") {
+            optimise = Some(parse_optimize(spec));
+        } else if let Some(spec) = arg.strip_prefix("-S") {
             match Params::parse_spec(spec) {
                 Ok(params) => mode = Some(Mode::Custom(params)),
                 Err(error) => fail(&error),
@@ -158,6 +182,8 @@ fn parse_options() -> Options {
                 },
                 None => fail("--zstd needs a level"),
             }
+        } else if arg == "--no-seed" {
+            no_seed = true;
         } else if let Some(number) = arg.strip_prefix("-B") {
             let size = read_usize("-B", number);
             if size == 0 {
@@ -176,8 +202,8 @@ fn parse_options() -> Options {
             usage();
         } else if arg.starts_with('-') {
             fail(&format!(
-                "unknown option '{arg}'; this build supports -S<params>, --zstd=..., -B#, -P#, \
-                 -t#, -T# and -s"
+                "unknown option '{arg}'; this build supports --optimize=..., -S<params>, \
+                 --zstd=..., -B#, -P#, -t#, -T#, -s and --no-seed"
             ));
         } else {
             files.push(arg.clone());
@@ -185,6 +211,11 @@ fn parse_options() -> Options {
         index += 1;
     }
 
+    // `--optimize` decides its own parameters: it starts from the levels and from whatever `-S`
+    // fixes. Without `-S` nothing is held, which is also the reference's behaviour.
+    if optimise.is_some() {
+        mode = Some(mode.unwrap_or(Mode::Custom(Params::new())));
+    }
     let mode = match mode {
         Some(mode) => mode,
         None => fail("no parameters given: use -S<params> or --zstd=level=N"),
@@ -203,7 +234,53 @@ fn parse_options() -> Options {
         time_limit_s,
         target_speed,
         separate_files,
+        optimise,
+        no_seed,
     }
+}
+
+/// `--optimize=cSpeed=...,level=...,tries=...` - the reference's own key names, both spellings.
+fn parse_optimize(spec: &str) -> Constraint {
+    let mut constraint = Constraint::default();
+    for part in spec.split(',').filter(|part| !part.is_empty()) {
+        let Some((key, raw)) = part.split_once('=') else {
+            fail(&format!("'{part}' is not key=value in --optimize"));
+        };
+        let number = |what: &str| -> u64 {
+            raw.parse()
+                .unwrap_or_else(|_| fail(&format!("{what}={raw}: expected a number")))
+        };
+        match key {
+            // The reference takes these in bytes per second, not MB/s: `cSpeed=1000` is one
+            // kilobyte a second, so a target nobody can reach fails honestly instead of looking
+            // gentle. Naming the unit in the error is cheaper than a search over a wrong scale.
+            "compressionSpeed" | "cSpeed" => constraint.c_speed = number(key),
+            "decompressionSpeed" | "dSpeed" => constraint.d_speed = number(key),
+            "compressionMemory" | "cMem" => constraint.c_mem = Some(number(key)),
+            "strict" | "stc" => constraint.strictness = Some(number(key) as u32),
+            "maxTries" | "tries" => constraint.max_tries = number(key) as u32,
+            "memoLimitLog" | "memLog" => constraint.memo_log = Some(number(key) as u32),
+            "level" | "lvl" => {
+                constraint.level = Some(number(key) as u8);
+            }
+            "speedForRatio" | "speedRatio" => {
+                constraint.ratio_multiplier = raw
+                    .parse()
+                    .unwrap_or_else(|_| fail(&format!("{key}={raw}: expected a number")))
+            }
+            other => fail(&format!(
+                "unknown key '{other}' in --optimize; known: compressionSpeed/cSpeed, \
+                 decompressionSpeed/dSpeed, compressionMemory/cMem, strict/stc, maxTries/tries, \
+                 memoLimitLog/memLog, level/lvl, speedForRatio/speedRatio"
+            )),
+        }
+    }
+    if let Some(strictness) = constraint.strictness {
+        if strictness == 0 || strictness > 100 {
+            fail("strict= must be 1..=100");
+        }
+    }
+    constraint
 }
 
 fn read_u32(flag: &str, value: &str) -> u32 {
@@ -220,18 +297,23 @@ fn read_usize(flag: &str, value: &str) -> usize {
 
 fn usage() -> ! {
     println!(
-        "paramgrill: measure ruzstd parameter sets\n\
+        "paramgrill: measure and search ruzstd parameter sets\n\
          \n\
          usage: paramgrill -S<params> [options] [file...]\n\
          \x20      paramgrill --zstd=level=N [options] [file...]\n\
+         \x20      paramgrill --optimize=<target> [-S<fixed params>] [options] [file...]\n\
          \n\
          parameters  -S w<c> h<s> l<t> S ...   e.g. -Sw16c15h16s2l5t0S2\n\
          \x20           --zstd=wlog=16,clog=15,hlog=16,slog=2,mml=5,tlen=0,strat=2\n\
+         target      --optimize=compressionSpeed=<bytes/s>,decompressionSpeed=<bytes/s>,\n\
+         \x20                      compressionMemory=<bytes>,strict=<percent>,maxTries=<n>,\n\
+         \x20                      memoLimitLog=<log>,level=<n>,speedForRatio=<x>\n\
          options     -B#   cut the input into blocks of # bytes\n\
          \x20           -P#   generate a sample at #% compressibility (takes no file)\n\
          \x20           -t#   stop after # seconds; an incomplete row says so\n\
          \x20           -T#   level-1 target speed, for the level table (not built here)\n\
-         \x20           -s    one job per file, plus a total row\n"
+         \x20           -s    one job per file, plus a total row\n\
+         \x20           --no-seed   seed the search from level 1 only\n"
     );
     std::process::exit(0)
 }
@@ -279,76 +361,14 @@ fn run_job(job: &Job, options: &Options) -> Result<RunResult, String> {
         }
     };
 
-    // One compressor for the whole job, reused across blocks and runs: the pledge is set per block,
-    // so a `-B` run pays the per-block frame overhead without paying the constructor once per block
-    // - which the reference does not pay either.
-    let mut compressor = FrameCompressor::with_parameters(parameters, None);
-    let mut compress_times = Vec::with_capacity(RUNS);
-    let mut sizes = Vec::with_capacity(RUNS);
-    let mut last_frames: Vec<Vec<u8>> = Vec::new();
-    let mut runs_done = 0usize;
-    let started = Instant::now();
-    for _ in 0..RUNS {
-        let run_started = Instant::now();
-        let mut total = 0usize;
-        let mut frames = Vec::with_capacity(job.blocks.len());
-        for block in &job.blocks {
-            compressor.set_source_size(Some(block.len() as u64));
-            compressor.set_source(block.as_slice());
-            compressor.set_drain(Vec::new());
-            compressor.compress();
-            let frame = compressor
-                .take_drain()
-                .ok_or("the compressor produced no drain")?;
-            total += frame.len();
-            frames.push(frame);
-        }
-        compress_times.push(run_started.elapsed().as_secs_f64());
-        sizes.push(total);
-        last_frames = frames;
-        runs_done += 1;
-        if let Some(limit) = options.time_limit_s {
-            if started.elapsed().as_secs_f64() >= limit {
-                break;
-            }
-        }
-    }
-
-    // The size is a property of the encoder, not of the machine: a different number on a second run
-    // is a defect, and the reference's R would drift with it.
-    if sizes.iter().any(|size| *size != sizes[0]) {
-        return Err(format!(
-            "compressed size is not deterministic across runs: {sizes:?}"
-        ));
-    }
-    let c_size = sizes[0];
-    if c_size == 0 {
-        return Err("the encoder produced empty frames".to_string());
-    }
-
-    // Every frame is round-tripped, not just the last one: with `-B` a broken block is as broken as
-    // a broken file, and the sum being plausible would hide it.
-    let mut decode_seconds = 0.0;
-    for (block, frame) in job.blocks.iter().zip(&last_frames) {
-        let start = Instant::now();
-        let mut decoder = StreamingDecoder::new(std::io::Cursor::new(frame.as_slice()))
-            .map_err(|error| format!("a block does not decode: {error:?}"))?;
-        let mut out = Vec::new();
-        std::io::Read::read_to_end(&mut decoder, &mut out)
-            .map_err(|error| format!("a block does not decode: {error}"))?;
-        decode_seconds += start.elapsed().as_secs_f64();
-        if out != *block {
-            return Err("a block round-trips to different bytes".to_string());
-        }
-    }
-
+    let (measured, runs) = bench::measure(job, parameters, options.time_limit_s)?;
     let completeness = match options.time_limit_s {
-        Some(limit) if runs_done < RUNS => Some(format!(
-            "-t{} stopped after {runs_done} of {RUNS} runs ({:.2}s elapsed): the row is the median \
-             of {runs_done} run{}, not of {RUNS}",
+        Some(limit) if runs < bench::RUNS => Some(format!(
+            "-t{} stopped after {runs} of {} runs: the row is the median of {runs} run{}, not of {}",
             limit as u32,
-            started.elapsed().as_secs_f64(),
-            if runs_done == 1 { "" } else { "s" }
+            bench::RUNS,
+            if runs == 1 { "" } else { "s" },
+            bench::RUNS
         )),
         _ => None,
     };
@@ -360,12 +380,198 @@ fn run_job(job: &Job, options: &Options) -> Result<RunResult, String> {
                 Mode::Custom(params) => *params,
                 Mode::Level(number) => level_params(*number, raw_len),
             },
-            ratio: raw_len as f64 / c_size as f64,
-            compress_mbps: mbps(raw_len, median(compress_times)),
-            decompress_mbps: mbps(raw_len, decode_seconds),
+            ratio: measured.ratio(raw_len),
+            compress_mbps: measured.c_speed_mbps(),
+            decompress_mbps: measured.d_speed_mbps(),
         },
         completeness,
     ))
+}
+
+/// The search for one job: seed from the levels, climb, then move between strategies.
+fn optimise_job(job: &Job, options: &Options, mut constraint: Constraint) {
+    let raw_len = job.raw_len();
+    let fixed = match &options.mode {
+        Mode::Custom(params) => *params,
+        Mode::Level(number) => level_params(*number, raw_len),
+    };
+
+    let mut bench_call = |params: &Params| -> Result<bench::Measured, String> {
+        let translated = params_map::translate(params)?;
+        bench::measure(job, translated.parameters, None).map(|(measured, _)| measured)
+    };
+
+    // Level mode: the level's own numbers are the thing to beat, not a wall to satisfy.
+    let level_target = constraint.level.map(|level| {
+        let numeric = CompressionLevel::numeric(level);
+        let parameters = CompressionParameters::for_size(numeric, Some(raw_len));
+        match bench::measure(job, parameters, None) {
+            Ok((measured, _)) => measured,
+            Err(error) => fail(&error),
+        }
+    });
+    if let Some(level) = level_target {
+        let strictness = constraint.effective_strictness() as u64;
+        constraint.c_speed = level.c_speed * strictness / 100;
+        constraint.d_speed = level.d_speed * strictness / 100;
+        // Said before the search, not after: on a loaded machine the same set measures 393 and 733
+        // MB/s in two consecutive processes, so a floor taken from a measurement can move between
+        // runs. The search is still steered by size, and the floor decides feasibility - which is
+        // the reference's arrangement, and its limitation.
+        eprintln!(
+            "note: level={} takes its speed floor from a measurement ({} / {} bytes/s); on a \
+             loaded machine the winner can differ between runs. A target with no measured term \
+             (cSpeed/dSpeed/cMem only) is reproducible.",
+            constraint.level.unwrap_or(0),
+            constraint.c_speed,
+            constraint.d_speed
+        );
+    }
+
+    // Seeds: each level's row, with whatever `-S` fixed laid over it.
+    let last_seed = if options.no_seed { 1 } else { SEED_LEVELS };
+    let mut seeds = Vec::new();
+    for level in 1..=last_seed {
+        let mut params = level_params(level, raw_len);
+        for var in Var::ALL {
+            if let Some(value) = fixed.get(var) {
+                params.set(var, value);
+            }
+        }
+        params = params_map::effective(&params.sanitized());
+        if !params.valid() {
+            continue;
+        }
+        let translated = match params_map::translate(&params) {
+            Ok(translated) => translated,
+            Err(error) => fail(&error),
+        };
+        match bench_call(&params) {
+            Ok(measured) => seeds.push(Candidate {
+                params,
+                measured,
+                memory: optimizer::estimate_memory(&translated.parameters),
+            }),
+            Err(error) => fail(&error),
+        }
+    }
+    if seeds.is_empty() {
+        fail("no seed level produced a measurable parameter set");
+    }
+    let seed_benchmarks = seeds.len() as u64;
+
+    let fixed_strategy = fixed.get(Var::Strat);
+    let max_block_len = job
+        .blocks
+        .iter()
+        .map(|block| block.len() as u64)
+        .max()
+        .unwrap_or(1);
+    // What may move: everything `-S` did not name. `strat` is excluded because the loop over
+    // strategies moves it wholesale rather than one step at a time.
+    let vary: Vec<Var> = fixed
+        .free_variables()
+        .into_iter()
+        .filter(|var| *var != Var::Strat)
+        .collect();
+    let mut optimizer = Optimizer::new(
+        constraint,
+        level_target,
+        raw_len,
+        max_block_len,
+        vary,
+        Rng::new(0x5eed),
+        &mut bench_call,
+    );
+    let winner = match optimizer.run(&seeds, fixed_strategy) {
+        Ok(winner) => winner,
+        Err(error) => fail(&error),
+    };
+    let (memo_hits, _memo_stores, memo_entries) = optimizer.memo_stats();
+
+    if !optimizer.is_feasible(&winner) {
+        // The reference's `No feasible solution found`. The best candidate is printed with the
+        // reason it does not pass, because a search that returns its best-of-bad as a winner is
+        // the failure mode this whole task exists to avoid.
+        let measured = &winner.measured;
+        eprintln!(
+            "paramgrill: no feasible solution for {}\n\
+             \x20 best measured: R={:.3} at {:.1} MB/s - {:.1} MB/s, memory {} bytes\n\
+             \x20 it fails:{}",
+            constraint.describe(),
+            measured.ratio(raw_len),
+            measured.c_speed_mbps(),
+            measured.d_speed_mbps(),
+            winner.memory,
+            failures_against(&constraint, measured, winner.memory)
+        );
+        eprintln!(
+            "note: {} parameter sets measured ({} seeds + {} in the search, {memo_hits} memo hits, {memo_entries} memo entries)",
+            seed_benchmarks + optimizer.benchmarks,
+            seed_benchmarks,
+            optimizer.benchmarks
+        );
+        std::process::exit(1);
+    }
+
+    let entry = Entry {
+        level: None,
+        params: winner.params,
+        ratio: winner.measured.ratio(raw_len),
+        compress_mbps: winner.measured.c_speed_mbps(),
+        decompress_mbps: winner.measured.d_speed_mbps(),
+    };
+    print_entry(&entry, None);
+    println!("--zstd={}", zstd_line(&winner.params));
+    eprintln!(
+        "note: {} parameter sets measured ({} seeds + {} in the search, {memo_hits} memo hits, {memo_entries} memo entries)",
+        seed_benchmarks + optimizer.benchmarks,
+        seed_benchmarks,
+        optimizer.benchmarks
+    );
+}
+
+/// Why a candidate failed, named one constraint at a time - not "did not pass".
+fn failures_against(constraint: &Constraint, measured: &bench::Measured, memory: u64) -> String {
+    let mut reasons = Vec::new();
+    if constraint.c_speed != 0 && measured.c_speed < constraint.c_speed {
+        reasons.push(format!(
+            " cSpeed {} < {}",
+            measured.c_speed, constraint.c_speed
+        ));
+    }
+    if constraint.d_speed != 0 && measured.d_speed < constraint.d_speed {
+        reasons.push(format!(
+            " dSpeed {} < {}",
+            measured.d_speed, constraint.d_speed
+        ));
+    }
+    if let Some(limit) = constraint.c_mem {
+        if memory > limit {
+            reasons.push(format!(" cMem {memory} > {limit}"));
+        }
+    }
+    if reasons.is_empty() {
+        " nothing, which means the search lost its own winner".to_string()
+    } else {
+        reasons.join(";")
+    }
+}
+
+/// The winner as a command line the reference's own binary would accept.
+fn zstd_line(params: &Params) -> String {
+    let params = params.with_minimums();
+    Var::ALL
+        .iter()
+        .map(|var| {
+            format!(
+                "{}={}",
+                var.long_name(),
+                params.get(*var).unwrap_or(var.min())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 #[derive(Default)]
@@ -453,13 +659,7 @@ fn strategy_number(strategy: ruzstd::encoding::Strategy) -> u32 {
     }
 }
 
-fn median(mut values: Vec<f64>) -> f64 {
-    values.sort_by(|a, b| a.partial_cmp(b).expect("no NaN in a duration"));
-    values[values.len() / 2]
-}
-
-/// MB/s at the reference's unit: one megabyte is 1 000 000 bytes, so bytes per microsecond is the
-/// same number.
+/// MB/s at the reference's unit: one megabyte is 1 000 000 bytes.
 fn mbps(bytes: u64, seconds: f64) -> f64 {
     if seconds <= 0.0 {
         return 0.0;

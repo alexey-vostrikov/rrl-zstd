@@ -37,6 +37,11 @@ cli = ["std", "hash"]
 # Deterministic counters for the matcher's inner loops, so a "which is faster" question can be
 # answered on a machine whose timings are noise. Costs nothing when off.
 instrumentation = ["std"]
+# Reverts the fast loop's step to the dense one this crate used before ZSTD-1.26.6. Off by default:
+# the step is the reference's 8 now, because measurements showed it costs nothing in size and saves
+# up to 13x the loop iterations on incompressible data. This exists so the old behaviour stays one
+# flag away, and so the two can still be compared on one input.
+fast-step-13 = []
 dict_builder = ["std", "dep:fastrand"]
 hash = ["dep:twox-hash"]
 fuzz_exports = []

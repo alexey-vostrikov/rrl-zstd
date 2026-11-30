@@ -682,6 +682,7 @@ impl CompressionParameters {
 mod tests {
     use super::*;
     use crate::encoding::match_generator::{DEFAULT_WINDOW_BLOCKS, MIN_MATCH_LEN};
+    use alloc::format;
     use core::convert::TryFrom;
 
     /// The table, spelled out. `from_level` is a transcription of what the encoder did before this
@@ -960,6 +961,208 @@ mod tests {
                     params.min_match
                 );
             }
+        }
+    }
+
+    /// One row of `docs/cparams-1.4.8.tsv`.
+    struct DumpRow {
+        size: u64,
+        level: u8,
+        window_log: u32,
+        chain_log: u32,
+        hash_log: u32,
+        search_log: u32,
+        min_match: u32,
+        target_length: u32,
+        strategy: &'static str,
+    }
+
+    /// The reference's answers, read from the committed dump rather than retyped.
+    ///
+    /// `docs/cparams-1.4.8.tsv` is `ZSTD_getCParams(level, srcSize, 0)` from a zstd 1.4.8 build,
+    /// produced by `scripts/cparams_dump.c`. Including it means the test cannot drift from the
+    /// dump: changing a number in either one fails here. A transcribed copy inside the test
+    /// would have been a second table to keep right, which is the mistake this whole module
+    /// exists to stop making.
+    fn dump_rows() -> alloc::vec::Vec<DumpRow> {
+        const DUMP: &str = include_str!("../../../docs/cparams-1.4.8.tsv");
+        DUMP.lines()
+            .filter(|line| !line.starts_with('#') && !line.starts_with("size\t"))
+            .map(|line| {
+                let columns: alloc::vec::Vec<&str> = line.split('\t').collect();
+                assert_eq!(9, columns.len(), "malformed dump row: {line}");
+                DumpRow {
+                    size: columns[0].parse().expect("size"),
+                    level: columns[1].parse().expect("level"),
+                    window_log: columns[2].parse().expect("windowLog"),
+                    chain_log: columns[3].parse().expect("chainLog"),
+                    hash_log: columns[4].parse().expect("hashLog"),
+                    search_log: columns[5].parse().expect("searchLog"),
+                    min_match: columns[6].parse().expect("minMatch"),
+                    target_length: columns[7].parse().expect("targetLength"),
+                    strategy: match columns[8] {
+                        "fast" => "fast",
+                        "dfast" => "dfast",
+                        "greedy" => "greedy",
+                        "lazy" => "lazy",
+                        "lazy2" => "lazy2",
+                        "btlazy2" => "btlazy2",
+                        other => panic!("unexpected strategy {}", other),
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// The strategy the dump names, as this crate runs it.
+    ///
+    /// `btlazy2` maps to `Lazy { depth: 2 }`: there is no binary tree here, and the row the
+    /// reference serves with one is served with the same search minus the tree. It is the only
+    /// strategy column this crate does not implement.
+    fn expected_strategy(name: &str) -> Strategy {
+        match name {
+            "fast" => Strategy::Fast,
+            "dfast" => Strategy::DFast,
+            "greedy" => Strategy::Greedy,
+            "lazy" => Strategy::Lazy { depth: 1 },
+            "lazy2" | "btlazy2" => Strategy::Lazy { depth: 2 },
+            other => panic!("unexpected strategy {}", other),
+        }
+    }
+
+    /// Every row of every band, against the numbers the reference returned.
+    ///
+    /// The dump covers all four bands and both sides of each boundary: 1024 and 16384 are the
+    /// `<= 16 KB` row, 100000 and 131072 the `<= 128 KB` one, 200000 and 262144 the `<= 256 KB`
+    /// one, and 300000, 8.6 MB and 20.6 MB the large one. 262144 is the boundary the reference
+    /// compares with `<=`, so it must take the 256 KB row - and the dump says it does.
+    #[test]
+    fn every_numeric_row_matches_the_reference_dump() {
+        const BANDS: [(u64, SizeBand); 9] = [
+            (1024, SizeBand::Tiny),
+            (16384, SizeBand::Tiny),
+            (100_000, SizeBand::Small),
+            (131_072, SizeBand::Small),
+            (200_000, SizeBand::Medium),
+            (262_144, SizeBand::Medium),
+            (300_000, SizeBand::Large),
+            (8_600_000, SizeBand::Large),
+            (20_600_000, SizeBand::Large),
+        ];
+        let block = super::super::match_generator::SLICE_SIZE;
+
+        let rows = dump_rows();
+        assert_eq!(81, rows.len(), "nine levels over nine sizes");
+
+        for row in rows {
+            let case = format!("size {} level {}", row.size, row.level);
+            let params = CompressionParameters::for_size(
+                CompressionLevel::numeric(row.level),
+                Some(row.size),
+            );
+
+            let band = BANDS
+                .iter()
+                .find(|(size, _)| *size == row.size)
+                .map(|(_, band)| *band)
+                .expect("every dump size has a band");
+            assert_eq!(
+                band,
+                SizeBand::of(Some(row.size)),
+                "{case}: the dump size must sit in this band"
+            );
+
+            // The row's windowLog, then the source cap: `min(ceil(size / 128 KiB), 2^(W-17))`.
+            // Blocks, not windowLog, are what the matcher keeps; a row below windowLog 17 still
+            // gets one block, which is why the declared window is `max(W, 17)`.
+            let need = row.size.div_ceil(block as u64);
+            let cap = if row.window_log >= 17 {
+                1usize << (row.window_log - 17)
+            } else {
+                1
+            };
+            let expected_blocks = core::cmp::min(need, cap as u64) as usize;
+            assert_eq!(
+                expected_blocks, params.window_blocks,
+                "{case}: window blocks"
+            );
+            let declared_log = (params.window_blocks * block).next_power_of_two().ilog2();
+            assert_eq!(
+                core::cmp::max(row.window_log, 17),
+                declared_log,
+                "{case}: declared windowLog, floored at this crate's one-block window"
+            );
+
+            assert_eq!(Some(row.hash_log), params.hash_log, "{case}: hashLog");
+            assert_eq!(Some(row.chain_log), params.chain_log, "{case}: chainLog");
+            assert_eq!(Some(row.search_log), params.search_log, "{case}: searchLog");
+            assert_eq!(
+                Some(row.target_length),
+                params.target_length,
+                "{case}: targetLength is carried, not read"
+            );
+            assert_eq!(
+                core::cmp::max(row.min_match, MIN_MATCH_LEN as u32),
+                params.min_match as u32,
+                "{case}: minMatch, floored at the format's {MIN_MATCH_LEN}"
+            );
+            assert_eq!(
+                expected_strategy(row.strategy),
+                params.strategy,
+                "{case}: strategy"
+            );
+
+            // `1 << searchLog` probes count the bucket head, so the walk behind it is one less.
+            let walks_a_chain = !matches!(params.strategy, Strategy::Fast | Strategy::DFast);
+            let expected_depth = if walks_a_chain {
+                ((1u32 << row.search_log) - 1) as u8
+            } else {
+                0
+            };
+            assert_eq!(
+                expected_depth, params.chain_depth,
+                "{case}: chainDepth from searchLog"
+            );
+        }
+    }
+
+    /// A source with no declared size takes the large row, as the reference does with
+    /// `ZSTD_CONTENTSIZE_UNKNOWN`.
+    #[test]
+    fn an_unknown_source_size_takes_the_large_row() {
+        for level in 1..=9u8 {
+            let unknown_size =
+                CompressionParameters::for_size(CompressionLevel::numeric(level), None);
+            let large =
+                CompressionParameters::for_size(CompressionLevel::numeric(level), Some(1 << 30));
+            assert_eq!(
+                large.strategy, unknown_size.strategy,
+                "level {level}: strategy"
+            );
+            assert_eq!(
+                large.min_match, unknown_size.min_match,
+                "level {level}: minMatch"
+            );
+            assert_eq!(
+                large.chain_depth, unknown_size.chain_depth,
+                "level {level}: depth"
+            );
+            assert_eq!(
+                large.hash_log, unknown_size.hash_log,
+                "level {level}: hashLog"
+            );
+            assert_eq!(
+                large.chain_log, unknown_size.chain_log,
+                "level {level}: chainLog"
+            );
+            // The window is the row's whole cap rather than the source's, since there is no
+            // source size to cap it with.
+            let row = DEFAULT_PARAMETERS[0][level as usize];
+            assert_eq!(
+                1usize << (row.window_log - 17),
+                unknown_size.window_blocks,
+                "level {level}: an undeclared size keeps the row's window"
+            );
         }
     }
 

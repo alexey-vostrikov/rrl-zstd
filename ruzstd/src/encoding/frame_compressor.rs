@@ -450,6 +450,44 @@ mod tests {
         );
     }
 
+    /// Every numeric level compresses and round-trips, in more than one band.
+    ///
+    /// The parameter tests pin what each row asks for and the matcher test pins that the numbers
+    /// reach the loops; this is the end-to-end check that the loops actually run. 16 385 bytes is
+    /// one past the 16 KiB boundary on purpose: the rows on either side ask for different
+    /// strategies, and an off-by-one there is exactly what a size-keyed table breaks on.
+    #[test]
+    fn every_numeric_level_compresses_and_round_trips() {
+        // Repeats short and long, so fast, dfast, greedy and lazy all find something.
+        let data: Vec<u8> = (0..200_000usize)
+            .map(|i| ((i % 251) as u8).wrapping_add(((i / 1000) % 7) as u8))
+            .collect();
+        for level in 1..=9u8 {
+            for size in [1000usize, 16_385, 200_000] {
+                let source = &data[..size];
+                let mut output: Vec<u8> = Vec::new();
+                let mut compressor = FrameCompressor::with_source_size(
+                    super::CompressionLevel::numeric(level),
+                    source.len() as u64,
+                );
+                compressor.set_source(source);
+                compressor.set_drain(&mut output);
+                compressor.compress();
+
+                let mut decoder = FrameDecoder::new();
+                let mut decoded = Vec::with_capacity(source.len());
+                decoder.decode_all_to_vec(&output, &mut decoded).unwrap();
+                assert_eq!(source, decoded.as_slice(), "level {level}, {size} bytes");
+                assert!(
+                    output.len() < source.len(),
+                    "level {}, {} bytes: the frame must be smaller than the source",
+                    level,
+                    size
+                );
+            }
+        }
+    }
+
     #[test]
     #[should_panic(expected = "window blocks must be between")]
     fn window_blocks_are_bounded() {

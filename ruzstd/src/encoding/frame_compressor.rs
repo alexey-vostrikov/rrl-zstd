@@ -388,10 +388,14 @@ mod tests {
     /// The window in the frame header must follow the number of blocks the matcher
     /// keeps: the decoder allocates exactly that much history, and a frame that
     /// declares less than it uses would decode into garbage.
+    ///
+    /// Four sizes rather than `1..=MAX_WINDOW_BLOCKS`: each iteration allocates and compresses
+    /// `blocks * 128 KiB`, so the full sweep is 136 blocks of work for four distinct header
+    /// values. The set below still covers the endpoints of the guard.
     #[test]
     fn window_blocks_change_the_declared_window() {
         let block = super::super::match_generator::SLICE_SIZE;
-        for blocks in 1..=super::super::match_generator::MAX_WINDOW_BLOCKS {
+        for blocks in [1, 2, 8, 16] {
             let data = vec![0u8; block * blocks + 1024];
             let mut output: Vec<u8> = Vec::new();
             let mut compressor =
@@ -411,6 +415,38 @@ mod tests {
                 "{blocks} block(s) should declare windowLog {expected_log}"
             );
         }
+    }
+
+    /// A source larger than eight blocks must not trip the window guard.
+    ///
+    /// `CompressionParameters::for_size` returns sixteen blocks for a large source since the
+    /// window was raised to `windowLog` 21, but `MAX_WINDOW_BLOCKS` still said eight. Release
+    /// builds do not check, so every measurement passed; a debug build panicked in
+    /// `set_window_blocks` with "window blocks out of range" on any input over 1 MiB. The test
+    /// runs in debug, where the assertion is live, so it fails if the guard slips behind the
+    /// table again.
+    ///
+    /// The input is all zeros on purpose: each block takes the RLE path and never enters the
+    /// search, so the test pays for the header and the guard, not for a debug-build lazy2 pass
+    /// over 2 MiB.
+    #[test]
+    fn a_source_wider_than_eight_blocks_is_accepted_and_declared() {
+        let block = super::super::match_generator::SLICE_SIZE;
+        // One byte past sixteen blocks: `for_size` clamps to sixteen, which the guard must allow.
+        let data = vec![0u8; 16 * block + 1];
+        let mut output: Vec<u8> = Vec::new();
+        let mut compressor =
+            FrameCompressor::with_source_size(super::CompressionLevel::Default, data.len() as u64);
+        compressor.set_source(data.as_slice());
+        compressor.set_drain(&mut output);
+        compressor.compress();
+
+        let descriptor = output[5];
+        let window_log = 10 + (descriptor >> 3) as u32;
+        assert_eq!(
+            21, window_log,
+            "sixteen blocks are windowLog 21, the cap the reference's levels 3 and up use"
+        );
     }
 
     #[test]

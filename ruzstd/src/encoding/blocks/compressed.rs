@@ -752,6 +752,21 @@ fn compress_literals(
         return None;
     }
 
+    // The reference does not even attempt Huffman on a short literal run: `srcSize <=
+    // COMPRESS_LITERALS_SIZE_MIN` (63) goes straight to `ZSTD_noCompressLiterals`, and the
+    // threshold drops to 6 when a previous table is reusable, because then only the treeless
+    // header is at stake. Building the tree costs a histogram over the run, a sort, and the
+    // table description - all of which is wasted when the description cannot pay for itself.
+    //
+    // Measured on a 172-byte ACL descriptor, where the whole fixed cost is 18 us: this is
+    // where a large part of it sat. `literals.len() == 0` and the all-equal case are handled
+    // above, so the comparison happens only for a run that could have been compressed.
+    let min_lit_size = if last_table.is_some() { 6 } else { 63 };
+    if literals.len() <= min_lit_size {
+        raw_literals(literals, writer);
+        return None;
+    }
+
     let new_encoder_table = huff0_encoder::HuffmanTable::build_from_data(literals);
 
     let (encoder_table, new_table) = if let Some(_table) = last_table {

@@ -1,0 +1,9 @@
+[package]
+name = "paramgrill"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Parameter search for the ruzstd encoder, in the reference's own output format"
+
+[dependencies]
+ruzstd = { path = "../ruzstd" }

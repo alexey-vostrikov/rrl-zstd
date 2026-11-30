@@ -1,0 +1,792 @@
+//! The reference CLI's arguments, parsed the way `zstdcli.c` parses them.
+//!
+//! Two things are being honoured here and they are different:
+//!
+//! * **The spelling.** `-19`, `--fast=3`, `-o file`, `-ofile`, `-dcv`, `--` and `-` for standard
+//!   input all have to be accepted exactly as the reference accepts them, because a script that
+//!   calls `zstd` must be able to call this binary unchanged.
+//! * **The honesty about what cannot be done.** Every key the reference documents is in [`SUPPORT`],
+//!   with the effect of not honouring it: [`Effect::Frame`] when the output bytes would differ,
+//!   [`Effect::Result`] when the outcome (which files exist where) would differ, [`Effect::None`]
+//!   when nothing observable changes. A key nobody classified is a compile error in the test, not a
+//!   silent pass-through - `every_documented_key_is_classified` reads the reference's own help text
+//!   from `docs/zstd-cli-1.4.8-help.txt` and checks the table against it.
+
+use std::path::PathBuf;
+
+/// What the run is for - the reference's `g_decompress`, `g_testMode`, `g_listMode` and friends.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Compress,
+    Decompress,
+    /// `--test`: decode and verify, write nothing.
+    Test,
+    /// `-l`: print frame information.
+    List,
+    Help,
+    Version,
+}
+
+/// The level, in the reference's two spellings.
+///
+/// `-19` and `--fast=19` are not the same thing at all: the first selects row 19 of
+/// `ZSTD_defaultCParameters`, the second selects row 0 with `targetLength` 19, which the fast loop
+/// reads as its step. Keeping them apart in the type is what stops the CLI from turning one into
+/// the other.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Level {
+    /// `-#`: a row of the parameter table, 1 to 22 (20 and above need `--ultra`).
+    Numeric(i32),
+    /// `--fast[=#]`: the negative levels, i.e. row 0 with a widened fast step.
+    Fast(i32),
+}
+
+impl Level {
+    /// The reference's number for this level, negative for the fast spellings.
+    pub const fn number(self) -> i32 {
+        match self {
+            Level::Numeric(level) => level,
+            Level::Fast(acceleration) => -acceleration,
+        }
+    }
+}
+
+impl Default for Level {
+    /// The reference's default is level 3.
+    fn default() -> Self {
+        Level::Numeric(3)
+    }
+}
+
+/// What not honouring a key costs.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Effect {
+    /// Acceptable: the frame and the outcome are the same as the reference's.
+    None,
+    /// The outcome differs: which files are written, where, or whether at all.
+    Result,
+    /// The compressed bytes differ.
+    Frame,
+}
+
+/// One documented key and what this build does with it.
+pub struct Support {
+    /// The key as the reference documents it, minus any `#`/`[=#]` argument placeholder.
+    pub key: &'static str,
+    pub effect: Effect,
+    /// Why, in the terms a user can act on.
+    pub why: &'static str,
+}
+
+const fn ok(key: &'static str) -> Support {
+    Support {
+        key,
+        effect: Effect::None,
+        why: "",
+    }
+}
+
+const fn no(key: &'static str, effect: Effect, why: &'static str) -> Support {
+    Support { key, effect, why }
+}
+
+/// Every key `zstd -H` documents, and what this build does with it.
+///
+/// The order follows the reference's help text so a reader can walk the two side by side.
+pub const SUPPORT: &[Support] = &[
+    // Usage
+    no(
+        "-#",
+        Effect::Frame,
+        "levels 16..=22 need the optimal parsers this crate does not implement; 1..=15 work, \
+         20..=22 need --ultra as in the reference",
+    ),
+    ok("-d"),
+    no(
+        "-D",
+        Effect::Frame,
+        "no dictionary path: the encoder cannot attach one, so a dictionary-compressed frame \
+         would differ",
+    ),
+    ok("-o"),
+    ok("-f"),
+    ok("--rm"),
+    ok("-k"),
+    ok("-h"),
+    ok("-H"),
+    // Advanced
+    ok("-V"),
+    ok("-c"),
+    ok("-v"),
+    ok("-q"),
+    ok("--progress"),
+    ok("--no-progress"),
+    ok("-r"),
+    no(
+        "--filelist",
+        Effect::Result,
+        "not implemented; name the files on the command line",
+    ),
+    no(
+        "--output-dir-flat",
+        Effect::Result,
+        "not implemented; the output path is <input>.zst next to the input",
+    ),
+    no(
+        "--output-dir-mirror",
+        Effect::Result,
+        "not implemented; the output path is <input>.zst next to the input",
+    ),
+    ok("--check"),
+    no(
+        "--no-check",
+        Effect::Frame,
+        "the XXH64 checksum is part of the frame this build writes (the `hash` feature); dropping \
+         it would be a different frame",
+    ),
+    ok("--"),
+    // Compression
+    ok("--ultra"),
+    no(
+        "--long",
+        Effect::Frame,
+        "long-distance matching changes the window and the parameters, and is not implemented",
+    ),
+    ok("--fast"),
+    no(
+        "--adapt",
+        Effect::Frame,
+        "adaptive level changes the frame per block, and is not implemented",
+    ),
+    no(
+        "-T",
+        Effect::None,
+        "single-threaded: the frame is that of one thread, which is a legal reading of -T, and the \
+         speed is not",
+    ),
+    no(
+        "-B",
+        Effect::Frame,
+        "job size changes block boundaries, and is not implemented",
+    ),
+    no(
+        "--single-thread",
+        Effect::None,
+        "already single-threaded",
+    ),
+    no(
+        "--rsyncable",
+        Effect::Frame,
+        "rsync-friendly block boundaries are not implemented",
+    ),
+    no(
+        "--exclude-compressed",
+        Effect::Result,
+        "not implemented; every named file is compressed",
+    ),
+    no(
+        "--stream-size",
+        Effect::Frame,
+        "the frame content size in the header would change; this build writes no content size",
+    ),
+    no(
+        "--size-hint",
+        Effect::Frame,
+        "the hint picks the parameter row, and is not implemented",
+    ),
+    no(
+        "--target-compressed-block-size",
+        Effect::Frame,
+        "block sizing is not implemented",
+    ),
+    no(
+        "--no-dictID",
+        Effect::Frame,
+        "no dictionary support, so there is no dictionary ID to withhold",
+    ),
+    no(
+        "--compress-literals",
+        Effect::Frame,
+        "forcing literal mode changes the frame, and is not implemented",
+    ),
+    no(
+        "--no-compress-literals",
+        Effect::Frame,
+        "forcing literal mode changes the frame, and is not implemented",
+    ),
+    no(
+        "--format",
+        Effect::Frame,
+        "only --format=zstd is supported; gzip, xz and lzma are other codecs",
+    ),
+    // Decompression
+    ok("-l"),
+    ok("--test"),
+    no(
+        "-M",
+        Effect::None,
+        "the memory limit is not enforced; a frame needing more already fails on allocation",
+    ),
+    no(
+        "--sparse",
+        Effect::None,
+        "files are written densely, which is a legal result of asking for sparse output",
+    ),
+    no(
+        "--no-sparse",
+        Effect::None,
+        "files are already written densely",
+    ),
+    // Dictionary builder
+    no(
+        "--train",
+        Effect::Result,
+        "dictionary training is a separate tool here: see the `dict_builder` feature",
+    ),
+    no("--train-cover", Effect::Result, "dictionary training is not in this binary"),
+    no(
+        "--train-fastcover",
+        Effect::Result,
+        "dictionary training is not in this binary",
+    ),
+    no(
+        "--train-legacy",
+        Effect::Result,
+        "dictionary training is not in this binary",
+    ),
+    no(
+        "--maxdict",
+        Effect::Result,
+        "dictionary training is not in this binary",
+    ),
+    no(
+        "--dictID",
+        Effect::Result,
+        "dictionary training is not in this binary",
+    ),
+    // Benchmark
+    no(
+        "-b",
+        Effect::Result,
+        "benchmarking is not in this binary; `cargo run --example bench` measures levels",
+    ),
+    no("-e", Effect::Result, "benchmarking is not in this binary"),
+    no("-i", Effect::Result, "benchmarking is not in this binary"),
+    no("-S", Effect::Result, "benchmarking is not in this binary"),
+    no(
+        "--priority",
+        Effect::None,
+        "process priority is not set; the scheduler decides",
+    ),
+];
+
+/// The classification of a key, with `#` placeholders and `--no-`/`[no-]` handled by the caller.
+pub fn support_for(key: &str) -> Option<&'static Support> {
+    SUPPORT.iter().find(|entry| entry.key == key)
+}
+
+/// Everything the command line said, resolved.
+#[derive(Debug)]
+pub struct Options {
+    pub mode: Mode,
+    pub level: Level,
+    pub ultra: bool,
+    /// `-c`: write to standard output.
+    pub to_stdout: bool,
+    /// `-o FILE`.
+    pub output: Option<PathBuf>,
+    /// `-f`: overwrite without asking, follow links.
+    pub force: bool,
+    /// `--rm`.
+    pub remove_source: bool,
+    /// `-q` count.
+    pub quiet: u8,
+    /// `-v` count.
+    pub verbose: u8,
+    /// `-r`.
+    pub recursive: bool,
+    /// Files to act on; empty means standard input.
+    pub files: Vec<PathBuf>,
+    /// Keys accepted with no effect, already worded for the user.
+    pub notes: Vec<String>,
+    /// Keys whose effect cannot be delivered, with the effect and the reason.
+    pub unsupported: Vec<(&'static str, Effect, &'static str)>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Compress,
+            level: Level::default(),
+            ultra: false,
+            to_stdout: false,
+            output: None,
+            force: false,
+            remove_source: false,
+            quiet: 0,
+            verbose: 0,
+            recursive: false,
+            files: Vec::new(),
+            notes: Vec::new(),
+            unsupported: Vec::new(),
+        }
+    }
+}
+
+impl Options {
+    /// The frame-changing refusals, which have to be raised before any file is touched.
+    pub fn refusals(&self) -> Vec<(&'static str, Effect, &'static str)> {
+        self.unsupported
+            .iter()
+            .copied()
+            .filter(|(_, effect, _)| *effect != Effect::None)
+            .collect()
+    }
+}
+
+/// Parse `argv` (without the program name), the way `zstdcli.c` does.
+pub fn parse<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Result<Options, String> {
+    let mut options = Options::default();
+    let mut args: Vec<std::ffi::OsString> = args.into_iter().collect();
+    args.reverse();
+    // A stack, so `-o` can take the next argument without an index to thread through.
+    let mut rest = args;
+
+    while let Some(argument) = rest.pop() {
+        let text = argument.to_string_lossy().into_owned();
+        if text == "--" {
+            // Everything after this is a file, including things that look like keys. `rest` is a
+            // reversed stack, so draining it yields the tail backwards.
+            let mut tail: Vec<PathBuf> = rest.drain(..).map(PathBuf::from).collect();
+            tail.reverse();
+            options.files.extend(tail);
+            break;
+        }
+        if text == "-" {
+            // Standard input, spelled as a file.
+            options.files.push(PathBuf::from("-"));
+            continue;
+        }
+        if let Some(long) = text.strip_prefix("--") {
+            apply_long(&mut options, long, &text, &mut rest)?;
+        } else if let Some(short) = text.strip_prefix('-') {
+            apply_short(&mut options, short, &text, &mut rest)?;
+        } else {
+            options.files.push(PathBuf::from(argument));
+        }
+    }
+    resolve(&mut options);
+    Ok(options)
+}
+
+/// The reference's own corrections, applied once every key has been read.
+///
+/// `zstd` does not reject a level that is too high: it prints `Warning : compression level higher
+/// than max, reduced to 19` and carries on (`-99` works, `tests/playTests.sh` says so). It does
+/// reject a number that does not fit (`-5000000000`: `numeric value overflows 32-bit unsigned
+/// int`), and `--fast=200000` is accepted and clamped to 999. Reproducing the corrections keeps a
+/// script that asks for `-99` working; inventing refusals would not.
+fn resolve(options: &mut Options) {
+    // The ceilings are checked from the top of the axis down, and `--ultra` decides which one
+    // applies: without it 19 is the maximum even if the number says 22 or 99.
+    match options.level {
+        Level::Numeric(level) if level > 19 && !options.ultra => {
+            options.level = Level::Numeric(19);
+            note(
+                options,
+                "-#",
+                "compression level higher than max, reduced to 19",
+            );
+        }
+        Level::Numeric(level) if level > 22 => {
+            options.level = Level::Numeric(22);
+            note(
+                options,
+                "-#",
+                "compression level higher than max, reduced to 22",
+            );
+        }
+        Level::Fast(acceleration) if acceleration > 999 => {
+            options.level = Level::Fast(999);
+            note(options, "--fast", "acceleration over 999, reduced to 999");
+        }
+        _ => {}
+    }
+}
+
+/// A long key: `--name`, `--name=value`, or `--name value` for the ones that take an argument.
+fn apply_long(
+    options: &mut Options,
+    body: &str,
+    whole: &str,
+    rest: &mut Vec<std::ffi::OsString>,
+) -> Result<(), String> {
+    let (name, value) = match body.split_once('=') {
+        Some((name, value)) => (name, Some(value.to_string())),
+        None => (body, None),
+    };
+    let value_or_next =
+        |rest: &mut Vec<std::ffi::OsString>, flag: &str| -> Result<String, String> {
+            match rest.pop() {
+                Some(next) => Ok(next.to_string_lossy().into_owned()),
+                None => Err(format!("{flag} needs an argument")),
+            }
+        };
+
+    match name {
+        "fast" => {
+            let acceleration = match &value {
+                Some(raw) => read_number("--fast", raw)?,
+                None => 1,
+            };
+            if acceleration < 1 {
+                return Err("--fast=0: the acceleration is at least 1".to_string());
+            }
+            options.level = Level::Fast(acceleration);
+        }
+        "ultra" => options.ultra = true,
+        "rm" => options.remove_source = true,
+        "check" => note(options, "--check", "the frame carries an XXH64 checksum"),
+        "no-check" => record(options, "--no-check"),
+        "test" => options.mode = Mode::Test,
+        "long" => record(options, "--long"),
+        "adapt" => record(options, "--adapt"),
+        "single-thread" => record(options, "--single-thread"),
+        "rsyncable" => record(options, "--rsyncable"),
+        "exclude-compressed" => record(options, "--exclude-compressed"),
+        "no-dictID" => record(options, "--no-dictID"),
+        "compress-literals" => record(options, "--compress-literals"),
+        "no-compress-literals" => record(options, "--no-compress-literals"),
+        "progress" | "no-progress" => note(
+            options,
+            &format!("--{name}"),
+            "nothing is printed while working",
+        ),
+        "sparse" | "no-sparse" => record(options, &format!("--{name}")),
+        "priority" => {
+            if value.is_none() {
+                value_or_next(rest, "--priority")?;
+            }
+            record(options, "--priority");
+        }
+        "stream-size" | "size-hint" | "target-compressed-block-size" | "maxdict" | "dictID" => {
+            if value.is_none() {
+                value_or_next(rest, whole)?;
+            }
+            record(options, &format!("--{name}"));
+        }
+        "format" => {
+            let format = match value {
+                Some(value) => value,
+                None => value_or_next(rest, "--format")?,
+            };
+            if format == "zstd" {
+                // The only format this build writes; the reference's default, stated explicitly.
+                note(options, "--format=zstd", "this is the only format written");
+            } else {
+                record(options, "--format");
+            }
+        }
+        "filelist" | "output-dir-flat" | "output-dir-mirror" | "train" | "train-cover"
+        | "train-fastcover" | "train-legacy" => record(options, &format!("--{name}")),
+        other => return Err(format!("unknown option --{other}")),
+    }
+    Ok(())
+}
+
+/// A short key or a cluster of them: `-19`, `-dcv`, `-o file`, `-ofile`.
+fn apply_short(
+    options: &mut Options,
+    body: &str,
+    whole: &str,
+    rest: &mut Vec<std::ffi::OsString>,
+) -> Result<(), String> {
+    // `-#`: the reference treats a leading digit as the level and nothing else follows.
+    if body.starts_with(|c: char| c.is_ascii_digit()) {
+        // No range check here: the reference reduces a level that is too high rather than refusing
+        // it, and that correction is `resolve`'s job once `--ultra` has been seen.
+        options.level = Level::Numeric(read_number("-#", body)?);
+        return Ok(());
+    }
+
+    let mut chars = body.char_indices().peekable();
+    while let Some((index, letter)) = chars.next() {
+        // The argument of a key that takes one: the rest of this cluster, or the next argument.
+        let mut take_value = |rest: &mut Vec<std::ffi::OsString>| -> Result<String, String> {
+            let tail: String = body[index + letter.len_utf8()..].to_string();
+            if !tail.is_empty() {
+                // Consume the cluster: the argument is the rest of it.
+                while chars.next().is_some() {}
+                return Ok(tail);
+            }
+            match rest.pop() {
+                Some(next) => Ok(next.to_string_lossy().into_owned()),
+                None => Err(format!("-{letter} needs an argument")),
+            }
+        };
+        match letter {
+            'd' => options.mode = Mode::Decompress,
+            'z' => options.mode = Mode::Compress,
+            'c' => options.to_stdout = true,
+            'f' => options.force = true,
+            'k' => (), // preserve the source: our behaviour already
+            'q' => options.quiet = options.quiet.saturating_add(1),
+            'v' => options.verbose = options.verbose.saturating_add(1),
+            'r' => options.recursive = true,
+            'l' => options.mode = Mode::List,
+            't' => {
+                // `-t` is the test mode; `-T#` is the thread count, which is upper case.
+                options.mode = Mode::Test;
+            }
+            'h' | 'H' => options.mode = Mode::Help,
+            'V' => options.mode = Mode::Version,
+            'o' => options.output = Some(PathBuf::from(take_value(rest)?)),
+            'D' => {
+                take_value(rest)?;
+                record(options, "-D");
+            }
+            'T' => {
+                let threads = take_value(rest)?;
+                read_number("-T", &threads)?;
+                record(options, "-T");
+            }
+            'B' => {
+                let size = take_value(rest)?;
+                read_number("-B", &size)?;
+                record(options, "-B");
+            }
+            'M' => {
+                let limit = take_value(rest)?;
+                read_number("-M", &limit)?;
+                record(options, "-M");
+            }
+            'b' | 'e' | 'i' => {
+                if chars.peek().is_some() {
+                    // `-b3` and alike: the number is part of the cluster.
+                    while chars.next().is_some() {}
+                }
+                record(options, &format!("-{letter}"));
+            }
+            'S' => record(options, "-S"),
+            'p' => record(options, "--priority"),
+            other => return Err(format!("unknown option -{other} in '{whole}'")),
+        }
+    }
+    Ok(())
+}
+
+/// Add the key to the unsupported list, if it is not there already.
+fn record(options: &mut Options, key: &str) {
+    let Some(support) = support_for(key) else {
+        // Only reachable for a key the table forgot; the test catches it, and the user gets the
+        // same refusal rather than a silent ignore.
+        options.unsupported.push((
+            "--unknown",
+            Effect::Frame,
+            "a documented key with no entry in this build's table",
+        ));
+        return;
+    };
+    if !options
+        .unsupported
+        .iter()
+        .any(|(seen, _, _)| *seen == support.key)
+    {
+        options
+            .unsupported
+            .push((support.key, support.effect, support.why));
+    }
+}
+
+/// Add a note about a key that is honoured, so `-v` can repeat what was understood.
+fn note(options: &mut Options, key: &str, what: &str) {
+    if options.verbose > 0 {
+        options.notes.push(format!("{key}: {what}"));
+    }
+}
+
+fn read_number(flag: &str, raw: &str) -> Result<i32, String> {
+    // The reference's `readU32FromChar` accepts digits only, and reports an overflow with its own
+    // sentence; a suffix like `-19MB` would be a different key there too, so it is not guessed at.
+    raw.parse::<i32>().map_err(|error| match error.kind() {
+        std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
+            "numeric value overflows 32-bit unsigned int".to_string()
+        }
+        _ => format!("{flag}{raw}: expected a number"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(args: &[&str]) -> Options {
+        parse(args.iter().map(std::ffi::OsString::from)).expect("the arguments must parse")
+    }
+
+    fn refused(args: &[&str]) -> Vec<&'static str> {
+        let mut options = parsed(args);
+        options.unsupported.sort();
+        options
+            .refusals()
+            .into_iter()
+            .map(|(key, _, _)| key)
+            .collect()
+    }
+
+    #[test]
+    fn a_numeric_level_is_one_argument() {
+        assert_eq!(Level::Numeric(19), parsed(&["-19", "f"]).level);
+        assert_eq!(Level::Numeric(1), parsed(&["-1", "f"]).level);
+        // `-22` without `--ultra` is reduced to 19, as the reference does.
+        assert_eq!(Level::Numeric(19), parsed(&["-22", "f"]).level);
+        assert_eq!(Level::Numeric(22), parsed(&["-22", "--ultra", "f"]).level);
+    }
+
+    #[test]
+    fn a_fast_level_is_a_different_thing_from_the_same_number() {
+        assert_eq!(Level::Fast(1), parsed(&["--fast", "f"]).level);
+        assert_eq!(Level::Fast(5), parsed(&["--fast=5", "f"]).level);
+        // The numbers are equal in magnitude and not in meaning: this is the assertion that the
+        // two spellings never collapse into one.
+        assert_eq!(19, Level::Numeric(19).number());
+        assert_eq!(-19, Level::Fast(19).number());
+    }
+
+    #[test]
+    fn keys_cluster_and_take_their_arguments_both_ways() {
+        let options = parsed(&["-dcv", "-o", "out.zst", "in.zst"]);
+        assert_eq!(Mode::Decompress, options.mode);
+        assert!(options.to_stdout);
+        assert_eq!(1, options.verbose);
+        assert_eq!(Some(PathBuf::from("out.zst")), options.output);
+
+        // `-ofile`, the reference's glued form.
+        assert_eq!(
+            Some(PathBuf::from("out.zst")),
+            parsed(&["-oout.zst", "in.zst"]).output
+        );
+    }
+
+    #[test]
+    fn double_dash_stops_option_parsing() {
+        let options = parsed(&["-d", "--", "-19", "--fast"]);
+        assert_eq!(
+            vec![PathBuf::from("-19"), PathBuf::from("--fast")],
+            options.files
+        );
+    }
+
+    #[test]
+    fn a_bare_dash_is_standard_input() {
+        assert_eq!(vec![PathBuf::from("-")], parsed(&["-"]).files);
+    }
+
+    /// The reference does not refuse a level that is too high, it reduces it - and it does refuse a
+    /// number that does not fit, and an acceleration of zero. `tests/playTests.sh` pins all three:
+    /// `zstd -99` must work, `-5000000000` must fail, `--fast=0` must fail.
+    #[test]
+    fn levels_are_corrected_the_way_the_reference_corrects_them() {
+        // `-99` is reduced to 19 without `--ultra` and to 22 with it.
+        assert_eq!(Level::Numeric(19), parsed(&["-99", "f"]).level);
+        assert_eq!(Level::Numeric(22), parsed(&["-99", "--ultra", "f"]).level);
+        // `--fast=200000` is accepted and clamped to 999.
+        assert_eq!(Level::Fast(999), parsed(&["--fast=200000", "f"]).level);
+        // A number that does not fit is an error with the reference's own sentence.
+        let error = parse([std::ffi::OsString::from("-5000000000")]).unwrap_err();
+        assert!(error.contains("overflows 32-bit"), "{}", error);
+        // Zero acceleration is not a level.
+        assert!(parse([std::ffi::OsString::from("--fast=0")]).is_err());
+        // `-0` is the reference's "default level", which resolves to level 3's row.
+        assert_eq!(Level::Numeric(0), parsed(&["-0", "f"]).level);
+    }
+
+    /// The keys that would change the compressed bytes must stop the run before any file is
+    /// touched, and they must never be reported as merely noted.
+    #[test]
+    fn frame_changing_keys_are_refused() {
+        for (args, key) in [
+            (vec!["--long=27", "f"], "--long"),
+            (vec!["--adapt", "f"], "--adapt"),
+            (vec!["-B1024", "f"], "-B"),
+            (vec!["--rsyncable", "f"], "--rsyncable"),
+            (vec!["--no-check", "f"], "--no-check"),
+            (vec!["--compress-literals", "f"], "--compress-literals"),
+            (
+                vec!["--no-compress-literals", "f"],
+                "--no-compress-literals",
+            ),
+            (vec!["--format=gzip", "f"], "--format"),
+            (vec!["--stream-size=100", "f"], "--stream-size"),
+            (vec!["--size-hint=1000", "f"], "--size-hint"),
+            (vec!["-D", "dict", "f"], "-D"),
+        ] {
+            assert_eq!(vec![key], refused(&args), "{args:?} must refuse {key}");
+        }
+    }
+
+    /// `-T#` and `-M#` do not change the frame, so they are accepted; the run says so on stderr.
+    #[test]
+    fn keys_without_an_observable_effect_are_accepted() {
+        let options = parsed(&["-T4", "-M100", "--sparse", "f"]);
+        assert!(options.refusals().is_empty());
+        let mut seen: Vec<&str> = options.unsupported.iter().map(|(key, _, _)| *key).collect();
+        seen.sort_unstable();
+        // Sorted by byte: `--` sorts before `-M` and `-T` because its second byte is `-`.
+        assert_eq!(vec!["--sparse", "-M", "-T"], seen);
+        assert!(options
+            .unsupported
+            .iter()
+            .all(|(_, effect, _)| *effect == Effect::None));
+    }
+
+    /// Every key the reference documents is classified. The list comes from the reference's own
+    /// help text, so a key added to a newer `zstd` fails here rather than slipping through.
+    #[test]
+    fn every_documented_key_is_classified() {
+        let help = include_str!("../../../docs/zstd-cli-1.4.8-help.txt");
+        let mut keys: Vec<String> = Vec::new();
+        for line in help.lines() {
+            // Keys are the leading `-...` tokens of a help line, before the `:` or the argument.
+            let Some(head) = line.split(':').next() else {
+                continue;
+            };
+            for token in head.split_whitespace() {
+                if !token.starts_with('-') {
+                    continue;
+                }
+                keys.extend(documented_keys(token));
+            }
+        }
+        assert!(keys.len() > 40, "the help text must yield keys: {:?}", keys);
+        for key in &keys {
+            assert!(
+                support_for(key).is_some(),
+                "{} is documented by the reference and has no entry in SUPPORT",
+                key
+            );
+        }
+    }
+
+    /// One help token to the keys it names.
+    ///
+    /// Three shapes occur: `--[no-]check` names two keys, `--long[=#]` and `-b#` name one and hide
+    /// an argument placeholder, and `-#` is the numeric level and must survive as itself.
+    fn documented_keys(token: &str) -> Vec<String> {
+        if let Some(at) = token.find("[no-]") {
+            let (head, tail) = (&token[..at], &token[at + "[no-]".len()..]);
+            let bare = tail.trim_end_matches(']');
+            return vec![format!("{head}{bare}"), format!("{head}no-{bare}")];
+        }
+        let head = token
+            // `-h/-H` is one entry naming two keys, and `--long[=#]` hides an argument.
+            .split(['[', '=', '/'])
+            .next()
+            .unwrap_or(token)
+            .trim_end_matches('#');
+        if head.is_empty() || head == "-" {
+            return vec!["-#".to_string()];
+        }
+        vec![head.to_string()]
+    }
+}

@@ -192,15 +192,31 @@ struct FastWindow {
     window: usize,
     /// Set from the first block: the reference picks `mls` from the *source* size
     /// (`ZSTD_defaultCParameters`), 6 up to 256 KiB and 7 above.
+    ///
+    /// Only the named levels let the window decide. A numeric level carries the row's `minMatch`
+    /// as [`Self::fixed_mls`] instead, because the row already answered this question and the
+    /// first-block heuristic answers it differently for the 128-256 KiB band.
     sized: bool,
+    /// Whether `mls` is fixed by the parameter row rather than by [`Self::append`].
+    ///
+    /// True for numeric levels. Their row's `minMatch` (7 at level 1 above 256 KiB, 6 at level
+    /// 2, 5 elsewhere) is both the key length and the shortest match, and overriding it with
+    /// the block-size heuristic would silently substitute level 1's parameters for level 2's.
+    fixed_mls: bool,
     /// Length of the block being compressed: the part of `buf` that is not history yet.
     cur_len: usize,
 }
 
 impl FastWindow {
+    /// The named levels' window: `hashLog` 14 and `mls` from the block size, as before.
     fn new(window_size: usize, mls: usize) -> Self {
         // Level 1 keeps `hashLog` 14 for every source size the reference tabulates.
-        let hlog = 14;
+        Self::with_hash_log(window_size, mls, 14, false)
+    }
+
+    /// A window whose table is `1 << hlog` entries, with `mls` either fixed by the parameter row
+    /// (`fixed_mls`) or re-derived from the first block's size.
+    fn with_hash_log(window_size: usize, mls: usize, hlog: u32, fixed_mls: bool) -> Self {
         Self {
             buf: Vec::with_capacity(window_size + SLICE_SIZE),
             dropped: 0,
@@ -208,11 +224,12 @@ impl FastWindow {
             hlog,
             mls,
             min_emit: mls,
-            // `stepSize = targetLength + !(targetLength) + 1`, and level 1 keeps
-            // `targetLength` at 0, so the step starts at two bytes.
+            // `stepSize = targetLength + !(targetLength) + 1`, and every row this crate reaches
+            // keeps `targetLength` at 0 on the fast path, so the step starts at two bytes.
             step_size: 2,
             window: window_size,
             sized: false,
+            fixed_mls,
             cur_len: 0,
         }
     }
@@ -231,9 +248,13 @@ impl FastWindow {
         // not in the corpus, and the difference is a fraction of a percent either way.
         if !self.sized {
             self.sized = true;
-            let large = data.len() >= SLICE_SIZE;
-            self.mls = if large { 7 } else { 6 };
-            self.min_emit = self.mls;
+            // A numeric level's row already fixed `mls`; only the named levels take it from the
+            // first block's size.
+            if !self.fixed_mls {
+                let large = data.len() >= SLICE_SIZE;
+                self.mls = if large { 7 } else { 6 };
+                self.min_emit = self.mls;
+            }
         }
         self.buf.extend_from_slice(data);
         // Trim once the buffer holds a block more than the window needs, not on every
@@ -282,14 +303,22 @@ struct DFastWindow {
 }
 
 impl DFastWindow {
+    /// The named [`super::CompressionLevel::DoubleFast`] window: the constants of the level-3 row.
     fn new(window_size: usize, mls: usize) -> Self {
+        Self::with_hash_logs(window_size, mls, DFAST_HASH_LOG, DFAST_CHAIN_LOG)
+    }
+
+    /// A window with the reference's two table sizes, `hashLog` for the long table and
+    /// `chainLog` for the short one. Numeric levels pass their row's numbers; the named level
+    /// keeps the constants above.
+    fn with_hash_logs(window_size: usize, mls: usize, hbits_l: u32, hbits_s: u32) -> Self {
         Self {
             buf: Vec::with_capacity(window_size + SLICE_SIZE),
             dropped: 0,
-            table_long: alloc::vec![0u32; 1 << DFAST_HASH_LOG],
-            table_short: alloc::vec![0u32; 1 << DFAST_CHAIN_LOG],
-            hbits_l: DFAST_HASH_LOG,
-            hbits_s: DFAST_CHAIN_LOG,
+            table_long: alloc::vec![0u32; 1 << hbits_l],
+            table_short: alloc::vec![0u32; 1 << hbits_s],
+            hbits_l,
+            hbits_s,
             mls,
             min_emit: mls,
             window: window_size,
@@ -433,13 +462,28 @@ impl MatchGeneratorDriver {
         let min_match = self.match_generator.min_match;
         let window = self.match_generator.max_window_size;
         self.match_generator.fast = if parameters.strategy.uses_fast_window() {
-            Some(FastWindow::new(window, min_match))
+            // `hash_log` sizes the table. A parameter set that names one is speaking the
+            // reference's language, so its `min_match` is the key length for the whole frame
+            // (`fixed_mls`); the named level keeps the window's own block-size heuristic.
+            Some(match parameters.hash_log {
+                Some(hash_log) => FastWindow::with_hash_log(window, min_match, hash_log, true),
+                None => FastWindow::new(window, min_match),
+            })
         } else {
             None
         };
-        // dfast's short table is keyed on the same `min_match` bytes the reference calls `mls`.
+        // dfast's short table is keyed on the same `min_match` bytes the reference calls `mls`,
+        // and the two table sizes are the row's `hashLog` (long) and `chainLog` (short).
         self.match_generator.dfast = if parameters.strategy.uses_dfast_window() {
-            Some(DFastWindow::new(window, min_match))
+            Some(match (parameters.hash_log, parameters.chain_log) {
+                (None, None) => DFastWindow::new(window, min_match),
+                (hash_log, chain_log) => DFastWindow::with_hash_logs(
+                    window,
+                    min_match,
+                    hash_log.unwrap_or(DFAST_HASH_LOG),
+                    chain_log.unwrap_or(DFAST_CHAIN_LOG),
+                ),
+            })
         } else {
             None
         };
@@ -1598,6 +1642,7 @@ impl MatchGenerator {
             step_size,
             window,
             sized,
+            fixed_mls,
             cur_len: _,
         } = fast;
         let iend = buf.len();
@@ -1775,6 +1820,7 @@ impl MatchGenerator {
             step_size,
             window,
             sized,
+            fixed_mls,
             cur_len,
         });
     }
@@ -3899,5 +3945,77 @@ mod window_eviction {
             "после записи на 200 байт остаются она и одна предыдущая"
         );
         assert_eq!(300, generator.window_size);
+    }
+
+    /// The reference columns reach the state the loops read.
+    ///
+    /// A parameter that is carried but never applied is worse than a missing one: it makes a
+    /// report say "hashLog 17" about a table that is 1 << 14. These assertions are on the state
+    /// the loops index with, not on the parameter struct, so a `reset_with` that forgot to pass
+    /// the value on fails here even though the struct is right.
+    #[test]
+    fn hash_log_and_chain_log_size_the_windows_and_search_log_sets_the_walk() {
+        // Level 1 above 256 KiB: fast, hashLog 14, minMatch 7.
+        let level1 = CompressionParameters::for_size(CompressionLevel::numeric(1), Some(8_600_000));
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, level1.window_blocks);
+        driver.reset_with(&level1);
+        let fast = driver
+            .match_generator
+            .fast
+            .as_ref()
+            .expect("level 1 above 256 KiB is fast");
+        assert_eq!(14, fast.hlog, "level 1 hashLog");
+        assert_eq!(7, fast.mls, "level 1 minMatch is also its key length");
+        assert!(fast.fixed_mls, "the row's minMatch must not be re-derived");
+        assert_eq!(1 << 14, fast.table.len(), "the table is 1 << hlog");
+
+        // Level 2 below 256 KiB: still fast, but the <= 128 KiB row's hashLog 15 and minMatch 5.
+        let level2 = CompressionParameters::for_size(CompressionLevel::numeric(2), Some(100_000));
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, level2.window_blocks);
+        driver.reset_with(&level2);
+        let fast = driver
+            .match_generator
+            .fast
+            .as_ref()
+            .expect("level 2 below 256 KiB is fast");
+        assert_eq!(15, fast.hlog, "level 2 hashLog");
+        assert_eq!(5, fast.mls, "level 2 minMatch");
+
+        // Level 3 above 256 KiB: dfast, hashLog 17 (long) and chainLog 16 (short).
+        let level3 = CompressionParameters::for_size(CompressionLevel::numeric(3), Some(8_600_000));
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, level3.window_blocks);
+        driver.reset_with(&level3);
+        let dfast = driver
+            .match_generator
+            .dfast
+            .as_ref()
+            .expect("level 3 above 256 KiB is dfast");
+        assert_eq!((17, 16), (dfast.hbits_l, dfast.hbits_s), "level 3 tables");
+        assert_eq!(1 << 17, dfast.table_long.len());
+        assert_eq!(1 << 16, dfast.table_short.len());
+
+        // Level 9 above 256 KiB: lazy2 with searchLog 4, i.e. a walk of 15 older entries.
+        let level9 = CompressionParameters::for_size(CompressionLevel::numeric(9), Some(8_600_000));
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, level9.window_blocks);
+        driver.reset_with(&level9);
+        assert_eq!(
+            15, driver.match_generator.chain_depth,
+            "level 9 searchLog 4"
+        );
+        assert_eq!(2, driver.match_generator.lazy_depth, "level 9 is lazy2");
+
+        // The named levels keep their measured values, not the reference's numbers: DoubleFast
+        // is still the level-3 constants, and Fastest still lets the window derive `mls`.
+        let named = CompressionParameters::from_level(CompressionLevel::DoubleFast);
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, named.window_blocks);
+        driver.reset_with(&named);
+        let dfast = driver.match_generator.dfast.as_ref().expect("dfast");
+        assert_eq!((17, 16), (dfast.hbits_l, dfast.hbits_s));
+        let named = CompressionParameters::from_level(CompressionLevel::Fastest);
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, named.window_blocks);
+        driver.reset_with(&named);
+        let fast = driver.match_generator.fast.as_ref().expect("fast");
+        assert_eq!(14, fast.hlog);
+        assert!(!fast.fixed_mls, "the named level keeps the block-size rule");
     }
 }

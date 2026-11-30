@@ -28,7 +28,14 @@ use crate::params::{Params, Rng, Var};
 use crate::params_map;
 use crate::report::Entry;
 
-/// The reference tracks 22 levels; ours stops where `parameters.rs` stops.
+/// The levels this build can build a table over.
+///
+/// `parameters.rs` now resolves the whole axis (-999..=22), so this is not a limit of the
+/// parameters. It is a limit of the *encoder*: rows from 16 up name `btopt`/`btultra`/`btultra2`,
+/// which the matcher refuses, and rows 13..15 in the large band name `btlazy2`, whose tree
+/// currently searches only the last window entry (ZSTD-1.26.11) and measures twice as large as
+/// `lazy2`. A table built over 10..15 today would carry those numbers as if they were the best
+/// available, so it stops at 9 until the tree spans the window.
 pub const LEVELS: u8 = 9;
 
 /// `NB_LEVELS_TRACKED` in the reference: levels 10..22 exist there and are reported as uncovered.

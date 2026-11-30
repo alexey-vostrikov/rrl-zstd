@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
-# Full matrix: our encoder and the reference C, three levels, every input, size and time.
+# Full matrix: our encoder and the reference C, four levels, every input, size and time.
+#
+# The levels are 1, 3, 5 and 8. Level 5 is there because it is the reference's `ZSTD_greedy` row:
+# the parity stage needs our greedy measured on the same inputs as the rest, and on the same level
+# number the reference uses for it, or the comparison has nothing to stand on.
 #
 #   scripts/entropy-matrix.sh <dir-with-inputs> [ours|c|all]
 #
@@ -25,7 +29,7 @@ if [ ${#FILES[@]} -eq 0 ]; then echo "no inputs in $DIR" >&2; exit 1; fi
 printf 'encoder\tlevel\tfile\traw\tsize\tus\tok\n'
 
 if [ "$WHICH" = all ] || [ "$WHICH" = ours ]; then
-  for L in 1 3 8; do
+  for L in 1 3 5 8; do
     docker run --rm \
       -v "$REPO:/w" -v "rrl-cargo-bullseye:/cargo" -v "$HOME/.cache/rrl/target-zstd:/target" \
       -v "$DIR:/x:ro" -w /w -u 1000:1000 \
@@ -38,7 +42,7 @@ if [ "$WHICH" = all ] || [ "$WHICH" = ours ]; then
 fi
 
 if [ "$WHICH" = all ] || [ "$WHICH" = c ]; then
-  for L in 1 3 8; do
+  for L in 1 3 5 8; do
     for f in "${FILES[@]}"; do
       raw=$(stat -c%s "$DIR/$f")
       line=$("$ZSTD_BENCH" -b"$L" -i2 -q "$DIR/$f" 2>&1 | grep -E "^-${L}[[:space:]]" | head -1)

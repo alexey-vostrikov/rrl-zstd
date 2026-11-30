@@ -54,6 +54,103 @@ pub fn strategy_from_number(number: u32) -> Result<Strategy, String> {
     }
 }
 
+/// The reference's numbers replaced by the ones this crate will actually use.
+///
+/// Only `wlog` moves: our window is a whole number of 128 KiB blocks, so `wlog=10` and `wlog=23`
+/// both land on 17 and 21. Printing the number that was asked for would print a parameter set that
+/// was never measured - and `--zstd=wlog=23` means something else to the reference binary.
+pub fn effective(params: &Params) -> Params {
+    let mut out = *params;
+    if let Some(window_log) = params.get(Var::Wlog) {
+        let blocks = blocks_for_window_log(window_log);
+        out.set(Var::Wlog, effective_window_log(blocks));
+    }
+    out
+}
+
+/// `redundantParams`: a set that cannot be the answer, whatever it measures.
+///
+/// The reference's rules, in our units. Two of them need translating because our window is a
+/// whole number of 128 KiB blocks rather than a power of two:
+///
+/// * a window wider than the data has nothing to point back at - the reference compares
+///   `1 << (wlog - 1)` against the block size, we compare the block count against what the input
+///   needs;
+/// * `chainLog`/`searchLog`/`hashLog` bounds only apply where the chosen strategy reads them
+///   ([`Params::affects_output`]); the reference applies all three to every strategy because every
+///   one of its templates reads all three.
+///
+/// A set that is redundant is not measured at all. Measuring it would spend a benchmark and, worse,
+/// could win: a 2 MiB window on a 4 KB descriptor compresses the same and reads as an improvement
+/// in every column.
+pub fn redundant(params: &Params, block_len: u64, memory_limit: Option<u64>) -> bool {
+    let Ok(translated) = translate(params) else {
+        return true;
+    };
+    let parameters = translated.parameters;
+    if let Some(limit) = memory_limit {
+        if estimate_memory(&parameters) > limit {
+            return true;
+        }
+    }
+
+    const BLOCK: u64 = 128 * 1024;
+    let needed = block_len.max(1).div_ceil(BLOCK).max(1);
+    if parameters.window_blocks as u64 > needed {
+        return true;
+    }
+
+    let strategy = params.get(Var::Strat).unwrap_or(1);
+    let window_log = effective_window_log(parameters.window_blocks);
+    if Params::affects_output(Var::Clog, strategy) {
+        if let Some(chain_log) = params.get(Var::Clog) {
+            let limit = if strategy >= 6 {
+                window_log + 1
+            } else {
+                window_log
+            };
+            if chain_log > limit {
+                return true;
+            }
+        }
+    }
+    if Params::affects_output(Var::Slog, strategy) {
+        if let (Some(search_log), Some(chain_log)) = (params.get(Var::Slog), params.get(Var::Clog))
+        {
+            if search_log > chain_log {
+                return true;
+            }
+        }
+    }
+    if Params::affects_output(Var::Hlog, strategy) {
+        if let Some(hash_log) = params.get(Var::Hlog) {
+            if hash_log > window_log + 1 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Our estimate of what a parameter set makes the encoder hold.
+///
+/// The reference asks `ZSTD_estimateCStreamSize_usingCParams`; this crate has no such entry point,
+/// so the number comes from what the matcher allocates: the window in 128 KiB blocks, the
+/// flat-window hash tables where the strategy has them, and a block-sized scratch area. Comparable
+/// run to run, not comparable with the reference's - which is why a memory constraint is reported as
+/// ours rather than left looking like a transcription.
+pub fn estimate_memory(parameters: &CompressionParameters) -> u64 {
+    const BLOCK: u64 = 128 * 1024;
+    let mut total = parameters.window_blocks as u64 * BLOCK + BLOCK;
+    if let Some(hash_log) = parameters.hash_log {
+        total += (1u64 << hash_log.min(30)) * 4;
+    }
+    if let Some(chain_log) = parameters.chain_log {
+        total += (1u64 << chain_log.min(30)) * 4;
+    }
+    total
+}
+
 /// Translate a parameter set, filling unset values with the reference's minimums.
 pub fn translate(params: &Params) -> Result<Translated, String> {
     let params = params.with_minimums();
@@ -147,6 +244,47 @@ mod tests {
         let error = strategy_from_number(7).unwrap_err();
         assert!(error.contains("ZSTD_btopt"), "{error}");
         assert!(error.contains("not implemented"), "{error}");
+    }
+
+    /// `redundantParams`: a window wider than the data, a chain longer than the window, a hash
+    /// table wider than the window plus one - each refused before it is measured.
+    #[test]
+    fn a_window_wider_than_the_input_is_redundant() {
+        // 4 KB of data needs one 128 KiB block; two blocks have nothing extra to point at.
+        let one = Params::parse_spec("w17").unwrap();
+        let two = Params::parse_spec("w18").unwrap();
+        assert!(!super::redundant(&one, 4068, None));
+        assert!(super::redundant(&two, 4068, None));
+        // The same 18 is fine for a 200 KB block set.
+        assert!(!super::redundant(&two, 200_000, None));
+    }
+
+    #[test]
+    fn a_chain_or_hash_table_wider_than_the_window_is_redundant() {
+        let ok = Params::parse_spec("w17c16h17l5S2").unwrap();
+        assert!(!super::redundant(&ok, 200_000, None));
+        let chain_too_long = Params::parse_spec("w17c20h17l5S2").unwrap();
+        assert!(super::redundant(&chain_too_long, 200_000, None));
+        let hash_too_wide = Params::parse_spec("w17c16h20l5S2").unwrap();
+        assert!(super::redundant(&hash_too_wide, 200_000, None));
+    }
+
+    /// A parameter the chosen strategy does not read cannot make a set redundant: a `lazy2` set
+    /// with a chain log beyond the window measures exactly like one without it.
+    #[test]
+    fn the_bounds_only_apply_to_parameters_the_strategy_reads() {
+        let lazy = Params::parse_spec("w17c25h25l5S5").unwrap();
+        assert!(!super::redundant(&lazy, 200_000, None));
+        let dfast = Params::parse_spec("w17c25h25l5S2").unwrap();
+        assert!(super::redundant(&dfast, 200_000, None));
+    }
+
+    #[test]
+    fn a_memory_limit_makes_a_set_redundant_rather_than_infeasible() {
+        let params = Params::parse_spec("w18h17l5S1").unwrap();
+        let needed = estimate_memory(&translate(&params).unwrap().parameters);
+        assert!(!super::redundant(&params, 200_000, Some(needed)));
+        assert!(super::redundant(&params, 200_000, Some(needed - 1)));
     }
 
     #[test]

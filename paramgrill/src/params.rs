@@ -259,6 +259,177 @@ impl Params {
     }
 }
 
+/// `tlen_table` from `paramgrill.c`: the target lengths the search is allowed to name.
+///
+/// It is not a range, it is a list - the reference treats `targetLength` as one of seventeen
+/// values, and iterating it as `min + i` would name lengths nobody can use.
+pub const TLEN_TABLE: [u32; 17] = [
+    0, 1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 256, 512, 999,
+];
+
+impl Var {
+    /// `rangetable`: how many distinct values this parameter has.
+    pub const fn range(self) -> u32 {
+        match self {
+            // Contiguous from `min()` to `max()`, except `tlen`.
+            Var::Tlen => TLEN_TABLE.len() as u32,
+            other => other.max() - other.min() + 1,
+        }
+    }
+
+    /// `rangeMap`: the value at position `index` in the parameter's own enumeration.
+    pub fn value_at(self, index: u32) -> u32 {
+        let index = index.min(self.range() - 1);
+        match self {
+            Var::Tlen => TLEN_TABLE[index as usize],
+            other => other.min() + index,
+        }
+    }
+
+    /// `invRangeMap`: the position of `value`, clamped into the enumeration.
+    ///
+    /// A `tlen` the table does not name lands on the next larger entry, which is the reference's
+    /// binary-search result - it never rounds down, so a caller asking for 5 gets 6.
+    pub fn index_of(self, value: u32) -> u32 {
+        let value = value.clamp(self.min(), self.max());
+        match self {
+            Var::Tlen => match TLEN_TABLE.iter().position(|&entry| entry >= value) {
+                Some(index) => index as u32,
+                None => (TLEN_TABLE.len() - 1) as u32,
+            },
+            other => value - other.min(),
+        }
+    }
+}
+
+/// The cheapest set of parameter numbers the crate can act on, which bounds the search.
+///
+/// The reference searches strategies 1 to 9. Ours stops at 6 (`btlazy2`): `btopt`, `btultra` and
+/// `btultra2` are the optimal parsers this crate does not implement, and a search that wandered
+/// into them would report failures for a missing feature rather than for bad parameters.
+pub const STRATEGY_MAX: u32 = 6;
+
+impl Params {
+    /// Whether every value is inside the reference's range - `paramValid`.
+    pub fn valid(&self) -> bool {
+        Var::ALL.iter().all(|var| match self.get(*var) {
+            None => true,
+            Some(value) => value >= var.min() && value <= var.max(),
+        })
+    }
+
+    /// Move one parameter by `delta` positions, staying inside its enumeration - `paramVaryOnce`.
+    pub fn varied_once(&self, var: Var, delta: i32) -> Self {
+        let mut out = *self;
+        if let Some(value) = self.get(var) {
+            let index = var.index_of(value) as i32 + delta;
+            let index = index.clamp(0, var.range() as i32 - 1) as u32;
+            out.set(var, var.value_at(index));
+        }
+        out
+    }
+
+    /// The reference's `sanitizeParams`: drop the parameters the chosen strategy does not read.
+    ///
+    /// Two of these are the reference's own (a `fast` frame carries no chain and no search log, a
+    /// `dfast` one no search log); the third generalises its rule to our templates, where
+    /// `targetLength` is read by nothing at all - see [`Self::affects_output`].
+    ///
+    /// The reference *zeroes* them; this unsets them. Zero is a legal size for our tables - a
+    /// `hashLog` of 0 is one bucket - so a zero here would mean "the smallest table" rather than
+    /// "not used", and the translation would carry a number nobody chose.
+    pub fn sanitized(&self) -> Self {
+        let mut out = *self;
+        let clear = |out: &mut Self, var: Var| {
+            if out.get(var).is_some() {
+                out.vals[var.index()] = PARAM_UNSET;
+            }
+        };
+        match out.get(Var::Strat).unwrap_or(1) {
+            1 => {
+                clear(&mut out, Var::Clog);
+                clear(&mut out, Var::Slog);
+                clear(&mut out, Var::Tlen);
+            }
+            2 => {
+                clear(&mut out, Var::Slog);
+                clear(&mut out, Var::Tlen);
+            }
+            _ => clear(&mut out, Var::Tlen),
+        }
+        out
+    }
+
+    /// Whether varying this parameter can change a frame, for the given strategy.
+    ///
+    /// This is where the port stops being a transcription. The reference varies seven numbers and
+    /// all seven move its output; ours are read by templates that do not use all of them:
+    ///
+    /// * `wlog` always: it is the window in 128 KiB blocks.
+    /// * `mml` always: every strategy keys its search on the minimum match.
+    /// * `slog` for the suffix-store strategies (`greedy`, `lazy`, `lazy2`, `btlazy2`), where it
+    ///   becomes `chain_depth`; `fast` and `dfast` walk no chain.
+    /// * `hlog` and `clog` only where a flat-window strategy sizes a table from them: `fast` uses
+    ///   `hlog`, `dfast` uses both.
+    /// * `tlen` nowhere: only the optimal parser and the reference's fast-loop step read it.
+    ///
+    /// Searching a parameter that cannot move the output is not a smaller search, it is a search
+    /// that spends its budget on duplicates and reports the first of them as the winner.
+    pub const fn affects_output(var: Var, strategy: u32) -> bool {
+        match var {
+            Var::Wlog | Var::Mml => true,
+            Var::Slog => strategy >= 3,
+            Var::Hlog => strategy == 1 || strategy == 2,
+            Var::Clog => strategy == 2,
+            Var::Tlen => false,
+            Var::Strat => true,
+        }
+    }
+
+    /// The parameters worth searching, given what is already fixed - `variableParams`.
+    ///
+    /// A parameter that is set is a constraint, not a free variable, and this is the rule that
+    /// keeps the reference's behaviour: `-S` names what to hold, `--optimize` moves the rest.
+    pub fn free_variables(&self) -> Vec<Var> {
+        let strategy = self.get(Var::Strat).unwrap_or(1);
+        Var::ALL
+            .iter()
+            .copied()
+            .filter(|var| self.get(*var).is_none())
+            .filter(|var| Self::affects_output(*var, strategy))
+            .collect()
+    }
+}
+
+/// A small deterministic generator for the optimiser's random starts.
+///
+/// Not the reference's `FUZ_rand`: the numbers it produces are only ever used to pick a starting
+/// point inside this binary, and no result is comparable with the reference's search trace. What
+/// matters is that a run is reproducible, which a fixed seed and this generator give.
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Self(seed ^ 0x9e37_79b9_7f4a_7c15)
+    }
+
+    pub fn next_u32(&mut self) -> u32 {
+        // xorshift64*, truncated: two multiplying steps apart, and no table to carry.
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32
+    }
+
+    pub fn next_below(&mut self, bound: u32) -> u32 {
+        if bound == 0 {
+            0
+        } else {
+            self.next_u32() % bound
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

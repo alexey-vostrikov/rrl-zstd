@@ -257,6 +257,19 @@ impl FrameDecoder {
         state.check_sum
     }
 
+    /// Whether the frame header says a content checksum is present.
+    ///
+    /// The checksum's four bytes come after the last block, so [`Self::get_checksum_from_data`]
+    /// answers `None` until the frame has been decoded. A caller that only reads the header - a
+    /// `zstd -l`, say - needs the flag rather than the value, and this is that flag: it mirrors
+    /// `ZSTD_getFrameHeader`'s `fParams.checksumFlag`.
+    pub fn content_checksum_flag(&self) -> bool {
+        self.state
+            .as_ref()
+            .map(|state| state.frame_header.descriptor.content_checksum_flag())
+            .unwrap_or(false)
+    }
+
     /// Returns the checksum that was calculated while decoding.
     /// Only a sensible value after all decoded bytes have been collected/read from the FrameDecoder
     #[cfg(feature = "hash")]

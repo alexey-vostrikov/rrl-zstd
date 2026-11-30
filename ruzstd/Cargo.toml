@@ -30,6 +30,10 @@ zstd = "0.13.2"
 
 [features]
 default = ["hash", "std"]
+# A command line binary with the reference's own arguments. Not part of the default surface: a
+# library dependency should not compile a `main`, and the binary needs `hash` so its frames carry
+# the XXH64 checksum the reference writes by default.
+cli = ["std", "hash"]
 dict_builder = ["std", "dep:fastrand"]
 hash = ["dep:twox-hash"]
 fuzz_exports = []
@@ -42,3 +46,12 @@ rustc-dep-of-std = ["dep:core", "dep:alloc"]
 [[bench]]
 name = "decode_all"
 harness = false
+
+# The command line binary, built only with `--features cli`. It is named `zstd` on purpose: a script
+# that calls `zstd` must be able to call this one unchanged, and the arguments are the reference's.
+# `src/cli` is not auto-discovered as a binary, so an explicit entry is what keeps a plain
+# `cargo build` from compiling it.
+[[bin]]
+name = "zstd"
+path = "src/cli/main.rs"
+required-features = ["cli"]

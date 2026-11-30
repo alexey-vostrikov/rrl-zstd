@@ -30,13 +30,11 @@ use crate::report::Entry;
 
 /// The levels this build can build a table over.
 ///
-/// `parameters.rs` now resolves the whole axis (-999..=22), so this is not a limit of the
-/// parameters. It is a limit of the *encoder*: rows from 16 up name `btopt`/`btultra`/`btultra2`,
-/// which the matcher refuses, and rows 13..15 in the large band name `btlazy2`, whose tree
-/// currently searches only the last window entry (ZSTD-1.26.11) and measures twice as large as
-/// `lazy2`. A table built over 10..15 today would carry those numbers as if they were the best
-/// available, so it stops at 9 until the tree spans the window.
-pub const LEVELS: u8 = 9;
+/// `parameters.rs` resolves the whole axis (-999..=22), so this is not a limit of the parameters.
+/// It is a limit of the *encoder*: rows from 16 up name `btopt`/`btultra`/`btultra2`, which the
+/// matcher refuses. Everything up to 15 runs, including `btlazy2` over a window of many blocks -
+/// which it did not until `6e0848a` gave the tree the whole window (ZSTD-1.26.11).
+pub const LEVELS: u8 = 15;
 
 /// `NB_LEVELS_TRACKED` in the reference: levels 10..22 exist there and are reported as uncovered.
 pub const REFERENCE_LEVELS: u8 = 22;
@@ -546,12 +544,20 @@ mod tests {
         let ladder = constraints(1_000_000);
         let mut table = Table::new(LEVELS, 65_520);
         let params = Params::parse_spec("w17c6h6s1l5S1").unwrap();
-        // 200 kB/s against a ladder starting at 1 MB/s. The floors are 1 000 000, 765 625,
-        // 586 181, 448 730, 343 481, 262 915, 201 264, 154 065, 117 941 bytes/s, so 200 000 clears
-        // levels 8 and 9 and nothing above them.
+        // 200 kB/s against a ladder that starts at 1 MB/s and drops by 49/64 per level. The
+        // expectation is derived from the ladder rather than written down: the number of levels
+        // moved from 9 to 15, and a hard-coded answer would have to move with it without saying
+        // why, or go stale in a way no compiler would catch.
         let measured = speeds(200_000, 0);
+        let expected: Vec<u8> = (1..=LEVELS)
+            .filter(|level| ladder[*level as usize].c_speed_min <= 200_000)
+            .collect();
+        assert!(
+            expected.len() < LEVELS as usize,
+            "the case only means something if some levels are out of reach"
+        );
         let improved = table.offer(&params, &measured, &ladder);
-        assert_eq!(improved, vec![8, 9]);
+        assert_eq!(expected, improved);
     }
 
     /// The 2/level percent band: a bigger frame is refused, a smaller one is taken.

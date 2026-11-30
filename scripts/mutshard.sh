@@ -9,7 +9,36 @@
 # Usage:
 #   scripts/mutshard.sh <path/inside/repo> [shards]     # default 4 shards
 #
-# Environment: STATE (markers and logs), IMAGE, CARGO_VOLUME, SNAPSHOT, TIMEOUT.
+# Environment: STATE (markers and logs), IMAGE, CARGO_VOLUME, SNAPSHOT, TIMEOUT, IO_SHARE_PCT,
+# IO_DEVICE, IO_LIMIT.
+#
+# ---------------------------------------------------------------------------------------------
+# WHY THE RUN IS THROTTLED, AND WHY `ionice` IS NOT HOW
+#
+# The run copies the build directory once per mutant (`copy_target = true`), so it writes hundreds
+# of megabytes of SMALL files per shard. Unthrottled it competes with everything else on the machine
+# at equal weight, and a loaded host is exactly what turns honest mutants into `timeout` verdicts.
+#
+# `ionice` does nothing here: the root filesystem sits on an NVMe whose scheduler is `[none]`, and
+# `none` ignores ioprio. The limit applied below is cgroup v2 `io.max`, which sits below the
+# scheduler and does take effect.
+#
+# The ceiling was measured on this machine with `oflag=direct` (bypassing the page cache):
+#   sequential write 3.0 GB/s, sequential read 3.2 GB/s, 4 KiB writes 288 MB/s (~73 700 IOPS).
+# `IO_SHARE_PCT` is a share of THAT, and it is the share of the whole run, not of one shard: the
+# cgroup limit is per container, so four shards at 40 % each would ask for 160 % of the disk and
+# throttle nothing. The per-shard numbers are derived by dividing.
+#
+# BOTH limits are needed. `wbps` alone does not bind: measured with only `--device-write-bps
+# 1200mb`, 4 KiB writes still ran at 275 MB/s against 288 unthrottled, because the run never
+# reaches the byte ceiling. `wiops` is the one that actually limits a run of small files.
+#
+# The device must be the one the FILESYSTEM sits on, not the physical disk under it: a limit on
+# `/dev/nvme0n1` while the root is an LVM volume on that disk is accepted by docker and silently
+# does nothing. It is resolved below with `findmnt`, and a device that cannot be resolved is fatal
+# rather than silently unthrottled - a run that claims to be limited and is not is worse than one
+# that says it is not. Set `IO_LIMIT=0` to opt out on purpose.
+# ---------------------------------------------------------------------------------------------
 #
 # Two things had to be separate, both learned the hard way:
 #
@@ -68,18 +97,39 @@ SNAPSHOT=${SNAPSHOT:-HEAD}
 TIMEOUT=${TIMEOUT:-60}
 mkdir -p "$STATE/logs"
 
+# I/O and CPU share. The percentages are per RUN, split across shards below; see the header.
+DISK_WRITE_MB=${DISK_WRITE_MB:-3000}   # measured ceiling, MiB/s
+DISK_IOPS=${DISK_IOPS:-73700}          # measured ceiling, 4 KiB writes
+IO_SHARE_PCT=${IO_SHARE_PCT:-40}
+IO_DEVICE=${IO_DEVICE:-$(findmnt -no SOURCE --target "$REPO" 2>/dev/null)}
+IO_FLAGS=()
+if [ "${IO_LIMIT:-1}" != 0 ]; then
+  if [ -z "$IO_DEVICE" ] || [ ! -b "$IO_DEVICE" ]; then
+    printf 'ERROR: cannot resolve the block device backing %s (%s).\n' "$REPO" "${IO_DEVICE:-empty}" >&2
+    printf '       Set IO_DEVICE=/dev/... or IO_LIMIT=0 to run unthrottled on purpose.\n' >&2
+    exit 2
+  fi
+  shard_bps=${IO_WRITE_BPS:-$((DISK_WRITE_MB * IO_SHARE_PCT / 100 / SHARDS))}
+  shard_iops=${IO_WRITE_IOPS:-$((DISK_IOPS * IO_SHARE_PCT / 100 / SHARDS))}
+  IO_FLAGS=(--device-write-bps "$IO_DEVICE:${shard_bps}mb"
+            --device-write-iops "$IO_DEVICE:$shard_iops")
+fi
+CPU_SHARES=${CPU_SHARES:-512}
+NICE_LEVEL=${NICE_LEVEL:-10}
+
 tag=$(printf '%s' "$FILE" | tr '/' '_')
 
 run_in_container() {   # run_in_container <name> <workdir> <target-dir> <shell command>
   local name=$1 wd=$2 tgt=$3 cmd=$4
   docker run --rm --name "$name" \
-    --memory=6g --memory-swap=6g --cpus=4 \
+    --memory=6g --memory-swap=6g --cpus=4 --cpu-shares="$CPU_SHARES" \
+    "${IO_FLAGS[@]}" \
     -v "$wd:/w" -v "$CARGO_VOLUME:/cargo" -v "$tgt:/target" \
     -w /w -u 1000:1000 \
     -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_TERM_COLOR=never \
     -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_BUILD_JOBS=2 -e RUST_TEST_THREADS=2 \
     -e PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    "$IMAGE" sh -c "$cmd"
+    "$IMAGE" nice -n "$NICE_LEVEL" sh -c "$cmd"
 }
 
 # 1. List the mutants once, up front, and DEDUPLICATE. A failure here is fatal: sharding a list we

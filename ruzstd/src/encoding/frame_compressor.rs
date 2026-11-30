@@ -1,5 +1,6 @@
 //! Utilities and interfaces for encoding an entire frame. Allows reusing resources
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::convert::TryInto;
 #[cfg(feature = "hash")]
@@ -52,23 +53,64 @@ pub(crate) struct FseTables {
     /// The `Predefined` distributions from RFC 8878, built once per frame. They cost
     /// no description bytes, and the selection only reaches for them on blocks small
     /// enough that a custom description cannot pay for itself.
-    pub(crate) ll_default: FSETable,
-    pub(crate) ml_default: FSETable,
-    pub(crate) of_default: FSETable,
+    /// `Arc` rather than a plain value: these are the RFC 8878 constants, identical for every
+    /// frame, so building them once and sharing them is safe. Plain fields meant three table
+    /// builds per frame - and `FseTables::new` runs twice per `compress` (constructor and the
+    /// reuse reset), so six. Measured on a 172-byte input: 18 of the 67 microseconds of
+    /// fixed cost.
+    pub(crate) ll_default: Arc<FSETable>,
+    pub(crate) ml_default: Arc<FSETable>,
+    pub(crate) of_default: Arc<FSETable>,
 }
 
 impl FseTables {
-    pub fn new() -> Self {
+    /// The three `Predefined` distributions, built at most once per process.
+    ///
+    /// They are the RFC's constants; nothing about a frame changes them. Building them per
+    /// frame cost 7 microseconds in the constructor and another 11 inside `compress`, on a
+    /// 172-byte input where the whole fixed overhead is 67 - so the cache is not a micro
+    /// optimisation here, it is a third of the small-input cost.
+    #[cfg(feature = "std")]
+    fn defaults() -> [Arc<FSETable>; 3] {
         use super::blocks::compressed::{
             LL_DEFAULT, LL_DEFAULT_LOG, ML_DEFAULT, ML_DEFAULT_LOG, OF_DEFAULT, OF_DEFAULT_LOG,
         };
+        use std::sync::OnceLock;
+        static CACHE: OnceLock<[Arc<FSETable>; 3]> = OnceLock::new();
+        CACHE
+            .get_or_init(|| {
+                [
+                    Arc::new(build_table_from_probabilities(&LL_DEFAULT, LL_DEFAULT_LOG)),
+                    Arc::new(build_table_from_probabilities(&ML_DEFAULT, ML_DEFAULT_LOG)),
+                    Arc::new(build_table_from_probabilities(&OF_DEFAULT, OF_DEFAULT_LOG)),
+                ]
+            })
+            .clone()
+    }
+
+    /// Without `std` there is no place to keep a process-wide cache, so the tables are built
+    /// per frame - correct, and what every caller got before the cache existed.
+    #[cfg(not(feature = "std"))]
+    fn defaults() -> [Arc<FSETable>; 3] {
+        use super::blocks::compressed::{
+            LL_DEFAULT, LL_DEFAULT_LOG, ML_DEFAULT, ML_DEFAULT_LOG, OF_DEFAULT, OF_DEFAULT_LOG,
+        };
+        [
+            Arc::new(build_table_from_probabilities(&LL_DEFAULT, LL_DEFAULT_LOG)),
+            Arc::new(build_table_from_probabilities(&ML_DEFAULT, ML_DEFAULT_LOG)),
+            Arc::new(build_table_from_probabilities(&OF_DEFAULT, OF_DEFAULT_LOG)),
+        ]
+    }
+
+    pub fn new() -> Self {
+        let [ll_default, ml_default, of_default] = Self::defaults();
         Self {
             ll_previous: None,
             ml_previous: None,
             of_previous: None,
-            ll_default: build_table_from_probabilities(&LL_DEFAULT, LL_DEFAULT_LOG),
-            ml_default: build_table_from_probabilities(&ML_DEFAULT, ML_DEFAULT_LOG),
-            of_default: build_table_from_probabilities(&OF_DEFAULT, OF_DEFAULT_LOG),
+            ll_default,
+            ml_default,
+            of_default,
         }
     }
 }

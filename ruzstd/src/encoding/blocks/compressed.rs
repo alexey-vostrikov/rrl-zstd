@@ -90,7 +90,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
         };
         let ll_mode = choose_table(
             state.fse_tables.ll_previous.as_ref(),
-            Some(&state.fse_tables.ll_default),
+            Some(&*state.fse_tables.ll_default),
             LL_DEFAULT_LOG,
             &Stream {
                 codes: &codes,
@@ -104,7 +104,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
         );
         let ml_mode = choose_table(
             state.fse_tables.ml_previous.as_ref(),
-            Some(&state.fse_tables.ml_default),
+            Some(&*state.fse_tables.ml_default),
             ML_DEFAULT_LOG,
             &Stream {
                 codes: &codes,
@@ -121,7 +121,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
         let of_default = codes
             .iter()
             .all(|c| c.of as usize <= 28)
-            .then_some(&state.fse_tables.of_default);
+            .then_some(&*state.fse_tables.of_default);
         let of_mode = choose_table(
             state.fse_tables.of_previous.as_ref(),
             of_default,

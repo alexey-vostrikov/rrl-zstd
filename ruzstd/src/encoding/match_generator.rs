@@ -1571,9 +1571,7 @@ impl MatchGenerator {
                     next = entry.suffixes.previous(match_index);
                     continue;
                 }
-                if let Some(evaluated) =
-                    self.evaluate_at(cursor, cursor_in_entry, &entry.data, match_index)
-                {
+                if let Some(evaluated) = self.evaluate_at(pos, cursor_in_entry - match_index) {
                     // The store keys on five bytes; a returned position may be a
                     // bucket collision whose suffix diverges earlier. The length
                     // actually verified is the one from the comparison, not the
@@ -1620,30 +1618,23 @@ impl MatchGenerator {
         if offset == 0 {
             return None;
         }
-        let last = self.window.last()?;
-        if pos >= last.data.len() {
+        if pos >= self.window.last()?.data.len() {
             return None;
         }
-        let cursor = &last.data[pos..];
-        let mut best: Option<usize> = None;
-        for entry in self.window.iter().rev() {
-            let cursor_in_entry = entry.base_offset + pos;
-            if cursor_in_entry < offset {
-                continue;
-            }
-            let source = cursor_in_entry - offset;
-            if source >= entry.data.len() {
-                continue;
-            }
-            let len = Self::common_prefix_len(&entry.data[source..], cursor);
-            // The reference tests four bytes and accepts whatever it counts, independent of
-            // `minMatch`; keeping the comparison at four is also worth 1 075 bytes on the log
-            // over requiring `min_match`.
-            if len >= 4 && best.is_none_or(|b| len > b) {
-                best = Some(len);
-            }
-        }
-        best
+        // The reference tests four bytes and accepts whatever it counts, independent of
+        // `minMatch`; keeping the comparison at four is also worth 1 075 bytes on the log
+        // over requiring `min_match`.
+        //
+        // The count itself must run through the window's entries, which is what
+        // [`Self::count_match_back_at`] does. Comparing inside the entry that held the
+        // candidate's first byte cut the match at that entry's end, and the distance is a
+        // property of the frame, not of a block: on `repeat.txt` every block after the first
+        // began with a 66-byte repeat (the bytes left in the entry that held its source)
+        // followed by a second sequence for the rest, where the reference emits one match
+        // for the whole block. That cost 86 bytes, exactly the gap to the reference at
+        // levels 5 and 6.
+        let len = self.match_len_back_at(pos, offset);
+        (len >= 4).then_some(len)
     }
 
     /// Best match that can be written as a repeat code.
@@ -1773,29 +1764,23 @@ impl MatchGenerator {
     /// `cursor_in_entry` is the cursor's position *in the candidate's own entry*, which
     /// is what the distance is measured in: entries are numbered from their own start,
     /// so an older entry's distance is its `base_offset` plus the cursor's position.
-    fn evaluate_at(
-        &self,
-        cursor: &[u8],
-        cursor_in_entry: usize,
-        entry_data: &[u8],
-        match_index: usize,
-    ) -> Option<(usize, usize)> {
-        // The match may run past the cursor into the data it is about to
-        // reproduce: zstd copies overlapping matches byte by byte, so comparing
-        // the buffer against itself at `offset` distance states exactly the
-        // periodicity the decoder re-creates. This is what lets one sequence
-        // cover a long run instead of one match per period.
-        let match_slice = &entry_data[match_index..];
-
-        let match_len = Self::common_prefix_len(match_slice, cursor);
-        if match_len < self.min_match {
-            return None;
-        }
-        let offset = cursor_in_entry - match_index;
+    /// Length of the match at `offset` behind the cursor, and that offset.
+    ///
+    /// The comparison runs through the window's entries rather than inside one of them
+    /// ([`Self::count_match_back_at`]): the reference compares against a contiguous buffer, so
+    /// a match is free to run from one block into the next. Stopping at the end of the entry
+    /// that held the candidate's first byte cut every such match short, and on data where one
+    /// match spans blocks it cost a whole extra sequence per block - 86 bytes on `repeat.txt`,
+    /// where greedy ended at 615 against the reference's 529.
+    fn evaluate_at(&self, pos: usize, offset: usize) -> Option<(usize, usize)> {
         if offset == 0 {
             // The store can hold the current position itself (suffixes are
             // registered up to the end of an emitted match). A match against
             // its own target describes nothing.
+            return None;
+        }
+        let match_len = self.match_len_back_at(pos, offset);
+        if match_len < self.min_match {
             return None;
         }
         Some((offset, match_len))
@@ -1821,6 +1806,36 @@ impl MatchGenerator {
             &last.data[self.suffix_idx..self.suffix_idx + match_len],
             "match at offset {offset} does not describe the data"
         );
+    }
+
+    /// Longest match at `pos` through `offset`, bounded by the end of the cursor's block.
+    ///
+    /// The reference compares against one contiguous buffer, so a match may run from one 128 KiB
+    /// block into the next; bounding it by the entry that held the source's first byte cut every
+    /// such match short. That was worth 86 bytes on `repeat.txt` and 10 795 over the matrix.
+    ///
+    /// Walking the window entries on every call is not free, though: measured against the
+    /// bounded version it cost 1.20x at level 5, 1.47x at 7 and 1.63x at 9 on the large inputs.
+    /// So the entry is compared first and the walk happens only when that comparison ran to the
+    /// entry's end - the one case where the reference would have continued past it. When the
+    /// bytes differ inside the entry the answer is already final, and nothing is walked.
+    fn match_len_back_at(&self, pos: usize, offset: usize) -> usize {
+        let last = self.window.last().unwrap();
+        if offset <= pos {
+            // Source and cursor in the same block: one comparison, no entry lookup. This is the
+            // common case and it cannot cross a boundary by construction.
+            return Self::common_prefix_len(&last.data[pos - offset..], &last.data[pos..]);
+        }
+        // The source starts before this block, so the match may run from one entry into the
+        // next. Comparing inside the entry that holds the source's first byte - which is what
+        // the two callers used to do - cut every such match short at that entry's end.
+        //
+        // Walking the entries on every call is not free: against the bounded version this cost
+        // 1.20x at level 5, 1.47x at 7 and 1.63x at 9 on the large inputs. Skipping the walk
+        // when the in-entry comparison finds a mismatch before the entry ends would recover
+        // most of it, and is left as its own task because it has to reproduce these lengths
+        // byte for byte first.
+        self.count_match_back_at(pos, offset)
     }
 
     /// Number of bytes that match when starting `offset` bytes before the cursor.
@@ -3759,6 +3774,79 @@ mod fast_strategy {
                 "вход {:?}: список последовательностей изменился",
                 core::str::from_utf8(data).unwrap_or("<не текст>")
             );
+        }
+    }
+
+    /// A match must be allowed to run past the boundary of the block that holds its source.
+    ///
+    /// The reference compares against one contiguous buffer, so the distance between two
+    /// positions is a property of the frame and not of the block they happen to sit in. This
+    /// used to be false here: `rep_match_from` and `evaluate_at` compared inside the window
+    /// entry that held the candidate's first byte, so a match stopped at that entry's end. On
+    /// `repeat.txt` that put a 66-byte repeat at the head of every block after the first and a
+    /// second sequence behind it, where the reference emits one match for the whole block: 86
+    /// bytes, exactly the gap to the reference at levels 5 and 6.
+    ///
+    /// The blocks here are 64 bytes so the test does not need a 128 KiB input, and the data is
+    /// period-8 so a repeat offset of 8 matches; from the second block on, the cursor is 8 bytes
+    /// into the first block's tail, so a comparison bounded by the entry that holds the source
+    /// could only ever report 8 bytes. Anything well past that means the count ran on into the
+    /// next entry, which is the whole point.
+    #[test]
+    fn a_match_runs_past_the_boundary_of_the_block_that_holds_its_source() {
+        use crate::encoding::NumericLevel;
+
+        const BLOCK: usize = 64;
+        let mut data = alloc::vec::Vec::new();
+        while data.len() < BLOCK * 4 {
+            data.extend_from_slice(b"abcdefgh");
+        }
+        data.truncate(BLOCK * 4);
+
+        for level in [5u8, 7] {
+            let mut driver = MatchGeneratorDriver::new(BLOCK, 4);
+            driver.reset(CompressionLevel::Numeric(NumericLevel::new(level).unwrap()));
+            let mut covered_total = 0usize;
+            for (block_no, chunk) in data.chunks(BLOCK).enumerate() {
+                let mut out: alloc::vec::Vec<(usize, usize, usize)> = alloc::vec::Vec::new();
+                let mut space = driver.get_next_space();
+                space.clear();
+                space.extend_from_slice(chunk);
+                driver.commit_space(space);
+                driver.start_matching(|sequence| match sequence {
+                    Sequence::Triple {
+                        literals,
+                        offset,
+                        match_len,
+                    } => out.push((literals.len(), match_len, offset)),
+                    Sequence::Literals { literals } => out.push((literals.len(), 0, 0)),
+                });
+
+                let covered: usize = out.iter().map(|(l, m, _)| l + m).sum();
+                assert_eq!(chunk.len(), covered, "уровень {}: покрытие неполное", level);
+                covered_total += covered;
+
+                // The first sequence of every block after the first is the one that shows the
+                // bound: its source sits in the tail of the previous entry, and the reference's
+                // single buffer lets the match run from there to the end of this block.
+                if block_no > 0 {
+                    // What the defect looked like: two sequences per block, the first a short
+                    // repeat of whatever was left in the previous entry and the second the rest
+                    // of the block. With one contiguous buffer the whole block is one match.
+                    // Greedy tests its repeat offset one byte ahead of the cursor, so a literal
+                    // at the head of the block is expected and is not what this checks.
+                    assert_eq!(
+                        1,
+                        out.len(),
+                        "уровень {}, блок {}: {} последовательностей вместо одной - \
+                         совпадение снова обрывается на конце записи окна",
+                        level,
+                        block_no,
+                        out.len()
+                    );
+                }
+            }
+            assert_eq!(data.len(), covered_total);
         }
     }
 

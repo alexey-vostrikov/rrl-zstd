@@ -40,9 +40,11 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
     // literals section
 
     let mut writer = BitWriter::from(output);
-    // Always try Huffman and keep whichever is smaller: `compress_literals` rolls
-    // back to raw literals when the table does not pay for itself, so a length
-    // threshold on top of that only loses the cases where it would have paid.
+    // Whether to try Huffman at all is decided inside `compress_literals`, which keeps the
+    // reference's own bound (`srcSize <= 63`, or 6 with a reusable table) and then, above it,
+    // still rolls back to raw literals when the table does not pay for itself. Skipping the
+    // attempt below that bound is not the same as skipping the rollback: it saves the histogram,
+    // the sort and the table description, which the size test then throws away.
     if let Some(table) =
         compress_literals(&literals_vec, state.last_huff_table.as_ref(), &mut writer)
     {

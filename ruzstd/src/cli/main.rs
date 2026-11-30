@@ -214,6 +214,11 @@ fn compress(
     }
 
     let sink = destination(options, input, true)?;
+    if let Some(path) = &sink {
+        if same_file(input, path) {
+            return Err("the output would be the input; refusing to truncate the source".into());
+        }
+    }
     let target: Box<dyn Write> = match &sink {
         Some(path) => {
             Box::new(BufWriter::new(File::create(path).map_err(|error| {
@@ -225,10 +230,16 @@ fn compress(
             Box::new(BufWriter::new(io::stdout()))
         }
     };
-    let mut compressor = FrameCompressor::with_source_size(
-        CompressionLevel::numeric(numeric),
-        source_size.unwrap_or(0),
-    );
+    // A pledged size of zero means "an empty file", not "unknown": `for_size(Some(0))` lands in the
+    // <=16 KB band, where level 12 is `btopt` - so claiming zero for standard input would both pick
+    // the wrong row and panic on a level that works everywhere else. Unknown is the `new` path,
+    // which resolves against the large row, exactly as the reference does with
+    // `ZSTD_CONTENTSIZE_UNKNOWN`.
+    let level = CompressionLevel::numeric(numeric);
+    let mut compressor = match source_size {
+        Some(size) => FrameCompressor::with_source_size(level, size),
+        None => FrameCompressor::new(level),
+    };
     compressor.set_source(reader);
     let mut target = target;
     compressor.set_drain(&mut target);
@@ -258,7 +269,15 @@ fn decompress(
     let sink = if test_only {
         None
     } else {
-        destination(options, input, false)?
+        let sink = destination(options, input, false)?;
+        if let Some(path) = &sink {
+            if same_file(input, path) {
+                return Err(
+                    "the output would be the input; refusing to truncate the source".into(),
+                );
+            }
+        }
+        sink
     };
     let mut target: Box<dyn Write> = match &sink {
         Some(path) => {
@@ -402,6 +421,37 @@ fn overwrite_check(options: &Options, path: &Path) -> Result<PathBuf, String> {
         return Err(format!("{} exists; use -f to overwrite", path.display()));
     }
     Ok(path.to_path_buf())
+}
+
+/// The input must never be the output, with or without `-f`.
+///
+/// `-fo tmp tmp` truncates the source before a byte is read, and the frame written is then the
+/// compression of nothing. The reference refuses it (`playTests.sh`: "zstd compression overwrote
+/// the input file"), and `-f` does not make it acceptable - it is not an overwrite question, it is
+/// the input disappearing.
+fn same_file(input: &Path, output: &Path) -> bool {
+    if input == Path::new("-") {
+        return false;
+    }
+    if input == output {
+        return true;
+    }
+    match (std::fs::canonicalize(input), std::fs::canonicalize(output)) {
+        (Ok(input), Ok(output)) => input == output,
+        // The output usually does not exist yet; comparing the parent's canonical form plus the
+        // file name catches `./tmp` against `tmp`.
+        _ => match (input.parent(), output.parent(), output.file_name()) {
+            (Some(left), Some(right), Some(name)) => {
+                match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+                    (Ok(left), Ok(right)) => {
+                        left.join(input.file_name().unwrap_or_default()) == right.join(name)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        },
+    }
 }
 
 /// The reference refuses to write compressed data to a console: it would garble the terminal.

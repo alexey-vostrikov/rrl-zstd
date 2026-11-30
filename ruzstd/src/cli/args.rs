@@ -434,6 +434,18 @@ fn apply_long(
         };
 
     match name {
+        // Long spellings the reference accepts but does not list in `-H`: `playTests.sh` itself uses
+        // `--stdout` and `--decompress`, so a script written against `zstd` will.
+        "stdout" => options.to_stdout = true,
+        "decompress" => options.mode = Mode::Decompress,
+        "compress" => options.mode = Mode::Compress,
+        "force" => options.force = true,
+        "keep" => (),
+        "quiet" => options.quiet = options.quiet.saturating_add(1),
+        "verbose" => options.verbose = options.verbose.saturating_add(1),
+        "recursive" => options.recursive = true,
+        "version" => options.mode = Mode::Version,
+        "help" => options.mode = Mode::Help,
         "fast" => {
             let acceleration = match &value {
                 Some(raw) => read_number("--fast", raw)?,

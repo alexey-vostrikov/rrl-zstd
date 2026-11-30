@@ -19,10 +19,18 @@ use super::Sequence;
 /// it rather than repeating the number.
 pub(crate) const MIN_MATCH_LEN: usize = 5;
 
-/// The largest window the built-in matcher will build: eight blocks, i.e. a 1 MiB
-/// window (`windowLog = 20`). Larger windows cost memory and decode time without
-/// paying for themselves on the data this crate targets.
-pub const MAX_WINDOW_BLOCKS: usize = 8;
+/// The largest window the built-in matcher will build: sixteen blocks, i.e. a 2 MiB
+/// window (`windowLog = 21`).
+///
+/// This is not a preference but the widest column the parameter table asks for:
+/// `ZSTD_defaultCParameters` caps every level from 3 up at `windowLog` 21, and
+/// `CompressionParameters::for_size` returns sixteen blocks for a large source since that cap
+/// was adopted. The guard used to say eight, which no longer matched the table, and the
+/// mismatch was invisible in release builds because `set_window_blocks` only checks it with
+/// `debug_assert!`; a debug build compressed anything over 1 MiB and panicked with "window
+/// blocks out of range". The window the header advertises is what the decoder allocates, so
+/// the constant and the table have to agree.
+pub const MAX_WINDOW_BLOCKS: usize = 16;
 
 /// The window the built-in matcher uses unless told otherwise: two blocks (256 KiB,
 /// `windowLog = 18`). One block cannot reach into the previous block at all, which on

@@ -66,9 +66,115 @@ pub(crate) mod probe_stats {
 
 const MAX_MATCH_LEN: usize = 131074;
 
+/// Counters for the matcher's inner loops, behind the `instrumentation` feature.
+///
+/// Why they exist: the question "is the reference's step of 8 cheaper than ours of 13" cannot be
+/// answered by timing on a shared machine - the same binary measured 79 to 112 ms on the same input
+/// in fifteen consecutive runs (see `ZSTD-1.26.6`). Loop iterations, probes and suffix inserts are
+/// integers, identical on every run, and they are what the step and the insert density actually
+/// change. A counter that does not move cannot be blamed for a speed difference.
+#[cfg(feature = "instrumentation")]
+pub mod counters {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    /// One turn of a match loop, whatever the strategy: a position was examined.
+    pub static ITERATIONS: AtomicU64 = AtomicU64::new(0);
+    /// Positions at which a candidate was looked for, i.e. a hash lookup happened.
+    pub static PROBES: AtomicU64 = AtomicU64::new(0);
+    /// Positions written into the suffix store (levels with a chain only).
+    pub static SUFFIX_INSERTS: AtomicU64 = AtomicU64::new(0);
+    /// Positions the fast loop skipped over by its growing step, i.e. never examined.
+    pub static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+    /// A reading of all four, in the order they are declared.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct Snapshot {
+        pub iterations: u64,
+        pub probes: u64,
+        pub suffix_inserts: u64,
+        pub skipped: u64,
+    }
+
+    pub fn snapshot() -> Snapshot {
+        Snapshot {
+            iterations: ITERATIONS.load(Ordering::Relaxed),
+            probes: PROBES.load(Ordering::Relaxed),
+            suffix_inserts: SUFFIX_INSERTS.load(Ordering::Relaxed),
+            skipped: SKIPPED.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn reset() {
+        ITERATIONS.store(0, Ordering::Relaxed);
+        PROBES.store(0, Ordering::Relaxed);
+        SUFFIX_INSERTS.store(0, Ordering::Relaxed);
+        SKIPPED.store(0, Ordering::Relaxed);
+    }
+
+    /// One turn of the loop.
+    #[inline(always)]
+    pub fn iteration() {
+        ITERATIONS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One candidate search.
+    #[inline(always)]
+    pub fn probe() {
+        PROBES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One position written to the suffix store.
+    #[inline(always)]
+    pub fn suffix_insert() {
+        SUFFIX_INSERTS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `n` positions passed over without being examined.
+    #[inline(always)]
+    pub fn skipped(n: usize) {
+        SKIPPED.fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+
+/// The same calls, compiled away when the feature is off.
+///
+/// A module rather than `#[cfg]` at every call site: the hot loops then read the same whether the
+/// counters are compiled in or not, and a change to what is counted is one edit rather than a dozen.
+#[cfg(not(feature = "instrumentation"))]
+pub mod counters {
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+    pub struct Snapshot {
+        pub iterations: u64,
+        pub probes: u64,
+        pub suffix_inserts: u64,
+        pub skipped: u64,
+    }
+
+    pub fn snapshot() -> Snapshot {
+        Snapshot::default()
+    }
+
+    pub fn reset() {}
+
+    #[inline(always)]
+    pub fn iteration() {}
+
+    #[inline(always)]
+    pub fn probe() {}
+
+    #[inline(always)]
+    pub fn suffix_insert() {}
+
+    #[inline(always)]
+    pub fn skipped(_n: usize) {}
+}
+
 /// Bytes the hash function reads, the reference's `HASH_READ_SIZE`.
 const FAST_HASH_READ: usize = 8;
 
+/// How fast the search step grows with the distance from the last match: the step is
+/// `(distance >> FAST_STEP_SHIFT) + 2`.
+///
 /// How fast the search step grows with the distance from the last match: the step is
 /// `(distance >> FAST_STEP_SHIFT) + 2`.
 ///
@@ -1609,6 +1715,7 @@ impl MatchGenerator {
         // The position is an index into the block; the tree addresses the whole window, which is
         // `bt_buf`. Everything before this block is history the tree may point into.
         let block_start = bt_buf.len().checked_sub(window.last()?.data.len())?;
+        counters::probe();
         tree.best_match(bt_buf, block_start + pos, min_match, nb_compares)
     }
 
@@ -1624,6 +1731,7 @@ impl MatchGenerator {
     }
 
     fn hash_candidate_at<const SIMPLE: bool>(&self, pos: usize) -> Option<(usize, usize)> {
+        counters::probe();
         let last_idx = self.window.len() - 1;
         let last = &self.window[last_idx];
         // The key bytes always come from the cursor in the current entry; older
@@ -2220,6 +2328,7 @@ impl MatchGenerator {
 
                 // 2. The two hash probes: the position itself, then one byte on.
                 if matched.is_none() {
+                    counters::probe();
                     // `table` holds absolute positions; everything else here is a
                     // buffer index, so convert once and keep the rest relative.
                     let mut found = None;
@@ -2257,9 +2366,12 @@ impl MatchGenerator {
                     }
                 }
 
+                counters::iteration();
                 let Some((at, offset, len)) = matched else {
                     // Nothing here: step, further the longer the literal run gets.
-                    ip += ((ip - anchor) >> FAST_STEP_SHIFT) + step_size;
+                    let step = ((ip - anchor) >> FAST_STEP_SHIFT) + step_size;
+                    counters::skipped(step - 1);
+                    ip += step;
                     continue;
                 };
 
@@ -2506,11 +2618,14 @@ impl MatchGenerator {
                     }
                 }
 
+                counters::iteration();
                 let Some((match_start, offset, len)) = found else {
                     // 4. Nothing: step, further the longer the literal run has grown. The
                     // reference's `((ip-anchor) >> kSearchStrength) + 1`, and nothing else - the
                     // dfast loop does not read `targetLength`, which its rows carry as zero.
-                    ip += ((ip - anchor) >> DFAST_STEP_SHIFT) + 1;
+                    let step = ((ip - anchor) >> DFAST_STEP_SHIFT) + 1;
+                    counters::skipped(step - 1);
+                    ip += step;
                     continue;
                 };
 
@@ -2601,6 +2716,7 @@ impl MatchGenerator {
         let mut index = start;
         while index + MIN_MATCH_LEN <= idx {
             suffixes.insert(&data[index..], index, self.chain_depth > 0);
+            counters::suffix_insert();
             index += 1;
         }
     }

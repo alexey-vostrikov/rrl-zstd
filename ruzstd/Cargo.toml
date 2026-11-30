@@ -34,6 +34,9 @@ default = ["hash", "std"]
 # library dependency should not compile a `main`, and the binary needs `hash` so its frames carry
 # the XXH64 checksum the reference writes by default.
 cli = ["std", "hash"]
+# Deterministic counters for the matcher's inner loops, so a "which is faster" question can be
+# answered on a machine whose timings are noise. Costs nothing when off.
+instrumentation = ["std"]
 dict_builder = ["std", "dep:fastrand"]
 hash = ["dep:twox-hash"]
 fuzz_exports = []

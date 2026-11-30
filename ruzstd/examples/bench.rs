@@ -59,14 +59,20 @@ fn compress_once(raw: &[u8], level: CompressionLevel, sized: bool) -> Vec<u8> {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.len() < 3 {
-        eprintln!("usage: bench <level> <sized|unsized> <file>...");
+        eprintln!("usage: bench <level> <sized|unsized|warm> <file>...");
         std::process::exit(2);
     }
     let level = level_from_name(&args[0]);
+    // `warm` builds the compressor once and re-runs `compress` on it. It exists because the
+    // reference figure comes from `zstd -b`, which reuses its context: the per-call setup the
+    // reference does not pay is not part of the encoder's speed, and charging it to us made the
+    // small-input comparison look like a codec problem when part of it is a constructor. `sized`
+    // stays the honest end-to-end number for a caller that builds one compressor per document.
+    let warm = args[1].as_str() == "warm";
     let sized = match args[1].as_str() {
-        "sized" => true,
+        "sized" | "warm" => true,
         "unsized" => false,
-        other => panic!("mode must be sized or unsized, got {}", other),
+        other => panic!("mode must be sized, unsized or warm, got {}", other),
     };
 
     /// Ten timed runs per input. The fastest and the slowest are discarded, and the remaining
@@ -85,10 +91,26 @@ fn main() {
         let size = out.len();
 
         let mut times: Vec<u128> = Vec::with_capacity(RUNS);
-        for _ in 0..RUNS {
-            let start = Instant::now();
-            out = compress_once(&raw, level, sized);
-            times.push(start.elapsed().as_micros());
+        if warm {
+            // One compressor, one source, a fresh drain per run: what `zstd -b` measures.
+            let mut compressor = FrameCompressor::with_source_size(level, raw.len() as u64);
+            for _ in 0..RUNS {
+                // The source is re-installed every run: `Read` for `&[u8]` advances the slice, so
+                // a second `compress` on the same source would read nothing and emit an empty
+                // frame - which the round-trip check below promptly reported as DECODE-FAIL.
+                compressor.set_source(raw.as_slice());
+                compressor.set_drain(Vec::new());
+                let start = Instant::now();
+                compressor.compress();
+                times.push(start.elapsed().as_micros());
+                out = compressor.take_drain().unwrap();
+            }
+        } else {
+            for _ in 0..RUNS {
+                let start = Instant::now();
+                out = compress_once(&raw, level, sized);
+                times.push(start.elapsed().as_micros());
+            }
         }
         times.sort_unstable();
         let kept = &times[1..RUNS - 1];

@@ -3705,6 +3705,77 @@ mod lazy_strategy {
         );
     }
 
+    /// The dfast strategy is a fifth loop, not the fast one under another name.
+    ///
+    /// The reference separates them by state and by search order: `ZSTD_compressBlock_fast` has
+    /// one table keyed on `mls` bytes and probes the position and the next one with it, while
+    /// `ZSTD_compressBlock_doubleFast_generic` keeps a long (eight-byte) table *and* a short
+    /// (`mls`-byte) one, prefers the long candidate, and only lets a short-table hit open a second
+    /// look at the long table one byte further on. None of that is visible in a round trip - both
+    /// decode to the same bytes - so the witness is the sequence list:
+    ///
+    /// - the sequences of the whole grid hash to one digest, pinned below;
+    /// - dfast and fast disagree on 28 of the 91 inputs;
+    /// - dfast continues a match through the second repeat offset with no literals on 9 of them;
+    /// - `ABCDExxxABCDEQQQABCDEZZZyyyy` is a match only the *short* table finds: the eight-byte
+    ///   keys of the two occurrences differ at the seventh byte, and fast (whose key is `mls`
+    ///   bytes, 6 or 7) misses it entirely while dfast emits a five-byte match at offset 8;
+    /// - `0123456789012345678` shows the reference's `ip += (dictAndPrefixLength == 0)`: with no
+    ///   prefix the first position is stepped over and never hashed, so the nine-byte match at
+    ///   offset 10 that the fast loop finds does not exist here.
+    ///
+    /// Wiring `Strategy::DFast` to [`FastWindow`], or to one table, makes every one of these fail.
+    #[test]
+    fn the_dfast_strategy_is_not_the_fast_one() {
+        let all = inputs();
+        let mut differ = 0;
+        let mut continuations = 0;
+        let mut acc: u64 = 0xcbf2_9ce4_8422_2325;
+        for data in &all {
+            let dfast = sequences_at(data, CompressionLevel::DoubleFast);
+            if dfast != sequences_at(data, CompressionLevel::Fastest) {
+                differ += 1;
+            }
+            if dfast
+                .iter()
+                .any(|(literals, match_len, _)| *literals == 0 && *match_len > 0)
+            {
+                continuations += 1;
+            }
+            acc ^= digest(&dfast);
+            acc = acc.wrapping_mul(0x100_0000_01b3);
+        }
+
+        assert_eq!(91, all.len(), "сетка входов изменилась");
+        assert_eq!(
+            17_408_222_788_298_527_144u64, acc,
+            "последовательности dfast по сетке изменились"
+        );
+        assert_eq!(
+            28, differ,
+            "dfast и fast теперь расходятся на другом числе входов"
+        );
+        assert_eq!(
+            9, continuations,
+            "dfast перестал продолжать матч по второму повторному смещению"
+        );
+
+        assert_eq!(
+            &[(16, 5, 8), (7, 0, 0)],
+            sequences_at(
+                b"ABCDExxxABCDEQQQABCDEZZZyyyy",
+                CompressionLevel::DoubleFast
+            )
+            .as_slice(),
+            "короткая таблица перестала находить матч, которого нет у fast"
+        );
+        assert_eq!(
+            &[(19, 0, 0)],
+            sequences_at(b"0123456789012345678", CompressionLevel::DoubleFast).as_slice(),
+            "первая позиция кадра перестала пропускаться"
+        );
+    }
+
     /// What the lookahead check does *not* cover, stated so it is not mistaken for debt later.
     ///
     /// Three mutants in the lookahead survive every input tried: `lits` computed as `ip + ..`

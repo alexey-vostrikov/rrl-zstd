@@ -650,13 +650,13 @@ impl BtTree {
             self.set(slot, 0);
         }
 
-        // The reference sets `nextToUpdate = matchEndIdx - 8` here, jumping over the run a
-        // repetitive match covers and leaving the skipped positions to its unsorted-candidate
-        // machinery (`ZSTD_insertDUBT1`). This port inserts every position instead, as
-        // `ZSTD_updateTree` does for the optimal parser, so there are no half-sorted nodes to
-        // re-sort and nothing to skip.
+        // `assert(matchEndIdx > curr+8); ms->nextToUpdate = matchEndIdx - 8;` - the reference
+        // jumps over the tail of the run the search just walked, so the next eight positions
+        // behind a match are never inserted and never searched. Leaving them out is not only
+        // cheaper: on repetitive data it is what stops the search from re-finding the same run
+        // from eight different alignments and emitting it as a chain of short matches.
         debug_assert!(match_end_idx > pos + 8);
-        self.next_to_update = pos + 1;
+        self.next_to_update = (match_end_idx - 8).max(pos + 1);
         best
     }
 }

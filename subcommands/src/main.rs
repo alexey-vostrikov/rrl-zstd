@@ -17,8 +17,21 @@ use tracing_indicatif::IndicatifLayer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
+// Not a drop-in `zstd`, and the help says so.
+//
+// This binary grew its own subcommands (`compress`, `decompress`, `check`, `list`) and its own key
+// names, and then the crate gained a `zstd`-compatible binary behind the `cli` feature. Two things
+// called a command line for the same library is one thing too many, so this one is named for what
+// it is and says plainly that its keys are not zstd's - otherwise `ruzstd-subcommands compress -l 6`
+// reads like the reference's level 6 and is not.
+//
+// A plain comment rather than a doc comment: clap prints a doc comment *instead of* `about`, so the
+// argument on the line below would never have been read.
 #[derive(Parser)]
-#[command(version, about)]
+#[command(
+    version,
+    about = "Subcommands for ruzstd. Not a drop-in zstd: the keys differ, and -l N here is not the reference's level N. For zstd-compatible keys use `cargo build -p ruzstd --features cli`, whose binary is called zstd."
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,

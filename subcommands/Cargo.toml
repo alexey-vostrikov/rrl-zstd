@@ -1,6 +1,6 @@
 
 [package]
-name = "ruzstd-cli"
+name = "ruzstd-subcommands"
 version = "0.8.2"
 rust-version = "1.87.0"
 authors = ["Moritz Borcherding <moritz.borcherding@web.de>"]
@@ -8,7 +8,7 @@ edition = "2018"
 license = "MIT"
 homepage = "https://github.com/KillingSpark/zstd-rs"
 repository = "https://github.com/KillingSpark/zstd-rs"
-description = "A command line interface for the `ruzstd` zstd implementation"
+description = "Subcommands for the `ruzstd` zstd implementation. Not a drop-in `zstd`: the keys and their meanings differ, and for a zstd-compatible CLI use the `cli` feature of the `ruzstd` crate, whose binary is called `zstd`."
 readme = "../Readme.md"
 keywords = ["zstd", "zstandard", "decompression"]
 categories = ["compression"]

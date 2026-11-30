@@ -53,27 +53,26 @@ impl<V: AsMut<Vec<u8>>> FSEEncoder<'_, V> {
     pub fn encode_interleaved(&mut self, data: &[u8]) {
         self.write_table();
 
-        let mut state_1 = self.table.start_state(data[data.len() - 1]);
-        let mut state_2 = self.table.start_state(data[data.len() - 2]);
+        // Slots, not `&State`: the transition is arithmetic over the reference's
+        // `FSE_symbolCompressionTransform`, and the state lists it used to walk are a test-time
+        // view of the same table (`start_slot_matches_the_smallest_index` pins the equivalence).
+        // Walking them here meant building them for every table, including the ones a small
+        // block throws away.
+        let mut state_1 = self.table.start_slot(data[data.len() - 1]);
+        let mut state_2 = self.table.start_slot(data[data.len() - 2]);
 
         // The first two symbols are represented by the start states
         // Then encode the state transitions for two symbols at a time
         let mut idx = data.len() - 4;
         loop {
             {
-                let state = state_1;
-                let x = data[idx + 1];
-                let next = self.table.next_state(x, state.index);
-                let diff = state.index - next.baseline;
-                self.writer.write_bits(diff as u64, next.num_bits as usize);
+                let (bits, count, next) = self.table.transition(data[idx + 1], state_1);
+                self.writer.write_bits(bits, count);
                 state_1 = next;
             }
             {
-                let state = state_2;
-                let x = data[idx];
-                let next = self.table.next_state(x, state.index);
-                let diff = state.index - next.baseline;
-                self.writer.write_bits(diff as u64, next.num_bits as usize);
+                let (bits, count, next) = self.table.transition(data[idx], state_2);
+                self.writer.write_bits(bits, count);
                 state_2 = next;
             }
 
@@ -86,22 +85,19 @@ impl<V: AsMut<Vec<u8>>> FSEEncoder<'_, V> {
         // Determine if we have an even or odd number of symbols to encode
         // If odd we need to encode the last states transition and encode the final states in the flipped order
         if idx == 1 {
-            let state = state_1;
-            let x = data[0];
-            let next = self.table.next_state(x, state.index);
-            let diff = state.index - next.baseline;
-            self.writer.write_bits(diff as u64, next.num_bits as usize);
+            let (bits, count, next) = self.table.transition(data[0], state_1);
+            self.writer.write_bits(bits, count);
             state_1 = next;
 
             self.writer
-                .write_bits(state_2.index as u64, self.acc_log() as usize);
+                .write_bits(state_2 as u64, self.acc_log() as usize);
             self.writer
-                .write_bits(state_1.index as u64, self.acc_log() as usize);
+                .write_bits(state_1 as u64, self.acc_log() as usize);
         } else {
             self.writer
-                .write_bits(state_1.index as u64, self.acc_log() as usize);
+                .write_bits(state_1 as u64, self.acc_log() as usize);
             self.writer
-                .write_bits(state_2.index as u64, self.acc_log() as usize);
+                .write_bits(state_2 as u64, self.acc_log() as usize);
         }
 
         let bits_to_fill = self.writer.misaligned();
@@ -123,7 +119,21 @@ impl<V: AsMut<Vec<u8>>> FSEEncoder<'_, V> {
 
 #[derive(Debug, Clone)]
 pub struct FSETable {
-    /// Indexed by symbol
+    /// The normalized probability of each symbol, indexed by symbol: the number of table slots
+    /// the symbol owns, or `-1` for the low-probability state.
+    ///
+    /// Held on its own rather than read out of `states` because the encoder only ever needs the
+    /// numbers: choosing between tables costs them out, and the transition itself is arithmetic
+    /// over [`FastEncoding`]. The per-symbol state lists are a test-time convenience (see
+    /// `states`), and building them was a third of a small block's encode.
+    pub(super) probabilities: [i32; 256],
+    /// The same distribution as state lists, sorted by baseline for a binary search.
+    ///
+    /// Only the reference-style walking encoders (`encode`, `encode_interleaved`) read these, and
+    /// those exist for tests and the fuzz exports - the production path goes through
+    /// [`Self::transition`]. Built only there, because a table of 256 symbols with a `Vec` each is
+    /// hundreds of allocations for a table that is thrown away when the block is 1.5 KB.
+    #[cfg(any(test, feature = "fuzz_exports"))]
     pub(super) states: [SymbolStates; 256],
     /// Sum of all states.states.len()
     pub(crate) table_size: usize,
@@ -178,6 +188,7 @@ impl FSETable {
         self.fast.state_table[index] as usize
     }
 
+    #[cfg(any(test, feature = "fuzz_exports"))]
     pub(crate) fn next_state(&self, symbol: u8, idx: usize) -> &State {
         let states = &self.states[symbol as usize];
         states.get(idx, self.table_size)
@@ -187,11 +198,12 @@ impl FSETable {
     /// of such a state costs zero bits, so a stream built with this table has no
     /// detectable end: the reference compressors refuse to emit one.
     pub(crate) fn is_degenerate(&self) -> bool {
-        self.states
+        self.probabilities
             .iter()
-            .any(|st| st.probability as usize >= self.table_size)
+            .any(|&prob| prob as usize >= self.table_size)
     }
 
+    #[cfg(any(test, feature = "fuzz_exports"))]
     pub(crate) fn start_state(&self, symbol: u8) -> &State {
         // The reference's `FSE_initCState2` starts each lane at the symbol's first
         // state in spread order: the smallest *state index*, not the smallest
@@ -214,53 +226,79 @@ impl FSETable {
     /// The table-selection code compares what a table would cost to what a fresh one would,
     /// and that needs the per-symbol weights, not the flat state array.
     pub(crate) fn probability(&self, symbol: usize) -> i32 {
-        self.states[symbol].probability
+        self.probabilities[symbol]
     }
 
     pub(crate) fn write_table<V: AsMut<Vec<u8>>>(&self, writer: &mut BitWriter<V>) {
-        writer.write_bits(self.acc_log() - 5, 4);
-        let mut probability_counter = 0usize;
-        let probability_sum = 1 << self.acc_log();
-
-        let mut prob_idx = 0;
-        while probability_counter < probability_sum {
-            let max_remaining_value = probability_sum - probability_counter + 1;
-            let bits_to_write = max_remaining_value.ilog2() + 1;
-            let low_threshold = ((1 << bits_to_write) - 1) - (max_remaining_value);
-            let mask = (1 << (bits_to_write - 1)) - 1;
-
-            let prob = self.states[prob_idx].probability;
-            prob_idx += 1;
-            let value = (prob + 1) as u32;
-            if value < low_threshold as u32 {
-                writer.write_bits(value, bits_to_write as usize - 1);
-            } else if value > mask {
-                writer.write_bits(value + low_threshold as u32, bits_to_write as usize);
-            } else {
-                writer.write_bits(value, bits_to_write as usize);
-            }
-
-            if prob == -1 {
-                probability_counter += 1;
-            } else if prob > 0 {
-                probability_counter += prob as usize;
-            } else {
-                let mut zeros = 0u8;
-                while self.states[prob_idx].probability == 0 {
-                    zeros += 1;
-                    prob_idx += 1;
-                    if zeros == 3 {
-                        writer.write_bits(3u8, 2);
-                        zeros = 0;
-                    }
-                }
-                writer.write_bits(zeros, 2);
-            }
-        }
-        writer.write_bits(0u8, writer.misaligned());
+        write_probabilities(writer, self.acc_log(), |i| {
+            self.probabilities.get(i).copied().unwrap_or(0)
+        });
     }
 }
 
+/// The table description on the wire, from a distribution alone.
+///
+/// [`FSETable::write_table`] writes the same bits out of a built table; this entry point exists so
+/// the cost of an option can be measured before the transitions are built. Same code, so the two
+/// cannot disagree.
+pub fn description_bits(probs: &[i32], acc_log: u8) -> usize {
+    let mut writer = BitWriter::new();
+    write_probabilities(&mut writer, acc_log, |i| probs.get(i).copied().unwrap_or(0));
+    writer.index()
+}
+
+/// `FSE_writeNCount`: the header that tells the decoder which distribution was used.
+fn write_probabilities<V: AsMut<Vec<u8>>>(
+    writer: &mut BitWriter<V>,
+    acc_log: u8,
+    mut probability: impl FnMut(usize) -> i32,
+) {
+    writer.write_bits(acc_log - 5, 4);
+    let mut probability_counter = 0usize;
+    let probability_sum = 1usize << acc_log;
+
+    let mut prob_idx = 0usize;
+    while probability_counter < probability_sum {
+        let max_remaining_value = probability_sum - probability_counter + 1;
+        let bits_to_write = max_remaining_value.ilog2() + 1;
+        let low_threshold = ((1 << bits_to_write) - 1) - (max_remaining_value);
+        let mask = (1 << (bits_to_write - 1)) - 1;
+
+        let prob = probability(prob_idx);
+        prob_idx += 1;
+        let value = (prob + 1) as u32;
+        if value < low_threshold as u32 {
+            writer.write_bits(value, bits_to_write as usize - 1);
+        } else if value > mask {
+            writer.write_bits(value + low_threshold as u32, bits_to_write as usize);
+        } else {
+            writer.write_bits(value, bits_to_write as usize);
+        }
+
+        if prob == -1 {
+            probability_counter += 1;
+        } else if prob > 0 {
+            probability_counter += prob as usize;
+        } else {
+            let mut zeros = 0u8;
+            while probability(prob_idx) == 0 {
+                zeros += 1;
+                prob_idx += 1;
+                if zeros == 3 {
+                    writer.write_bits(3u8, 2);
+                    zeros = 0;
+                }
+            }
+            writer.write_bits(zeros, 2);
+        }
+    }
+    writer.write_bits(0u8, writer.misaligned());
+}
+
+/// Per-symbol state lists: the reference-style walking encoders' view of a table.
+///
+/// Test and fuzz-export only - see [`FSETable::states`].
+#[cfg(any(test, feature = "fuzz_exports"))]
 #[derive(Debug, Clone)]
 pub(super) struct SymbolStates {
     /// Sorted by baseline to allow easy lookup using an index
@@ -268,6 +306,7 @@ pub(super) struct SymbolStates {
     pub(super) probability: i32,
 }
 
+#[cfg(any(test, feature = "fuzz_exports"))]
 impl SymbolStates {
     /// The entry whose range covers `idx`.
     ///
@@ -293,6 +332,12 @@ impl SymbolStates {
     }
 }
 
+/// One state of the reference's walking encoder: the slot, the bits it is entered with and the
+/// range of slots it targets.
+///
+/// Test and fuzz-export only since the encoder moved to [`FSETable::transition`]; the production
+/// path keeps the same table in the flat layout instead of these per-symbol entries.
+#[cfg(any(test, feature = "fuzz_exports"))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct State {
     /// How many bits the range of this state needs to be encoded as
@@ -305,6 +350,7 @@ pub(crate) struct State {
     pub(crate) index: usize,
 }
 
+#[cfg(any(test, feature = "fuzz_exports"))]
 impl State {
     fn contains(&self, idx: usize) -> bool {
         self.baseline <= idx && self.last_index >= idx
@@ -321,6 +367,23 @@ pub fn build_table_from_histogram(
     max_log: u8,
     avoid_0_numbit: bool,
 ) -> FSETable {
+    let (probs, acc_log) = normalize_histogram(counts, max_log, avoid_0_numbit);
+    build_table_from_probabilities(&probs, acc_log)
+}
+
+/// The normalized distribution a histogram would be encoded with, and the table log.
+///
+/// Split out of [`build_table_from_histogram`] because choosing a table needs the *cost* of the
+/// encoded option - its description bits plus the entropy of the counts - and not the state
+/// transitions. Building the transitions to measure them cost a third of a small block's encode
+/// even when the predefined or repeat table won the comparison and the fresh table was thrown
+/// away; with the distribution in hand the cost is exact and the table is built only for the
+/// option that is actually used.
+pub fn normalize_histogram(
+    counts: &[u32; 256],
+    max_log: u8,
+    avoid_0_numbit: bool,
+) -> (Vec<i32>, u8) {
     let mut last = 0;
     for (idx, count) in counts.iter().copied().enumerate() {
         if count > 0 {
@@ -331,7 +394,7 @@ pub fn build_table_from_histogram(
     for (dst, src) in wide[..=last].iter_mut().zip(&counts[..=last]) {
         *dst = *src as usize;
     }
-    build_table_from_counts(&wide[..=last], max_log, avoid_0_numbit)
+    normalize_counts(&wide[..=last], max_log, avoid_0_numbit)
 }
 
 pub fn build_table_from_data(
@@ -353,6 +416,12 @@ pub fn build_table_from_data(
 }
 
 fn build_table_from_counts(counts: &[usize], max_log: u8, avoid_0_numbit: bool) -> FSETable {
+    let (probs, acc_log) = normalize_counts(counts, max_log, avoid_0_numbit);
+    build_table_from_probabilities(&probs, acc_log)
+}
+
+/// [`build_table_from_counts`] without the transitions: the distribution and the table log.
+fn normalize_counts(counts: &[usize], max_log: u8, avoid_0_numbit: bool) -> (Vec<i32>, u8) {
     let total: usize = counts.iter().sum();
     assert!(total > 0, "an empty symbol stream has no table");
     let max_symbol_value = counts.len() - 1;
@@ -368,7 +437,7 @@ fn build_table_from_counts(counts: &[usize], max_log: u8, avoid_0_numbit: bool) 
     // long enough (2048 symbols), and the Huffman weight writer never does.
     let use_low_prob_count = !avoid_0_numbit && total >= 2048;
     let probs = fse_normalize_count(acc_log, counts, total, use_low_prob_count);
-    build_table_from_probabilities(&probs, acc_log)
+    (probs, acc_log)
 }
 
 /// `FSE_minTableLog`: the smallest log that can still represent every symbol.
@@ -580,10 +649,26 @@ pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
     // probability exceeds half the table - and a sparse histogram (the Huffman
     // weight table) always exceeds half there.
     let table_size = 1usize << acc_log;
+    // The probabilities are all the production encoder needs; the state lists below are built for
+    // tests and the fuzz exports only. Measured on a 1.5 KB input, building them was a third of
+    // the encode - a table that is then discarded when a predefined one wins the cost comparison.
+    let mut probabilities = [0i32; 256];
+    #[cfg(any(test, feature = "fuzz_exports"))]
     let mut states = core::array::from_fn::<SymbolStates, 256, _>(|_| SymbolStates {
         states: Vec::new(),
         probability: 0,
     });
+    // Each symbol repeats `probability` times in the spread below, so the vector is told its
+    // length up front: without the reservation it grew 1, 2, 4, ... and every step was a memcpy.
+    #[cfg(any(test, feature = "fuzz_exports"))]
+    for (symbol, &prob) in probs.iter().enumerate() {
+        if prob > 0 {
+            states[symbol].states.reserve_exact(prob as usize);
+        } else if prob == -1 {
+            // A low-probability symbol owns exactly one slot.
+            states[symbol].states.reserve_exact(1);
+        }
+    }
     let mut symbol_next = alloc::vec![0u32; probs.len()];
     let mut table_symbol = alloc::vec![0u8; table_size];
     let mut high_threshold = table_size - 1;
@@ -593,11 +678,19 @@ pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
             has_negatives = true;
             table_symbol[high_threshold] = symbol as u8;
             symbol_next[symbol] = 1;
-            states[symbol].probability = -1;
+            probabilities[symbol] = -1;
+            #[cfg(any(test, feature = "fuzz_exports"))]
+            {
+                states[symbol].probability = -1;
+            }
             high_threshold = high_threshold.saturating_sub(1);
         } else {
             symbol_next[symbol] = prob.max(0) as u32;
-            states[symbol].probability = prob;
+            probabilities[symbol] = prob;
+            #[cfg(any(test, feature = "fuzz_exports"))]
+            {
+                states[symbol].probability = prob;
+            }
         }
     }
     // `highThreshold` underflowing means more than `tableSize` low-probability
@@ -627,13 +720,16 @@ pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
         // newState = (nextState << nbBits) - tableSize.
         let num_bits = acc_log - next_state.ilog2() as u8;
         let baseline = ((next_state as usize) << num_bits) - table_size;
+        #[cfg(any(test, feature = "fuzz_exports"))]
         states[symbol].states.push(State {
             num_bits,
             baseline,
             last_index: baseline + (1 << num_bits) - 1,
             index: slot,
         });
+        let _ = (num_bits, baseline, slot);
     }
+    #[cfg(any(test, feature = "fuzz_exports"))]
     for state in states.iter_mut() {
         // Lookup by targeted index needs the ranges in order; the start state is
         // the one with the smallest state index, like `FSE_initCState2`.
@@ -704,8 +800,10 @@ pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
     );
 
     FSETable {
-        table_size,
+        probabilities,
+        #[cfg(any(test, feature = "fuzz_exports"))]
         states,
+        table_size,
         fast: FastEncoding { state_table, delta },
     }
 }
@@ -1079,10 +1177,7 @@ mod table_description {
 
         for (case, counts) in cases.iter().enumerate() {
             let table = build_table_from_counts(counts, 6, false);
-            let expected: alloc::vec::Vec<i32> = table.states[..counts.len()]
-                .iter()
-                .map(|st| st.probability)
-                .collect();
+            let expected: alloc::vec::Vec<i32> = table.probabilities[..counts.len()].to_vec();
 
             let mut writer = BitWriter::new();
             table.write_table(&mut writer);

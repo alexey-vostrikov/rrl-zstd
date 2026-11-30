@@ -4619,4 +4619,32 @@ mod bt_tree {
         );
         assert_eq!((41, 150, 108), summary(&chain), "цепочка: то же");
     }
+
+    /// The row reaches the state the search reads.
+    #[test]
+    fn level_nine_below_sixteen_kib_keeps_a_tree() {
+        let row = CompressionParameters::for_size(CompressionLevel::numeric(9), Some(16_384));
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, row.window_blocks);
+        driver.reset_with(&row);
+        let tree = driver
+            .match_generator
+            .bt
+            .as_ref()
+            .expect("уровень 9 ниже 16 КиБ ищет деревом");
+        assert_eq!(
+            (14, 15),
+            (tree.hash_log, tree.chain_log),
+            "hashLog/chainLog"
+        );
+        assert_eq!(5, driver.match_generator.search_log, "searchLog");
+
+        // Above the 16 KiB row the same level is `lazy2`, and no tree is built.
+        let row = CompressionParameters::for_size(CompressionLevel::numeric(9), Some(8_600_000));
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, row.window_blocks);
+        driver.reset_with(&row);
+        assert!(
+            driver.match_generator.bt.is_none(),
+            "выше 16 КиБ уровень 9 - lazy2"
+        );
+    }
 }

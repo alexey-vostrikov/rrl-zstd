@@ -204,6 +204,13 @@ pub const BAND_256K: u64 = 256 * 1024;
 pub const BAND_128K: u64 = 128 * 1024;
 pub const BAND_16K: u64 = 16 * 1024;
 
+/// The largest window the matcher keeps, in 128 KiB blocks - `windowLog` 21.
+///
+/// Exposed because a caller that speaks the reference's language (`paramgrill`) has to know where
+/// our window quantisation stops: `set_window_blocks` refuses more than this, and the reference's
+/// `windowLog` 22-31 have no representation here.
+pub const MAX_WINDOW_BLOCKS: usize = super::match_generator::MAX_WINDOW_BLOCKS;
+
 /// Which parameter row applies to a source of this size.
 ///
 /// `None` means the size is not known up front, which is the case for a caller that hands over a

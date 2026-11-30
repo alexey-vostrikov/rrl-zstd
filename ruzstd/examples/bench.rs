@@ -14,6 +14,11 @@
 //
 // Prints one line per file: raw bytes, compressed bytes, mean microseconds over the eight runs
 // that survive the trim, and the round-trip status.
+//
+// `level` is the reference's own numbering: `0` stores literals, `1` to `9` are
+// `CompressionLevel::numeric`, resolved to the reference's parameter row for the input's size
+// band - so "our level 3" and "C's level 3" now mean the same row. Anything else, `19`
+// included, panics rather than falling back to a nearby level.
 
 use std::env;
 use std::fs;
@@ -24,15 +29,14 @@ use ruzstd::encoding::{CompressionLevel, FrameCompressor};
 fn level_from_name(name: &str) -> CompressionLevel {
     match name {
         "0" => CompressionLevel::Uncompressed,
-        "1" => CompressionLevel::Fastest,
-        "3" => CompressionLevel::Default,
-        // Level 5 is the reference's `ZSTD_greedy` row. It is named here so that the matrices
-        // measure it next to 1/3/8: a strategy that only exists as a test is invisible in the
-        // tables the parity stage reads, and greedy is what the reference runs at 5 and 6.
-        "5" => CompressionLevel::Greedy,
-        "8" => CompressionLevel::Better,
-        "19" => CompressionLevel::Best,
-        other => panic!("unknown level {}", other),
+        other => {
+            let number: u8 = other
+                .parse()
+                .unwrap_or_else(|_| panic!("unknown level {}", other));
+            // Panics for 10 and above, which is the point: the reference numbering this harness
+            // is comparing against stops at 9 in this crate.
+            CompressionLevel::numeric(number)
+        }
     }
 }
 

@@ -2689,11 +2689,16 @@ impl MatchGenerator {
         // `log.txt` (ZSTD-1.26.11).
         if let Some(tree) = self.bt.as_mut() {
             self.bt_buf.extend_from_slice(&data);
-            // Trimmed on the same schedule as the fast window: one block of slack, then cut back to
-            // the window. The trim moves every index, so the ring is restarted with it - cheap and
-            // rare, once per window's worth of input, against the alternative of rebasing millions
-            // of nodes.
-            let limit = self.max_window_size + data.len();
+            // Trimmed lazily - two windows of slack, then cut back to one - and the ring is
+            // restarted with the trim rather than rebased.
+            //
+            // The slack is two windows and not one block for a measured reason: restarting the ring
+            // clears `1 << chainLog` nodes and `1 << hashLog` buckets, which at level 13 is 8
+            // million words. With one block of slack that happened on *every* block - the buffer is
+            // over the limit as soon as the block is appended - and level 13 on a 20 MB file went
+            // from seconds to minutes. Once per window's worth of input it is a fraction of a
+            // percent of the work.
+            let limit = 2 * self.max_window_size;
             if self.bt_buf.len() > limit {
                 let excess = self.bt_buf.len() - self.max_window_size;
                 self.bt_buf.drain(..excess);

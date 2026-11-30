@@ -9,9 +9,10 @@ cargo run -p xtask -- gen-corpus      # (re)write the files below
 cargo run -p xtask -- compare         # raw / C zstd / ours, per file
 ```
 
-Both commands run in the pinned toolchain `rrl-zstd-toolchain:1.99.1` (see
-`docker/toolchain.Dockerfile`), which is `rust:1.99.1-bullseye` plus the `zstd` CLI that the
-reference column needs.
+Both commands run in the pinned toolchain image `rust:1.99.1-bullseye`, which is built from
+`docker/toolchain.Dockerfile` in this repository: Rust 1.99.1 on Debian 11 (bullseye, glibc 2.31)
+plus the `zstd` CLI that the reference column needs and the profiling tools. The tag is not
+upstream's - official bullseye images stop at 1.90 - so `scripts/image.sh` builds it on demand.
 
 The files are committed on purpose. A corpus that can silently change underneath the numbers is
 not a corpus: regenerating it must show up as a diff in review.

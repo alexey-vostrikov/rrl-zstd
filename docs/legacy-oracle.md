@@ -1,6 +1,6 @@
 # Оракул для legacy-форматов: как собрать и что он умеет
 
-Проверено выполнением. Все команды — в контейнере `rrl-zstd-toolchain:1.99.3`.
+Проверено выполнением. Все команды — в контейнере `rust:1.99.1-bullseye`.
 
 ## Зачем
 
@@ -19,7 +19,7 @@ cd ~/.hermes/cache/scratch/zstd-src
 docker run --rm --memory=5g --cpus=3 \
   -v /home/avostrikov/.hermes/cache/scratch/zstd-src:/src \
   -w /src/programs -u 1000:1000 \
-  rrl-zstd-toolchain:1.99.3 \
+  rust:1.99.1-bullseye \
   sh -c 'make clean >/dev/null 2>&1; make zstd ZSTD_LEGACY_SUPPORT=1 -j3'
 ```
 

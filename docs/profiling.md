@@ -8,7 +8,7 @@ are not interchangeable - pick by what you need to know.
 ```bash
 docker run --rm -v "$PWD:/w" -v ~/.hermes/cache/scratch:/scratch \
   -v ~/.cache/rrl/target-zstd:/target -w /w -u 1000:1000 \
-  rrl-zstd-toolchain:1.99.3 \
+  rust:1.99.1-bullseye \
   bash -c 'valgrind --tool=callgrind --callgrind-out-file=/scratch/cg.out --quiet \
              /target/release/xtask blob /scratch/fbc2/book2.fb2 > /dev/null 2>/dev/null
            callgrind_annotate --threshold=95 /scratch/cg.out | sed -n "/file:function/,+14p"'
@@ -31,7 +31,7 @@ anything without `CAP_PERFMON`. The binary carries the capability
 (`setcap cap_perfmon+ep` at build time), so the container only has to keep it:
 
 ```bash
-docker run --rm --cap-add PERFMON ... rrl-zstd-toolchain:1.99.3 \
+docker run --rm --cap-add PERFMON ... rust:1.99.1-bullseye \
   perf stat -e task-clock,instructions /target/release/xtask blob FILE
 ```
 
@@ -49,7 +49,7 @@ crate contains no calls at all. Use it for totals and for a rough map.
 ```bash
 docker run --rm --cap-add BPF --cap-add SYS_ADMIN \
   -v "$PWD:/w" -v ~/.cache/rrl/target-zstd:/target -w /w \
-  rrl-zstd-toolchain:1.99.3 bash -c '
+  rust:1.99.1-bullseye bash -c '
     cat > /tmp/c.bt <<EOF
 uprobe:/target/release/xtask:_RNvMs1_...14MatchGenerator17hash_candidate_at { @hash = count(); }
 uprobe:/target/release/xtask:_RNvMs1_...14MatchGenerator19repeat_candidate_at { @repeat = count(); }

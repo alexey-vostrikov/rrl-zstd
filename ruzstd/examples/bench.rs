@@ -26,6 +26,10 @@ fn level_from_name(name: &str) -> CompressionLevel {
         "0" => CompressionLevel::Uncompressed,
         "1" => CompressionLevel::Fastest,
         "3" => CompressionLevel::Default,
+        // Level 5 is the reference's `ZSTD_greedy` row. It is named here so that the matrices
+        // measure it next to 1/3/8: a strategy that only exists as a test is invisible in the
+        // tables the parity stage reads, and greedy is what the reference runs at 5 and 6.
+        "5" => CompressionLevel::Greedy,
         "8" => CompressionLevel::Better,
         "19" => CompressionLevel::Best,
         other => panic!("unknown level {}", other),

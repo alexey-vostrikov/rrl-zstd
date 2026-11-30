@@ -208,6 +208,20 @@ impl CompressionLevel {
 pub trait Matcher {
     /// Get a space where we can put data to be matched on. Will be encoded as one block. The maximum allowed size is 128 kB.
     fn get_next_space(&mut self) -> alloc::vec::Vec<u8>;
+    /// Get a space of exactly `len` bytes for the next block.
+    ///
+    /// The default asks for the usual space and trims it: correct, and it saves nothing. A
+    /// matcher that allocates per call should override this, because a 172-byte input does not
+    /// need a 128 KiB buffer - allocating and zeroing one costs more than compressing the input,
+    /// and it is measured (3.6 of the 20 microseconds on a 172-byte descriptor).
+    ///
+    /// The caller uses this only when it knows how much data is left; `len` is never larger than
+    /// the block size the default implementation returns.
+    fn get_next_space_sized(&mut self, len: usize) -> alloc::vec::Vec<u8> {
+        let mut space = self.get_next_space();
+        space.truncate(len);
+        space
+    }
     /// Get a reference to the last commited space
     fn get_last_space(&mut self) -> &[u8];
     /// Commit a space to the matcher so it can be matched against

@@ -815,6 +815,24 @@ impl MatchGeneratorDriver {
     }
 }
 
+impl MatchGeneratorDriver {
+    /// Take a zeroed buffer of at least `want` bytes out of the pool, or allocate one.
+    ///
+    /// The pool holds blocks of different sizes now that a block can be shorter than
+    /// [`SLICE_SIZE`], so a plain `pop` would hand a 172-byte buffer to a 128 KiB block and
+    /// silently turn one block into a thousand. A pooled buffer is reused only when it is big
+    /// enough; smaller ones stay for smaller requests.
+    fn take_pooled(&mut self, want: usize) -> Vec<u8> {
+        if let Some(index) = self.vec_pool.iter().position(|v| v.capacity() >= want) {
+            let mut space = self.vec_pool.swap_remove(index);
+            space.clear();
+            space.resize(want, 0);
+            return space;
+        }
+        alloc::vec![0; want]
+    }
+}
+
 impl Matcher for MatchGeneratorDriver {
     fn reset(&mut self, level: CompressionLevel) {
         self.reset_with(&CompressionParameters::from_level(level));
@@ -833,11 +851,14 @@ impl Matcher for MatchGeneratorDriver {
     }
 
     fn get_next_space(&mut self) -> Vec<u8> {
-        self.vec_pool.pop().unwrap_or_else(|| {
-            let mut space = alloc::vec![0; self.slice_size];
-            space.resize(space.capacity(), 0);
-            space
-        })
+        self.take_pooled(self.slice_size)
+    }
+
+    fn get_next_space_sized(&mut self, len: usize) -> Vec<u8> {
+        if len >= self.slice_size {
+            return self.get_next_space();
+        }
+        self.take_pooled(len)
     }
 
     fn get_last_space(&mut self) -> &[u8] {

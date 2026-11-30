@@ -83,6 +83,9 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             crate::encoding::parameters::Strategy::DFast => (false, 8),
             crate::encoding::parameters::Strategy::Greedy => (false, 7),
             crate::encoding::parameters::Strategy::Lazy { .. } => (true, 9),
+            // `ZSTD_btlazy2` sits above `ZSTD_lazy` in the reference's strategy ordering, so it
+            // takes the same cost comparison `lazy`/`lazy2` do.
+            crate::encoding::parameters::Strategy::BtLazy2 => (true, 9),
             crate::encoding::parameters::Strategy::None => (false, 9),
         };
         let ll_mode = choose_table(

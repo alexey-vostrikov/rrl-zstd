@@ -63,8 +63,9 @@ pub struct NumericLevel(u8);
 impl NumericLevel {
     /// Lowest level `ZSTD_defaultCParameters` tabulates.
     pub const MIN: u8 = 1;
-    /// Highest level this crate implements. Level 10 and above are `btlazy2`/`btopt` in the
-    /// reference, and the `btlazy2` row is already served by the lazy2 search here.
+    /// Highest level this crate implements. Level 10 and above are `btlazy2`/`btopt`/`btultra2`
+    /// in the reference; its `btlazy2` row is served here (see
+    /// [`super::parameters::Strategy::BtLazy2`]), the optimal parsers above it are not.
     pub const MAX: u8 = 9;
 
     /// The level, or `None` when it is outside 1..=9.

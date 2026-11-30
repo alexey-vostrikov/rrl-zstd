@@ -3124,11 +3124,17 @@ fn a_fixed_input_compresses_to_fixed_sizes() {
     // which length changes, and the resulting stream compresses marginally differently. On the
     // corpus that fix costs 26 bytes over the three levels while making the tree provably the
     // reference's; see `docs/mutation-baseline.md` and the note next to the sort.
+    // `better` and `best` moved 794 -> 792 when the lazy lookahead stopped continuing the loop
+    // after a repeat-offset hit. In `zstd_lazy.c` that test updates the candidate and falls
+    // through to the hash search; continuing it skips a position, and on structured input the
+    // skipped position is worth a match. The reason it reads as a large change rather than a
+    // couple of bytes is `log.txt` level 8, where the same bug left 19 331 literal bytes against
+    // the reference's 4 283.
     let cases = [
         ("fastest", CompressionLevel::Fastest, 927usize),
         ("default", CompressionLevel::Default, 847),
-        ("better", CompressionLevel::Better, 794),
-        ("best", CompressionLevel::Best, 794),
+        ("better", CompressionLevel::Better, 792),
+        ("best", CompressionLevel::Best, 792),
     ];
 
     for (name, level, expected) in cases {

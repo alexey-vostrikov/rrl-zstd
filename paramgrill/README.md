@@ -25,6 +25,7 @@ cargo run --release -p paramgrill -- --optimize=cSpeed=300000000,strict=90 -Sw17
 | `-T#` | level-1 target speed: recorded, not used (it feeds the level table, `ZSTD-3.5`) |
 | `--optimize=...` | search instead of measure: `compressionSpeed`/`cSpeed`, `decompressionSpeed`/`dSpeed`, `compressionMemory`/`cMem`, `strict`, `maxTries`/`tries`, `memoLimitLog`/`memLog`, `level`, `speedForRatio` |
 | `--no-seed` | seed the search from level 1 only |
+| `--display=` | print only the named columns, both spellings per parameter (`wlog`/`windowLog`), `cParams` for the seven parameters proper; a partial row skips the parse-back check |
 | `-s` | one job per file; without it all files are one buffer, as the reference does |
 
 Not ported yet: the level table (`ZSTD-3.5`), `-D`/dictionaries, the `-P100` sparse branch (refused
@@ -68,6 +69,23 @@ tie-break costs nothing but the preference for a faster set at equal size.
 `tries=1` measures 18 sets against the default's 67; `memLog=2` measures 78, the table being too
 small to reuse anything. A target nobody can reach (`cSpeed=10000000000`) exits non-zero and names
 the constraint that failed and by how much.
+
+## What it says about itself, on every run
+
+Before measuring, the binary prints the mapping between the reference's eight parameters and what
+this build has, one line each, with a status: **exact**, **translated** (the number arrives in
+another spelling), **partial** (a strategy or a range restricts where it applies), or **skipped**
+(nothing here reads it). Two are skipped - `targetLength` and `forceAttachDict` - and three of the
+reference's nine strategies are absent, so a run that stayed quiet about either would be a run whose
+row looks complete and is not.
+
+A parameter the caller names that the chosen strategy cannot read is printed in the row and called
+out on stderr: `-Sh20l5S5` says `hashLog=20 (hlog) does not affect the output: strategy 5
+(ZSTD_lazy2) does not read it`. Refusing the set outright would reject what the reference accepts;
+silence would let a reader believe the number counted.
+
+The table lives in `paramgrill/src/mapping.rs` and is the same table the epic records - one place of
+truth, checked by a test that every reference parameter has a row.
 
 ## What is not the reference's, and is said so
 

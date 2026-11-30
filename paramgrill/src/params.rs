@@ -386,6 +386,35 @@ impl Params {
         }
     }
 
+    /// The parameters this set names that the strategy cannot read - and so silently would not use.
+    ///
+    /// `-S` naming `hashLog` for a suffix-store strategy is not an error in the reference, because
+    /// every reference template reads every number; here it is a number that reaches the row, the
+    /// memo key and the reader, and moves nothing. Printing the column and saying which strategy
+    /// ignores it is the honest half of "either refuse it or report it as unused": a refusal would
+    /// reject a set the reference accepts, and silence would let a reader believe the number counted.
+    pub fn unused_notes(&self, strategy: u32) -> Vec<String> {
+        let mut notes = Vec::new();
+        for var in Var::ALL {
+            if !Self::affects_output(var, strategy) {
+                if let Some(value) = self.get(var) {
+                    notes.push(format!(
+                        "{}={value} ({}) does not affect the output: strategy {} ({}) does not \
+                         read it",
+                        crate::mapping::ROWS[var.index()].name,
+                        var.long_name(),
+                        strategy,
+                        STRATEGY_NAMES
+                            .get(strategy as usize)
+                            .copied()
+                            .unwrap_or("(none)")
+                    ));
+                }
+            }
+        }
+        notes
+    }
+
     /// The parameters worth searching, given what is already fixed - `variableParams`.
     ///
     /// A parameter that is set is a constraint, not a free variable, and this is the rule that
@@ -444,6 +473,32 @@ mod tests {
         assert_eq!(params.get(Var::Mml), Some(5));
         assert_eq!(params.get(Var::Tlen), Some(0));
         assert_eq!(params.get(Var::Strat), Some(2));
+    }
+
+    /// `-Shlog=20` with a suffix-store strategy reaches the row and moves nothing; the note is what
+    /// keeps that from looking like a parameter that counted.
+    #[test]
+    fn a_parameter_the_strategy_cannot_read_is_named_unused() {
+        let params = Params::parse_spec("h20l5S5").unwrap();
+        let notes = params.unused_notes(5);
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains("hashLog=20") && note.contains("lazy2")),
+            "{notes:?}"
+        );
+        // The same set under dfast does read hashLog, so there is nothing to say about it.
+        let notes = params.unused_notes(2);
+        assert!(
+            !notes.iter().any(|note| note.contains("hashLog")),
+            "{notes:?}"
+        );
+        // targetLength is read by nobody, under any strategy.
+        let params = Params::parse_spec("t64S1").unwrap();
+        assert!(params
+            .unused_notes(1)
+            .iter()
+            .any(|note| note.contains("targetLength=64")));
     }
 
     #[test]

@@ -18,6 +18,7 @@ mod optimizer;
 mod params;
 mod params_map;
 mod report;
+mod table;
 
 use ruzstd::encoding::{CompressionLevel, CompressionParameters};
 
@@ -37,7 +38,8 @@ enum Mode {
 }
 
 struct Options {
-    mode: Mode,
+    /// `None` means the reference's table-generation mode: no `-S`, no `--zstd=`, no `--optimize`.
+    mode: Option<Mode>,
     files: Vec<String>,
     /// `-B#`: cut the input into blocks of this many bytes.
     block_size: Option<usize>,
@@ -55,14 +57,14 @@ struct Options {
     no_seed: bool,
     /// `--display=`: which columns a printed row carries.
     display: Columns,
+    /// How long the table search may run. The reference defaults to about 27 hours; this build
+    /// states a number it can finish, and says so before starting.
+    table_seconds: f64,
 }
 
 fn main() {
     let options = parse_options();
-    let jobs = match build_jobs(&options) {
-        Ok(jobs) => jobs,
-        Err(error) => fail(&error),
-    };
+
     // Every run, before any measurement: which of the reference's parameters this build honours,
     // which it translates, and which it does not read at all. A run without this report would be a
     // run whose row looks complete and is not.
@@ -70,6 +72,14 @@ fn main() {
         eprintln!("{line}");
     }
 
+    if options.mode.is_none() {
+        generate_table(&options);
+        return;
+    }
+    let jobs = match build_jobs(&options) {
+        Ok(jobs) => jobs,
+        Err(error) => fail(&error),
+    };
     if let Some(target) = options.target_speed {
         // `-T` is an input to `BMK_init_level_constraints`, which is `ZSTD-3.5`. Recording it and
         // saying so beats accepting the flag and ignoring it in silence.
@@ -105,10 +115,10 @@ fn main() {
         };
         print_entry(&entry, completeness.as_deref(), &options.display);
         totals.add(&entry, job.raw_len());
-        for note in notes_for(&options.mode) {
+        for note in notes_for(options.mode()) {
             eprintln!("note: {note}");
         }
-        for note in unused_notes_for(&options.mode) {
+        for note in unused_notes_for(options.mode()) {
             eprintln!("note: {note}");
         }
     }
@@ -175,6 +185,15 @@ fn print_entry(entry: &Entry, completeness: Option<&str>, columns: &Columns) {
     }
 }
 
+impl Options {
+    /// The mode, once the table branch has returned; `None` cannot reach the callers of this.
+    fn mode(&self) -> &Mode {
+        self.mode
+            .as_ref()
+            .expect("table mode returns before any caller asks for a mode")
+    }
+}
+
 fn parse_options() -> Options {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut mode: Option<Mode> = None;
@@ -187,6 +206,7 @@ fn parse_options() -> Options {
     let mut optimise = None;
     let mut no_seed = false;
     let mut display = Columns::all();
+    let mut table_seconds = 30.0;
     let mut index = 0;
 
     while index < args.len() {
@@ -238,7 +258,11 @@ fn parse_options() -> Options {
         } else if let Some(number) = arg.strip_prefix("-P") {
             compressibility = Some(read_u32("-P", number));
         } else if let Some(number) = arg.strip_prefix("-t") {
-            time_limit_s = Some(read_u32("-t", number) as f64);
+            let seconds = read_u32("-t", number) as f64;
+            time_limit_s = Some(seconds);
+            // The same flag bounds the table search: a table has no "runs" to cut short, it has a
+            // wall clock, and the reference's own `-t` is exactly that.
+            table_seconds = seconds;
         } else if let Some(number) = arg.strip_prefix("-T") {
             target_speed = Some(read_u32("-T", number));
         } else if arg == "-s" {
@@ -261,10 +285,16 @@ fn parse_options() -> Options {
     if optimise.is_some() {
         mode = Some(mode.unwrap_or(Mode::Custom(Params::new())));
     }
-    let mode = match mode {
-        Some(mode) => mode,
-        None => fail("no parameters given: use -S<params> or --zstd=level=N"),
-    };
+    // No mode at all is the reference's table-generation mode, as `g_singleRun == 0` is there.
+    if mode.is_none() && optimise.is_some() {
+        fail("--optimize names a single configuration; a level table is built with no -S at all");
+    }
+    if mode.is_none() && files.is_empty() {
+        fail(
+            "no input: building a level table needs real data (a named file), because the table is \
+             a distribution of configurations over measured speed",
+        );
+    }
     if files.is_empty() && compressibility.is_none() {
         fail("no input: name files, or -P<percent> to benchmark a generated sample");
     }
@@ -282,6 +312,7 @@ fn parse_options() -> Options {
         optimise,
         no_seed,
         display,
+        table_seconds,
     }
 }
 
@@ -375,7 +406,7 @@ fn fail(message: &str) -> ! {
 /// `strategy` is excluded because the loop over strategies moves it wholesale rather than one step
 /// at a time, and it is reported separately by `mapping::search_report`.
 fn variables_for(options: &Options) -> Vec<Var> {
-    let fixed = match &options.mode {
+    let fixed = match options.mode() {
         Mode::Custom(params) => *params,
         // `--zstd=level=N` names no `-S`, so the search is free over everything that exists.
         Mode::Level(_) => Params::new(),
@@ -428,7 +459,7 @@ type RunResult = (Entry, Option<String>);
 
 fn run_job(job: &Job, options: &Options) -> Result<RunResult, String> {
     let raw_len = job.raw_len();
-    let (parameters, level) = match &options.mode {
+    let (parameters, level) = match options.mode() {
         Mode::Custom(params) => (params_map::translate(params)?.parameters, None),
         Mode::Level(number) => {
             let numeric = CompressionLevel::numeric(*number);
@@ -454,7 +485,7 @@ fn run_job(job: &Job, options: &Options) -> Result<RunResult, String> {
     Ok((
         Entry {
             level,
-            params: match &options.mode {
+            params: match options.mode() {
                 Mode::Custom(params) => *params,
                 Mode::Level(number) => level_params(*number, raw_len),
             },
@@ -466,10 +497,155 @@ fn run_job(job: &Job, options: &Options) -> Result<RunResult, String> {
     ))
 }
 
+/// `BMK_generate_cLevelTable`: measure configurations and distribute them over the levels.
+///
+/// The level-1 speed floor comes from `-T#` when given, and otherwise from level 1's own measured
+/// speed with the reference's 31/32 margin. Either way it is a measurement, so the floor - and with
+/// it the table - depends on the machine; that is stated before the search, not after it.
+fn generate_table(options: &Options) {
+    let job = match input::combined(&options.files, options.block_size) {
+        Ok(job) => job,
+        Err(error) => fail(&error),
+    };
+    let raw_len = job.raw_len();
+    if raw_len == 0 {
+        fail("the input is empty: a level table built from nothing would be a table of noise");
+    }
+    let max_block_len = job
+        .blocks
+        .iter()
+        .map(|block| block.len() as u64)
+        .max()
+        .unwrap_or(1);
+
+    let mut bench_call = |params: &Params| -> Result<bench::Measured, String> {
+        let translated = params_map::translate(params)?;
+        bench::measure(&job, translated.parameters, None).map(|(measured, _)| measured)
+    };
+
+    // The level-1 floor.
+    let level1_speed = match options.target_speed {
+        Some(target) => {
+            eprintln!(
+                "note: -T{target} sets the level-1 floor to {} bytes/s; the table is built against \
+                 the number you named",
+                u64::from(target) * 1_000_000
+            );
+            u64::from(target) * 1_000_000
+        }
+        None => {
+            let seed = table::seed_params(1, raw_len);
+            let measured = match bench_call(&seed) {
+                Ok(measured) => measured,
+                Err(error) => fail(&error),
+            };
+            let speed = measured.c_speed * 31 / 32;
+            eprintln!(
+                "note: no -T: level 1 measured {} bytes/s, so the level-1 floor is 31/32 of that, \
+                 {speed} bytes/s, as the reference does",
+                measured.c_speed
+            );
+            speed
+        }
+    };
+
+    eprintln!(
+        "note: the table search is bounded by {} s of wall clock (-t# to change it); the reference \
+         runs until its time limit, which defaults to about 27 hours",
+        options.table_seconds as u32
+    );
+    eprintln!(
+        "note: a level table distributes configurations by measured speed, so this one is a \
+         property of this machine and this input; every row carries the speeds it was assigned on"
+    );
+
+    let constraints = table::constraints(level1_speed);
+    let seeds: Vec<Params> = (1..=table::LEVELS)
+        .map(|level| table::seed_params(level, raw_len))
+        .collect();
+    let builder = table::Builder::new(
+        table::LEVELS,
+        raw_len,
+        max_block_len,
+        constraints.to_vec(),
+        options.table_seconds,
+        &mut bench_call,
+    );
+    let built = match builder.run(seeds) {
+        Ok(built) => built,
+        Err(error) => fail(&error),
+    };
+
+    for line in table::heading() {
+        println!("{line}");
+    }
+    for row in built.rows() {
+        // The same check every other row gets: it must read back with the reference's parser.
+        match Entry::parse(&row) {
+            Ok(parsed) => {
+                if parsed.level.is_some() && parsed.params != Params::new() {
+                    let line = parsed.level_line();
+                    if line != row {
+                        fail(&format!("a table row does not read back: {row}"));
+                    }
+                }
+            }
+            Err(error) => fail(&format!("a table row is not parseable ({error}): {row}")),
+        }
+        println!("{row}");
+    }
+    println!("{}", table::uncovered_note());
+    eprintln!(
+        "note: {} configurations measured, {} level assignments made, {} of {} levels filled",
+        built.benchmarks,
+        built.improvements,
+        built.filled().len(),
+        table::LEVELS
+    );
+    for (level, params, measured) in built.filled() {
+        eprintln!(
+            "note: level {level}: --zstd={} (R={:.3} at {:.1} MB/s - {:.1} MB/s)",
+            zstd_line(&params),
+            measured.ratio(raw_len),
+            measured.c_speed_mbps(),
+            measured.d_speed_mbps()
+        );
+    }
+
+    // A level that repeats its predecessor is not a defect to hide: it means no configuration was
+    // found between the two speed floors, and the reason is worth stating where the table is read.
+    // Group consecutive levels that ended up with the same set: the run is what a reader sees, and
+    // the reason a run exists is the ladder, not the search, so it is worth one sentence.
+    let mut runs: Vec<(u8, u8, String)> = Vec::new();
+    for (level, params, _) in built.filled() {
+        let spec = zstd_line(&params);
+        match runs.last_mut() {
+            Some((_, end, previous)) if *end + 1 == level && *previous == spec => *end = level,
+            _ => runs.push((level, level, spec)),
+        }
+    }
+    let flat: Vec<String> = runs
+        .iter()
+        .filter(|(start, end, _)| start != end)
+        .map(|(start, end, _)| format!("{start}..{end}"))
+        .collect();
+    if !flat.is_empty() {
+        eprintln!(
+            "note: levels {} share a row: no configuration was found between their speed floors. \
+             The ladder is 23 % per level, so {} levels cover {:.1}x of speed; the strategies here \
+             span far more than that, so the deepest levels end up with the best set that still \
+             clears the highest floor. A longer -t# fills the middle of the table, not its ends.",
+            flat.join(", "),
+            table::LEVELS,
+            1.0 / (49.0f64 / 64.0).powi(i32::from(table::LEVELS) - 1)
+        );
+    }
+}
+
 /// The search for one job: seed from the levels, climb, then move between strategies.
 fn optimise_job(job: &Job, options: &Options, mut constraint: Constraint) {
     let raw_len = job.raw_len();
-    let fixed = match &options.mode {
+    let fixed = match options.mode() {
         Mode::Custom(params) => *params,
         Mode::Level(number) => level_params(*number, raw_len),
     };

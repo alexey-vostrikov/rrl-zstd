@@ -11,6 +11,7 @@ cargo run --release -p paramgrill -- --zstd=level=1 -s corpus/*.bin  # a line pe
 cargo run --release -p paramgrill -- --zstd=level=9 -P50 -t1         # stops after a second, says so
 cargo run --release -p paramgrill -- --optimize=level=1 --no-seed corpus/acl-single-domain-1818.bin
 cargo run --release -p paramgrill -- --optimize=cSpeed=300000000,strict=90 -Sw17S1 corpus/*.bin
+cargo run --release -p paramgrill -- -t45 log.txt      # no mode: build a level table
 ```
 
 ## What is ported
@@ -26,10 +27,11 @@ cargo run --release -p paramgrill -- --optimize=cSpeed=300000000,strict=90 -Sw17
 | `--optimize=...` | search instead of measure: `compressionSpeed`/`cSpeed`, `decompressionSpeed`/`dSpeed`, `compressionMemory`/`cMem`, `strict`, `maxTries`/`tries`, `memoLimitLog`/`memLog`, `level`, `speedForRatio` |
 | `--no-seed` | seed the search from level 1 only |
 | `--display=` | print only the named columns, both spellings per parameter (`wlog`/`windowLog`), `cParams` for the seven parameters proper; a partial row skips the parse-back check |
+| *(no mode)* | with no `-S`, no `--zstd=` and no `--optimize`: build the level table, as `BMK_generate_cLevelTable` does. `-t#` bounds the search, `-T#` sets the level-1 floor |
 | `-s` | one job per file; without it all files are one buffer, as the reference does |
 
-Not ported yet: the level table (`ZSTD-3.5`), `-D`/dictionaries, the `-P100` sparse branch (refused
-with a reason rather than approximated).
+Not ported yet: `-D`/dictionaries, the `-P100` sparse branch (refused with a reason rather than
+approximated), and levels 10..22 of the table, which need `btopt`/`btultra`/`btultra2`.
 
 ## The search
 
@@ -69,6 +71,27 @@ tie-break costs nothing but the preference for a faster set at equal size.
 `tries=1` measures 18 sets against the default's 67; `memLog=2` measures 78, the table being too
 small to reuse anything. A target nobody can reach (`cSpeed=10000000000`) exits non-zero and names
 the constraint that failed and by how much.
+
+## The level table
+
+With no `-S`, `--zstd=` or `--optimize` the binary builds a level table: it measures configurations
+and hands each to the highest level whose speed and memory ceilings it satisfies, keeping a
+different one only when it is within `2/level` percent of the frame size. The output is the
+reference's own table format, seven columns and all, and every row is parsed back before it is
+printed.
+
+Two facts about it are stated rather than left to be discovered:
+
+* **The ladder is anchored to a measured speed.** Level 1 takes `-T#` or 31/32 of its own measured
+  speed; each level above it is 49/64 of the one below. Nine levels are eight 23 % steps, which cover
+  8.5x of speed - while this encoder's strategies span about 50x, so everything below the level-9
+  floor cannot claim any level and the deep levels end up with one shared row. The binary says so:
+  `levels 3..9 share a row: no configuration was found between their speed floors`.
+* **Levels 10..22 are not generated.** No default rows and no optimal parsers; the output ends with
+  a comment that no parser will mistake for a row.
+
+`docs/cparams-table-comparison.md` has the comparison against the reference's own table on the same
+file, row by row, with each difference and its reason.
 
 ## What it says about itself, on every run
 

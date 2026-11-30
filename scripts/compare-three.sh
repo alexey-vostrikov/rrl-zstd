@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Three-way comparison: ours (size-aware), upstream ruzstd, reference C 1.4.8 (size known).
 #
-# Levels 1, 3, 5 and 8: 5 is the reference's `ZSTD_greedy` row, added so our greedy is measured
-# next to the rest on the same level number the reference uses for it. Upstream is level 1 only,
-# because that is the only level its `reset(_level)` actually implements.
+# Levels 1 to 9, the reference's numbering: ours runs `CompressionLevel::numeric(n)` so our row n
+# is the reference's row n for the input's size band. Upstream is level 1 only, because that is
+# the only level its `reset(_level)` actually implements.
 #
 #   scripts/compare-three.sh > out.tsv
 #
@@ -33,13 +33,13 @@ run() {   # run <workdir> <target-dir> <shell command>
 
 printf 'encoder\tlevel\twindow\traw\tsize\tus\tstatus\n'
 
-for L in 1 3 5 8; do
+for L in 1 2 3 4 5 6 7 8 9; do
   run "$REPO" "$HOME/.cache/rrl/target-zstd" \
     "cd /w && cargo run -q --release -p ruzstd --example bench -- $L sized $CORPUS /book/\$(basename "$BOOK") 2>/dev/null" \
     | awk -v L="$L" '{printf "ours\t%s\t256K\t%s\t%s\t%s\t%s\n", L, $2, $3, $4, $5}'
 done
 
-for L in 1 3 5 8; do
+for L in 1 2 3 4 5 6 7 8 9; do
   run "$REPO" "$HOME/.cache/rrl/target-zstd" \
     "cd /w && cargo run -q --release -p ruzstd --example bench -- $L unsized $CORPUS /book/\$(basename "$BOOK") 2>/dev/null" \
     | awk -v L="$L" '{printf "ours-unsized\t%s\t256K\t%s\t%s\t%s\t%s\n", L, $2, $3, $4, $5}'
@@ -57,7 +57,7 @@ done
 
 # C on the host, with the file path so the size is known. `zstd -b` prints to stderr.
 for W in 17 18; do
-  for L in 1 3 5 8; do
+  for L in 1 2 3 4 5 6 7 8 9; do
     for f in $CORPUS "$BOOK"; do
       raw=$(stat -c%s "$f")
       line=$("$ZSTD_BENCH" -b"$L" --zstd=wlog="$W" --no-check -i1 -q "$f" 2>&1 | grep -E "^-$L[[:space:]]" | head -1)

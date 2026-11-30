@@ -300,7 +300,8 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 | CompressionLevel::DoubleFast
                 | CompressionLevel::Greedy
                 | CompressionLevel::Better
-                | CompressionLevel::Best => {
+                | CompressionLevel::Best
+                | CompressionLevel::Numeric(_) => {
                     compress_fastest(&mut self.state, last_block, uncompressed_data, output)
                 }
             }

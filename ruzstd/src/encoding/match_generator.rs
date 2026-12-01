@@ -112,6 +112,11 @@ pub mod counters {
     pub static TREE_AHEAD: AtomicU64 = AtomicU64::new(0);
     /// Calls to `update_tree`, to divide the catch-up by.
     pub static TREE_CATCHUP_CALLS: AtomicU64 = AtomicU64::new(0);
+    /// Repeat candidates that beat a hashed candidate, and the bytes they gave up doing so.
+    pub static REP_OVER_TREE: AtomicU64 = AtomicU64::new(0);
+    pub static REP_OVER_TREE_LOST: AtomicU64 = AtomicU64::new(0);
+    /// Hashed candidates that beat a repeat one.
+    pub static TREE_OVER_REP: AtomicU64 = AtomicU64::new(0);
 
     /// A reading of all four, in the order they are declared.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -133,6 +138,9 @@ pub mod counters {
         pub tree_catchup: u64,
         pub tree_catchup_calls: u64,
         pub tree_ahead: u64,
+        pub rep_over_tree: u64,
+        pub rep_over_tree_lost: u64,
+        pub tree_over_rep: u64,
     }
 
     pub fn snapshot() -> Snapshot {
@@ -154,6 +162,9 @@ pub mod counters {
             tree_catchup: TREE_CATCHUP.load(Ordering::Relaxed),
             tree_catchup_calls: TREE_CATCHUP_CALLS.load(Ordering::Relaxed),
             tree_ahead: TREE_AHEAD.load(Ordering::Relaxed),
+            rep_over_tree: REP_OVER_TREE.load(Ordering::Relaxed),
+            rep_over_tree_lost: REP_OVER_TREE_LOST.load(Ordering::Relaxed),
+            tree_over_rep: TREE_OVER_REP.load(Ordering::Relaxed),
         }
     }
 
@@ -250,6 +261,19 @@ pub mod counters {
         TREE_AHEAD.fetch_add(n as u64, Ordering::Relaxed);
     }
 
+    /// A repeat candidate won, and this is how many bytes the hashed candidate had on it.
+    #[inline(always)]
+    pub fn rep_over_tree(lost: usize) {
+        REP_OVER_TREE.fetch_add(1, Ordering::Relaxed);
+        REP_OVER_TREE_LOST.fetch_add(lost as u64, Ordering::Relaxed);
+    }
+
+    /// A hashed candidate won over a repeat one.
+    #[inline(always)]
+    pub fn tree_over_rep() {
+        TREE_OVER_REP.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// One turn of the loop.
     #[inline(always)]
     pub fn iteration() {
@@ -300,6 +324,9 @@ pub mod counters {
         pub tree_catchup: u64,
         pub tree_catchup_calls: u64,
         pub tree_ahead: u64,
+        pub rep_over_tree: u64,
+        pub rep_over_tree_lost: u64,
+        pub tree_over_rep: u64,
     }
 
     pub fn snapshot() -> Snapshot {
@@ -346,6 +373,12 @@ pub mod counters {
 
     #[inline(always)]
     pub fn tree_ahead(_n: usize) {}
+
+    #[inline(always)]
+    pub fn rep_over_tree(_lost: usize) {}
+
+    #[inline(always)]
+    pub fn tree_over_rep() {}
 
     #[inline(always)]
     pub fn iteration() {}
@@ -982,6 +1015,9 @@ impl BtTree {
             counters::tree_insert();
             idx += 1;
         }
+        // `target` unconditionally, like the reference. The loop can stop up to eight bytes early
+        // because the hash reads eight, but that only happens near the end of the buffer, where no
+        // later block will extend it; writing `idx` instead was measured to change no byte.
         self.next_to_update = target;
     }
 
@@ -2060,10 +2096,14 @@ impl MatchGenerator {
     ) -> Option<(usize, usize, bool)> {
         match (repeat_candidate, hashed_candidate) {
             (Some(repeat), Some(hashed)) if repeat.1 + REP_MATCH_SLACK >= hashed.1 => {
+                counters::rep_over_tree(hashed.1.saturating_sub(repeat.1));
                 Some((repeat.0, repeat.1, false))
             }
             (Some(repeat), None) => Some((repeat.0, repeat.1, false)),
-            (Some(_), Some(hashed)) => Some((hashed.0, hashed.1, true)),
+            (Some(_), Some(hashed)) => {
+                counters::tree_over_rep();
+                Some((hashed.0, hashed.1, true))
+            }
             (None, Some(hashed)) => Some((hashed.0, hashed.1, true)),
             (None, None) => None,
         }

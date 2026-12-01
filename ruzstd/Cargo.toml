@@ -28,6 +28,12 @@ criterion = "0.5"
 rand = { version = "0.8.5", features = ["small_rng"] }
 zstd = "0.13.2"
 
+# The dump exists to diff this encoder's stream against the reference's; without the counters it
+# has nothing to print, so it is not built at all rather than built dead.
+[[example]]
+name = "seqdump"
+required-features = ["instrumentation"]
+
 [features]
 default = ["hash", "std"]
 # A command line binary with the reference's own arguments. Not part of the default surface: a

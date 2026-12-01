@@ -10,6 +10,11 @@ pub(crate) mod util;
 
 mod frame_compressor;
 mod levels;
+/// Every sequence the encoder emits, in order, behind the `instrumentation` feature, re-exported for
+/// the `seqdump` example.
+#[cfg(feature = "instrumentation")]
+pub use blocks::compressed::seqdump;
+
 pub use frame_compressor::FrameCompressor;
 pub use match_generator::MatchGeneratorDriver;
 

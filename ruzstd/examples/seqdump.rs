@@ -1,0 +1,46 @@
+//! Print every sequence the encoder emits, one per line as `literals offset match_len`.
+//!
+//! The format is the reference's (`tests/seqlist.c` in the zstd tree prints the same three fields),
+//! so the two streams can be diffed line by line. Built with the `instrumentation` feature:
+//!
+//! ```sh
+//! cargo run --release --features instrumentation -p ruzstd --example seqdump -- 13 corpus/log.txt
+//! ```
+
+use std::fs;
+
+use ruzstd::encoding::seqdump;
+use ruzstd::encoding::{CompressionLevel, FrameCompressor};
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() < 2 {
+        eprintln!("usage: seqdump <level> <file>");
+        std::process::exit(2);
+    }
+    let level: i32 = args[0].parse().unwrap_or_else(|_| {
+        eprintln!("level must be a number, got {}", args[0]);
+        std::process::exit(2);
+    });
+    let raw = match fs::read(&args[1]) {
+        Ok(raw) => raw,
+        Err(error) => {
+            eprintln!("cannot read {}: {}", args[1], error);
+            std::process::exit(2);
+        }
+    };
+
+    let mut out: Vec<u8> = Vec::new();
+    let mut compressor =
+        FrameCompressor::with_source_size(CompressionLevel::numeric(level), raw.len() as u64);
+    compressor.set_source(raw.as_slice());
+    compressor.set_drain(&mut out);
+    compressor.compress();
+
+    let mut text = String::new();
+    for (literals, offset, match_len) in seqdump::take() {
+        text.push_str(&format!("{} {} {}\n", literals, offset, match_len));
+    }
+    print!("{text}");
+    eprintln!("FRAME_SIZE={}", out.len());
+}

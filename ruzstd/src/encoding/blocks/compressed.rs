@@ -12,6 +12,34 @@ use crate::{
     huff0::huff0_encoder,
 };
 
+/// Every sequence the encoder emits, in order, behind the `instrumentation` feature.
+///
+/// Exists to diff this port's stream against the reference's line by line - the only way to tell a
+/// search that finds worse matches from one that finds the same matches and codes them worse. It
+/// hangs off `compress_block`, the one place both the plain and the repeat-chase sequences pass
+/// through, so a dump taken here cannot drift from what the frame actually contains.
+#[cfg(feature = "instrumentation")]
+pub mod seqdump {
+    use alloc::vec::Vec;
+    use std::sync::Mutex;
+
+    /// `(literals, offset, match_len)`, in emission order.
+    pub static SEQS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
+
+    pub fn push(literals: u32, offset: u32, match_len: u32) {
+        if let Ok(mut seqs) = SEQS.lock() {
+            seqs.push((literals, offset, match_len));
+        }
+    }
+
+    #[must_use]
+    pub fn take() -> Vec<(u32, u32, u32)> {
+        SEQS.lock()
+            .map(|mut seqs| core::mem::take(&mut *seqs))
+            .unwrap_or_default()
+    }
+}
+
 /// A block of [`crate::common::BlockType::Compressed`]
 pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec<u8>) {
     // Both buffers live in the state and are reused across blocks.
@@ -31,6 +59,8 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             literals_vec.extend_from_slice(literals);
             let ll = literals.len() as u32;
             let of = code_offset(&mut rep_offsets, offset as u32, ll);
+            #[cfg(feature = "instrumentation")]
+            seqdump::push(ll, offset as u32, match_len as u32);
             sequences.push(crate::blocks::sequence_section::Sequence {
                 ll,
                 ml: match_len as u32,

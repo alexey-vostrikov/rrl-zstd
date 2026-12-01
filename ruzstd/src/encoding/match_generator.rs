@@ -470,7 +470,15 @@ fn read64(buf: &[u8], at: usize) -> u64 {
 /// not exist yet.
 #[inline(always)]
 fn count_forward(buf: &[u8], a: usize, b: usize, end: usize) -> usize {
-    let limit = end - a.max(b);
+    // `saturating_sub`, not `-`: a tree descent can reach a position whose guaranteed common length
+    // carries it to or past `end`, and the reference's `ZSTD_count` clamps there with a pointer
+    // comparison (`pIn < pInLimit`) rather than trusting its caller. Subtracting instead panics in
+    // debug and wraps in release - which is how a harness feeding blocks straight through the
+    // matcher hit "attempt to subtract with overflow" at this line.
+    let limit = end.saturating_sub(a.max(b));
+    if limit == 0 {
+        return 0;
+    }
     // Both ranges are sliced once and handed to the word-at-a-time counter, whose `chunks_exact`
     // loop the compiler turns into bare 8-byte loads with no check per iteration. Slicing at
     // `a + matched` inside the loop instead, as this did, put a bounds check and a length check on
@@ -725,9 +733,22 @@ struct BtTree {
     /// (8.7 s against 1.2 s with the tree disabled), so halving the misses per visit is not a
     /// micro-optimisation.
     nodes: Vec<u32>,
+    /// One bit per node: set when the node holds a chain link whose order is not established yet
+    /// (`ZSTD_DUBT_UNSORTED_MARK`). A bitmap rather than a sentinel in the odd slot, for the reason
+    /// spelled out above the `DUBT_UNSORTED_MARK` note.
+    unsorted: Vec<u64>,
     /// `btMask`: `nodes - 1`, the reference's `(1 << (chainLog - 1)) - 1` widened to the whole node
     /// array (see the type's comment).
     mask: usize,
+    /// How far back a candidate may sit, i.e. `min(btMask, window - 1)`.
+    ///
+    /// The node array is a ring of `1 << chainLog` nodes, so `btMask` alone allows a reach of
+    /// `1 << chainLog` positions - twice the row's window, since `windowLog = chainLog - 1` for the
+    /// tree rows. At level 13 that is still inside the frame's window and harmless; at level 15,
+    /// where `chainLog = 23` against a 4 MB window, the search returned matches 8 MB back and the
+    /// frame would not decode (measured: 472 018 bytes, DECODE-FAIL). Bounding the descent by the
+    /// window keeps the ring size (and so the collision behaviour) and fixes the reach.
+    reach: usize,
     /// `ms->nextToUpdate`: first position not yet in the tree. Positions below it are inserted by
     /// whichever probe comes next, exactly like `ZSTD_updateTree_internal`.
     next_to_update: usize,
@@ -737,15 +758,28 @@ struct BtTree {
 /// can use one - `ZSTD_insertBtAndGetAllMatches` breaks on the same constant.
 const BT_SUFFICIENT_LEN: usize = 1 << 12;
 
+// The reference marks an unsorted node by writing `ZSTD_DUBT_UNSORTED_MARK` (the value 1) into its
+// odd slot, and accepts the ambiguity: "it's still possible to have nextPtr[1] ==
+// ZSTD_DUBT_UNSORTED_MARK when a real index has the same value". It can afford to, because its
+// `btLow` is never below `windowLow ? windowLow : 1`, so a descent that reads the mark as position 1
+// stops there. Ours could not: `bt_low` is 0 for the first window's worth of positions, position 1
+// is then a legal candidate, and a descent through a mark found a match at position 1 instead - a
+// frame that would not decode. Measured, not guessed: with the mark as 1 the 8.6 MB log produced
+// 467 291 bytes and DECODE-FAIL; with the mark as `u32::MAX` it panicked on a slice index of
+// 2^32 + 2228226... So the flag lives in its own bitmap here, and the odd slot of an unsorted node
+// holds 0 - a descent through it ends, which is what the reference relies on.
+
 impl BtTree {
     /// Configured for a row, with the tables allocated on the first [`Self::prepare`].
-    fn new(hash_log: u32, chain_log: u32) -> Self {
+    fn new(hash_log: u32, chain_log: u32, window_bytes: usize) -> Self {
         Self {
             hash_log,
             chain_log,
             hash: Vec::new(),
             nodes: Vec::new(),
+            unsorted: Vec::new(),
             mask: 0,
+            reach: window_bytes.saturating_sub(1),
             next_to_update: 0,
         }
     }
@@ -769,6 +803,15 @@ impl BtTree {
         } else {
             self.nodes.fill(0);
         }
+        // The ring may be larger than the window (`windowLog = chainLog - 1` for the tree rows), and
+        // a descent must not run past the frame's window even though the ring would allow it.
+        self.reach = self.reach.min(self.mask);
+        let words = nodes.div_ceil(64);
+        if self.unsorted.len() != words {
+            self.unsorted = alloc::vec![0; words];
+        } else {
+            self.unsorted.fill(0);
+        }
         let buckets = 1usize << self.hash_log;
         if self.hash.len() != buckets {
             self.hash = alloc::vec![0; buckets];
@@ -786,28 +829,25 @@ impl BtTree {
     /// the buffer is ours, so the tree is restarted at the trim instead of carrying stale indices.
     fn reset(&mut self) {
         self.nodes.fill(0);
+        self.unsorted.fill(0);
         self.hash.fill(0);
         self.next_to_update = 0;
     }
 
-    /// `ZSTD_insertBt1`: add the position `curr` to the tree and report how many positions the
-    /// caller may skip.
+    /// The descent shared by [`Self::insert_one`] and [`Self::insert_dubt1`].
     ///
-    /// `nb_compares` is the reference's `cutValue` (`1 << searchLog`): the descent gives up after
-    /// that many nodes. The return value is the reference's `MAX(positions, matchEndIdx - (curr +
-    /// 8))` - at least one, and more when the match found covered a repetitive run, so that
-    /// `ZSTD_updateTree_internal` can jump over positions whose tree would say nothing new.
-    fn insert_one(&mut self, data: &[u8], curr: usize, nb_compares: u32) -> usize {
+    /// Links `curr` into the tree starting from `match_index`, and reports the best length found
+    /// with how far that run reached. `insert_one` turns the second number into a skip for
+    /// `ZSTD_updateTree_internal`; `insert_dubt1` wants only the links and ignores both.
+    fn descend(
+        &mut self,
+        data: &[u8],
+        curr: usize,
+        match_index_in: usize,
+        nb_compares: u32,
+    ) -> (usize, usize) {
         let iend = data.len();
-        // The reference asserts `ip <= iend - 8`: the hash reads eight bytes. A block shorter than
-        // that has no tree to speak of, and nothing to insert.
-        if curr + 8 > iend {
-            return 1;
-        }
-        let h = fast_hash(data, curr, MIN_MATCH_LEN, self.hash_log);
-        let mut match_index = self.hash[h] as usize;
-        self.hash[h] = curr as u32;
-
+        let mut match_index = match_index_in;
         let mut common_smaller = 0usize;
         let mut common_larger = 0usize;
         // A slot is `(array, index)`: `None` stands for the reference's `dummy32`, the scratch slot
@@ -817,9 +857,8 @@ impl BtTree {
         let mut match_end_idx = curr + 8 + 1;
         let mut best_length = 8usize;
         // The reference's `btLow`: nodes further back than the node array are out of reach.
-        let bt_low = curr.saturating_sub(self.mask);
+        let bt_low = curr.saturating_sub(self.reach);
 
-        counters::tree_insert();
         let mut budget = nb_compares;
         while budget > 0 && match_index > bt_low {
             budget -= 1;
@@ -875,6 +914,34 @@ impl BtTree {
         if let Some(slot) = larger_ptr {
             self.set(slot, 0);
         }
+        (best_length, match_end_idx)
+    }
+
+    /// `ZSTD_insertBt1`: add the position `curr` to the tree and report how many positions the
+    /// caller may skip.
+    ///
+    /// `nb_compares` is the reference's `cutValue` (`1 << searchLog`): the descent gives up after
+    /// that many nodes. The return value is the reference's `MAX(positions, matchEndIdx - (curr +
+    /// 8))` - at least one, and more when the match found covered a repetitive run, so that
+    /// `ZSTD_updateTree_internal` can jump over positions whose tree would say nothing new.
+    ///
+    /// This is the *optimal parser's* insertion, a full descent per position. `btlazy2` does not
+    /// use it: see [`Self::update_dubt`] for what it does instead and why the difference is worth
+    /// 12 node visits per position.
+    #[cfg(test)]
+    fn insert_one(&mut self, data: &[u8], curr: usize, nb_compares: u32) -> usize {
+        let iend = data.len();
+        // The reference asserts `ip <= iend - 8`: the hash reads eight bytes. A block shorter than
+        // that has no tree to speak of, and nothing to insert.
+        if curr + 8 > iend {
+            return 1;
+        }
+        let h = fast_hash(data, curr, MIN_MATCH_LEN, self.hash_log);
+        let match_index = self.hash[h] as usize;
+        self.hash[h] = curr as u32;
+
+        counters::tree_insert();
+        let (best_length, match_end_idx) = self.descend(data, curr, match_index, nb_compares);
 
         let positions = if best_length > 384 {
             192.min(best_length - 384)
@@ -884,14 +951,75 @@ impl BtTree {
         positions.max(match_end_idx - (curr + 8))
     }
 
+    /// `ZSTD_updateDUBT`: put every position up to `target` into the tree **without sorting it**.
+    ///
+    /// One hash write and two node writes per position, and no descent at all. The node's odd slot
+    /// is set to [`DUBT_UNSORTED_MARK`], meaning "this is a chain link, the order is not known yet";
+    /// [`Self::best_match`] orders the ones it actually walks to.
+    ///
+    /// This is the whole difference between `btlazy2` here and the same level in the reference, and
+    /// it is worth more than the search itself. With a full descent per insertion (`insert_one`)
+    /// level 13 on an 8.6 MB log made 12 047 577 insertions and 145 865 387 node visits - 12.1 per
+    /// insertion - for 550 747 searches, so more than 95 % of the sorting work was spent on
+    /// positions no search would ever ask about.
+    fn update_dubt(&mut self, data: &[u8], target: usize) {
+        counters::tree_catchup(target.saturating_sub(self.next_to_update));
+        let iend = data.len();
+        let mut idx = self.next_to_update;
+        while idx < target {
+            // The hash reads eight bytes; the reference asserts `ip <= iend - 8` and never asks
+            // for these. Positions that close to the end are not searched either.
+            if idx + 8 > iend {
+                break;
+            }
+            let h = fast_hash(data, idx, MIN_MATCH_LEN, self.hash_log);
+            let match_index = self.hash[h];
+            self.hash[h] = idx as u32;
+            let node = idx & self.mask;
+            self.nodes[2 * node] = match_index;
+            self.nodes[2 * node + 1] = 0;
+            self.unsorted[node / 64] |= 1 << (node % 64);
+            counters::tree_insert();
+            idx += 1;
+        }
+        self.next_to_update = target;
+    }
+
+    /// `ZSTD_insertDUBT1`: sort one already-inserted position.
+    ///
+    /// The first candidate is the chain link [`Self::update_dubt`] left in the node's *smaller*
+    /// slot, not a hash lookup: the hash already points at the newest position of the bucket.
+    fn insert_dubt1(&mut self, data: &[u8], curr: usize, nb_compares: u32) {
+        let match_index = self.nodes[2 * (curr & self.mask)] as usize;
+        self.mark_sorted(curr);
+        self.descend(data, curr, match_index, nb_compares);
+    }
+
+    /// Whether a node holds a chain link whose order is not established yet.
+    #[inline(always)]
+    fn is_unsorted(&self, index: usize) -> bool {
+        let node = index & self.mask;
+        self.unsorted[node / 64] & (1 << (node % 64)) != 0
+    }
+
+    /// Clear that mark once the node has been sorted.
+    #[inline(always)]
+    fn mark_sorted(&mut self, index: usize) {
+        let node = index & self.mask;
+        self.unsorted[node / 64] &= !(1 << (node % 64));
+    }
+
     #[inline(always)]
     fn set(&mut self, slot: (bool, usize), value: u32) {
         self.nodes[2 * slot.1 + slot.0 as usize] = value;
     }
 
     /// `ZSTD_updateTree_internal`: catch the tree up to `target` (exclusive).
+    ///
+    /// Kept for the tests that pin [`Self::insert_one`]'s skip arithmetic; the `btlazy2` path uses
+    /// [`Self::update_dubt`] instead.
+    #[cfg(test)]
     fn update_tree(&mut self, data: &[u8], target: usize, nb_compares: u32) {
-        counters::tree_catchup(target.saturating_sub(self.next_to_update));
         let mut idx = self.next_to_update;
         while idx < target {
             idx += self.insert_one(data, idx, nb_compares);
@@ -927,14 +1055,52 @@ impl BtTree {
             return None;
         }
         counters::tree_search();
-        self.update_tree(data, pos, nb_compares);
+        // `ZSTD_updateDUBT` rather than a full descent per position: see [`Self::update_dubt`].
+        self.update_dubt(data, pos);
 
         let iend = data.len();
         if pos + MIN_MATCH_LEN > iend {
             return None;
         }
         let h = fast_hash(data, pos, MIN_MATCH_LEN, self.hash_log);
-        let mut match_index = self.hash[h] as usize;
+        let head = self.hash[h] as usize;
+        let bt_low = pos.saturating_sub(self.reach);
+
+        // 1. Walk to the far end of the run of unsorted candidates that share this bucket, leaving
+        //    a reversed chain behind in their odd slots so step 3 can sort them oldest-first.
+        //    `ZSTD_DUBT_findBestMatch` does exactly this, and the `nb_candidates > 1` guard is the
+        //    reference's: the walk is bounded by the same budget as the search that follows.
+        let mut match_index = head;
+        let mut nb_candidates = nb_compares;
+        let mut previous_candidate = 0usize;
+        while match_index > bt_low && self.is_unsorted(match_index) && nb_candidates > 1 {
+            let node = match_index & self.mask;
+            self.nodes[2 * node + 1] = previous_candidate as u32;
+            previous_candidate = match_index;
+            match_index = self.nodes[2 * node] as usize;
+            nb_candidates -= 1;
+            counters::tree_node();
+        }
+        // 2. Whatever is still unsorted at the end of the run is dropped rather than sorted: the
+        //    reference calls this "detrimental to compression ratio, beneficial for speed", and it
+        //    is the tail of a run the budget was about to cut off anyway.
+        if match_index > bt_low && self.is_unsorted(match_index) {
+            let node = match_index & self.mask;
+            self.nodes[2 * node] = 0;
+            self.nodes[2 * node + 1] = 0;
+        }
+        // 3. Sort the stack, oldest first. The budget grows by one per position so that the oldest
+        //    keeps the smallest allowance - it is the one that pays for the whole run.
+        match_index = previous_candidate;
+        while match_index != 0 {
+            let next_candidate = self.nodes[2 * (match_index & self.mask) + 1] as usize;
+            self.insert_dubt1(data, match_index, nb_candidates);
+            match_index = next_candidate;
+            nb_candidates += 1;
+        }
+
+        // 4. The ordinary descent, from the bucket head the unsorted walk started at.
+        let mut match_index = head;
         self.hash[h] = pos as u32;
 
         let mut common_smaller = 0usize;
@@ -944,7 +1110,6 @@ impl BtTree {
         let mut match_end_idx = pos + 8 + 1;
         let mut best_length = min_match - 1;
         let mut best: Option<(usize, usize)> = None;
-        let bt_low = pos.saturating_sub(self.mask);
 
         let mut budget = nb_compares;
         while budget > 0 && match_index > bt_low {
@@ -1010,7 +1175,7 @@ impl BtTree {
         // cheaper: on repetitive data it is what stops the search from re-finding the same run
         // from eight different alignments and emitting it as a chain of short matches.
         debug_assert!(match_end_idx > pos + 8);
-        self.next_to_update = (match_end_idx - 8).max(pos + 1);
+        self.next_to_update = (match_end_idx.saturating_sub(8)).max(pos + 1);
         best
     }
 }
@@ -1183,6 +1348,7 @@ impl MatchGeneratorDriver {
             Some(BtTree::new(
                 parameters.hash_log.unwrap_or(0),
                 parameters.chain_log.unwrap_or(0),
+                parameters.window_blocks * SLICE_SIZE,
             ))
         } else {
             None
@@ -5090,7 +5256,7 @@ mod bt_tree {
     #[test]
     fn the_insert_reports_the_reference_skip() {
         let data = alloc::vec![b'x'; 4096];
-        let mut tree = BtTree::new(6, 6);
+        let mut tree = BtTree::new(6, 6, 1 << 16);
         tree.prepare();
 
         // Position 0 is never a candidate - the descent stops at index 0, as the reference's does -
@@ -5177,7 +5343,7 @@ mod bt_tree {
         data.extend_from_slice(&unit);
         assert_eq!(81, data.len(), "вход на котором снято число");
 
-        let mut tree = BtTree::new(8, 8);
+        let mut tree = BtTree::new(8, 8, 1 << 16);
         tree.prepare();
         tree.update_tree(&data, 41, 8);
 

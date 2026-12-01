@@ -43,4 +43,7 @@ fn main() {
     }
     print!("{text}");
     eprintln!("FRAME_SIZE={}", out.len());
+    if let Ok(path) = std::env::var("FRAME_OUT") {
+        fs::write(&path, &out).expect("write frame");
+    }
 }

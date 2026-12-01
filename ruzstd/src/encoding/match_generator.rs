@@ -117,6 +117,9 @@ pub mod counters {
     pub static REP_OVER_TREE_LOST: AtomicU64 = AtomicU64::new(0);
     /// Hashed candidates that beat a repeat one.
     pub static TREE_OVER_REP: AtomicU64 = AtomicU64::new(0);
+    /// Times a descent met a candidate at or after the position it started from - impossible in a
+    /// sorted tree, and a sign that a node still holds a chain link or a stale pointer.
+    pub static TREE_BACKWARDS: AtomicU64 = AtomicU64::new(0);
 
     /// A reading of all four, in the order they are declared.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -141,6 +144,7 @@ pub mod counters {
         pub rep_over_tree: u64,
         pub rep_over_tree_lost: u64,
         pub tree_over_rep: u64,
+        pub tree_backwards: u64,
     }
 
     pub fn snapshot() -> Snapshot {
@@ -165,6 +169,7 @@ pub mod counters {
             rep_over_tree: REP_OVER_TREE.load(Ordering::Relaxed),
             rep_over_tree_lost: REP_OVER_TREE_LOST.load(Ordering::Relaxed),
             tree_over_rep: TREE_OVER_REP.load(Ordering::Relaxed),
+            tree_backwards: TREE_BACKWARDS.load(Ordering::Relaxed),
         }
     }
 
@@ -274,6 +279,12 @@ pub mod counters {
         TREE_OVER_REP.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// A descent met a candidate at or after its own position.
+    #[inline(always)]
+    pub fn tree_backwards() {
+        TREE_BACKWARDS.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// One turn of the loop.
     #[inline(always)]
     pub fn iteration() {
@@ -327,6 +338,7 @@ pub mod counters {
         pub rep_over_tree: u64,
         pub rep_over_tree_lost: u64,
         pub tree_over_rep: u64,
+        pub tree_backwards: u64,
     }
 
     pub fn snapshot() -> Snapshot {
@@ -379,6 +391,9 @@ pub mod counters {
 
     #[inline(always)]
     pub fn tree_over_rep() {}
+
+    #[inline(always)]
+    pub fn tree_backwards() {}
 
     #[inline(always)]
     pub fn iteration() {}
@@ -894,6 +909,13 @@ impl BtTree {
 
         let mut budget = nb_compares;
         while budget > 0 && match_index > bt_low {
+            // A sorted tree only ever points backwards, to strictly older positions. Anything else
+            // is a chain link read as a tree child, or a pointer left behind by a reuse of the ring
+            // slot; following it would return a match with a negative distance.
+            if match_index >= curr {
+                counters::tree_backwards();
+                break;
+            }
             budget -= 1;
             counters::tree_node();
             let node = match_index & self.mask;
@@ -1149,6 +1171,12 @@ impl BtTree {
 
         let mut budget = nb_compares;
         while budget > 0 && match_index > bt_low {
+            // The same forward check as `descend_within`: a tree points at strictly older
+            // positions, and `pos - match_index` below would underflow on anything else.
+            if match_index >= pos {
+                counters::tree_backwards();
+                break;
+            }
             budget -= 1;
             counters::tree_node();
             let node = match_index & self.mask;
@@ -3667,6 +3695,48 @@ fn a_match_longer_than_the_length_code_is_split_and_round_trips() {
         total_match,
         "все байты кроме первого должны уйти в матчи, а не раздуть литералы"
     );
+}
+
+#[cfg(test)]
+#[cfg(test)]
+mod dubt {
+    use super::BtTree;
+
+    /// A link that points forward must not become a match with a negative distance.
+    ///
+    /// A descent walks node children that a correct tree only ever points backwards with. When one
+    /// of them does point at or past the cursor - a chain link read as a tree child, which is what
+    /// a long run of unsorted candidates produces - the distance `pos - match_index` underflows and
+    /// the frame cannot be decoded. The corrupt link is written by hand here because it is a state
+    /// the encoder only reaches after megabytes of input; the guard that rejects it is what this
+    /// pins, and the reference states the same invariant as `assert(matchIndex < curr)`.
+    #[test]
+    fn a_forward_link_cannot_become_a_negative_distance() {
+        let data = b"0123456".repeat(5_000);
+        let pos = 5_000;
+        let mut tree = BtTree::new(10, 14, 1 << 16);
+        tree.prepare();
+        tree.update_dubt(&data, pos);
+
+        // The bucket head now points seven bytes ahead of the cursor, and that node holds an older
+        // position so the walk has somewhere to go if it is not stopped.
+        let bucket = super::fast_hash(&data, pos, super::MIN_MATCH_LEN, 10);
+        tree.nodes[2 * ((pos + 7) & tree.mask)] = (pos - 16) as u32;
+        tree.hash[bucket] = (pos + 7) as u32;
+
+        match tree.best_match(&data, pos, super::MIN_MATCH_LEN, 32) {
+            None => {}
+            Some((offset, len)) => {
+                assert!(
+                    offset >= 1 && offset <= pos,
+                    "offset {} at {}: not a distance inside the buffer",
+                    offset,
+                    pos
+                );
+                assert!(len >= super::MIN_MATCH_LEN, "len {}", len);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

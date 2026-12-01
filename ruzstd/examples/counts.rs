@@ -34,7 +34,7 @@ fn main() {
     }
 
     println!(
-        "level\tfile\traw\tsize\titerations\tprobes\tsuffix_inserts\tskipped\tback_scans\tback_locate_steps\tback_scan_bytes\tlookups_per_scan"
+        "level\tfile\traw\tsize\titers\tprobes\tsuffixes\tback_scans\ttree_ins\ttree_searches\ttree_nodes\ttree_compared\ttrims\treinserts\tnodes_per_insert\tcmps_per_node"
     );
     for path in &args[1..] {
         let raw = match fs::read(path) {
@@ -53,18 +53,22 @@ fn main() {
         compressor.compress();
         let snapshot = counters::snapshot();
         println!(
-            "{level}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}",
+            "{level}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{:.1}",
             path,
             raw.len(),
             out.len(),
             snapshot.iterations,
             snapshot.probes,
             snapshot.suffix_inserts,
-            snapshot.skipped,
             snapshot.back_scans,
-            snapshot.back_locate_steps,
-            snapshot.back_scan_bytes,
-            snapshot.back_locate_steps as f64 / snapshot.back_scans.max(1) as f64
+            snapshot.tree_inserts,
+            snapshot.tree_searches,
+            snapshot.tree_nodes,
+            snapshot.tree_compared,
+            snapshot.tree_trims,
+            snapshot.tree_reinserts,
+            snapshot.tree_nodes as f64 / snapshot.tree_inserts.max(1) as f64,
+            snapshot.tree_compared as f64 / snapshot.tree_nodes.max(1) as f64
         );
     }
 }

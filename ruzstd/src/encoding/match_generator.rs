@@ -91,6 +91,18 @@ pub mod counters {
     pub static BACK_LOCATE_STEPS: AtomicU64 = AtomicU64::new(0);
     /// Bytes actually counted by those calls, i.e. the answer, summed.
     pub static BACK_SCAN_BYTES: AtomicU64 = AtomicU64::new(0);
+    /// Positions added to the binary tree, one `insert_one` each.
+    pub static TREE_INSERTS: AtomicU64 = AtomicU64::new(0);
+    /// Tree nodes visited during descents, insertions and searches together.
+    pub static TREE_NODES: AtomicU64 = AtomicU64::new(0);
+    /// Calls asking the tree for a best match at a position.
+    pub static TREE_SEARCHES: AtomicU64 = AtomicU64::new(0);
+    /// Bytes compared inside tree descents, which is what a repetitive input makes expensive.
+    pub static TREE_COMPARED: AtomicU64 = AtomicU64::new(0);
+    /// Times the tree buffer was trimmed, each of which throws the whole tree away.
+    pub static TREE_TRIMS: AtomicU64 = AtomicU64::new(0);
+    /// Positions re-inserted after a trim, i.e. work that a stable buffer would not have done.
+    pub static TREE_REINSERTS: AtomicU64 = AtomicU64::new(0);
 
     /// A reading of all four, in the order they are declared.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -102,6 +114,12 @@ pub mod counters {
         pub back_scans: u64,
         pub back_locate_steps: u64,
         pub back_scan_bytes: u64,
+        pub tree_inserts: u64,
+        pub tree_nodes: u64,
+        pub tree_searches: u64,
+        pub tree_compared: u64,
+        pub tree_trims: u64,
+        pub tree_reinserts: u64,
     }
 
     pub fn snapshot() -> Snapshot {
@@ -113,6 +131,12 @@ pub mod counters {
             back_scans: BACK_SCANS.load(Ordering::Relaxed),
             back_locate_steps: BACK_LOCATE_STEPS.load(Ordering::Relaxed),
             back_scan_bytes: BACK_SCAN_BYTES.load(Ordering::Relaxed),
+            tree_inserts: TREE_INSERTS.load(Ordering::Relaxed),
+            tree_nodes: TREE_NODES.load(Ordering::Relaxed),
+            tree_searches: TREE_SEARCHES.load(Ordering::Relaxed),
+            tree_compared: TREE_COMPARED.load(Ordering::Relaxed),
+            tree_trims: TREE_TRIMS.load(Ordering::Relaxed),
+            tree_reinserts: TREE_REINSERTS.load(Ordering::Relaxed),
         }
     }
 
@@ -124,6 +148,12 @@ pub mod counters {
         BACK_SCANS.store(0, Ordering::Relaxed);
         BACK_LOCATE_STEPS.store(0, Ordering::Relaxed);
         BACK_SCAN_BYTES.store(0, Ordering::Relaxed);
+        TREE_INSERTS.store(0, Ordering::Relaxed);
+        TREE_NODES.store(0, Ordering::Relaxed);
+        TREE_SEARCHES.store(0, Ordering::Relaxed);
+        TREE_COMPARED.store(0, Ordering::Relaxed);
+        TREE_TRIMS.store(0, Ordering::Relaxed);
+        TREE_REINSERTS.store(0, Ordering::Relaxed);
     }
 
     /// One call into the cross-entry match count.
@@ -142,6 +172,42 @@ pub mod counters {
     #[inline(always)]
     pub fn back_scan_bytes(n: usize) {
         BACK_SCAN_BYTES.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn tree_insert() {
+        TREE_INSERTS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn tree_node() {
+        TREE_NODES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn tree_search() {
+        TREE_SEARCHES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn tree_compared(n: usize) {
+        TREE_COMPARED.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn tree_trim() {
+        TREE_TRIMS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn tree_reinsert() {
+        TREE_REINSERTS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Positions that a trim threw out of the tree and the next blocks will add back.
+    #[inline(always)]
+    pub fn tree_reinsert_many(n: usize) {
+        TREE_REINSERTS.fetch_add(n as u64, Ordering::Relaxed);
     }
 
     /// One turn of the loop.
@@ -184,6 +250,12 @@ pub mod counters {
         pub back_scans: u64,
         pub back_locate_steps: u64,
         pub back_scan_bytes: u64,
+        pub tree_inserts: u64,
+        pub tree_nodes: u64,
+        pub tree_searches: u64,
+        pub tree_compared: u64,
+        pub tree_trims: u64,
+        pub tree_reinserts: u64,
     }
 
     pub fn snapshot() -> Snapshot {
@@ -200,6 +272,27 @@ pub mod counters {
 
     #[inline(always)]
     pub fn back_scan_bytes(_n: usize) {}
+
+    #[inline(always)]
+    pub fn tree_insert() {}
+
+    #[inline(always)]
+    pub fn tree_node() {}
+
+    #[inline(always)]
+    pub fn tree_search() {}
+
+    #[inline(always)]
+    pub fn tree_compared(_n: usize) {}
+
+    #[inline(always)]
+    pub fn tree_trim() {}
+
+    #[inline(always)]
+    pub fn tree_reinsert() {}
+
+    #[inline(always)]
+    pub fn tree_reinsert_many(_n: usize) {}
 
     #[inline(always)]
     pub fn iteration() {}
@@ -325,22 +418,12 @@ fn read64(buf: &[u8], at: usize) -> u64 {
 #[inline(always)]
 fn count_forward(buf: &[u8], a: usize, b: usize, end: usize) -> usize {
     let limit = end - a.max(b);
-    let mut matched = 0;
-    while matched + 8 <= limit {
-        let x =
-            u64::from_le_bytes(<[u8; 8]>::try_from(&buf[a + matched..a + matched + 8]).unwrap());
-        let y =
-            u64::from_le_bytes(<[u8; 8]>::try_from(&buf[b + matched..b + matched + 8]).unwrap());
-        let diff = x ^ y;
-        if diff != 0 {
-            return matched + diff.trailing_zeros() as usize / 8;
-        }
-        matched += 8;
-    }
-    while matched < limit && buf[a + matched] == buf[b + matched] {
-        matched += 1;
-    }
-    matched
+    // Both ranges are sliced once and handed to the word-at-a-time counter, whose `chunks_exact`
+    // loop the compiler turns into bare 8-byte loads with no check per iteration. Slicing at
+    // `a + matched` inside the loop instead, as this did, put a bounds check and a length check on
+    // every eight bytes compared - in the hottest loop there is: level 13 on `log.txt` compares 903
+    // million bytes here, and the tree is 86 % of that level's running time.
+    MatchGenerator::common_prefix_len(&buf[a..a + limit], &buf[b..b + limit])
 }
 
 /// The reference's fast strategy, ported: `ZSTD_compressBlock_fast_generic` together
@@ -579,10 +662,16 @@ struct BtTree {
     /// candidate either way - the reference's finders bound the descent with `matchLow`
     /// (`windowLow ? windowLow : 1`), which excludes it on the first block too.
     hash: Vec<u32>,
-    /// `chainTable`'s even slot: the child holding the *smaller* suffix at each node.
-    smaller: Vec<u32>,
-    /// `chainTable`'s odd slot: the child holding the larger suffix.
-    larger: Vec<u32>,
+    /// `chainTable`: the two children of every node, interleaved - even slot is the *smaller*
+    /// suffix, odd slot the larger, exactly as the reference lays it out (`bt + 2*(curr&btMask)`
+    /// with `largerPtr = smallerPtr + 1`).
+    ///
+    /// Two separate arrays held the same data until this was measured, and the split is what made
+    /// the descent expensive: a node visit touched two cache lines in two arrays 8 MB apart instead
+    /// of one line holding both children. The tree is 86 % of the time at level 13 on `log.txt`
+    /// (8.7 s against 1.2 s with the tree disabled), so halving the misses per visit is not a
+    /// micro-optimisation.
+    nodes: Vec<u32>,
     /// `btMask`: `nodes - 1`, the reference's `(1 << (chainLog - 1)) - 1` widened to the whole node
     /// array (see the type's comment).
     mask: usize,
@@ -602,8 +691,7 @@ impl BtTree {
             hash_log,
             chain_log,
             hash: Vec::new(),
-            smaller: Vec::new(),
-            larger: Vec::new(),
+            nodes: Vec::new(),
             mask: 0,
             next_to_update: 0,
         }
@@ -622,13 +710,11 @@ impl BtTree {
     /// block length is a floor here as well.
     fn prepare(&mut self) {
         let nodes = (1usize << self.chain_log).max(SLICE_SIZE.next_power_of_two());
-        if self.smaller.len() != nodes {
-            self.smaller = alloc::vec![0; nodes];
-            self.larger = alloc::vec![0; nodes];
+        if self.nodes.len() != 2 * nodes {
+            self.nodes = alloc::vec![0; 2 * nodes];
             self.mask = nodes - 1;
         } else {
-            self.smaller.fill(0);
-            self.larger.fill(0);
+            self.nodes.fill(0);
         }
         let buckets = 1usize << self.hash_log;
         if self.hash.len() != buckets {
@@ -646,8 +732,7 @@ impl BtTree {
     /// avoids the problem by never reindexing, because its window buffer is the frame's own. Here
     /// the buffer is ours, so the tree is restarted at the trim instead of carrying stale indices.
     fn reset(&mut self) {
-        self.smaller.fill(0);
-        self.larger.fill(0);
+        self.nodes.fill(0);
         self.hash.fill(0);
         self.next_to_update = 0;
     }
@@ -681,13 +766,17 @@ impl BtTree {
         // The reference's `btLow`: nodes further back than the node array are out of reach.
         let bt_low = curr.saturating_sub(self.mask);
 
+        counters::tree_insert();
         let mut budget = nb_compares;
         while budget > 0 && match_index > bt_low {
             budget -= 1;
+            counters::tree_node();
             let node = match_index & self.mask;
             let mut match_length = common_smaller.min(common_larger);
-            match_length +=
+            let counted =
                 count_forward(data, curr + match_length, match_index + match_length, iend);
+            counters::tree_compared(counted);
+            match_length += counted;
 
             if match_length > best_length {
                 best_length = match_length;
@@ -713,7 +802,7 @@ impl BtTree {
                 // The next candidate is larger than `match` and closer to `curr`, so it is linked
                 // into the *larger* slot of the node just visited.
                 smaller_ptr = Some((true, node));
-                match_index = self.larger[node] as usize;
+                match_index = self.nodes[2 * node + 1] as usize;
             } else {
                 if let Some(slot) = larger_ptr {
                     self.set(slot, match_index as u32);
@@ -724,7 +813,7 @@ impl BtTree {
                     break;
                 }
                 larger_ptr = Some((false, node));
-                match_index = self.smaller[node] as usize;
+                match_index = self.nodes[2 * node] as usize;
             }
         }
         if let Some(slot) = smaller_ptr {
@@ -744,11 +833,7 @@ impl BtTree {
 
     #[inline(always)]
     fn set(&mut self, slot: (bool, usize), value: u32) {
-        if slot.0 {
-            self.larger[slot.1] = value;
-        } else {
-            self.smaller[slot.1] = value;
-        }
+        self.nodes[2 * slot.1 + slot.0 as usize] = value;
     }
 
     /// `ZSTD_updateTree_internal`: catch the tree up to `target` (exclusive).
@@ -785,6 +870,7 @@ impl BtTree {
         if pos < self.next_to_update {
             return None;
         }
+        counters::tree_search();
         self.update_tree(data, pos, nb_compares);
 
         let iend = data.len();
@@ -807,10 +893,12 @@ impl BtTree {
         let mut budget = nb_compares;
         while budget > 0 && match_index > bt_low {
             budget -= 1;
+            counters::tree_node();
             let node = match_index & self.mask;
             let mut match_length = common_smaller.min(common_larger);
-            match_length +=
-                count_forward(data, pos + match_length, match_index + match_length, iend);
+            let counted = count_forward(data, pos + match_length, match_index + match_length, iend);
+            counters::tree_compared(counted);
+            match_length += counted;
 
             if match_length > best_length {
                 if match_length > match_end_idx - match_index {
@@ -839,7 +927,7 @@ impl BtTree {
                     break;
                 }
                 smaller_ptr = Some((true, node));
-                match_index = self.larger[node] as usize;
+                match_index = self.nodes[2 * node + 1] as usize;
             } else {
                 if let Some(slot) = larger_ptr {
                     self.set(slot, match_index as u32);
@@ -850,7 +938,7 @@ impl BtTree {
                     break;
                 }
                 larger_ptr = Some((false, node));
-                match_index = self.smaller[node] as usize;
+                match_index = self.nodes[2 * node] as usize;
             }
         }
         if let Some(slot) = smaller_ptr {
@@ -2913,6 +3001,9 @@ impl MatchGenerator {
                 let excess = self.bt_buf.len() - self.max_window_size;
                 self.bt_buf.drain(..excess);
                 tree.reset();
+                counters::tree_trim();
+                // Every surviving position is gone from the tree and must be added again.
+                counters::tree_reinsert_many(self.bt_buf.len());
             }
         }
         self.window.push(WindowEntry {

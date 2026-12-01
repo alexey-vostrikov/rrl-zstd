@@ -103,6 +103,15 @@ pub mod counters {
     pub static TREE_TRIMS: AtomicU64 = AtomicU64::new(0);
     /// Positions re-inserted after a trim, i.e. work that a stable buffer would not have done.
     pub static TREE_REINSERTS: AtomicU64 = AtomicU64::new(0);
+    /// Times a search found its position already inside the tree and returned without looking -
+    /// the reference's `ip < base + nextToUpdate` shortcut.
+    pub static TREE_SKIPS: AtomicU64 = AtomicU64::new(0);
+    /// Positions the tree had to be caught up over, summed across `update_tree` calls.
+    pub static TREE_CATCHUP: AtomicU64 = AtomicU64::new(0);
+    /// Positions skipped because the tree ran ahead of the cursor - the reference's saving.
+    pub static TREE_AHEAD: AtomicU64 = AtomicU64::new(0);
+    /// Calls to `update_tree`, to divide the catch-up by.
+    pub static TREE_CATCHUP_CALLS: AtomicU64 = AtomicU64::new(0);
 
     /// A reading of all four, in the order they are declared.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -120,6 +129,10 @@ pub mod counters {
         pub tree_compared: u64,
         pub tree_trims: u64,
         pub tree_reinserts: u64,
+        pub tree_skips: u64,
+        pub tree_catchup: u64,
+        pub tree_catchup_calls: u64,
+        pub tree_ahead: u64,
     }
 
     pub fn snapshot() -> Snapshot {
@@ -137,6 +150,10 @@ pub mod counters {
             tree_compared: TREE_COMPARED.load(Ordering::Relaxed),
             tree_trims: TREE_TRIMS.load(Ordering::Relaxed),
             tree_reinserts: TREE_REINSERTS.load(Ordering::Relaxed),
+            tree_skips: TREE_SKIPS.load(Ordering::Relaxed),
+            tree_catchup: TREE_CATCHUP.load(Ordering::Relaxed),
+            tree_catchup_calls: TREE_CATCHUP_CALLS.load(Ordering::Relaxed),
+            tree_ahead: TREE_AHEAD.load(Ordering::Relaxed),
         }
     }
 
@@ -154,6 +171,10 @@ pub mod counters {
         TREE_COMPARED.store(0, Ordering::Relaxed);
         TREE_TRIMS.store(0, Ordering::Relaxed);
         TREE_REINSERTS.store(0, Ordering::Relaxed);
+        TREE_SKIPS.store(0, Ordering::Relaxed);
+        TREE_CATCHUP.store(0, Ordering::Relaxed);
+        TREE_AHEAD.store(0, Ordering::Relaxed);
+        TREE_CATCHUP_CALLS.store(0, Ordering::Relaxed);
     }
 
     /// One call into the cross-entry match count.
@@ -210,6 +231,25 @@ pub mod counters {
         TREE_REINSERTS.fetch_add(n as u64, Ordering::Relaxed);
     }
 
+    /// A search returned early because its position was already inside the tree.
+    #[inline(always)]
+    pub fn tree_skip() {
+        TREE_SKIPS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One `update_tree` call's span.
+    #[inline(always)]
+    pub fn tree_catchup(n: usize) {
+        TREE_CATCHUP_CALLS.fetch_add(1, Ordering::Relaxed);
+        TREE_CATCHUP.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    /// How far the tree ran ahead of the cursor at one search.
+    #[inline(always)]
+    pub fn tree_ahead(n: usize) {
+        TREE_AHEAD.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
     /// One turn of the loop.
     #[inline(always)]
     pub fn iteration() {
@@ -256,6 +296,10 @@ pub mod counters {
         pub tree_compared: u64,
         pub tree_trims: u64,
         pub tree_reinserts: u64,
+        pub tree_skips: u64,
+        pub tree_catchup: u64,
+        pub tree_catchup_calls: u64,
+        pub tree_ahead: u64,
     }
 
     pub fn snapshot() -> Snapshot {
@@ -293,6 +337,15 @@ pub mod counters {
 
     #[inline(always)]
     pub fn tree_reinsert_many(_n: usize) {}
+
+    #[inline(always)]
+    pub fn tree_skip() {}
+
+    #[inline(always)]
+    pub fn tree_catchup(_n: usize) {}
+
+    #[inline(always)]
+    pub fn tree_ahead(_n: usize) {}
 
     #[inline(always)]
     pub fn iteration() {}
@@ -838,6 +891,7 @@ impl BtTree {
 
     /// `ZSTD_updateTree_internal`: catch the tree up to `target` (exclusive).
     fn update_tree(&mut self, data: &[u8], target: usize, nb_compares: u32) {
+        counters::tree_catchup(target.saturating_sub(self.next_to_update));
         let mut idx = self.next_to_update;
         while idx < target {
             idx += self.insert_one(data, idx, nb_compares);
@@ -868,6 +922,8 @@ impl BtTree {
         // inside the tree is not searched again. It happens after the cursor is pulled back over
         // a match's leading bytes, and re-inserting would link the node to itself.
         if pos < self.next_to_update {
+            counters::tree_skip();
+            counters::tree_ahead(self.next_to_update - pos);
             return None;
         }
         counters::tree_search();

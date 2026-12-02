@@ -244,7 +244,9 @@ fn require_zstd() -> String {
             if found != REFERENCE_VERSION {
                 eprintln!("the reference is zstd {found}, this project measures against {REFERENCE_VERSION}");
                 eprintln!("  binary: {binary}");
-                eprintln!("run scripts/ref-build.sh and set RRL_ZSTD_REF to the directory it prints");
+                eprintln!(
+                    "run scripts/ref-build.sh and set RRL_ZSTD_REF to the directory it prints"
+                );
                 std::process::exit(1);
             }
             println!("reference: zstd {found} ({binary})");

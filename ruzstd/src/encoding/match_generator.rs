@@ -592,7 +592,8 @@ fn read64(buf: &[u8], at: usize) -> u64 {
 /// time. `end` is the end of the current block: a match may not run into bytes that do
 /// not exist yet.
 #[inline(always)]
-fn count_forward(buf: &[u8], a: usize, b: usize, end: usize) -> usize {
+fn count_forward(buf: &[u8], base: usize, a: usize, b: usize, end: usize) -> usize {
+    let (a, b, end) = (a - base, b - base, end - base);
     // `saturating_sub`, not `-`: a tree descent can reach a position whose guaranteed common length
     // carries it to or past `end`, and the reference's `ZSTD_count` clamps there with a pointer
     // comparison (`pIn < pInLimit`) rather than trusting its caller. Subtracting instead panics in
@@ -875,6 +876,19 @@ struct BtTree {
     /// `ms->nextToUpdate`: first position not yet in the tree. Positions below it are inserted by
     /// whichever probe comes next, exactly like `ZSTD_updateTree_internal`.
     next_to_update: usize,
+    /// Absolute position of `bt_buf[0]`.
+    ///
+    /// Every stored position - in `hash`, in `nodes`, and `next_to_update` - is absolute, counted
+    /// from the start of the frame. Trimming `bt_buf` therefore only advances this number: the
+    /// tables never have to be rewritten and the tree never has to be rebuilt. The alternative,
+    /// which this replaces, was to clear the tables on every trim, and that was not merely slower
+    /// (8 million words zeroed per trim) - it also changed the output: on the 8.6 MB log level 13
+    /// went from 18 385 differing sequences to 2 522 and level 15 from 359 to 26 once trimming
+    /// stopped being an event, and level 13's frame dropped 478 942 -> 478 687.
+    ///
+    /// Zero means "empty" in both tables, so position zero of a frame is never stored - the same
+    /// convention the tables already had when positions were buffer-relative.
+    base: usize,
 }
 
 // The reference marks an unsorted node by writing `ZSTD_DUBT_UNSORTED_MARK` (the value 1) into its
@@ -900,6 +914,7 @@ impl BtTree {
             mask: 0,
             reach: window_bytes.saturating_sub(1),
             next_to_update: 0,
+            base: 0,
         }
     }
 
@@ -951,17 +966,15 @@ impl BtTree {
         self.next_to_update = 0;
     }
 
-    /// Empty the tree without resizing it, for a window that has been rebased.
+    /// Drop `amount` bytes from the front of the tree's view of the stream.
     ///
-    /// The ring is addressed by positions inside one contiguous buffer. When that buffer is trimmed
-    /// its indices move, so every stored position becomes meaningless at once - and the reference
-    /// avoids the problem by never reindexing, because its window buffer is the frame's own. Here
-    /// the buffer is ours, so the tree is restarted at the trim instead of carrying stale indices.
-    fn reset(&mut self) {
-        self.nodes.fill(0);
-        self.unsorted.fill(0);
-        self.hash.fill(0);
-        self.next_to_update = 0;
+    /// The tables are untouched: every stored position is absolute, so only the mapping from a
+    /// position to an index in `bt_buf` moves. This replaces clearing and rebuilding the ring on
+    /// every trim - 8 million words at level 13 - and, more importantly, it keeps what the tree
+    /// learned: the reference never has to forget either, because its window buffer is the frame's
+    /// own and its indices never move.
+    fn trim_front(&mut self, amount: usize) {
+        self.base += amount;
     }
 
     /// The descent shared by [`Self::insert_one`] and [`Self::insert_dubt1`].
@@ -976,7 +989,7 @@ impl BtTree {
         match_index_in: usize,
         nb_compares: u32,
     ) -> (usize, usize) {
-        let iend = data.len();
+        let iend = self.base + data.len();
         let mut match_index = match_index_in;
         let mut common_smaller = 0usize;
         let mut common_larger = 0usize;
@@ -986,8 +999,10 @@ impl BtTree {
         let mut larger_ptr = Some((true, curr & self.mask));
         let mut match_end_idx = curr + 8 + 1;
         let mut best_length = 8usize;
-        // The reference's `btLow`: nodes further back than the node array are out of reach.
-        let bt_low = curr.saturating_sub(self.reach);
+        // The reference's `btLow`: nodes further back than the node array are out of reach. Also
+        // never below `base`: bytes trimmed out of `bt_buf` cannot be read, and a stale node that
+        // still points there must end the descent rather than index past the buffer.
+        let bt_low = curr.saturating_sub(self.reach).max(self.base);
 
         let mut budget = nb_compares;
         while budget > 0 && match_index > bt_low {
@@ -1002,8 +1017,13 @@ impl BtTree {
             counters::tree_node();
             let node = match_index & self.mask;
             let mut match_length = common_smaller.min(common_larger);
-            let counted =
-                count_forward(data, curr + match_length, match_index + match_length, iend);
+            let counted = count_forward(
+                data,
+                self.base,
+                curr + match_length,
+                match_index + match_length,
+                iend,
+            );
             counters::tree_compared(counted);
             match_length += counted;
 
@@ -1019,7 +1039,8 @@ impl BtTree {
                 break;
             }
 
-            if data[match_index + match_length] < data[curr + match_length] {
+            if data[match_index + match_length - self.base] < data[curr + match_length - self.base]
+            {
                 if let Some(slot) = smaller_ptr {
                     self.set(slot, match_index as u32);
                 }
@@ -1067,13 +1088,13 @@ impl BtTree {
     /// 12 node visits per position.
     #[cfg(test)]
     fn insert_one(&mut self, data: &[u8], curr: usize, nb_compares: u32) -> usize {
-        let iend = data.len();
+        let iend = self.base + data.len();
         // The reference asserts `ip <= iend - 8`: the hash reads eight bytes. A block shorter than
         // that has no tree to speak of, and nothing to insert.
         if curr + 8 > iend {
             return 1;
         }
-        let h = fast_hash(data, curr, MIN_MATCH_LEN, self.hash_log);
+        let h = fast_hash(data, curr - self.base, MIN_MATCH_LEN, self.hash_log);
         let match_index = self.hash[h] as usize;
         self.hash[h] = curr as u32;
 
@@ -1101,7 +1122,7 @@ impl BtTree {
     /// positions no search would ever ask about.
     fn update_dubt(&mut self, data: &[u8], target: usize) {
         counters::tree_catchup(target.saturating_sub(self.next_to_update));
-        let iend = data.len();
+        let iend = self.base + data.len();
         let mut idx = self.next_to_update;
         while idx < target {
             // The hash reads eight bytes; the reference asserts `ip <= iend - 8` and never asks
@@ -1109,7 +1130,7 @@ impl BtTree {
             if idx + 8 > iend {
                 break;
             }
-            let h = fast_hash(data, idx, MIN_MATCH_LEN, self.hash_log);
+            let h = fast_hash(data, idx - self.base, MIN_MATCH_LEN, self.hash_log);
             let match_index = self.hash[h];
             self.hash[h] = idx as u32;
             let node = idx & self.mask;
@@ -1192,13 +1213,13 @@ impl BtTree {
         // `ZSTD_updateDUBT` rather than a full descent per position: see [`Self::update_dubt`].
         self.update_dubt(data, pos);
 
-        let iend = data.len();
+        let iend = self.base + data.len();
         if pos + MIN_MATCH_LEN > iend {
             return None;
         }
-        let h = fast_hash(data, pos, MIN_MATCH_LEN, self.hash_log);
+        let h = fast_hash(data, pos - self.base, MIN_MATCH_LEN, self.hash_log);
         let head = self.hash[h] as usize;
-        let bt_low = pos.saturating_sub(self.reach);
+        let bt_low = pos.saturating_sub(self.reach).max(self.base);
 
         // 1. Walk to the far end of the run of unsorted candidates that share this bucket, leaving
         //    a reversed chain behind in their odd slots so step 3 can sort them oldest-first.
@@ -1257,7 +1278,13 @@ impl BtTree {
             counters::tree_node();
             let node = match_index & self.mask;
             let mut match_length = common_smaller.min(common_larger);
-            let counted = count_forward(data, pos + match_length, match_index + match_length, iend);
+            let counted = count_forward(
+                data,
+                self.base,
+                pos + match_length,
+                match_index + match_length,
+                iend,
+            );
             counters::tree_compared(counted);
             match_length += counted;
 
@@ -1278,7 +1305,7 @@ impl BtTree {
                 }
             }
 
-            if data[match_index + match_length] < data[pos + match_length] {
+            if data[match_index + match_length - self.base] < data[pos + match_length - self.base] {
                 if let Some(slot) = smaller_ptr {
                     self.set(slot, match_index as u32);
                 }
@@ -2277,7 +2304,10 @@ impl MatchGenerator {
         // `bt_buf`. Everything before this block is history the tree may point into.
         let block_start = bt_buf.len().checked_sub(window.last()?.data.len())?;
         counters::probe();
-        let found = tree.best_match(bt_buf, block_start + pos, nb_compares);
+        // The tree stores absolute positions; `pos` is an index into this block, and the block
+        // starts at `block_start` inside `bt_buf`, which itself starts at `base`.
+        let absolute = tree.base + block_start + pos;
+        let found = tree.best_match(bt_buf, absolute, nb_compares);
         counters::trace(pos, &alloc::format!("tree {:?}", found));
         found
     }
@@ -2883,7 +2913,7 @@ impl MatchGenerator {
                                 src -= 1;
                                 len += 1;
                             }
-                            len += count_forward(&buf, src + len, at + len, iend);
+                            len += count_forward(&buf, 0, src + len, at + len, iend);
                             if len >= min_emit {
                                 matched = Some((at, rep[0] as usize, len));
                             }
@@ -2924,7 +2954,7 @@ impl MatchGenerator {
                             src -= 1;
                             len += 1;
                         }
-                        len += count_forward(&buf, src + len, at + len, iend);
+                        len += count_forward(&buf, 0, src + len, at + len, iend);
                         if len >= min_emit {
                             matched = Some((at, at - src, len));
                         }
@@ -2966,7 +2996,7 @@ impl MatchGenerator {
                         if ip + 4 > iend || read32(&buf, source) != read32(&buf, ip) {
                             break;
                         }
-                        let len = 4 + count_forward(&buf, source + 4, ip + 4, iend);
+                        let len = 4 + count_forward(&buf, 0, source + 4, ip + 4, iend);
                         let h = fast_hash(&buf, ip, mls, hlog);
                         table[h] = (dropped + ip) as u32;
                         let offset = rep[1] as usize;
@@ -3124,7 +3154,7 @@ impl MatchGenerator {
                             // is not "one byte less than a match", it is a different search
                             // trajectory, and the next candidate the tables offer is a far,
                             // five-byte one. See `the_four_byte_repeat_offset_is_a_sequence`.
-                            let len = 4 + count_forward(&buf, source + 4, ip + 5, iend);
+                            let len = 4 + count_forward(&buf, 0, source + 4, ip + 5, iend);
                             found = Some((ip + 1, rep0, len));
                             from_rep = true;
                         }
@@ -3139,7 +3169,7 @@ impl MatchGenerator {
                         && at >= window_low
                         && read64(&buf, at) == read64(&buf, ip)
                     {
-                        let mut len = 8 + count_forward(&buf, at + 8, ip + 8, iend);
+                        let mut len = 8 + count_forward(&buf, 0, at + 8, ip + 8, iend);
                         let offset = ip - at;
                         let mut at = at;
                         let mut match_start = ip;
@@ -3170,7 +3200,7 @@ impl MatchGenerator {
                         // plain `ZSTD_count` results, and the catch-up runs once, on the winner.
                         let mut at = short_at;
                         let mut match_start = ip;
-                        let mut len = 4 + count_forward(&buf, at + 4, ip + 4, iend);
+                        let mut len = 4 + count_forward(&buf, 0, at + 4, ip + 4, iend);
 
                         let h3 = fast_hash(&buf, ip + 1, 8, hbits_l);
                         let match_index_l3 = table_long[h3] as usize;
@@ -3181,7 +3211,7 @@ impl MatchGenerator {
                                 && at3 >= window_low
                                 && read64(&buf, at3) == read64(&buf, ip + 1)
                             {
-                                let l1 = 8 + count_forward(&buf, at3 + 8, ip + 9, iend);
+                                let l1 = 8 + count_forward(&buf, 0, at3 + 8, ip + 9, iend);
                                 if l1 > len {
                                     match_start = ip + 1;
                                     at = at3;
@@ -3276,7 +3306,7 @@ impl MatchGenerator {
                         if ip + 4 > iend || read32(&buf, source) != read32(&buf, ip) {
                             break;
                         }
-                        let len = 4 + count_forward(&buf, source + 4, ip + 4, iend);
+                        let len = 4 + count_forward(&buf, 0, source + 4, ip + 4, iend);
                         #[cfg(feature = "instrumentation")]
                         if std::env::var_os("REP_TRACE").is_some() {
                             std::eprintln!("REPCHASE {} {} off2={}", dropped + ip, len, offset_2);
@@ -3425,23 +3455,21 @@ impl MatchGenerator {
         // `log.txt` (ZSTD-1.26.11).
         if let Some(tree) = self.bt.as_mut() {
             self.bt_buf.extend_from_slice(&data);
-            // Trimmed lazily - two windows of slack, then cut back to one - and the ring is
-            // restarted with the trim rather than rebased.
+            // Trimmed lazily - two windows of slack, then cut back to one. The slack is two
+            // windows rather than one block because the trim copies the survivors down; once per
+            // window's worth of input that is a fraction of a percent of the work, once per block
+            // it was not.
             //
-            // The slack is two windows and not one block for a measured reason: restarting the ring
-            // clears `1 << chainLog` nodes and `1 << hashLog` buckets, which at level 13 is 8
-            // million words. With one block of slack that happened on *every* block - the buffer is
-            // over the limit as soon as the block is appended - and level 13 on a 20 MB file went
-            // from seconds to minutes. Once per window's worth of input it is a fraction of a
-            // percent of the work.
+            // The trim no longer touches the tree: every position it stores is absolute, so
+            // dropping bytes from the front only advances its `base`. Clearing the tables instead
+            // cost 8 million words per trim and, worse, changed the output - it threw away
+            // everything the tree had learned about the window it was still allowed to search.
             let limit = 2 * self.max_window_size;
             if self.bt_buf.len() > limit {
                 let excess = self.bt_buf.len() - self.max_window_size;
                 self.bt_buf.drain(..excess);
-                tree.reset();
+                tree.trim_front(excess);
                 counters::tree_trim();
-                // Every surviving position is gone from the tree and must be added again.
-                counters::tree_reinsert_many(self.bt_buf.len());
             }
         }
         self.window.push(WindowEntry {
@@ -4259,7 +4287,7 @@ mod reference_hash {
         let buf = b"abcdefghabcdefgh";
         assert_eq!(
             0,
-            count_forward(buf, 0, 8, 8),
+            count_forward(buf, 0, 0, 8, 8),
             "пустой блок не даёт совпадения, даже если байты за концом равны"
         );
 
@@ -4269,12 +4297,12 @@ mod reference_hash {
         word.extend_from_slice(b"0123456X");
         assert_eq!(
             7,
-            count_forward(&word, 0, 8, 16),
+            count_forward(&word, 0, 0, 8, 16),
             "семь байт совпадают, восьмой различается"
         );
         assert_eq!(
             7,
-            count_forward(&word, 8, 0, 16),
+            count_forward(&word, 0, 8, 0, 16),
             "то же в обратную сторону"
         );
 
@@ -4284,7 +4312,7 @@ mod reference_hash {
         early.extend_from_slice(b"01234567");
         assert_eq!(
             0,
-            count_forward(&early, 0, 8, 16),
+            count_forward(&early, 0, 0, 8, 16),
             "расхождение в первом байте"
         );
 
@@ -4294,7 +4322,7 @@ mod reference_hash {
         tail.extend_from_slice(b"abcdefghijkX");
         assert_eq!(
             11,
-            count_forward(&tail, 0, 12, 24),
+            count_forward(&tail, 0, 0, 12, 24),
             "одиннадцать байт совпадают, двенадцатый нет"
         );
 
@@ -4302,7 +4330,7 @@ mod reference_hash {
         let same = [b'z'; 24];
         assert_eq!(
             12,
-            count_forward(&same, 0, 12, 24),
+            count_forward(&same, 0, 0, 12, 24),
             "совпадение до самого конца блока"
         );
     }

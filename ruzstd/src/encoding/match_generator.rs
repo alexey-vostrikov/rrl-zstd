@@ -2814,6 +2814,14 @@ impl MatchGenerator {
         // A block too short to hold a key cannot match anything; it is all literals.
         if cur_len > FAST_HASH_READ {
             let ilimit = iend - FAST_HASH_READ;
+            // The reference's window is fixed for the whole block: `ZSTD_window_enforceMaxDist`
+            // sets `lowLimit = blockEnd - maxDist`, where `blockEnd` is the end of the block, not
+            // the position being searched. Measuring from the cursor instead - `at + window >= ip`
+            // - lets the low edge of the window drift forward with `ip`, so early in a block this
+            // accepts candidates up to one block further back than the reference does. Measured on
+            // a 4 MB input at level 3: the first divergence was at 2 103 735, where this took a
+            // candidate 2 024 739 bytes back that the reference had already dropped.
+            let window_low = iend.saturating_sub(window);
             let mut ip = start;
             let mut anchor = start;
 
@@ -2849,7 +2857,7 @@ impl MatchGenerator {
                     // though the buffer holds more than it.
                     if let Some(source) = (ip + 1)
                         .checked_sub(rep[0] as usize)
-                        .filter(|source| *source + window > ip)
+                        .filter(|source| *source >= window_low)
                     {
                         if ip + 5 <= iend && read32(&buf, source) == read32(&buf, ip + 1) {
                             // One byte of catch-up, as the reference does with
@@ -3059,6 +3067,11 @@ impl MatchGenerator {
                 }};
             }
 
+            // The reference's window is fixed for the whole block: `ZSTD_window_enforceMaxDist`
+            // sets `lowLimit = blockEnd - maxDist`. Measuring from the cursor instead lets the low
+            // edge drift forward with `ip` and accept candidates up to one block further back than
+            // the reference at the start of a block.
+            let window_low = iend.saturating_sub(window);
             // The reference's step is not a function of the literal run: it starts at one after
             // every stored match and grows by one every `kStepIncr` positions walked, so the loop
             // walks consecutive bytes at first and sparser ones only in long literal runs.
@@ -3091,7 +3104,7 @@ impl MatchGenerator {
                 if rep0 > 0 && ip + 5 <= iend {
                     if let Some(source) = (ip + 1)
                         .checked_sub(rep0)
-                        .filter(|source| *source + window > ip)
+                        .filter(|source| *source >= window_low)
                     {
                         if read32(&buf, source) == read32(&buf, ip + 1) {
                             // Stored whatever its length: the reference's check is one word
@@ -3115,7 +3128,7 @@ impl MatchGenerator {
                 if found.is_none() && match_index_l > dropped {
                     let at = match_index_l - dropped;
                     if at + FAST_HASH_READ <= iend
-                        && at + window >= ip
+                        && at >= window_low
                         && read64(&buf, at) == read64(&buf, ip)
                     {
                         let mut len = 8 + count_forward(&buf, at + 8, ip + 8, iend);
@@ -3136,7 +3149,7 @@ impl MatchGenerator {
                 // first"; only when that misses is the short candidate the one stored.
                 if found.is_none() && match_index_s > dropped {
                     let short_at = match_index_s - dropped;
-                    if short_at + window >= ip && read32(&buf, short_at) == read32(&buf, ip) {
+                    if short_at >= window_low && read32(&buf, short_at) == read32(&buf, ip) {
                         // The short candidate's length is needed before the one-ahead probe can
                         // decide anything: `_search_next_long` takes the long match at `ip1` only
                         // `if (l1len > mLength)`. Taking it whenever its eight-byte pre-check
@@ -3157,7 +3170,7 @@ impl MatchGenerator {
                         if match_index_l3 > dropped {
                             let at3 = match_index_l3 - dropped;
                             if at3 + FAST_HASH_READ <= iend
-                                && at3 + window > ip
+                                && at3 >= window_low
                                 && read64(&buf, at3) == read64(&buf, ip + 1)
                             {
                                 let l1 = 8 + count_forward(&buf, at3 + 8, ip + 9, iend);

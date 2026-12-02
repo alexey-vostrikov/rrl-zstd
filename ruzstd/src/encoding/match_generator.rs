@@ -2029,9 +2029,17 @@ impl MatchGenerator {
             // level-3 scan drops from 442 ms to a few ms, and the output there is a raw block
             // either way.
             //
-            // The bytes the step jumps over are *not* registered, exactly as in the reference,
-            // which only inserts the positions it probes. Registering them would cost the walk
-            // this step exists to avoid.
+            // The bytes the step jumps over are *not* registered here, and this is a divergence
+            // from the reference rather than a copy of it. `ZSTD_insertAndFindFirstIndex_internal`
+            // registers everything the step skipped on the next search (`while (idx < target)`),
+            // so a candidate it was jumping over stays findable and we lose it. One measured
+            // consequence: on a 400 KB log at level 9, position 3247, the reference takes offset
+            // 12 of length 10 - pointing at a position inside a literal run this step walked past
+            // - where this takes offset 345 of the same length. Registering them was implemented
+            // and reverted: -69/-67/-159 bytes on levels 5/6/7 against +479/+318 on 8/9, a net
+            // +400 on the corpus, because the denser chain also finds worse candidates. Left
+            // unregistered deliberately, and the price is a sequence stream that does not match
+            // the reference's.
             //
             // Clamped to the block end: the loop's own bound checks expect a position at most
             // one past the last byte, and `&data[self.suffix_idx..]` above would panic otherwise.

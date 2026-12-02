@@ -918,6 +918,11 @@ impl BtTree {
         let nodes = (1usize << self.chain_log).max(SLICE_SIZE.next_power_of_two());
         if self.nodes.len() != 2 * nodes {
             self.nodes = alloc::vec![0; 2 * nodes];
+            // Twice the reference's pair count. Narrowing this to `(nodes >> 1) - 1` made the
+            // stream WORSE, not closer (8.6 MB log level 13: 18 386 differences became 28 835 and
+            // the first moved from 2 125 307 to 2 097 937, level 15 from 360 to 18 334): the wider
+            // ring was compensating for something else in the descent, so it stays until that is
+            // found and fixed.
             self.mask = nodes - 1;
         } else {
             self.nodes.fill(0);

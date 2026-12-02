@@ -19,6 +19,29 @@ use super::Sequence;
 /// it rather than repeating the number.
 pub(crate) const MIN_MATCH_LEN: usize = 5;
 
+/// How many bytes before the end of a block the generic match loop stops searching.
+///
+/// The reference bounds its loop by `ilimit = iend - 8` in every strategy that walks it
+/// (`zstd_lazy.c` line 1571, `zstd_fast.c` line 207, `zstd_double_fast.c` line 122), where 8 is
+/// `HASH_READ_SIZE`: the search reads two words and a repeat test reads a word at `ip+1`, so the
+/// last eight bytes are not a position it can probe. We stopped only once fewer than `min_match`
+/// bytes remained, which is 4 to 7 depending on the level, and therefore searched up to four bytes
+/// deeper than the reference. On the 8.6 MB log at level 13 that is the sequence at 2 097 147: five
+/// bytes remain, the reference ends the block there and emits them as tail literals, we find a
+/// five-byte match and take it.
+///
+/// Never below `min_match`, so a level whose key is longer than eight (none today) still cannot
+/// read past the block.
+const SEARCH_TAIL: usize = 8;
+
+/// Longest match the tree descent keeps looking past.
+///
+/// Kept from the port's first version: the reference has no such shortcut in
+/// `ZSTD_DUBT_findBestMatch`, and removing it was measured - zero bytes moved on the 8.6 MB log at
+/// levels 13 and 15, so it is not what makes the two streams diverge at 2 125 307. A match longer
+/// than this ends the descent because no caller can use one.
+const BT_SUFFICIENT_LEN: usize = 1 << 12;
+
 /// Shortest match the lazy loops accept, whatever `minMatch` the row carries.
 ///
 /// The reference separates the two ideas: `minMatch` (`mls`) is the length of the hash key, while
@@ -853,10 +876,6 @@ struct BtTree {
     /// whichever probe comes next, exactly like `ZSTD_updateTree_internal`.
     next_to_update: usize,
 }
-
-/// The reference's `ZSTD_OPT_NUM`: a match longer than this ends the descent, because no caller
-/// can use one - `ZSTD_insertBtAndGetAllMatches` breaks on the same constant.
-const BT_SUFFICIENT_LEN: usize = 1 << 12;
 
 // The reference marks an unsorted node by writing `ZSTD_DUBT_UNSORTED_MARK` (the value 1) into its
 // odd slot, and accepts the ambiguity: "it's still possible to have nextPtr[1] ==
@@ -1854,9 +1873,11 @@ impl MatchGenerator {
                 }
             }
 
-            // If the remaining data is smaller than the minimum match length we can stop and return a Literals{}
+            // Same tail bound as the reference: it loops `while (ip < ilimit)` with
+            // `ilimit = iend - 8`, so the last position it searches leaves exactly eight bytes - the
+            // comparison is against the bound, not against the level's key length.
             let data_slice = &data_slice[self.suffix_idx..];
-            if data_slice.len() < self.min_match {
+            if data_slice.len() <= SEARCH_TAIL.max(self.min_match) {
                 let last_idx_in_sequence = self.last_idx_in_sequence;
                 self.last_idx_in_sequence = last_entry.data.len();
                 self.suffix_idx = last_entry.data.len();
@@ -1927,7 +1948,7 @@ impl MatchGenerator {
                     'lookahead: loop {
                         // The same tail bound as the main scan: candidates and
                         // registrations below MIN_MATCH_LEN would read past the slice.
-                        if ip + self.min_match >= data_len {
+                        if ip + SEARCH_TAIL.max(self.min_match) >= data_len {
                             break 'lookahead;
                         }
                         ip += 1;
@@ -1964,7 +1985,7 @@ impl MatchGenerator {
                                 continue 'lookahead;
                             }
                         }
-                        if self.lazy_depth >= 2 && ip + self.min_match < data_len {
+                        if self.lazy_depth >= 2 && ip + SEARCH_TAIL.max(self.min_match) < data_len {
                             ip += 1;
                             let lits = ip - self.last_idx_in_sequence;
                             let cur_hb = if hashed { hb(off) } else { 0 };
@@ -3513,10 +3534,12 @@ fn matches() {
     matcher.next_sequence(|seq| {
         assert_seq_equal(
             seq,
-            Sequence::Triple {
-                literals: &[],
-                offset: 23,
-                match_len: 5,
+            // The five trailing bytes are shorter than the reference's search bound
+            // (`ilimit = iend - 8`), so they are literals: no position inside that window is
+            // searched. They used to be emitted as a five-byte match at offset 23, because the
+            // loop stopped only once fewer than `min_match` bytes were left.
+            Sequence::Literals {
+                literals: &[0, 0, 0, 0, 0],
             },
             &mut reconstructed,
         )
@@ -3544,10 +3567,8 @@ fn matches() {
     matcher.next_sequence(|seq| {
         assert_seq_equal(
             seq,
-            Sequence::Triple {
-                literals: &[7, 8, 9, 10, 11],
-                offset: 16,
-                match_len: 5,
+            Sequence::Literals {
+                literals: &[7, 8, 9, 10, 11, 0, 0, 0, 0, 0],
             },
             &mut reconstructed,
         )
@@ -3564,10 +3585,10 @@ fn matches() {
     matcher.next_sequence(|seq| {
         assert_seq_equal(
             seq,
-            Sequence::Triple {
-                literals: &[],
-                offset: 5,
-                match_len: 5,
+            // A five-byte block leaves nothing inside the reference's search bound
+            // (`ilimit = iend - 8`), so these bytes are literals rather than a match.
+            Sequence::Literals {
+                literals: &[0, 0, 0, 0, 0],
             },
             &mut reconstructed,
         )
@@ -3584,10 +3605,8 @@ fn matches() {
     matcher.next_sequence(|seq| {
         assert_seq_equal(
             seq,
-            Sequence::Triple {
-                literals: &[],
-                offset: 15,
-                match_len: 5,
+            Sequence::Literals {
+                literals: &[7, 8, 9, 10, 11],
             },
             &mut reconstructed,
         )
@@ -3614,10 +3633,8 @@ fn matches() {
     matcher.next_sequence(|seq| {
         assert_seq_equal(
             seq,
-            Sequence::Triple {
-                literals: &[],
-                offset: 5,
-                match_len: 5,
+            Sequence::Literals {
+                literals: &[1, 3, 5, 7, 9],
             },
             &mut reconstructed,
         )
@@ -3634,10 +3651,8 @@ fn matches() {
     matcher.next_sequence(|seq| {
         assert_seq_equal(
             seq,
-            Sequence::Triple {
-                literals: &[0, 0, 11, 13, 15, 17, 20],
-                offset: 5,
-                match_len: 5,
+            Sequence::Literals {
+                literals: &[0, 0, 11, 13, 15, 17, 20, 11, 13, 15, 17, 20, 21, 23],
             },
             &mut reconstructed,
         )
@@ -4979,59 +4994,59 @@ mod lazy_strategy {
             13536655857154367136,
             15588574835650420969,
             1673693688308495103,
-            6415451535302725564,
+            3668733617649209051,
             17538866325211311007,
             12796417959293292003,
             17797914899544298649,
             15031723799208489973,
             319969428653707325,
-            4992880967197564168,
-            16552510084182010301,
-            9468858803998310943,
-            16552510084182010301,
-            5756290450864365690,
-            691180009923394996,
-            5756290450864365690,
-            9468858803998310943,
-            15891990150378846105,
-            9468858803998310943,
-            691180009923394996,
-            11253422391215590771,
-            691180009923394996,
-            15891990150378846105,
-            12293686499303944974,
-            15891990150378846105,
-            11253422391215590771,
-            16111766619934475057,
-            16111766619934475057,
-            14404527561422219468,
-            2050758203535381610,
-            6940975855701227117,
-            4499060252316365816,
-            12919510649330264678,
-            6175067289519491966,
-            6549509652370164003,
-            15427081548674217953,
-            2593232325882079174,
-            2606039022225412325,
-            10326226249459306311,
+            670107091248059021,
+            8693550883502655290,
+            11279622525393192896,
+            8693550883502655290,
+            13801015216657241619,
+            2968909490600427737,
+            13801015216657241619,
+            11279622525393192896,
+            10976893568657425030,
+            11279622525393192896,
+            2968909490600427737,
+            16313772029738046767,
+            2968909490600427737,
+            10976893568657425030,
+            15811959252483911100,
+            10976893568657425030,
+            16313772029738046767,
+            14664213713420787696,
+            14664213713420787696,
+            6174744366989344195,
+            16946579555444397193,
+            16216626443951956948,
+            3135858320740409703,
+            5628025884081457341,
+            13187327402893907215,
+            11703559182335252508,
+            8924755340845868254,
+            3125181722069853601,
+            5772670872021334248,
+            9761412604831933602,
             3615289334694769772,
             4632979170189182871,
             6555077963385049690,
             354014808022977913,
             1673693688308495103,
-            9174686443634792645,
+            17236216784946145000,
             9891187926323694497,
             1474287512914778568,
             17236216784946145000,
             15943263587290381873,
             1920978422835916441,
             7030877330473828735,
-            12718195029353584528,
+            15644317169965795997,
             512492922304543992,
             8242303439493093989,
             5423146944985367554,
-            4740968125021159370,
+            11706893871440708187,
             13626939744251205410,
             9763475773157019361,
             3132610312917980685,
@@ -5047,18 +5062,18 @@ mod lazy_strategy {
             4055644376251734672,
             5452166708108925337,
             15984126536478929666,
-            16841925113762231724,
-            12375347140294547078,
+            8067464498975055173,
+            4972540734588242339,
             7280651916326247401,
-            10837279225483886139,
+            14335954247831355330,
             7801306236697433686,
             13940018054987131042,
             16288606683250889084,
-            16091717086256244154,
+            1289497392272881802,
             7801306236697433686,
             14664213713420787696,
             1405063809628411971,
-            17673340206154408271,
+            1398526581038098631,
             9098318610529689463,
             7995787956020770138,
             7095739940680261824,
@@ -5116,7 +5131,7 @@ mod lazy_strategy {
 
         assert_eq!(91, all.len(), "сетка входов изменилась");
         assert_eq!(
-            2_475_631_624_120_615_048u64, acc,
+            3_501_705_982_620_711_208u64, acc,
             "последовательности greedy по сетке изменились"
         );
         assert_eq!(

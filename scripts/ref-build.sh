@@ -75,8 +75,14 @@ if [ ! -f "$dest/seqlist" ] || [ ! -f "$dest/lib/libzstd.a" ] || [ ! -f "$dest/z
     tar -C "$dest" --strip-components=1 -xzf "$root/zstd-$VERSION.tar.gz"
     cp "$here/reference/seqlist.c" "$here/reference/cparams_dump.c" "$dest/tests/"
 
-    echo "building the CLI and the static library"
-    run 'cd /work/1.6.0 && make -j"$(nproc)" zstd >/dev/null && make -C lib libzstd.a >/dev/null' \
+    echo "building the static library, then the CLI"
+    # The library first and on its own: `make -j zstd` in the root drives the same `obj/` tree
+    # from `programs/Makefile` with a different configuration hash, and a second `make -C lib`
+    # afterwards finds that directory absent and dies on a dependency file
+    # (`obj/conf_<hash>/static/zstd_lazy.d: No such file or directory`). Measured on a clean tree,
+    # so the order here is not cosmetic.
+    run 'cd /work/1.6.0 && make -C lib -j"$(nproc)" libzstd.a >/dev/null \
+         && make -j"$(nproc)" zstd >/dev/null' \
         || { echo "reference build failed" >&2; exit 1; }
 
     echo "building the harnesses"

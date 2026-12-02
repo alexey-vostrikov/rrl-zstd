@@ -34,8 +34,8 @@ effect of that change is visible rather than asserted.
 |---:|---:|---:|---:|---:|---:|---:|---:|
 | 1 | 6 030 | 6 407 | 1 573 | 796 | 1 176 | 375 | 1 573 |
 | 2 | 6 598 | 6 986 | 1 532 | 618 | 1 009 | 375 | 1 532 |
-| 3 | 7 245 | 7 284 | 897 | 469 | 511 | 478 | 897 |
-| 4 | 7 258 | 7 288 | 909 | 470 | 503 | 478 | 909 |
+| 3 | 7 245 | 7 247 | 69 | 26 | 31 | 5 267 | 897 |
+| 4 | 7 258 | 7 261 | 64 | 27 | 33 | 5 267 | 909 |
 | 5 | 6 888 | 6 737 | 872 | 798 | 649 | 3 247 | 1 001 |
 | 6 | 6 064 | 5 791 | 858 | 786 | 516 | 1 462 | 1 443 |
 | 7 | 5 869 | 5 634 | 793 | 717 | 485 | 1 462 | 856 |
@@ -49,6 +49,12 @@ effect of that change is visible rather than asserted.
 | 15 | 4 698 | 4 695 | 132 | 53 | 53 | 4 034 | 132 |
 
 ## What the table says
+
+**Levels 3 and 4 came within reach of the reference** after `ZSTD-1.28.6`: 897 and 909 differing
+positions became 69 and 64, and the first divergence moved from byte 478 to 5 267. Three
+differences in the double-fast loop accounted for it - a missing `ip1` registration, the 1.6.0 step
+rule, and the order of the complementary writes. That task was solved by comparing the stream of
+hash-table *writes*; see "Instrumenting the tables" below.
 
 **The table change moved the middle levels and left the ends alone.** Levels 6, 10 and 11 lost
 around 40 % of their differing positions, level 13 nearly 40 %, while levels 1..4 did not move at
@@ -94,3 +100,26 @@ Exit status carries the verdict, and the three outcomes are never folded togethe
 
 `rc=2` is not a weaker failure than `1`. It means the question was never asked, which is exactly
 how two earlier claims of parity in this project went wrong.
+
+## Instrumenting the tables
+
+Three attempts at explaining a 400 KB sequence diff by reading it produced three wrong
+explanations. What worked was comparing the stream of writes into the match finder's tables
+instead: each write is `(operation, table, position)`, and the operation is named after the line of
+C that performs it - `curr`, `ip1`, `curr+2`, `ip-2`, `ip-1`, `rep`. The first position at which the
+two streams differ names the missing or extra write directly.
+
+Both sides can be made to emit it:
+
+```sh
+# reference: build from a tree with the INS() macro inserted at each table write
+INS_TRACE=1 ./seqlist input.bin 3 400000 2>&1 >/dev/null | grep '^INS'
+
+# this crate
+INS_TRACE=1 cargo run --release --features instrumentation -p ruzstd --example seqdump -- 3 input.bin
+```
+
+Two details cost time here and are worth writing down. The reference's positions are relative to a
+`base` that sits two bytes before the input (its first block starts at `curr` 3 for input offset 1),
+so the streams align only after subtracting two. And the short and long tables have distinct roles:
+a write into one says nothing about the other, so the table column must stay in the comparison.

@@ -132,6 +132,21 @@ pub mod counters {
     /// sorted tree, and a sign that a node still holds a chain link or a stale pointer.
     pub static TREE_BACKWARDS: AtomicU64 = AtomicU64::new(0);
 
+    /// Diagnostic tracer for one position, driven by `TRACE_POS`. Read once, so the hot loop pays a
+    /// relaxed load of an `Option<usize>` rather than an environment lookup.
+    static TRACE_POS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+
+    pub fn trace_pos() -> Option<usize> {
+        *TRACE_POS.get_or_init(|| std::env::var("TRACE_POS").ok().and_then(|v| v.parse().ok()))
+    }
+
+    /// Print what a search returned, when the tracer is armed for this position.
+    pub fn trace(at: usize, what: &str) {
+        if trace_pos() == Some(at) {
+            std::eprintln!("TRACE {} {}", at, what);
+        }
+    }
+
     /// A reading of all four, in the order they are declared.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub struct Snapshot {
@@ -405,6 +420,9 @@ pub mod counters {
 
     #[inline(always)]
     pub fn tree_backwards() {}
+
+    #[inline(always)]
+    pub fn trace(_at: usize, _what: &str) {}
 
     #[inline(always)]
     pub fn iteration() {}
@@ -1893,7 +1911,7 @@ impl MatchGenerator {
                         // search would have examined, and on repetitive input that position is
                         // where the long match lives - measured on `log.txt` it cost 19 331
                         // literal bytes at level 8 against the reference's 4 283.
-                        if let Some((ro, rl)) = self.repeat_candidate_at::<false>(ip, lits) {
+                        if let Some((ro, rl)) = self.first_repeat_candidate_at(ip, lits) {
                             let gain2: i64 = (rl * 3) as i64;
                             let gain1: i64 = (len * 3) as i64 - cur_hb as i64 + 1;
                             if rl >= 4 && gain2 > gain1 {
@@ -1923,7 +1941,7 @@ impl MatchGenerator {
                             let lits = ip - self.last_idx_in_sequence;
                             let cur_hb = if hashed { hb(off) } else { 0 };
                             // Same rule as the first level: update, do not continue.
-                            if let Some((ro, rl)) = self.repeat_candidate_at::<false>(ip, lits) {
+                            if let Some((ro, rl)) = self.first_repeat_candidate_at(ip, lits) {
                                 let gain2: i64 = (rl * 4) as i64;
                                 let gain1: i64 = (len * 4) as i64 - cur_hb as i64 + 1;
                                 if rl >= 4 && gain2 > gain1 {
@@ -2156,7 +2174,9 @@ impl MatchGenerator {
         // `bt_buf`. Everything before this block is history the tree may point into.
         let block_start = bt_buf.len().checked_sub(window.last()?.data.len())?;
         counters::probe();
-        tree.best_match(bt_buf, block_start + pos, nb_compares)
+        let found = tree.best_match(bt_buf, block_start + pos, nb_compares);
+        counters::trace(pos, &alloc::format!("tree {:?}", found));
+        found
     }
 
     /// The search this level runs at an arbitrary position of the lookahead.
@@ -2287,6 +2307,27 @@ impl MatchGenerator {
         (len >= 4).then_some(len)
     }
 
+    /// The first repeat offset's match at `pos`, which is the only one the reference's lazy loop
+    /// tests.
+    ///
+    /// `ZSTD_compressBlock_lazy_generic` looks at `offset_1` and nothing else, both in the `ip + 1`
+    /// pre-test and in the lookahead: `(offset_1>0) & (MEM_read32(ip) == MEM_read32(ip - offset_1))`.
+    /// This port asked [`Self::repeat_candidate_at`], which walks all three history entries and
+    /// keeps the best - a different question, and a worse one. On a 400 KB log at level 13 it made
+    /// the loop abandon a five-byte tree match to take a four-byte match through the *third*
+    /// repeat offset two bytes later, which the reference never considers: the two streams diverge
+    /// there and 1 613 sequence lines apart thereafter.
+    fn first_repeat_candidate_at(&self, pos: usize, literals_len: usize) -> Option<(usize, usize)> {
+        let offset = crate::encoding::offset_history::repeat_offsets(self.rep, literals_len as u32)
+            [0] as usize;
+        if offset == 0 || offset > pos {
+            return None;
+        }
+        let len = self.count_match_back_at(pos, offset);
+        counters::trace(pos, &alloc::format!("rep1 off={} len={}", offset, len));
+        (len >= MATCH_ACCEPT_LEN).then_some((offset, len))
+    }
+
     /// Best match that can be written as a repeat code.
     ///
     /// `of` 1..=3 address the history directly only when the literal run is not
@@ -2321,6 +2362,7 @@ impl MatchGenerator {
             seen[seen_len] = offset;
             seen_len += 1;
             let match_len = self.count_match_back_at(pos, offset);
+            counters::trace(pos, &alloc::format!("rep off={} len={}", offset, match_len));
             if match_len >= MATCH_ACCEPT_LEN {
                 candidate = Self::better(candidate, (offset, match_len));
             }
@@ -5136,12 +5178,12 @@ mod lazy_strategy {
             (
                 "1508-байтовый дескриптор",
                 include_bytes!("../../tests/fixtures/fast-delegated-050.bin"),
-                12218227964350264099,
+                6378007192159306750,
             ),
             (
                 "шаблон GPO",
                 include_bytes!("../../tests/fixtures/fast-gpttmpl.inf"),
-                17555923206271454817,
+                13189828514978909655,
             ),
         ];
         for (name, bytes, expected) in cases {

@@ -486,7 +486,30 @@ const fn fast_step_size(target_length: Option<u32>) -> usize {
 /// Kept at the reference's value rather than the 13 [`FAST_STEP_SHIFT`] uses. A port with a
 /// different step would scan different positions and stop being comparable with the original, and
 /// the fast strategy's 13 was measured for its own loop.
-const DFAST_STEP_SHIFT: usize = 8;
+const DFAST_STEP_INCR: usize = 1 << 8;
+
+/// Print one insertion into a match-finder table, when `INS_TRACE` is set.
+///
+/// The parity work needs the stream of *writes*, not the stream of sequences: two encoders can visit
+/// the same positions and still disagree, because one of them put a candidate in a table the other
+/// did not. Reading that difference out of a 400 KB diff is guesswork - three attempts at it here
+/// produced three wrong hypotheses. A trace names the extra or missing write directly.
+#[inline(always)]
+fn ins_trace(tag: &str, table: &str, idx: usize) {
+    #[cfg(feature = "instrumentation")]
+    {
+        if std::env::var_os("INS_TRACE").is_some() {
+            std::eprintln!("INS {} {} {}", tag, table, idx);
+        }
+    }
+    #[cfg(not(feature = "instrumentation"))]
+    {
+        // A release build must not pay a `getenv` per table write: this sits in the hottest loop
+        // the dfast strategy has, and the trace exists to be compared against the reference's, not
+        // to run in production.
+        let _ = (tag, table, idx);
+    }
+}
 
 /// Bits of the long (eight-byte key) table in [`DFastWindow`]: `hashLog` of the reference's dfast
 /// row, `ZSTD_getCParams(3, 8_600_000, 0)` in zstd 1.4.8.
@@ -3036,7 +3059,14 @@ impl MatchGenerator {
                 }};
             }
 
+            // The reference's step is not a function of the literal run: it starts at one after
+            // every stored match and grows by one every `kStepIncr` positions walked, so the loop
+            // walks consecutive bytes at first and sparser ones only in long literal runs.
+            let mut step: usize = 1;
+            let mut next_step = ip + DFAST_STEP_INCR;
+
             while ip < ilimit {
+                let ip1 = ip + step;
                 let h2 = fast_hash(&buf, ip, 8, hbits_l);
                 let h = fast_hash(&buf, ip, mls, hbits_s);
                 let curr = dropped + ip;
@@ -3046,9 +3076,15 @@ impl MatchGenerator {
                 // `hashLong[h2] = hashSmall[h] = curr`.
                 table_long[h2] = curr as u32;
                 table_short[h] = curr as u32;
+                ins_trace("curr", "L", curr);
+                ins_trace("curr", "S", curr);
 
                 // (match start, offset, length) of the sequence to store, if any.
                 let mut found: Option<(usize, usize, usize)> = None;
+                // Whether the sequence came from the repeat offset rather than from a table. The
+                // reference distinguishes the two: a repeat match jumps straight to
+                // `_match_stored` and never runs the `ip1` registration that `_match_found` does.
+                let mut from_rep = false;
 
                 // 1. The first repeat offset, one byte ahead.
                 let rep0 = rep[0] as usize;
@@ -3069,6 +3105,7 @@ impl MatchGenerator {
                             // five-byte one. See `the_four_byte_repeat_offset_is_a_sequence`.
                             let len = 4 + count_forward(&buf, source + 4, ip + 5, iend);
                             found = Some((ip + 1, rep0, len));
+                            from_rep = true;
                         }
                     }
                 }
@@ -3149,11 +3186,28 @@ impl MatchGenerator {
                     // 4. Nothing: step, further the longer the literal run has grown. The
                     // reference's `((ip-anchor) >> kSearchStrength) + 1`, and nothing else - the
                     // dfast loop does not read `targetLength`, which its rows carry as zero.
-                    let step = ((ip - anchor) >> DFAST_STEP_SHIFT) + 1;
-                    counters::skipped(step - 1);
-                    ip += step;
+                    let next_ip = ip + step;
+                    if next_ip >= next_step {
+                        step += 1;
+                        next_step += DFAST_STEP_INCR;
+                    }
+                    counters::skipped(next_ip - ip - 1);
+                    ip = next_ip;
                     continue;
                 };
+
+                // `if (step < 4) hashLong[hl1] = ip1` - the reference registers the position it
+                // skipped past on the way here, but only while the step is small enough that the
+                // position still lies behind the match this sequence is about to cover. Without
+                // it the table loses a candidate the reference keeps: on the 400 KB log at level 3
+                // this is the first insertion-stream difference (reference inserts `ip1` at 99,
+                // this did not) and it is why the 21-byte match at position 478 was found at
+                // offset 258 here against the reference's 151.
+                if !from_rep && step < 4 && ip1 + FAST_HASH_READ <= iend {
+                    let h1 = fast_hash(&buf, ip1, 8, hbits_l);
+                    table_long[h1] = (dropped + ip1) as u32;
+                    ins_trace("ip1", "L", dropped + ip1);
+                }
 
                 emit!(match_start, offset, len);
                 ip = match_start + len;
@@ -3165,18 +3219,28 @@ impl MatchGenerator {
                     // position, which the one-byte-ahead paths have moved past, and the original
                     // keeps it for exactly this reason.
                     let to_insert = curr - dropped + 2;
+                    // The order of the four writes is the reference's, and it is not cosmetic:
+                    // `curr+2` and `ip-2` can hash to the same long slot, and then the later write
+                    // is the one that survives. Writing `curr+2` into the short table between them
+                    // would leave a different long-table content in exactly that case.
                     if to_insert + FAST_HASH_READ <= iend {
                         let h = fast_hash(&buf, to_insert, 8, hbits_l);
                         table_long[h] = (dropped + to_insert) as u32;
-                        let h = fast_hash(&buf, to_insert, mls, hbits_s);
-                        table_short[h] = (dropped + to_insert) as u32;
+                        ins_trace("curr+2", "L", dropped + to_insert);
                     }
                     if ip >= 2 && ip - 2 + FAST_HASH_READ <= iend {
                         let h = fast_hash(&buf, ip - 2, 8, hbits_l);
                         table_long[h] = (dropped + ip - 2) as u32;
+                        ins_trace("ip-2", "L", dropped + ip - 2);
+                    }
+                    if to_insert + FAST_HASH_READ <= iend {
+                        let h = fast_hash(&buf, to_insert, mls, hbits_s);
+                        table_short[h] = (dropped + to_insert) as u32;
+                        ins_trace("curr+2", "S", dropped + to_insert);
                     }
                     let h = fast_hash(&buf, ip - 1, mls, hbits_s);
                     table_short[h] = (dropped + ip - 1) as u32;
+                    ins_trace("ip-1", "S", dropped + ip - 1);
 
                     // `_storeSequence2`: the second repeat offset usually continues the match the
                     // previous one ended with. Each continuation is a sequence with no literals,
@@ -3194,17 +3258,28 @@ impl MatchGenerator {
                             break;
                         }
                         let len = 4 + count_forward(&buf, source + 4, ip + 4, iend);
+                        #[cfg(feature = "instrumentation")]
+                        if std::env::var_os("REP_TRACE").is_some() {
+                            std::eprintln!("REPCHASE {} {} off2={}", dropped + ip, len, offset_2);
+                        }
+                        // Short table first, then long - the reference's order in the repeat
+                        // chase (`hashSmall[...]` then `hashLong[...]`).
+                        let h = fast_hash(&buf, ip, mls, hbits_s);
+                        table_short[h] = (dropped + ip) as u32;
+                        ins_trace("rep", "S", dropped + ip);
                         if ip + FAST_HASH_READ <= iend {
                             let h = fast_hash(&buf, ip, 8, hbits_l);
                             table_long[h] = (dropped + ip) as u32;
+                            ins_trace("rep", "L", dropped + ip);
                         }
-                        let h = fast_hash(&buf, ip, mls, hbits_s);
-                        table_short[h] = (dropped + ip) as u32;
                         emit!(ip, offset_2, len);
                         ip += len;
                         anchor = ip;
                     }
                 }
+
+                step = 1;
+                next_step = ip + DFAST_STEP_INCR;
             }
 
             if anchor < iend {

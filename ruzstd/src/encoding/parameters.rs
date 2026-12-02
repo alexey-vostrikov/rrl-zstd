@@ -350,27 +350,27 @@ const fn ref_row(
 /// `--fast=5` searches a fifth as densely as level 0 and level 1 does not use this row at all.
 ///
 /// Transcribed from `lib/compress/zstd_compress.c` and cross-checked against
-/// `ZSTD_getCParams` output in `docs/cparams-1.4.8.tsv`, which
+/// `ZSTD_getCParams` output in `docs/cparams-1.6.0.tsv`, which
 /// `scripts/cparams_dump.c` regenerates for levels -10..=22 over nine source sizes. The
 /// 262 144-byte row is the boundary case: the reference compares `<=`, so it takes the
 /// `<= 256 KB` row, and the dump agrees.
 const DEFAULT_PARAMETERS: [[ReferenceRow; 23]; 4] = [
     // "default" - for any srcSize > 256 KB
     [
-        ref_row(19, 12, 13, 1, 6, 1, ReferenceStrategy::Fast), // base for negative levels
+        ref_row(19, 12, 13, 1, 6, 1, ReferenceStrategy::Fast), // row 0, the baseline the negative levels are built on
         ref_row(19, 13, 14, 1, 7, 0, ReferenceStrategy::Fast), // level 1
         ref_row(20, 15, 16, 1, 6, 0, ReferenceStrategy::Fast), // level 2
         ref_row(21, 16, 17, 1, 5, 0, ReferenceStrategy::DFast), // level 3
         ref_row(21, 18, 18, 1, 5, 0, ReferenceStrategy::DFast), // level 4
-        ref_row(21, 18, 19, 2, 5, 2, ReferenceStrategy::Greedy), // level 5
-        ref_row(21, 19, 19, 3, 5, 4, ReferenceStrategy::Greedy), // level 6
-        ref_row(21, 19, 19, 3, 5, 8, ReferenceStrategy::Lazy), // level 7
-        ref_row(21, 19, 19, 3, 5, 16, ReferenceStrategy::Lazy2), // level 8
-        ref_row(21, 19, 20, 4, 5, 16, ReferenceStrategy::Lazy2), // level 9
-        ref_row(22, 20, 21, 4, 5, 16, ReferenceStrategy::Lazy2), // level 10
-        ref_row(22, 21, 22, 4, 5, 16, ReferenceStrategy::Lazy2), // level 11
-        ref_row(22, 21, 22, 5, 5, 16, ReferenceStrategy::Lazy2), // level 12
-        ref_row(22, 21, 22, 5, 5, 32, ReferenceStrategy::BtLazy2), // level 13
+        ref_row(21, 18, 19, 3, 5, 2, ReferenceStrategy::Greedy), // level 5
+        ref_row(21, 18, 19, 3, 5, 4, ReferenceStrategy::Lazy), // level 6
+        ref_row(21, 19, 20, 4, 5, 8, ReferenceStrategy::Lazy), // level 7
+        ref_row(21, 19, 20, 4, 5, 16, ReferenceStrategy::Lazy2), // level 8
+        ref_row(22, 20, 21, 4, 5, 16, ReferenceStrategy::Lazy2), // level 9
+        ref_row(22, 21, 22, 5, 5, 16, ReferenceStrategy::Lazy2), // level 10
+        ref_row(22, 21, 22, 6, 5, 16, ReferenceStrategy::Lazy2), // level 11
+        ref_row(22, 22, 23, 6, 5, 32, ReferenceStrategy::Lazy2), // level 12
+        ref_row(22, 22, 22, 4, 5, 32, ReferenceStrategy::BtLazy2), // level 13
         ref_row(22, 22, 23, 5, 5, 32, ReferenceStrategy::BtLazy2), // level 14
         ref_row(22, 23, 23, 6, 5, 32, ReferenceStrategy::BtLazy2), // level 15
         ref_row(22, 22, 22, 5, 5, 48, ReferenceStrategy::BtOpt), // level 16
@@ -383,12 +383,12 @@ const DEFAULT_PARAMETERS: [[ReferenceRow; 23]; 4] = [
     ],
     // for srcSize <= 256 KB
     [
-        ref_row(18, 12, 13, 1, 5, 1, ReferenceStrategy::Fast), // base for negative levels
+        ref_row(18, 12, 13, 1, 5, 1, ReferenceStrategy::Fast), // row 0, the baseline the negative levels are built on
         ref_row(18, 13, 14, 1, 6, 0, ReferenceStrategy::Fast), // level 1
         ref_row(18, 14, 14, 1, 5, 0, ReferenceStrategy::DFast), // level 2
         ref_row(18, 16, 16, 1, 4, 0, ReferenceStrategy::DFast), // level 3
-        ref_row(18, 16, 17, 2, 5, 2, ReferenceStrategy::Greedy), // level 4
-        ref_row(18, 18, 18, 3, 5, 2, ReferenceStrategy::Greedy), // level 5
+        ref_row(18, 16, 17, 3, 5, 2, ReferenceStrategy::Greedy), // level 4
+        ref_row(18, 17, 18, 5, 5, 2, ReferenceStrategy::Greedy), // level 5
         ref_row(18, 18, 19, 3, 5, 4, ReferenceStrategy::Lazy), // level 6
         ref_row(18, 18, 19, 4, 4, 4, ReferenceStrategy::Lazy), // level 7
         ref_row(18, 18, 19, 4, 4, 8, ReferenceStrategy::Lazy2), // level 8
@@ -409,17 +409,17 @@ const DEFAULT_PARAMETERS: [[ReferenceRow; 23]; 4] = [
     ],
     // for srcSize <= 128 KB
     [
-        ref_row(17, 12, 12, 1, 5, 1, ReferenceStrategy::Fast), // base for negative levels
+        ref_row(17, 12, 12, 1, 5, 1, ReferenceStrategy::Fast), // row 0, the baseline the negative levels are built on
         ref_row(17, 12, 13, 1, 6, 0, ReferenceStrategy::Fast), // level 1
         ref_row(17, 13, 15, 1, 5, 0, ReferenceStrategy::Fast), // level 2
         ref_row(17, 15, 16, 2, 5, 0, ReferenceStrategy::DFast), // level 3
         ref_row(17, 17, 17, 2, 4, 0, ReferenceStrategy::DFast), // level 4
         ref_row(17, 16, 17, 3, 4, 2, ReferenceStrategy::Greedy), // level 5
-        ref_row(17, 17, 17, 3, 4, 4, ReferenceStrategy::Lazy), // level 6
-        ref_row(17, 17, 17, 3, 4, 8, ReferenceStrategy::Lazy2), // level 7
-        ref_row(17, 17, 17, 4, 4, 8, ReferenceStrategy::Lazy2), // level 8
-        ref_row(17, 17, 17, 5, 4, 8, ReferenceStrategy::Lazy2), // level 9
-        ref_row(17, 17, 17, 6, 4, 8, ReferenceStrategy::Lazy2), // level 10
+        ref_row(17, 16, 17, 3, 4, 4, ReferenceStrategy::Lazy), // level 6
+        ref_row(17, 16, 17, 3, 4, 8, ReferenceStrategy::Lazy2), // level 7
+        ref_row(17, 16, 17, 4, 4, 8, ReferenceStrategy::Lazy2), // level 8
+        ref_row(17, 16, 17, 5, 4, 8, ReferenceStrategy::Lazy2), // level 9
+        ref_row(17, 16, 17, 6, 4, 8, ReferenceStrategy::Lazy2), // level 10
         ref_row(17, 17, 17, 5, 4, 8, ReferenceStrategy::BtLazy2), // level 11
         ref_row(17, 18, 17, 7, 4, 12, ReferenceStrategy::BtLazy2), // level 12
         ref_row(17, 18, 17, 3, 4, 12, ReferenceStrategy::BtOpt), // level 13
@@ -435,7 +435,7 @@ const DEFAULT_PARAMETERS: [[ReferenceRow; 23]; 4] = [
     ],
     // for srcSize <= 16 KB
     [
-        ref_row(14, 12, 13, 1, 5, 1, ReferenceStrategy::Fast), // base for negative levels
+        ref_row(14, 12, 13, 1, 5, 1, ReferenceStrategy::Fast), // row 0, the baseline the negative levels are built on
         ref_row(14, 14, 15, 1, 5, 0, ReferenceStrategy::Fast), // level 1
         ref_row(14, 14, 15, 1, 4, 0, ReferenceStrategy::Fast), // level 2
         ref_row(14, 14, 15, 2, 4, 0, ReferenceStrategy::DFast), // level 3
@@ -790,7 +790,7 @@ impl CompressionParameters {
             CompressionLevel::Better | CompressionLevel::Best => {
                 (5, 24, Strategy::Lazy { depth: 2 })
             }
-            // The reference's `ZSTD_dfast`, which in zstd 1.4.8 is the strategy of levels 3 and 4
+            // The reference's `ZSTD_dfast`, which in zstd 1.6.0 is the strategy of levels 3 and 4
             // (`ZSTD_defaultCParameters`, row "any srcSize > 256 KB": `{21, 16, 17, 1, 5, 0,
             // ZSTD_dfast}` for level 3 and `{21, 18, 18, 1, 5, 0, ZSTD_dfast}` for level 4). Levels
             // 1 and 2 of that table are `ZSTD_fast`, not `dfast` - the two read the same, one hash
@@ -1133,7 +1133,7 @@ mod tests {
         }
     }
 
-    /// One row of `docs/cparams-1.4.8.tsv`.
+    /// One row of `docs/cparams-1.6.0.tsv`.
     struct DumpRow {
         size: u64,
         level: i32,
@@ -1148,13 +1148,13 @@ mod tests {
 
     /// The reference's answers, read from the committed dump rather than retyped.
     ///
-    /// `docs/cparams-1.4.8.tsv` is `ZSTD_getCParams(level, srcSize, 0)` from a zstd 1.4.8 build,
+    /// `docs/cparams-1.6.0.tsv` is `ZSTD_getCParams(level, srcSize, 0)` from a zstd 1.6.0 build,
     /// produced by `scripts/cparams_dump.c`. Including it means the test cannot drift from the
     /// dump: changing a number in either one fails here. A transcribed copy inside the test
     /// would have been a second table to keep right, which is the mistake this whole module
     /// exists to stop making.
     fn dump_rows() -> alloc::vec::Vec<DumpRow> {
-        const DUMP: &str = include_str!("../../../docs/cparams-1.4.8.tsv");
+        const DUMP: &str = include_str!("../../../docs/cparams-1.6.0.tsv");
         DUMP.lines()
             .filter(|line| !line.starts_with('#') && !line.starts_with("size\t"))
             .map(|line| {

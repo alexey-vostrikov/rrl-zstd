@@ -19,6 +19,17 @@ use super::Sequence;
 /// it rather than repeating the number.
 pub(crate) const MIN_MATCH_LEN: usize = 5;
 
+/// Shortest match the lazy loops accept, whatever `minMatch` the row carries.
+///
+/// The reference separates the two ideas: `minMatch` (`mls`) is the length of the hash key, while
+/// the loop's own floor is four - `if (matchLength < 4) { ip += ...; continue; }` in
+/// `ZSTD_compressBlock_lazy_generic`, with `MINMATCH` 3 as the format's own minimum. This port used
+/// `minMatch` for both, so at the tree levels - where the row's `minMatch` is 5 - it rejected every
+/// four-byte match the reference takes. Measured on a 4 MB log at level 13: the first divergence
+/// between the two sequence streams is exactly such a match, the reference emitting
+/// `3 literals, offset 271, len 4` where this emits eleven literals and skips it.
+const MATCH_ACCEPT_LEN: usize = 4;
+
 /// The largest window the built-in matcher will build: sixteen blocks, i.e. a 2 MiB
 /// window (`windowLog = 21`).
 ///
@@ -1097,13 +1108,7 @@ impl BtTree {
     /// The reference's own repeat-offset tests are not repeated here: the caller has already asked
     /// [`MatchGenerator::repeat_candidate_at`] at the same position and combines the two answers
     /// with [`MatchGenerator::combine`], which is where `lazy2` gets them from too.
-    fn best_match(
-        &mut self,
-        data: &[u8],
-        pos: usize,
-        min_match: usize,
-        nb_compares: u32,
-    ) -> Option<(usize, usize)> {
+    fn best_match(&mut self, data: &[u8], pos: usize, nb_compares: u32) -> Option<(usize, usize)> {
         // `ZSTD_BtGetAllMatches`: `if (ip < base + nextToUpdate) return 0` - a position already
         // inside the tree is not searched again. It happens after the cursor is pulled back over
         // a match's leading bytes, and re-inserting would link the node to itself.
@@ -1166,7 +1171,7 @@ impl BtTree {
         let mut smaller_ptr = Some((false, pos & self.mask));
         let mut larger_ptr = Some((true, pos & self.mask));
         let mut match_end_idx = pos + 8 + 1;
-        let mut best_length = min_match - 1;
+        let mut best_length = MATCH_ACCEPT_LEN - 1;
         let mut best: Option<(usize, usize)> = None;
 
         let mut budget = nb_compares;
@@ -2143,7 +2148,6 @@ impl MatchGenerator {
     /// entry only; the repeat offsets above still reach older entries, as they do for `lazy2`.
     fn bt_candidate_at(&mut self, pos: usize) -> Option<(usize, usize)> {
         let nb_compares = 1u32 << self.search_log;
-        let min_match = self.min_match;
         let Self {
             bt, window, bt_buf, ..
         } = self;
@@ -2152,7 +2156,7 @@ impl MatchGenerator {
         // `bt_buf`. Everything before this block is history the tree may point into.
         let block_start = bt_buf.len().checked_sub(window.last()?.data.len())?;
         counters::probe();
-        tree.best_match(bt_buf, block_start + pos, min_match, nb_compares)
+        tree.best_match(bt_buf, block_start + pos, nb_compares)
     }
 
     /// The search this level runs at an arbitrary position of the lookahead.
@@ -2223,7 +2227,7 @@ impl MatchGenerator {
                     // actually verified is the one from the comparison, not the
                     // key length - a candidate that cannot state the minimum match
                     // verified bytes is no candidate at all.
-                    if evaluated.1 >= self.min_match {
+                    if evaluated.1 >= MATCH_ACCEPT_LEN {
                         // The window holds several entries and the walk may see one
                         // candidate from each, so the comparison stays even on the
                         // simple path: the older entry is examined too, and skipping it
@@ -2317,7 +2321,7 @@ impl MatchGenerator {
             seen[seen_len] = offset;
             seen_len += 1;
             let match_len = self.count_match_back_at(pos, offset);
-            if match_len >= self.min_match {
+            if match_len >= MATCH_ACCEPT_LEN {
                 candidate = Self::better(candidate, (offset, match_len));
             }
         }
@@ -2426,7 +2430,7 @@ impl MatchGenerator {
             return None;
         }
         let match_len = self.match_len_back_at(pos, offset);
-        if match_len < self.min_match {
+        if match_len < MATCH_ACCEPT_LEN {
             return None;
         }
         Some((offset, match_len))
@@ -3724,7 +3728,7 @@ mod dubt {
         tree.nodes[2 * ((pos + 7) & tree.mask)] = (pos - 16) as u32;
         tree.hash[bucket] = (pos + 7) as u32;
 
-        match tree.best_match(&data, pos, super::MIN_MATCH_LEN, 32) {
+        match tree.best_match(&data, pos, 32) {
             None => {}
             Some((offset, len)) => {
                 assert!(
@@ -4864,7 +4868,7 @@ mod lazy_strategy {
         let all = inputs();
         let expected: [u64; 91] = [
             8968897823674875979,
-            1518957881788236721,
+            5174142651110581123,
             6632152193894783158,
             283625988550580351,
             9984079830129138123,
@@ -4910,7 +4914,7 @@ mod lazy_strategy {
             3615289334694769772,
             4632979170189182871,
             6555077963385049690,
-            9361151007424298395,
+            354014808022977913,
             1673693688308495103,
             9174686443634792645,
             9891187926323694497,
@@ -4939,14 +4943,14 @@ mod lazy_strategy {
             4055644376251734672,
             5452166708108925337,
             15984126536478929666,
-            8067464498975055173,
+            16809095645870831537,
             12375347140294547078,
-            7280651916326247401,
-            10837279225483886139,
+            931519051117919111,
+            16142959066107418504,
             7801306236697433686,
             13940018054987131042,
             16288606683250889084,
-            17809658178231075871,
+            12036522342035325620,
             7801306236697433686,
             14664213713420787696,
             1405063809628411971,
@@ -5012,7 +5016,7 @@ mod lazy_strategy {
             "последовательности greedy по сетке изменились"
         );
         assert_eq!(
-            7, differ,
+            6, differ,
             "greedy и lazy2 теперь расходятся на другом числе входов"
         );
         assert_eq!(
@@ -5122,22 +5126,22 @@ mod lazy_strategy {
             (
                 "392-байтовый дескриптор",
                 include_bytes!("../../tests/fixtures/fast-delegated-012.bin"),
-                14788293210172875344,
+                11973629946534509964,
             ),
             (
                 "624-байтовый дескриптор",
                 include_bytes!("../../tests/fixtures/fast-delegated-020.bin"),
-                10479253704501200376,
+                885715453956777315,
             ),
             (
                 "1508-байтовый дескриптор",
                 include_bytes!("../../tests/fixtures/fast-delegated-050.bin"),
-                17078387986630209668,
+                12218227964350264099,
             ),
             (
                 "шаблон GPO",
                 include_bytes!("../../tests/fixtures/fast-gpttmpl.inf"),
-                17441891992879107883,
+                17555923206271454817,
             ),
         ];
         for (name, bytes, expected) in cases {
@@ -5459,7 +5463,7 @@ mod bt_tree {
 
         assert_eq!(
             Some((40, 40)),
-            tree.best_match(&data, 41, MIN_MATCH_LEN, 8),
+            tree.best_match(&data, 41, 8),
             "второе повторение единицы целиком"
         );
     }

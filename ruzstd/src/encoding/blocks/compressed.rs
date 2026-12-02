@@ -50,7 +50,17 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
     sequences.clear();
     let mut rep_offsets = state.rep_offsets;
     state.matcher.start_matching(|seq| match seq {
-        Sequence::Literals { literals } => literals_vec.extend_from_slice(literals),
+        Sequence::Literals { literals } => {
+            literals_vec.extend_from_slice(literals);
+            // The reference's `ZSTD_generateSequences` reports the literals that close a block as
+            // a sequence of their own, with a zero offset and a zero match length. Not reporting
+            // them here made every stream that does not end a block on a match look shifted by the
+            // length of the tail: on the 400 KB-per-12-blocks boundary it put the first divergence
+            // at 1 572 860, where the two encoders were emitting the same four literals and only
+            // one of them said so.
+            #[cfg(feature = "instrumentation")]
+            seqdump::push(literals.len() as u32, 0, 0);
+        }
         Sequence::Triple {
             literals,
             offset,

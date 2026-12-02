@@ -90,6 +90,27 @@ ZSTD_hash4(u, h, s) { return ((u * prime4bytes) ^ s) >> (32 - h); }
 `prime5bytes = 889523592379`, `prime4bytes = 2654435761`, `prime6bytes = 227718039650203`,
 `prime7bytes = 58295818150454627`, `prime8bytes = 0xCF1BBCDCB7A56463`.
 
+### Control values for the salted hash
+
+Computed with the C formulas by two independent means (a C program and a re-derivation) and equal
+under both, with `s = 0x835892b4bb2cae74` and `hBits = 18`. They are the regression values the Rust
+port has to reproduce exactly:
+
+```
+ZSTD_hash5(0x0000000123456789, 18, s) = 79603
+ZSTD_hash5(0x0000deadbeefcafe, 18, s) = 105666
+ZSTD_hash5(0x0000000011223344, 18, s) = 201605
+ZSTD_hash5(0x0000ffffffffffff, 18, s) = 184051
+
+ZSTD_hash4(0x01234567, 18, (U32)s) = 77300
+ZSTD_hash4(0xdeadbeef, 18, (U32)s) = 40529
+ZSTD_hash4(0x00112233, 18, (U32)s) = 78701
+ZSTD_hash4(0xffffffff, 18, (U32)s) = 224144
+```
+
+Note that `ZSTD_hash4` salts with the low 32 bits only and hashes in 32-bit arithmetic, while the
+five-byte and longer forms stay 64-bit.
+
 ## Insertion
 
 `ZSTD_row_nextIndex` cycles backwards from `rowMask` to 1, never returning slot 0:
@@ -154,6 +175,29 @@ Two things in the current code have no counterpart and must not be carried over:
 - The unregistered-skipped-bytes divergence: the row finder registers bounded windows of them, so
   the comment in `match_generator.rs` about positions being dropped deliberately describes the old
   path only.
+
+### The obstacle that decides the shape of the change
+
+The insertion lifecycle is not the one this crate has, and this is not a detail - it is the reason
+the port cannot be "swap the search function and keep the loop".
+
+Here the matcher inserts from the sequence store: a match is stored, `store_match` calls
+`add_suffixes_till`, and the cursor advances. The search itself is pure - `hash_candidate_at` takes
+`&self` and writes nothing.
+
+In the reference the search *is* the insertion. `ZSTD_row_update_internal` runs at the top of every
+search and brings `nextToUpdate` up to `ip`, registering everything in between, and then the search
+appends the current position itself before scanning. There is no separate insertion step driven by
+the sequence store; positions enter the table because the search walked past them.
+
+Carrying this over therefore means giving the row finder its own `next_to_update` cursor, letting
+the search advance and insert, and stopping `store_match` from inserting into the same structure -
+otherwise positions are written twice and the "96 at the start, 32 at the end" rule has no meaning.
+For the hash and tree paths that is a no-op; for the row path it replaces the ordering entirely.
+
+Getting this wrong does not produce a compile error or a crash. It produces a stream that differs
+in a way that looks like a comparison-logic bug, which is what the first three hypotheses on the
+double-fast loop looked like before the write trace named the real cause.
 
 The salt is the piece that makes a naive port fail silently: without it the rows are filled
 differently and no amount of comparison-logic fixing brings the streams together.

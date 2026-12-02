@@ -1792,6 +1792,20 @@ pub(crate) struct MatchGenerator {
     /// writer maintains them, so that the matches chosen here can be written as
     /// repeat codes. See [`crate::encoding::offset_history`].
     rep: [u32; 3],
+    /// First position of the current window entry whose suffix is not registered yet.
+    ///
+    /// The reference's `ms->nextToUpdate`, for the suffix tables. Registration is a catch-up: the
+    /// next search registers everything from here up to its own position, so a position the search
+    /// step jumped over is still findable afterwards. Ours used to register only the position the
+    /// cursor stood on, which lost exactly those.
+    insert_idx: usize,
+    /// The reference's `ms->lazySkipping`.
+    ///
+    /// Entered when the probe step exceeds eight bytes - which happens after roughly two kilobytes
+    /// without a match - and left when a sequence is stored. While it is set, the catch-up
+    /// registers **one** position and then declares the rest done (`nextToUpdate = target`), so a
+    /// long incompressible stretch does not fill the tables with positions nothing will find.
+    lazy_skipping: bool,
     /// State of the fast strategy, present only when the level uses it.
     ///
     /// The other levels search through `window`, which keeps the suffix store and the
@@ -1838,6 +1852,8 @@ impl MatchGenerator {
             lazy_depth: 0,
             greedy: false,
             min_match: MIN_MATCH_LEN,
+            insert_idx: 0,
+            lazy_skipping: false,
             chain_depth: 0,
             rep: crate::encoding::offset_history::INITIAL_REP_OFFSETS,
             fast: None,
@@ -1854,6 +1870,8 @@ impl MatchGenerator {
         self.concat_window.clear();
         self.suffix_idx = 0;
         self.last_idx_in_sequence = 0;
+        self.insert_idx = 0;
+        self.lazy_skipping = false;
         self.pending_long = None;
         self.rep = crate::encoding::offset_history::INITIAL_REP_OFFSETS;
         self.fast = None;
@@ -2077,17 +2095,10 @@ impl MatchGenerator {
                         self.suffix_idx = start;
                     }
                     if best_pos > self.suffix_idx {
-                        // The bytes between the cursor and the adopted position become
-                        // literals; they still register as suffixes.
-                        let last_entry = self.window.last_mut().unwrap();
-                        while self.suffix_idx < best_pos {
-                            last_entry.suffixes.insert(
-                                &last_entry.data[self.suffix_idx..],
-                                self.suffix_idx,
-                                self.chain_depth > 0,
-                            );
-                            self.suffix_idx += 1;
-                        }
+                        // The bytes between the cursor and the adopted position become literals;
+                        // the catch-up registers them.
+                        self.register_upto(best_pos, false);
+                        self.suffix_idx = best_pos;
                     }
                     (best_pos, off, len, hashed)
                 })
@@ -2116,17 +2127,12 @@ impl MatchGenerator {
                 return true;
             }
 
-            let WindowEntry { data, suffixes, .. } = self.window.last_mut().unwrap();
-            // Overwrite unconditionally: the *most recent* occurrence of a key is the
-            // one that yields the smallest offset, and a small offset is both cheaper
-            // to encode and likely to hit one of the three repeat-offset codes.
+            // The catch-up: register everything since the last search, so a position the step
+            // below jumps over stays findable. While skipping, only one position is registered and
+            // the rest are declared done - the reference's `lazySkipping`.
             #[cfg(all(test, feature = "std"))]
             probe_stats::bump();
-            suffixes.insert(
-                &data[self.suffix_idx..],
-                self.suffix_idx,
-                self.chain_depth > 0,
-            );
+            self.register_upto(self.suffix_idx, self.lazy_skipping);
             // The reference's step when the probe found nothing
             // (`ZSTD_compressBlock_lazy_generic`: `ip += ((ip-anchor) >> kSearchStrength) + 1`
             // with `kSearchStrength` 8). The further the cursor has travelled since the last
@@ -2135,22 +2141,23 @@ impl MatchGenerator {
             // level-3 scan drops from 442 ms to a few ms, and the output there is a raw block
             // either way.
             //
-            // The bytes the step jumps over are *not* registered here, and this is a divergence
-            // from the reference rather than a copy of it. `ZSTD_insertAndFindFirstIndex_internal`
-            // registers everything the step skipped on the next search (`while (idx < target)`),
-            // so a candidate it was jumping over stays findable and we lose it. One measured
-            // consequence: on a 400 KB log at level 9, position 3247, the reference takes offset
-            // 12 of length 10 - pointing at a position inside a literal run this step walked past
-            // - where this takes offset 345 of the same length. Registering them was implemented
-            // and reverted: -69/-67/-159 bytes on levels 5/6/7 against +479/+318 on 8/9, a net
-            // +400 on the corpus, because the denser chain also finds worse candidates. Left
-            // unregistered deliberately, and the price is a sequence stream that does not match
-            // the reference's.
+            // The bytes the step jumps over are registered by the catch-up above on the next
+            // search, which is what the reference does - `while (idx < target)` - so a position it
+            // jumped past stays findable. That was a deliberate divergence here until the skipping
+            // mode arrived: without it the denser chain was measured net worse on the corpus (+400
+            // bytes), because it also surfaced worse candidates. With the mode, the reference's own
+            // behaviour applies: only the first position of a skipped span is registered, and only
+            // while the step stays small.
             //
-            // Clamped to the block end: the loop's own bound checks expect a position at most
-            // one past the last byte, and `&data[self.suffix_idx..]` above would panic otherwise.
+            // Clamped to the block end: the loop's own bound checks expect a position at most one
+            // past the last byte.
             let step = ((self.suffix_idx - self.last_idx_in_sequence) >> 8) + 1;
-            self.suffix_idx = (self.suffix_idx + step).min(data.len());
+            // `ms->lazySkipping = step > kLazySkippingStep;` with `kLazySkippingStep` 8: once the
+            // step exceeds eight bytes the scan has gone about two kilobytes without a match, and
+            // from here the tables stop receiving every position.
+            self.lazy_skipping = step > 8;
+            let block_end = self.window.last().unwrap().data.len();
+            self.suffix_idx = (self.suffix_idx + step).min(block_end);
         }
     }
 
@@ -2177,8 +2184,13 @@ impl MatchGenerator {
         chase_reps: bool,
     ) {
         // Register the whole match body, including the part past the chunk we emit now: the
-        // continuation sequences refer to the same periodic data.
-        self.add_suffixes_till(match_start + match_len);
+        // continuation sequences refer to the same periodic data. Through the catch-up, so the span
+        // between the last search and the match start - which a skipping step may have jumped over
+        // - is covered as well. The reference gets the same set lazily, from the next search's
+        // catch-up, which lands past the match end; registering it here is the eager equivalent.
+        self.register_upto(match_start + match_len, false);
+        // `if (ms->lazySkipping) { ... ms->lazySkipping = 0; }` - a match ends the skipping stretch.
+        self.lazy_skipping = false;
 
         // All literals that were not included between this match and the last are now included here
         let last_entry = self.window.last().unwrap();
@@ -2213,7 +2225,7 @@ impl MatchGenerator {
                 break;
             };
             let chunk = len.min(MAX_MATCH_LEN);
-            self.add_suffixes_till(self.suffix_idx + chunk);
+            self.register_upto(self.suffix_idx + chunk, false);
             self.suffix_idx += chunk;
             self.last_idx_in_sequence = self.suffix_idx;
             // Zero literals: the history rotates the way the reference's explicit swap does
@@ -3368,15 +3380,42 @@ impl MatchGenerator {
 
     /// Process bytes and add the suffixes to the suffix store up to a specific index
     #[inline(always)]
-    fn add_suffixes_till(&mut self, idx: usize) {
-        let start = self.suffix_idx;
+    /// Register every suffix from [`Self::insert_idx`] up to `end` (exclusive), then declare them
+    /// done.
+    ///
+    /// This is `ZSTD_insertAndFindFirstIndex_internal`'s catch-up loop, and the `skipping` argument
+    /// is its `lazySkipping` flag: while it is set the loop returns after the first position and
+    /// still moves `insert_idx` to `end`, so the bytes that were jumped over never enter the tables
+    /// at all. That is deliberate in the reference - it keeps an incompressible stretch from filling
+    /// the chain with positions no search will ask about - and it is why a table built while
+    /// skipping is sparser than one built byte by byte.
+    ///
+    /// Unlike [`Self::add_suffixes_till`] this starts at the cursor recorded by the last call, not
+    /// at `self.suffix_idx`, so the span a search step jumped over is covered.
+    fn register_upto(&mut self, end: usize, skipping: bool) {
+        let start = self.insert_idx;
+        if start >= end {
+            return;
+        }
         let WindowEntry { data, suffixes, .. } = self.window.last_mut().unwrap();
+        // The bound is the block, not `end`: a key needs `MIN_MATCH_LEN` bytes to be read, and the
+        // reference asserts that of `target` alone - every index below it is inserted regardless.
+        // Taking `end` as the bound instead left the last five positions of every catch-up
+        // unregistered, which is a five-position lag on the whole table.
+        let data_len = data.len();
         let mut index = start;
-        while index + MIN_MATCH_LEN <= idx {
+        while index < end {
+            if index + MIN_MATCH_LEN > data_len {
+                break;
+            }
             suffixes.insert(&data[index..], index, self.chain_depth > 0);
             counters::suffix_insert();
             index += 1;
+            if skipping {
+                break;
+            }
         }
+        self.insert_idx = end;
     }
 
     /// Skip matching for the whole current window entry
@@ -3386,11 +3425,13 @@ impl MatchGenerator {
             // their buffer and simply will not be searched (an RLE block has nothing to find).
             self.suffix_idx = 0;
             self.last_idx_in_sequence = 0;
+            self.insert_idx = 0;
+            self.lazy_skipping = false;
             self.pending_long = None;
             return;
         }
         let len = self.window.last().unwrap().data.len();
-        self.add_suffixes_till(len);
+        self.register_upto(len, false);
         self.suffix_idx = len;
         self.last_idx_in_sequence = len;
         // The space is going to be stored raw; nothing may be pending into it.
@@ -3424,6 +3465,8 @@ impl MatchGenerator {
         }
         self.suffix_idx = 0;
         self.last_idx_in_sequence = 0;
+        self.insert_idx = 0;
+        self.lazy_skipping = false;
         self.pending_long = None;
     }
 
@@ -3488,6 +3531,8 @@ impl MatchGenerator {
         self.window_size += len;
         self.suffix_idx = 0;
         self.last_idx_in_sequence = 0;
+        self.insert_idx = 0;
+        self.lazy_skipping = false;
     }
 
     /// Reserve space for a new window entry
@@ -5042,7 +5087,7 @@ mod lazy_strategy {
         let all = inputs();
         let expected: [u64; 91] = [
             8968897823674875979,
-            5261887942543857957,
+            5174142651110581123,
             6632152193894783158,
             283625988550580351,
             9984079830129138123,
@@ -5118,17 +5163,17 @@ mod lazy_strategy {
             5452166708108925337,
             15984126536478929666,
             8067464498975055173,
-            4972540734588242339,
-            7280651916326247401,
-            14335954247831355330,
+            9235838744347150067,
+            12728554502656092853,
+            16300897383058130827,
             7801306236697433686,
             13940018054987131042,
             16288606683250889084,
-            1289497392272881802,
+            8318163365043238094,
             7801306236697433686,
             14664213713420787696,
             1405063809628411971,
-            1398526581038098631,
+            11833359421972922476,
             9098318610529689463,
             7995787956020770138,
             7095739940680261824,
@@ -5186,7 +5231,7 @@ mod lazy_strategy {
 
         assert_eq!(91, all.len(), "сетка входов изменилась");
         assert_eq!(
-            3_501_705_982_620_711_208u64, acc,
+            15_989_219_442_782_874_009u64, acc,
             "последовательности greedy по сетке изменились"
         );
         assert_eq!(
@@ -5300,22 +5345,22 @@ mod lazy_strategy {
             (
                 "392-байтовый дескриптор",
                 include_bytes!("../../tests/fixtures/fast-delegated-012.bin"),
-                7790192999645603987,
+                1180314648225254418,
             ),
             (
                 "624-байтовый дескриптор",
                 include_bytes!("../../tests/fixtures/fast-delegated-020.bin"),
-                7314296208008074376,
+                16322686055697867980,
             ),
             (
                 "1508-байтовый дескриптор",
                 include_bytes!("../../tests/fixtures/fast-delegated-050.bin"),
-                40519116207029038,
+                2407662209087276967,
             ),
             (
                 "шаблон GPO",
                 include_bytes!("../../tests/fixtures/fast-gpttmpl.inf"),
-                13543657450263873001,
+                13745007952558599259,
             ),
         ];
         for (name, bytes, expected) in cases {

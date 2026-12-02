@@ -572,6 +572,277 @@ fn fast_hash(buf: &[u8], at: usize, mls: usize, hlog: u32) -> usize {
     (((value << (64 - shift)).wrapping_mul(prime)) >> (64 - hlog)) as usize
 }
 
+/// `ZSTD_hashPtrSalted`: the same key hash as [`fast_hash`], with the reference's salt folded in.
+///
+/// The row finder is the only caller. The difference from the unsalted form is a single `xor`, and
+/// where it sits decides which row a key lands in - so it cannot be skipped and cannot be applied
+/// afterwards. `ZSTD_hash4` salts and multiplies in 32-bit arithmetic; the five-byte and longer
+/// forms stay 64-bit.
+///
+/// The salt is `0x835892b4bb2cae74` for a fresh context, derived in `docs/row-finder-1.6.0.md` and
+/// checked against the built reference.
+#[inline(always)]
+fn salted_hash(buf: &[u8], at: usize, mls: usize, hlog: u32, salt: u64) -> usize {
+    if mls <= 4 {
+        let value = read32(buf, at) as u64;
+        let mixed = (value.wrapping_mul(2_654_435_761) ^ (salt as u32 as u64)) as u32;
+        return (mixed >> (32 - hlog)) as usize;
+    }
+    let mut word = [0u8; 8];
+    let take = FAST_HASH_READ.min(buf.len() - at);
+    word[..take].copy_from_slice(&buf[at..at + take]);
+    let value = u64::from_le_bytes(word);
+    let (prime, shift) = match mls {
+        5 => (889_523_592_379u64, 40),
+        6 => (227_718_039_650_203, 48),
+        8 => (0xCF1B_BCDC_B7A5_6463, 64),
+        _ => (58_295_818_150_454_627, 56),
+    };
+    ((((value << (64 - shift)).wrapping_mul(prime)) ^ salt) >> (64 - hlog)) as usize
+}
+
+// Staged port: the structure and its hashes are complete and tested, the search path does not call
+// them yet - that is the next change, which routes `greedy`, `lazy` and `lazy2` (levels 5..12) here
+// and stops `store_match` from filling the suffix store for them. Allowed dead until then rather
+// than left out: the salted hash is the piece whose bugs are silent, so it is pinned by tests first.
+#[allow(dead_code)]
+/// The salt a fresh match state starts with (`ZSTD_advanceHashSalt` from a zero start).
+///
+/// One frame keeps one salt: the value is advanced on a reset and consumed at the next one, so
+/// within a frame the rows are filled by the same mapping throughout.
+pub(crate) const ROW_HASH_SALT: u64 = 0x8358_92b4_bb2c_ae74;
+
+// Staged port: the structure and its hashes are complete and tested, the search path does not call
+// them yet - that is the next change, which routes `greedy`, `lazy` and `lazy2` (levels 5..12) here
+// and stops `store_match` from filling the suffix store for them. Allowed dead until then rather
+// than left out: the salted hash is the piece whose bugs are silent, so it is pinned by tests first.
+#[allow(dead_code)]
+/// `ZSTD_ROW_HASH_TAG_BITS`: the low eight bits of the row hash form the tag.
+const ROW_HASH_TAG_BITS: u32 = 8;
+
+// Staged port: the structure and its hashes are complete and tested, the search path does not call
+// them yet - that is the next change, which routes `greedy`, `lazy` and `lazy2` (levels 5..12) here
+// and stops `store_match` from filling the suffix store for them. Allowed dead until then rather
+// than left out: the salted hash is the piece whose bugs are silent, so it is pinned by tests first.
+#[allow(dead_code)]
+/// `kSkipThreshold` / `kMaxMatchStartPositionsToUpdate` / `kMaxMatchEndPositionsToUpdate`.
+const ROW_SKIP_THRESHOLD: usize = 384;
+// Staged port: the structure and its hashes are complete and tested, the search path does not call
+// them yet - that is the next change, which routes `greedy`, `lazy` and `lazy2` (levels 5..12) here
+// and stops `store_match` from filling the suffix store for them. Allowed dead until then rather
+// than left out: the salted hash is the piece whose bugs are silent, so it is pinned by tests first.
+#[allow(dead_code)]
+const ROW_MATCH_START_POSITIONS: usize = 96;
+// Staged port: the structure and its hashes are complete and tested, the search path does not call
+// them yet - that is the next change, which routes `greedy`, `lazy` and `lazy2` (levels 5..12) here
+// and stops `store_match` from filling the suffix store for them. Allowed dead until then rather
+// than left out: the salted hash is the piece whose bugs are silent, so it is pinned by tests first.
+#[allow(dead_code)]
+const ROW_MATCH_END_POSITIONS: usize = 32;
+
+// Staged port: the structure and its hashes are complete and tested, the search path does not call
+// them yet - that is the next change, which routes `greedy`, `lazy` and `lazy2` (levels 5..12) here
+// and stops `store_match` from filling the suffix store for them. Allowed dead until then rather
+// than left out: the salted hash is the piece whose bugs are silent, so it is pinned by tests first.
+#[allow(dead_code)]
+/// The row-based match finder of 1.6.0: `ZSTD_RowFindBestMatch` and its insertion.
+///
+/// Rows of up to 64 slots, one per position, tagged with the low byte of the hash. A search reads
+/// the tag row as a bitmask and tries the slots whose tag matches, newest first, so one comparison
+/// of 64 bytes replaces a walk down a chain. Levels 5..12 use it; the chain table is not allocated
+/// for them at all in the reference.
+///
+/// Positions are absolute, counted from the start of the frame, and `base` says where the buffer
+/// begins - the same arrangement the tree uses, and for the same reason: trimming the buffer must
+/// not invalidate the table.
+struct RowFinder {
+    /// `hashLog`: the table has `1 << hashLog` slots in total.
+    hash_log: u32,
+    /// `rowLog = BOUNDED(4, searchLog, 6)`: 16, 32 or 64 slots per row.
+    row_log: u32,
+    /// Key length, `MIN(minMatch, 6)` - the row hash caps at six bytes.
+    mls: usize,
+    row_mask: usize,
+    /// `groupWidth = 64 / rowEntries`: how many byte-tags share one 64-bit group.
+    group_width: usize,
+    /// Absolute position of the buffer's first byte.
+    base: usize,
+    /// How far back a candidate may sit: the frame's window.
+    window: usize,
+    /// Sorted by row: `slots[row * row_entries + slot]`.
+    slots: Vec<u32>,
+    /// Tags, aligned with `slots`. Byte 0 of each row is the row's write cursor, not a tag.
+    tags: Vec<u8>,
+    /// The reference's `ms->nextToUpdate` for this structure.
+    next_to_insert: usize,
+}
+
+// Staged port: the structure and its hashes are complete and tested, the search path does not call
+// them yet - that is the next change, which routes `greedy`, `lazy` and `lazy2` (levels 5..12) here
+// and stops `store_match` from filling the suffix store for them. Allowed dead until then rather
+// than left out: the salted hash is the piece whose bugs are silent, so it is pinned by tests first.
+#[allow(dead_code)]
+impl RowFinder {
+    fn new(hash_log: u32, search_log: u32, mls: usize, window: usize) -> Self {
+        let row_log = search_log.clamp(4, 6);
+        Self {
+            hash_log,
+            row_log,
+            mls: mls.min(6),
+            row_mask: (1usize << row_log) - 1,
+            group_width: 64 >> row_log,
+            base: 0,
+            window,
+            slots: Vec::new(),
+            tags: Vec::new(),
+            next_to_insert: 0,
+        }
+    }
+
+    fn prepare(&mut self) {
+        let count = 1usize << self.hash_log;
+        if self.slots.len() != count {
+            self.slots = alloc::vec![0; count];
+            self.tags = alloc::vec![0; count];
+        } else {
+            self.slots.fill(0);
+            self.tags.fill(0);
+        }
+        self.next_to_insert = 0;
+    }
+
+    fn trim_front(&mut self, amount: usize) {
+        self.base += amount;
+    }
+
+    /// `hBits = rowHashLog + ZSTD_ROW_HASH_TAG_BITS`, where `rowHashLog = hashLog - rowLog`.
+    ///
+    /// The eight tag bits are carried on top of the row bits, not taken out of them: hashing with
+    /// the full `hashLog` instead shifts every key into a different row, which fills the rows
+    /// differently and is invisible until the sequence stream is compared.
+    #[allow(dead_code)]
+    fn hash_bits(&self) -> u32 {
+        self.hash_log - self.row_log + ROW_HASH_TAG_BITS
+    }
+
+    /// `ZSTD_row_nextIndex`: the write cursor cycles backwards and never returns slot 0.
+    fn next_index(&mut self, row: usize) -> usize {
+        let cursor = self.tags[row] as usize & self.row_mask;
+        let mut next = (cursor.wrapping_sub(1)) & self.row_mask;
+        if next == 0 {
+            next = self.row_mask;
+        }
+        self.tags[row] = next as u8;
+        next
+    }
+
+    /// Write one absolute position into its row.
+    fn insert(&mut self, data: &[u8], pos: usize) {
+        let local = pos - self.base;
+        if local + self.mls > data.len() {
+            return;
+        }
+        let hash = salted_hash(data, local, self.mls, self.hash_bits(), ROW_HASH_SALT);
+        let row = (hash >> ROW_HASH_TAG_BITS) << self.row_log;
+        let tag = (hash & 0xFF) as u8;
+        let slot = self.next_index(row);
+        self.slots[row + slot] = pos as u32;
+        self.tags[row + slot] = tag;
+        counters::tree_insert();
+    }
+
+    /// `ZSTD_row_update_internal`: bring `next_to_insert` up to `target`, exclusive.
+    ///
+    /// A long span is registered at its head and its tail only - 96 positions at the start, 32
+    /// before the cursor - which is the reference's answer to a match that walked over hundreds of
+    /// bytes: those positions stay findable, but the row is not filled with them.
+    fn update_internal(&mut self, data: &[u8], target: usize, skipping: bool) {
+        let mut idx = self.next_to_insert.max(self.base);
+        if skipping {
+            self.next_to_insert = target;
+            return;
+        }
+        let span = target.saturating_sub(idx);
+        if span > ROW_SKIP_THRESHOLD {
+            let head_end = (idx + ROW_MATCH_START_POSITIONS).min(target);
+            while idx < head_end {
+                self.insert(data, idx);
+                idx += 1;
+            }
+            idx = target.saturating_sub(ROW_MATCH_END_POSITIONS);
+        }
+        while idx < target {
+            self.insert(data, idx);
+            idx += 1;
+        }
+        self.next_to_insert = target;
+    }
+
+    /// `ZSTD_RowFindBestMatch` for `noDict`: best match at `pos`, then insert `pos`.
+    ///
+    /// The candidates are the slots whose tag equals the key's tag, newest first. The first one
+    /// older than the window ends the scan, exactly like the reference's `break` on `lowLimit`.
+    fn search(
+        &mut self,
+        data: &[u8],
+        pos: usize,
+        nb_attempts: u32,
+        skipping: bool,
+    ) -> Option<(usize, usize)> {
+        self.update_internal(data, pos, skipping);
+        let local = pos - self.base;
+        if local + self.mls > data.len() {
+            return None;
+        }
+        let hash = salted_hash(data, local, self.mls, self.hash_bits(), ROW_HASH_SALT);
+        let row = (hash >> ROW_HASH_TAG_BITS) << self.row_log;
+        let tag = (hash & 0xFF) as u8;
+        let low = pos
+            .saturating_sub(self.window.saturating_sub(1))
+            .max(self.base);
+
+        let cursor = self.tags[row] as usize & self.row_mask;
+        let mut best: Option<(usize, usize)> = None;
+        let mut budget = nb_attempts;
+        let mut step = 0usize;
+        while step <= self.row_mask && budget > 0 {
+            // Newest first: `tags[row]` is the slot written last, and the entries behind it are
+            // older by one slot each, wrapping. Slot 0 holds the cursor and is skipped.
+            let slot = cursor.wrapping_sub(step) & self.row_mask;
+            step += 1;
+            if slot == 0 {
+                continue;
+            }
+            if self.tags[row + slot] != tag {
+                continue;
+            }
+            let candidate = self.slots[row + slot] as usize;
+            if candidate < low {
+                break;
+            }
+            budget -= 1;
+            counters::tree_node();
+            if candidate >= pos {
+                continue;
+            }
+            let length = count_forward(data, self.base, pos, candidate, self.base + data.len());
+            if length >= self.mls {
+                let offset = pos - candidate;
+                let better = match best {
+                    None => true,
+                    Some((o, l)) => length > l || (length == l && offset < o),
+                };
+                if better {
+                    best = Some((offset, length));
+                }
+            }
+        }
+        self.insert(data, pos);
+        self.next_to_insert = pos + 1;
+        best
+    }
+}
+
 /// Four bytes at `at` as a little-endian word.
 #[inline(always)]
 fn read32(buf: &[u8], at: usize) -> u32 {
@@ -4982,6 +5253,85 @@ mod fast_strategy {
                 &data[..core::cmp::min(8, data.len())]
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod salted_hash_values {
+    use super::*;
+
+    /// The salt has to enter the hash exactly where the reference puts it, and the values below are
+    /// the reference's own formulas evaluated with `hBits = 18` and the fresh-context salt. They are
+    /// recorded in `docs/row-finder-1.6.0.md` and were derived twice, so a mismatch here is a wrong
+    /// port rather than a wrong expectation.
+    ///
+    /// Worth a test because the failure mode is silent: a salt folded in one step early or late
+    /// shifts every key into a different row, the rows fill differently, and the sequence stream
+    /// differs in a way that reads as a comparison-logic bug.
+    #[test]
+    fn the_salted_five_byte_hash_matches_the_reference() {
+        let cases: [(u64, usize); 4] = [
+            (0x0000_0001_2345_6789, 79603),
+            (0x0000_dead_beef_cafe, 105666),
+            (0x0000_0000_1122_3344, 201605),
+            (0x0000_ffff_ffff_ffff, 184051),
+        ];
+        for (value, expected) in cases {
+            let buf = value.to_le_bytes();
+            assert_eq!(
+                expected,
+                salted_hash(&buf, 0, 5, 18, ROW_HASH_SALT),
+                "ZSTD_hash5({value:#018x}, 18, salt)"
+            );
+        }
+    }
+
+    /// `ZSTD_hash4` salts and multiplies in 32-bit arithmetic, so its values differ from a 64-bit
+    /// computation on the same input. Pinned separately for that reason.
+    #[test]
+    fn the_salted_four_byte_hash_matches_the_reference() {
+        let cases: [(u32, usize); 4] = [
+            (0x0123_4567, 77300),
+            (0xdead_beef, 40529),
+            (0x0011_2233, 78701),
+            (0xffff_ffff, 224144),
+        ];
+        for (value, expected) in cases {
+            let buf = value.to_le_bytes();
+            assert_eq!(
+                expected,
+                salted_hash(&buf, 0, 4, 18, ROW_HASH_SALT),
+                "ZSTD_hash4({value:#010x}, 18, salt)"
+            );
+        }
+    }
+
+    /// The row finder answers with a real match and advances its insertion cursor, which is the
+    /// contract the search loop will rely on once the row path is wired in.
+    ///
+    /// The input repeats a twelve-byte phrase after eight unique bytes, so the second copy must be
+    /// found at offset twelve, with the first copy's bytes inserted by the search as it walked.
+    #[test]
+    fn the_row_finder_finds_a_repeated_phrase() {
+        let mut data = alloc::vec::Vec::new();
+        data.extend_from_slice(b"01234567");
+        data.extend_from_slice(b"abcdefghijkl");
+        data.extend_from_slice(b"abcdefghijkl");
+        let mut finder = RowFinder::new(16, 4, 5, 1 << 18);
+        finder.prepare();
+        let mut found = None;
+        let mut pos = 0;
+        while pos + 8 <= data.len() {
+            if let Some(found_match) = finder.search(&data, pos, 1 << 4, false) {
+                found = Some((pos, found_match));
+                break;
+            }
+            pos += 1;
+        }
+        let (at, (offset, length)) = found.expect("вторая копия фразы должна найтись");
+        assert_eq!(20, at, "позиция второй копии");
+        assert_eq!(12, offset, "смещение на первую копию");
+        assert!(length >= 12, "длина не короче фразы, получено {}", length);
     }
 }
 

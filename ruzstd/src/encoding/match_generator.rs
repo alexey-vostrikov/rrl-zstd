@@ -1824,7 +1824,7 @@ impl MatchGenerator {
             if let Some((offset, remaining)) = self.pending_long.take() {
                 let chunk = remaining.min(MAX_MATCH_LEN);
                 #[cfg(debug_assertions)]
-                self.debug_check_match(offset, chunk);
+                self.debug_check_match(self.suffix_idx, offset, chunk);
                 self.suffix_idx += chunk;
                 self.last_idx_in_sequence = self.suffix_idx;
                 crate::encoding::offset_history::code_offset(&mut self.rep, offset as u32, 0);
@@ -1895,8 +1895,10 @@ impl MatchGenerator {
             // and the follow-on loop after each sequence, and adding the three-at-the-cursor probe
             // that the lazy levels use would make this something the reference does not have.
             let candidate = if self.greedy {
+                // Greedy runs the reference's depth-0 pre-test separately above
+                // (`GREEDY_REP_AHEAD`), so its table candidate starts at the cursor.
                 self.hash_candidate_at::<SIMPLE>(self.suffix_idx)
-                    .map(|(offset, len)| (offset, len, true))
+                    .map(|(offset, len)| (self.suffix_idx, offset, len, true))
             } else {
                 self.candidate_at::<SIMPLE>(self.suffix_idx, literals_len)
             };
@@ -1912,11 +1914,14 @@ impl MatchGenerator {
             let candidate = if SIMPLE || self.lazy_depth == 0 {
                 candidate
             } else {
-                candidate.map(|(off, len, hashed)| {
+                candidate.map(|(start, off, len, hashed)| {
                     let mut off = off;
                     let mut len = len;
                     let mut hashed = hashed;
-                    let mut best_pos = self.suffix_idx;
+                    // The reference's `start`: the position the winning candidate begins at. A
+                    // repeat found one byte ahead starts there, so the adoption below must begin
+                    // from it rather than from the cursor.
+                    let mut best_pos = start;
                     let mut ip = self.suffix_idx;
                     let data_len = self.window.last().unwrap().data.len();
                     'lookahead: loop {
@@ -1990,6 +1995,12 @@ impl MatchGenerator {
                         }
                         break 'lookahead;
                     }
+                    if start > self.suffix_idx {
+                        // The candidate starts a byte into the literals. The position at the old
+                        // cursor is already registered - the table search ran from it - so the walk
+                        // below must not write it a second time.
+                        self.suffix_idx = start;
+                    }
                     if best_pos > self.suffix_idx {
                         // The bytes between the cursor and the adopted position become
                         // literals; they still register as suffixes.
@@ -2003,11 +2014,11 @@ impl MatchGenerator {
                             self.suffix_idx += 1;
                         }
                     }
-                    (off, len, hashed)
+                    (best_pos, off, len, hashed)
                 })
             };
 
-            if let Some((offset, mut match_len, hashed)) = candidate {
+            if let Some((mut start, offset, mut match_len, hashed)) = candidate {
                 if hashed {
                     // The budget is the literal run as it stands *now*. The lookahead above may
                     // have moved the cursor forward, and the run it started from is stale by then;
@@ -2019,17 +2030,14 @@ impl MatchGenerator {
                         // now starts `back` earlier and ends at the same place.
                         self.suffix_idx -= back;
                         match_len += back;
+                        // The match now starts where the catch-up stopped, not where the search
+                        // found it; `store_match` takes the start explicitly.
+                        start = self.suffix_idx;
                     }
                 }
                 #[cfg(debug_assertions)]
-                self.debug_check_match(offset, match_len);
-                self.store_match(
-                    handle_sequence,
-                    self.suffix_idx,
-                    offset,
-                    match_len,
-                    chase_reps,
-                );
+                self.debug_check_match(start, offset, match_len);
+                self.store_match(handle_sequence, start, offset, match_len, chase_reps);
                 return true;
             }
 
@@ -2152,18 +2160,42 @@ impl MatchGenerator {
     /// so it only loses to a hashed match that is clearly longer. The third tuple
     /// element records which won: the reference extends a hashed match backwards
     /// into the literals, and does not extend a repeat match.
+    /// The depth-0 decision of the reference, in its own order.
+    ///
+    /// `ZSTD_compressBlock_lazy_generic` opens with `const BYTE* start = ip + 1` and tests **the
+    /// first repeat offset one byte ahead**:
+    ///
+    /// ```c
+    /// if ((offset_1 > 0) & (MEM_read32(ip+1-offset_1) == MEM_read32(ip+1))) {
+    ///     matchLength = ZSTD_count(ip+1+4, ip+1+4-offset_1, iend) + 4;
+    /// }
+    /// ```
+    ///
+    /// and only then searches the table at `ip`, replacing that candidate when it is strictly
+    /// longer (`if (ml2 > matchLength)`). Asking at the cursor instead - which is what this
+    /// function used to do, through `repeat_candidate_at(pos, ..)` - misses every repeat that
+    /// starts one byte on. The cursor then walks to that byte, the cost of the sequence is not
+    /// paid at the earlier position, and the lazy lookahead probes a position the reference never
+    /// reaches: on the 400 KB log at level 13 that is the extra search at byte 3999, the extra
+    /// tree insertion it makes, and the longer match at 4041 that follows from it.
+    ///
+    /// Returns `(start, offset, len, hashed)`. `start` is part of the answer now because a repeat
+    /// found one byte ahead produces a match that starts there, not at the cursor.
     fn candidate_at<const SIMPLE: bool>(
         &mut self,
         pos: usize,
         literals_len: usize,
-    ) -> Option<(usize, usize, bool)> {
-        let repeat_candidate = self.repeat_candidate_at::<SIMPLE>(pos, literals_len);
+    ) -> Option<(usize, usize, usize, bool)> {
+        let repeat_candidate = self.first_repeat_candidate_at(pos + 1, literals_len + 1);
         let hashed_candidate = if self.bt.is_some() {
             self.bt_candidate_at(pos)
         } else {
             self.hash_candidate_at::<SIMPLE>(pos)
         };
+        // `combine` keeps the reference's tie rule: a table match must be *strictly* longer to
+        // displace the repeat, which is what its `>` says over there.
         Self::combine(repeat_candidate, hashed_candidate)
+            .map(|(offset, len, hashed)| (if hashed { pos } else { pos + 1 }, offset, len, hashed))
     }
 
     /// Prefer the repeat candidate unless the hashed one is longer than the slack allows.
@@ -2359,48 +2391,6 @@ impl MatchGenerator {
         (len >= MATCH_ACCEPT_LEN).then_some((offset, len))
     }
 
-    /// Best match that can be written as a repeat code.
-    ///
-    /// `of` 1..=3 address the history directly only when the literal run is not
-    /// empty; with an empty run the reference shifts by one, and history[0] ends
-    /// up with no code at all. Those are exactly the offsets considered here, so
-    /// every match returned can actually be encoded cheaply.
-    fn repeat_candidate_at<const SIMPLE: bool>(
-        &self,
-        pos: usize,
-        literals_len: usize,
-    ) -> Option<(usize, usize)> {
-        let mut candidate: Option<(usize, usize)> = None;
-        // The three history entries are often equal - the writer rotates them on every
-        // repeat code. Counting the same offset twice costs a full comparison for
-        // nothing, and the answer is identical.
-        let mut seen = [usize::MAX; 3];
-        let mut seen_len = 0;
-        for offset in crate::encoding::offset_history::repeat_offsets(self.rep, literals_len as u32)
-        {
-            let offset = offset as usize;
-            // A repeat candidate stays inside the current block. Reaching across a
-            // block boundary is legal (the window allows it) but measured worse on
-            // both axes: on the 1.1 MB book it cost 6.6 M instructions and produced a
-            // 28 bytes *larger* frame, because such a match wins on length and then
-            // disrupts the local match structure that the next sequences would use.
-            if offset > pos {
-                continue;
-            }
-            if seen[..seen_len].contains(&offset) {
-                continue;
-            }
-            seen[seen_len] = offset;
-            seen_len += 1;
-            let match_len = self.count_match_back_at(pos, offset);
-            counters::trace(pos, &alloc::format!("rep off={} len={}", offset, match_len));
-            if match_len >= MATCH_ACCEPT_LEN {
-                candidate = Self::better(candidate, (offset, match_len));
-            }
-        }
-        candidate
-    }
-
     /// Absorb the bytes before the cursor into the match when the same bytes also
     /// precede the source - the reference's backward catch-up at `_offset`.
     ///
@@ -2431,28 +2421,6 @@ impl MatchGenerator {
             let index = (entry.base_offset + pos) as isize - distance as isize;
             (index >= 0 && (index as usize) < entry.data.len()).then(|| entry.data[index as usize])
         })
-    }
-
-    /// Keeps the match with the better *gain*, not simply the longer one.
-    ///
-    /// A match costs `len * 4` bits worth of literals but pays `log2(offset + 1)`
-    /// bits for the offset, so a match two bytes longer at an offset eight times
-    /// further away is a loss. Choosing by length alone made the matcher prefer long
-    /// distant matches over the pair of short nearby ones the reference assembles from
-    /// cheap repeat codes: our average match length was 10.06 against the reference's
-    /// 8.94, while the reference covered 33 KB more of the file.
-    fn better(
-        current: Option<(usize, usize)>,
-        candidate: (usize, usize),
-    ) -> Option<(usize, usize)> {
-        match current {
-            Some((offset, len))
-                if Self::gain(offset, len) >= Self::gain(candidate.0, candidate.1) =>
-            {
-                Some((offset, len))
-            }
-            _ => Some(candidate),
-        }
     }
 
     /// What a match is worth: the literals it saves, minus the bits its offset costs.
@@ -2516,9 +2484,9 @@ impl MatchGenerator {
     /// even in our own tests, because the encoder and decoder would be wrong in
     /// matching ways only if they shared the bug.
     #[cfg(debug_assertions)]
-    fn debug_check_match(&self, offset: usize, match_len: usize) {
+    fn debug_check_match(&self, match_start: usize, offset: usize, match_len: usize) {
         let last = self.window.last().unwrap();
-        let unprocessed = last.data.len() - self.suffix_idx;
+        let unprocessed = last.data.len() - match_start;
         if self.concat_window.len() < unprocessed + offset + match_len {
             // The bytes we matched against are outside the retained window.
             return;
@@ -2526,7 +2494,7 @@ impl MatchGenerator {
         let start = self.concat_window.len() - unprocessed - offset;
         debug_assert_eq!(
             &self.concat_window[start..start + match_len],
-            &last.data[self.suffix_idx..self.suffix_idx + match_len],
+            &last.data[match_start..match_start + match_len],
             "match at offset {offset} does not describe the data"
         );
     }
@@ -4927,8 +4895,8 @@ mod match_verification {
     #[test]
     fn a_match_that_describes_the_data_passes_the_check() {
         let generator = generator_cut_at(b"abcabcabcabc", 6);
-        generator.debug_check_match(3, 3);
-        generator.debug_check_match(3, 6);
+        generator.debug_check_match(6, 3, 3);
+        generator.debug_check_match(6, 3, 6);
     }
 
     /// A match that does not describe the data trips the assertion, at the exact boundary where the
@@ -4944,7 +4912,7 @@ mod match_verification {
     #[should_panic(expected = "does not describe the data")]
     fn a_match_that_does_not_describe_the_data_trips_the_check() {
         let generator = generator_cut_at(b"abcabcabcabc", 8);
-        generator.debug_check_match(4, 3);
+        generator.debug_check_match(8, 4, 3);
     }
 
     /// A match whose window is exhausted exactly at `match_len` bytes is still compared, and the
@@ -4958,7 +4926,7 @@ mod match_verification {
     #[should_panic(expected = "does not describe the data")]
     fn a_match_at_the_exact_window_boundary_is_still_checked() {
         let generator = generator_cut_at(b"abcabcabcabc", 8);
-        generator.debug_check_match(4, 4);
+        generator.debug_check_match(8, 4, 4);
     }
 
     /// A match reaching past the retained window is skipped, not compared against whatever happens
@@ -4976,11 +4944,11 @@ mod match_verification {
     #[test]
     fn a_match_reaching_past_the_retained_window_is_not_checked() {
         let generator = generator_cut_at(b"abcabcabcabc", 8);
-        generator.debug_check_match(20, 3);
-        generator.debug_check_match(usize::MAX / 2, 1);
+        generator.debug_check_match(8, 20, 3);
+        generator.debug_check_match(8, usize::MAX / 2, 1);
 
         let conservative = generator_cut_at(b"abcabcabcabc", 6);
-        conservative.debug_check_match(5, 3);
+        conservative.debug_check_match(6, 5, 3);
     }
 }
 
@@ -5004,7 +4972,7 @@ mod lazy_strategy {
         let all = inputs();
         let expected: [u64; 91] = [
             8968897823674875979,
-            5174142651110581123,
+            5261887942543857957,
             6632152193894783158,
             283625988550580351,
             9984079830129138123,
@@ -5079,14 +5047,14 @@ mod lazy_strategy {
             4055644376251734672,
             5452166708108925337,
             15984126536478929666,
-            16809095645870831537,
+            16841925113762231724,
             12375347140294547078,
-            931519051117919111,
-            16142959066107418504,
+            7280651916326247401,
+            10837279225483886139,
             7801306236697433686,
             13940018054987131042,
             16288606683250889084,
-            12036522342035325620,
+            16091717086256244154,
             7801306236697433686,
             14664213713420787696,
             1405063809628411971,
@@ -5152,7 +5120,7 @@ mod lazy_strategy {
             "последовательности greedy по сетке изменились"
         );
         assert_eq!(
-            6, differ,
+            3, differ,
             "greedy и lazy2 теперь расходятся на другом числе входов"
         );
         assert_eq!(
@@ -5262,22 +5230,22 @@ mod lazy_strategy {
             (
                 "392-байтовый дескриптор",
                 include_bytes!("../../tests/fixtures/fast-delegated-012.bin"),
-                11973629946534509964,
+                7790192999645603987,
             ),
             (
                 "624-байтовый дескриптор",
                 include_bytes!("../../tests/fixtures/fast-delegated-020.bin"),
-                885715453956777315,
+                7314296208008074376,
             ),
             (
                 "1508-байтовый дескриптор",
                 include_bytes!("../../tests/fixtures/fast-delegated-050.bin"),
-                6378007192159306750,
+                40519116207029038,
             ),
             (
                 "шаблон GPO",
                 include_bytes!("../../tests/fixtures/fast-gpttmpl.inf"),
-                13189828514978909655,
+                13543657450263873001,
             ),
         ];
         for (name, bytes, expected) in cases {
@@ -5648,11 +5616,11 @@ mod bt_tree {
         };
 
         assert_eq!(
-            (40, 155, 108),
+            (41, 154, 103),
             summary(&tree),
             "дерево: последовательностей, литералов, longest"
         );
-        assert_eq!((41, 150, 108), summary(&chain), "цепочка: то же");
+        assert_eq!((42, 149, 103), summary(&chain), "цепочка: то же");
     }
 
     /// The row reaches the state the search reads.

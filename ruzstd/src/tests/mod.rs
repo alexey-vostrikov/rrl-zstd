@@ -3132,7 +3132,7 @@ fn a_fixed_input_compresses_to_fixed_sizes() {
     // the reference's 4 283.
     let cases = [
         ("fastest", CompressionLevel::Fastest, 927usize),
-        ("default", CompressionLevel::Default, 846),
+        ("default", CompressionLevel::Default, 847),
         ("better", CompressionLevel::Better, 792),
         ("best", CompressionLevel::Best, 792),
     ];

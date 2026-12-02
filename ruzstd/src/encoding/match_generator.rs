@@ -929,6 +929,12 @@ impl BtTree {
         }
         // The ring may be larger than the window (`windowLog = chainLog - 1` for the tree rows), and
         // a descent must not run past the frame's window even though the ring would allow it.
+        //
+        // Both ways of narrowing this to the reference's `btMask = (1 << (chainLog - 1)) - 1` were
+        // measured and both made the stream worse, not closer: narrowing the ring's addressing took
+        // level 13 on the 8.6 MB log from 18 386 differing sequences to 28 835, and narrowing only
+        // the descent's bound (`btLow`) took it to 21 629. So the deeper descent is compensating for
+        // something else in the tree, and this is not the place to fix it.
         self.reach = self.reach.min(self.mask);
         let words = nodes.div_ceil(64);
         if self.unsorted.len() != words {
@@ -1309,6 +1315,14 @@ impl BtTree {
         // cheaper: on repetitive data it is what stops the search from re-finding the same run
         // from eight different alignments and emitting it as a chain of short matches.
         debug_assert!(match_end_idx > pos + 8);
+        // The reference has no sorted-mark to clear here: its descent writes `*smallerPtr` and
+        // `*largerPtr` - slots 0 and 1 of the nodes it passes - so the `ZSTD_DUBT_UNSORTED_MARK`
+        // that `ZSTD_updateDUBT` left in slot 1 is overwritten by a real link and the node counts
+        // as sorted. Ours keeps the flag in a bitmap, where nothing overwrites it, so the position
+        // just searched stayed marked and every later search collected it into the batch-sort stack
+        // again. That is the difference behind `insertDUBT1` running 820 933 times against the
+        // reference's 529 235, and it is what rebuilt the tree differently.
+        self.mark_sorted(pos);
         self.next_to_update = (match_end_idx.saturating_sub(8)).max(pos + 1);
         best
     }

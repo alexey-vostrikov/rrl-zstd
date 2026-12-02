@@ -21,7 +21,11 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::Instant;
+
+/// The reference binary chosen by [`require_zstd`], so every later call runs the same one.
+static REFERENCE_BIN: OnceLock<String> = OnceLock::new();
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -204,20 +208,52 @@ fn compare(dir: &Path, level: i32) {
     }
 }
 
-/// The C reference is the `zstd` CLI: no build dependency, and the version is whatever the
-/// toolchain image pins. Missing is a hard error — a comparison table without a reference
-/// column is worse than no table.
-fn require_zstd() {
-    match Command::new("zstd").arg("--version").output() {
+/// The one reference version this project measures against.
+///
+/// Not "whatever zstd the image has": the reference used to be 1.4.8 because that is what `apt` in
+/// bullseye ships, and the image is pinned for glibc rather than for zstd. A yardstick that is a
+/// side effect of a base image cannot answer whether we are competitive, and it moves without
+/// anyone deciding it should. `scripts/ref-build.sh` builds this version from a digest-checked
+/// tarball; `docs/level-mapping.md` and every size table assume it.
+const REFERENCE_VERSION: &str = "1.6.0";
+
+/// The binary to run, honouring `RRL_ZSTD_REF` so one build is shared between checkouts.
+fn reference_zstd() -> String {
+    match std::env::var("RRL_ZSTD_REF") {
+        Ok(dir) => format!("{dir}/{REFERENCE_VERSION}/zstd"),
+        Err(_) => "zstd".to_string(),
+    }
+}
+
+/// Refuse anything but the pinned reference, and say how to get it.
+///
+/// A wrong version is a hard error rather than a warning: a table compared against another
+/// zstd is not a slightly stale measurement, it is a measurement of something else. 1.6.0 and
+/// 1.4.8 disagree on 80 of the 297 rows of `ZSTD_defaultCParameters` and on whether the greedy
+/// through lazy2 strategies use the row-based match finder at all.
+fn require_zstd() -> String {
+    let binary = reference_zstd();
+    match Command::new(&binary).arg("--version").output() {
         Ok(out) if out.status.success() => {
-            // The reference size depends on the version: 1.4.x and 1.5.x do not always produce
-            // the same block. Printing it keeps every table attributable to a binary.
-            let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            println!("reference: {version}");
+            let banner = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let found = banner
+                .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .find(|s| s.matches('.').count() >= 2)
+                .unwrap_or("")
+                .to_string();
+            if found != REFERENCE_VERSION {
+                eprintln!("the reference is zstd {found}, this project measures against {REFERENCE_VERSION}");
+                eprintln!("  binary: {binary}");
+                eprintln!("run scripts/ref-build.sh and set RRL_ZSTD_REF to the directory it prints");
+                std::process::exit(1);
+            }
+            println!("reference: zstd {found} ({binary})");
+            REFERENCE_BIN.set(binary.clone()).ok();
+            binary
         }
         _ => {
-            eprintln!("`zstd` is not in PATH");
-            eprintln!("install it (apt-get install -y zstd) or fix the toolchain image");
+            eprintln!("`{binary}` did not run; is the reference built?");
+            eprintln!("run scripts/ref-build.sh and set RRL_ZSTD_REF to the directory it prints");
             std::process::exit(1);
         }
     }
@@ -241,7 +277,8 @@ const REFERENCE_WINDOW_LOG: u32 = 18;
 /// writing its result. That never showed on the corpus, where every frame is a couple
 /// of kilobytes, but a multi-megabyte file hangs `compare` forever.
 fn run_zstd(args: &[&str], input: &[u8]) -> (bool, Vec<u8>) {
-    let mut child = Command::new("zstd")
+    let binary = REFERENCE_BIN.get().cloned().unwrap_or_else(reference_zstd);
+    let mut child = Command::new(binary)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -34,8 +34,8 @@ effect of that change is visible rather than asserted.
 |---:|---:|---:|---:|---:|---:|---:|---:|
 | 1 | 6 030 | 6 407 | 1 573 | 796 | 1 176 | 375 | 1 573 |
 | 2 | 6 598 | 6 986 | 1 532 | 618 | 1 009 | 375 | 1 532 |
-| 3 | 7 245 | 7 247 | 69 | 26 | 31 | 5 267 | 897 |
-| 4 | 7 258 | 7 261 | 64 | 27 | 33 | 5 267 | 909 |
+| 3 | 7 241 | 7 241 | 0 | 0 | 0 | - | 897 |
+| 4 | 7 254 | 7 254 | 0 | 0 | 0 | - | 909 |
 | 5 | 6 888 | 6 737 | 872 | 798 | 649 | 3 247 | 1 001 |
 | 6 | 6 064 | 5 791 | 858 | 786 | 516 | 1 462 | 1 443 |
 | 7 | 5 869 | 5 634 | 793 | 717 | 485 | 1 462 | 856 |
@@ -50,11 +50,16 @@ effect of that change is visible rather than asserted.
 
 ## What the table says
 
-**Levels 3 and 4 came within reach of the reference** after `ZSTD-1.28.6`: 897 and 909 differing
-positions became 69 and 64, and the first divergence moved from byte 478 to 5 267. Three
-differences in the double-fast loop accounted for it - a missing `ip1` registration, the 1.6.0 step
-rule, and the order of the complementary writes. That task was solved by comparing the stream of
-hash-table *writes*; see "Instrumenting the tables" below.
+**Levels 3 and 4 agree with the reference exactly** on this input and on the 1 MB prefix: every
+sequence at every position, 7 241 and 7 254 of them. Four differences in the double-fast loop
+accounted for it, all found by comparing the stream of hash-table *writes* rather than the
+sequences: a missing `ip1` registration, the 1.6.0 step rule, the order of the complementary
+writes, and a short-match length comparison that was skipped (see "Short against one-ahead" below).
+
+The agreement stops where the window starts to slide. On a 2 MB input both levels diverge first at
+byte 1 572 860, which is twelve 128 KiB blocks - the point at which the matcher's window has to
+drop history that the reference still holds. That is window management, not the double-fast loop,
+and it is the next task rather than a defect of this one.
 
 **The table change moved the middle levels and left the ends alone.** Levels 6, 10 and 11 lost
 around 40 % of their differing positions, level 13 nearly 40 %, while levels 1..4 did not move at
@@ -123,3 +128,18 @@ Two details cost time here and are worth writing down. The reference's positions
 `base` that sits two bytes before the input (its first block starts at `curr` 3 for input offset 1),
 so the streams align only after subtracting two. And the short and long tables have distinct roles:
 a write into one says nothing about the other, so the table column must stay in the comparison.
+
+## Short against one-ahead
+
+The double-fast loop has one place where two candidates compete for the same sequence: when the
+short table hits at `ip` and the long table hits one byte further on. `_search_next_long` compares
+the two raw lengths and takes the long one only `if (l1len > mLength)`; this port took it whenever
+its eight-byte pre-check passed, which discards a longer short match.
+
+On the 400 KB log at level 3 that single comparison was the difference between 69 remaining
+divergences and none: at position 5 267 the short table holds a 24-byte candidate at offset 432,
+the long table offers 23 bytes at offset 189 one byte on, and the reference keeps the former.
+
+The comparison is made before any backward extension, and the catch-up runs once, on the winner.
+Doing it the other way round - extending both and then comparing - gives the same answer here but
+is not what the reference does, so it was not kept.

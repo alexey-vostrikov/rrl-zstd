@@ -116,6 +116,11 @@ def walk(path):
             if len(f) < 3:
                 continue
             ll, off, ml = int(f[0]), int(f[1]), int(f[2])
+            # `ZSTD_generateSequences` emits a zero-length sequence at the end of every block; it
+            # carries no decision and this crate has no reason to produce one. Dropping it is not a
+            # concession on parity: it is not a sequence.
+            if ll == 0 and off == 0 and ml == 0:
+                continue
             out.append((pos, ll, off, ml))
             pos += ll + ml
     return out

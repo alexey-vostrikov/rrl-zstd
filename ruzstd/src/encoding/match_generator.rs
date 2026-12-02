@@ -3137,47 +3137,45 @@ impl MatchGenerator {
                 if found.is_none() && match_index_s > dropped {
                     let short_at = match_index_s - dropped;
                     if short_at + window >= ip && read32(&buf, short_at) == read32(&buf, ip) {
+                        // The short candidate's length is needed before the one-ahead probe can
+                        // decide anything: `_search_next_long` takes the long match at `ip1` only
+                        // `if (l1len > mLength)`. Taking it whenever its eight-byte pre-check
+                        // passes - which is what this did - throws away a longer short match. On
+                        // the 400 KB log at level 3 that is position 5267: the short table holds a
+                        // 24-byte candidate at offset 432, the long table offers 23 bytes at
+                        // offset 189 one byte on, and the reference keeps the former.
+                        // The comparison is made on the raw lengths, before any backward
+                        // extension - that is the reference's order: `l1len` and `mLength` are both
+                        // plain `ZSTD_count` results, and the catch-up runs once, on the winner.
+                        let mut at = short_at;
+                        let mut match_start = ip;
+                        let mut len = 4 + count_forward(&buf, at + 4, ip + 4, iend);
+
                         let h3 = fast_hash(&buf, ip + 1, 8, hbits_l);
                         let match_index_l3 = table_long[h3] as usize;
                         table_long[h3] = (curr + 1) as u32;
-                        let mut long_one_ahead = false;
                         if match_index_l3 > dropped {
                             let at3 = match_index_l3 - dropped;
                             if at3 + FAST_HASH_READ <= iend
                                 && at3 + window > ip
                                 && read64(&buf, at3) == read64(&buf, ip + 1)
                             {
-                                let mut len = 8 + count_forward(&buf, at3 + 8, ip + 9, iend);
-                                let mut at3 = at3;
-                                let mut match_start = ip + 1;
-                                let offset = match_start - at3;
-                                while match_start > anchor
-                                    && at3 > 0
-                                    && buf[match_start - 1] == buf[at3 - 1]
-                                {
-                                    match_start -= 1;
-                                    at3 -= 1;
-                                    len += 1;
+                                let l1 = 8 + count_forward(&buf, at3 + 8, ip + 9, iend);
+                                if l1 > len {
+                                    match_start = ip + 1;
+                                    at = at3;
+                                    len = l1;
                                 }
-                                found = Some((match_start, offset, len));
-                                long_one_ahead = true;
                             }
                         }
-                        if !long_one_ahead {
-                            let mut at = short_at;
-                            let mut match_start = ip;
-                            let mut len = 4 + count_forward(&buf, at + 4, ip + 4, iend);
-                            let offset = ip - at;
-                            while match_start > anchor
-                                && at > 0
-                                && buf[match_start - 1] == buf[at - 1]
-                            {
-                                match_start -= 1;
-                                at -= 1;
-                                len += 1;
-                            }
-                            found = Some((match_start, offset, len));
+
+                        while match_start > anchor && at > 0 && buf[match_start - 1] == buf[at - 1]
+                        {
+                            match_start -= 1;
+                            at -= 1;
+                            len += 1;
                         }
+                        found = Some((match_start, match_start - at, len));
                     }
                 }
 

@@ -1350,7 +1350,15 @@ impl BtTree {
         // again. That is the difference behind `insertDUBT1` running 820 933 times against the
         // reference's 529 235, and it is what rebuilt the tree differently.
         self.mark_sorted(pos);
-        self.next_to_update = (match_end_idx.saturating_sub(8)).max(pos + 1);
+        // `ms->nextToUpdate = matchEndIdx - 8;` - exactly that, with no floor at `pos + 1`.
+        //
+        // The floor looked harmless and is not: `matchEndIdx` is `matchIndex + matchLength` of the
+        // best candidate seen, which can sit well below `pos`, so the reference's value can land
+        // *behind* the position it just searched. Its `ZSTD_BtFindBestMatch` then opens with
+        // `if (ip < base + nextToUpdate) return 0` and skips those positions - the catch-up
+        // insertion never runs for them, and they never enter the tree. Flooring at `pos + 1`
+        // declared them done instead, so our `update_dubt` inserted them on the next call.
+        self.next_to_update = match_end_idx.saturating_sub(8);
         best
     }
 }

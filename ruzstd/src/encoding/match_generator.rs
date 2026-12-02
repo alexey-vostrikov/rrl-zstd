@@ -2383,7 +2383,7 @@ impl MatchGenerator {
     fn first_repeat_candidate_at(&self, pos: usize, literals_len: usize) -> Option<(usize, usize)> {
         let offset = crate::encoding::offset_history::repeat_offsets(self.rep, literals_len as u32)
             [0] as usize;
-        if offset == 0 || offset > pos {
+        if offset == 0 {
             return None;
         }
         let len = self.count_match_back_at(pos, offset);

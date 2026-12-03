@@ -2357,7 +2357,13 @@ impl MatchGenerator {
                         }
                         ip += 1;
                         let lits = ip - self.last_idx_in_sequence;
-                        let hb = |o: usize| ((o + 1) as u32).ilog2() as usize;
+                        // `ZSTD_highbit32((U32)offBase)`, and `offBase = offset + ZSTD_REP_NUM`
+                        // (3). Reading the offset directly instead is off by one bit at every
+                        // power-of-two boundary, which turns an exact tie into a rejection: on the
+                        // 1280472-byte prefix the repeat of 4 at offset 55618 scores
+                        // `4*3 = 12` against `6*3 - 8 + 1 = 11` and must win, while `6*3 - 7 + 1 =
+                        // 12` keeps the longer table match and diverges from the reference.
+                        let hb = |o: usize| ((o + 3) as u32).ilog2() as usize;
                         let cur_hb = if hashed { hb(off) } else { 0 };
                         // The reference's repeat test updates the candidate and falls through:
                         // it never continues the loop. Continuing skips the position the hash

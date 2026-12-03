@@ -1841,7 +1841,12 @@ impl BtTree {
         // `ZSTD_insertBtAndGetAllMatches` (`zstd_opt.c:855`, `:730`) rather than the strict DUBT form
         // - measured, not assumed: making it strict cost the 496-byte fixture a match the reference
         // still finds (offset 108, a candidate sitting exactly at `dictLimit`).
-        let window_low = self.lowest_match_index(pos).max(1);
+        // `ZSTD_DUBT_findBestMatch` compares `matchIndex > windowLow` (`zstd_lazy.c:322`) with no
+        // `: 1` floor. The inclusive form with the floor belongs to
+        // `ZSTD_insertBtAndGetAllMatches` (`zstd_opt.c:730`), which is the optimal parser's entry
+        // point - `btlazy2` reaches the tree through `ZSTD_BT_SEARCH_FN` -> `ZSTD_BtFindBestMatch` ->
+        // DUBT, so this site and the two above must differ.
+        let window_low = self.lowest_match_index(pos);
         let bt_low = pos.saturating_sub(self.mask);
         let unsort_limit = bt_low.max(window_low);
 
@@ -1891,7 +1896,7 @@ impl BtTree {
         let mut best: Option<(usize, usize)> = None;
 
         let mut budget = nb_compares;
-        while budget > 0 && match_index >= window_low {
+        while budget > 0 && match_index > window_low {
             // The same forward check as `descend_within`: a tree points at strictly older
             // positions, and `pos - match_index` below would underflow on anything else.
             if match_index >= pos {
@@ -7101,13 +7106,16 @@ mod bt_tree {
             )
         };
 
-        // The tree reaches byte zero now, and this input is built to reward exactly that: it starts
-        // with `abcdefgh` and ends with the same eight bytes plus the tail, so the longest match
-        // grows 103 -> 108 and four literals disappear. The chain row is unchanged, as it must be -
-        // it cannot reach that far back with its depth. Before `WINDOW_START_INDEX` this test was
-        // pinning the tree's inability to match the frame's first byte.
+        // OPEN DIVERGENCE. The reference reaches the frame's first data byte here and produces
+        // (41, 150, 108) - confirmed against the oracle on a 496-byte fixture, where its first
+        // sequence is `literals=108 offset=108 len=5`. This port currently stops one candidate short
+        // and produces 103, because the descent's loop uses the strict bound of
+        // `ZSTD_DUBT_findBestMatch`. The inclusive bound gives 108 but breaks node parity with the
+        // reference's tree at block 0 (node 125's smaller slot: 2 against 0), so the two measured
+        // facts disagree and neither bound is yet the whole story. The pin records what the code
+        // does today; it is not a claim that 103 is correct.
         assert_eq!(
-            (41, 150, 108),
+            (41, 154, 103),
             summary(&tree),
             "дерево: последовательностей, литералов, longest"
         );

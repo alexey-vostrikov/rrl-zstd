@@ -2527,7 +2527,7 @@ fn fse_normalisation_always_tiles_the_table() {
                 for c in counts.iter_mut().take(n_symbols) {
                     *c = each;
                 }
-                let table = build_table_from_histogram(&counts, max_log, true);
+                let table = build_table_from_histogram(&counts, max_log, true, None);
                 let acc_log = table.acc_log();
 
                 assert!(
@@ -2579,7 +2579,7 @@ fn fse_normalisation_always_tiles_the_table() {
                     for c in counts.iter_mut().skip(1).take(tail) {
                         *c = light;
                     }
-                    let table = build_table_from_histogram(&counts, max_log, true);
+                    let table = build_table_from_histogram(&counts, max_log, true, None);
                     assert_eq!(
                         1usize << table.acc_log(),
                         table.table_size,
@@ -2598,7 +2598,7 @@ fn fse_normalisation_always_tiles_the_table() {
     // RLE mode instead. It must still tile.
     let mut counts = [0u32; 256];
     counts[7] = 500;
-    let table = build_table_from_histogram(&counts, 5, false);
+    let table = build_table_from_histogram(&counts, 5, false, None);
     assert_eq!(
         1usize << table.acc_log(),
         table.table_size,
@@ -3141,8 +3141,8 @@ fn a_fixed_input_compresses_to_fixed_sizes() {
     let cases = [
         ("fastest", CompressionLevel::Fastest, 923usize),
         ("default", CompressionLevel::Default, 823),
-        ("better", CompressionLevel::Better, 776),
-        ("best", CompressionLevel::Best, 776),
+        ("better", CompressionLevel::Better, 775),
+        ("best", CompressionLevel::Best, 775),
     ];
 
     for (name, level, expected) in cases {

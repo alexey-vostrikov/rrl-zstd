@@ -161,6 +161,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
                 counts: &hist.ll,
                 most_frequent: hist.ll_max,
                 first: first_ll,
+                last: codes.last().map_or(0, |c| c.ll),
             },
             9,
             compare_costs,
@@ -175,6 +176,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
                 counts: &hist.ml,
                 most_frequent: hist.ml_max,
                 first: first_ml,
+                last: codes.last().map_or(0, |c| c.ml),
             },
             9,
             compare_costs,
@@ -195,6 +197,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
                 counts: &hist.of,
                 most_frequent: hist.of_max,
                 first: first_of,
+                last: codes.last().map_or(0, |c| c.of),
             },
             8,
             compare_costs,
@@ -400,6 +403,10 @@ struct Stream<'a> {
     most_frequent: u32,
     /// The symbol of the first sequence.
     first: u8,
+    /// The symbol of the *last* sequence. `ZSTD_buildCTable` takes one occurrence of it out of the
+    /// histogram before normalising, because the last symbol is written by the state initialisation
+    /// rather than by a transition.
+    last: u8,
 }
 
 /// `kInverseProbabilityLog256` from `zstd_compress_sequences.c`: `-log2(p / 256)` in
@@ -546,7 +553,8 @@ fn choose_table<'a>(
             // built at the end, and only if this option wins - on small blocks the predefined or
             // repeat table usually does, and building a table to measure it and then discarding it
             // was a third of the encode.
-            let (probs, acc_log) = normalize_histogram(stream.counts, max_log, false);
+            let (probs, acc_log) =
+                normalize_histogram(stream.counts, max_log, false, Some(stream.last));
             let compressed =
                 description_bits(&probs, acc_log) + entropy_cost(stream.counts, max, nb_seq);
             let basic = cross_entropy_cost(default, default_log, stream.counts, max);
@@ -578,7 +586,12 @@ fn choose_table<'a>(
         }
     }
 
-    FseTableMode::Encoded(build_table_from_histogram(stream.counts, max_log, false))
+    FseTableMode::Encoded(build_table_from_histogram(
+        stream.counts,
+        max_log,
+        false,
+        Some(stream.last),
+    ))
 }
 
 fn encode_table(mode: &FseTableMode<'_>, writer: &mut BitWriter<&mut Vec<u8>>) {
@@ -1003,6 +1016,7 @@ mod table_choice {
             most_frequent = most_frequent.max(counts[code.ll as usize]);
         }
         let first = codes.first().map(|code| code.ll).unwrap_or(0);
+        let last = codes.last().map(|code| code.ll).unwrap_or(0);
         choose_table(
             previous,
             default,
@@ -1012,6 +1026,7 @@ mod table_choice {
                 counts: &counts,
                 most_frequent,
                 first,
+                last,
             },
             max_log,
             compare_costs,
@@ -1136,7 +1151,8 @@ mod table_choice {
                     for symbol in &counts {
                         histogram[*symbol as usize] += 1;
                     }
-                    let (probs, acc_log) = super::normalize_histogram(&histogram, max_log, false);
+                    let (probs, acc_log) =
+                        super::normalize_histogram(&histogram, max_log, false, None);
                     let table = super::build_table_from_probabilities(&probs, acc_log);
                     assert_eq!(
                         super::description_bits(&probs, acc_log),

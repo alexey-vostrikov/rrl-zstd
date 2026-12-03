@@ -260,7 +260,13 @@ impl PriceModel {
     }
 
     /// `ZSTD_setBasePrices`: the per-sum price that each symbol's weight is subtracted from.
-    fn set_base_prices(&mut self, opt_level: u8) {
+    /// `ZSTD_setBasePrices`: the four base prices the per-sequence prices are relative to.
+    ///
+    /// The reference calls this after every emitted sequence, not only once per block. Skipping it
+    /// leaves the bases at the values of the previous segment, and since every price is computed as a
+    /// base plus a delta, the whole forward pass then optimises against stale numbers. That showed
+    /// up as a divergence that appeared only after the first sequence and then grew.
+    pub(crate) fn set_base_prices(&mut self, opt_level: u8) {
         self.lit_sum_base_price = weight(self.lit_sum, opt_level);
         self.lit_length_sum_base_price = weight(self.lit_length_sum, opt_level);
         self.match_length_sum_base_price = weight(self.match_length_sum, opt_level);

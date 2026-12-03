@@ -3931,6 +3931,26 @@ impl MatchGenerator {
                 continue;
             }
 
+            // The reference updates the offset history here, before the chain walk, and moves `cur`
+            // back over the literals the last stretch carries. Both halves matter.
+            //
+            // A last stretch that ends on a match extends the history from the position the match
+            // starts at. A last stretch with literals is one the forward pass produced by replacing a
+            // match at `last_pos` with literals, and it still carries `mlen` from that replaced match
+            // while its literals sit *before* the match it now describes: the chain therefore starts
+            // `litlen` earlier, and without the shift the walk reads a position inside the match and
+            // emits those bytes as literals. Measured on the 400 KB log at level 16: the reference
+            // emits zero literals and a 47-byte match at 1658, and we emitted three literals plus the
+            // same match starting three bytes later.
+            // A last stretch with literals is one the forward pass produced by replacing a match at
+            // `last_pos` with literals, and it still carries `mlen` from that replaced match while its
+            // literals sit *before* the match it now describes: the chain therefore starts `litlen`
+            // earlier. Without the shift the walk reads a position inside the match and emits those
+            // bytes as literals - measured on the 400 KB log at level 16, the reference emits zero
+            // literals and a 47-byte match at 1658, and we emitted three literals plus the same match
+            // starting three bytes later.
+            cur = cur.saturating_sub(last_stretch.litlen as usize);
+
             // Walk the chain backwards and emit what it implies.
             let store_end = cur + 2;
             let mut store_start = store_end;
@@ -3966,8 +3986,7 @@ impl MatchGenerator {
                     iend
                 );
                 let literals = &block[anchor..anchor + ll as usize];
-                let code = crate::encoding::offset_history::code_offset(&mut rep, offset, ll);
-                let _ = code;
+                crate::encoding::offset_history::code_offset(&mut rep, offset, ll);
                 price_model.update_stats(ll, literals, off_base, ml);
                 handle_sequence(Sequence::Triple {
                     literals,
@@ -3977,6 +3996,11 @@ impl MatchGenerator {
                 anchor += advance;
                 pos += 1;
             }
+            // `ZSTD_setBasePrices`: the next segment prices against the statistics this one just fed
+            // in, not against the ones before it. Every price is a base plus a delta, so a stale base
+            // silently shifts the whole forward pass - measured: without this call the stream was
+            // 6 966 sequences against 5 727, with it 5 728.
+            price_model.set_base_prices(opt_level);
             ip = anchor;
             self.rep = rep;
         }

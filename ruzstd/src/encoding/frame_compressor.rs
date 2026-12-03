@@ -372,47 +372,81 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // 3.6 of the 20 microseconds it takes to compress such a descriptor. `None` keeps the
         // unknown-size path, reading until the source returns zero.
         let mut remaining = self.state.src_size;
+        // Bytes already read that belong to the *next* block, because the splitter cut the previous
+        // one before its end. The reference reads the source afresh at the cut; a `Read` cannot be
+        // rewound, so the tail is carried and the next block tops it up to a full 128 KiB.
+        let mut carried: Vec<u8> = Vec::new();
+        // The reference's `savings`: source bytes consumed minus compressed bytes produced, over the
+        // whole frame. `ZSTD_optimalBlockSize` only splits once the frame has saved at least three
+        // bytes, which is why the first block of every frame stays whole.
+        let mut savings: i64 = 0;
+        // The splitter keeps two 4 KiB tables; built only for the strategies that use it, so a level
+        // that never splits does not pay to zero them on every frame.
+        let split_level = crate::encoding::presplit::split_level(self.state.parameters.strategy);
+        let mut splitter = split_level.map(|_| crate::encoding::presplit::PreSplitter::new());
         loop {
             // Read a single block's worth of uncompressed data from the input
+            let carried_len = carried.len();
             let mut uncompressed_data = match remaining {
                 Some(left) => {
                     // `left` is the pledge, `SLICE_SIZE` the block limit; the smaller decides how
                     // big the buffer is. Written as a comparison rather than a cast chain because
                     // the crate denies trivial casts and a `u64 as usize` would also truncate on a
-                    // 32-bit target.
+                    // 32-bit target. The carry may exceed what the pledge leaves, and it has to fit.
                     let wanted = if left < SLICE_SIZE as u64 {
                         left as usize
                     } else {
                         SLICE_SIZE
                     };
-                    self.state.matcher.get_next_space_sized(wanted)
+                    self.state
+                        .matcher
+                        .get_next_space_sized(wanted.max(carried_len))
                 }
-                None => self.state.matcher.get_next_space(),
+                None if carried_len == 0 => self.state.matcher.get_next_space(),
+                None => self.state.matcher.get_next_space_sized(SLICE_SIZE),
             };
-            let mut read_bytes = 0;
-            let mut last_block;
+            if carried_len > 0 {
+                uncompressed_data[..carried_len].copy_from_slice(&carried);
+                carried.clear();
+            }
+            let mut read_bytes = carried_len;
+            let mut last_block = false;
             'read_loop: loop {
+                if read_bytes == uncompressed_data.len() {
+                    break 'read_loop;
+                }
                 let new_bytes = source.read(&mut uncompressed_data[read_bytes..]).unwrap();
                 if new_bytes == 0 {
                     last_block = true;
                     break 'read_loop;
                 }
                 read_bytes += new_bytes;
-                if read_bytes == uncompressed_data.len() {
-                    last_block = false;
-                    break 'read_loop;
-                }
             }
             // A pledged size also says where the frame ends: reading exactly the pledge must
             // close the frame here, or the loop would read one more (empty) block and the frame
             // would carry a block the reference does not emit.
             if let Some(left) = remaining.as_mut() {
-                *left = left.saturating_sub(read_bytes as u64);
+                *left = left.saturating_sub((read_bytes - carried_len) as u64);
                 if *left == 0 {
                     last_block = true;
                 }
             }
-            uncompressed_data.resize(read_bytes, 0);
+            uncompressed_data.truncate(read_bytes);
+
+            // `ZSTD_optimalBlockSize`: only a full block is considered, and only once the frame has
+            // saved something. The cut is what makes the parser's block match the reference's -
+            // without it a match that crosses the reference's boundary is one sequence here and two
+            // there, which is the whole of the remaining divergence at level 16.
+            if let (Some(level), Some(splitter)) = (split_level, splitter.as_mut()) {
+                if read_bytes == SLICE_SIZE && savings >= 3 {
+                    let at = splitter.split_block(&uncompressed_data, level);
+                    if at < read_bytes {
+                        carried = uncompressed_data.split_off(at);
+                        read_bytes = at;
+                        last_block = false;
+                    }
+                }
+            }
             // As we read, hash that data too
             #[cfg(feature = "hash")]
             self.hasher.write(&uncompressed_data);
@@ -454,6 +488,9 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                     compress_fastest(&mut self.state, last_block, uncompressed_data, output)
                 }
             }
+            // `savings += blockSize - cSize`, with `cSize` including the block header - the loop
+            // above wrote header and payload into `output`.
+            savings += read_bytes as i64 - output.len() as i64;
             drain.write_all(output).unwrap();
             output.clear();
             if last_block {

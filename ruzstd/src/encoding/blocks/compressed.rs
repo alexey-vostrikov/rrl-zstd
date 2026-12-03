@@ -469,36 +469,44 @@ fn cross_entropy_cost(table: &FSETable, norm_log: u8, counts: &[u32; 256], max: 
 
 /// `ZSTD_fseBitCost`: the bits `counts` would take with `table`, or `None` when the
 /// table gives some symbol a probability of zero and cannot encode it at all.
+///
+/// The cost is not `tableLog - log2(probability)`. The reference reads it off the symbol's
+/// compression transform (`symbolTT.deltaNbBits`) and interpolates linearly inside the
+/// interval, which is an approximation of the real cost and differs from it by a few
+/// thousandths of a bit per symbol. On 288 sequences that is tens of bits, which is enough to
+/// pick a different table than the reference picks.
 fn fse_bit_cost(table: &FSETable, counts: &[u32; 256], max: usize) -> Option<usize> {
-    let log = table.acc_log() as usize;
-    // `FSE_bitCost` works from the state transitions; the same number falls out of the
-    // slot count: `tableLog - log2(probability)`. The fixed point is 1/256 of a bit, and
-    // the shift keeps the probability inside the 256-entry table when `tableLog` exceeds
-    // eight.
-    let shift = 8i32 - log as i32;
+    let log = table.acc_log() as u32;
+    let table_size = 1u32 << log;
+    let bad_cost = (log + 1) << 8;
     let mut cost: u64 = 0;
     for (symbol, &count) in counts.iter().enumerate().take(max + 1) {
         if count == 0 {
             continue;
         }
         let probability = table.probability(symbol);
-        let slots = if probability < 0 {
-            1
-        } else {
-            probability as usize
+        // `FSE_buildCTable`'s symbol transformation table, from the normalised count. `0` means
+        // the table has no slot for the symbol at all and the reference prices it at
+        // `tableLog + 1` bits, which can never pass the check below; `-1` and `1` share the
+        // "one slot" transform.
+        let delta_nb_bits = match probability {
+            0 => return None,
+            1 | -1 => (log << 16).wrapping_sub(table_size),
+            _ => {
+                let max_bits_out = log - (probability as u32 - 1).ilog2();
+                let min_state_plus = (probability as u32) << max_bits_out;
+                (max_bits_out << 16).wrapping_sub(min_state_plus)
+            }
         };
-        let norm = if shift >= 0 {
-            slots << shift as usize
-        } else {
-            slots >> (-shift) as usize
-        };
-        if norm == 0 || norm > 255 {
-            // Either the table has no slot for this symbol (it cannot encode it), or the
-            // symbol's slot count is the whole table, which no block reaching this code
-            // has - a single-symbol block is answered by RLE earlier.
+        let min_nb_bits = delta_nb_bits >> 16;
+        let threshold = (min_nb_bits + 1) << 16;
+        let delta_from_threshold = threshold.wrapping_sub(delta_nb_bits.wrapping_add(table_size));
+        let normalized = (delta_from_threshold << 8) >> log;
+        let bit_cost = (min_nb_bits + 1) * 256 - normalized;
+        if bit_cost >= bad_cost {
             return None;
         }
-        cost += count as u64 * INVERSE_PROBABILITY_LOG_256[norm] as u64;
+        cost += count as u64 * bit_cost as u64;
     }
     Some((cost >> 8) as usize)
 }
@@ -553,8 +561,16 @@ fn choose_table<'a>(
             // built at the end, and only if this option wins - on small blocks the predefined or
             // repeat table usually does, and building a table to measure it and then discarding it
             // was a third of the encode.
-            let (probs, acc_log) =
-                normalize_histogram(stream.counts, max_log, false, Some(stream.last));
+            // `ZSTD_NCountCost` normalises the *undiminished* histogram - unlike
+            // `ZSTD_buildCTable`, which drops one occurrence of the last symbol. The estimate is
+            // only ever compared against other estimates, so it answers a slightly different
+            // question than the build does, and that is the reference's behaviour.
+            let (probs, acc_log) = normalize_histogram(stream.counts, max_log, false, None);
+            // `compressedCost = (NCountCost << 3) + ZSTD_entropyCost(...)`: the description is
+            // rounded up to whole bytes before being priced, because `FSE_writeNCount` returns a
+            // byte count. Pricing the exact bits made the encoded option look up to seven bits
+            // cheaper than the reference thinks it is, which is enough to lose a comparison it
+            // wins.
             let compressed =
                 description_bits(&probs, acc_log) + entropy_cost(stream.counts, max, nb_seq);
             let basic = cross_entropy_cost(default, default_log, stream.counts, max);
@@ -573,6 +589,14 @@ fn choose_table<'a>(
                 None if basic <= compressed => return FseTableMode::Predefined(default),
                 _ => {}
             }
+            // The estimate above asked what a table built from the *undiminished* histogram would
+            // cost; the table written to the frame is built from the diminished one, because
+            // `ZSTD_buildCTable` normalises a count with the last symbol's occurrence removed. Two
+            // different distributions, and using the estimate's one here wrote a description the
+            // reference never writes - a single differing bit in the first byte, and a frame that
+            // was one byte short.
+            let (probs, acc_log) =
+                normalize_histogram(stream.counts, max_log, false, Some(stream.last));
             return FseTableMode::Encoded(build_table_from_probabilities(&probs, acc_log));
         }
 

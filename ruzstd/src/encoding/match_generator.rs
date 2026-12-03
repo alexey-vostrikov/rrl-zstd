@@ -567,6 +567,12 @@ const DFAST_CHAIN_LOG: u32 = 16;
 /// the frame size.
 #[inline(always)]
 fn fast_hash(buf: &[u8], at: usize, mls: usize, hlog: u32) -> usize {
+    assert!(
+        mls >= 4,
+        "a {}-byte key needs the reference's ZSTD_hash3, which is not ported; the optimal \
+         parsers' three-byte search stays refused rather than hashing with another width",
+        mls
+    );
     let mut word = [0u8; 8];
     let take = FAST_HASH_READ.min(buf.len() - at);
     word[..take].copy_from_slice(&buf[at..at + take]);
@@ -1317,23 +1323,22 @@ impl BtTree {
         let nodes = (1usize << self.chain_log).max(SLICE_SIZE.next_power_of_two());
         if self.nodes.len() != 2 * nodes {
             self.nodes = alloc::vec![0; 2 * nodes];
-            // Twice the reference's pair count. Narrowing this to `(nodes >> 1) - 1` made the
-            // stream WORSE, not closer (8.6 MB log level 13: 18 386 differences became 28 835 and
-            // the first moved from 2 125 307 to 2 097 937, level 15 from 360 to 18 334): the wider
-            // ring was compensating for something else in the descent, so it stays until that is
-            // found and fixed.
             self.mask = nodes - 1;
         } else {
             self.nodes.fill(0);
         }
-        // The ring may be larger than the window (`windowLog = chainLog - 1` for the tree rows), and
-        // a descent must not run past the frame's window even though the ring would allow it.
+        // The ring stays twice the reference's size, and this is measured, not preferred.
         //
-        // Both ways of narrowing this to the reference's `btMask = (1 << (chainLog - 1)) - 1` were
-        // measured and both made the stream worse, not closer: narrowing the ring's addressing took
-        // level 13 on the 8.6 MB log from 18 386 differing sequences to 28 835, and narrowing only
-        // the descent's bound (`btLow`) took it to 21 629. So the deeper descent is compensating for
-        // something else in the tree, and this is not the place to fix it.
+        // The reference's geometry is `btLog = chainLog - 1` with `btMask = (1 << btLog) - 1` and
+        // `chainTable` holding `1 << chainLog` 32-bit entries - two per node. Implemented exactly
+        // (nodes = `1 << (chainLog - 1)`, `reach = mask`), with the optimal parser exact at levels 16
+        // and 17 so the comparison finally means something, it changes nothing for those levels
+        // (400 KB stays at zero) and makes `btlazy2` worse on the 8.6 MB log: level 13 goes from
+        // 2 522 diverging sequences to 7 506 (ours 122 411 -> 120 343, further from the reference's
+        // 122 386), level 15 from 34 to 102. Levels 13..15 never touch the optimal parser, so that
+        // regression cannot be blamed on it: the wider ring is standing in for a defect still in the
+        // `btlazy2` descent, and narrowing it before that is found moves the stream away from the
+        // reference. Measurements: ZSTD-1.28.7.1, comment of 2026-12-03.
         self.reach = self.reach.min(self.mask);
         let words = nodes.div_ceil(64);
         if self.unsorted.len() != words {

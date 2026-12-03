@@ -338,6 +338,25 @@ struct ReferenceRow {
     strategy: ReferenceStrategy,
 }
 
+/// The shortest match a row's search can actually be asked for.
+///
+/// `ZSTD_MINMATCH_MIN` is 3, but a three-byte key needs the reference's `ZSTD_hash3`, and that is not
+/// ported - `match_generator`'s `fast_hash` panics on a three-byte key instead of hashing it with
+/// another width's prime. Four is therefore the floor for the optimal parsers, which is exactly what
+/// level 17 asks for.
+///
+/// Every other strategy's search is written around `MIN_MATCH_LEN` - the fast loop and `dfast` read
+/// their keys with that constant rather than with `mls` - so those rows keep five even where a
+/// small-source row of the reference asks for four. That is a known, recorded divergence for tiny
+/// inputs, not an oversight: honouring four there would need those loops to take their key width from
+/// the row, which is a change to measure on its own.
+const fn min_match_floor(strategy: Strategy) -> u32 {
+    match strategy {
+        Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => 4,
+        _ => super::match_generator::MIN_MATCH_LEN as u32,
+    }
+}
+
 /// Shorthand for the table below, so each row stays one line and reads like the C source.
 const fn ref_row(
     window_log: u32,
@@ -632,12 +651,8 @@ impl CompressionParameters {
             }
         };
 
-        // The format's floor, not the row's number, when the row asks for 4.
-        let min_match = if row.min_match < super::match_generator::MIN_MATCH_LEN as u32 {
-            super::match_generator::MIN_MATCH_LEN
-        } else {
-            row.min_match as usize
-        };
+        // Computed below, once the strategy is known: the floor depends on it.
+        let row_min_match = row.min_match;
 
         // `nbAttempts = 1 << searchLog` counts the bucket head too, so the number of older entries
         // this store walks is one less. The field is a byte and the deepest row asks for 511
@@ -666,6 +681,12 @@ impl CompressionParameters {
             ReferenceStrategy::BtUltra => (Strategy::BtUltra, chain_depth),
             ReferenceStrategy::BtUltra2 => (Strategy::BtUltra2, chain_depth),
         };
+        let floor = min_match_floor(strategy);
+        let min_match = if row_min_match < floor {
+            floor
+        } else {
+            row_min_match
+        } as usize;
 
         Self {
             window_blocks,
@@ -1294,9 +1315,12 @@ mod tests {
                 "{case}: targetLength (the fast loop's step for negative levels)"
             );
             assert_eq!(
-                core::cmp::max(row.min_match, MIN_MATCH_LEN as u32),
+                core::cmp::max(
+                    row.min_match,
+                    min_match_floor(expected_strategy(row.strategy))
+                ),
                 params.min_match as u32,
-                "{case}: minMatch, floored at the format's {MIN_MATCH_LEN}"
+                "{case}: minMatch, floored at what the row's search can be asked for"
             );
             assert_eq!(
                 expected_strategy(row.strategy),

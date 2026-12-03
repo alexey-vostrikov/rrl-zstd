@@ -3130,11 +3130,19 @@ fn a_fixed_input_compresses_to_fixed_sizes() {
     // skipped position is worth a match. The reason it reads as a large change rather than a
     // couple of bytes is `log.txt` level 8, where the same bug left 19 331 literal bytes against
     // the reference's 4 283.
+    //
+    // `fastest` moved 927 -> 925 when the offset coder stopped emitting repcodes 2 and 3. The
+    // reference emits one repcode (`REPCODE1_TO_OFFBASE`) from its match loops and full offsets
+    // everywhere else; deriving the code from the absolute offset instead made `rep[1]` and
+    // `rep[2]` look codeable, which the reference never writes. On this input it also changed the
+    // offset table, so the frame shifted by two bytes. The reference's own answer for the `fast`
+    // strategy on the same bytes is 912, so the crate still trails it here by 13 bytes - a
+    // difference this change neither caused nor closed.
     let cases = [
-        ("fastest", CompressionLevel::Fastest, 927usize),
-        ("default", CompressionLevel::Default, 824),
-        ("better", CompressionLevel::Better, 777),
-        ("best", CompressionLevel::Best, 777),
+        ("fastest", CompressionLevel::Fastest, 925usize),
+        ("default", CompressionLevel::Default, 823),
+        ("better", CompressionLevel::Better, 776),
+        ("best", CompressionLevel::Best, 776),
     ];
 
     for (name, level, expected) in cases {

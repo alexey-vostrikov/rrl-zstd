@@ -116,12 +116,17 @@ def walk(path):
             if len(f) < 3:
                 continue
             ll, off, ml = int(f[0]), int(f[1]), int(f[2])
+            # The repcode, when the dump carries it: 1..=3 for a repcode, 0 for a full offset. A
+            # three-column comparison reports agreement on streams that code the same offsets and
+            # lengths through different symbols - which is what an entire offset table difference
+            # looked like. Missing fourth column is treated as "full offset", never as agreement.
+            rep = int(f[3]) if len(f) > 3 else 0
             # `ZSTD_generateSequences` emits a zero-length sequence at the end of every block; it
             # carries no decision and this crate has no reason to produce one. Dropping it is not a
             # concession on parity: it is not a sequence.
             if ll == 0 and off == 0 and ml == 0:
                 continue
-            out.append((pos, ll, off, ml))
+            out.append((pos, ll, off, ml, rep))
             pos += ll + ml
     return out
 
@@ -155,7 +160,10 @@ if not candidates:
 first = candidates[0]
 print(f"{row}\t{first}")
 def fmt(s):
-    return "none" if s is None else f"pos={s[0]} literals={s[1]} offset={s[2]} len={s[3]}"
+    if s is None:
+        return "none"
+    rep = "" if s[4] == 0 else f" rep={s[4]}"
+    return f"pos={s[0]} literals={s[1]} offset={s[2]} len={s[3]}{rep}"
 print(f"  reference: {fmt(ref_by_pos.get(first))}")
 print(f"  ours:      {fmt(our_by_pos.get(first))}")
 sys.exit(1)

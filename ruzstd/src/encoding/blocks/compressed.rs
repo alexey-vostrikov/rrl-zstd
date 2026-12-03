@@ -23,17 +23,22 @@ pub mod seqdump {
     use alloc::vec::Vec;
     use std::sync::Mutex;
 
-    /// `(literals, offset, match_len)`, in emission order.
-    pub static SEQS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
+    /// `(literals, offset, match_len, rep)`, in emission order.
+    ///
+    /// `rep` is the `offBase` when it names a repcode and 0 when it is a full offset - the same
+    /// convention `ZSTD_Sequence.rep` uses, so the reference's own dump compares column for column.
+    /// Without it a port can report an identical offset and length stream while coding a third of
+    /// the offset symbols differently; that is exactly how a repcode divergence stayed invisible.
+    pub static SEQS: Mutex<Vec<(u32, u32, u32, u32)>> = Mutex::new(Vec::new());
 
-    pub fn push(literals: u32, offset: u32, match_len: u32) {
+    pub fn push(literals: u32, offset: u32, match_len: u32, rep: u32) {
         if let Ok(mut seqs) = SEQS.lock() {
-            seqs.push((literals, offset, match_len));
+            seqs.push((literals, offset, match_len, rep));
         }
     }
 
     #[must_use]
-    pub fn take() -> Vec<(u32, u32, u32)> {
+    pub fn take() -> Vec<(u32, u32, u32, u32)> {
         SEQS.lock()
             .map(|mut seqs| core::mem::take(&mut *seqs))
             .unwrap_or_default()
@@ -59,7 +64,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             // at 1 572 860, where the two encoders were emitting the same four literals and only
             // one of them said so.
             #[cfg(feature = "instrumentation")]
-            seqdump::push(literals.len() as u32, 0, 0);
+            seqdump::push(literals.len() as u32, 0, 0, 0);
         }
         Sequence::Triple {
             literals,
@@ -70,7 +75,12 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             let ll = literals.len() as u32;
             let of = code_offset(&mut rep_offsets, offset as u32, ll);
             #[cfg(feature = "instrumentation")]
-            seqdump::push(ll, offset as u32, match_len as u32);
+            seqdump::push(
+                ll,
+                offset as u32,
+                match_len as u32,
+                if of <= 3 { of } else { 0 },
+            );
             sequences.push(crate::blocks::sequence_section::Sequence {
                 ll,
                 ml: match_len as u32,

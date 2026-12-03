@@ -125,7 +125,7 @@ pub mod counters {
     pub static BACK_LOCATE_STEPS: AtomicU64 = AtomicU64::new(0);
     /// Bytes actually counted by those calls, i.e. the answer, summed.
     pub static BACK_SCAN_BYTES: AtomicU64 = AtomicU64::new(0);
-    /// Positions added to the binary tree, one `insert_one` each.
+    /// Positions added to the binary tree, one `insert_bt1` each.
     pub static TREE_INSERTS: AtomicU64 = AtomicU64::new(0);
     /// Tree nodes visited during descents, insertions and searches together.
     pub static TREE_NODES: AtomicU64 = AtomicU64::new(0);
@@ -859,6 +859,87 @@ impl RowFinder {
     }
 }
 
+/// One candidate the optimal parser may take: the reference's `ZSTD_match_t`, plus the distance it
+/// stands for.
+///
+/// `off_base` is what the price model needs - a repeat is `1..=3` and its symbol is cheap - while
+/// `offset` is what the sequence writer needs. The reference stores only `offBase` and rebuilds the
+/// distance from the recorded repeat history; keeping both avoids re-deriving a rule that is easy to
+/// get wrong (`ZSTD_storeSeq` has three separate repeat cases guarded by `litLength == 0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OptMatch {
+    /// `ZSTD_match_t.off`: 1..=3 for a repeat, `offset + 3` otherwise.
+    pub off_base: u32,
+    /// The distance itself, for [`super::offset_history::code_offset`].
+    pub offset: u32,
+    /// Match length in bytes.
+    pub length: u32,
+}
+
+/// One position of the optimal parser's forward table: `ZSTD_optimal_t`.
+#[derive(Clone, Copy)]
+// The optimal parser is fully ported and its prices are pinned against the reference, but its
+// sequence stream still diverges, so the switch that runs it (`bt_opt`) is off and
+// `Strategy::is_implemented` refuses levels 16..22. Allowed dead until the divergence is fixed,
+// rather than deleted: the parser and the price model are the expensive part, and a loud refusal is
+// the correct behaviour meanwhile.
+#[allow(dead_code)]
+struct OptNode {
+    /// `price`: estimated bits to arrive here, from the start of the segment.
+    price: i32,
+    /// `off`: 1..=3 for a repeat, `offset + 3` otherwise.
+    off_base: u32,
+    /// The distance, kept alongside so the writer does not have to re-derive it.
+    offset: u32,
+    /// `mlen`: match length ending at this position, zero for "literals only so far".
+    mlen: u32,
+    /// `litlen`: literals since the previous match.
+    litlen: u32,
+    /// `rep`: the repeat history as of this position.
+    rep: [u32; 3],
+}
+
+impl Default for OptNode {
+    fn default() -> Self {
+        Self {
+            price: super::opt::MAX_PRICE,
+            off_base: 0,
+            offset: 0,
+            mlen: 0,
+            litlen: 0,
+            rep: [1, 4, 8],
+        }
+    }
+}
+
+// The optimal parser is fully ported and its prices are pinned against the reference, but its
+// sequence stream still diverges, so the switch that runs it (`bt_opt`) is off and
+// `Strategy::is_implemented` refuses levels 16..22. Allowed dead until the divergence is fixed,
+// rather than deleted: the parser and the price model are the expensive part, and a loud refusal is
+// the correct behaviour meanwhile.
+#[allow(dead_code)]
+/// The distance a `(offBase, ll0)` pair stands for, or `None` when the pair cannot occur.
+///
+/// `offBase` is not a distance: 1..=3 are the three repeats, and which of them is meant depends on
+/// whether the sequence has literals (`ll0`). The reference expresses this inside `ZSTD_storeSeq`;
+/// the parser needs it earlier, to carry the repeat history forward.
+fn offset_from_off_base(rep: &[u32; 3], off_base: u32, ll0: bool) -> Option<u32> {
+    match off_base {
+        1 => Some(if ll0 { rep[1] } else { rep[0] }),
+        2 => Some(if ll0 { rep[2] } else { rep[1] }),
+        3 => Some(if ll0 {
+            if rep[0] > 1 {
+                rep[0] - 1
+            } else {
+                return None;
+            }
+        } else {
+            rep[2]
+        }),
+        other => Some(other - 3),
+    }
+}
+
 /// Four bytes at `at` as a little-endian word.
 #[inline(always)]
 fn read32(buf: &[u8], at: usize) -> u32 {
@@ -1264,10 +1345,10 @@ impl BtTree {
         self.base += amount;
     }
 
-    /// The descent shared by [`Self::insert_one`] and [`Self::insert_dubt1`].
+    /// The descent shared by [`Self::insert_bt1`] and [`Self::insert_dubt1`].
     ///
     /// Links `curr` into the tree starting from `match_index`, and reports the best length found
-    /// with how far that run reached. `insert_one` turns the second number into a skip for
+    /// with how far that run reached. `insert_bt1` turns the second number into a skip for
     /// `ZSTD_updateTree_internal`; `insert_dubt1` wants only the links and ignores both.
     fn descend(
         &mut self,
@@ -1373,15 +1454,14 @@ impl BtTree {
     /// This is the *optimal parser's* insertion, a full descent per position. `btlazy2` does not
     /// use it: see [`Self::update_dubt`] for what it does instead and why the difference is worth
     /// 12 node visits per position.
-    #[cfg(test)]
-    fn insert_one(&mut self, data: &[u8], curr: usize, nb_compares: u32) -> usize {
+    fn insert_bt1(&mut self, data: &[u8], curr: usize, nb_compares: u32, mls: usize) -> usize {
         let iend = self.base + data.len();
         // The reference asserts `ip <= iend - 8`: the hash reads eight bytes. A block shorter than
         // that has no tree to speak of, and nothing to insert.
         if curr + 8 > iend {
             return 1;
         }
-        let h = fast_hash(data, curr - self.base, MIN_MATCH_LEN, self.hash_log);
+        let h = fast_hash(data, curr - self.base, mls, self.hash_log);
         let match_index = self.hash[h] as usize;
         self.hash[h] = curr as u32;
 
@@ -1403,7 +1483,7 @@ impl BtTree {
     /// [`Self::best_match`] orders the ones it actually walks to.
     ///
     /// This is the whole difference between `btlazy2` here and the same level in the reference, and
-    /// it is worth more than the search itself. With a full descent per insertion (`insert_one`)
+    /// it is worth more than the search itself. With a full descent per insertion (`insert_bt1`)
     /// level 13 on an 8.6 MB log made 12 047 577 insertions and 145 865 387 node visits - 12.1 per
     /// insertion - for 550 747 searches, so more than 95 % of the sorting work was spent on
     /// positions no search would ever ask about.
@@ -1464,15 +1544,180 @@ impl BtTree {
 
     /// `ZSTD_updateTree_internal`: catch the tree up to `target` (exclusive).
     ///
-    /// Kept for the tests that pin [`Self::insert_one`]'s skip arithmetic; the `btlazy2` path uses
-    /// [`Self::update_dubt`] instead.
-    #[cfg(test)]
-    fn update_tree(&mut self, data: &[u8], target: usize, nb_compares: u32) {
+    /// The optimal parser calls this on every search - `ZSTD_btGetAllMatches_internal` opens with
+    /// it - so positions that the forward pass stepped over without searching are still entered.
+    /// `btlazy2` uses [`Self::update_dubt`] instead, which is the same idea with a far cheaper and
+    /// approximate insertion.
+    fn update_tree(&mut self, data: &[u8], target: usize, nb_compares: u32, mls: usize) {
         let mut idx = self.next_to_update;
         while idx < target {
-            idx += self.insert_one(data, idx, nb_compares);
+            idx += self.insert_bt1(data, idx, nb_compares, mls);
         }
         self.next_to_update = target;
+    }
+
+    // The optimal parser is fully ported and its prices are pinned against the reference, but its
+    // sequence stream still diverges, so the switch that runs it (`bt_opt`) is off and
+    // `Strategy::is_implemented` refuses levels 16..22. Allowed dead until the divergence is fixed,
+    // rather than deleted: the parser and the price model are the expensive part, and a loud refusal is
+    // the correct behaviour meanwhile.
+    #[allow(dead_code)]
+    /// `ZSTD_insertBtAndGetAllMatches` for the no-dictionary case.
+    ///
+    /// The difference from [`Self::best_match`] is the contract, not the tree: this returns *every*
+    /// (offBase, length) pair that improves on the previous one, not a single winner. The optimal
+    /// parser needs the whole ladder, because the cheapest path through a block may well use a
+    /// shorter match with a nearer offset, and a finder that only reports the longest has already
+    /// thrown that choice away.
+    ///
+    /// `off_base` uses the reference's numbering: a repeat is `1..=3`, a literal offset `o` is
+    /// `o + ZSTD_REP_NUM`. `ll0` is "no literals since the last match", which decides both which
+    /// repeat is tried first and how much length the caller already has.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn get_all_matches(
+        &mut self,
+        data: &[u8],
+        curr: usize,
+        nb_compares: u32,
+        mls: usize,
+        rep: [u32; 3],
+        ll0: bool,
+        length_to_beat: u32,
+        sufficient_len: u32,
+        out: &mut alloc::vec::Vec<OptMatch>,
+    ) -> usize {
+        out.clear();
+        let iend = self.base + data.len();
+        // `ZSTD_updateTree_internal`, which `ZSTD_btGetAllMatches_internal` does first: the forward
+        // pass skips positions when it steps over literals, and this fills them in.
+        self.update_tree(data, curr, nb_compares, mls);
+        if curr + mls > iend {
+            return 0;
+        }
+
+        let mut best_length = (length_to_beat as usize).saturating_sub(1);
+
+        // The repeat codes come first, and which of them is tried first depends on `ll0`: with no
+        // literals the *second* repeat takes the first slot. A match here is reported with its
+        // repcode number as `offBase`, so the parser can price it without knowing the offset.
+        {
+            let last_rep = 3 + u32::from(ll0);
+            let mut rep_code = u32::from(ll0);
+            while rep_code < last_rep {
+                let rep_offset = if rep_code == 3 {
+                    rep[0] - 1
+                } else {
+                    rep[rep_code as usize]
+                };
+                let rep_offset = rep_offset as usize;
+                if rep_offset == 0 || rep_offset > curr - self.base {
+                    rep_code += 1;
+                    continue;
+                }
+                let rep_index = curr - rep_offset;
+                // One count, not two: the reference reads the first `minMatch` bytes and only then
+                // counts the rest, but the guarded read and the full count cover the same bytes, so
+                // measuring once is the same answer at half the work.
+                if rep_index >= self.base {
+                    let rep_len = count_forward(data, self.base, curr, rep_index, iend);
+                    if rep_len >= MATCH_ACCEPT_LEN && rep_len > best_length {
+                        best_length = rep_len;
+                        out.push(OptMatch {
+                            off_base: rep_code - u32::from(ll0) + 1,
+                            offset: rep_offset as u32,
+                            length: rep_len as u32,
+                        });
+                        if rep_len > sufficient_len as usize || curr + rep_len == iend {
+                            return out.len();
+                        }
+                    }
+                }
+                rep_code += 1;
+            }
+        }
+
+        let mut match_index =
+            self.hash[fast_hash(data, curr - self.base, mls, self.hash_log)] as usize;
+        self.hash[fast_hash(data, curr - self.base, mls, self.hash_log)] = curr as u32;
+
+        let mut common_smaller = 0usize;
+        let mut common_larger = 0usize;
+        let mut smaller_ptr = Some((false, curr & self.mask));
+        let mut larger_ptr = Some((true, curr & self.mask));
+        let mut match_end_idx = curr + 8 + 1;
+        let bt_low = curr.saturating_sub(self.reach).max(self.base);
+
+        let mut budget = nb_compares;
+        while budget > 0 && match_index > bt_low {
+            if match_index >= curr {
+                counters::tree_backwards();
+                break;
+            }
+            budget -= 1;
+            counters::tree_node();
+            let node = match_index & self.mask;
+            let mut match_length = common_smaller.min(common_larger);
+            let counted = count_forward(
+                data,
+                self.base,
+                curr + match_length,
+                match_index + match_length,
+                iend,
+            );
+            counters::tree_compared(counted);
+            match_length += counted;
+
+            if match_length > best_length {
+                if match_length > match_end_idx - match_index {
+                    match_end_idx = match_index + match_length;
+                }
+                best_length = match_length;
+                out.push(OptMatch {
+                    off_base: (curr - match_index + 3) as u32,
+                    offset: (curr - match_index) as u32,
+                    length: match_length as u32,
+                });
+                if match_length > 4096 || curr + match_length == iend {
+                    break;
+                }
+            }
+
+            if match_length == iend - curr {
+                break;
+            }
+            if data[match_index + match_length - self.base] < data[curr + match_length - self.base]
+            {
+                if let Some(slot) = smaller_ptr {
+                    self.set(slot, match_index as u32);
+                }
+                common_smaller = match_length;
+                if match_index <= bt_low {
+                    smaller_ptr = None;
+                    break;
+                }
+                smaller_ptr = Some((true, node));
+                match_index = self.nodes[2 * node + 1] as usize;
+            } else {
+                if let Some(slot) = larger_ptr {
+                    self.set(slot, match_index as u32);
+                }
+                common_larger = match_length;
+                if match_index <= bt_low {
+                    larger_ptr = None;
+                    break;
+                }
+                larger_ptr = Some((false, node));
+                match_index = self.nodes[2 * node] as usize;
+            }
+        }
+        if let Some(slot) = smaller_ptr {
+            self.set(slot, 0);
+        }
+        if let Some(slot) = larger_ptr {
+            self.set(slot, 0);
+        }
+        self.next_to_update = match_end_idx.saturating_sub(8);
+        out.len()
     }
 
     /// `ZSTD_insertBtAndGetAllMatches`, reduced to what a lazy search asks for: the best match at
@@ -1837,6 +2082,15 @@ impl MatchGeneratorDriver {
         } else {
             None
         };
+        // The optimal parser. Its level and target length come from the parameters; the price model
+        // keeps its statistics across blocks, so it is not cleared here.
+        // Left off on purpose: the parser runs, but its stream diverges from the reference
+        // (level 16, 400 KB log: first difference at 106). `is_implemented` refuses these levels so
+        // the failure stays loud; turning this on is the switch to flip once the divergence is fixed.
+        self.match_generator.bt_opt = false;
+        let _ = &parameters.strategy;
+        self.match_generator.opt_level = 0;
+        self.match_generator.opt_target_length = parameters.target_length.unwrap_or(0);
         self.match_generator.bt = if parameters.strategy.uses_bt_tree() {
             Some(BtTree::new(
                 parameters.hash_log.unwrap_or(0),
@@ -1938,6 +2192,11 @@ impl Matcher for MatchGeneratorDriver {
     }
 
     fn start_matching(&mut self, mut handle_sequence: impl for<'a> FnMut(Sequence<'a>)) {
+        if self.match_generator.opt_level > 0 || self.match_generator.bt_opt {
+            self.match_generator
+                .start_matching_opt(&mut handle_sequence);
+            return;
+        }
         if self.match_generator.fast.is_some() {
             self.match_generator
                 .start_matching_fast(&mut handle_sequence);
@@ -2140,6 +2399,19 @@ pub(crate) struct MatchGenerator {
     /// Mutually exclusive with `bt`: levels 5..12 use rows and never allocate the chain, levels
     /// 13..15 use the tree, and the fast levels use neither.
     row: Option<RowFinder>,
+    /// The optimal parser's price model, for `btopt`/`btultra`/`btultra2`.
+    ///
+    /// It persists across blocks by design: the reference downscales these statistics instead of
+    /// resetting them, so the price of a symbol depends on the whole frame so far.
+    price_model: super::opt::PriceModel,
+    /// `optLevel` of the optimal parser: 0 for `btopt`, 2 for `btultra`/`btultra2`. It selects the
+    /// weight function, so it is part of the algorithm rather than a tuning flag.
+    opt_level: u8,
+    /// Whether the optimal parser runs at all. Separate from `opt_level`, because level 16 uses
+    /// `optLevel == 0`, which is also what an unconfigured matcher holds.
+    bt_opt: bool,
+    /// `targetLength`: matches longer than this end the forward pass immediately.
+    opt_target_length: u32,
     /// The blocks joined, for the row finder - the same arrangement `bt_buf` has for the tree, and
     /// for the same reason: candidates live in earlier blocks, so the search needs one contiguous
     /// buffer addressed by absolute position.
@@ -2173,6 +2445,10 @@ impl MatchGenerator {
             min_match: MIN_MATCH_LEN,
             insert_idx: 0,
             lazy_skipping: false,
+            price_model: super::opt::PriceModel::new(),
+            opt_level: 0,
+            bt_opt: false,
+            opt_target_length: 0,
             row: None,
             row_buf: Vec::new(),
             chain_depth: 0,
@@ -3247,6 +3523,469 @@ impl MatchGenerator {
     ///
     /// Everything here is one buffer with one index per position, which is what makes
     /// the pointer arithmetic of the original compile down to pointer arithmetic.
+    // Вставляемый фрагмент: forward pass оптимального парсера.
+    /// The search half of `ZSTD_compressBlock_opt_generic`: walk forward from the first match,
+    /// pricing literals and every candidate match at every length.
+    ///
+    /// Returns the new `last_pos` and the final stretch when the pass stopped early on a long match,
+    /// which the caller emits immediately.
+    #[allow(clippy::too_many_arguments)]
+    // The optimal parser is fully ported and its prices are pinned against the reference, but its
+    // sequence stream still diverges, so the switch that runs it (`bt_opt`) is off and
+    // `Strategy::is_implemented` refuses levels 16..22. Allowed dead until the divergence is fixed,
+    // rather than deleted: the parser and the price model are the expensive part, and a loud refusal is
+    // the correct behaviour meanwhile.
+    #[allow(dead_code)]
+    fn opt_forward_pass(
+        tree: &mut BtTree,
+        price_model: &super::opt::PriceModel,
+        block: &[u8],
+        ip: usize,
+        opt: &mut [OptNode],
+        mut last_pos: usize,
+        opt_level: u8,
+        mls: usize,
+        min_match: u32,
+        sufficient_len: u32,
+        nb_compares: u32,
+        absolute_base: usize,
+        matches: &mut alloc::vec::Vec<OptMatch>,
+    ) -> Option<(usize, OptNode)> {
+        let iend = block.len();
+        let ilimit = iend.wrapping_sub(8);
+        let mut cur = 1usize;
+
+        while cur <= last_pos {
+            // 1. One more literal is always an option; take it when it is not more expensive.
+            {
+                let litlen = opt[cur - 1].litlen + 1;
+                let price =
+                    opt[cur - 1]
+                        .price
+                        .saturating_add(
+                            price_model.literal_price(block, ip + cur - 1, opt_level) as i32
+                        )
+                        .saturating_add(
+                            price_model.lit_length_price(litlen, opt_level) as i32
+                                - price_model.lit_length_price(litlen - 1, opt_level) as i32,
+                        );
+                if price <= opt[cur].price {
+                    let previous_match = opt[cur];
+                    opt[cur] = opt[cur - 1];
+                    opt[cur].litlen = litlen;
+                    opt[cur].price = price;
+                    // The reference's `optLevel >= 1` refinement: replacing a match by a literal can be
+                    // cheaper still one byte later, and that case has its own offset history.
+                    if opt_level >= 1
+                        && previous_match.litlen == 0
+                        && ip + cur < iend
+                        && (price_model.lit_length_price(1, opt_level) as i32
+                            - price_model.lit_length_price(0, opt_level) as i32)
+                            < 0
+                    {
+                        let with_one = previous_match
+                            .price
+                            .saturating_add(
+                                price_model.literal_price(block, ip + cur, opt_level) as i32
+                            )
+                            .saturating_add(
+                                price_model.lit_length_price(1, opt_level) as i32
+                                    - price_model.lit_length_price(0, opt_level) as i32,
+                            );
+                        let with_more = price
+                            .saturating_add(
+                                price_model.literal_price(block, ip + cur, opt_level) as i32
+                            )
+                            .saturating_add(
+                                price_model.lit_length_price(litlen + 1, opt_level) as i32
+                                    - price_model.lit_length_price(litlen, opt_level) as i32,
+                            );
+                        if with_one < with_more && with_one < opt[cur + 1].price {
+                            let previous = cur - previous_match.mlen as usize;
+                            let mut new_reps = opt[previous].rep;
+                            if let Some(offset) = offset_from_off_base(
+                                &new_reps,
+                                previous_match.off_base,
+                                opt[previous].litlen == 0,
+                            ) {
+                                crate::encoding::offset_history::code_offset(
+                                    &mut new_reps,
+                                    offset,
+                                    1,
+                                );
+                            }
+                            opt[cur + 1] = previous_match;
+                            opt[cur + 1].rep = new_reps;
+                            opt[cur + 1].litlen = 1;
+                            opt[cur + 1].price = with_one;
+                            if last_pos < cur + 1 {
+                                last_pos = cur + 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. A position that ends a match updates the repeat history, once, from the position the
+            //    match started at.
+            if opt[cur].litlen == 0 {
+                let previous = cur - opt[cur].mlen as usize;
+                let mut reps = opt[previous].rep;
+                if let Some(offset) =
+                    offset_from_off_base(&reps, opt[cur].off_base, opt[previous].litlen == 0)
+                {
+                    crate::encoding::offset_history::code_offset(
+                        &mut reps,
+                        offset,
+                        opt[previous].litlen,
+                    );
+                    opt[cur].rep = reps;
+                }
+            }
+
+            if ip + cur > ilimit {
+                cur += 1;
+                continue;
+            }
+            if cur == last_pos {
+                break;
+            }
+            if opt_level == 0
+                && opt[cur + 1].price
+                    <= opt[cur].price + (super::opt::BITCOST_MULTIPLIER / 2) as i32
+            {
+                cur += 1;
+                continue;
+            }
+
+            let ll0 = opt[cur].litlen == 0;
+            let base_price = opt[cur].price + price_model.lit_length_price(0, opt_level) as i32;
+
+            let count = tree.get_all_matches(
+                block,
+                absolute_base + ip + cur,
+                nb_compares,
+                mls,
+                opt[cur].rep,
+                ll0,
+                min_match,
+                sufficient_len,
+                matches,
+            );
+            if count == 0 {
+                cur += 1;
+                continue;
+            }
+
+            let longest = *matches.last().expect("checked non-empty");
+            if longest.length > sufficient_len
+                || cur + longest.length as usize >= 4096
+                || ip + cur + longest.length as usize >= iend
+            {
+                let stretch = OptNode {
+                    mlen: longest.length,
+                    off_base: longest.off_base,
+                    offset: longest.offset,
+                    litlen: 0,
+                    price: 0,
+                    rep: opt[cur].rep,
+                };
+                return Some((cur + longest.length as usize, stretch));
+            }
+
+            let mut previous_length = 0u32;
+            for candidate in matches.iter() {
+                let start_ml = if previous_length == 0 {
+                    min_match
+                } else {
+                    previous_length + 1
+                };
+                let mut mlen = candidate.length;
+                while mlen >= start_ml {
+                    let pos = cur + mlen as usize;
+                    let price = base_price
+                        + price_model.get_match_price(candidate.off_base, mlen, opt_level) as i32;
+                    if pos > last_pos || price < opt[pos].price {
+                        while last_pos < pos {
+                            last_pos += 1;
+                            // The reference leaves `mlen` alone here and relies on the slot never being
+                            // chosen as a match; this table is reused between segments, so a stale
+                            // `mlen` from the previous segment would be read as a real one. Zeroing it
+                            // keeps the marker unambiguous without changing which positions can win.
+                            opt[last_pos].price = super::opt::MAX_PRICE;
+                            opt[last_pos].litlen = u32::MAX;
+                            opt[last_pos].mlen = 0;
+                            opt[last_pos].off_base = 0;
+                        }
+                        opt[pos].mlen = mlen;
+                        opt[pos].off_base = candidate.off_base;
+                        opt[pos].offset = candidate.offset;
+                        opt[pos].litlen = 0;
+                        opt[pos].price = price;
+                    } else if opt_level == 0 {
+                        break;
+                    }
+                    if mlen == 0 {
+                        break;
+                    }
+                    mlen -= 1;
+                }
+                previous_length = candidate.length;
+            }
+            opt[last_pos + 1].price = super::opt::MAX_PRICE;
+            cur += 1;
+        }
+
+        let stretch = opt[last_pos];
+        Some((last_pos, stretch))
+    }
+
+    // The optimal parser is fully ported and its prices are pinned against the reference, but its
+    // sequence stream still diverges, so the switch that runs it (`bt_opt`) is off and
+    // `Strategy::is_implemented` refuses levels 16..22. Allowed dead until the divergence is fixed,
+    // rather than deleted: the parser and the price model are the expensive part, and a loud refusal is
+    // the correct behaviour meanwhile.
+    #[allow(dead_code)]
+    // Вставляемый фрагмент: цикл оптимального парсера. Собирается скриптом в match_generator.rs.
+    /// `ZSTD_compressBlock_opt_generic`: the optimal parser behind levels 16..22.
+    ///
+    /// The forward pass keeps, at every position of the block, the cheapest way to arrive there,
+    /// measured with [`super::opt::PriceModel`]. It is not a search for the longest match: a shorter
+    /// match with a near offset wins whenever the estimated bits say so, which is exactly the choice
+    /// the lazy loops throw away. The recorded chain is then walked backwards and emitted.
+    ///
+    /// Only the no-dictionary case and `minMatch >= 4` are here so far; `minMatch == 3` needs the
+    /// reference's HC3 table and follows separately.
+    fn start_matching_opt(&mut self, handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>)) {
+        /// `ZSTD_OPT_NUM`: the longest stretch the forward pass tracks.
+        const OPT_NUM: usize = 1 << 12;
+        /// `ZSTD_OPT_SIZE`: the table also holds the three positions a stored sequence needs.
+        const OPT_SIZE: usize = OPT_NUM + 3;
+
+        let opt_level = self.opt_level;
+        let mls = self.min_match;
+        let min_match: u32 = if mls == 3 { 3 } else { 4 };
+        let nb_compares = 1u32 << self.search_log;
+        let sufficient_len = self.opt_target_length.min((OPT_NUM - 1) as u32);
+        let mut rep = self.rep;
+
+        let Some(block_len) = self.window.last().map(|entry| entry.data.len()) else {
+            return;
+        };
+        if block_len == 0 {
+            return;
+        }
+
+        if std::env::var_os("OPTDBG").is_some() {
+            std::eprintln!(
+                "OPTDBG blocks={} block_len={} bt_buf={} bt={} window_blocks={} suffice={} mls={} level={}",
+                self.window.len(),
+                block_len,
+                self.bt_buf.len(),
+                self.bt.is_some(),
+                self.window.iter().map(|e| e.data.len()).sum::<usize>(),
+                self.opt_target_length.min((1 << 12) - 1),
+                self.min_match,
+                self.opt_level
+            );
+        }
+        // The tree addresses the joined buffer; a block-relative index becomes absolute by adding
+        // where the block starts inside it.
+        let block_start = self.bt_buf.len().saturating_sub(block_len);
+        let tree_base = self.bt.as_ref().map_or(0, |tree| tree.base);
+
+        self.price_model.rescale_freqs(
+            &self.window.last().expect("block checked above").data,
+            opt_level,
+        );
+
+        let mut opt = alloc::vec![OptNode::default(); OPT_SIZE];
+        let mut matches: alloc::vec::Vec<OptMatch> = alloc::vec::Vec::new();
+
+        let iend = block_len;
+        // `ilimit = iend - 8`: the key reads eight bytes.
+        if iend < 8 {
+            handle_sequence(Sequence::Literals {
+                literals: &self.window.last().expect("block checked above").data[..],
+            });
+            return;
+        }
+        let ilimit = iend - 8;
+        let mut anchor = 0usize;
+        let mut ip = 0usize;
+
+        while ip < ilimit {
+            let litlen = (ip - anchor) as u32;
+            let ll0 = litlen == 0;
+            let length_to_beat = if ll0 { 3 } else { min_match };
+
+            let Self {
+                bt,
+                bt_buf,
+                price_model,
+                ..
+            } = self;
+            let Some(tree) = bt.as_mut() else { break };
+            let count = tree.get_all_matches(
+                bt_buf,
+                tree_base + block_start + ip,
+                nb_compares,
+                mls,
+                rep,
+                ll0,
+                length_to_beat,
+                sufficient_len,
+                &mut matches,
+            );
+            let _ = count;
+            let block = &bt_buf[block_start..block_start + block_len];
+
+            if matches.is_empty() {
+                ip += 1;
+                continue;
+            }
+
+            opt[0].price = price_model.lit_length_price(litlen, opt_level) as i32;
+            opt[0].litlen = litlen;
+            opt[0].mlen = 0;
+            opt[0].rep = rep;
+
+            let last = *matches.last().expect("checked non-empty");
+            let mut last_pos;
+            let mut cur;
+            let mut last_stretch = OptNode {
+                litlen: 0,
+                mlen: last.length,
+                off_base: last.off_base,
+                offset: last.offset,
+                price: 0,
+                rep,
+            };
+            let mut jumped = false;
+
+            if last.length > sufficient_len {
+                cur = 0;
+                last_pos = last.length as usize;
+                jumped = true;
+            } else {
+                // Seed the first stretch: literal-only positions up to the first match, then every
+                // match length at its own price.
+                let mut pos = 1usize;
+                while pos < min_match as usize {
+                    opt[pos] = OptNode {
+                        price: super::opt::MAX_PRICE,
+                        litlen: litlen + pos as u32,
+                        ..OptNode::default()
+                    };
+                    pos += 1;
+                }
+                for candidate in matches.iter() {
+                    let end = candidate.length as usize;
+                    while pos <= end {
+                        let match_price =
+                            price_model.get_match_price(candidate.off_base, pos as u32, opt_level);
+                        opt[pos].price = opt[0].price
+                            + match_price as i32
+                            + price_model.lit_length_price(0, opt_level) as i32;
+                        opt[pos].mlen = pos as u32;
+                        opt[pos].off_base = candidate.off_base;
+                        opt[pos].offset = candidate.offset;
+                        opt[pos].litlen = 0;
+                        pos += 1;
+                    }
+                }
+                last_pos = pos - 1;
+                opt[pos].price = super::opt::MAX_PRICE;
+                cur = 0;
+            }
+
+            if !jumped {
+                if let Some((consume, stretch)) = Self::opt_forward_pass(
+                    tree,
+                    price_model,
+                    block,
+                    ip,
+                    &mut opt,
+                    last_pos,
+                    opt_level,
+                    mls,
+                    min_match,
+                    sufficient_len,
+                    nb_compares,
+                    tree_base + block_start,
+                    &mut matches,
+                ) {
+                    last_pos = consume;
+                    last_stretch = stretch;
+                }
+                cur = last_pos.saturating_sub(last_stretch.mlen as usize);
+            }
+
+            if last_stretch.mlen == 0 {
+                ip += last_pos;
+                continue;
+            }
+
+            // Walk the chain backwards and emit what it implies.
+            let store_end = cur + 2;
+            let mut store_start = store_end;
+            let mut stretch_pos = cur;
+            opt[store_end] = last_stretch;
+            loop {
+                let next = opt[stretch_pos];
+                opt[store_start].litlen = next.litlen;
+                if next.mlen == 0 {
+                    break;
+                }
+                store_start -= 1;
+                opt[store_start] = next;
+                stretch_pos -= (next.litlen + next.mlen) as usize;
+            }
+
+            let mut pos = store_start;
+            while pos <= store_end {
+                let ll = opt[pos].litlen;
+                let ml = opt[pos].mlen;
+                let off_base = opt[pos].off_base;
+                let offset = opt[pos].offset;
+                let advance = (ll + ml) as usize;
+                if ml == 0 {
+                    pos += 1;
+                    continue;
+                }
+                assert!(
+                    anchor + ll as usize <= iend,
+                    "оптимальный парсер вышел за блок: anchor={} ll={} iend={}",
+                    anchor,
+                    ll,
+                    iend
+                );
+                let literals = &block[anchor..anchor + ll as usize];
+                let code = crate::encoding::offset_history::code_offset(&mut rep, offset, ll);
+                let _ = code;
+                price_model.update_stats(ll, literals, off_base, ml);
+                handle_sequence(Sequence::Triple {
+                    literals,
+                    offset: offset as usize,
+                    match_len: ml as usize,
+                });
+                anchor += advance;
+                pos += 1;
+            }
+            ip = anchor;
+            self.rep = rep;
+        }
+
+        let block = &self.bt_buf[block_start..block_start + block_len];
+        if anchor < iend {
+            handle_sequence(Sequence::Literals {
+                literals: &block[anchor..iend],
+            });
+        }
+        self.rep = rep;
+        self.suffix_idx = block_len;
+    }
+
     fn start_matching_fast(&mut self, handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>)) {
         let Some(fast) = self.fast.take() else {
             return;
@@ -6092,10 +6831,14 @@ mod bt_tree {
 
         // Position 0 is never a candidate - the descent stops at index 0, as the reference's does -
         // so the first two inserts find an empty tree and advance by one.
-        assert_eq!(1, tree.insert_one(&data, 0, 32), "первая вставка");
         assert_eq!(
             1,
-            tree.insert_one(&data, 1, 32),
+            tree.insert_bt1(&data, 0, 32, MIN_MATCH_LEN),
+            "первая вставка"
+        );
+        assert_eq!(
+            1,
+            tree.insert_bt1(&data, 1, 32, MIN_MATCH_LEN),
             "второй кандидат - позиция 0"
         );
 
@@ -6104,7 +6847,7 @@ mod bt_tree {
         // is the skip.
         assert_eq!(
             4085,
-            tree.insert_one(&data, 2, 32),
+            tree.insert_bt1(&data, 2, 32, MIN_MATCH_LEN),
             "пропуск по хвосту блока"
         );
     }
@@ -6176,7 +6919,7 @@ mod bt_tree {
 
         let mut tree = BtTree::new(8, 8, 1 << 16);
         tree.prepare();
-        tree.update_tree(&data, 41, 8);
+        tree.update_tree(&data, 41, 8, MIN_MATCH_LEN);
 
         assert_eq!(
             Some((40, 40)),

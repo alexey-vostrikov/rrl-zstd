@@ -101,6 +101,11 @@ impl Strategy {
     /// parameters translate exactly and the matcher refuses loudly - see
     /// [`super::match_generator`]'s panic message.
     pub const fn is_implemented(self) -> bool {
+        // All three optimal parsers are refused: the parser is ported and prices match the
+        // reference exactly, but its sequence stream still diverges (level 16 on the 400 KB log:
+        // first difference at byte 106, and 3 242 sequences produced that the reference does not).
+        // Running it would replace a loud refusal with a quietly different frame, so the switch
+        // stays off until that is fixed - see `start_matching_opt` for where it is measured.
         !matches!(
             self,
             Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2
@@ -134,7 +139,7 @@ impl Strategy {
     /// The one question the matcher asks to pick its search; the loop above it is shared, so
     /// everything else about `BtLazy2` reads as `lazy2`.
     pub const fn uses_bt_tree(self) -> bool {
-        matches!(self, Strategy::BtLazy2)
+        matches!(self, Strategy::BtLazy2 | Strategy::BtOpt)
     }
 
     /// Whether this strategy uses the row-based match finder.

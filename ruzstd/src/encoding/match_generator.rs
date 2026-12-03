@@ -586,7 +586,11 @@ fn salted_hash(buf: &[u8], at: usize, mls: usize, hlog: u32, salt: u64) -> usize
     if mls <= 4 {
         let value = read32(buf, at) as u64;
         let mixed = (value.wrapping_mul(2_654_435_761) ^ (salt as u32 as u64)) as u32;
-        return (mixed >> (32 - hlog)) as usize;
+        // `ZSTD_hash4` shifts a `U32`, so the reference requires `h <= 32` here; a wider request is
+        // out of its contract rather than a case with an answer. Clamped instead of panicking so a
+        // parameter search that wanders into it still gets a total function.
+        let shift = 32u32.saturating_sub(hlog.min(32));
+        return (mixed >> shift) as usize;
     }
     let mut word = [0u8; 8];
     let take = FAST_HASH_READ.min(buf.len() - at);
@@ -640,6 +644,11 @@ const ROW_MATCH_START_POSITIONS: usize = 96;
 #[allow(dead_code)]
 const ROW_MATCH_END_POSITIONS: usize = 32;
 
+/// `ZSTD_ROW_HASH_CACHE_SIZE`: how many upcoming positions' hashes the row finder keeps prefetched.
+///
+/// It also shortens the search loop, which is why it is not merely a speed detail here.
+const ROW_HASH_CACHE_SIZE: usize = 8;
+
 // Staged port: the structure and its hashes are complete and tested, the search path does not call
 // them yet - that is the next change, which routes `greedy`, `lazy` and `lazy2` (levels 5..12) here
 // and stops `store_match` from filling the suffix store for them. Allowed dead until then rather
@@ -684,7 +693,10 @@ struct RowFinder {
 #[allow(dead_code)]
 impl RowFinder {
     fn new(hash_log: u32, search_log: u32, mls: usize, window: usize) -> Self {
-        let row_log = search_log.clamp(4, 6);
+        // `rowHashLog = hashLog - rowLog` has to stay non-negative. The levels the reference gives
+        // the row finder to run at `hashLog >= 16`, so this only bites a parameter search that
+        // invents a smaller table; clamped there rather than panicking.
+        let row_log = search_log.clamp(4, 6).min(hash_log);
         Self {
             hash_log,
             row_log,
@@ -1798,6 +1810,29 @@ impl MatchGeneratorDriver {
         // A new frame starts a new window: the tree's positions refer to `bt_buf`, and keeping
         // either across a `reset_with` would point at bytes from the previous frame.
         self.match_generator.bt_buf.clear();
+        self.match_generator.row_buf.clear();
+        // The row finder for the strategies the reference gives it to: greedy, lazy, lazy2 with a
+        // window wider than 14 bits, which is every input this project measures. `chain_depth` is
+        // left alone - it still records the walk the reference derives from `searchLog`, and
+        // `register_upto` is what decides not to fill the suffix store for these levels.
+        // The named levels (`Fastest`/`Default`/`Better`/`Best`) carry no `hashLog`: they are this
+        // crate's own transcription, and the row finder has no default for it - a zero there
+        // collapses `rowHashLog = hashLog - rowLog` to nothing and every key lands in one slot,
+        // which is not a slow configuration but a wrong one (level `Default` produced 1965 bytes
+        // where the chain path gives 824). Requiring it explicitly keeps that failure loud instead
+        // of silent; those levels stay on the chain path until they name a table.
+        self.match_generator.row = if parameters.strategy.uses_row_finder() {
+            parameters.hash_log.map(|hash_log| {
+                RowFinder::new(
+                    hash_log,
+                    parameters.search_log.unwrap_or(0),
+                    parameters.min_match,
+                    window,
+                )
+            })
+        } else {
+            None
+        };
         self.match_generator.bt = if parameters.strategy.uses_bt_tree() {
             Some(BtTree::new(
                 parameters.hash_log.unwrap_or(0),
@@ -2096,6 +2131,15 @@ pub(crate) struct MatchGenerator {
     /// `Lazy { depth: 2 }` and differs only in where a candidate comes from, so the state lives
     /// beside the suffix store rather than inside a second loop.
     bt: Option<BtTree>,
+    /// The row-based finder, for the levels the reference gives it to.
+    ///
+    /// Mutually exclusive with `bt`: levels 5..12 use rows and never allocate the chain, levels
+    /// 13..15 use the tree, and the fast levels use neither.
+    row: Option<RowFinder>,
+    /// The blocks joined, for the row finder - the same arrangement `bt_buf` has for the tree, and
+    /// for the same reason: candidates live in earlier blocks, so the search needs one contiguous
+    /// buffer addressed by absolute position.
+    row_buf: Vec<u8>,
     /// The window's bytes, contiguous, for the tree to address.
     ///
     /// [`Self::window`] keeps the blocks apart, and the tree needs them joined: a descent compares
@@ -2125,6 +2169,8 @@ impl MatchGenerator {
             min_match: MIN_MATCH_LEN,
             insert_idx: 0,
             lazy_skipping: false,
+            row: None,
+            row_buf: Vec::new(),
             chain_depth: 0,
             rep: crate::encoding::offset_history::INITIAL_REP_OFFSETS,
             fast: None,
@@ -2220,7 +2266,17 @@ impl MatchGenerator {
             // `ilimit = iend - 8`, so the last position it searches leaves exactly eight bytes - the
             // comparison is against the bound, not against the level's key length.
             let data_slice = &data_slice[self.suffix_idx..];
-            if data_slice.len() <= SEARCH_TAIL.max(self.min_match) {
+            // The row path stops eight bytes earlier: `ilimit = iend - 8 - ZSTD_ROW_HASH_CACHE_SIZE`
+            // in `ZSTD_compressBlock_lazy_generic`, because it keeps a prefetched cache of the next
+            // eight positions' hashes. Searching into that span finds matches the reference does not
+            // look for - on the 400 KB log it was the single remaining difference at level 8: a
+            // 15-byte match at 399 985 where the reference emits 15 tail literals.
+            let tail = if self.row.is_some() {
+                SEARCH_TAIL + ROW_HASH_CACHE_SIZE
+            } else {
+                SEARCH_TAIL
+            };
+            if data_slice.len() <= tail.max(self.min_match) {
                 let last_idx_in_sequence = self.last_idx_in_sequence;
                 self.last_idx_in_sequence = last_entry.data.len();
                 self.suffix_idx = last_entry.data.len();
@@ -2261,8 +2317,13 @@ impl MatchGenerator {
             let candidate = if self.greedy {
                 // Greedy runs the reference's depth-0 pre-test separately above
                 // (`GREEDY_REP_AHEAD`), so its table candidate starts at the cursor.
-                self.hash_candidate_at::<SIMPLE>(self.suffix_idx)
-                    .map(|(offset, len)| (self.suffix_idx, offset, len, true))
+                if self.row.is_some() {
+                    self.row_candidate_at(self.suffix_idx)
+                        .map(|(offset, len)| (self.suffix_idx, offset, len, true))
+                } else {
+                    self.hash_candidate_at::<SIMPLE>(self.suffix_idx)
+                        .map(|(offset, len)| (self.suffix_idx, offset, len, true))
+                }
             } else {
                 self.candidate_at::<SIMPLE>(self.suffix_idx, literals_len)
             };
@@ -2491,6 +2552,16 @@ impl MatchGenerator {
             return;
         }
         loop {
+            // `while (ip <= ilimit)` in the reference's rep chase, with the same shortened `ilimit`
+            // the row path uses - so a repeat is not chased into the last sixteen bytes.
+            let remaining = self
+                .window
+                .last()
+                .map_or(0, |entry| entry.data.len())
+                .saturating_sub(self.suffix_idx);
+            if remaining <= self.search_tail() {
+                break;
+            }
             let offset_2 = self.rep[1] as usize;
             let Some(len) = self.rep_match_at(offset_2) else {
                 break;
@@ -2547,6 +2618,8 @@ impl MatchGenerator {
         let repeat_candidate = self.first_repeat_candidate_at(pos + 1, literals_len + 1);
         let hashed_candidate = if self.bt.is_some() {
             self.bt_candidate_at(pos)
+        } else if self.row.is_some() {
+            self.row_candidate_at(pos)
         } else {
             self.hash_candidate_at::<SIMPLE>(pos)
         };
@@ -2585,6 +2658,38 @@ impl MatchGenerator {
     ///
     /// The tree lives in the current block's index space, so it is asked for the last window
     /// entry only; the repeat offsets above still reach older entries, as they do for `lazy2`.
+    /// One search through the row finder.
+    ///
+    /// The row finder inserts as it walks - `ZSTD_row_update_internal` at the top of every search
+    /// and the current position on the way out - so this is the whole insertion path for the
+    /// levels that use it, and `store_match` must not also register suffixes for them.
+    fn row_candidate_at(&mut self, pos: usize) -> Option<(usize, usize)> {
+        let Self {
+            row,
+            row_buf: buf,
+            window,
+            suffix_idx,
+            min_match,
+            search_log,
+            lazy_skipping,
+            ..
+        } = self;
+        let buf_len = buf.len();
+        let finder = row.as_mut()?;
+        // The finder addresses absolute positions into the joined blocks; `pos` is an index into
+        // the current one, so the absolute position is the joined length minus what is left.
+        let block_len = window.last()?.data.len();
+        // `base` is how much has been trimmed off the front; the buffer index alone is not the
+        // absolute position once trimming starts, and slots store absolute positions. Without it
+        // the first window's worth of a large input stayed exact and everything after it silently
+        // searched the wrong places - 8.6 MB at level 9 came out at 621 954 bytes against 488 591.
+        let absolute = finder.base + (buf_len - block_len) + pos;
+        let found = finder.search(buf, absolute, 1u32 << *search_log, *lazy_skipping);
+        counters::trace(*suffix_idx, &alloc::format!("row {:?}", found));
+        let _ = min_match;
+        found
+    }
+
     fn bt_candidate_at(&mut self, pos: usize) -> Option<(usize, usize)> {
         let nb_compares = 1u32 << self.search_log;
         let Self {
@@ -2606,9 +2711,23 @@ impl MatchGenerator {
     /// The search this level runs at an arbitrary position of the lookahead.
     ///
     /// `lazy2` asks the bucket chain, `btlazy2` the tree; everything around the call is shared.
+    /// How many bytes at the end of a block are left to literals.
+    ///
+    /// Eight for the table paths, sixteen for the row path: the reference keeps a prefetched hash
+    /// cache of the next eight positions, so its `ilimit` is `iend - 8 - ZSTD_ROW_HASH_CACHE_SIZE`.
+    fn search_tail(&self) -> usize {
+        if self.row.is_some() {
+            SEARCH_TAIL + ROW_HASH_CACHE_SIZE
+        } else {
+            SEARCH_TAIL
+        }
+    }
+
     fn hashed_candidate_at(&mut self, pos: usize) -> Option<(usize, usize)> {
         if self.bt.is_some() {
             self.bt_candidate_at(pos)
+        } else if self.row.is_some() {
+            self.row_candidate_at(pos)
         } else {
             self.hash_candidate_at::<false>(pos)
         }
@@ -3668,6 +3787,12 @@ impl MatchGenerator {
         if start >= end {
             return;
         }
+        // The row finder inserts as it searches - that is its lifecycle in the reference - so the
+        // suffix store must not also be filled for it, or every position is written twice.
+        if self.row.is_some() {
+            self.insert_idx = end;
+            return;
+        }
         let WindowEntry { data, suffixes, .. } = self.window.last_mut().unwrap();
         // The bound is the block, not `end`: a key needs `MIN_MATCH_LEN` bytes to be read, and the
         // reference asserts that of `target` alone - every index below it is inserted regardless.
@@ -3775,6 +3900,19 @@ impl MatchGenerator {
         // the blocks joined. Levels 13..=15 have a window of many blocks, and a tree rebuilt per
         // block searched only inside the block it was standing in - twice the frame size on
         // `log.txt` (ZSTD-1.26.11).
+        if let Some(finder) = self.row.as_mut() {
+            if finder.slots.is_empty() {
+                finder.prepare();
+            }
+            self.row_buf.extend_from_slice(&data);
+            let limit = 2 * self.max_window_size;
+            if self.row_buf.len() > limit {
+                let excess = self.row_buf.len() - self.max_window_size;
+                self.row_buf.drain(..excess);
+                let finder = self.row.as_mut().unwrap();
+                finder.trim_front(excess);
+            }
+        }
         if let Some(tree) = self.bt.as_mut() {
             self.bt_buf.extend_from_slice(&data);
             // Trimmed lazily - two windows of slack, then cut back to one. The slack is two

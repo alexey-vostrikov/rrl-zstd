@@ -137,6 +137,18 @@ impl Strategy {
         matches!(self, Strategy::BtLazy2)
     }
 
+    /// Whether this strategy uses the row-based match finder.
+    ///
+    /// In 1.6.0 `ZSTD_rowMatchFinderSupported` covers greedy, lazy and lazy2 (levels 5..12) above
+    /// `windowLog == 14`. Only `lazy2` is routed here so far, because only there is the sequence
+    /// stream verified identical to the reference: levels 7..12 match exactly on 400 KB, while
+    /// greedy and lazy still differ, so pointing them at the finder would trade a working path for
+    /// an unverified one. The remaining difference is in the loop those two share with `lazy2`, not
+    /// in the finder, and it is tracked separately.
+    pub const fn uses_row_finder(self) -> bool {
+        matches!(self, Strategy::Lazy { depth: 2 })
+    }
+
     /// Whether this strategy is the reference's greedy loop.
     ///
     /// Kept as its own question rather than derived from `lazy_depth() == 0`: the fast strategy

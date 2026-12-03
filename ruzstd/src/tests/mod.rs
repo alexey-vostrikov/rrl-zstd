@@ -3139,7 +3139,7 @@ fn a_fixed_input_compresses_to_fixed_sizes() {
     // strategy on the same bytes is 912, so the crate still trails it here by 13 bytes - a
     // difference this change neither caused nor closed.
     let cases = [
-        ("fastest", CompressionLevel::Fastest, 925usize),
+        ("fastest", CompressionLevel::Fastest, 923usize),
         ("default", CompressionLevel::Default, 823),
         ("better", CompressionLevel::Better, 776),
         ("best", CompressionLevel::Best, 776),

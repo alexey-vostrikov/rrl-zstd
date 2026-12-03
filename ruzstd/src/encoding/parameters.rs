@@ -133,6 +133,30 @@ impl Strategy {
         }
     }
 
+    /// The reference's `ZSTD_strategy` number: `fast` 1 through `btultra2` 9, zero for "none".
+    ///
+    /// Needed wherever the reference indexes on the number rather than on behaviour:
+    /// `splitLevels[]` in `ZSTD_optimalBlockSize`, `ZSTD_minLiteralsToCompress`, and the
+    /// `strategy < ZSTD_lazy` test that turns on `HUF_flags_preferRepeat`. This crate's enum has
+    /// its own order because `Lazy { depth }` covers two of the reference's values, so the
+    /// translation has to be explicit - comparing our discriminants would put `Greedy` above
+    /// `Lazy` and silently give greedy the lazy levels' literals threshold.
+    pub const fn reference_index(self) -> u32 {
+        match self {
+            Strategy::None => 0,
+            Strategy::Fast => 1,
+            Strategy::DFast => 2,
+            // `greedy`: the same loop as `lazy` with no lookahead.
+            Strategy::Greedy | Strategy::Lazy { depth: 0 } => 3,
+            Strategy::Lazy { depth: 1 } => 4,
+            Strategy::Lazy { .. } => 5,
+            Strategy::BtLazy2 => 6,
+            Strategy::BtOpt => 7,
+            Strategy::BtUltra => 8,
+            Strategy::BtUltra2 => 9,
+        }
+    }
+
     /// Whether this strategy searches a binary tree rather than a bucket chain.
     ///
     /// The one question the matcher asks to pick its search; the loop above it is shared, so

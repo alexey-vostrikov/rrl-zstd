@@ -458,7 +458,13 @@ impl HuffmanTable {
         let max_symbol_value = counts.len() - 1;
         sort_symbols(&mut nodes, counts);
         let non_null_rank = build_tree(&mut nodes, max_symbol_value as u32);
-        let max_nb_bits = set_max_height(&mut nodes, non_null_rank, 11);
+        // `HUF_optimalTableLog` decides how many bits the tree may use; the cap is what the
+        // description is measured in, so a fixed 11 describes more weights than a short run can pay
+        // for.
+        let total: usize = counts.iter().sum();
+        let max_symbol_value = counts.len() - 1;
+        let depth = huf_optimal_table_log(total, max_symbol_value);
+        let max_nb_bits = set_max_height(&mut nodes, non_null_rank, depth);
 
         // Canonical code lengths per symbol, then translate to the weight space
         // `build_from_weights` consumes (weight = max_nb_bits - nb_bits + 1).
@@ -558,6 +564,89 @@ impl HuffmanTable {
             index < self.codes.len() && self.codes[index].1 > 0
         })
     }
+
+    /// Bytes this table's description takes, or `None` when the weights have no legal description.
+    ///
+    /// `HUF_compress_internal` counts the description against the payload when it decides whether
+    /// to reuse the previous block's table, so the price has to be measurable before anything is
+    /// written. Measured by writing it to a scratch writer, which is what the reference does with
+    /// `HUF_writeCTable_wksp`.
+    pub fn description_len(&self) -> Option<usize> {
+        let mut writer = BitWriter::new();
+        {
+            let mut encoder = HuffmanEncoder::new(self, &mut writer);
+            if !encoder.write_table() {
+                return None;
+            }
+        }
+        Some(writer.index().div_ceil(8))
+    }
+
+    /// `HUF_estimateCompressedSize`: the payload bytes this table would produce for `counts`.
+    ///
+    /// The reference compares this against the same figure for a freshly built table plus that
+    /// table's description; the difference is whether the block is written treeless.
+    pub fn estimated_compressed_size(&self, counts: &[u32; 256]) -> usize {
+        let mut bits: u64 = 0;
+        for (symbol, &count) in counts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let width = self.codes.get(symbol).map_or(0, |&(_, width)| width);
+            bits += u64::from(count) * u64::from(width);
+        }
+        (bits >> 3) as usize
+    }
+}
+
+/// The reference's `HUF_optimalTableLog` on the cheap path.
+///
+/// `ZSTD_compressLiterals` asks for `HUF_flags_optimalDepth` only from `btultra` up
+/// (`HUF_OPTIMAL_DEPTH_THRESHOLD`), which probes every depth and keeps the cheapest. Every level
+/// below it - which is every level this crate encodes today - takes
+/// `FSE_optimalTableLog_internal(maxTableLog, srcSize, maxSymbolValue, minus = 1)`: the depth is
+/// capped by the source size, floored by what the alphabet needs, and clamped to `5..=12`.
+///
+/// Why this matters: the depth is what the table description is measured in. A fixed 11 on a
+/// 627-byte literal run describes more weights than the run can repay, and the literals come out
+/// larger than the reference's - measured as 488 against 484 on the third block of a 400 KB log at
+/// level 5, and as a different table altogether on blocks 4 and 6.
+fn huf_optimal_table_log(src_size: usize, max_symbol_value: usize) -> u32 {
+    // `HUF_TABLELOG_DEFAULT`, not `HUF_TABLELOG_MAX` (12): 12 is the absolute maximum the reference
+    // allows at runtime, while 11 is the depth everything here is sized for. Asking for 12 produced
+    // a weight table that `build_from_weights` cannot represent, which showed up as a panic inside
+    // the round-trip tests rather than as a wrong answer.
+    const MAX_TABLE_LOG: u32 = 11;
+    const MIN_TABLE_LOG: u32 = 5;
+    // One byte is RLE and never reaches here through the encoder, but `build_from_data` is public
+    // and a test can hand it a degenerate histogram; answer the floor rather than underflowing.
+    if src_size <= 1 || max_symbol_value == 0 {
+        return MIN_TABLE_LOG;
+    }
+    // `ZSTD_highbit32` is the *index* of the top set bit, while `highest_bit_set` here counts bits,
+    // so it is one larger. Getting that off by one asked for a depth one too deep, which is more
+    // weights to describe than the reference writes.
+    let highbit32 = |value: usize| highest_bit_set(value) as u32 - 1;
+    // `maxBitsSrc = ZSTD_highbit32(srcSize - 1) - minus`, with `minus` = 1. The reference does this
+    // in `U32`, so a one-bit source wraps to `0xFFFFFFFF` and the cap simply never applies; writing
+    // it as a plain subtraction here panics on exactly that case ("subtract with overflow" on a
+    // three-byte run). Say "no cap" instead of wrapping, because the floor below still decides.
+    let max_bits_src = match highbit32(src_size - 1) {
+        0 => u32::MAX,
+        bits => bits - 1,
+    };
+    let mut table_log = MAX_TABLE_LOG;
+    // `FSE_minTableLog`: enough bits for the source and enough to describe the alphabet.
+    let min_bits_src = highbit32(src_size) + 1;
+    let min_bits_symbols = highbit32(max_symbol_value) + 2;
+    let min_bits = core::cmp::min(min_bits_src, min_bits_symbols);
+    if max_bits_src < table_log {
+        table_log = max_bits_src;
+    }
+    if min_bits > table_log {
+        table_log = min_bits;
+    }
+    table_log.clamp(MIN_TABLE_LOG, MAX_TABLE_LOG)
 }
 
 /// Assert that the provided value is greater than zero, and returns index of the first set bit

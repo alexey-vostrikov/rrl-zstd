@@ -98,9 +98,12 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
     // still rolls back to raw literals when the table does not pay for itself. Skipping the
     // attempt below that bound is not the same as skipping the rollback: it saves the histogram,
     // the sort and the table description, which the size test then throws away.
-    if let Some(table) =
-        compress_literals(&literals_vec, state.last_huff_table.as_ref(), &mut writer)
-    {
+    if let Some(table) = compress_literals(
+        &literals_vec,
+        state.last_huff_table.as_ref(),
+        state.parameters.strategy,
+        &mut writer,
+    ) {
         state.last_huff_table.replace(table);
     }
 
@@ -814,6 +817,7 @@ fn write_uncompressed_literals(
 fn compress_literals(
     literals: &[u8],
     last_table: Option<&huff0_encoder::HuffmanTable>,
+    strategy: crate::encoding::parameters::Strategy,
     writer: &mut BitWriter<&mut Vec<u8>>,
 ) -> Option<huff0_encoder::HuffmanTable> {
     let reset_idx = writer.index();
@@ -845,27 +849,54 @@ fn compress_literals(
     // Measured on a 172-byte ACL descriptor, where the whole fixed cost is 18 us: this is
     // where a large part of it sat. `literals.len() == 0` and the all-equal case are handled
     // above, so the comparison happens only for a run that could have been compressed.
-    let min_lit_size = if last_table.is_some() { 6 } else { 63 };
+    // `ZSTD_minLiteralsToCompress`: `8 << min(9 - strategy, 3)`, tightened to 6 when the previous
+    // block's table is reusable. The threshold falls as the strategy slows down, from 64 bytes at
+    // the fast and greedy strategies to 8 at `btultra2`, because a slower parser emits fewer and
+    // more skewed literal runs. It used to be a flat 63 - the `fast` row's value - which made every
+    // level above `greedy` skip compression on runs the reference compresses.
+    let shift = core::cmp::min(9 - strategy.reference_index(), 3);
+    let min_lit_size = match last_table {
+        Some(_) => 6,
+        None => 8usize << shift,
+    };
     if literals.len() <= min_lit_size {
         raw_literals(literals, writer);
         return None;
     }
 
-    let new_encoder_table = huff0_encoder::HuffmanTable::build_from_data(literals);
+    let mut counts = [0u32; 256];
+    for &byte in literals {
+        counts[byte as usize] += 1;
+    }
 
-    let (encoder_table, new_table) = if let Some(_table) = last_table {
-        if let Some(diff) = _table.can_encode(&new_encoder_table) {
-            // TODO this is a very simple heuristic, maybe we should try to do better
-            if diff > 5 || !_table.covers(literals) {
-                (&new_encoder_table, true)
-            } else {
-                (_table, false)
+    // `HUF_flags_preferRepeat` is set by `ZSTD_compressLiterals` when the strategy is below
+    // `ZSTD_lazy` and the run is at most 1 KiB: on such a run the table description is a large
+    // part of the cost, so the reference reuses the previous table whenever it can encode the
+    // bytes at all, without pricing anything. Above that it compares estimates.
+    let prefer_repeat = strategy.reference_index() < 4 && literals.len() <= 1024;
+    let reusable = last_table.filter(|table| table.covers(literals));
+
+    let new_encoder_table = huff0_encoder::HuffmanTable::build_from_data(literals);
+    let (encoder_table, new_table) = match reusable {
+        Some(previous) if prefer_repeat => (previous, false),
+        Some(previous) => match new_encoder_table.description_len() {
+            Some(description) => {
+                let old_size = previous.estimated_compressed_size(&counts);
+                let new_size = new_encoder_table.estimated_compressed_size(&counts);
+                // `oldSize <= hSize + newSize`: the old table wins when reusing it costs no more
+                // than describing a new one and paying for its payload. `hSize + 12 >= srcSize` is
+                // the reference's second way out - a description that eats the run is never worth
+                // writing.
+                if old_size <= description + new_size || description + 12 >= literals.len() {
+                    (previous, false)
+                } else {
+                    (&new_encoder_table, true)
+                }
             }
-        } else {
-            (&new_encoder_table, true)
-        }
-    } else {
-        (&new_encoder_table, true)
+            // No legal description: only the previous table can carry these literals.
+            None => (previous, false),
+        },
+        None => (&new_encoder_table, true),
     };
 
     if new_table {
@@ -904,10 +935,21 @@ fn compress_literals(
     }
     let encoded_len = (writer.index() - index_before) / 8;
     writer.change_bits(size_index, encoded_len as u64, size_bits);
-    let total_len = (writer.index() - reset_idx) / 8;
 
-    // If encoded len is bigger than the raw literals we are better off just writing the raw literals here
-    if total_len >= literals.len() {
+    // `ZSTD_minGain`: `(srcSize >> minlog) + 2`, where `minlog` is 6 below `btultra` and one less
+    // than the strategy number above it. The reference stores the literals raw when the compressed
+    // payload comes within that margin of the run itself - `cLitSize >= srcSize - minGain`. The
+    // margin exists because a compressed run still costs its header; comparing the payload against
+    // the run with no margin was a byte-level difference on short runs.
+    let minlog = if strategy.reference_index() >= 8 {
+        strategy.reference_index() - 1
+    } else {
+        6
+    };
+    let min_gain = (literals.len() >> minlog) + 2;
+
+    // If the payload is too close to the run, raw literals are cheaper.
+    if encoded_len + min_gain >= literals.len() {
         writer.reset_to(reset_idx);
         raw_literals(literals, writer);
         None

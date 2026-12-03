@@ -1412,6 +1412,12 @@ impl BtTree {
         curr: usize,
         match_index_in: usize,
         nb_compares: u32,
+        // Where the descent stops *inside* the loop. The two callers differ and the reference passes
+        // it in rather than recomputing it: `ZSTD_insertBt1` uses the ring's own edge (`btLow`), while
+        // `ZSTD_insertDUBT1` is handed `unsortLimit = MAX(btLow, windowLow)` from the batch-sort loop
+        // (`zstd_lazy.c:303`). With a window narrower than the ring those two differ by exactly the
+        // gap that left this port writing children the reference never writes.
+        bt_low: usize,
     ) -> (usize, usize) {
         let iend = self.base + data.len();
         let mut match_index = match_index_in;
@@ -1430,8 +1436,8 @@ impl BtTree {
         // value of both tables. It gates the *loop*, inclusively (`matchIndex >= matchLow`), so a
         // candidate exactly at the window's edge is still compared.
         //
-        // `bt_low` is `btLow = curr - btMask`: the ring's own reach. It stops the descent *inside*
-        // the loop (`matchIndex <= btLow`), because the node array cannot address anything older.
+        // `bt_low` is the caller's: the ring's own edge for `ZSTD_insertBt1`, and `unsortLimit` for
+        // `ZSTD_insertDUBT1`, whose batch-sort loop passes it in (`zstd_lazy.c:303`).
         //
         // Using one number for both - which this did - stops the loop one position early whenever the
         // ring is narrower than the window, and that is exactly the case at levels 13..15 where
@@ -1441,7 +1447,6 @@ impl BtTree {
         // `matchLow = windowLow ? windowLow : 1` and the loop is `matchIndex >= matchLow`
         // (`zstd_opt.c:626`, `:730`): inclusive, and floored because 0 is the tables' empty value.
         let window_low = self.lowest_match_index(curr).max(1);
-        let bt_low = curr.saturating_sub(self.mask);
 
         let mut budget = nb_compares;
         while budget > 0 && match_index >= window_low {
@@ -1537,7 +1542,10 @@ impl BtTree {
         self.hash[h] = curr as u32;
 
         counters::tree_insert();
-        let (best_length, match_end_idx) = self.descend(data, curr, match_index, nb_compares);
+        // `ZSTD_insertBt1`: the descent stops at the ring's own edge.
+        let bt_low = curr.saturating_sub(self.mask);
+        let (best_length, match_end_idx) =
+            self.descend(data, curr, match_index, nb_compares, bt_low);
 
         let positions = if best_length > 384 {
             192.min(best_length - 384)
@@ -1591,7 +1599,13 @@ impl BtTree {
     fn insert_dubt1(&mut self, data: &[u8], curr: usize, nb_compares: u32) {
         let match_index = self.nodes[2 * (curr & self.mask)] as usize;
         self.mark_sorted(curr);
-        self.descend(data, curr, match_index, nb_compares);
+        // `ZSTD_insertDUBT1` is passed `unsortLimit = MAX(btLow, windowLow)` by the batch-sort loop
+        // (`zstd_lazy.c:303`); its own `btLow` is only `curr - btMask`. Taking the ring's edge here
+        // instead let the descent run past candidates the reference stops at.
+        let bt_low = curr
+            .saturating_sub(self.mask)
+            .max(self.lowest_match_index(curr));
+        self.descend(data, curr, match_index, nb_compares, bt_low);
     }
 
     /// Whether a node holds a chain link whose order is not established yet.
@@ -1857,7 +1871,7 @@ impl BtTree {
         let mut match_index = head;
         let mut nb_candidates = nb_compares;
         let mut previous_candidate = 0usize;
-        while match_index > bt_low && self.is_unsorted(match_index) && nb_candidates > 1 {
+        while match_index > unsort_limit && self.is_unsorted(match_index) && nb_candidates > 1 {
             let node = match_index & self.mask;
             self.nodes[2 * node + 1] = previous_candidate as u32;
             previous_candidate = match_index;

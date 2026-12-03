@@ -3140,7 +3140,6 @@ impl MatchGenerator {
         // slice and the cursor's position in the window are resolved once: they were
         // re-derived inside the probe loop, per chain step.
         let cursor = &last.data[pos..];
-        let key = last.suffixes.short_key(cursor);
         let mut candidate: Option<(usize, usize)> = None;
         // The incumbent's gain, kept rather than recomputed: `better` evaluated both
         // sides of the comparison on every chain step, and this loop is the hottest
@@ -3153,6 +3152,12 @@ impl MatchGenerator {
         // candidates that mostly lose. Starting from the newest makes the cheap
         // candidate set the bar, and the older entry's probes are rejected on one byte.
         for entry in self.window.iter().rev() {
+            // The key is derived with *this* entry's own table size. The windows do not have
+            // to share one: a block is sized by whatever the splitter left, so a 8 KiB block
+            // gets a 8 KiB table next to a 128 KiB one. A key built for the larger table is
+            // simply out of range for the smaller, which is a panic rather than a miss - and
+            // it stayed hidden while every block was a full 128 KiB.
+            let key = entry.suffixes.short_key(cursor);
             // The cursor's position expressed in this entry's numbering: one add per
             // entry, where the distance used to be computed inside `evaluate_at`.
             let cursor_in_entry = entry.base_offset + pos;

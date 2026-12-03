@@ -5,6 +5,13 @@ pub(crate) mod blocks;
 pub(crate) mod frame_header;
 pub(crate) mod match_generator;
 pub(crate) mod offset_history;
+// Staged port: the price model is complete and pinned against the reference's own numbers, and the
+// optimal parser that consumes it is the next change. Allowed dead until then rather than left out,
+// because the model is the part whose errors are silent - a wrong weight function or a seed that
+// disagrees with `ZSTD_rescaleFreqs` changes which sequences are chosen without ever crashing, so it
+// is tested first and wired second.
+#[allow(dead_code)]
+pub(crate) mod opt;
 pub mod parameters;
 pub(crate) mod util;
 

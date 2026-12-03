@@ -683,6 +683,19 @@ fn encode_seqnum(seqnum: usize, writer: &mut BitWriter<impl AsMut<Vec<u8>>>) {
     }
 }
 
+/// The literal-length code and its extra bits, for tests that check another implementation of the
+/// same table against this one.
+#[cfg(test)]
+pub(crate) fn encode_literal_length_for_test(len: u32) -> (u8, u32, usize) {
+    encode_literal_length(len)
+}
+
+/// The match-length code and its extra bits, likewise.
+#[cfg(test)]
+pub(crate) fn encode_match_len_for_test(len: u32) -> (u8, u32, usize) {
+    encode_match_len(len)
+}
+
 fn encode_literal_length(len: u32) -> (u8, u32, usize) {
     match len {
         0..=15 => (len as u8, 0, 0),

@@ -206,52 +206,139 @@ fn highbit32(x: u32) -> u32 {
     x.ilog2()
 }
 
-/// Port of `HUF_sort`: stable sort of symbols by decreasing count into the leaf
-/// area of the node table (slot `symbol` -> sorted position).
+/// One entry of the reference's `nodeElt`, as `HUF_sort` manipulates it.
+#[derive(Clone, Copy)]
+struct SortElt {
+    count: u32,
+    byte: u8,
+}
+
+/// Port of 1.6.0's `HUF_sort`.
+///
+/// This is not the 1.4.8 sort and it is not stable, which is the whole point. Symbols whose count
+/// is below `RANK_POSITION_DISTINCT_COUNT_CUTOFF` get a bucket of exactly their own count, so a
+/// bucket never holds two different counts and its insertion order (ascending symbol) survives.
+/// Counts at or above the cutoff are bucketed by `highbit32`, which *does* put different counts
+/// together, and such a bucket is sorted with `HUF_simpleQuickSort` - a quicksort with a rightmost
+/// pivot and no stability guarantee.
+///
+/// That difference is observable. On the 400 KB log at level 13, block 4 has two symbols (51 and
+/// 57) with 310 occurrences each. They land in the same log bucket, the reference's quicksort
+/// separates them one way and a stable sort the other, and the two then get code lengths 7 and 8
+/// swapped. The frame stays the same size and differs from byte 23 - the first byte of the weight
+/// table - onward.
 fn sort_symbols(nodes: &mut [Node], counts: &[usize]) {
-    #[derive(Clone, Copy)]
-    struct RankPos {
-        base: i32,
-        curr: i32,
-    }
-    let mut rank_position = alloc::vec![RankPos { base: 0, curr: 0 }; 32];
-    for &c in counts.iter() {
-        let lower_rank = highbit32(c as u32 + 1) as usize;
-        rank_position[lower_rank].base += 1;
-    }
-    for n in (1..32).rev() {
-        rank_position[n - 1].base += rank_position[n].base;
-        rank_position[n - 1].curr = rank_position[n - 1].base;
-    }
-    for (n, &c) in counts.iter().enumerate() {
-        let c = c as u32;
-        let r = (highbit32(c + 1) + 1) as usize;
-        let mut pos = rank_position[r].curr as usize;
-        rank_position[r].curr += 1;
-        // Insert within the rank: at most 256 symbols, insertion sort is fine.
-        // Leaves live at `pos + 1` (slot 0 is the merge-time barrier), so the
-        // predecessor of logical position `pos` is `nodes[pos]` - not `nodes[pos + 1]`,
-        // which is the slot being written and still holds the previous contents.
-        // Comparing against `nodes[pos + 1]` compared against the free slot below the
-        // barrier's count of zero, shifted every time, and produced equal counts in
-        // DECREASING symbol order while the comment claimed the opposite. The reference
-        // (`HUF_sort`, huf_compress.c:403) compares `huffNode[pos-1]`, i.e. `nodes[pos]`.
-        //
-        // This costs size: on the corpus the reference order is 3 bytes worse at level 1,
-        // 11 at level 3 and 12 at level 8 (24518/24422/24423 against 24515/24411/24411).
-        // Huffman spends the same bits either way - the tie only decides which symbol gets
-        // the shorter code - but the byte stream differs, and our order happened to compress
-        // better. Kept as the reference has it, because a port that silently reorders ties
-        // cannot be checked against the reference at all, and because the 26 bytes are a
-        // separate question from a transcription bug. Any future attempt to win them back
-        // should be a measured change with its own justification, not this comparison left
-        // off by one.
-        while pos > rank_position[r].base as usize && c > nodes[pos].count {
-            nodes[pos + 1] = nodes[pos];
-            pos -= 1;
+    // `huf_compress.c`: 192 buckets, 32 of them logarithmic, the rest one count each.
+    const RANK_POSITION_TABLE_SIZE: usize = 192;
+    const RANK_POSITION_MAX_COUNT_LOG: usize = 32;
+    const RANK_POSITION_LOG_BUCKETS_BEGIN: usize =
+        (RANK_POSITION_TABLE_SIZE - 1) - RANK_POSITION_MAX_COUNT_LOG - 1;
+    let distinct_cutoff: usize = RANK_POSITION_LOG_BUCKETS_BEGIN
+        + highbit32(RANK_POSITION_LOG_BUCKETS_BEGIN as u32) as usize;
+
+    // `HUF_getIndex`.
+    let get_index = |count: u32| -> usize {
+        if (count as usize) < distinct_cutoff {
+            count as usize
+        } else {
+            highbit32(count) as usize + RANK_POSITION_LOG_BUCKETS_BEGIN
         }
-        nodes[pos + 1].count = c;
-        nodes[pos + 1].byte = n as u8;
+    };
+
+    let mut rank_position = [(0usize, 0usize); RANK_POSITION_TABLE_SIZE]; // (base, curr)
+    for &c in counts.iter() {
+        rank_position[get_index(c as u32)].0 += 1;
+    }
+    for n in (1..RANK_POSITION_TABLE_SIZE).rev() {
+        rank_position[n - 1].0 += rank_position[n].0;
+        rank_position[n - 1].1 = rank_position[n - 1].0;
+    }
+
+    // Place each symbol; `r = getIndex(c) + 1` makes `base[r]` the number of symbols in strictly
+    // fuller buckets, so the array fills from the largest count downward.
+    let mut sorted = alloc::vec![SortElt { count: 0, byte: 0 }; counts.len()];
+    for (symbol, &c) in counts.iter().enumerate() {
+        let r = get_index(c as u32) + 1;
+        let pos = rank_position[r].1;
+        rank_position[r].1 += 1;
+        sorted[pos] = SortElt {
+            count: c as u32,
+            byte: symbol as u8,
+        };
+    }
+
+    /// `HUF_insertionSort`: descending by count, stable for equal counts because the shift
+    /// condition is strict.
+    ///
+    /// The range is `isize` on purpose: the reference walks `int` indices and lets a reversed
+    /// range fall through as "nothing to do" (`high - low + 1` is not positive). `usize` cannot
+    /// represent that, and an underflow there is a panic in debug and a wild index in release.
+    fn insertion_sort(arr: &mut [SortElt], low: isize, high: isize) {
+        for i in (low + 1)..=high {
+            let key = arr[i as usize];
+            let mut j = i;
+            while j > low && arr[(j - 1) as usize].count < key.count {
+                arr[j as usize] = arr[(j - 1) as usize];
+                j -= 1;
+            }
+            arr[j as usize] = key;
+        }
+    }
+
+    /// `HUF_quickSortPartition`: rightmost element as pivot, `>` so equal keys stay put during the
+    /// scan and are then disturbed by the final swap - which is where the instability comes from.
+    fn partition(arr: &mut [SortElt], low: isize, high: isize) -> isize {
+        let pivot = arr[high as usize].count;
+        let mut i = low - 1;
+        for j in low..high {
+            if arr[j as usize].count > pivot {
+                i += 1;
+                arr.swap(i as usize, j as usize);
+            }
+        }
+        arr.swap((i + 1) as usize, high as usize);
+        i + 1
+    }
+
+    /// `HUF_simpleQuickSort`: below eight elements it defers to insertion sort, otherwise it
+    /// partitions and recurses into the smaller side, looping on the larger.
+    fn simple_quick_sort(arr: &mut [SortElt], low: isize, high: isize) {
+        const INSERTION_SORT_THRESHOLD: isize = 8;
+        if high - low < INSERTION_SORT_THRESHOLD {
+            insertion_sort(arr, low, high);
+            return;
+        }
+        let (mut low, mut high) = (low, high);
+        while low < high {
+            let idx = partition(arr, low, high);
+            if idx - low < high - idx {
+                simple_quick_sort(arr, low, idx - 1);
+                low = idx + 1;
+            } else {
+                simple_quick_sort(arr, idx + 1, high);
+                high = idx - 1;
+            }
+        }
+    }
+
+    // Only the logarithmic buckets need sorting: the one-count-per-bucket ones already hold a
+    // single count in ascending symbol order.
+    for n in distinct_cutoff..RANK_POSITION_TABLE_SIZE - 1 {
+        let bucket_size = rank_position[n].1 - rank_position[n].0;
+        let bucket_start = rank_position[n].0;
+        if bucket_size > 1 {
+            simple_quick_sort(
+                &mut sorted,
+                bucket_start as isize,
+                (bucket_start + bucket_size - 1) as isize,
+            );
+        }
+    }
+
+    // Leaves live at `index + 1`: slot 0 is the merge-time barrier.
+    for (i, elt) in sorted.iter().enumerate() {
+        nodes[i + 1].count = elt.count;
+        nodes[i + 1].byte = elt.byte;
     }
 }
 

@@ -1231,6 +1231,12 @@ impl DFastWindow {
 /// guarantees. The strategy is only reached for sources up to 16 KiB - one 128 KiB block, so one
 /// entry in the window - by [`crate::encoding::parameters::CompressionParameters::for_size`], and
 /// the block-boundary case is the reference's `dictLimit == 0` case as well.
+/// `ZSTD_DUBT_UNSORTED_MARK`: a node whose order is not established yet carries this value in its
+/// *odd* slot, in place of a child link. The reference relies on the value being unusable as a real
+/// position - `ZSTD_STATIC_ASSERT(ZSTD_DUBT_UNSORTED_MARK < ZSTD_WINDOW_START_INDEX)` - and on the
+/// consequence: any descent that later writes that slot clears the mark as a side effect.
+const UNSORTED_MARK: u32 = 1;
+
 struct BtTree {
     /// `hashLog`: bits of the bucket table, `1 << hash_log` slots.
     hash_log: u32,
@@ -1254,7 +1260,6 @@ struct BtTree {
     /// One bit per node: set when the node holds a chain link whose order is not established yet
     /// (`ZSTD_DUBT_UNSORTED_MARK`). A bitmap rather than a sentinel in the odd slot, for the reason
     /// spelled out above the `DUBT_UNSORTED_MARK` note.
-    unsorted: Vec<u64>,
     /// `btMask`: `nodes - 1`, the reference's `(1 << (chainLog - 1)) - 1` widened to the whole node
     /// array (see the type's comment).
     mask: usize,
@@ -1309,7 +1314,6 @@ impl BtTree {
             chain_log,
             hash: Vec::new(),
             nodes: Vec::new(),
-            unsorted: Vec::new(),
             mask: 0,
             // `maxDistance = 1U << windowLog` in `ZSTD_getLowestMatchIndex`. Not `window_bytes - 1`:
             // that off-by-one made the window cut one byte earlier than the reference's, which is a
@@ -1375,12 +1379,6 @@ impl BtTree {
         // `matchIndex <= btLow` (ring). One bound for both makes the descent stop one position early
         // on the ring and miss candidates the window would still allow.
 
-        let words = nodes.div_ceil(64);
-        if self.unsorted.len() != words {
-            self.unsorted = alloc::vec![0; words];
-        } else {
-            self.unsorted.fill(0);
-        }
         let buckets = 1usize << self.hash_log;
         if self.hash.len() != buckets {
             self.hash = alloc::vec![0; buckets];
@@ -1581,8 +1579,7 @@ impl BtTree {
             self.hash[h] = idx as u32;
             let node = idx & self.mask;
             self.nodes[2 * node] = match_index;
-            self.nodes[2 * node + 1] = 0;
-            self.unsorted[node / 64] |= 1 << (node % 64);
+            self.nodes[2 * node + 1] = UNSORTED_MARK;
             counters::tree_insert();
             idx += 1;
         }
@@ -1598,7 +1595,8 @@ impl BtTree {
     /// slot, not a hash lookup: the hash already points at the newest position of the bucket.
     fn insert_dubt1(&mut self, data: &[u8], curr: usize, nb_compares: u32) {
         let match_index = self.nodes[2 * (curr & self.mask)] as usize;
-        self.mark_sorted(curr);
+        // The mark needs no explicit clearing: `descend` finishes by writing 0 to both of this
+        // position's slots, which is exactly how the reference drops it.
         // `ZSTD_insertDUBT1` is passed `unsortLimit = MAX(btLow, windowLow)` by the batch-sort loop
         // (`zstd_lazy.c:303`); its own `btLow` is only `curr - btMask`. Taking the ring's edge here
         // instead let the descent run past candidates the reference stops at.
@@ -1608,18 +1606,12 @@ impl BtTree {
         self.descend(data, curr, match_index, nb_compares, bt_low);
     }
 
-    /// Whether a node holds a chain link whose order is not established yet.
+    /// Whether a node still carries the unsorted mark. Read from the slot itself, as the reference
+    /// does - a side bitmap does not get cleared by descents that happen to write that slot, which
+    /// made this port treat already-sorted nodes as unsorted and walk one candidate too far.
     #[inline(always)]
     fn is_unsorted(&self, index: usize) -> bool {
-        let node = index & self.mask;
-        self.unsorted[node / 64] & (1 << (node % 64)) != 0
-    }
-
-    /// Clear that mark once the node has been sorted.
-    #[inline(always)]
-    fn mark_sorted(&mut self, index: usize) {
-        let node = index & self.mask;
-        self.unsorted[node / 64] &= !(1 << (node % 64));
+        self.nodes[2 * (index & self.mask) + 1] == UNSORTED_MARK
     }
 
     #[inline(always)]
@@ -1985,14 +1977,12 @@ impl BtTree {
         // cheaper: on repetitive data it is what stops the search from re-finding the same run
         // from eight different alignments and emitting it as a chain of short matches.
         debug_assert!(match_end_idx > pos + 8);
-        // The reference has no sorted-mark to clear here: its descent writes `*smallerPtr` and
-        // `*largerPtr` - slots 0 and 1 of the nodes it passes - so the `ZSTD_DUBT_UNSORTED_MARK`
-        // that `ZSTD_updateDUBT` left in slot 1 is overwritten by a real link and the node counts
-        // as sorted. Ours keeps the flag in a bitmap, where nothing overwrites it, so the position
-        // just searched stayed marked and every later search collected it into the batch-sort stack
-        // again. That is the difference behind `insertDUBT1` running 820 933 times against the
-        // reference's 529 235, and it is what rebuilt the tree differently.
-        self.mark_sorted(pos);
+        // No explicit clearing here, and the reason is the difference that was fixed: the mark lives
+        // in the node's odd slot, so the descent's own writes - a real link, or the terminating
+        // `*smallerPtr = *largerPtr = 0` - drop it. While this port kept the flag in a side bitmap
+        // nothing overwrote it, the position just searched stayed marked, and every later search
+        // collected it into the batch-sort stack again: `insertDUBT1` ran 820 933 times against the
+        // reference's 529 235.
         // `ms->nextToUpdate = matchEndIdx - 8;` - exactly that, with no floor at `pos + 1`.
         //
         // The floor looked harmless and is not: `matchEndIdx` is `matchIndex + matchLength` of the

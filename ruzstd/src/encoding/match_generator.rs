@@ -19,6 +19,19 @@ use super::Sequence;
 /// it rather than repeating the number.
 pub(crate) const MIN_MATCH_LEN: usize = 5;
 
+/// `ZSTD_WINDOW_START_INDEX`: the first usable absolute position in a frame.
+///
+/// The reference reserves two bytes before the frame so that position zero of the input has index
+/// two, which makes it a legal match source: the finders' lower bound is `windowLow ? windowLow :
+/// 1` and the tables use zero as "empty", so with position zero at index zero the very first bytes
+/// of a frame could never be matched, while the reference matches them freely. Measured on the
+/// 400 KB log at level 16: the reference's first repeated timestamp is found against byte zero,
+/// and ours could not see it.
+///
+/// The two reserved bytes are zeros carried in front of the joined window; they are never
+/// inserted into any table (`next_to_insert` starts above them).
+pub(crate) const WINDOW_START_INDEX: usize = 2;
+
 /// How many bytes before the end of a block the generic match loop stops searching.
 ///
 /// The reference bounds its loop by `ilimit = iend - 8` in every strategy that walks it
@@ -1281,7 +1294,7 @@ impl BtTree {
             unsorted: Vec::new(),
             mask: 0,
             reach: window_bytes.saturating_sub(1),
-            next_to_update: 0,
+            next_to_update: WINDOW_START_INDEX,
             base: 0,
         }
     }
@@ -1298,6 +1311,9 @@ impl BtTree {
     /// distance. A shorter node array than one block would alias positions inside the block, so the
     /// block length is a floor here as well.
     fn prepare(&mut self) {
+        // The frame's reserved prefix is already behind us: positions below
+        // `WINDOW_START_INDEX` are not data and must never be inserted.
+        self.next_to_update = WINDOW_START_INDEX;
         let nodes = (1usize << self.chain_log).max(SLICE_SIZE.next_power_of_two());
         if self.nodes.len() != 2 * nodes {
             self.nodes = alloc::vec![0; 2 * nodes];
@@ -3776,19 +3792,6 @@ impl MatchGenerator {
             return;
         }
 
-        if std::env::var_os("OPTDBG").is_some() {
-            std::eprintln!(
-                "OPTDBG blocks={} block_len={} bt_buf={} bt={} window_blocks={} suffice={} mls={} level={}",
-                self.window.len(),
-                block_len,
-                self.bt_buf.len(),
-                self.bt.is_some(),
-                self.window.iter().map(|e| e.data.len()).sum::<usize>(),
-                self.opt_target_length.min((1 << 12) - 1),
-                self.min_match,
-                self.opt_level
-            );
-        }
         // The tree addresses the joined buffer; a block-relative index becomes absolute by adding
         // where the block starts inside it.
         let block_start = self.bt_buf.len().saturating_sub(block_len);
@@ -4663,6 +4666,11 @@ impl MatchGenerator {
             }
         }
         if let Some(tree) = self.bt.as_mut() {
+            if self.bt_buf.is_empty() {
+                // The frame's two reserved bytes, so position zero of the input gets index two and
+                // stays reachable - see `WINDOW_START_INDEX`.
+                self.bt_buf.resize(WINDOW_START_INDEX, 0);
+            }
             self.bt_buf.extend_from_slice(&data);
             // Trimmed lazily - two windows of slack, then cut back to one. The slack is two
             // windows rather than one block because the trim copies the survivors down; once per
@@ -4676,6 +4684,9 @@ impl MatchGenerator {
             let limit = 2 * self.max_window_size;
             if self.bt_buf.len() > limit {
                 let excess = self.bt_buf.len() - self.max_window_size;
+                // Never cut into the frame's reserved prefix: positions below
+                // `WINDOW_START_INDEX` are not real data.
+                let excess = excess.min(self.bt_buf.len() - WINDOW_START_INDEX);
                 self.bt_buf.drain(..excess);
                 tree.trim_front(excess);
                 counters::tree_trim();
@@ -6971,8 +6982,13 @@ mod bt_tree {
             )
         };
 
+        // The tree reaches byte zero now, and this input is built to reward exactly that: it starts
+        // with `abcdefgh` and ends with the same eight bytes plus the tail, so the longest match
+        // grows 103 -> 108 and four literals disappear. The chain row is unchanged, as it must be -
+        // it cannot reach that far back with its depth. Before `WINDOW_START_INDEX` this test was
+        // pinning the tree's inability to match the frame's first byte.
         assert_eq!(
-            (41, 154, 103),
+            (41, 150, 108),
             summary(&tree),
             "дерево: последовательностей, литералов, longest"
         );

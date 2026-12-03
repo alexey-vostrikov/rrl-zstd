@@ -101,11 +101,10 @@ impl Strategy {
     /// parameters translate exactly and the matcher refuses loudly - see
     /// [`super::match_generator`]'s panic message.
     pub const fn is_implemented(self) -> bool {
-        // All three optimal parsers are refused: the parser is ported and prices match the
-        // reference exactly, but its sequence stream still diverges (level 16 on the 400 KB log:
-        // first difference at byte 106, and 3 242 sequences produced that the reference does not).
-        // Running it would replace a loud refusal with a quietly different frame, so the switch
-        // stays off until that is fixed - see `start_matching_opt` for where it is measured.
+        // All three optimal parsers are refused: the parser and its price model are ported, and the
+        // model matches the reference's own numbers exactly, but the sequence stream still diverges
+        // (level 16 on the 400 KB log: 6 283 sequences against 5 727, first difference at byte 710).
+        // A level that emits a quietly different frame is worse than one that refuses to run.
         !matches!(
             self,
             Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2

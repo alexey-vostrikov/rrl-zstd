@@ -3555,6 +3555,7 @@ impl MatchGenerator {
     fn opt_forward_pass(
         tree: &mut BtTree,
         price_model: &super::opt::PriceModel,
+        data: &[u8],
         block: &[u8],
         ip: usize,
         opt: &mut [OptNode],
@@ -3678,7 +3679,7 @@ impl MatchGenerator {
             let base_price = opt[cur].price + price_model.lit_length_price(0, opt_level) as i32;
 
             let count = tree.get_all_matches(
-                block,
+                data,
                 absolute_base + ip + cur,
                 nb_compares,
                 mls,
@@ -3906,6 +3907,7 @@ impl MatchGenerator {
                 if let Some((consume, stretch)) = Self::opt_forward_pass(
                     tree,
                     price_model,
+                    bt_buf,
                     block,
                     ip,
                     &mut opt,

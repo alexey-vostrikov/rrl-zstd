@@ -818,9 +818,13 @@ impl RowFinder {
         let mut budget = nb_attempts;
         let mut step = 0usize;
         while step <= self.row_mask && budget > 0 {
-            // Newest first: `tags[row]` is the slot written last, and the entries behind it are
-            // older by one slot each, wrapping. Slot 0 holds the cursor and is skipped.
-            let slot = cursor.wrapping_sub(step) & self.row_mask;
+            // Newest first, and the direction matters because `budget` is finite: `next_index`
+            // writes the slot *below* the cursor, so the entry at `cursor` is the freshest and
+            // older ones follow at `cursor+1`, `cursor+2`, wrapping. Walking the other way spends
+            // the whole budget on the oldest entries in the row - on the 400 KB log that turned a
+            // 23-byte match at offset 160 into a 27-byte one at 1 757 at level 6, because the far
+            // candidate was among the eight we looked at and none of the eight the reference did.
+            let slot = cursor.wrapping_add(step) & self.row_mask;
             step += 1;
             if slot == 0 {
                 continue;

@@ -146,7 +146,7 @@ impl Strategy {
     /// an unverified one. The remaining difference is in the loop those two share with `lazy2`, not
     /// in the finder, and it is tracked separately.
     pub const fn uses_row_finder(self) -> bool {
-        matches!(self, Strategy::Lazy { depth: 2 })
+        matches!(self, Strategy::Greedy | Strategy::Lazy { .. })
     }
 
     /// Whether this strategy is the reference's greedy loop.

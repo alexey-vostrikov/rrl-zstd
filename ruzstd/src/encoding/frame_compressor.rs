@@ -376,6 +376,10 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // one before its end. The reference reads the source afresh at the cut; a `Read` cannot be
         // rewound, so the tail is carried and the next block tops it up to a full 128 KiB.
         let mut carried: Vec<u8> = Vec::new();
+        // Named only for the tree dump below, which is instrumentation-only: a block counter that
+        // exists in release builds would be dead weight there.
+        #[cfg(feature = "instrumentation")]
+        let mut block_index = 0usize;
         // The reference's `savings`: source bytes consumed minus compressed bytes produced, over the
         // whole frame. `ZSTD_optimalBlockSize` only splits once the frame has saved at least three
         // bytes, which is why the first block of every frame stays whole.
@@ -490,9 +494,20 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             }
             // `savings += blockSize - cSize`, with `cSize` including the block header - the loop
             // above wrote header and payload into `output`.
+            #[cfg(feature = "instrumentation")]
+            if let Some(prefix) = std::env::var_os("TREEDUMP") {
+                let mut path = prefix.to_string_lossy().into_owned();
+                path.push_str(&alloc::format!("_b{}.bin", block_index));
+                self.state.matcher.debug_dump_tree(&path);
+            }
             savings += read_bytes as i64 - output.len() as i64;
             drain.write_all(output).unwrap();
             output.clear();
+            // A bare `cfg` cannot annotate an expression statement, hence the block.
+            #[cfg(feature = "instrumentation")]
+            {
+                block_index += 1;
+            }
             if last_block {
                 break;
             }

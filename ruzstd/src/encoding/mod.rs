@@ -244,6 +244,11 @@ impl CompressionLevel {
 ///
 /// This is repeated until no more data is left to be compressed.
 pub trait Matcher {
+    /// Debug hook: write the matcher's tree state so it can be compared against the reference's.
+    /// A matcher without tree state writes nothing.
+    #[cfg(feature = "instrumentation")]
+    fn debug_dump_tree(&self, _path: &str) {}
+
     /// Get a space where we can put data to be matched on. Will be encoded as one block. The maximum allowed size is 128 kB.
     fn get_next_space(&mut self) -> alloc::vec::Vec<u8>;
     /// Get a space of exactly `len` bytes for the next block.

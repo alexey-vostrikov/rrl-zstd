@@ -143,3 +143,27 @@ the long table offers 23 bytes at offset 189 one byte on, and the reference keep
 The comparison is made before any backward extension, and the catch-up runs once, on the winner.
 Doing it the other way round - extending both and then comparing - gives the same answer here but
 is not what the reference does, so it was not kept.
+
+## Tree shape
+
+Sequence parity can fail while every individual decision is right, because the tree the next decision
+reads is built by all the previous ones. When that happens, comparing streams is no longer enough:
+the node arrays have to be compared directly.
+
+```sh
+# the reference, built from the sources in ~/.cache/rrl-zstd-ref
+TREEDUMP=/tmp/tree/ref ./seqlist input.bin 15 8600000
+
+# this crate
+TREEDUMP=/tmp/tree/our cargo run --release --features instrumentation -p ruzstd --example seqdump -- 15 input.bin
+```
+
+Each block writes `<prefix>_b<N>.bin`: two little-endian 32-bit slots per node, smaller then larger.
+Two things make the comparison non-trivial and both produce false differences if ignored. The
+reference stores `ZSTD_DUBT_UNSORTED_MARK` (the value 1) in a node's odd slot to mark it unsorted,
+where this port keeps that state in a side bitmap, so the pair `(ref 1, ours 0)` in an odd slot is not
+a divergence. And positions are relative to a `base` two bytes before the input, as above.
+
+This is how the descent's lower bound was found: the arrays agreed through the first 16 blocks and
+diverged at node 1325712, which narrowed the search to what differs between block 15 and block 16
+rather than to the whole encoder.

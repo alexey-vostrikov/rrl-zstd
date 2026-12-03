@@ -1270,6 +1270,11 @@ struct BtTree {
     /// `ms->nextToUpdate`: first position not yet in the tree. Positions below it are inserted by
     /// whichever probe comes next, exactly like `ZSTD_updateTree_internal`.
     next_to_update: usize,
+    /// The reference's `window.dictLimit`: the lowest position that holds frame data. A frame begins
+    /// with `WINDOW_START_INDEX` reserved bytes, so it is 2 there, and that is the difference between
+    /// the descent reading `>= 2` and `>= 1` at the start of a frame. A tree fed synthetic data from
+    /// position 0 sets this to 0.
+    dict_limit: usize,
     /// Absolute position of `bt_buf[0]`.
     ///
     /// Every stored position - in `hash`, in `nodes`, and `next_to_update` - is absolute, counted
@@ -1306,9 +1311,34 @@ impl BtTree {
             nodes: Vec::new(),
             unsorted: Vec::new(),
             mask: 0,
-            reach: window_bytes.saturating_sub(1),
+            // `maxDistance = 1U << windowLog` in `ZSTD_getLowestMatchIndex`. Not `window_bytes - 1`:
+            // that off-by-one made the window cut one byte earlier than the reference's, which is a
+            // different set of admissible candidates at exactly the boundary.
+            reach: window_bytes,
             next_to_update: WINDOW_START_INDEX,
+            dict_limit: WINDOW_START_INDEX,
             base: 0,
+        }
+    }
+
+    /// `ZSTD_getLowestMatchIndex`, verbatim:
+    ///
+    /// ```c
+    /// U32 const maxDistance = 1U << windowLog;
+    /// U32 const lowestValid = ms->window.lowLimit;
+    /// U32 const withinWindow = (curr - lowestValid > maxDistance) ? curr - maxDistance : lowestValid;
+    /// ```
+    ///
+    /// `self.base` is the buffer's own low limit and `dict_limit` the frame's, so `lowestValid` is the
+    /// later of the two. No floor is added here, because the two parsers differ: the optimal one has its
+    /// own `matchLow = windowLow ? windowLow : 1` (`zstd_opt.c:626`) while the lazy one compares
+    /// `matchIndex > windowLow` with no floor at all (`zstd_lazy.c:322`).
+    fn lowest_match_index(&self, curr: usize) -> usize {
+        let lowest_valid = self.base.max(self.dict_limit);
+        if curr.saturating_sub(lowest_valid) > self.reach {
+            curr - self.reach
+        } else {
+            lowest_valid
         }
     }
 
@@ -1395,9 +1425,10 @@ impl BtTree {
         let mut best_length = 8usize;
         // The reference's two bounds, kept apart because they answer different questions.
         //
-        // `window_low` is `ZSTD_getLowestMatchIndex`: the oldest position still inside the window.
-        // It gates the *loop*, inclusively (`matchIndex >= windowLow`), so a candidate exactly at the
-        // window's edge is still compared.
+        // `window_low` is the reference's `matchLow` = `ZSTD_getLowestMatchIndex(...)`, floored at
+        // `dictLimit` and at 1 (`matchLow = windowLow ? windowLow : 1`) because 0 doubles as the empty
+        // value of both tables. It gates the *loop*, inclusively (`matchIndex >= matchLow`), so a
+        // candidate exactly at the window's edge is still compared.
         //
         // `bt_low` is `btLow = curr - btMask`: the ring's own reach. It stops the descent *inside*
         // the loop (`matchIndex <= btLow`), because the node array cannot address anything older.
@@ -1407,7 +1438,9 @@ impl BtTree {
         // `chainLog - 1` puts `btMask` below the window.
         // `.max(1)`: zero means "empty" in both tables, so it is never a candidate - the reference
         // writes this as `matchLow = windowLow ? windowLow : 1`.
-        let window_low = curr.saturating_sub(self.reach).max(self.base).max(1);
+        // `matchLow = windowLow ? windowLow : 1` and the loop is `matchIndex >= matchLow`
+        // (`zstd_opt.c:626`, `:730`): inclusive, and floored because 0 is the tables' empty value.
+        let window_low = self.lowest_match_index(curr).max(1);
         let bt_low = curr.saturating_sub(self.mask);
 
         let mut budget = nb_compares;
@@ -1687,7 +1720,9 @@ impl BtTree {
         // and `:769`. `matchLow` is `windowLow ? windowLow : 1`; with this crate's positions starting
         // at `WINDOW_START_INDEX` the window bound alone is already above zero.
         // `.max(1)`: see `descend` - zero is the empty marker, and `matchLow` is never below 1.
-        let window_low = curr.saturating_sub(self.reach).max(self.base).max(1);
+        // `matchLow = windowLow ? windowLow : 1` and the loop is `matchIndex >= matchLow`
+        // (`zstd_opt.c:626`, `:730`): inclusive, and floored because 0 is the tables' empty value.
+        let window_low = self.lowest_match_index(curr).max(1);
         let bt_low = curr.saturating_sub(self.mask);
 
         let mut budget = nb_compares;
@@ -1794,17 +1829,19 @@ impl BtTree {
         }
         let h = fast_hash(data, pos - self.base, MIN_MATCH_LEN, self.hash_log);
         let head = self.hash[h] as usize;
-        // `ZSTD_DUBT_findBestMatch` (`zstd_lazy.c:257..263`) keeps three numbers, and this used one:
+        // The reference keeps three numbers here (`zstd_lazy.c:257..263`) and this site used one:
         //
-        //   windowLow   = ZSTD_getLowestMatchIndex(...)   - the window's edge
-        //   btLow       = (btMask >= curr) ? 0 : curr - btMask   - the ring's edge
+        //   windowLow   = ZSTD_getLowestMatchIndex(...)       the window's edge
+        //   btLow       = (btMask >= curr) ? 0 : curr - btMask  the ring's edge
         //   unsortLimit = MAX(btLow, windowLow)
         //
-        // The walk over unsorted candidates stops at `> unsortLimit` (strict), while the sorted
-        // descent stops at `> windowLow` and breaks inside on `<= btLow`. Collapsing them into the
-        // window's single number made the descent stop early whenever the ring was narrower than the
-        // window - levels 13..15, where `chainLog - 1` puts `btMask` below the window.
-        let window_low = pos.saturating_sub(self.reach).max(self.base);
+        // Collapsing them made the descent stop early whenever the ring is narrower than the window,
+        // which is levels 13..15 once the ring is the reference's `1 << (chainLog - 1)`. The descent
+        // itself is inclusive with a floor of 1, because `btlazy2` runs
+        // `ZSTD_insertBtAndGetAllMatches` (`zstd_opt.c:855`, `:730`) rather than the strict DUBT form
+        // - measured, not assumed: making it strict cost the 496-byte fixture a match the reference
+        // still finds (offset 108, a candidate sitting exactly at `dictLimit`).
+        let window_low = self.lowest_match_index(pos).max(1);
         let bt_low = pos.saturating_sub(self.mask);
         let unsort_limit = bt_low.max(window_low);
 
@@ -1854,7 +1891,7 @@ impl BtTree {
         let mut best: Option<(usize, usize)> = None;
 
         let mut budget = nb_compares;
-        while budget > 0 && match_index > window_low {
+        while budget > 0 && match_index >= window_low {
             // The same forward check as `descend_within`: a tree points at strictly older
             // positions, and `pos - match_index` below would underflow on anything else.
             if match_index >= pos {
@@ -2180,6 +2217,17 @@ impl MatchGeneratorDriver {
 }
 
 impl Matcher for MatchGeneratorDriver {
+    #[cfg(feature = "instrumentation")]
+    fn debug_dump_tree(&self, path: &str) {
+        if let Some(tree) = self.match_generator.bt.as_ref() {
+            let mut bytes = alloc::vec![0u8; tree.nodes.len() * 4];
+            for (index, &node) in tree.nodes.iter().enumerate() {
+                bytes[index * 4..index * 4 + 4].copy_from_slice(&node.to_le_bytes());
+            }
+            std::fs::write(path, &bytes).unwrap();
+        }
+    }
+
     fn reset(&mut self, level: CompressionLevel) {
         self.reset_with(&CompressionParameters::from_level(level));
     }
@@ -6904,6 +6952,9 @@ mod bt_tree {
         let data = alloc::vec![b'x'; 4096];
         let mut tree = BtTree::new(6, 6, 1 << 16);
         tree.prepare();
+        // Not a frame: there is no reserved prefix, so `dictLimit` is 0. The floor of 1 that keeps
+        // position 0 out of the results belongs to the parser's comparison, not to `dictLimit`.
+        tree.dict_limit = 0;
 
         // Position 0 is never a candidate - the descent stops at index 0, as the reference's does -
         // so the first two inserts find an empty tree and advance by one.
@@ -6995,6 +7046,9 @@ mod bt_tree {
 
         let mut tree = BtTree::new(8, 8, 1 << 16);
         tree.prepare();
+        // Not a frame, so there is no reserved prefix: positions 0 and 1 are ordinary data here. The
+        // reference's `dictLimit` is 0 in exactly this situation.
+        tree.dict_limit = 0;
         tree.update_tree(&data, 41, 8, MIN_MATCH_LEN);
 
         assert_eq!(

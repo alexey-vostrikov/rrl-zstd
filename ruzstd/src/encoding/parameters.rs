@@ -352,6 +352,12 @@ struct ReferenceRow {
 /// the row, which is a change to measure on its own.
 const fn min_match_floor(strategy: Strategy) -> u32 {
     match strategy {
+        // Level 17 is `btopt` with `minMatch` 4, and the reference's four-byte search is what this
+        // port has. Three is the reference's own floor and `fast_hash` now implements `ZSTD_hash3`,
+        // but a three-byte *search* also needs the reference's HC3 table (`ZSTD_hash3` on a second
+        // index that `mls == 3` populates) - without it a three-byte key finds far fewer matches
+        // than the reference, which is why levels 18..22 stay refused. The floor therefore stays at
+        // four so nothing silently runs that search; see `Strategy::is_implemented`.
         Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => 4,
         _ => super::match_generator::MIN_MATCH_LEN as u32,
     }

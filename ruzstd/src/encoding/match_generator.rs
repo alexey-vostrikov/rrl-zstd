@@ -567,10 +567,17 @@ const DFAST_CHAIN_LOG: u32 = 16;
 /// the frame size.
 #[inline(always)]
 fn fast_hash(buf: &[u8], at: usize, mls: usize, hlog: u32) -> usize {
+    // `ZSTD_hash3` is 32-bit arithmetic on a four-byte read, not the 64-bit form below: it shifts the
+    // low three bytes up by eight and takes the top `hlog` bits, so a three-byte key is read with a
+    // width its own. Sharing another width's prime here would silently hash different bytes into the
+    // same bucket, which is the sort of difference that appears as an unexplained sequence stream.
+    if mls == 3 {
+        let word = u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
+        return (word.wrapping_shl(8).wrapping_mul(506_832_829) >> (32 - hlog)) as usize;
+    }
     assert!(
         mls >= 4,
-        "a {}-byte key needs the reference's ZSTD_hash3, which is not ported; the optimal \
-         parsers' three-byte search stays refused rather than hashing with another width",
+        "a {}-byte key is below the format's minimum and has no hash",
         mls
     );
     let mut word = [0u8; 8];
@@ -1320,26 +1327,24 @@ impl BtTree {
         // The frame's reserved prefix is already behind us: positions below
         // `WINDOW_START_INDEX` are not data and must never be inserted.
         self.next_to_update = WINDOW_START_INDEX;
-        let nodes = (1usize << self.chain_log).max(SLICE_SIZE.next_power_of_two());
+        // `btLog = chainLog - 1`, `btMask = (1 << btLog) - 1`, and `chainTable` holds `1 << chainLog`
+        // 32-bit entries - two per node, so `1 << (chain_log - 1)` nodes. The block-length floor stays
+        // for the rows whose tree is smaller than a block (a tree shorter than the block would alias
+        // positions inside it), but for levels 13..22 the reference's count is far larger and wins.
+        let nodes =
+            (1usize << (self.chain_log.saturating_sub(1))).max(SLICE_SIZE.next_power_of_two());
         if self.nodes.len() != 2 * nodes {
             self.nodes = alloc::vec![0; 2 * nodes];
             self.mask = nodes - 1;
         } else {
             self.nodes.fill(0);
         }
-        // The ring stays twice the reference's size, and this is measured, not preferred.
-        //
-        // The reference's geometry is `btLog = chainLog - 1` with `btMask = (1 << btLog) - 1` and
-        // `chainTable` holding `1 << chainLog` 32-bit entries - two per node. Implemented exactly
-        // (nodes = `1 << (chainLog - 1)`, `reach = mask`), with the optimal parser exact at levels 16
-        // and 17 so the comparison finally means something, it changes nothing for those levels
-        // (400 KB stays at zero) and makes `btlazy2` worse on the 8.6 MB log: level 13 goes from
-        // 2 522 diverging sequences to 7 506 (ours 122 411 -> 120 343, further from the reference's
-        // 122 386), level 15 from 34 to 102. Levels 13..15 never touch the optimal parser, so that
-        // regression cannot be blamed on it: the wider ring is standing in for a defect still in the
-        // `btlazy2` descent, and narrowing it before that is found moves the stream away from the
-        // reference. Measurements: ZSTD-1.28.7.1, comment of 2026-12-03.
-        self.reach = self.reach.min(self.mask);
+        // `reach` stays the window bound; the ring's own bound is `mask`, and the two are used
+        // separately - see `descend`. Conflating them was a divergence: the reference's loop
+        // condition is `matchIndex >= windowLow` (inclusive, window) while its pointer stop is
+        // `matchIndex <= btLow` (ring). One bound for both makes the descent stop one position early
+        // on the ring and miss candidates the window would still allow.
+
         let words = nodes.div_ceil(64);
         if self.unsorted.len() != words {
             self.unsorted = alloc::vec![0; words];
@@ -1388,13 +1393,25 @@ impl BtTree {
         let mut larger_ptr = Some((true, curr & self.mask));
         let mut match_end_idx = curr + 8 + 1;
         let mut best_length = 8usize;
-        // The reference's `btLow`: nodes further back than the node array are out of reach. Also
-        // never below `base`: bytes trimmed out of `bt_buf` cannot be read, and a stale node that
-        // still points there must end the descent rather than index past the buffer.
-        let bt_low = curr.saturating_sub(self.reach).max(self.base);
+        // The reference's two bounds, kept apart because they answer different questions.
+        //
+        // `window_low` is `ZSTD_getLowestMatchIndex`: the oldest position still inside the window.
+        // It gates the *loop*, inclusively (`matchIndex >= windowLow`), so a candidate exactly at the
+        // window's edge is still compared.
+        //
+        // `bt_low` is `btLow = curr - btMask`: the ring's own reach. It stops the descent *inside*
+        // the loop (`matchIndex <= btLow`), because the node array cannot address anything older.
+        //
+        // Using one number for both - which this did - stops the loop one position early whenever the
+        // ring is narrower than the window, and that is exactly the case at levels 13..15 where
+        // `chainLog - 1` puts `btMask` below the window.
+        // `.max(1)`: zero means "empty" in both tables, so it is never a candidate - the reference
+        // writes this as `matchLow = windowLow ? windowLow : 1`.
+        let window_low = curr.saturating_sub(self.reach).max(self.base).max(1);
+        let bt_low = curr.saturating_sub(self.mask);
 
         let mut budget = nb_compares;
-        while budget > 0 && match_index > bt_low {
+        while budget > 0 && match_index >= window_low {
             // A sorted tree only ever points backwards, to strictly older positions. Anything else
             // is a chain link read as a tree child, or a pointer left behind by a reuse of the ring
             // slot; following it would return a match with a negative distance.
@@ -1666,10 +1683,15 @@ impl BtTree {
         let mut smaller_ptr = Some((false, curr & self.mask));
         let mut larger_ptr = Some((true, curr & self.mask));
         let mut match_end_idx = curr + 8 + 1;
-        let bt_low = curr.saturating_sub(self.reach).max(self.base);
+        // `matchLow` gates the loop and `btLow` stops it inside - the reference's `ZSTD_opt.c:626`
+        // and `:769`. `matchLow` is `windowLow ? windowLow : 1`; with this crate's positions starting
+        // at `WINDOW_START_INDEX` the window bound alone is already above zero.
+        // `.max(1)`: see `descend` - zero is the empty marker, and `matchLow` is never below 1.
+        let window_low = curr.saturating_sub(self.reach).max(self.base).max(1);
+        let bt_low = curr.saturating_sub(self.mask);
 
         let mut budget = nb_compares;
-        while budget > 0 && match_index > bt_low {
+        while budget > 0 && match_index >= window_low {
             if match_index >= curr {
                 counters::tree_backwards();
                 break;
@@ -1772,7 +1794,19 @@ impl BtTree {
         }
         let h = fast_hash(data, pos - self.base, MIN_MATCH_LEN, self.hash_log);
         let head = self.hash[h] as usize;
-        let bt_low = pos.saturating_sub(self.reach).max(self.base);
+        // `ZSTD_DUBT_findBestMatch` (`zstd_lazy.c:257..263`) keeps three numbers, and this used one:
+        //
+        //   windowLow   = ZSTD_getLowestMatchIndex(...)   - the window's edge
+        //   btLow       = (btMask >= curr) ? 0 : curr - btMask   - the ring's edge
+        //   unsortLimit = MAX(btLow, windowLow)
+        //
+        // The walk over unsorted candidates stops at `> unsortLimit` (strict), while the sorted
+        // descent stops at `> windowLow` and breaks inside on `<= btLow`. Collapsing them into the
+        // window's single number made the descent stop early whenever the ring was narrower than the
+        // window - levels 13..15, where `chainLog - 1` puts `btMask` below the window.
+        let window_low = pos.saturating_sub(self.reach).max(self.base);
+        let bt_low = pos.saturating_sub(self.mask);
+        let unsort_limit = bt_low.max(window_low);
 
         // 1. Walk to the far end of the run of unsorted candidates that share this bucket, leaving
         //    a reversed chain behind in their odd slots so step 3 can sort them oldest-first.
@@ -1792,7 +1826,7 @@ impl BtTree {
         // 2. Whatever is still unsorted at the end of the run is dropped rather than sorted: the
         //    reference calls this "detrimental to compression ratio, beneficial for speed", and it
         //    is the tail of a run the budget was about to cut off anyway.
-        if match_index > bt_low && self.is_unsorted(match_index) {
+        if match_index > unsort_limit && self.is_unsorted(match_index) {
             let node = match_index & self.mask;
             self.nodes[2 * node] = 0;
             self.nodes[2 * node + 1] = 0;
@@ -1820,7 +1854,7 @@ impl BtTree {
         let mut best: Option<(usize, usize)> = None;
 
         let mut budget = nb_compares;
-        while budget > 0 && match_index > bt_low {
+        while budget > 0 && match_index > window_low {
             // The same forward check as `descend_within`: a tree points at strictly older
             // positions, and `pos - match_index` below would underflow on anything else.
             if match_index >= pos {

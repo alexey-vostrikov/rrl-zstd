@@ -333,6 +333,11 @@ impl PriceModel {
         price.wrapping_add(BITCOST_MULTIPLIER / 5)
     }
 
+    /// The cost of one literal byte, as the forward pass needs it (`LIT_PRICE`).
+    pub(crate) fn literal_price(&self, literals: &[u8], at: usize, opt_level: u8) -> u32 {
+        self.raw_literals_cost(&literals[at..at + 1], opt_level)
+    }
+
     /// `ZSTD_updateStats`: fold one stored sequence into the statistics, so the next block prices
     /// against what actually came out of this one.
     pub(crate) fn update_stats(

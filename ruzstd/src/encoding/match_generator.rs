@@ -1671,7 +1671,8 @@ impl BtTree {
     fn update_tree(&mut self, data: &[u8], target: usize, nb_compares: u32, mls: usize) {
         let mut idx = self.next_to_update;
         while idx < target {
-            idx += self.insert_bt1(data, idx, nb_compares, mls);
+            let step = self.insert_bt1(data, idx, nb_compares, mls);
+            idx += step;
         }
         self.next_to_update = target;
     }
@@ -1708,7 +1709,19 @@ impl BtTree {
     ) -> usize {
         out.clear();
         let iend = self.base + data.len();
-        // `ZSTD_updateTree_internal`, which `ZSTD_btGetAllMatches_internal` does first: the forward
+        // `ZSTD_btGetAllMatches_internal`, `zstd_opt.c:886`: `if (ip < base + ms->nextToUpdate)
+        // return 0;  /* skipped area */`. This crate was missing it, and the damage is not an
+        // extra search - the descent of that search re-inserts the node and its tail
+        // `*smallerPtr = *largerPtr = 0` wipes the children the first search had just written.
+        // Measured at L16 on the 8.6 MB log, position 1 003 250: the first search stored
+        // `smaller=397865`, the repeat wiped it to 0, and the position stopped being reachable
+        // from the bucket - 40 000 positions later that cost the whole 49-byte match at 1853176.
+        if curr < self.next_to_update {
+            counters::tree_skip();
+            counters::tree_ahead(self.next_to_update - curr);
+            return 0;
+        }
+        // `ZSTD_updateTree_internal`, which `ZSTD_btGetAllMatches_internal` does next: the forward
         // pass skips positions when it steps over literals, and this fills them in.
         self.update_tree(data, curr, nb_compares, mls);
         if curr + mls > iend {

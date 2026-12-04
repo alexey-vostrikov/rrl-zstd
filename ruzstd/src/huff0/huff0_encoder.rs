@@ -639,6 +639,29 @@ impl HuffmanTable {
         })
     }
 
+    /// `HUF_validateCTable` (`huf_compress.c`): can this table encode every symbol that occurs in
+    /// `counts`?
+    ///
+    /// Two rules, and the first one is why [`Self::covers`] is not a substitute:
+    ///
+    /// * `header.maxSymbolValue < maxSymbolValue` fails outright. A table built from a narrow
+    ///   alphabet cannot describe a wider one even if by luck every byte maps to a live code.
+    /// * every symbol with a non-zero count must have a non-zero code width.
+    ///
+    /// [`Self::covers`] answers the second question against raw bytes, which cannot tell "this
+    /// symbol does not occur" from "this symbol has a zero-length code" - and the reference asks
+    /// against the histogram, symbol by symbol, exactly as written here.
+    pub fn validate(&self, counts: &[u32; 256], max_symbol: usize) -> bool {
+        let ok = !self.codes.is_empty()
+            && self.codes.len() > max_symbol
+            && counts
+                .iter()
+                .take(max_symbol + 1)
+                .enumerate()
+                .all(|(symbol, &count)| count == 0 || self.codes[symbol].1 > 0);
+        ok
+    }
+
     /// Bytes this table's description takes, or `None` when the weights have no legal description.
     ///
     /// `HUF_compress_internal` counts the description against the payload when it decides whether

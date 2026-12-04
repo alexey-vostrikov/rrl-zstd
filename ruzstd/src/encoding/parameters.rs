@@ -126,6 +126,16 @@ impl Strategy {
         }
     }
 
+    /// Whether the post-block splitter applies, `ZSTD_resolveBlockSplitterMode`: `strategy >= btopt`
+    /// and `windowLog >= 17`. Encoded on the strategy alone because `windowLog` is checked by the
+    /// caller that owns the parameters.
+    pub const fn uses_block_splitter(self) -> bool {
+        matches!(
+            self,
+            Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2
+        )
+    }
+
     /// Whether this strategy runs the optimal parser rather than the lazy loop.
     pub const fn uses_opt_parser(self) -> bool {
         matches!(

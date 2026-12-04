@@ -2,6 +2,7 @@ use alloc::vec::Vec;
 
 use crate::{
     bit_io::BitWriter,
+    common::MAX_BLOCK_SIZE,
     encoding::frame_compressor::CompressState,
     encoding::offset_history::code_offset,
     encoding::{Matcher, Sequence},
@@ -349,6 +350,190 @@ fn write_payload<M: Matcher>(
         }
     }
     writer.flush();
+}
+
+/// Encode a block as several partitions, the reference's `ZSTD_compressBlock_splitBlock`.
+///
+/// Always writes the block: one encoded block when the splitter cuts nothing, or one block per
+/// partition when it does. The caller must not follow this with another `compress_block` - the
+/// match pass has already happened.
+///
+/// Everything here follows `ZSTD_compressBlock_splitBlock_internal` (`zstd_compress.c:4232`), and
+/// the one part worth calling out is the pair of repcode histories. A partition that goes out raw
+/// or RLE moves the *decoder's* offset history but not the encoder's, so `cRep` (what the seqStore
+/// implies) and `dRep` (what the decoder will have) are simulated side by side, and a repcode that
+/// they disagree on is rewritten to the full offset it means (`ZSTD_seqStore_resolveOffCodes`).
+pub fn compress_block_split<M: Matcher>(
+    state: &mut CompressState<M>,
+    last_block: bool,
+    output: &mut Vec<u8>,
+) -> Option<usize> {
+    use crate::encoding::block_header::BlockHeader;
+
+    if !state.parameters.strategy.uses_block_splitter() {
+        return None;
+    }
+
+    let mut literals = core::mem::take(&mut state.literals);
+    let mut sequences = core::mem::take(&mut state.sequences);
+    let mut codes = core::mem::take(&mut state.codes);
+    literals.clear();
+    sequences.clear();
+
+    let prev_table = state.last_huff_table.clone();
+    let block_src = state.matcher.get_last_space().to_vec();
+    collect_sequences(state, &mut literals, &mut sequences);
+
+    // Literal offsets per sequence, which the splitter prices against and the emission slices by.
+    let mut lit_offsets = alloc::vec::Vec::with_capacity(sequences.len() + 1);
+    let mut src_offsets = alloc::vec::Vec::with_capacity(sequences.len() + 1);
+    let mut lits = 0usize;
+    let mut srcs = 0usize;
+    lit_offsets.push(0usize);
+    src_offsets.push(0usize);
+    for sequence in sequences.iter() {
+        lits += sequence.ll as usize;
+        srcs += (sequence.ll + sequence.ml) as usize;
+        lit_offsets.push(lits);
+        src_offsets.push(srcs);
+    }
+
+    seq_codes_into(&sequences, &mut codes);
+    let splits = derive_block_splits(
+        &literals,
+        &codes,
+        &state.fse_tables,
+        prev_table.as_ref(),
+        state.parameters.strategy,
+        &lit_offsets,
+    );
+
+    if splits.is_empty() {
+        // Single block: same rule the caller applies, but from the pass already done. Collecting
+        // again would advance the matcher's cursor twice.
+        let mut payload = alloc::vec::Vec::new();
+        write_payload(state, &literals, &codes, &mut payload);
+        let src_len = block_src.len();
+        let usable = !payload.is_empty()
+            && payload.len() < src_len
+            && payload.len() <= MAX_BLOCK_SIZE as usize;
+        if usable {
+            BlockHeader {
+                last_block,
+                block_type: crate::blocks::block::BlockType::Compressed,
+                block_size: payload.len() as u32,
+            }
+            .serialize(output);
+            output.extend_from_slice(&payload);
+        } else {
+            BlockHeader {
+                last_block,
+                block_type: crate::blocks::block::BlockType::Raw,
+                block_size: src_len as u32,
+            }
+            .serialize(output);
+            output.extend_from_slice(&block_src);
+        }
+        state.literals = literals;
+        state.sequences = sequences;
+        state.codes = codes;
+        return None;
+    }
+
+    // `partitions` ends with the block end, as the reference's array does.
+    let mut partitions: alloc::vec::Vec<usize> = splits.iter().map(|&p| p as usize).collect();
+    partitions.push(sequences.len());
+
+    let start = output.len();
+    let nb_seq = sequences.len();
+    // `dRep` and `cRep` both start from the history the matcher left behind, which is what
+    // `zc->blockState.prevCBlock->rep` holds when the splitter runs.
+    let mut d_rep = state.rep_offsets;
+    let mut c_rep = state.rep_offsets;
+    let mut seq_start = 0usize;
+
+    for (index, &seq_end) in partitions.iter().enumerate() {
+        let is_last = index + 1 == partitions.len();
+        let src_bytes = src_offsets[seq_end] - src_offsets[seq_start];
+        let lit_slice = &literals[lit_offsets[seq_start]..lit_offsets[seq_end]];
+        let src_slice = &block_src[src_offsets[seq_start]..src_offsets[seq_end]];
+        let d_rep_before = d_rep;
+
+        // `ZSTD_seqStore_resolveOffCodes` over this partition: rewrite repcodes the two histories
+        // disagree on, and advance both.
+        for sequence in sequences[seq_start..seq_end].iter_mut() {
+            let ll0 = sequence.ll == 0;
+            let mut off_base = sequence.of;
+            if off_base <= 3 {
+                let d_raw = resolve_repcode(&d_rep, off_base, ll0);
+                let c_raw = resolve_repcode(&c_rep, off_base, ll0);
+                if d_raw != c_raw {
+                    off_base = c_raw + 3;
+                    sequence.of = off_base;
+                }
+            }
+            crate::encoding::offset_history::update_rep(&mut d_rep, off_base, ll0);
+            crate::encoding::offset_history::update_rep(&mut c_rep, sequence.of, ll0);
+        }
+        seq_codes_into(&sequences[seq_start..seq_end], &mut codes);
+
+        let mut payload = alloc::vec::Vec::new();
+        if !codes.is_empty() {
+            write_payload(state, lit_slice, &codes, &mut payload);
+        }
+
+        // `ZSTD_minGain`: a partition that does not pay for itself goes out raw, and the decoder's
+        // history then skips it entirely.
+        let min_log = if state.parameters.strategy.reference_index() >= 8 {
+            state.parameters.strategy.reference_index() - 1
+        } else {
+            6
+        };
+        let max_c_size = src_bytes.saturating_sub((src_bytes >> min_log) + 2);
+        let usable = !payload.is_empty()
+            && payload.len() < max_c_size
+            && payload.len() <= MAX_BLOCK_SIZE as usize;
+
+        let this_last = last_block && is_last;
+        if usable {
+            BlockHeader {
+                last_block: this_last,
+                block_type: crate::blocks::block::BlockType::Compressed,
+                block_size: payload.len() as u32,
+            }
+            .serialize(output);
+            output.extend_from_slice(&payload);
+        } else {
+            BlockHeader {
+                last_block: this_last,
+                block_type: crate::blocks::block::BlockType::Raw,
+                block_size: src_slice.len() as u32,
+            }
+            .serialize(output);
+            output.extend_from_slice(src_slice);
+            // `*dRep = dRepOriginal`: the decoder never saw this partition's sequences.
+            d_rep = d_rep_before;
+        }
+
+        seq_start = seq_end;
+        let _ = nb_seq;
+    }
+
+    state.rep_offsets = d_rep;
+    state.literals = literals;
+    state.sequences = sequences;
+    state.codes = codes;
+    Some(output.len() - start)
+}
+
+/// `ZSTD_resolveRepcodeToRawOffset`: the offset a repcode stands for in a given history.
+fn resolve_repcode(rep: &[u32; 3], off_base: u32, ll0: bool) -> u32 {
+    let adjusted = off_base - 1 + u32::from(ll0);
+    if adjusted == 3 {
+        // Only reachable with `ll0`: code 2 with no literals means `rep[0] - 1`.
+        return rep[0] - 1;
+    }
+    rep[adjusted as usize]
 }
 
 /// Collect and encode as a single block.

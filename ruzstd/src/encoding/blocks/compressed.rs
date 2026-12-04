@@ -1114,7 +1114,9 @@ const LONG_NB_SEQ: usize = 0x7F00;
 fn estimate_literals(
     literals: &[u8],
     last_table: Option<&huff0_encoder::HuffmanTable>,
-    strategy: crate::encoding::parameters::Strategy,
+    // The estimator's literal thresholds are flat - 63 - while the encoder's depend on the
+    // strategy. Kept in the signature so a caller cannot forget that this is the *estimate*.
+    _strategy: crate::encoding::parameters::Strategy,
 ) -> usize {
     let lit_size = literals.len();
     let header = 3 + usize::from(lit_size >= 1024) + usize::from(lit_size >= 16384);
@@ -1125,64 +1127,60 @@ fn estimate_literals(
     if literals.iter().all(|&b| b == literals[0]) {
         return 1; // `set_rle`
     }
-    // The reference refuses to build a tree below `ZSTD_minLiteralsToCompress`, exactly as the
-    // encoder does; the run goes out raw and costs its own length.
-    let shift = core::cmp::min(9 - strategy.reference_index(), 3);
-    if lit_size < 8usize << shift {
+    // `ZSTD_buildBlockEntropyStats_literals` refuses to attempt a tree at or below
+    // `COMPRESS_LITERALS_SIZE_MIN` (63) - the flat value, not the encoder's `8 << min(9 - strat, 3)`.
+    if lit_size <= 63 {
         return lit_size;
     }
 
     let mut counts = [0u32; 256];
+    let mut max_symbol = 0usize;
     for &byte in literals {
         counts[byte as usize] += 1;
+        max_symbol = max_symbol.max(byte as usize);
+    }
+    // `heuristic: likely not compressible`
+    let largest = counts.iter().copied().max().unwrap_or(0) as usize;
+    if largest <= (lit_size >> 7) + 4 {
+        return lit_size;
     }
 
-    let prefer_repeat = strategy.reference_index() < 4 && lit_size <= 1024;
-    let reusable = last_table.filter(|table| table.covers(literals));
     let candidate = huff0_encoder::HuffmanTable::build_from_data(literals);
+    // `if (repeat == HUF_repeat_check && !HUF_validateCTable(...)) repeat = HUF_repeat_none;`
+    //
+    // This is the rule this estimate was missing, and it is not the same question as `covers()`:
+    // the reference validates against the chunk's *histogram* and first demands that the previous
+    // table's header covers the chunk's widest symbol. Measured at L16 on a 4.7 MB input, the
+    // chunk of 1 788 literals: the reference refuses the repeat here, we accepted it and priced a
+    // description-free 1 037 bytes against the reference's 1 027 + 39.
+    let reusable = last_table.filter(|table| table.validate(&counts, max_symbol));
 
-    // Which table the estimate prices, and whether writing it costs a description.
-    let (table, write_entropy) = match reusable {
-        Some(previous) if prefer_repeat => (previous, false),
-        Some(previous) => match candidate.description_len() {
-            Some(description) => {
-                let old_size = previous.estimated_compressed_size(&counts);
-                let new_size = candidate.estimated_compressed_size(&counts);
-                if old_size <= description + new_size || description + 12 >= lit_size {
-                    (previous, false)
-                } else {
-                    (&candidate, true)
-                }
-            }
-            None => (previous, false),
-        },
-        None => (&candidate, true),
-    };
-
-    let payload = table.estimated_compressed_size(&counts);
-    let description = if write_entropy {
-        table.description_len().unwrap_or(0)
-    } else {
-        0
-    };
-    #[cfg(feature = "instrumentation")]
-    if std::env::var_os("LEST").is_some() {
-        std::eprintln!(
-            "LESTO size={} payload={} des={} single={} hdr={} total={}",
-            lit_size,
-            payload,
-            description,
-            u8::from(lit_size < 256),
-            header,
-            description + payload + if lit_size < 256 { 0 } else { 6 } + header
-        );
+    let description = candidate.description_len();
+    let new_size = candidate.estimated_compressed_size(&counts);
+    // `if (newCSize + hSize >= srcSize)` -> `set_basic`: a table that does not pay for itself is
+    // never written, and the run goes out raw.
+    let new_total = description.map_or(usize::MAX, |d| d + new_size);
+    if new_total >= lit_size {
+        return lit_size;
     }
+
+    let (payload, description) = match reusable {
+        Some(previous) => {
+            let old_size = previous.estimated_compressed_size(&counts);
+            let h_size = description.unwrap_or(0);
+            // `oldCSize < srcSize && (oldCSize <= hSize + newCSize || hSize + 12 >= srcSize)`
+            if old_size < lit_size && (old_size <= h_size + new_size || h_size + 12 >= lit_size) {
+                (old_size, 0)
+            } else {
+                (new_size, h_size)
+            }
+        }
+        None => (new_size, description.unwrap_or(0)),
+    };
+
     description + payload + if lit_size < 256 { 0 } else { 6 } + header
 }
 
-/// `ZSTD_estimateBlockSize_symbolType` (`zstd_compress.c:4450`), including its three-bits-at-a-time
-/// rounding: each stream is divided by eight on its own, so the three truncations never add up to a
-/// byte the reference would have counted.
 #[allow(dead_code)]
 fn estimate_stream(
     mode: &FseTableMode<'_>,

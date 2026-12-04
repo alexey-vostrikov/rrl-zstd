@@ -656,7 +656,7 @@ const ROW_HASH_TAG_BITS: u32 = 8;
 // than left out: the salted hash is the piece whose bugs are silent, so it is pinned by tests first.
 #[allow(dead_code)]
 /// `kSkipThreshold` / `kMaxMatchStartPositionsToUpdate` / `kMaxMatchEndPositionsToUpdate`.
-const ROW_SKIP_THRESHOLD: usize = 384;
+const INSERT_SKIP_THRESHOLD: usize = 384;
 // Staged port: the structure and its hashes are complete and tested, the search path does not call
 // them yet - that is the next change, which routes `greedy`, `lazy` and `lazy2` (levels 5..12) here
 // and stops `store_match` from filling the suffix store for them. Allowed dead until then rather
@@ -673,14 +673,22 @@ const ROW_MATCH_END_POSITIONS: usize = 32;
 /// `ZSTD_buildSeqStore`'s cap on the catch-up a block start is allowed to drag with it.
 ///
 /// The reference pulls `nextToUpdate` forward at the start of every block when it has fallen
-/// further than [`ROW_SKIP_THRESHOLD`] behind, but stops the pull `192` positions short of the
+/// further than [`INSERT_SKIP_THRESHOLD`] behind, but stops the pull `192` positions short of the
 /// block start - `if (curr > ms->nextToUpdate + 384) ms->nextToUpdate = curr - MIN(192, curr -
-/// ms->nextToUpdate - 384)`. Without it the pull is one full gap, the row's head-skip fires with a
-/// different `idx`, and positions the reference never inserts land in the row. On the 8.6 MB log at
-/// level 7 that put 2 096 638 into the row for the block starting at 2 097 152 while the reference
-/// started inserting from 2 096 962, and the extra candidate won a 265-byte match through offset
-/// 28 669 instead of the reference's 83 035.
-const ROW_BLOCK_CATCH_UP_CAP: usize = 192;
+/// ms->nextToUpdate - 384)`. It runs before the strategy is chosen, so both finders need it.
+///
+/// Row: without it the pull is one full gap, the head-skip fires with a different `idx`, and
+/// positions the reference never inserts land in the row. On the 8.6 MB log at level 7 that put
+/// 2 096 638 into the row for the block starting at 2 097 152 while the reference started inserting
+/// from 2 096 962, and the extra candidate won a 265-byte match through offset 28 669 instead of
+/// the reference's 83 035.
+///
+/// Tree: without it `ZSTD_updateDUBT` inserts one long unbroken run and the batch sort links the
+/// nodes differently. Level 13, block 38, position 2 641 018 of the same log: the reference's
+/// descent walked `2 498 319 -> 2 263 916 -> 2 139 420 -> 1 804 088 (31) -> 1 292 656 (32)` and
+/// took offset 1 348 362, while ours left `2 498 319` for `1 005 114` and stopped at 18 bytes
+/// through 129 231.
+const BLOCK_CATCH_UP_CAP: usize = 192;
 
 /// `ZSTD_ROW_HASH_CACHE_SIZE`: how many upcoming positions' hashes the row finder keeps prefetched.
 ///
@@ -813,7 +821,7 @@ impl RowFinder {
             return;
         }
         let span = target.saturating_sub(idx);
-        if span > ROW_SKIP_THRESHOLD {
+        if span > INSERT_SKIP_THRESHOLD {
             let head_end = (idx + ROW_MATCH_START_POSITIONS).min(target);
             while idx < head_end {
                 self.insert(data, idx);
@@ -4799,9 +4807,9 @@ impl MatchGenerator {
                 let finder = self.row.as_mut().unwrap();
                 let block_start = finder.base + (self.row_buf.len() - data.len());
                 let behind = block_start.saturating_sub(finder.next_to_insert);
-                if behind > ROW_SKIP_THRESHOLD {
+                if behind > INSERT_SKIP_THRESHOLD {
                     finder.next_to_insert =
-                        block_start - ROW_BLOCK_CATCH_UP_CAP.min(behind - ROW_SKIP_THRESHOLD);
+                        block_start - BLOCK_CATCH_UP_CAP.min(behind - INSERT_SKIP_THRESHOLD);
                 }
             }
         }
@@ -4832,6 +4840,22 @@ impl MatchGenerator {
                 self.bt_buf.drain(..excess);
                 tree.trim_front(excess);
                 counters::tree_trim();
+            }
+            // The same `ZSTD_buildSeqStore` catch-up as the row path above. The reference runs it
+            // before it chooses a strategy, so the tree relies on it too: with the cursor left
+            // where the previous block dropped it, `ZSTD_updateDUBT` inserts one long unbroken run
+            // whose nodes are then sorted in a single batch, and the links that come out differ
+            // from the reference's. Level 13, block 38 of the 8.6 MB log, position 2 641 018: the
+            // reference's descent walked 2 498 319 -> 2 263 916 -> 2 139 420 -> 1 804 088 (31
+            // bytes) -> 1 292 656 (32 bytes) and took offset 1 348 362; ours left 2 498 319 for
+            // 1 005 114 and stopped at 18 bytes through 129 231.
+            {
+                let block_start = tree.base + (self.bt_buf.len() - data.len());
+                let behind = block_start.saturating_sub(tree.next_to_update);
+                if behind > INSERT_SKIP_THRESHOLD {
+                    tree.next_to_update =
+                        block_start - BLOCK_CATCH_UP_CAP.min(behind - INSERT_SKIP_THRESHOLD);
+                }
             }
         }
         self.window.push(WindowEntry {

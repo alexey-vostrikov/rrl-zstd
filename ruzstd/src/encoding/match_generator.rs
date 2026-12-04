@@ -2553,6 +2553,20 @@ pub(crate) struct MatchGenerator {
     search_log: u32,
 }
 
+/// Диапазон позиций для трассировки: `<prefix>_LO`/`<prefix>_HI`, верхняя граница
+/// по умолчанию — сорок позиций после нижней.
+#[cfg(feature = "instrumentation")]
+fn trace_range(prefix: &str) -> Option<(usize, usize)> {
+    let lo: usize = std::env::var_os(format!("{prefix}_LO"))?
+        .to_string_lossy()
+        .parse()
+        .ok()?;
+    let hi: usize = std::env::var_os(format!("{prefix}_HI"))
+        .and_then(|v| v.to_string_lossy().parse().ok())
+        .unwrap_or(lo + 40);
+    Some((lo, hi))
+}
+
 impl MatchGenerator {
     /// max_size defines how many bytes will be used at most in the window used for matching
     fn new(max_size: usize) -> Self {
@@ -2956,12 +2970,30 @@ impl MatchGenerator {
         // Update the indexes, all indexes upto and including the current index have been included in a sequence now
         self.suffix_idx = match_start + chunk;
         self.last_idx_in_sequence = self.suffix_idx;
+        #[cfg(feature = "instrumentation")]
+        let rep_before = self.rep;
         let off_base = crate::encoding::offset_history::code_offset(
             &mut self.rep,
             offset as u32,
             literals.len() as u32,
             is_rep,
         );
+        #[cfg(feature = "instrumentation")]
+        if let Some((lo, hi)) = trace_range("REPTR") {
+            if match_start >= lo && match_start <= hi {
+                std::eprintln!(
+                    "STORE start={} len={} off={} ll={} is_rep={} rep_before={:?} rep_after={:?} code={}",
+                    match_start,
+                    match_len,
+                    offset,
+                    literals.len(),
+                    is_rep,
+                    rep_before,
+                    self.rep,
+                    off_base
+                );
+            }
+        }
         if chunk < match_len {
             self.pending_long = Some((offset, match_len - chunk, off_base));
         }
@@ -2989,7 +3021,21 @@ impl MatchGenerator {
                 break;
             }
             let offset_2 = self.rep[1] as usize;
-            let Some(len) = self.rep_match_at(offset_2) else {
+            let chase_hit = self.rep_match_at(offset_2);
+            #[cfg(feature = "instrumentation")]
+            if let Some((lo, hi)) = trace_range("CHASE") {
+                if self.suffix_idx >= lo && self.suffix_idx <= hi {
+                    std::eprintln!(
+                        "CHASE idx={} off2={} hit={:?} rem={} tail={}",
+                        self.suffix_idx,
+                        offset_2,
+                        chase_hit,
+                        remaining,
+                        self.search_tail()
+                    );
+                }
+            }
+            let Some(len) = chase_hit else {
                 break;
             };
             let chunk = len.min(MAX_MATCH_LEN);
@@ -3333,9 +3379,6 @@ impl MatchGenerator {
         }
         back
     }
-
-    /// The byte `distance` before the cursor, which may live in an older window
-    /// entry than the current one.
 
     /// What a match is worth: the literals it saves, minus the bits its offset costs.
     #[inline(always)]
@@ -4738,14 +4781,18 @@ impl MatchGenerator {
         // every trim moves the whole window. The mirror must lag the entries by nothing, so the
         // push below appends before any suffix store reads it.
         self.flat.extend_from_slice(&data);
+        // Keep exactly `max_window_size` bytes of history *before this block*, and the block
+        // itself. The reference computes `windowLow` once per block, from the block's first byte
+        // (`ZSTD_getLowestPrefixIndex(ms, curr, windowLog)` in `ZSTD_compressBlock_lazy_generic`),
+        // so its reach at position `p` is `windowLog + p` - measured from the block start, not from
+        // the cursor. Trimming the mirror to `max_window_size` in total made the reach
+        // `windowLog - (block_len - p)`, one block short at the start of every block: on the 8.6 MB
+        // log at level 9 that hid a 15-byte repeat through offset 4 177 135 at 14 128 bytes into a
+        // 32 KiB block, and the block came out three bytes long.
+        let history = self.flat.len() - data.len();
         let keep = self.max_window_size;
-        // The window plus the block, not the window alone. The reference measures its history
-        // back from the end of the enclosing block, and it compresses the split sub-blocks
-        // without moving that end: during a sub-block the reach is `windowLog` measured from the
-        // outer block's last byte, which is up to one block further than the sub-block's own end.
-        // Trimming to `keep` exactly cut that tail and cost 385 bytes on `log.txt` at level 5.
-        if self.flat.len() > keep + data.len() {
-            let excess = self.flat.len() - keep;
+        if history > keep {
+            let excess = history - keep;
             self.flat.drain(..excess);
             self.flat_dropped += excess;
         }

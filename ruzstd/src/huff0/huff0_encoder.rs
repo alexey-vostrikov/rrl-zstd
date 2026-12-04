@@ -323,9 +323,10 @@ fn sort_symbols(nodes: &mut [Node], counts: &[usize]) {
 
     // Only the logarithmic buckets need sorting: the one-count-per-bucket ones already hold a
     // single count in ascending symbol order.
-    for n in distinct_cutoff..RANK_POSITION_TABLE_SIZE - 1 {
-        let bucket_size = rank_position[n].1 - rank_position[n].0;
-        let bucket_start = rank_position[n].0;
+    for (bucket_start, bucket_end) in &rank_position[distinct_cutoff..RANK_POSITION_TABLE_SIZE - 1]
+    {
+        let bucket_size = bucket_end - bucket_start;
+        let bucket_start = *bucket_start;
         if bucket_size > 1 {
             simple_quick_sort(
                 &mut sorted,
@@ -625,23 +626,9 @@ impl HuffmanTable {
         table
     }
 
-    pub fn can_encode(&self, other: &Self) -> Option<usize> {
-        if other.codes.len() > self.codes.len() {
-            return None;
-        }
-        let mut sum = 0;
-        for ((_, other_num_bits), (_, self_num_bits)) in other.codes.iter().zip(self.codes.iter()) {
-            if *other_num_bits != 0 && *self_num_bits == 0 {
-                return None;
-            }
-            sum += other_num_bits.abs_diff(*self_num_bits) as usize;
-        }
-        Some(sum)
-    }
-
     /// True when every byte in `data` has a code in this table.
     ///
-    /// `can_encode` compares two tables and cannot tell "this symbol does not occur" from "this
+    /// Comparing two tables cannot tell "this symbol does not occur" from "this
     /// symbol has a zero-length code", because both look like a zero. A table built for a single
     /// symbol is exactly the second case, and the caller needs the first question answered about
     /// the bytes it is about to write.

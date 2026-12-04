@@ -53,7 +53,14 @@ const SEARCH_TAIL: usize = 8;
 /// `ZSTD_DUBT_findBestMatch`, and removing it was measured - zero bytes moved on the 8.6 MB log at
 /// levels 13 and 15, so it is not what makes the two streams diverge at 2 125 307. A match longer
 /// than this ends the descent because no caller can use one.
-const BT_SUFFICIENT_LEN: usize = 1 << 12;
+/// The caller's "no candidate yet" value for `offBase`, verbatim from
+/// `ZSTD_compressBlock_lazy_generic` (`zstd_lazy.c:1651`, `size_t offbaseFound = 999999999`). It
+/// reaches `ZSTD_DUBT_findBestMatch` as `*offBasePtr`, so the first comparison is against
+/// `highbit(999999999)` = 29 rather than against a real offset.
+const SENTINEL_OFF_BASE: usize = 999_999_999;
+
+/// `OFFSET_TO_OFFBASE(offset)`: a literal offset `o` is stored as `o + ZSTD_REP_NUM`.
+const OFF_BASE_FROM_OFFSET: usize = 3;
 
 /// Shortest match the lazy loops accept, whatever `minMatch` the row carries.
 ///
@@ -558,6 +565,11 @@ const DFAST_HASH_LOG: u32 = 17;
 /// symmetric, and deriving one from the other would hash the same bytes into a different table
 /// size than the original does.
 const DFAST_CHAIN_LOG: u32 = 16;
+/// `ZSTD_highbit32`: index of the highest set bit, `floor(log2(value))`. Every call site here passes
+/// an offset or an offBase, never zero.
+const fn highbit(value: usize) -> usize {
+    value.ilog2() as usize
+}
 
 /// Hash of the key at `at`, exactly `ZSTD_hashPtr`: read eight bytes, keep the top
 /// `mls` of them, multiply by the prime for that length, take the top `hlog` bits.
@@ -1929,7 +1941,19 @@ impl BtTree {
         let mut smaller_ptr = Some((false, pos & self.mask));
         let mut larger_ptr = Some((true, pos & self.mask));
         let mut match_end_idx = pos + 8 + 1;
-        let mut best_length = MATCH_ACCEPT_LEN - 1;
+        // `ZSTD_DUBT_findBestMatch` keeps the incumbent as a PAIR - `bestLength` and `*offBasePtr` -
+        // and advances `bestLength` only when the gain rule accepts. This site did two things
+        // differently, both measurable on the 8.6 MB log:
+        //
+        //   * it started `bestLength` at `MATCH_ACCEPT_LEN - 1`, so a 1..3-byte hash collision in the
+        //     bucket could never become the incumbent. The reference starts at 0 and the caller hands
+        //     in `SENTINEL_OFF_BASE`, so such a collision does become it, and from then on every later
+        //     node is measured against that offset instead of the sentinel;
+        //   * it advanced `best_length` unconditionally, so a longer-but-farther node that FAILS the
+        //     gain rule still raised the threshold for all following nodes. The reference leaves the
+        //     threshold where it was, which is what lets a still-longer match farther away win later.
+        let mut best_length = 0usize;
+        let mut best_off_base = SENTINEL_OFF_BASE;
         let mut best: Option<(usize, usize)> = None;
 
         let mut budget = nb_compares;
@@ -1958,15 +1982,25 @@ impl BtTree {
                 if match_length > match_end_idx - match_index {
                     match_end_idx = match_index + match_length;
                 }
-                best_length = match_length;
-                let candidate = (pos - match_index, match_length);
-                if best.is_none_or(|(offset, len)| {
-                    MatchGenerator::gain(candidate.0, candidate.1)
-                        > MatchGenerator::gain(offset, len)
-                }) {
-                    best = Some(candidate);
+                let offset = pos - match_index;
+                // `4*(int)(matchLength-bestLength) > hb(curr-matchIndex+1) - hb(*offBasePtr)`
+                // (`zstd_lazy.c:341`). Asymmetric on purpose: the candidate is measured as
+                // `offset + 1`, the incumbent as its offBase, i.e. `offset + 3`. The symmetric
+                // [`MatchGenerator::gain`] ties exactly where this does not - L15 position 4 478 334,
+                // 7 bytes through 62 against 8 bytes through 586: the reference sees 4 > 3 and takes
+                // the longer one, we saw 4 > 4 and kept the shorter, one byte on the block.
+                //
+                // The `match_length > BT_SUFFICIENT_LEN` break this site also had is not in
+                // `ZSTD_DUBT_findBestMatch`: the reference leaves the descent on `ip+matchLength ==
+                // iend`, on `nbCompares`, and on the tree edges only.
+                if 4 * (match_length - best_length) as i64
+                    > highbit(offset + 1) as i64 - highbit(best_off_base) as i64
+                {
+                    best_length = match_length;
+                    best_off_base = offset + OFF_BASE_FROM_OFFSET;
+                    best = (match_length >= MATCH_ACCEPT_LEN).then_some((offset, match_length));
                 }
-                if match_length > BT_SUFFICIENT_LEN || pos + match_length == iend {
+                if pos + match_length == iend {
                     break;
                 }
             }

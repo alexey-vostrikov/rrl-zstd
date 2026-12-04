@@ -2441,7 +2441,7 @@ pub(crate) struct MatchGenerator {
     last_idx_in_sequence: usize,
     /// The rest of a match longer than [`MAX_MATCH_LEN`]: (offset, remaining).
     /// Emitted as zero-literal sequences before any new match is searched.
-    pending_long: Option<(usize, usize)>,
+    pending_long: Option<(usize, usize, u32)>,
     /// How far ahead to look for a better match before committing to one:
     /// 0 for the fast strategy, 1 for lazy, 2 for lazy2 - the reference's
     /// `ZSTD_compressBlock_lazy_generic` depth parameter.
@@ -2621,20 +2621,20 @@ impl MatchGenerator {
         loop {
             // The tail of a long copy. A zero-literal sequence with the same offset
             // is how the reference splits matches past the length code's reach.
-            if let Some((offset, remaining)) = self.pending_long.take() {
+            if let Some((offset, remaining, off_base)) = self.pending_long.take() {
                 let chunk = remaining.min(MAX_MATCH_LEN);
                 #[cfg(debug_assertions)]
                 self.debug_check_match(self.suffix_idx, offset, chunk);
                 self.suffix_idx += chunk;
                 self.last_idx_in_sequence = self.suffix_idx;
-                crate::encoding::offset_history::code_offset(&mut self.rep, offset as u32, 0);
                 if chunk < remaining {
-                    self.pending_long = Some((offset, remaining - chunk));
+                    self.pending_long = Some((offset, remaining - chunk, off_base));
                 }
                 handle_sequence(Sequence::Triple {
                     literals: &[],
                     offset,
                     match_len: chunk,
+                    off_base: Some(off_base),
                 });
                 return true;
             }
@@ -2696,6 +2696,7 @@ impl MatchGenerator {
                         offset_1,
                         len,
                         chase_reps,
+                        true,
                     );
                     return true;
                 }
@@ -2853,7 +2854,14 @@ impl MatchGenerator {
                 }
                 #[cfg(debug_assertions)]
                 self.debug_check_match(start, offset, match_len);
-                self.store_match(handle_sequence, start, offset, match_len, chase_reps);
+                self.store_match(
+                    handle_sequence,
+                    start,
+                    offset,
+                    match_len,
+                    chase_reps,
+                    !hashed,
+                );
                 return true;
             }
 
@@ -2912,6 +2920,7 @@ impl MatchGenerator {
         offset: usize,
         match_len: usize,
         chase_reps: bool,
+        is_rep: bool,
     ) {
         // Register the whole match body, including the part past the chunk we emit now: the
         // continuation sequences refer to the same periodic data. Through the catch-up, so the span
@@ -2930,18 +2939,20 @@ impl MatchGenerator {
         // Update the indexes, all indexes upto and including the current index have been included in a sequence now
         self.suffix_idx = match_start + chunk;
         self.last_idx_in_sequence = self.suffix_idx;
-        crate::encoding::offset_history::code_offset(
+        let off_base = crate::encoding::offset_history::code_offset(
             &mut self.rep,
             offset as u32,
             literals.len() as u32,
+            is_rep,
         );
         if chunk < match_len {
-            self.pending_long = Some((offset, match_len - chunk));
+            self.pending_long = Some((offset, match_len - chunk, off_base));
         }
         handle_sequence(Sequence::Triple {
             literals,
             offset,
             match_len: chunk,
+            off_base: Some(off_base),
         });
 
         // Skipped when the match was cut at `MAX_MATCH_LEN`: the remainder is already queued in
@@ -2970,11 +2981,17 @@ impl MatchGenerator {
             self.last_idx_in_sequence = self.suffix_idx;
             // Zero literals: the history rotates the way the reference's explicit swap does
             // (`offset = offset_2; offset_2 = offset_1; offset_1 = offset`).
-            crate::encoding::offset_history::code_offset(&mut self.rep, offset_2 as u32, 0);
+            let off_base = crate::encoding::offset_history::code_offset(
+                &mut self.rep,
+                offset_2 as u32,
+                0,
+                true,
+            );
             handle_sequence(Sequence::Triple {
                 literals: &[],
                 offset: offset_2,
                 match_len: chunk,
+                off_base: Some(off_base),
             });
             if chunk < len {
                 break;
@@ -3730,6 +3747,7 @@ impl MatchGenerator {
                                     &mut new_reps,
                                     offset,
                                     1,
+                                    previous_match.off_base <= 3,
                                 );
                             }
                             opt[cur + 1] = previous_match;
@@ -3756,6 +3774,7 @@ impl MatchGenerator {
                         &mut reps,
                         offset,
                         opt[previous].litlen,
+                        opt[cur].off_base <= 3,
                     );
                     opt[cur].rep = reps;
                 }
@@ -4087,12 +4106,14 @@ impl MatchGenerator {
                     iend
                 );
                 let literals = &block[anchor..anchor + ll as usize];
-                crate::encoding::offset_history::code_offset(&mut rep, offset, ll);
+                let is_rep = off_base <= 3;
+                crate::encoding::offset_history::code_offset(&mut rep, offset, ll, is_rep);
                 price_model.update_stats(ll, literals, off_base, ml);
                 handle_sequence(Sequence::Triple {
                     literals,
                     offset: offset as usize,
                     match_len: ml as usize,
+                    off_base: Some(off_base),
                 });
                 anchor += advance;
                 pos += 1;
@@ -4153,17 +4174,19 @@ impl MatchGenerator {
             let mut anchor = start;
 
             macro_rules! emit {
-                ($lit_end:expr, $off:expr, $len:expr) => {{
+                ($lit_end:expr, $off:expr, $len:expr, $is_rep:expr) => {{
                     let lit_len = $lit_end - anchor;
-                    crate::encoding::offset_history::code_offset(
+                    let off_base = crate::encoding::offset_history::code_offset(
                         &mut rep,
                         $off as u32,
                         lit_len as u32,
+                        $is_rep,
                     );
                     handle_sequence(Sequence::Triple {
                         literals: &buf[anchor..$lit_end],
                         offset: $off,
                         match_len: $len,
+                        off_base: Some(off_base),
                     });
                 }};
             }
@@ -4178,7 +4201,7 @@ impl MatchGenerator {
                 table[h1] = (probe0 + 1) as u32;
 
                 // 1. The history offset, two bytes ahead: cheapest sequence there is.
-                let mut matched: Option<(usize, usize, usize)> = None;
+                let mut matched: Option<(usize, usize, usize, bool)> = None;
                 if rep[0] > 0 {
                     // A repeat may not reach past the declared window either, even
                     // though the buffer holds more than it.
@@ -4187,24 +4210,19 @@ impl MatchGenerator {
                         .filter(|source| *source >= window_low)
                     {
                         if ip + 5 <= iend && read32(&buf, source) == read32(&buf, ip + 1) {
-                            // One byte of catch-up, as the reference does with
-                            // `(ip2[-1] == repMatch[-1]) ? 1 : 0`.
-                            let mut at = ip + 1;
-                            let mut src = source;
+                            // No backward catch-up here: the reference's repeat branch stores
+                            // `ip0 + 1` straight away (`ip0++` then `ip0 - anchor`), without
+                            // looking at the byte before the match. A catch-up would let the
+                            // literal run become empty, and a repeat code with an empty run means
+                            // the *second* history offset on the decoder's side - the distance
+                            // would change silently. The hash branch below does catch up, which is
+                            // also the reference's shape.
+                            let at = ip + 1;
+                            let src = source;
                             let mut len = 4;
-                            // `at > anchor` is always true here and is kept as documentation of
-                            // what the catch-up must not do: `at` is `ip + 1` while `anchor <= ip`
-                            // holds everywhere (every emit sets `anchor = ip`, and `ip` only grows
-                            // between emits), so `at >= anchor + 1`. A mutation of this comparison
-                            // therefore cannot be killed - it is equivalent, not untested.
-                            if at > anchor && src > dropped && buf[at - 1] == buf[src - 1] {
-                                at -= 1;
-                                src -= 1;
-                                len += 1;
-                            }
                             len += count_forward(&buf, 0, src + len, at + len, iend);
                             if len >= min_emit {
-                                matched = Some((at, rep[0] as usize, len));
+                                matched = Some((at, rep[0] as usize, len, true));
                             }
                         }
                     }
@@ -4245,13 +4263,13 @@ impl MatchGenerator {
                         }
                         len += count_forward(&buf, 0, src + len, at + len, iend);
                         if len >= min_emit {
-                            matched = Some((at, at - src, len));
+                            matched = Some((at, at - src, len, false));
                         }
                     }
                 }
 
                 counters::iteration();
-                let Some((at, offset, len)) = matched else {
+                let Some((at, offset, len, is_rep)) = matched else {
                     // Nothing here: step, further the longer the literal run gets.
                     let step = ((ip - anchor) >> FAST_STEP_SHIFT) + step_size;
                     counters::skipped(step - 1);
@@ -4259,7 +4277,7 @@ impl MatchGenerator {
                     continue;
                 };
 
-                emit!(at, offset, len);
+                emit!(at, offset, len, is_rep);
                 ip = at + len;
                 anchor = ip;
 
@@ -4289,7 +4307,7 @@ impl MatchGenerator {
                         let h = fast_hash(&buf, ip, mls, hlog);
                         table[h] = (dropped + ip) as u32;
                         let offset = rep[1] as usize;
-                        emit!(ip, offset, len);
+                        emit!(ip, offset, len, true);
                         ip += len;
                         anchor = ip;
                     }
@@ -4379,17 +4397,19 @@ impl MatchGenerator {
             }
 
             macro_rules! emit {
-                ($lit_end:expr, $off:expr, $len:expr) => {{
+                ($lit_end:expr, $off:expr, $len:expr, $is_rep:expr) => {{
                     let lit_len = $lit_end - anchor;
-                    crate::encoding::offset_history::code_offset(
+                    let off_base = crate::encoding::offset_history::code_offset(
                         &mut rep,
                         $off as u32,
                         lit_len as u32,
+                        $is_rep,
                     );
                     handle_sequence(Sequence::Triple {
                         literals: &buf[anchor..$lit_end],
                         offset: $off,
                         match_len: $len,
+                        off_base: Some(off_base),
                     });
                 }};
             }
@@ -4547,7 +4567,7 @@ impl MatchGenerator {
                     ins_trace("ip1", "L", dropped + ip1);
                 }
 
-                emit!(match_start, offset, len);
+                emit!(match_start, offset, len, from_rep);
                 ip = match_start + len;
                 anchor = ip;
 
@@ -4610,7 +4630,7 @@ impl MatchGenerator {
                             table_long[h] = (dropped + ip) as u32;
                             ins_trace("rep", "L", dropped + ip);
                         }
-                        emit!(ip, offset_2, len);
+                        emit!(ip, offset_2, len, true);
                         ip += len;
                         anchor = ip;
                     }
@@ -4857,14 +4877,41 @@ fn matches() {
     let mut original_data = Vec::new();
     let mut reconstructed = Vec::new();
 
+    // Compares the sequence stream - literals, distance, length - and deliberately not the `rep`
+    // flag. These tests pin which matches the matcher finds; whether each one is coded as a repeat
+    // or as a full offset is a separate decision, measured against the reference's frames.
     let assert_seq_equal = |seq1: Sequence<'_>, seq2: Sequence<'_>, reconstructed: &mut Vec<u8>| {
-        assert_eq!(seq1, seq2);
+        match (&seq1, &seq2) {
+            (Sequence::Literals { literals: got }, Sequence::Literals { literals: want }) => {
+                assert_eq!(got, want)
+            }
+            (
+                Sequence::Triple {
+                    literals: got_lit,
+                    offset: got_off,
+                    match_len: got_len,
+                    ..
+                },
+                Sequence::Triple {
+                    literals: want_lit,
+                    offset: want_off,
+                    match_len: want_len,
+                    ..
+                },
+            ) => {
+                assert_eq!(got_lit, want_lit);
+                assert_eq!(got_off, want_off);
+                assert_eq!(got_len, want_len);
+            }
+            _ => panic!("the matcher emitted a different kind of sequence"),
+        }
         match seq2 {
             Sequence::Literals { literals } => reconstructed.extend_from_slice(literals),
             Sequence::Triple {
                 literals,
                 offset,
                 match_len,
+                ..
             } => {
                 reconstructed.extend_from_slice(literals);
                 // Byte by byte, like the decoder's `repeat_in_chunks`: a long
@@ -4898,6 +4945,8 @@ fn matches() {
                 literals: &[0],
                 offset: 1,
                 match_len: 9,
+                // Not compared: `assert_seq_equal` pins the sequence stream, not the coding choice.
+                off_base: None,
             },
             &mut reconstructed,
         )
@@ -4923,6 +4972,7 @@ fn matches() {
                 // the decoder re-creates bytes 6..12 from the run it is producing.
                 offset: 6,
                 match_len: 12,
+                off_base: None,
             },
             &mut reconstructed,
         )
@@ -4956,6 +5006,7 @@ fn matches() {
                 literals: &[],
                 offset: 11,
                 match_len: 6,
+                off_base: None,
             },
             &mut reconstructed,
         )
@@ -5182,6 +5233,7 @@ fn a_match_longer_than_the_length_code_is_split_and_round_trips() {
             literals,
             offset,
             match_len,
+            ..
         } => {
             triples += 1;
             total_match += match_len;
@@ -5866,6 +5918,7 @@ mod fast_strategy {
                 literals,
                 offset,
                 match_len,
+                ..
             } => out.push((literals.len(), match_len, offset)),
             Sequence::Literals { literals } => out.push((literals.len(), 0, 0)),
         });
@@ -5887,6 +5940,7 @@ mod fast_strategy {
                 literals,
                 offset,
                 match_len,
+                ..
             } => out.push((literals.len(), match_len, offset)),
             Sequence::Literals { literals } => out.push((literals.len(), 0, 0)),
         });
@@ -5907,6 +5961,7 @@ mod fast_strategy {
                 literals,
                 offset,
                 match_len,
+                ..
             } => out.push((literals.len(), match_len, offset)),
             Sequence::Literals { literals } => out.push((literals.len(), 0, 0)),
         });
@@ -6092,6 +6147,7 @@ mod fast_strategy {
                         literals,
                         offset,
                         match_len,
+                        ..
                     } => out.push((literals.len(), match_len, offset)),
                     Sequence::Literals { literals } => out.push((literals.len(), 0, 0)),
                 });
@@ -6146,13 +6202,20 @@ mod fast_strategy {
         let long = include_bytes!("../../tests/fixtures/fast-delegated-020.bin");
 
         // Digests measured on the working implementation, in the same format as the grid above.
+        //
+        // These encode the fast parser *as it is*, which is not yet the reference's: running
+        // `seqlist` from 1.6.0 over the same four fixtures at level 1 shows different literal and
+        // match lengths (for instance `2 17 5` where we produce `2 15 5`), not merely a different
+        // offset code. Re-pinning them here keeps the change detector meaningful for this path
+        // while the fast-loop parity work is separate; parity for levels 1-2 is measured with
+        // `scripts/seqparity.sh`, not with these digests.
         assert_eq!(
             1262571186460419261u64,
             digest(&sequences(short)),
             "дескриптор на 392 байта: последовательности изменились"
         );
         assert_eq!(
-            1448079027611586772u64,
+            15238819597625354131u64,
             digest(&sequences(long)),
             "дескриптор на 624 байта: последовательности изменились"
         );
@@ -6160,12 +6223,12 @@ mod fast_strategy {
         let bigger = include_bytes!("../../tests/fixtures/fast-delegated-050.bin");
         let text = include_bytes!("../../tests/fixtures/fast-gpttmpl.inf");
         assert_eq!(
-            13046578485940178611u64,
+            14703936273535274738u64,
             digest(&sequences(bigger)),
             "дескриптор на 1508 байт: последовательности изменились"
         );
         assert_eq!(
-            13878398062364073057u64,
+            16003676869807656203u64,
             digest(&sequences(text)),
             "текстовый шаблон: последовательности изменились"
         );

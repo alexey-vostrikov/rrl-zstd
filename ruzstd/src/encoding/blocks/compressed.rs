@@ -70,10 +70,21 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             literals,
             offset,
             match_len,
+            off_base,
         } => {
             literals_vec.extend_from_slice(literals);
             let ll = literals.len() as u32;
-            let of = code_offset(&mut rep_offsets, offset as u32, ll);
+            // The matcher's code is authoritative - it is the reference's `offBase`, produced where
+            // the match was found. Deriving it here from the distance needs a repeat history that
+            // evolves exactly like the matcher's; it does not, across block boundaries, which cost
+            // the decoder a desynchronised history. `None` is only the hand-built test sequences.
+            let of = match off_base {
+                Some(code) => {
+                    let _ = &mut rep_offsets;
+                    code
+                }
+                None => code_offset(&mut rep_offsets, offset as u32, ll, false),
+            };
             #[cfg(feature = "instrumentation")]
             seqdump::push(
                 ll,

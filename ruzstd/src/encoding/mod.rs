@@ -305,6 +305,19 @@ pub enum Sequence<'data> {
         literals: &'data [u8],
         offset: usize,
         match_len: usize,
+        /// The offset code the matcher decided on, as the reference's `offBase`.
+        ///
+        /// `None` means "derive it from the distance", which is only correct when the reader's
+        /// repeat history is the initial one - some tests build sequences by hand and rely on that.
+        ///
+        /// The reference carries `offBase` out of the match loop (`ZSTD_storeSeqOnly`) rather than
+        /// recomputing it from the distance, because the two are not interchangeable: a *search*
+        /// that happens to land on a distance equal to a repeat offset is still written as a full
+        /// offset, while a repeat check writes `REPCODE1_TO_OFFBASE`. The distance alone cannot
+        /// tell them apart, and the repeat history cannot be recomputed in the sequence writer
+        /// without risking a different evolution than the matcher's - which desynchronised the
+        /// decoder on inputs whose blocks do not align with the history updates.
+        off_base: Option<u32>,
     },
     /// This is returned as the last sequence in a block
     ///

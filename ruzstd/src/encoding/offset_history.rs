@@ -48,19 +48,30 @@ pub(crate) const INITIAL_REP_OFFSETS: [u32; 3] = [1, 4, 8];
 ///
 /// An offset of zero has no encoding at all; it is a bug in the matcher and panics rather than
 /// producing a block that decodes into garbage.
-pub(crate) fn code_offset(rep: &mut [u32; 3], offset: u32, lit_len: u32) -> u32 {
+pub(crate) fn code_offset(rep: &mut [u32; 3], offset: u32, lit_len: u32, is_rep: bool) -> u32 {
     let [r0, r1, r2] = *rep;
     assert!(
         offset > 0,
         "matcher produced a zero offset, which has no zstd encoding"
     );
 
-    if lit_len > 0 {
-        if offset == r0 {
+    // `is_rep` is the matcher's own decision, not something this function can re-derive. The
+    // reference carries it as `offBase`: a repeat check writes `REPCODE1_TO_OFFBASE`, a search
+    // writes `offset + 3`, and a search whose distance happens to equal a repeat offset is still a
+    // full offset. Deciding from the distance alone got one sequence in 651 wrong on the 400 KB log
+    // at level 5 - `ll=0, ml=43, off=238` where `rep[1]` was also 238.
+    if is_rep {
+        assert!(
+            offset == r0 || (lit_len == 0 && offset == r1),
+            "matcher reported a repeat the history does not support: offset={}, lit_len={}, rep={:?}",
+            offset,
+            lit_len,
+            rep
+        );
+        if lit_len > 0 {
             // The only code that leaves the history untouched.
             return 1;
         }
-    } else if offset == r1 {
         *rep = [r1, r0, r2];
         return 1;
     }
@@ -149,7 +160,7 @@ mod tests {
             };
 
             let repeat = repeat_offsets(encoder, lit_len).contains(&offset);
-            let of = code_offset(&mut encoder, offset, lit_len);
+            let of = code_offset(&mut encoder, offset, lit_len, repeat);
             let decoded = do_offset_history(of, lit_len, &mut decoder);
 
             assert!(of > 0, "of must never be zero");
@@ -177,36 +188,36 @@ mod tests {
     fn repeat_codes_are_used_when_the_offset_is_in_the_history() {
         // Literals present: only `rep[0]` has a short code, and it leaves the history alone.
         let mut rep = [100, 200, 300];
-        assert_eq!(code_offset(&mut rep, 100, 5), 1);
+        assert_eq!(code_offset(&mut rep, 100, 5, true), 1);
         assert_eq!(rep, [100, 200, 300]);
 
         // `rep[1]` and `rep[2]` are full offsets with literals present.
         let mut rep = [100, 200, 300];
-        assert_eq!(code_offset(&mut rep, 200, 5), 203);
+        assert_eq!(code_offset(&mut rep, 200, 5, false), 203);
         assert_eq!(rep, [200, 100, 200]);
 
         let mut rep = [100, 200, 300];
-        assert_eq!(code_offset(&mut rep, 300, 1), 303);
+        assert_eq!(code_offset(&mut rep, 300, 1, false), 303);
         assert_eq!(rep, [300, 100, 200]);
 
         // Empty literal run: code 1 addresses `rep[1]` and rotates the history.
         let mut rep = [100, 200, 300];
-        assert_eq!(code_offset(&mut rep, 200, 0), 1);
+        assert_eq!(code_offset(&mut rep, 200, 0, true), 1);
         assert_eq!(rep, [200, 100, 300]);
 
         // `rep[2]` with an empty run is a full offset, not code 2.
         let mut rep = [100, 200, 300];
-        assert_eq!(code_offset(&mut rep, 300, 0), 303);
+        assert_eq!(code_offset(&mut rep, 300, 0, false), 303);
         assert_eq!(rep, [300, 100, 200]);
 
         // `rep[0] - 1` with an empty run is a full offset, not code 3.
         let mut rep = [100, 200, 300];
-        assert_eq!(code_offset(&mut rep, 99, 0), 102);
+        assert_eq!(code_offset(&mut rep, 99, 0, false), 102);
         assert_eq!(rep, [99, 100, 200]);
 
         // `rep[0]` itself cannot be addressed with an empty literal run.
         let mut rep = [100, 200, 300];
-        assert_eq!(code_offset(&mut rep, 100, 0), 103);
+        assert_eq!(code_offset(&mut rep, 100, 0, false), 103);
         assert_eq!(rep, [100, 100, 200]);
     }
 

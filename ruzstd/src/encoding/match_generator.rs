@@ -2432,6 +2432,19 @@ pub(crate) struct MatchGenerator {
     /// Data window we are operating on to find matches
     /// The data we want to find matches for is in the last slice
     window: Vec<WindowEntry>,
+    /// The last [`Self::max_window_size`] bytes of the source as one contiguous run, with
+    /// [`Self::flat_dropped`] counting the bytes trimmed off its front.
+    ///
+    /// The window entries above are *not* contiguous: block boundaries and the carried
+    /// overlap leave gaps between them, so a match whose source starts in one entry and runs
+    /// into the next cannot be counted there at all. The reference compares inside a single
+    /// contiguous buffer and has no such seam. Counting in a flat mirror is what lets a repeat
+    /// or a chain candidate be measured across a block boundary; the entries stay for the
+    /// suffix stores, which are per block by construction.
+    flat: Vec<u8>,
+    /// Bytes trimmed off the front of [`Self::flat`], i.e. the source position `0` of the
+    /// mirror corresponds to source position `flat_dropped`.
+    flat_dropped: usize,
     window_size: usize,
     #[cfg(debug_assertions)]
     concat_window: Vec<u8>,
@@ -2546,6 +2559,8 @@ impl MatchGenerator {
         Self {
             max_window_size: max_size,
             window: Vec::new(),
+            flat: Vec::new(),
+            flat_dropped: 0,
             window_size: 0,
             #[cfg(debug_assertions)]
             concat_window: Vec::new(),
@@ -3300,13 +3315,16 @@ impl MatchGenerator {
     /// reference applies it on that path only.
     fn extend_backwards(&self, offset: usize, literals_len: usize) -> usize {
         let last = self.window.last().unwrap();
+        // Compared in the contiguous mirror, like the counts: the source byte is one step
+        // further back for every byte absorbed, so it walks backwards through the same buffer
+        // the cursor is in, and the entries would stop it at a block seam.
+        let cursor_idx = self.flat.len() - (last.data.len() - self.suffix_idx);
         let mut back = 0;
         while back < literals_len {
-            let target = last.data[self.suffix_idx - 1 - back];
-            let Some(source) = self.source_byte_at(self.suffix_idx, offset + 1 + back) else {
+            let Some(source_idx) = cursor_idx.checked_sub(offset + 1 + back) else {
                 break;
             };
-            if target != source {
+            if self.flat[cursor_idx - 1 - back] != self.flat[source_idx] {
                 break;
             }
             back += 1;
@@ -3316,12 +3334,6 @@ impl MatchGenerator {
 
     /// The byte `distance` before the cursor, which may live in an older window
     /// entry than the current one.
-    fn source_byte_at(&self, pos: usize, distance: usize) -> Option<u8> {
-        self.window.iter().rev().find_map(|entry| {
-            let index = (entry.base_offset + pos) as isize - distance as isize;
-            (index >= 0 && (index as usize) < entry.data.len()).then(|| entry.data[index as usize])
-        })
-    }
 
     /// What a match is worth: the literals it saves, minus the bits its offset costs.
     #[inline(always)]
@@ -3438,109 +3450,40 @@ impl MatchGenerator {
         if offset == 0 {
             return 0;
         }
-        let last_idx = self.window.len() - 1;
-        let last = &self.window[last_idx];
+        let last = self.window.last().unwrap();
         let limit = last.data.len() - pos;
         if limit < self.min_match {
             return 0;
         }
-        let cursor = &last.data[pos..pos + limit];
+        // Count in the contiguous mirror, not in the window entries. The entries are not
+        // adjacent - block boundaries leave gaps and the carried overlap leaves repeats - so a
+        // source that starts in one entry and runs into the next has no single slice to compare
+        // against there. The reference never meets this seam because its window is one buffer;
+        // the mirror gives the same property, and `flat_dropped` keeps the positions honest when
+        // the front is trimmed.
+        //
+        // The cursor sits `pos` bytes into the newest block, which is the tail of the mirror.
+        let cursor_idx = self.flat.len() - (last.data.len() - pos);
+        let Some(source_idx) = cursor_idx.checked_sub(offset) else {
+            return 0;
+        };
+        if self.flat.len() - source_idx < self.min_match {
+            return 0;
+        }
+        let cursor = &self.flat[cursor_idx..];
+        let source = &self.flat[source_idx..];
 
         // The reference checks four bytes before it counts anything
         // (`MEM_read32(repMatch) == MEM_read32(ip2)` in the rep path). Without a
         // pre-check of its own this function scanned far more than it matched: on
         // incompressible data the uncapped overlap scan cost the matcher a second
         // pass over every position (random-016k: 6.6 -> 12.7 ms debug).
-        //
-        // The common case is the source sitting in this very entry, and then the
-        // check is one word comparison. Resolving the window entry first would be
-        // worse: most calls are rejected here and would pay for that scan.
         let pre = offset.min(self.min_match - 1).min(limit);
-        if pre > 0 {
-            if offset <= pos {
-                let source = &last.data[pos - offset..pos - offset + pre];
-                if !Self::short_eq(&cursor[..pre], source) {
-                    return 0;
-                }
-            } else {
-                // The source starts in an older entry. Locate it once and compare a slice, the
-                // way the whole count below does, rather than resolving each byte separately:
-                // `source_byte_at` walks the window, so per-byte resolution paid that walk up to
-                // `pre` times for one answer.
-                //
-                // Only when the pre-check range straddles an entry boundary does it fall back to
-                // per-byte resolution, and that cannot change an answer: the bytes compared are
-                // the same either way.
-                let located = self
-                    .window
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find_map(|(idx, entry)| {
-                        let index = (entry.base_offset + pos) as isize - offset as isize;
-                        (index >= 0 && (index as usize) < entry.data.len())
-                            .then_some((idx, index as usize))
-                    });
-                let Some((entry_idx, index)) = located else {
-                    return 0;
-                };
-                let entry = &self.window[entry_idx];
-                if index + pre <= entry.data.len() {
-                    if !Self::short_eq(&cursor[..pre], &entry.data[index..index + pre]) {
-                        return 0;
-                    }
-                } else {
-                    for (i, &target) in cursor[..pre].iter().enumerate() {
-                        let Some(source) = self.source_byte_at(pos, offset - i) else {
-                            return 0;
-                        };
-                        if target != source {
-                            return 0;
-                        }
-                    }
-                }
-            }
-        }
-
-        // The window entries are contiguous: an entry holding data at distance
-        // `base_offset + pos` from the cursor. Find the one that starts at
-        // the byte we are interested in.
-        //
-        // A partition point over `base_offset` looked like the obvious win here - the entries are
-        // ordered, and the scan examined 7.8 of them per call on `data.xml` at level 7. It measured
-        // worse: 142.7 G instructions in this function against 121.8 G, and 205.9 G for the run
-        // against 184.9 G. With sixteen entries the binary search's branches cost more than the
-        // linear scan it replaces, which is also why the reference does not search here at all -
-        // it compares against a contiguous buffer. The scan stays (see docs/match-count.md).
-        let start = self
-            .window
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(idx, entry)| {
-                counters::back_locate_step();
-                let index = (entry.base_offset + pos) as isize - offset as isize;
-                (index >= 0 && (index as usize) < entry.data.len()).then_some((idx, index as usize))
-            });
-        let Some((mut entry_idx, mut index)) = start else {
+        if pre > 0 && !Self::short_eq(&cursor[..pre], &source[..pre]) {
             return 0;
-        };
-
-        let mut matched = 0;
-        while matched < limit && entry_idx <= last_idx {
-            let entry = &self.window[entry_idx];
-            let available = (entry.data.len() - index).min(limit - matched);
-            let common = Self::common_prefix_len(
-                &entry.data[index..index + available],
-                &cursor[matched..matched + available],
-            );
-            matched += common;
-            if common < available {
-                break;
-            }
-            entry_idx += 1;
-            index = 0;
         }
+
+        let matched = Self::common_prefix_len(&source[..limit], &cursor[..limit]);
         counters::back_scan_bytes(matched);
         matched
     }
@@ -4787,6 +4730,23 @@ impl MatchGenerator {
         self.reserve(data.len(), reuse_space);
         #[cfg(debug_assertions)]
         self.concat_window.extend_from_slice(&data);
+
+        // Keep the contiguous mirror in step with the entries. Trimmed with the same policy as
+        // the fast path's buffer: only once it holds a block more than the window needs, because
+        // every trim moves the whole window. The mirror must lag the entries by nothing, so the
+        // push below appends before any suffix store reads it.
+        self.flat.extend_from_slice(&data);
+        let keep = self.max_window_size;
+        // The window plus the block, not the window alone. The reference measures its history
+        // back from the end of the enclosing block, and it compresses the split sub-blocks
+        // without moving that end: during a sub-block the reach is `windowLog` measured from the
+        // outer block's last byte, which is up to one block further than the sub-block's own end.
+        // Trimming to `keep` exactly cut that tail and cost 385 bytes on `log.txt` at level 5.
+        if self.flat.len() > keep + data.len() {
+            let excess = self.flat.len() - keep;
+            self.flat.drain(..excess);
+            self.flat_dropped += excess;
+        }
 
         if let Some(last_len) = self.window.last().map(|last| last.data.len()) {
             for entry in self.window.iter_mut() {

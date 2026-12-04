@@ -119,20 +119,6 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
     ) {
         state.last_huff_table.replace(table);
     }
-    #[cfg(feature = "instrumentation")]
-    if std::env::var_os("ENCTRACE").is_some() {
-        std::eprintln!(
-            "SECT src={} lit_regen={} lit_bytes={} seqs={}",
-            literals_vec.len()
-                + sequences
-                    .iter()
-                    .map(|s| s.ll as usize + s.ml as usize)
-                    .sum::<usize>(),
-            literals_vec.len(),
-            writer.index() / 8 - lit_start_len,
-            sequences.len()
-        );
-    }
 
     // sequences section
 
@@ -232,7 +218,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
         );
 
         #[cfg(feature = "instrumentation")]
-        let _modes_trace = std::env::var_os("ENCTRACE").map(|_| {
+        let _modes_trace = {
             fn name(m: &FseTableMode<'_>) -> &'static str {
                 match m {
                     FseTableMode::Predefined(_) => "pre",
@@ -253,7 +239,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
                 state.fse_tables.ml_previous.is_some(),
                 state.fse_tables.of_previous.is_some(),
             );
-        });
+        };
         writer.write_bits(encode_fse_table_modes(&ll_mode, &ml_mode, &of_mode), 8);
 
         encode_table(&ll_mode, &mut writer);
@@ -727,7 +713,7 @@ fn encode_sequences(
     write_state(ll_mode, ll_state, writer);
 
     #[cfg(feature = "instrumentation")]
-    if std::env::var_os("ENCTRACE").is_some() {
+    {
         std::eprintln!(
             "EST nbSeq={} ll_log={} ml_log={} of_log={} llv={:?} mlv={:?} ofv={:?} at_bit={}",
             codes.len(),

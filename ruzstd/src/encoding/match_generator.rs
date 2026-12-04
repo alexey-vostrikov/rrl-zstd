@@ -2553,20 +2553,6 @@ pub(crate) struct MatchGenerator {
     search_log: u32,
 }
 
-/// Диапазон позиций для трассировки: `<prefix>_LO`/`<prefix>_HI`, верхняя граница
-/// по умолчанию — сорок позиций после нижней.
-#[cfg(feature = "instrumentation")]
-fn trace_range(prefix: &str) -> Option<(usize, usize)> {
-    let lo: usize = std::env::var_os(format!("{prefix}_LO"))?
-        .to_string_lossy()
-        .parse()
-        .ok()?;
-    let hi: usize = std::env::var_os(format!("{prefix}_HI"))
-        .and_then(|v| v.to_string_lossy().parse().ok())
-        .unwrap_or(lo + 40);
-    Some((lo, hi))
-}
-
 impl MatchGenerator {
     /// max_size defines how many bytes will be used at most in the window used for matching
     fn new(max_size: usize) -> Self {
@@ -2970,30 +2956,13 @@ impl MatchGenerator {
         // Update the indexes, all indexes upto and including the current index have been included in a sequence now
         self.suffix_idx = match_start + chunk;
         self.last_idx_in_sequence = self.suffix_idx;
-        #[cfg(feature = "instrumentation")]
-        let rep_before = self.rep;
         let off_base = crate::encoding::offset_history::code_offset(
             &mut self.rep,
             offset as u32,
             literals.len() as u32,
             is_rep,
         );
-        #[cfg(feature = "instrumentation")]
-        if let Some((lo, hi)) = trace_range("REPTR") {
-            if match_start >= lo && match_start <= hi {
-                std::eprintln!(
-                    "STORE start={} len={} off={} ll={} is_rep={} rep_before={:?} rep_after={:?} code={}",
-                    match_start,
-                    match_len,
-                    offset,
-                    literals.len(),
-                    is_rep,
-                    rep_before,
-                    self.rep,
-                    off_base
-                );
-            }
-        }
+
         if chunk < match_len {
             self.pending_long = Some((offset, match_len - chunk, off_base));
         }
@@ -3021,21 +2990,7 @@ impl MatchGenerator {
                 break;
             }
             let offset_2 = self.rep[1] as usize;
-            let chase_hit = self.rep_match_at(offset_2);
-            #[cfg(feature = "instrumentation")]
-            if let Some((lo, hi)) = trace_range("CHASE") {
-                if self.suffix_idx >= lo && self.suffix_idx <= hi {
-                    std::eprintln!(
-                        "CHASE idx={} off2={} hit={:?} rem={} tail={}",
-                        self.suffix_idx,
-                        offset_2,
-                        chase_hit,
-                        remaining,
-                        self.search_tail()
-                    );
-                }
-            }
-            let Some(len) = chase_hit else {
+            let Some(len) = self.rep_match_at(offset_2) else {
                 break;
             };
             let chunk = len.min(MAX_MATCH_LEN);
@@ -4604,10 +4559,6 @@ impl MatchGenerator {
                             break;
                         }
                         let len = 4 + count_forward(&buf, 0, source + 4, ip + 4, iend);
-                        #[cfg(feature = "instrumentation")]
-                        if std::env::var_os("REP_TRACE").is_some() {
-                            std::eprintln!("REPCHASE {} {} off2={}", dropped + ip, len, offset_2);
-                        }
                         // Short table first, then long - the reference's order in the repeat
                         // chase (`hashSmall[...]` then `hashLong[...]`).
                         let h = fast_hash(&buf, ip, mls, hbits_s);
@@ -4813,9 +4764,17 @@ impl MatchGenerator {
                 finder.prepare();
             }
             self.row_buf.extend_from_slice(&data);
-            let limit = 2 * self.max_window_size;
+            // The window is history *before* this block, so the block in progress sits on top of it
+            // and cannot be counted against it. Trimming to `max_window_size` in total left
+            // `max_window_size - block_len` bytes of history, and `RowFinder::search` measures its
+            // reach from the cursor, not from the block start: on the 8.6 MB log at level 9, in the
+            // 73 728-byte block starting at 8 331 264, the low limit came out 4 210 688 whereas the
+            // data only carried 4 123 147 bytes back. The reference found a 6-byte match through
+            // offset 4 133 616 there; we could not see it and emitted two literals plus a 5-byte
+            // match instead.
+            let limit = 2 * self.max_window_size + data.len();
             if self.row_buf.len() > limit {
-                let excess = self.row_buf.len() - self.max_window_size;
+                let excess = self.row_buf.len() - self.max_window_size - data.len();
                 self.row_buf.drain(..excess);
                 let finder = self.row.as_mut().unwrap();
                 finder.trim_front(excess);
@@ -4837,9 +4796,11 @@ impl MatchGenerator {
             // dropping bytes from the front only advances its `base`. Clearing the tables instead
             // cost 8 million words per trim and, worse, changed the output - it threw away
             // everything the tree had learned about the window it was still allowed to search.
-            let limit = 2 * self.max_window_size;
+            // Same rule as the row buffer: the window is history before the block, so the block in
+            // progress is kept on top of it rather than counted inside it.
+            let limit = 2 * self.max_window_size + data.len();
             if self.bt_buf.len() > limit {
-                let excess = self.bt_buf.len() - self.max_window_size;
+                let excess = self.bt_buf.len() - self.max_window_size - data.len();
                 // Never cut into the frame's reserved prefix: positions below
                 // `WINDOW_START_INDEX` are not real data.
                 let excess = excess.min(self.bt_buf.len() - WINDOW_START_INDEX);

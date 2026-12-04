@@ -1615,17 +1615,26 @@ impl BtTree {
     ///
     /// The first candidate is the chain link [`Self::update_dubt`] left in the node's *smaller*
     /// slot, not a hash lookup: the hash already points at the newest position of the bucket.
-    fn insert_dubt1(&mut self, data: &[u8], curr: usize, nb_compares: u32) {
+    fn insert_dubt1(&mut self, data: &[u8], curr: usize, nb_compares: u32, unsort_limit: usize) {
         let match_index = self.nodes[2 * (curr & self.mask)] as usize;
         // The mark needs no explicit clearing: `descend` finishes by writing 0 to both of this
         // position's slots, which is exactly how the reference drops it.
-        // `ZSTD_insertDUBT1` is passed `unsortLimit = MAX(btLow, windowLow)` by the batch-sort loop
-        // (`zstd_lazy.c:303`); its own `btLow` is only `curr - btMask`. Taking the ring's edge here
-        // instead let the descent run past candidates the reference stops at.
-        let bt_low = curr
-            .saturating_sub(self.mask)
-            .max(self.lowest_match_index(curr));
-        self.descend(data, curr, match_index, nb_compares, bt_low);
+        //
+        // `btLow` is the *caller's* `unsortLimit`, not one recomputed from `curr`. The batch-sort
+        // loop passes the number `ZSTD_DUBT_findBestMatch` already derived for the position being
+        // searched (`zstd_lazy.c:303`), and that is `MAX(curr - btMask, windowLow)` of the search,
+        // not of the node being sorted. The two differ by the span between them, and a candidate
+        // landing in between is exactly where the reference stops and this port did not.
+        //
+        // Measured on the 8.6 MB log, level 13. Block 38, search at 2 555 303: the stack walk
+        // yields node 2 434 333, whose own `curr - btMask` is 337 182, while the search's
+        // `unsortLimit` is 458 152. Candidate 401 167 sits between them. The reference breaks
+        // there (`matchIndex <= btLow`); with the per-node limit this port kept descending -
+        // 2 263 916 -> 2 139 420 -> 1 804 088 -> 1 005 114 - and wrote 1 005 114 into node
+        // 2 498 319's child slot, which the reference leaves alone. The later search at 2 641 018
+        // followed that link instead of the reference's chain on to 1 292 656, and took 18 bytes
+        // through 129 231 where the reference takes 32 through 1 348 362.
+        self.descend(data, curr, match_index, nb_compares, unsort_limit);
     }
 
     /// Whether a node still carries the unsorted mark. Read from the slot itself, as the reference
@@ -1906,7 +1915,7 @@ impl BtTree {
         match_index = previous_candidate;
         while match_index != 0 {
             let next_candidate = self.nodes[2 * (match_index & self.mask) + 1] as usize;
-            self.insert_dubt1(data, match_index, nb_candidates);
+            self.insert_dubt1(data, match_index, nb_candidates, unsort_limit);
             match_index = next_candidate;
             nb_candidates += 1;
         }

@@ -54,6 +54,11 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
     literals_vec.clear();
     sequences.clear();
     let mut rep_offsets = state.rep_offsets;
+    // `prevCBlock->entropy` in the reference: the table in force before this block. `compress_literals`
+    // below replaces `last_huff_table` with what this block writes, so the snapshot has to be taken
+    // before it - the splitter prices its chunks against the *previous* block's table.
+    #[allow(unused_variables)]
+    let prev_huff_table = state.last_huff_table.clone();
     state.matcher.start_matching(|seq| match seq {
         Sequence::Literals { literals } => {
             literals_vec.extend_from_slice(literals);
@@ -151,7 +156,36 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
                 &literals_vec,
                 &codes,
                 &state.fse_tables,
-                state.last_huff_table.as_ref(),
+                prev_huff_table.as_ref(),
+                state.parameters.strategy,
+                &offsets,
+            );
+            std::eprintln!(
+                "SPLITOUR nbSeq={} lits={} n={}: {:?}",
+                codes.len(),
+                literals_vec.len(),
+                splits.len(),
+                splits
+            );
+        }
+
+        // Diagnostic: the split the post-block splitter derives for this block. Left in under
+        // `instrumentation` because it is the only way to see the splitter's decision without
+        // wiring the partition emission, and it cannot affect a frame.
+        #[cfg(feature = "instrumentation")]
+        if std::env::var_os("SPLIT").is_some() {
+            let mut offsets = alloc::vec::Vec::with_capacity(sequences.len() + 1);
+            let mut acc = 0usize;
+            offsets.push(0usize);
+            for sequence in sequences.iter() {
+                acc += sequence.ll as usize;
+                offsets.push(acc);
+            }
+            let splits = derive_block_splits(
+                &literals_vec,
+                &codes,
+                &state.fse_tables,
+                prev_huff_table.as_ref(),
                 state.parameters.strategy,
                 &offsets,
             );

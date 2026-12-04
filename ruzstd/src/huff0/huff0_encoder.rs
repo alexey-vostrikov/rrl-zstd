@@ -507,6 +507,13 @@ fn set_max_height(nodes: &mut [Node], last_non_null: usize, max_nb_bits_in: u32)
     max_nb_bits
 }
 
+/// `Clone` because the splitter needs the table that was current *before* the block is emitted.
+///
+/// The reference keeps that as `prevCBlock->entropy` and only swaps the new one in at the end of
+/// the block (`ZSTD_blockState_confirmRepcodesAndEntropyTables`), so an estimate taken mid-block
+/// must see the previous table, never the one this block has just written. A snapshot is that
+/// state; without it a 74-symbol table was compared where the reference compares 49.
+#[derive(Clone)]
 pub struct HuffmanTable {
     /// Index is the symbol, values are the bitstring in the lower bits of the u32 and the amount of bits in the u8
     codes: Vec<(u32, u8)>,

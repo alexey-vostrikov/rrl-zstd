@@ -46,13 +46,17 @@ pub mod seqdump {
 }
 
 /// A block of [`crate::common::BlockType::Compressed`]
-pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec<u8>) {
-    // Both buffers live in the state and are reused across blocks.
-    let mut literals_vec = core::mem::take(&mut state.literals);
-    let mut sequences = core::mem::take(&mut state.sequences);
-    let mut codes = core::mem::take(&mut state.codes);
-    literals_vec.clear();
-    sequences.clear();
+/// One pass of the matcher: fills the block's literal buffer and sequence list.
+///
+/// Split out of [`compress_block`] so one match pass can feed several encoded partitions: the
+/// reference matches once per block and then divides the resulting seqStore
+/// (`ZSTD_compressBlock_splitBlock`), which is only possible if collection and encoding are
+/// separate steps.
+fn collect_sequences<M: Matcher>(
+    state: &mut CompressState<M>,
+    literals_out: &mut Vec<u8>,
+    sequences: &mut Vec<crate::blocks::sequence_section::Sequence>,
+) {
     let mut rep_offsets = state.rep_offsets;
     // `prevCBlock->entropy` in the reference: the table in force before this block. `compress_literals`
     // below replaces `last_huff_table` with what this block writes, so the snapshot has to be taken
@@ -61,7 +65,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
     let prev_huff_table = state.last_huff_table.clone();
     state.matcher.start_matching(|seq| match seq {
         Sequence::Literals { literals } => {
-            literals_vec.extend_from_slice(literals);
+            literals_out.extend_from_slice(literals);
             // The reference's `ZSTD_generateSequences` reports the literals that close a block as
             // a sequence of their own, with a zero offset and a zero match length. Not reporting
             // them here made every stream that does not end a block on a match look shifted by the
@@ -77,7 +81,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             match_len,
             off_base,
         } => {
-            literals_vec.extend_from_slice(literals);
+            literals_out.extend_from_slice(literals);
             let ll = literals.len() as u32;
             // The matcher's code is authoritative - it is the reference's `offBase`, produced where
             // the match was found. Deriving it here from the distance needs a repeat history that
@@ -105,9 +109,18 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
         }
     });
     state.rep_offsets = rep_offsets;
+}
 
-    // literals section
-
+/// Write one block's literal and sequence sections. No block header - that is the caller's job.
+///
+/// Takes the codes rather than deriving them, so a partition is encoded from the same `SeqCode`
+/// list the splitter priced.
+fn write_payload<M: Matcher>(
+    state: &mut CompressState<M>,
+    literals: &[u8],
+    codes: &[SeqCode],
+    output: &mut Vec<u8>,
+) {
     let mut writer = BitWriter::from(output);
     // Whether to try Huffman at all is decided inside `compress_literals`, which keeps the
     // reference's own bound (`srcSize <= 63`, or 6 with a reusable table) and then, above it,
@@ -117,7 +130,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
     #[cfg(feature = "instrumentation")]
     let lit_start_len = writer.index() / 8;
     if let Some(table) = compress_literals(
-        &literals_vec,
+        literals,
         state.last_huff_table.as_ref(),
         state.parameters.strategy,
         &mut writer,
@@ -127,18 +140,16 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
 
     // sequences section
 
-    if sequences.is_empty() {
+    if codes.is_empty() {
         writer.write_bits(0u8, 8);
     } else {
-        encode_seqnum(sequences.len(), &mut writer);
+        encode_seqnum(codes.len(), &mut writer);
 
         // Each sequence needs three FSE symbols plus the extra bits that go with
         // them, and both the table choice and the bit stream need them. One pass
         // computes everything; the previous version derived the codes here and then
         // re-derived the extra bits inside `encode_sequences`, doing the same
         // match on the same numbers twice for every sequence.
-        seq_codes_into(&sequences, &mut codes);
-
         #[cfg(feature = "instrumentation")]
         if std::env::var_os("SPLIT").is_some() {
             // Literal counts come from the sequences, not from the codes: `SeqCode::ll` is the
@@ -153,7 +164,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
                 offsets.push(acc);
             }
             let splits = derive_block_splits(
-                &literals_vec,
+                &literals,
                 &codes,
                 &state.fse_tables,
                 prev_huff_table.as_ref(),
@@ -163,7 +174,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             std::eprintln!(
                 "SPLITOUR nbSeq={} lits={} n={}: {:?}",
                 codes.len(),
-                literals_vec.len(),
+                literals.len(),
                 splits.len(),
                 splits
             );
@@ -182,7 +193,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
                 offsets.push(acc);
             }
             let splits = derive_block_splits(
-                &literals_vec,
+                &literals,
                 &codes,
                 &state.fse_tables,
                 prev_huff_table.as_ref(),
@@ -192,13 +203,13 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             std::eprintln!(
                 "SPLITOUR nbSeq={} lits={} n={}: {:?}",
                 codes.len(),
-                literals_vec.len(),
+                literals.len(),
                 splits.len(),
                 splits
             );
         }
 
-        let hist = Histograms::of(&codes);
+        let hist = Histograms::of(codes);
         let (first_ll, first_ml, first_of) = match codes.first() {
             Some(code) => (code.ll, code.ml, code.of),
             None => (0, 0, 0),
@@ -234,7 +245,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             Some(&*state.fse_tables.ll_default),
             LL_DEFAULT_LOG,
             &Stream {
-                codes: &codes,
+                codes,
                 counts: &hist.ll,
                 most_frequent: hist.ll_max,
                 first: first_ll,
@@ -249,7 +260,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             Some(&*state.fse_tables.ml_default),
             ML_DEFAULT_LOG,
             &Stream {
-                codes: &codes,
+                codes,
                 counts: &hist.ml,
                 most_frequent: hist.ml_max,
                 first: first_ml,
@@ -270,7 +281,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             of_default,
             OF_DEFAULT_LOG,
             &Stream {
-                codes: &codes,
+                codes,
                 counts: &hist.of,
                 most_frequent: hist.of_max,
                 first: first_of,
@@ -310,7 +321,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
         encode_table(&of_mode, &mut writer);
         encode_table(&ml_mode, &mut writer);
 
-        encode_sequences(&codes, &ll_mode, &ml_mode, &of_mode, &mut writer);
+        encode_sequences(codes, &ll_mode, &ml_mode, &of_mode, &mut writer);
 
         // A later `Repeat` may only refer to a table this block emitted itself: the
         // reference cancels its repeat mode on `Predefined` and `Rle`, and a decoder
@@ -338,9 +349,19 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
         }
     }
     writer.flush();
+}
 
-    // Back to the state, keeping capacity - that is the point of holding them there.
-    state.literals = literals_vec;
+/// Collect and encode as a single block.
+pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec<u8>) {
+    let mut literals = core::mem::take(&mut state.literals);
+    let mut sequences = core::mem::take(&mut state.sequences);
+    let mut codes = core::mem::take(&mut state.codes);
+    literals.clear();
+    sequences.clear();
+    collect_sequences(state, &mut literals, &mut sequences);
+    seq_codes_into(&sequences, &mut codes);
+    write_payload(state, &literals, &codes, output);
+    state.literals = literals;
     state.sequences = sequences;
     state.codes = codes;
 }

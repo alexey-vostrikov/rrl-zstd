@@ -870,11 +870,13 @@ impl RowFinder {
             let length = count_forward(data, self.base, pos, candidate, self.base + data.len());
             if length >= self.mls {
                 let offset = pos - candidate;
-                let better = match best {
-                    None => true,
-                    Some((o, l)) => length > l || (length == l && offset < o),
-                };
-                if better {
+                // Strictly longer, as the reference tests it (`if (currentMl > ml)` in
+                // `ZSTD_RowFindBestMatch`). Preferring the smaller offset on a tie - which is what
+                // this did - picks a different source than the reference whenever two candidates
+                // reach the same length, and the two are then coded with different offset codes:
+                // on the 8.6 MB log at level 7, block 2097152..2211840, a 265-byte match at
+                // 2 125 307 came through 83 035 in the reference and through 28 669 here.
+                if best.is_none_or(|(_, l)| length > l) {
                     best = Some((offset, length));
                 }
             }

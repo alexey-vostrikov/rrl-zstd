@@ -3051,7 +3051,15 @@ impl MatchGenerator {
                 .last()
                 .map_or(0, |entry| entry.data.len())
                 .saturating_sub(self.suffix_idx);
-            if remaining <= self.search_tail() {
+            // `ip <= ilimit`, not `<`: the reference's chase runs while `ip` is still *at*
+            // `iend - 8`, so a repeat that starts exactly eight bytes before the end of the block
+            // is still chased and the last eight bytes are not forced into literals. This site had
+            // `<=` and stopped one byte early: at L13 the reference emits a 7-byte repeat at
+            // 8 314 874 (the first block-146 byte it could still reach), and that sequence is also
+            // what rotates its repcodes - `offset = offset_2; offset_2 = offset_1` - so block 147
+            // starts with `offset_1 = 519` over there and `81948` here. One byte of a boundary,
+            // two different blocks.
+            if remaining < self.search_tail() {
                 break;
             }
             let offset_2 = self.rep[1] as usize;
@@ -3121,9 +3129,8 @@ impl MatchGenerator {
         } else {
             self.hash_candidate_at::<SIMPLE>(pos)
         };
-        // `combine` keeps the reference's tie rule: a table match must be *strictly* longer to
-        // displace the repeat, which is what its `>` says over there.
-        Self::combine(repeat_candidate, hashed_candidate)
+        let combined = Self::combine(repeat_candidate, hashed_candidate);
+        combined
             .map(|(offset, len, hashed)| (if hashed { pos } else { pos + 1 }, offset, len, hashed))
     }
 

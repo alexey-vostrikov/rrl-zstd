@@ -2760,7 +2760,7 @@ impl MatchGenerator {
                     'lookahead: loop {
                         // The same tail bound as the main scan: candidates and
                         // registrations below MIN_MATCH_LEN would read past the slice.
-                        if ip + SEARCH_TAIL.max(self.min_match) >= data_len {
+                        if ip + self.search_tail().max(self.min_match) >= data_len {
                             break 'lookahead;
                         }
                         ip += 1;
@@ -2803,7 +2803,9 @@ impl MatchGenerator {
                                 continue 'lookahead;
                             }
                         }
-                        if self.lazy_depth >= 2 && ip + SEARCH_TAIL.max(self.min_match) < data_len {
+                        if self.lazy_depth >= 2
+                            && ip + self.search_tail().max(self.min_match) < data_len
+                        {
                             ip += 1;
                             let lits = ip - self.last_idx_in_sequence;
                             let cur_hb = if hashed { hb(off) } else { 0 };

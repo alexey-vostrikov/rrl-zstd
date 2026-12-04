@@ -151,7 +151,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
                 &literals_vec,
                 &codes,
                 &state.fse_tables,
-                None,
+                state.last_huff_table.as_ref(),
                 state.parameters.strategy,
                 &offsets,
             );

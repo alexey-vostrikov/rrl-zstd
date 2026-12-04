@@ -670,6 +670,18 @@ const ROW_MATCH_START_POSITIONS: usize = 96;
 #[allow(dead_code)]
 const ROW_MATCH_END_POSITIONS: usize = 32;
 
+/// `ZSTD_buildSeqStore`'s cap on the catch-up a block start is allowed to drag with it.
+///
+/// The reference pulls `nextToUpdate` forward at the start of every block when it has fallen
+/// further than [`ROW_SKIP_THRESHOLD`] behind, but stops the pull `192` positions short of the
+/// block start - `if (curr > ms->nextToUpdate + 384) ms->nextToUpdate = curr - MIN(192, curr -
+/// ms->nextToUpdate - 384)`. Without it the pull is one full gap, the row's head-skip fires with a
+/// different `idx`, and positions the reference never inserts land in the row. On the 8.6 MB log at
+/// level 7 that put 2 096 638 into the row for the block starting at 2 097 152 while the reference
+/// started inserting from 2 096 962, and the extra candidate won a 265-byte match through offset
+/// 28 669 instead of the reference's 83 035.
+const ROW_BLOCK_CATCH_UP_CAP: usize = 192;
+
 /// `ZSTD_ROW_HASH_CACHE_SIZE`: how many upcoming positions' hashes the row finder keeps prefetched.
 ///
 /// It also shortens the search loop, which is why it is not merely a speed detail here.
@@ -4780,6 +4792,17 @@ impl MatchGenerator {
                 self.row_buf.drain(..excess);
                 let finder = self.row.as_mut().unwrap();
                 finder.trim_front(excess);
+            }
+            // `ZSTD_buildSeqStore`, "limited update after a very long match". Done after the trim so
+            // that `base` and the buffer agree on what the block's first byte is.
+            {
+                let finder = self.row.as_mut().unwrap();
+                let block_start = finder.base + (self.row_buf.len() - data.len());
+                let behind = block_start.saturating_sub(finder.next_to_insert);
+                if behind > ROW_SKIP_THRESHOLD {
+                    finder.next_to_insert =
+                        block_start - ROW_BLOCK_CATCH_UP_CAP.min(behind - ROW_SKIP_THRESHOLD);
+                }
             }
         }
         if let Some(tree) = self.bt.as_mut() {

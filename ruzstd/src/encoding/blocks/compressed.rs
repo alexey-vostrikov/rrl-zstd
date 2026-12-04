@@ -897,17 +897,26 @@ fn compress_literals(
     // Measured on a 172-byte ACL descriptor, where the whole fixed cost is 18 us: this is
     // where a large part of it sat. `literals.len() == 0` and the all-equal case are handled
     // above, so the comparison happens only for a run that could have been compressed.
-    // `ZSTD_minLiteralsToCompress`: `8 << min(9 - strategy, 3)`, tightened to 6 when the previous
-    // block's table is reusable. The threshold falls as the strategy slows down, from 64 bytes at
-    // the fast and greedy strategies to 8 at `btultra2`, because a slower parser emits fewer and
-    // more skewed literal runs. It used to be a flat 63 - the `fast` row's value - which made every
+    // `ZSTD_minLiteralsToCompress`: `8 << min(9 - strategy, 3)`, which falls from 64 bytes at the
+    // fast and greedy strategies to 8 at `btultra2`, because a slower parser emits fewer and more
+    // skewed literal runs. It used to be a flat 63 - the `fast` row's value - which made every
     // level above `greedy` skip compression on runs the reference compresses.
+    //
+    // The reference also has a 6-byte floor, but only when `HUF_repeat_valid`, and that state is
+    // unreachable in the frame path: a block that writes a new table leaves `HUF_repeat_check`
+    // behind, and a reuse leaves the previous value untouched - `ZSTD_compressLiterals` writes
+    // `nextHuf->repeatMode` only in the `set_compressed` branch. Measured on nine frames (400 KB,
+    // 1 MB, 2 MB at levels 5, 9, 13): `repeatMode` is 0 on the first block and 1 on every other,
+    // never 2. `valid` comes from a dictionary that ships a validated table, which this port does
+    // not support. Treating "a table exists" as `valid` applied a 6-byte threshold to runs the
+    // reference weighs against 64, and cost the last block of the 1 MB frame at level 5: 58
+    // literals went out treeless in 30 bytes where the reference writes them raw in 58, a 27-byte
+    // frame difference that had been misread as a matcher defect.
+    //
+    // The comparison is `<`, not `<=`: a run of exactly the threshold is attempted.
     let shift = core::cmp::min(9 - strategy.reference_index(), 3);
-    let min_lit_size = match last_table {
-        Some(_) => 6,
-        None => 8usize << shift,
-    };
-    if literals.len() <= min_lit_size {
+    let min_lit_size = 8usize << shift;
+    if literals.len() < min_lit_size {
         raw_literals(literals, writer);
         return None;
     }

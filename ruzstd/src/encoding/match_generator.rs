@@ -948,12 +948,6 @@ pub(crate) struct OptMatch {
 
 /// One position of the optimal parser's forward table: `ZSTD_optimal_t`.
 #[derive(Clone, Copy)]
-// The optimal parser is fully ported and its prices are pinned against the reference, but its
-// sequence stream still diverges, so the switch that runs it (`bt_opt`) is off and
-// `Strategy::is_implemented` refuses levels 16..22. Allowed dead until the divergence is fixed,
-// rather than deleted: the parser and the price model are the expensive part, and a loud refusal is
-// the correct behaviour meanwhile.
-#[allow(dead_code)]
 struct OptNode {
     /// `price`: estimated bits to arrive here, from the start of the segment.
     price: i32,
@@ -979,34 +973,6 @@ impl Default for OptNode {
             litlen: 0,
             rep: [1, 4, 8],
         }
-    }
-}
-
-// The optimal parser is fully ported and its prices are pinned against the reference, but its
-// sequence stream still diverges, so the switch that runs it (`bt_opt`) is off and
-// `Strategy::is_implemented` refuses levels 16..22. Allowed dead until the divergence is fixed,
-// rather than deleted: the parser and the price model are the expensive part, and a loud refusal is
-// the correct behaviour meanwhile.
-#[allow(dead_code)]
-/// The distance a `(offBase, ll0)` pair stands for, or `None` when the pair cannot occur.
-///
-/// `offBase` is not a distance: 1..=3 are the three repeats, and which of them is meant depends on
-/// whether the sequence has literals (`ll0`). The reference expresses this inside `ZSTD_storeSeq`;
-/// the parser needs it earlier, to carry the repeat history forward.
-fn offset_from_off_base(rep: &[u32; 3], off_base: u32, ll0: bool) -> Option<u32> {
-    match off_base {
-        1 => Some(if ll0 { rep[1] } else { rep[0] }),
-        2 => Some(if ll0 { rep[2] } else { rep[1] }),
-        3 => Some(if ll0 {
-            if rep[0] > 1 {
-                rep[0] - 1
-            } else {
-                return None;
-            }
-        } else {
-            rep[2]
-        }),
-        other => Some(other - 3),
     }
 }
 
@@ -1741,12 +1707,6 @@ impl BtTree {
         self.next_to_update = target;
     }
 
-    // The optimal parser is fully ported and its prices are pinned against the reference, but its
-    // sequence stream still diverges, so the switch that runs it (`bt_opt`) is off and
-    // `Strategy::is_implemented` refuses levels 16..22. Allowed dead until the divergence is fixed,
-    // rather than deleted: the parser and the price model are the expensive part, and a loud refusal is
-    // the correct behaviour meanwhile.
-    #[allow(dead_code)]
     /// `ZSTD_insertBtAndGetAllMatches` for the no-dictionary case.
     ///
     /// The difference from [`Self::best_match`] is the contract, not the tree: this returns *every*
@@ -2381,9 +2341,9 @@ impl MatchGeneratorDriver {
         };
         // The optimal parser. Its level and target length come from the parameters; the price model
         // keeps its statistics across blocks, so it is not cleared here.
-        // Left off on purpose: the parser runs, but its stream diverges from the reference
-        // (level 16, 400 KB log: first difference at 106). `is_implemented` refuses these levels so
-        // the failure stays loud; turning this on is the switch to flip once the divergence is fixed.
+        //
+        // `opt_level` is what separates the two parsers of 1.6.0, not the strategy name: `btopt`
+        // runs `opt0` (`zstd_opt.c:1448`) and both `btultra` and `btultra2` run `opt2` (`:1457`).
         self.match_generator.bt_opt = parameters.strategy.uses_opt_parser();
         self.match_generator.opt_level = parameters.strategy.opt_level();
         self.match_generator.opt_target_length = parameters.target_length.unwrap_or(0);
@@ -3809,12 +3769,6 @@ impl MatchGenerator {
     /// Returns the new `last_pos` and the final stretch when the pass stopped early on a long match,
     /// which the caller emits immediately.
     #[allow(clippy::too_many_arguments)]
-    // The optimal parser is fully ported and its prices are pinned against the reference, but its
-    // sequence stream still diverges, so the switch that runs it (`bt_opt`) is off and
-    // `Strategy::is_implemented` refuses levels 16..22. Allowed dead until the divergence is fixed,
-    // rather than deleted: the parser and the price model are the expensive part, and a loud refusal is
-    // the correct behaviour meanwhile.
-    #[allow(dead_code)]
     fn opt_forward_pass(
         tree: &mut BtTree,
         price_model: &super::opt::PriceModel,
@@ -4010,13 +3964,6 @@ impl MatchGenerator {
         Some((last_pos, stretch))
     }
 
-    // The optimal parser is fully ported and its prices are pinned against the reference, but its
-    // sequence stream still diverges, so the switch that runs it (`bt_opt`) is off and
-    // `Strategy::is_implemented` refuses levels 16..22. Allowed dead until the divergence is fixed,
-    // rather than deleted: the parser and the price model are the expensive part, and a loud refusal is
-    // the correct behaviour meanwhile.
-    #[allow(dead_code)]
-    // Вставляемый фрагмент: цикл оптимального парсера. Собирается скриптом в match_generator.rs.
     /// `ZSTD_compressBlock_opt_generic`: the optimal parser behind levels 16..22.
     ///
     /// The forward pass keeps, at every position of the block, the cheapest way to arrive there,

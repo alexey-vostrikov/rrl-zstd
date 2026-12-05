@@ -82,28 +82,31 @@ pub enum Strategy {
     ///
     /// Named because `ZSTD_defaultCParameters` builds levels 16 and 17 from it, so a table that
     /// translated those levels to something else would be describing a level it does not have.
-    /// **Not implemented** - [`Self::is_implemented`] is false and the matcher refuses to run it.
     BtOpt,
-    /// The reference's `ZSTD_compressBlock_btultra`, the level 18 and up parser. Named, not
-    /// implemented.
+    /// The reference's `ZSTD_compressBlock_btultra`, level 18.
+    ///
+    /// It shares the `opt2` parser with [`Self::BtUltra2`]; what differs is the row it runs with,
+    /// which asks for `minMatch == 3`.
     BtUltra,
-    /// The reference's `ZSTD_compressBlock_btultra2`, levels 19 to 22. Named, not implemented.
+    /// The reference's `ZSTD_compressBlock_btultra2`, levels 19 to 22.
     BtUltra2,
 }
 
 impl Strategy {
     /// Whether the matcher can run this strategy.
     ///
-    /// The three optimal parsers are in the enum because `ZSTD_defaultCParameters` names them for
-    /// levels 16 to 22: a table that hid them would be lying about what those levels are. Running
-    /// one, though, needs the sequence pricer this crate does not have, and substituting a
-    /// different search would make a level mean something other than its number. So the
-    /// parameters translate exactly and the matcher refuses loudly - see
-    /// [`super::match_generator`]'s panic message.
+    /// Every strategy `ZSTD_defaultCParameters` names now runs, so this answers `true`
+    /// unconditionally. It stays as the single place callers ask the question: the CLI and the
+    /// frame compressor must not have to know which strategies are wired, and a strategy that
+    /// stops being runnable should fail in one named spot rather than a `unreachable!()` deep in
+    /// the matcher.
+    ///
+    /// History worth keeping: the three optimal parsers sat in the enum long before they ran,
+    /// because hiding them would have made the parameter table lie about levels 16 to 22.
     pub const fn is_implemented(self) -> bool {
-        // Every strategy the reference names now runs. `btultra` and `btultra2` needed the HC3
-        // table, because their rows ask for `minMatch == 3` and a tree descent reads eight bytes
-        // at a time - see `BtTree::insert_and_find_first_index_hash3`.
+        // `btultra` and `btultra2` need the HC3 table: their rows ask for `minMatch == 3` and a
+        // tree descent reads eight bytes at a time - see
+        // `BtTree::insert_and_find_first_index_hash3`.
         true
     }
 
@@ -377,12 +380,11 @@ enum ReferenceStrategy {
     /// binary tree.
     BtLazy2,
     /// The reference's `ZSTD_compressBlock_btopt`: a binary tree plus an optimal parser that
-    /// prices every candidate sequence before choosing. Named here because levels 16 and 17 are
-    /// built from it and the table must say so; **not implemented** - see [`Self::is_implemented`].
+    /// prices every candidate sequence before choosing.
     BtOpt,
-    /// `ZSTD_compressBlock_btultra`, the reference's level 18 and up. Named, not implemented.
+    /// `ZSTD_compressBlock_btultra`, the reference's level 18.
     BtUltra,
-    /// `ZSTD_compressBlock_btultra2`, levels 19 to 22. Named, not implemented.
+    /// `ZSTD_compressBlock_btultra2`, levels 19 to 22.
     BtUltra2,
 }
 
@@ -742,9 +744,8 @@ impl CompressionParameters {
             ReferenceStrategy::Lazy => (Strategy::Lazy { depth: 1 }, chain_depth),
             ReferenceStrategy::Lazy2 => (Strategy::Lazy { depth: 2 }, chain_depth),
             ReferenceStrategy::BtLazy2 => (Strategy::BtLazy2, chain_depth),
-            // Named and translated, not substituted: `is_implemented` is false for these and the
-            // matcher refuses to run them. Mapping them onto `BtLazy2` here would make level 16
-            // silently mean level 15.
+            // Translated one for one, never substituted: mapping any of these onto `BtLazy2`
+            // would make level 16 silently mean level 15.
             ReferenceStrategy::BtOpt => (Strategy::BtOpt, chain_depth),
             ReferenceStrategy::BtUltra => (Strategy::BtUltra, chain_depth),
             ReferenceStrategy::BtUltra2 => (Strategy::BtUltra2, chain_depth),

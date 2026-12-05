@@ -714,11 +714,15 @@ mod tests {
                     super::CompressionLevel::numeric(level),
                     Some(source.len() as u64),
                 );
-                if !parameters.strategy.is_implemented() {
-                    // Which levels need the optimal parser depends on the source size, so the skip
-                    // is decided on the resolved strategy rather than on the number.
-                    continue;
-                }
+                // Asserted, not skipped: a level that resolves to a strategy the matcher cannot
+                // run is a broken parameter table, and a test that quietly steps over it would
+                // report success for levels it never compressed. Which strategy a level gets
+                // depends on the source size, so the check is on the resolved parameters.
+                assert!(
+                    parameters.strategy.is_implemented(),
+                    "level {level} at {size} bytes resolves to {:?}, which the matcher refuses",
+                    parameters.strategy
+                );
                 let mut output: Vec<u8> = Vec::new();
                 let mut compressor = FrameCompressor::with_source_size(
                     super::CompressionLevel::numeric(level),

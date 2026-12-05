@@ -266,6 +266,16 @@ impl PriceModel {
     /// leaves the bases at the values of the previous segment, and since every price is computed as a
     /// base plus a delta, the whole forward pass then optimises against stale numbers. That showed
     /// up as a divergence that appeared only after the first sequence and then grew.
+    /// `ms->opt.litLengthSum`, the reference's "has any block run yet" test.
+    ///
+    /// It is zero until the first pass accumulates statistics, which is exactly what
+    /// `ZSTD_compressBlock_btultra2` checks before deciding to spend a whole extra pass on seeding
+    /// them (`zstd_opt.c:1530`). Reading it here rather than keeping a separate flag means the test
+    /// cannot disagree with the state the prices are actually computed from.
+    pub(crate) fn lit_length_sum(&self) -> u32 {
+        self.lit_length_sum
+    }
+
     pub(crate) fn set_base_prices(&mut self, opt_level: u8) {
         self.lit_sum_base_price = weight(self.lit_sum, opt_level);
         self.lit_length_sum_base_price = weight(self.lit_length_sum, opt_level);

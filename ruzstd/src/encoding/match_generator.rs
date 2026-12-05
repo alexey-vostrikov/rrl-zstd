@@ -947,6 +947,9 @@ pub(crate) struct OptMatch {
 }
 
 /// One position of the optimal parser's forward table: `ZSTD_optimal_t`.
+/// Discards a sequence: the statistics-seeding pass contributes prices, not output.
+fn discard_sequence(_sequence: Sequence<'_>) {}
+
 #[derive(Clone, Copy)]
 struct OptNode {
     /// `price`: estimated bits to arrive here, from the start of the segment.
@@ -2347,6 +2350,11 @@ impl MatchGeneratorDriver {
         self.match_generator.bt_opt = parameters.strategy.uses_opt_parser();
         self.match_generator.opt_level = parameters.strategy.opt_level();
         self.match_generator.opt_target_length = parameters.target_length.unwrap_or(0);
+        // `ZSTD_compressBlock_btultra2`, and only it, seeds the statistics with a throwaway pass.
+        // `btultra` runs the identical parser without that pass, so the distinction has to be kept
+        // even though `opt_level` is the same 2 for both.
+        self.match_generator.seed_stats =
+            parameters.strategy == super::parameters::Strategy::BtUltra2;
         self.match_generator.bt = if parameters.strategy.uses_bt_tree() {
             Some(BtTree::new(
                 parameters.hash_log.unwrap_or(0),
@@ -2692,6 +2700,12 @@ pub(crate) struct MatchGenerator {
     bt_opt: bool,
     /// `targetLength`: matches longer than this end the forward pass immediately.
     opt_target_length: u32,
+    /// Whether the first block of a frame gets a statistics-seeding pass: `ZSTD_compressBlock_btultra2`.
+    ///
+    /// `btultra` and `btultra2` run the same parser with the same `optLevel == 2`; the only
+    /// difference in 1.6.0 is that `btultra2` compresses its first block twice - once to fill the
+    /// price statistics, then again from a fresh tree. See [`Self::start_matching_opt`].
+    seed_stats: bool,
     /// The blocks joined, for the row finder - the same arrangement `bt_buf` has for the tree, and
     /// for the same reason: candidates live in earlier blocks, so the search needs one contiguous
     /// buffer addressed by absolute position.
@@ -2731,6 +2745,7 @@ impl MatchGenerator {
             opt_level: 0,
             bt_opt: false,
             opt_target_length: 0,
+            seed_stats: false,
             row: None,
             row_buf: Vec::new(),
             chain_depth: 0,
@@ -2757,6 +2772,7 @@ impl MatchGenerator {
         self.dfast = None;
         self.bt = None;
         self.greedy = false;
+        self.seed_stats = false;
         self.window.drain(..).for_each(|entry| {
             reuse_space(entry.data, entry.suffixes);
         });
@@ -3974,6 +3990,49 @@ impl MatchGenerator {
     /// Only the no-dictionary case and `minMatch >= 4` are here so far; `minMatch == 3` needs the
     /// reference's HC3 table and follows separately.
     fn start_matching_opt(&mut self, handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>)) {
+        /// `ZSTD_PREDEF_THRESHOLD`: below this many bytes the predefined distributions are used and
+        /// a seeding pass would have nothing to learn.
+        const MIN_SRC_FOR_SEEDING: usize = 8;
+
+        // `ZSTD_compressBlock_btultra2` spends a whole extra pass on its first block, then throws
+        // that pass away and compresses the block again. The gain is the ~0.5 % the reference
+        // reports for it: the second pass prices against statistics measured on real data instead
+        // of the fixed starting distributions.
+        //
+        // The five conditions are the reference's (`zstd_opt.c:1530`): first block
+        // (`litLengthSum == 0`), nothing loaded before it, and a block worth learning from. No
+        // long-distance matching is a sixth, and this crate has none.
+        //
+        // "Nothing loaded" is `block_start == WINDOW_START_INDEX`, not `0`: `bt_buf` opens with the
+        // frame's two reserved bytes, so the frame's first byte sits at index two. Comparing
+        // against zero silently disables the whole pass - measured, the branch never fired and
+        // levels 19, 21 and 22 kept their old frames.
+        let block_len = self.window.last().map_or(0, |entry| entry.data.len());
+        let block_start = self.bt_buf.len().saturating_sub(block_len);
+        if self.seed_stats
+            && self.price_model.lit_length_sum() == 0
+            && block_start == WINDOW_START_INDEX
+            && block_len > MIN_SRC_FOR_SEEDING
+        {
+            let rep_before = self.rep;
+            {
+                // `ZSTD_initStats_ultra` runs the real parser and keeps only what it fed into the
+                // statistics, so the sequences are dropped on the floor.
+                let mut discard = discard_sequence;
+                self.opt_pass(&mut discard);
+            }
+            // "invalidate first scan from history, only keep entropy stats": the pass loaded the
+            // tree, the real one must start from the same empty tree a fresh frame has.
+            if let Some(tree) = self.bt.as_mut() {
+                tree.prepare();
+            }
+            self.rep = rep_before;
+        }
+
+        self.opt_pass(handle_sequence);
+    }
+
+    fn opt_pass(&mut self, handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>)) {
         /// `ZSTD_OPT_NUM`: the longest stretch the forward pass tracks.
         const OPT_NUM: usize = 1 << 12;
         /// `ZSTD_OPT_SIZE`: the table also holds the three positions a stored sequence needs.

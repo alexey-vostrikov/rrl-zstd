@@ -1333,6 +1333,15 @@ struct BtTree {
     hash3: Vec<u32>,
     /// `ms->hashLog3`: `min(ZSTD_HASHLOG3_MAX, windowLog)`, zero when the table is absent.
     hash_log3: u32,
+    /// `cParams->windowLog`, which is what sizes `hashTable3` in the reference:
+    /// `hashLog3 = MIN(ZSTD_HASHLOG3_MAX, windowLog)` (`zstd_compress.c:1706`).
+    ///
+    /// Not `reach.trailing_zeros()`: `reach` is the window the matcher reserves in bytes, and for
+    /// any source below 128 KiB it is one whole block - 131 072, i.e. 17 bits - while the row's
+    /// `windowLog` is 11 to 16. Reading the log off `reach` gave every small source a 131 072-entry
+    /// three-byte table where the reference has 2 048 to 65 536, so the table held positions the
+    /// reference had already overwritten.
+    window_log: u32,
     /// `nextToUpdate3`: first position not yet written into `hash3`.
     next_to_update3: usize,
 }
@@ -1350,7 +1359,7 @@ struct BtTree {
 
 impl BtTree {
     /// Configured for a row, with the tables allocated on the first [`Self::prepare`].
-    fn new(hash_log: u32, chain_log: u32, window_bytes: usize) -> Self {
+    fn new(hash_log: u32, chain_log: u32, window_bytes: usize, window_log: u32) -> Self {
         Self {
             hash_log,
             chain_log,
@@ -1366,6 +1375,7 @@ impl BtTree {
             base: 0,
             hash3: Vec::new(),
             hash_log3: 0,
+            window_log,
             next_to_update3: WINDOW_START_INDEX,
         }
     }
@@ -1455,7 +1465,7 @@ impl BtTree {
     /// its trailing zeros are the log.
     fn insert_and_find_first_index_hash3(&mut self, data: &[u8], curr: usize) -> usize {
         if self.hash3.is_empty() {
-            let hash_log3 = HASH_LOG3_MAX.min(self.reach.trailing_zeros()).max(1);
+            let hash_log3 = HASH_LOG3_MAX.min(self.window_log).max(1);
             self.hash_log3 = hash_log3;
             self.hash3 = alloc::vec![0; 1usize << hash_log3];
             self.next_to_update3 = self.next_to_update.max(WINDOW_START_INDEX);
@@ -2392,6 +2402,7 @@ impl MatchGeneratorDriver {
                 parameters.hash_log.unwrap_or(0),
                 parameters.chain_log.unwrap_or(0),
                 parameters.window_blocks * SLICE_SIZE,
+                parameters.window_log,
             ))
         } else {
             None
@@ -5906,7 +5917,7 @@ mod dubt {
     fn a_forward_link_cannot_become_a_negative_distance() {
         let data = b"0123456".repeat(5_000);
         let pos = 5_000;
-        let mut tree = BtTree::new(10, 14, 1 << 16);
+        let mut tree = BtTree::new(10, 14, 1 << 16, 16);
         tree.prepare();
         tree.update_dubt(&data, pos, super::MIN_MATCH_LEN);
 
@@ -7671,7 +7682,7 @@ mod bt_tree {
     #[test]
     fn the_insert_reports_the_reference_skip() {
         let data = alloc::vec![b'x'; 4096];
-        let mut tree = BtTree::new(6, 6, 1 << 16);
+        let mut tree = BtTree::new(6, 6, 1 << 16, 16);
         tree.prepare();
         // Not a frame: there is no reserved prefix, so `dictLimit` is 0. The floor of 1 that keeps
         // position 0 out of the results belongs to the parser's comparison, not to `dictLimit`.
@@ -7768,7 +7779,7 @@ mod bt_tree {
         data.extend_from_slice(&unit);
         assert_eq!(81, data.len(), "вход на котором снято число");
 
-        let mut tree = BtTree::new(8, 8, 1 << 16);
+        let mut tree = BtTree::new(8, 8, 1 << 16, 16);
         tree.prepare();
         // Not a frame, so there is no reserved prefix: positions 0 and 1 are ordinary data here. The
         // reference's `dictLimit` is 0 in exactly this situation.

@@ -1531,6 +1531,12 @@ impl BtTree {
         bt_low: usize,
     ) -> (usize, usize) {
         let iend = self.base + data.len();
+        // The loop reads these every visit; copied out so it does not reload `self` from the stack.
+        // The ring itself is bound after `lowest_match_index`, which needs `&self`.
+        let base = self.base;
+        let mask = self.mask;
+        let scratch = 2 * (mask + 1);
+
         let mut match_index = match_index_in;
         let mut common_smaller = 0usize;
         let mut common_larger = 0usize;
@@ -1538,7 +1544,7 @@ impl BtTree {
         // pointers. When the descent has to stop writing (it reached `btLow`) the pointer is
         // redirected to the scratch element past the ring, which is written and never read.
         // Carrying an `Option` instead cost a tag test on every visited node.
-        let mut smaller_ptr = 2 * (curr & self.mask);
+        let mut smaller_ptr = 2 * (curr & mask);
         let mut larger_ptr = smaller_ptr + 1;
         let mut match_end_idx = curr + 8 + 1;
         let mut best_length = 8usize;
@@ -1561,6 +1567,11 @@ impl BtTree {
         // (`zstd_opt.c:626`, `:730`): inclusive, and floored because 0 is the tables' empty value.
         let window_low = self.lowest_match_index(curr).max(1);
 
+        // Bound once, after the last `&self` call: borrowing the ring for the descent is what made
+        // the loop keep `self` on the stack.
+        let nodes: &mut [u32] = &mut self.nodes[..];
+        let s: &[u8] = &data[..iend - base];
+
         let mut budget = nb_compares;
         while budget > 0 && match_index >= window_low {
             // A sorted tree only ever points backwards, to strictly older positions. Anything else
@@ -1572,14 +1583,14 @@ impl BtTree {
             }
             budget -= 1;
             counters::tree_node();
-            let node = match_index & self.mask;
+            let node = match_index & mask;
             let mut match_length = common_smaller.min(common_larger);
             let counted = count_forward(
-                data,
-                self.base,
+                s,
+                0,
                 curr + match_length,
                 match_index + match_length,
-                iend,
+                iend - base,
             );
             counters::tree_compared(counted);
             match_length += counted;
@@ -1596,31 +1607,30 @@ impl BtTree {
                 break;
             }
 
-            if data[match_index + match_length - self.base] < data[curr + match_length - self.base]
-            {
-                self.nodes[smaller_ptr] = match_index as u32;
+            if s[match_index + match_length - base] < s[curr + match_length - base] {
+                nodes[smaller_ptr] = match_index as u32;
                 common_smaller = match_length;
                 if match_index <= bt_low {
-                    smaller_ptr = self.scratch();
+                    smaller_ptr = scratch;
                     break;
                 }
                 // The next candidate is larger than `match` and closer to `curr`, so it is linked
                 // into the *larger* slot of the node just visited.
                 smaller_ptr = 2 * node + 1;
-                match_index = self.nodes[2 * node + 1] as usize;
+                match_index = nodes[2 * node + 1] as usize;
             } else {
-                self.nodes[larger_ptr] = match_index as u32;
+                nodes[larger_ptr] = match_index as u32;
                 common_larger = match_length;
                 if match_index <= bt_low {
-                    larger_ptr = self.scratch();
+                    larger_ptr = scratch;
                     break;
                 }
                 larger_ptr = 2 * node;
-                match_index = self.nodes[2 * node] as usize;
+                match_index = nodes[2 * node] as usize;
             }
         }
-        self.nodes[smaller_ptr] = 0;
-        self.nodes[larger_ptr] = 0;
+        nodes[smaller_ptr] = 0;
+        nodes[larger_ptr] = 0;
         (best_length, match_end_idx)
     }
 
@@ -1736,13 +1746,6 @@ impl BtTree {
     #[inline(always)]
     fn set(&mut self, slot: (bool, usize), value: u32) {
         self.nodes[2 * slot.1 + slot.0 as usize] = value;
-    }
-
-    /// The scratch slot past the ring. Writing here is how a descent that ran out of ring says
-    /// "stop" without a branch on every write.
-    #[inline(always)]
-    fn scratch(&self) -> usize {
-        2 * (self.mask + 1)
     }
 
     /// `ZSTD_updateTree_internal`: catch the tree up to `target` (exclusive).

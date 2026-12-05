@@ -425,7 +425,22 @@ impl core::fmt::Display for DecodeBufferError {
 #[non_exhaustive]
 pub enum DictionaryDecodeError {
     NotEnoughBytes,
-    BadMagicNum { got: [u8; 4] },
+    BadMagicNum {
+        got: [u8; 4],
+    },
+    /// A repeat offset stored in the dictionary points outside its own content.
+    ///
+    /// The reference refuses this while loading the entropy tables
+    /// (`ZSTD_loadDEntropy`: `rep==0 || rep > dictContentSize` -> `dictionary_corrupted`), and the
+    /// check is not cosmetic: a dictionary whose first repeat offset is zero makes the decoder copy
+    /// from offset zero, which is the byte it is currently writing. Our reader used to take these
+    /// values as given, so the dictionary the reference ships as `invalidRepCode` in
+    /// `tests/invalidDictionaries.c` was accepted here with `rep = [0, 4, 8]` and no content.
+    InvalidRepCode {
+        index: usize,
+        got: u32,
+        content_size: usize,
+    },
     FSETableError(FSETableError),
     HuffmanTableError(HuffmanTableError),
 }
@@ -456,6 +471,15 @@ impl core::fmt::Display for DictionaryDecodeError {
                     crate::decoding::dictionary::MAGIC_NUM,
                 )
             }
+            DictionaryDecodeError::InvalidRepCode {
+                index,
+                got,
+                content_size,
+            } => write!(
+                f,
+                "Повторное смещение {index} в словаре равно {got}, а содержимого {content_size} байт: \
+                 смещение обязано быть в 1..={content_size}"
+            ),
             DictionaryDecodeError::FSETableError(e) => write!(f, "{e:?}"),
             DictionaryDecodeError::HuffmanTableError(e) => write!(f, "{e:?}"),
         }

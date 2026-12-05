@@ -115,6 +115,21 @@ impl Dictionary {
         let offset3 = raw_tables[8..12].try_into().expect("optimized away");
         let offset3 = u32::from_le_bytes(offset3);
 
+        // `ZSTD_loadDEntropy` refuses a dictionary whose repeat offsets point outside its content,
+        // and refusing them matters: a zero here makes the first sequence copy from offset zero,
+        // which reads the byte being written. The reference's `tests/invalidDictionaries.c` carries
+        // such a dictionary precisely so that this stays checked.
+        let content_size = raw_tables.len() - 12;
+        for (index, &offset) in [offset1, offset2, offset3].iter().enumerate() {
+            if offset == 0 || offset as usize > content_size {
+                return Err(DictionaryDecodeError::InvalidRepCode {
+                    index,
+                    got: offset,
+                    content_size,
+                });
+            }
+        }
+
         new_dict.offset_hist[0] = offset1;
         new_dict.offset_hist[1] = offset2;
         new_dict.offset_hist[2] = offset3;
@@ -178,7 +193,7 @@ fn truncated_dictionary() {
     raw.extend_from_slice(&raw_tables);
 
     // Eleven of the twelve offset-history bytes: still one short, and it says so.
-    raw.extend_from_slice(&[3, 0, 0, 0, 10, 0, 0, 0, 0xEF, 0xCD, 0xAB]);
+    raw.extend_from_slice(&[3, 0, 0, 0, 10, 0, 0, 0, 0xEF, 0, 0]);
     assert!(
         matches!(
             Dictionary::decode_dict(&raw),
@@ -187,27 +202,61 @@ fn truncated_dictionary() {
         "одиннадцати байт истории мало"
     );
 
-    // The twelfth byte completes the dictionary. The offsets are the three little-endian words
-    // from the fixture, in order, and there is no content after them.
+    // The twelfth byte completes the twelve, and there is nothing after them. That is not a
+    // dictionary: the reference's `ZSTD_loadDEntropy` requires every repeat offset to be in
+    // `1..=dictContentSize`, so with no content no offset can be valid. This test used to assert
+    // that such a dictionary parsed, with offsets `[3, 10, 0xABCDEF]` pointing past an empty
+    // content section - the check was missing, and the fixture was written to match the reader
+    // rather than the format.
     raw.push(0);
-    let dict = Dictionary::decode_dict(&raw).expect("полный словарь");
+    assert!(
+        matches!(
+            Dictionary::decode_dict(&raw),
+            Err(DictionaryDecodeError::InvalidRepCode {
+                index: 0,
+                got: 3,
+                content_size: 0
+            })
+        ),
+        "словарь без содержимого не может нести смещения"
+    );
+
+    // With content behind the history the same bytes parse, and the three words come back in order.
+    // The third is written `0xEF, 0, 0, 0`: a reader that took it big-endian would return
+    // `0xEF000000`, which fails the comparison and would be refused by the range check first.
+    // The history words start twelve bytes before the end of the tables-plus-history block.
+    let history_start = raw.len() - 12;
+    raw.extend_from_slice(&[0u8; 300]);
+    let dict = Dictionary::decode_dict(&raw).expect("словарь с содержимым");
     assert_eq!(0x4723_2101, dict.id, "идентификатор из байт 4..8");
     assert_eq!(
-        [3, 10, 0x00AB_CDEF],
+        [3, 10, 0xEF],
         dict.offset_hist,
         "история смещений идёт в порядке слов"
     );
+    assert_eq!(
+        300,
+        dict.dict_content.len(),
+        "содержимое — всё после истории"
+    );
     assert!(
-        dict.dict_content.is_empty(),
-        "ровно двенадцать байт истории: содержимого после них нет"
+        dict.dict_content.iter().all(|&b| b == 0),
+        "содержимое обязано быть ровно теми байтами, что после истории"
     );
 
-    // Anything past the twelve bytes is the dictionary content, verbatim.
-    raw.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
-    let dict = Dictionary::decode_dict(&raw).expect("словарь с содержимым");
-    assert_eq!(
-        alloc::vec![0xAA, 0xBB, 0xCC],
-        dict.dict_content,
-        "содержимое — это всё после истории смещений"
+    // An offset one past the end of the content is refused on its own, and the error names the word
+    // and the size, so the failure says which of the three is wrong.
+    let mut too_far = raw.clone();
+    too_far[history_start..history_start + 4].copy_from_slice(&301u32.to_le_bytes());
+    assert!(
+        matches!(
+            Dictionary::decode_dict(&too_far),
+            Err(DictionaryDecodeError::InvalidRepCode {
+                index: 0,
+                got: 301,
+                content_size: 300
+            })
+        ),
+        "смещение на байт дальше содержимого обязано отвергаться"
     );
 }

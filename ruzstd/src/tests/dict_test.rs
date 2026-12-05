@@ -28,10 +28,13 @@ fn test_dict_parsing() {
     ];
     raw.extend(&raw_tables[..]);
 
-    //offset history 3,10,0x00ABCDEF
+    // Repeat offsets 3, 10 and 20. They have to fit inside the content below, because the reference
+    // refuses a dictionary whose offsets point past its own content (`ZSTD_loadDEntropy`:
+    // `rep==0 || rep > dictContentSize`); this fixture used to carry `0x00ABCDEF` over 25 bytes of
+    // content, which no decoder that checks the format would accept.
     raw.extend(vec![3, 0, 0, 0]);
     raw.extend(vec![10, 0, 0, 0]);
-    raw.extend(vec![0xEF, 0xCD, 0xAB, 0]);
+    raw.extend(vec![20, 0, 0, 0]);
 
     //just some random bytes
     let raw_content = vec![
@@ -55,7 +58,7 @@ fn test_dict_parsing() {
         );
     }
 
-    if !dict.offset_hist.eq(&[3, 10, 0x00ABCDEF]) {
+    if !dict.offset_hist.eq(&[3, 10, 20]) {
         panic!(
             "offset history did not get parsed correctly. Is: {:?}, Should be: {:?}",
             dict.offset_hist,

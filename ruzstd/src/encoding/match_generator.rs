@@ -7718,6 +7718,7 @@ mod bt_tree {
             search_log: Some(5),
             target_length: Some(0),
             row_finder: false,
+            block_splitter: false,
             window_log: 18,
         };
         let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, parameters.window_blocks);

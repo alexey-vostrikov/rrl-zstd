@@ -730,6 +730,7 @@ mod tests {
             search_log: None,
             target_length: Some(0),
             row_finder: false,
+            block_splitter: false,
             window_log: 17,
         };
         let large = ruzstd::encoding::CompressionParameters {

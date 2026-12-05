@@ -130,9 +130,9 @@ impl Strategy {
         }
     }
 
-    /// Whether the post-block splitter applies, `ZSTD_resolveBlockSplitterMode`: `strategy >= btopt`
-    /// and `windowLog >= 17`. Encoded on the strategy alone because `windowLog` is checked by the
-    /// caller that owns the parameters.
+    /// Whether this strategy can have the post-block splitter: `strategy >= btopt`
+    /// (`ZSTD_resolveBlockSplitterMode`, `zstd_compress.c:269`). The `windowLog >= 17` half lives on
+    /// [`CompressionParameters::block_splitter`], because it is a property of the resolved row.
     pub const fn uses_block_splitter(self) -> bool {
         matches!(
             self,
@@ -319,6 +319,16 @@ pub struct CompressionParameters {
     /// bytes are windowLog 11..14, and levels 4 to 8 diverged on all of them because the port ran
     /// the row finder where the reference runs the chain.
     pub row_finder: bool,
+    /// Whether the post-block splitter runs: `ZSTD_resolveBlockSplitterMode`, `strategy >= btopt`
+    /// **and** `windowLog >= 17`.
+    ///
+    /// The window half is load-bearing exactly as it is for the row finder. `uses_block_splitter`
+    /// used to answer from the strategy alone, with a comment saying the caller checks `windowLog`
+    /// and no caller did. On the 65 536-byte log at level 13, where `windowLog` is 16, this port
+    /// split the block into 4 435 + 2 644 bytes while the reference emits one block of 7 145, and
+    /// the frame came out 63 bytes smaller with an identical sequence stream. The split was the
+    /// whole difference.
+    pub block_splitter: bool,
     /// The row's `windowLog` after `ZSTD_adjustCParams_internal` shrank it to the source.
     ///
     /// Carried because the hash chain's bounds are the reference's own, not the matcher's: its
@@ -792,6 +802,7 @@ impl CompressionParameters {
             // `windowLog > 14`, the reference's lower bound. The window that matters here is the
             // one the row resolved to, after the shrink to the source in `ZSTD_adjustCParams`.
             row_finder: strategy.supports_row_finder() && window_log > 14,
+            block_splitter: strategy.uses_opt_parser() && window_log >= 17,
             window_log,
         }
     }
@@ -964,6 +975,7 @@ impl CompressionParameters {
             // These levels carry no `hashLog`, so the driver cannot build a row finder for them
             // whatever this says; it stays false rather than claiming a mode nothing acts on.
             row_finder: false,
+            block_splitter: false,
             // `DEFAULT_WINDOW_BLOCKS` is two blocks of 128 KiB, i.e. `windowLog` 18.
             window_log: 17 + super::match_generator::DEFAULT_WINDOW_BLOCKS.trailing_zeros(),
         }

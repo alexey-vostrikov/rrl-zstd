@@ -196,6 +196,7 @@ pub fn translate(params: &Params) -> Result<Translated, String> {
             // `ZSTD_resolveRowMatchFinderMode` does.
             window_log,
             row_finder: strategy.supports_row_finder() && window_log > 14,
+            block_splitter: strategy.uses_opt_parser() && window_log >= 17,
         },
         notes,
     })

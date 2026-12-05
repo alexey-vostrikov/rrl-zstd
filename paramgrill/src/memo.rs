@@ -139,6 +139,7 @@ mod tests {
             search_log: Some(2),
             target_length: Some(0),
             row_finder: false,
+            block_splitter: false,
             window_log: 18,
         }
     }

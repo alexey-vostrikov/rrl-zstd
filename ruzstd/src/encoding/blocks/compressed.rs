@@ -287,10 +287,6 @@ pub fn compress_block_split<M: Matcher>(
 ) -> Option<usize> {
     use crate::encoding::block_header::BlockHeader;
 
-    if !state.parameters.strategy.uses_block_splitter() {
-        return None;
-    }
-
     let mut literals = core::mem::take(&mut state.literals);
     let mut sequences = core::mem::take(&mut state.sequences);
     let mut codes = core::mem::take(&mut state.codes);
@@ -316,14 +312,27 @@ pub fn compress_block_split<M: Matcher>(
     }
 
     seq_codes_into(&sequences, &mut codes);
-    let splits = derive_block_splits(
-        &literals,
-        &codes,
-        &state.fse_tables,
-        prev_table.as_ref(),
-        state.parameters.strategy,
-        &lit_offsets,
-    );
+    // `ZSTD_resolveBlockSplitterMode` is `strategy >= btopt && windowLog >= 17`, and the second half
+    // is not decoration: at `windowLog` 16 the reference emits one block where this port split it in
+    // two, and the split cost 63 bytes on a 65 536-byte input with an identical sequence stream.
+    //
+    // Turning it off here rather than returning early is what keeps the block written at all: this
+    // function owns the whole block for the optimal parsers - one match pass, then either one
+    // encoded block or one per partition - so an early `None` means no block, and the caller has
+    // already committed the source. With no partitions the `splits.is_empty()` path below emits the
+    // single block exactly as the reference does when its splitter is off.
+    let splits = if state.parameters.block_splitter {
+        derive_block_splits(
+            &literals,
+            &codes,
+            &state.fse_tables,
+            prev_table.as_ref(),
+            state.parameters.strategy,
+            &lit_offsets,
+        )
+    } else {
+        alloc::vec::Vec::new()
+    };
 
     if splits.is_empty() {
         // Single block: same rule the caller applies, but from the pass already done. Collecting

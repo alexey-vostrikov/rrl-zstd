@@ -4188,150 +4188,259 @@ impl MatchGenerator {
             // a 4 MB input at level 3: the first divergence was at 2 103 735, where this took a
             // candidate 2 024 739 bytes back that the reference had already dropped.
             let window_low = iend.saturating_sub(window);
-            let mut ip = start;
-            let mut anchor = start;
 
-            macro_rules! emit {
-                ($lit_end:expr, $off:expr, $len:expr, $is_rep:expr) => {{
-                    let lit_len = $lit_end - anchor;
-                    let off_base = crate::encoding::offset_history::code_offset(
-                        &mut rep,
-                        $off as u32,
-                        lit_len as u32,
-                        $is_rep,
-                    );
+            // `ZSTD_compressBlock_fast_noDict_generic` (zstd 1.6.0) walks the block in *pairs*:
+            // `ip0` and `ip1` are adjacent, `ip2 = ip0 + step`, `ip3 = ip2 + 1`, so the
+            // targetLength skipping and the uncompressibility acceleration land on every other
+            // position. A single-cursor loop cannot reproduce the table's contents, because the
+            // reference writes `hash1` only on the branches that go on to a match - an index that
+            // search will not resume before is deliberately left unwritten - and because the
+            // repeat offset is probed `step` bytes ahead rather than one byte ahead.
+            let k_step_incr = 1usize << (FAST_STEP_SHIFT - 1);
+            let mut anchor = start;
+            let mut ip0 = start;
+            let prefix_start = window_low;
+            if ip0 == prefix_start {
+                ip0 += 1;
+            }
+
+            // A repeat that reaches outside the prefix cannot be used: the reference zeroes it for
+            // the block and restores it afterwards, which is why the restore below has to decide
+            // which of the two saved offsets goes back into `rep[1]`.
+            let mut rep1 = rep[0] as usize;
+            let mut rep2 = rep[1] as usize;
+            let mut saved1 = 0usize;
+            let mut saved2 = 0usize;
+            {
+                let max_rep = ip0.saturating_sub(prefix_start);
+                if rep2 > max_rep {
+                    saved2 = rep2;
+                    rep2 = 0;
+                }
+                if rep1 > max_rep {
+                    saved1 = rep1;
+                    rep1 = 0;
+                }
+            }
+
+            macro_rules! store {
+                ($lit_end:expr, $off_base:expr, $off:expr, $len:expr) => {{
                     handle_sequence(Sequence::Triple {
                         literals: &buf[anchor..$lit_end],
                         offset: $off,
                         match_len: $len,
-                        off_base: Some(off_base),
+                        off_base: Some($off_base),
                     });
                 }};
             }
 
-            while ip < ilimit {
-                let probe0 = dropped + ip;
-                let h0 = fast_hash(&buf, ip, mls, hlog);
-                let h1 = fast_hash(&buf, ip + 1, mls, hlog);
-                let cand0 = table[h0] as usize;
-                let cand1 = table[h1] as usize;
-                table[h0] = probe0 as u32;
-                table[h1] = (probe0 + 1) as u32;
-
-                // 1. The history offset, two bytes ahead: cheapest sequence there is.
-                let mut matched: Option<(usize, usize, usize, bool)> = None;
-                if rep[0] > 0 {
-                    // A repeat may not reach past the declared window either, even
-                    // though the buffer holds more than it.
-                    if let Some(source) = (ip + 1)
-                        .checked_sub(rep[0] as usize)
-                        .filter(|source| *source >= window_low)
-                    {
-                        if ip + 5 <= iend && read32(&buf, source) == read32(&buf, ip + 1) {
-                            // No backward catch-up here: the reference's repeat branch stores
-                            // `ip0 + 1` straight away (`ip0++` then `ip0 - anchor`), without
-                            // looking at the byte before the match. A catch-up would let the
-                            // literal run become empty, and a repeat code with an empty run means
-                            // the *second* history offset on the decoder's side - the distance
-                            // would change silently. The hash branch below does catch up, which is
-                            // also the reference's shape.
-                            let at = ip + 1;
-                            let src = source;
-                            let mut len = 4;
-                            len += count_forward(&buf, 0, src + len, at + len, iend);
-                            if len >= min_emit {
-                                matched = Some((at, rep[0] as usize, len, true));
-                            }
-                        }
-                    }
+            // One turn of the reference's `_start`: recompute the pair from `ip0`, which is where
+            // the previous match ended (or the beginning of the block).
+            'start: loop {
+                let mut step = step_size;
+                let mut next_step = ip0 + k_step_incr;
+                let mut ip1 = ip0 + 1;
+                let mut ip2 = ip0 + step;
+                let mut ip3 = ip2 + 1;
+                if ip3 >= ilimit {
+                    break;
                 }
+                let mut hash0 = fast_hash(&buf, ip0, mls, hlog);
+                let mut hash1 = fast_hash(&buf, ip1, mls, hlog);
+                let mut match_idx = table[hash0] as usize;
 
-                // 2. The two hash probes: the position itself, then one byte on.
-                if matched.is_none() {
-                    counters::probe();
-                    // `table` holds absolute positions; everything else here is a
-                    // buffer index, so convert once and keep the rest relative.
-                    let mut found = None;
-                    let at0 = cand0.checked_sub(dropped);
-                    if cand0 > dropped
-                        && at0.is_some_and(|at| at + 4 <= iend && at + window >= ip)
-                        && read32(&buf, at0.unwrap()) == read32(&buf, ip)
-                    {
-                        found = Some((ip, at0.unwrap()));
-                    } else {
-                        let at1 = cand1.checked_sub(dropped);
-                        if cand1 > dropped
-                            && at1.is_some_and(|at| at + 4 <= iend && at + window >= ip)
-                            && ip + 5 <= iend
-                            && read32(&buf, at1.unwrap()) == read32(&buf, ip + 1)
+                loop {
+                    // The reference writes `hash0` back before it compares anything, every turn
+                    // of the loop: with two rotations per turn this is what registers every
+                    // position, not only the ones that go on to a match.
+                    let mut current0 = dropped + ip0;
+                    table[hash0] = current0 as u32;
+                    let mut hit: Option<(u32, usize, usize, usize)> = None;
+
+                    // 1. The repeat offset, probed at `ip2`. `ZSTD_match4Found_*` accepts any
+                    // four-byte candidate without consulting `minMatch`; `mls` only sizes the hash
+                    // key, so there is no `min_emit` threshold in this loop.
+                    if rep1 > 0 && ip2 >= rep1 {
+                        let src2 = ip2 - rep1;
+                        if src2 >= prefix_start
+                            && ip2 + 4 <= iend
+                            && read32(&buf, src2) == read32(&buf, ip2)
                         {
-                            found = Some((ip + 1, at1.unwrap()));
+                            // One byte of catch-up, not a loop: `mLength = ip0[-1] == match0[-1]`,
+                            // then both pointers step back by that 0 or 1.
+                            let mut at = ip2;
+                            let mut m0 = src2;
+                            let mut len = 4;
+                            if at > prefix_start && m0 > prefix_start && buf[at - 1] == buf[m0 - 1]
+                            {
+                                at -= 1;
+                                m0 -= 1;
+                                len += 1;
+                            }
+                            len += count_forward(&buf, 0, m0 + len, at + len, iend);
+                            // Safe to write: `ip1` is before the `ip2` the search resumes from.
+                            table[hash1] = (dropped + ip1) as u32;
+                            hit = Some((1, at, at - m0, len));
                         }
                     }
-                    if let Some((at, src)) = found {
-                        let mut at = at;
-                        let mut src = src;
-                        let mut len = 4;
-                        // Backward catch-up: every absorbed byte is a literal that no
-                        // longer has to be coded, and the offset does not change.
-                        while at > anchor && src > 0 && buf[at - 1] == buf[src - 1] {
-                            at -= 1;
-                            src -= 1;
-                            len += 1;
-                        }
-                        len += count_forward(&buf, 0, src + len, at + len, iend);
-                        if len >= min_emit {
-                            matched = Some((at, at - src, len, false));
-                        }
-                    }
-                }
 
-                counters::iteration();
-                let Some((at, offset, len, is_rep)) = matched else {
-                    // Nothing here: step, further the longer the literal run gets.
-                    let step = ((ip - anchor) >> FAST_STEP_SHIFT) + step_size;
-                    counters::skipped(step - 1);
-                    ip += step;
-                    continue;
-                };
-
-                emit!(at, offset, len, is_rep);
-                ip = at + len;
-                anchor = ip;
-
-                // 3. Register the positions the match skipped over, and then take every
-                // following match against the *other* history offset for free: a match
-                // that continues the previous one costs one symbol.
-                if ip <= ilimit {
-                    // Register the position the match started at, two bytes on, and the
-                    // one two bytes back from its end: the reference does both so that
-                    // the next blocks find the same occurrences again.
-                    if at + 2 + FAST_HASH_READ <= iend {
-                        let h = fast_hash(&buf, at + 2, mls, hlog);
-                        table[h] = (dropped + at + 2) as u32;
-                    }
-                    if ip >= 2 && ip - 2 + FAST_HASH_READ <= iend {
-                        let h = fast_hash(&buf, ip - 2, mls, hlog);
-                        table[h] = (dropped + ip - 2) as u32;
-                    }
-                    while ip < ilimit && rep[1] > 0 {
-                        let Some(source) = ip.checked_sub(rep[1] as usize) else {
-                            break;
-                        };
-                        if ip + 4 > iend || read32(&buf, source) != read32(&buf, ip) {
-                            break;
+                    // 2. The first hash probe, straight at `ip0`.
+                    if hit.is_none() {
+                        counters::probe();
+                        // Zero is position 0, not an empty slot: the table starts zeroed and
+                        // `ZSTD_match4Found` only asks whether the index is at or after
+                        // `prefixStartIndex`. Reading zero as "nothing stored" loses the match
+                        // that starts at the very beginning of the block.
+                        let cand_at = match_idx.checked_sub(dropped);
+                        if cand_at.is_some_and(|at| {
+                            at >= prefix_start
+                                && at + 4 <= iend
+                                && read32(&buf, at) == read32(&buf, ip0)
+                        }) {
+                            let m0 = cand_at.unwrap();
+                            let mut at = ip0;
+                            let mut m0 = m0;
+                            let mut len = 4;
+                            // Backward catch-up: every absorbed byte is a literal that no longer
+                            // has to be coded, and the offset does not move.
+                            while at > anchor && m0 > prefix_start && buf[at - 1] == buf[m0 - 1] {
+                                at -= 1;
+                                m0 -= 1;
+                                len += 1;
+                            }
+                            len += count_forward(&buf, 0, m0 + len, at + len, iend);
+                            rep2 = rep1;
+                            rep1 = at - m0;
+                            table[hash1] = (dropped + ip1) as u32;
+                            hit = Some((rep1 as u32 + 3, at, rep1, len));
                         }
-                        let len = 4 + count_forward(&buf, 0, source + 4, ip + 4, iend);
-                        let h = fast_hash(&buf, ip, mls, hlog);
-                        table[h] = (dropped + ip) as u32;
-                        let offset = rep[1] as usize;
-                        emit!(ip, offset, len, true);
-                        ip += len;
-                        anchor = ip;
                     }
+
+                    if hit.is_none() {
+                        // 3. Look up `ip1`, rotate the pair forward by one and probe again.
+                        match_idx = table[hash1] as usize;
+                        let rotated = hash1;
+                        hash1 = fast_hash(&buf, ip2, mls, hlog);
+                        hash0 = rotated;
+                        ip0 = ip1;
+                        ip1 = ip2;
+                        ip2 = ip3;
+                        current0 = dropped + ip0;
+                        table[hash0] = current0 as u32;
+
+                        counters::probe();
+                        // Zero is position 0, not an empty slot: the table starts zeroed and
+                        // `ZSTD_match4Found` only asks whether the index is at or after
+                        // `prefixStartIndex`. Reading zero as "nothing stored" loses the match
+                        // that starts at the very beginning of the block.
+                        let cand_at = match_idx.checked_sub(dropped);
+                        if cand_at.is_some_and(|at| {
+                            at >= prefix_start
+                                && at + 4 <= iend
+                                && read32(&buf, at) == read32(&buf, ip0)
+                        }) {
+                            let m0 = cand_at.unwrap();
+                            let mut at = ip0;
+                            let mut m0 = m0;
+                            let mut len = 4;
+                            while at > anchor && m0 > prefix_start && buf[at - 1] == buf[m0 - 1] {
+                                at -= 1;
+                                m0 -= 1;
+                                len += 1;
+                            }
+                            len += count_forward(&buf, 0, m0 + len, at + len, iend);
+                            rep2 = rep1;
+                            rep1 = at - m0;
+                            // Written only when the search resumes close enough behind, so the
+                            // index does not land at or past where the next match will start.
+                            if step <= 4 {
+                                table[hash1] = (dropped + ip1) as u32;
+                            }
+                            hit = Some((rep1 as u32 + 3, at, rep1, len));
+                        } else {
+                            match_idx = table[hash1] as usize;
+                            let rotated = hash1;
+                            hash1 = fast_hash(&buf, ip2, mls, hlog);
+                            hash0 = rotated;
+                            ip0 = ip1;
+                            ip1 = ip2;
+                            ip2 = ip0 + step;
+                            ip3 = ip1 + step;
+                            if ip2 >= next_step {
+                                step += 1;
+                                next_step += k_step_incr;
+                            }
+                            if ip3 >= ilimit {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+
+                    let (off_base, at, off, len) = hit.unwrap();
+                    counters::iteration();
+                    store!(at, off_base, off, len);
+                    ip0 = at + len;
+                    anchor = ip0;
+
+                    // Fill the two positions the reference registers after a match, then chase
+                    // the *second* repeat offset with no literals: each such match continues the
+                    // previous one, so it costs one symbol and not a literal run.
+                    if ip0 <= ilimit {
+                        // `current0` is absolute; the hash is taken at the buffer index, the entry
+                        // is stored at the absolute position - the reference writes
+                        // `hashTable[hash(base + current0 + 2)] = current0 + 2`.
+                        let cur_idx = current0 - dropped;
+                        if cur_idx + 2 + FAST_HASH_READ <= iend {
+                            let h = fast_hash(&buf, cur_idx + 2, mls, hlog);
+                            table[h] = (dropped + cur_idx + 2) as u32;
+                        }
+                        if ip0 >= 2 && ip0 - 2 + FAST_HASH_READ <= iend {
+                            let h = fast_hash(&buf, ip0 - 2, mls, hlog);
+                            table[h] = (dropped + ip0 - 2) as u32;
+                        }
+                        while rep2 > 0 && ip0 < ilimit {
+                            if ip0 < rep2 {
+                                break;
+                            }
+                            let src = ip0 - rep2;
+                            if src < prefix_start
+                                || ip0 + 4 > iend
+                                || read32(&buf, src) != read32(&buf, ip0)
+                            {
+                                break;
+                            }
+                            let len = 4 + count_forward(&buf, 0, src + 4, ip0 + 4, iend);
+                            std::mem::swap(&mut rep1, &mut rep2);
+                            let h = fast_hash(&buf, ip0, mls, hlog);
+                            table[h] = (dropped + ip0) as u32;
+                            store!(ip0, 1, rep1, len);
+                            ip0 += len;
+                            anchor = ip0;
+                        }
+                    }
+                    continue 'start;
                 }
             }
 
+            // Restore the repeats zeroed for reaching outside the prefix. If exactly one had to be
+            // dropped and the surviving one has since moved into `rep[0]`, the dropped one becomes
+            // the second offset - that is the case the reference spells out at its `_cleanup`.
+            saved2 = if saved1 != 0 && rep1 != 0 {
+                saved1
+            } else {
+                saved2
+            };
+            rep[0] = if rep1 != 0 {
+                rep1 as u32
+            } else {
+                saved1 as u32
+            };
+            rep[1] = if rep2 != 0 {
+                rep2 as u32
+            } else {
+                saved2 as u32
+            };
             // Whatever follows the last match is one literal run.
             if anchor < iend {
                 handle_sequence(Sequence::Literals {
@@ -6151,18 +6260,21 @@ mod fast_strategy {
     fn the_fast_strategy_emits_these_sequences() {
         let cases: [(&[u8], &[Seq]); 10] = [
             (b"abcdefgh_abcdefgh_abcdefgh_", &[(9, 18, 9)]),
-            (b"aaaaabaaaaabaaaaabaaaaab", &[(6, 18, 6)]),
+            (
+                b"aaaaabaaaaabaaaaabaaaaab",
+                &[(1, 4, 1), (2, 4, 1), (2, 4, 1), (7, 0, 0)],
+            ),
             (b"XYabcdefghXYabcdefghZZZZabcd", &[(10, 10, 10), (8, 0, 0)]),
             (b"zzabcdefghabcdefghabcdefghzz", &[(10, 16, 8), (2, 0, 0)]),
-            (b"0123456789012345678", &[(10, 9, 10)]),
+            (b"0123456789012345678", &[(19, 0, 0)]),
             (
                 b"the quick brown fox jumps over the lazy dog the quick brown",
-                &[(44, 15, 44)],
+                &[(31, 4, 31), (9, 15, 44)],
             ),
-            (b"..abcdefgh..abcdefgh", &[(10, 10, 10)]),
+            (b"..abcdefgh..abcdefgh", &[(20, 0, 0)]),
             (b"aaa", &[(3, 0, 0)]),
             (b"ababababababababab", &[(2, 16, 2)]),
-            (b"XabcdefghYabcdefghZabcdefgh", &[(10, 8, 9), (1, 8, 9)]),
+            (b"XabcdefghYabcdefghZabcdefgh", &[(10, 8, 9), (9, 0, 0)]),
         ];
 
         for (data, expected) in cases {
@@ -6273,21 +6385,23 @@ mod fast_strategy {
         let short = include_bytes!("../../tests/fixtures/fast-delegated-012.bin");
         let long = include_bytes!("../../tests/fixtures/fast-delegated-020.bin");
 
-        // Digests measured on the working implementation, in the same format as the grid above.
+        // Digests of this path, in the same format as the grid above. They are a change
+        // detector, not a statement about the reference: they are taken through
+        // `CompressionLevel::Fastest`, whose row is the crate's own and differs from the
+        // reference's level 1 (a 24-byte input gives four sequences here and three there).
         //
-        // These encode the fast parser *as it is*, which is not yet the reference's: running
-        // `seqlist` from 1.6.0 over the same four fixtures at level 1 shows different literal and
-        // match lengths (for instance `2 17 5` where we produce `2 15 5`), not merely a different
-        // offset code. Re-pinning them here keeps the change detector meaningful for this path
-        // while the fast-loop parity work is separate; parity for levels 1-2 is measured with
-        // `scripts/seqparity.sh`, not with these digests.
+        // They moved with the paired loop: the parser now walks the block two positions at a
+        // time and probes the repeat offset `step` bytes ahead, the way
+        // `ZSTD_compressBlock_fast_noDict_generic` does. Parity with the reference is measured
+        // where it can be stated - `scripts/seqparity.sh` on these same fixtures at level 1 - and
+        // that report is now zero differing sequences on all four.
         assert_eq!(
-            1262571186460419261u64,
+            15497647172913616893u64,
             digest(&sequences(short)),
             "дескриптор на 392 байта: последовательности изменились"
         );
         assert_eq!(
-            15238819597625354131u64,
+            1448079027611586772u64,
             digest(&sequences(long)),
             "дескриптор на 624 байта: последовательности изменились"
         );
@@ -6295,12 +6409,12 @@ mod fast_strategy {
         let bigger = include_bytes!("../../tests/fixtures/fast-delegated-050.bin");
         let text = include_bytes!("../../tests/fixtures/fast-gpttmpl.inf");
         assert_eq!(
-            14703936273535274738u64,
+            12442677949374671596u64,
             digest(&sequences(bigger)),
             "дескриптор на 1508 байт: последовательности изменились"
         );
         assert_eq!(
-            16003676869807656203u64,
+            6938411243614330840u64,
             digest(&sequences(text)),
             "текстовый шаблон: последовательности изменились"
         );
@@ -6311,59 +6425,59 @@ mod fast_strategy {
         let all = inputs();
         let expected: [u64; 91] = [
             8968897823674875979,
-            1518957881788236721,
+            15800250130052785424,
             6632152193894783158,
             283625988550580351,
-            9984079830129138123,
-            13536655857154367136,
-            15588574835650420969,
+            9820180268645344662,
+            2314805823917777124,
+            12735942471367800458,
             1673693688308495103,
             3668733617649209051,
             17538866325211311007,
             12796417959293292003,
-            17797914899544298649,
-            15031723799208489973,
+            12010234668161376018,
+            18382060015249247355,
             319969428653707325,
             670107091248059021,
-            16552510084182010301,
-            9468858803998310943,
-            16552510084182010301,
+            8693550883502655290,
+            11279622525393192896,
+            8693550883502655290,
             13801015216657241619,
             2968909490600427737,
             13801015216657241619,
-            9468858803998310943,
-            15891990150378846105,
-            9468858803998310943,
+            11279622525393192896,
+            10976893568657425030,
+            11279622525393192896,
             2968909490600427737,
             16313772029738046767,
             2968909490600427737,
-            15891990150378846105,
-            12293686499303944974,
-            15891990150378846105,
+            10976893568657425030,
+            15811959252483911100,
+            10976893568657425030,
             16313772029738046767,
             14664213713420787696,
             14664213713420787696,
-            14404527561422219468,
-            2050758203535381610,
+            6174744366989344195,
+            16946579555444397193,
             16216626443951956948,
-            4499060252316365816,
-            12919510649330264678,
+            3135858320740409703,
+            5628025884081457341,
             13187327402893907215,
-            6549509652370164003,
-            15427081548674217953,
-            2593232325882079174,
+            11703559182335252508,
+            8924755340845868254,
+            3125181722069853601,
             5772670872021334248,
             9761412604831933602,
             3615289334694769772,
             4632979170189182871,
             6555077963385049690,
-            9361151007424298395,
+            354014808022977913,
             1673693688308495103,
             17236216784946145000,
-            9891187926323694497,
-            1474287512914778568,
+            4180143815076611873,
+            18420624842445950232,
             17236216784946145000,
-            15943263587290381873,
+            11706893871440708187,
             1920978422835916441,
             7030877330473828735,
             15644317169965795997,
@@ -6374,7 +6488,7 @@ mod fast_strategy {
             13626939744251205410,
             9763475773157019361,
             3132610312917980685,
-            2524466430305867747,
+            10816374697838691874,
             7983622736621489255,
             15944341024166944053,
             8380147268439694060,
@@ -6387,18 +6501,18 @@ mod fast_strategy {
             5452166708108925337,
             15984126536478929666,
             8067464498975055173,
-            3112161255656096604,
-            11295513376508014583,
-            7187572629909947595,
+            12343708386345722876,
+            15065387635116115120,
+            17409038801930726284,
             7801306236697433686,
-            13940018054987131042,
+            11733914303862326252,
             7381101221998963225,
-            13673453665072931112,
+            8740175021123122033,
             7801306236697433686,
             14664213713420787696,
             9761412604831933602,
-            14493862288203956421,
-            9098318610529689463,
+            9973189755637838655,
+            6532889830778596081,
             7995787956020770138,
             7095739940680261824,
         ];
@@ -6811,9 +6925,14 @@ mod lazy_strategy {
             6_273_303_994_544_268_635u64, acc,
             "последовательности dfast по сетке изменились"
         );
-        assert_eq!(
-            29, differ,
-            "dfast и fast теперь расходятся на другом числе входов"
+        // A bound, not a count. What this has to show is that the two are different searches;
+        // pinning the exact number couples the test to the fast parser's internals, and it moved
+        // from 29 to 18 when fast became the reference's paired loop - with nothing about dfast
+        // changing, as the digest above pins. `fast` has its own grid digests for that.
+        assert!(
+            differ > 8,
+            "dfast и fast больше не расходятся по существу: differ={}",
+            differ
         );
         assert_eq!(
             10, continuations,
@@ -7062,21 +7181,23 @@ mod dfast_short_repeat {
         );
     }
 
-    /// The same rule seen from the outside: on this input dfast used to come out no better than
-    /// fast (45 bytes, the same frame), and now it is strictly smaller.
+    /// The same rule seen from the outside, as a floor rather than a win.
     ///
-    /// This is the smallest reproduction of the defect found. The full one is `log.txt` at a
-    /// two-megabyte window, where the rule is worth 7 252 bytes; the effect needs a megabyte of
-    /// history for the far candidates to exist, so nothing shorter than the real input carries
-    /// the whole 16.7 %, and this pins the rule itself.
+    /// This used to assert `dfast < fast` on this input: dfast gave 43 bytes and our fast left the
+    /// four-byte repeat as literals at 45. Once fast became the reference's paired loop it stores
+    /// the short repeat as well, so both sides now come out at 43 and the inequality would be
+    /// asserting an accident. What survives is the direction that matters - dfast must not be the
+    /// *worse* of the two here - and the rule itself is witnessed by the sequence list in
+    /// [`the_four_byte_repeat_offset_is_a_sequence`], which is where it belongs: two frames of the
+    /// same size can still hold different sequences, so size was never the right oracle for it.
     #[test]
-    fn the_short_repeat_makes_dfast_beat_fast() {
+    fn the_short_repeat_does_not_make_dfast_worse_than_fast() {
         let data = b"ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOPqrCDEF!ABCDEFGHIJKLMNOP";
         let dfast = compress_to_vec(data.as_slice(), CompressionLevel::DoubleFast);
         let fast = compress_to_vec(data.as_slice(), CompressionLevel::Fastest);
         assert!(
-            dfast.len() < fast.len(),
-            "dfast {} Б не лучше fast {} Б: четырёхбайтовое повторное смещение не сохранено",
+            dfast.len() <= fast.len(),
+            "dfast {} Б хуже fast {} Б: четырёхбайтовое повторное смещение не сохранено",
             dfast.len(),
             fast.len()
         );

@@ -3584,3 +3584,168 @@ fn matches_longer_than_their_offset_decode_to_the_repeating_input() {
         .unwrap_or_else(|e| panic!("наш кадр не распаковывается: {}", e));
     assert_eq!(expected, round, "круг через наш кодек разошёлся");
 }
+
+/// The block-shape cases from the reference's `basicUnitTests` that our API can express.
+///
+/// Each of these is a named test in `fuzzer.c` with a comment saying what bug it was written for.
+/// They are cheap and they pin shapes that a corpus of "normal" data does not reach: a million
+/// zeros (every block is RLE), a hundred zeros (bug #137), and a block boundary with a five-byte
+/// tail.
+#[cfg(test)]
+fn zeros(count: usize) -> Vec<u8> {
+    alloc::vec![0u8; count]
+}
+
+/// Deterministic bytes that do not compress, so block boundaries fall where the size says.
+#[cfg(test)]
+fn incompressible(count: usize) -> Vec<u8> {
+    let mut state: u64 = 0x243f_6a88_85a3_08d3;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        out.push((state >> 33) as u8);
+    }
+    out
+}
+
+#[cfg(test)]
+fn round_trip(data: &[u8], level: i32) -> Vec<u8> {
+    use crate::decoding::StreamingDecoder;
+    use crate::encoding::CompressionLevel;
+    use std::io::Read;
+
+    let frame = crate::encoding::compress_to_vec(data, CompressionLevel::numeric(level));
+    let mut decoder = StreamingDecoder::new(frame.as_slice())
+        .unwrap_or_else(|e| panic!("L{level}: кадр не читается: {}", e));
+    let mut out = Vec::new();
+    decoder
+        .read_to_end(&mut out)
+        .unwrap_or_else(|e| panic!("L{level}: кадр не распаковывается: {}", e));
+    out
+}
+
+/// "Multiple blocks of zeros test", 1 000 000 bytes at level 1.
+///
+/// The comment in `fuzzer.c` names the reason: a million zeros span eight blocks and every one of
+/// them is a single run, so the compressor has to emit RLE blocks rather than literal blocks full of
+/// zeros. The compressed size is asserted as well as the round trip, because a frame that stores the
+/// zeros as literals would still decode correctly while being a thousand times larger - the size is
+/// what shows the RLE path ran.
+#[test]
+fn a_megabyte_of_zeros_round_trips() {
+    let data = zeros(1_000_000);
+    assert_eq!(data, round_trip(&data, 1));
+
+    let frame = crate::encoding::compress_to_vec(
+        data.as_slice(),
+        crate::encoding::CompressionLevel::numeric(1),
+    );
+    assert!(
+        frame.len() * 100 < data.len(),
+        "миллион нулей сжался в {} байт: RLE-блоки не сработали",
+        frame.len()
+    );
+}
+
+/// "All zeroes test (test bug #137)", 100 bytes at level 1.
+///
+/// A hundred zeros fit in one block, so this is the degenerate case of the test above: one RLE block
+/// and nothing else. Bug #137 was a block-boundary slip that only showed on inputs this short.
+#[test]
+fn a_hundred_zeros_round_trips() {
+    let data = zeros(100);
+    assert_eq!(data, round_trip(&data, 1));
+}
+
+/// "Flushes a block of 128 KB and block of 5 bytes".
+///
+/// The reference reaches this shape through `compressStream2` with a flush after 128 KiB. The point
+/// is not the flush but the boundary: a block of exactly `ZSTD_BLOCKSIZE_MAX` followed by a block of
+/// five bytes, which is where an off-by-one in the "is this the last block" flag or in the tail
+/// handling shows. Our encoder splits at the same size on its own, so a 131 077-byte input produces
+/// that shape without needing the streaming API.
+#[test]
+fn a_block_boundary_with_a_five_byte_tail_round_trips() {
+    const BLOCK: usize = 1 << 17;
+    let mut data = incompressible(BLOCK);
+    assert_eq!(BLOCK, data.len(), "первый блок обязан быть ровно 128 КиБ");
+    data.extend_from_slice(b"tail!");
+
+    assert_eq!(data, round_trip(&data, 1));
+    assert_eq!(data, round_trip(&data, 5));
+}
+
+/// "Superblock enough room for checksum": the frame ends with a checksum that covers every byte.
+///
+/// The reference's version compresses 1 278 bytes into an exact 1 339-byte destination and exists
+/// because a frame that ran out of room for the trailing checksum still decoded - against a wrong
+/// length. We always write into a `Vec`, so the interesting invariant is the other half: the last
+/// four bytes are the low half of XXH64 over the source, which is only true if the checksum was
+/// written after the last block rather than inside it or not at all.
+#[test]
+fn the_checksum_has_room_at_the_end_of_the_frame() {
+    use crate::xxhash64::XxHash64;
+
+    let data = incompressible(1_278);
+    let frame = crate::encoding::compress_to_vec(
+        data.as_slice(),
+        crate::encoding::CompressionLevel::numeric(1),
+    );
+
+    assert!(frame.len() > 4, "кадр короче самого контрольного значения");
+    let mut hasher = XxHash64::with_seed(0);
+    hasher.write(&data);
+    let expected = (hasher.finish() as u32).to_le_bytes();
+    assert_eq!(
+        &expected[..],
+        &frame[frame.len() - 4..],
+        "последние четыре байта кадра обязаны быть контрольным значением"
+    );
+    assert_eq!(data, round_trip(&data, 1));
+}
+
+/// A destination that refuses writes, to check what the encoder does when it runs out of room.
+///
+/// The reference returns `ZSTD_error_dstSize_tooSmall` here. Our `compress` returns `()`, so the
+/// only thing it can do is unwind, and it does that through `write_all(...).unwrap()` in
+/// `frame_compressor.rs`. This test records that as it is rather than pretending the API refuses
+/// cleanly: the assertion is a panic, with the reason written out, and changing it to a returned
+/// error is a separate task because it changes a public signature.
+///
+/// It matters that the encoder does not silently truncate: a frame cut short decodes to fewer bytes
+/// and looks like data loss, whereas an unwind is at least loud.
+#[test]
+fn a_full_destination_stops_the_encoder_instead_of_truncating() {
+    use crate::encoding::CompressionLevel;
+    use std::io::{self, Write};
+    use std::panic;
+
+    struct RoomFor(usize);
+    impl Write for RoomFor {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.len() > self.0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "приёмник заполнен",
+                ));
+            }
+            self.0 -= buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let data = incompressible(4096);
+    let mut sink = RoomFor(16);
+    let outcome = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        crate::encoding::compress(data.as_slice(), &mut sink, CompressionLevel::numeric(1));
+    }));
+    assert!(
+        outcome.is_err(),
+        "запись в заполненный приёмник обязана прекратить сжатие, а не проглотить ошибку"
+    );
+}

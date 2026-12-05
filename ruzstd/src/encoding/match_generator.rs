@@ -1646,7 +1646,7 @@ impl BtTree {
     /// level 13 on an 8.6 MB log made 12 047 577 insertions and 145 865 387 node visits - 12.1 per
     /// insertion - for 550 747 searches, so more than 95 % of the sorting work was spent on
     /// positions no search would ever ask about.
-    fn update_dubt(&mut self, data: &[u8], target: usize) {
+    fn update_dubt(&mut self, data: &[u8], target: usize, mls: usize) {
         counters::tree_catchup(target.saturating_sub(self.next_to_update));
         let iend = self.base + data.len();
         let mut idx = self.next_to_update;
@@ -1656,7 +1656,10 @@ impl BtTree {
             if idx + 8 > iend {
                 break;
             }
-            let h = fast_hash(data, idx - self.base, MIN_MATCH_LEN, self.hash_log);
+            // `ZSTD_updateDUBT` hashes with the caller's `mls`, not with a constant. With
+            // `minMatch == 4` the constant five put every position in a different bucket, and the
+            // buckets are what the descent walks.
+            let h = fast_hash(data, idx - self.base, mls, self.hash_log);
             let match_index = self.hash[h];
             self.hash[h] = idx as u32;
             let node = idx & self.mask;
@@ -1971,7 +1974,13 @@ impl BtTree {
     /// The reference's own repeat-offset tests are not repeated here: the caller has already asked
     /// [`MatchGenerator::repeat_candidate_at`] at the same position and combines the two answers
     /// with [`MatchGenerator::combine`], which is where `lazy2` gets them from too.
-    fn best_match(&mut self, data: &[u8], pos: usize, nb_compares: u32) -> Option<(usize, usize)> {
+    fn best_match(
+        &mut self,
+        data: &[u8],
+        pos: usize,
+        nb_compares: u32,
+        mls: usize,
+    ) -> Option<(usize, usize)> {
         // `ZSTD_BtGetAllMatches`: `if (ip < base + nextToUpdate) return 0` - a position already
         // inside the tree is not searched again. It happens after the cursor is pulled back over
         // a match's leading bytes, and re-inserting would link the node to itself.
@@ -1982,13 +1991,13 @@ impl BtTree {
         }
         counters::tree_search();
         // `ZSTD_updateDUBT` rather than a full descent per position: see [`Self::update_dubt`].
-        self.update_dubt(data, pos);
+        self.update_dubt(data, pos, mls);
 
         let iend = self.base + data.len();
-        if pos + MIN_MATCH_LEN > iend {
+        if pos + mls > iend {
             return None;
         }
-        let h = fast_hash(data, pos - self.base, MIN_MATCH_LEN, self.hash_log);
+        let h = fast_hash(data, pos - self.base, mls, self.hash_log);
         let head = self.hash[h] as usize;
         // The reference keeps three numbers here (`zstd_lazy.c:257..263`) and this site used one:
         //
@@ -3329,7 +3338,9 @@ impl MatchGenerator {
         // The tree stores absolute positions; `pos` is an index into this block, and the block
         // starts at `block_start` inside `bt_buf`, which itself starts at `base`.
         let absolute = tree.base + block_start + pos;
-        let found = tree.best_match(bt_buf, absolute, nb_compares);
+        // `GEN_ZSTD_BT_SEARCH_FN` asserts `MAX(4, MIN(6, minMatch)) == mls`: the tree's key is at
+        // most six bytes wide even when a row asks for seven.
+        let found = tree.best_match(bt_buf, absolute, nb_compares, self.min_match.min(6));
         counters::trace(pos, &alloc::format!("tree {:?}", found));
         found
     }
@@ -5668,7 +5679,7 @@ mod dubt {
         let pos = 5_000;
         let mut tree = BtTree::new(10, 14, 1 << 16);
         tree.prepare();
-        tree.update_dubt(&data, pos);
+        tree.update_dubt(&data, pos, super::MIN_MATCH_LEN);
 
         // The bucket head now points seven bytes ahead of the cursor, and that node holds an older
         // position so the walk has somewhere to go if it is not stopped.
@@ -5676,7 +5687,7 @@ mod dubt {
         tree.nodes[2 * ((pos + 7) & tree.mask)] = (pos - 16) as u32;
         tree.hash[bucket] = (pos + 7) as u32;
 
-        match tree.best_match(&data, pos, 32) {
+        match tree.best_match(&data, pos, 32, super::MIN_MATCH_LEN) {
             None => {}
             Some((offset, len)) => {
                 assert!(
@@ -7534,7 +7545,7 @@ mod bt_tree {
 
         assert_eq!(
             Some((40, 40)),
-            tree.best_match(&data, 41, 8),
+            tree.best_match(&data, 41, 8, MIN_MATCH_LEN),
             "второе повторение единицы целиком"
         );
     }
@@ -7590,8 +7601,12 @@ mod bt_tree {
         // reference's tree at block 0 (node 125's smaller slot: 2 against 0), so the two measured
         // facts disagree and neither bound is yet the whole story. The pin records what the code
         // does today; it is not a claim that 103 is correct.
+        // The floor change moved this pin: the fixture's row asks for `minMatch = 4` and the tree
+        // now keys on four bytes instead of five, so its buckets - and with them this stream -
+        // differ. The open divergence described above is unchanged in kind: the reference reaches
+        // the frame's first data byte and this port still stops short of it.
         assert_eq!(
-            (41, 154, 103),
+            (42, 149, 103),
             summary(&tree),
             "дерево: последовательностей, литералов, longest"
         );

@@ -402,28 +402,29 @@ struct ReferenceRow {
 
 /// The shortest match a row's search can actually be asked for.
 ///
-/// `ZSTD_MINMATCH_MIN` is 3, but a three-byte key needs the reference's `ZSTD_hash3`, and that is not
-/// ported - `match_generator`'s `fast_hash` panics on a three-byte key instead of hashing it with
-/// another width's prime. Four is therefore the floor for the optimal parsers, which is exactly what
-/// level 17 asks for.
+/// The reference's own lower bound on the **search key**, `MAX(4, MIN(6, minMatch))`.
 ///
-/// Every other strategy's search is written around `MIN_MATCH_LEN` - the fast loop and `dfast` read
-/// their keys with that constant rather than with `mls` - so those rows keep five even where a
-/// small-source row of the reference asks for four. That is a known, recorded divergence for tiny
-/// inputs, not an oversight: honouring four there would need those loops to take their key width from
-/// the row, which is a change to measure on its own.
+/// `GEN_ZSTD_BT_SEARCH_FN`, `GEN_ZSTD_HC_SEARCH_FN` and `GEN_ZSTD_ROW_SEARCH_FN` in `zstd_lazy.c`
+/// each open with `assert(MAX(4, MIN(6, ms->cParams.minMatch)) == mls)`: a tree or row descent
+/// reads at least four bytes, so a row that asks for three is searched with four, and one that asks
+/// for seven with six. `ZSTD_hashPtr` has no `case 3` either, so a three-byte key hashes with
+/// `ZSTD_hash4` - the same four bytes. Four is therefore the floor the reference itself uses.
+///
+/// The three optimal parsers keep 3 when their row asks for it: the three-byte matches come from
+/// the separate HC3 table, which `ZSTD_BtGetAllMatches` reaches exactly when `mls == 3`
+/// (`zstd_opt.c:696`), not from the tree key. The tree key stays four bytes there
+/// (`ZSTD_hashPtr` has no `case 3`), and the hits come from
+/// `BtTree::insert_and_find_first_index_hash3`. Holding `BtOpt` at 4 dropped those hits: on the
+/// 131 072-byte log at level 14 the reference emits `40 literals, offset 9, len 3` at 421 while
+/// this port emitted 43 literals and a four-byte match.
+///
+/// This used to return `MIN_MATCH_LEN` (5) for every non-optimal strategy, which quietly replaced
+/// the `minMatch = 4` rows with 5: every source below 256 KiB diverged because of it (levels 4 to
+/// 12 at 131 072 bytes), while 400 KiB and up stayed equal because those rows ask for 5 anyway.
 const fn min_match_floor(strategy: Strategy) -> u32 {
     match strategy {
-        // `btopt` is the four-byte tree search (level 16 and 17). `btultra` and `btultra2` are the
-        // rows that name `minMatch = 3`, and a three-byte search is a different search, not the
-        // same one asked more eagerly: the tree compares eight bytes at a time and cannot report a
-        // three-byte match at all, so those levels consult the HC3 table first
-        // (`BtTree::insert_and_find_first_index_hash3`). Holding the floor at four for them left
-        // that table unused and the levels unable to find the short matches the reference does -
-        // measured on the 400 KB log at level 18: 5 821 sequences against the reference's 6 096.
-        Strategy::BtOpt => 4,
-        Strategy::BtUltra | Strategy::BtUltra2 => 3,
-        _ => super::match_generator::MIN_MATCH_LEN as u32,
+        Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => 3,
+        _ => 4,
     }
 }
 
@@ -1204,9 +1205,15 @@ mod tests {
         assert_eq!(5, large.min_match);
     }
 
-    /// A minimum match below the format's floor would ask the encoder for sequences it cannot write.
+    /// The format's own floor is `MINMATCH` = 3, and the search key is `MAX(4, MIN(6, minMatch))`.
+    ///
+    /// This test used to require `min_match >= 5` for every level and call the rows asking for four
+    /// a "divergence". They were not: `zstd_lazy.c` asserts the clamp above in every search
+    /// function, and `ZSTD_hashPtr` has no `case 3`, so four is the bound the reference itself uses.
+    /// The consequence of getting that wrong was measurable - every source below 256 KiB diverged,
+    /// because those rows are the ones that ask for four.
     #[test]
-    fn no_level_asks_for_a_match_shorter_than_the_format_allows() {
+    fn every_row_keeps_its_min_match_inside_the_format_and_the_search_key_is_clamped() {
         for level in [
             CompressionLevel::Uncompressed,
             CompressionLevel::Fastest,
@@ -1217,26 +1224,38 @@ mod tests {
             CompressionLevel::Best,
         ] {
             assert!(
-                CompressionParameters::from_level(level).min_match >= MIN_MATCH_LEN,
-                "{:?}: min_match is below the format floor",
+                CompressionParameters::from_level(level).min_match >= 3,
+                "{:?}: min_match is below MINMATCH",
                 level
             );
         }
-        // The numeric rows that ask for 4 are the reason this floor is a divergence rather
-        // than a transcription: every one of them must land on 5 here.
-        for level in 1..=9i32 {
+        // Every numeric row lands inside `MINMATCH..=6`, and the value it lands on is the row's own
+        // once the floor is applied - no level is silently widened any more.
+        for level in 1..=22i32 {
             for size in [
                 1024u64, 16384, 100_000, 131_072, 200_000, 262_144, 8_600_000,
             ] {
                 let params =
                     CompressionParameters::for_size(CompressionLevel::numeric(level), Some(size));
+                // Seven is legal: the `fast` rows for large sources ask for it, and its loop keys
+                // the hash with `minMatch` as it stands. The tree and row searches clamp the key
+                // to six themselves, exactly as `MAX(4, MIN(6, minMatch))` does in the reference.
                 assert!(
-                    params.min_match >= MIN_MATCH_LEN,
-                    "level {level} at {size}: min_match {} is below the format floor",
+                    (3..=7).contains(&params.min_match),
+                    "level {level} at {size}: min_match {} outside MINMATCH..=7",
                     params.min_match
+                );
+                assert!(
+                    params.search_log.is_some(),
+                    "level {} at {}: no searchLog for the walk",
+                    level,
+                    size
                 );
             }
         }
+        // The rows that ask for four must keep four; five here was the defect.
+        let four = CompressionParameters::for_size(CompressionLevel::numeric(5), Some(131_072));
+        assert_eq!(4, four.min_match, "level 5 at 128 KiB asks for four");
     }
 
     /// One row of `docs/cparams-1.6.0.tsv`.
@@ -1433,7 +1452,10 @@ mod tests {
             "hashLog, chainLog, searchLog ряда"
         );
         assert_eq!(31, tiny.chain_depth, "1 << searchLog - 1");
-        assert_eq!(5, tiny.min_match, "minMatch 4 поднят до пола формата");
+        // The row asks for `minMatch = 4` and the reference searches with exactly that: the search
+        // functions assert `MAX(4, MIN(6, minMatch)) == mls`, and four is where that clamp lands.
+        // This port used to raise it to five, which changed every bucket of the row's key.
+        assert_eq!(4, tiny.min_match, "minMatch строки, без поднятия до пяти");
         assert_eq!(1, tiny.window_blocks, "вход целиком в одном блоке");
         assert_eq!(
             2,

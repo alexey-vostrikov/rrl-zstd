@@ -2463,6 +2463,12 @@ impl MatchGeneratorDriver {
             } else {
                 None
             };
+        // Decided here, once, because the three structures above are fixed for the life of the
+        // compressor: `candidate_at` and `hashed_candidate_at` dispatch to them in that order and
+        // only fall through to the suffix store when all three are absent.
+        self.match_generator.suffix_store_searched = self.match_generator.bt.is_none()
+            && self.match_generator.row.is_none()
+            && self.match_generator.hc.is_none();
     }
 }
 
@@ -2974,6 +2980,17 @@ pub(crate) struct MatchGenerator {
     /// Mutually exclusive with `bt`: levels 5..12 use rows and never allocate the chain, levels
     /// 13..15 use the tree, and the fast levels use neither.
     row: Option<RowFinder>,
+    /// Whether any search reads the suffix store, decided once per compressor.
+    ///
+    /// The suffix store answers exactly one question - [`Self::hash_candidate_at`] - and every
+    /// level that searches through a tree, a row finder or a hash chain asks its own structure
+    /// instead. On those levels `register_upto` used to fill the store anyway, one slot per input
+    /// position, for a table nothing would ever read. Measured on `periodic-016k.bin` at level 5
+    /// that was 41.6% of the whole run (`store_match`, 572 057 of 1 375 073 instructions).
+    ///
+    /// Cached rather than recomputed per position: three `Option` tests per call is real work on
+    /// the path that does need the store.
+    suffix_store_searched: bool,
     /// The optimal parser's price model, for `btopt`/`btultra`/`btultra2`.
     ///
     /// It persists across blocks by design: the reference downscales these statistics instead of
@@ -3043,6 +3060,10 @@ impl MatchGenerator {
             dfast: None,
             bt: None,
             hc: None,
+            // Conservative default for the paths that never call the setup below: filling the
+            // store is what the code did before the flag existed, and a store nobody reads costs
+            // time, not correctness. The setup sets it properly.
+            suffix_store_searched: true,
             bt_buf: Vec::new(),
             search_log: 0,
             window_log: 21,
@@ -5340,8 +5361,11 @@ impl MatchGenerator {
             return;
         }
         // The row finder inserts as it searches - that is its lifecycle in the reference - so the
-        // suffix store must not also be filled for it, or every position is written twice.
-        if self.row.is_some() {
+        // suffix store must not also be filled for it, or every position is written twice. The
+        // same holds for the hash chain and the tree, which are searched instead of the store and
+        // not as well as it: filling it for them was one slot per input position that nothing
+        // read. See [`Self::suffix_store_searched`].
+        if !self.suffix_store_searched {
             self.insert_idx = end;
             return;
         }

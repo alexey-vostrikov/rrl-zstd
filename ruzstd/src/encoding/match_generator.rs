@@ -579,25 +579,23 @@ const fn highbit(value: usize) -> usize {
 /// the frame size.
 #[inline(always)]
 fn fast_hash(buf: &[u8], at: usize, mls: usize, hlog: u32) -> usize {
-    // `ZSTD_hash3` is 32-bit arithmetic on a four-byte read, not the 64-bit form below: it shifts the
-    // low three bytes up by eight and takes the top `hlog` bits, so a three-byte key is read with a
-    // width its own. Sharing another width's prime here would silently hash different bytes into the
-    // same bucket, which is the sort of difference that appears as an unexplained sequence stream.
-    if mls == 3 {
-        let word = u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
-        return (word.wrapping_shl(8).wrapping_mul(506_832_829) >> (32 - hlog)) as usize;
-    }
-    assert!(
-        mls >= 4,
-        "a {}-byte key is below the format's minimum and has no hash",
-        mls
-    );
+    // `ZSTD_hashPtr` has **no case 3**: its switch runs `case 4, 5, 6, 7, 8` with `case 4` falling
+    // out of `default`, so `mls == 3` hashes with `ZSTD_hash4` - the four-byte prime, no pre-shift.
+    // This port used to apply `ZSTD_hash3` here, which is a real function but only reachable
+    // through `ZSTD_insertAndFindFirstIndexHash3` (the HC3 table), never through the tree's key.
+    //
+    // The two disagree for the same four bytes, which is how it was found: at position 30 012 of
+    // the 400 KB log the reference lands in bucket 182 159 and this port in 1 001 770, with
+    // identical bytes at an identical index and the same `hashLog` of 20. The whole tree therefore
+    // learned a different shape at `minMatch == 3`, and level 18's stream came out 6 093 sequences
+    // against the reference's 6 091.
     let mut word = [0u8; 8];
     let take = FAST_HASH_READ.min(buf.len() - at);
     word[..take].copy_from_slice(&buf[at..at + take]);
     let value = u64::from_le_bytes(word);
     let (prime, shift) = match mls {
-        4 => (2_654_435_761u64, 32),
+        // `ZSTD_hashPtr`'s `default: case 4:` - and `mls == 3` lands here too.
+        0..=4 => (2_654_435_761u64, 32),
         5 => (889_523_592_379, 40),
         6 => (227_718_039_650_203, 48),
         // `ZSTD_hash8` multiplies without the pre-shift, which the formula above expresses as a
@@ -608,6 +606,18 @@ fn fast_hash(buf: &[u8], at: usize, mls: usize, hlog: u32) -> usize {
         _ => (58_295_818_150_454_627, 56),
     };
     (((value << (64 - shift)).wrapping_mul(prime)) >> (64 - hlog)) as usize
+}
+
+/// `ZSTD_hash3`: the genuine three-byte hash, `((u << 8) * prime3bytes) >> (32 - h)`.
+///
+/// Reachable **only** from the HC3 table (`ZSTD_insertAndFindFirstIndexHash3`) - never from the
+/// tree's key, which goes through `ZSTD_hashPtr` and therefore through `ZSTD_hash4` even when
+/// `mls == 3`. Keeping the two apart is the point: using this for the tree changed every bucket at
+/// `minMatch == 3`.
+#[inline(always)]
+fn zstd_hash3(buf: &[u8], at: usize, hlog: u32) -> usize {
+    let word = u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
+    (word.wrapping_shl(8).wrapping_mul(506_832_829) >> (32 - hlog)) as usize
 }
 
 /// `ZSTD_hashPtrSalted`: the same key hash as [`fast_hash`], with the reference's salt folded in.
@@ -1464,7 +1474,7 @@ impl BtTree {
         // `ZSTD_hash3Ptr` reads four bytes, so a position needs four of its own. The reference's
         // callers stay eight bytes inside the block and never probe this guard.
         while idx < curr && idx - self.base + 4 <= data.len() {
-            let h = fast_hash(data, idx - self.base, 3, hash_log3);
+            let h = zstd_hash3(data, idx - self.base, hash_log3);
             self.hash3[h] = idx as u32;
             idx += 1;
         }
@@ -1472,7 +1482,7 @@ impl BtTree {
         if curr - self.base + 4 > data.len() {
             return 0;
         }
-        let h3 = fast_hash(data, curr - self.base, 3, hash_log3);
+        let h3 = zstd_hash3(data, curr - self.base, hash_log3);
         self.hash3[h3] as usize
     }
 
@@ -1867,6 +1877,19 @@ impl BtTree {
             }
         }
 
+        #[cfg(feature = "instrumentation")]
+        if std::env::var_os("KEY").is_some() && (30010..=30014).contains(&curr) {
+            let at = curr - self.base;
+            std::eprintln!(
+                "KEY curr={} base={} at={} hlog={} bytes={:02x?} buf_len={}",
+                curr,
+                self.base,
+                at,
+                self.hash_log,
+                &data[at.min(data.len())..(at + 4).min(data.len())],
+                data.len()
+            );
+        }
         let mut match_index =
             self.hash[fast_hash(data, curr - self.base, mls, self.hash_log)] as usize;
         self.hash[fast_hash(data, curr - self.base, mls, self.hash_log)] = curr as u32;

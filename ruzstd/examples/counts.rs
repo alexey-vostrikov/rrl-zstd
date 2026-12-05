@@ -34,7 +34,7 @@ fn main() {
     }
 
     println!(
-"level\tfile\traw\tsize\tprobes\ttree_ins\ttree_searches\ttree_skips\ttree_catchup\ttree_nodes\ttree_compared\ttrims\tahead\trep_over_tree\trep_lost\ttree_over_rep\tbackwards"
+"level\tfile\traw\tsize\tfast_probes\tprobes\ttree_ins\ttree_searches\ttree_skips\ttree_catchup\ttree_nodes\ttree_compared\ttrims\tahead\trep_over_tree\trep_lost\ttree_over_rep\tbackwards"
     );
     for path in &args[1..] {
         let raw = match fs::read(path) {
@@ -53,10 +53,11 @@ fn main() {
         compressor.compress();
         let snapshot = counters::snapshot();
         println!(
-            "{level}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{level}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             path,
             raw.len(),
             out.len(),
+            snapshot.fast_probes,
             snapshot.probes,
             snapshot.tree_inserts,
             snapshot.tree_searches,

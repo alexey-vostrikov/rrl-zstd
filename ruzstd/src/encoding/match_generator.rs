@@ -133,6 +133,7 @@ pub mod counters {
 
     /// One turn of a match loop, whatever the strategy: a position was examined.
     pub static ITERATIONS: AtomicU64 = AtomicU64::new(0);
+    pub static FAST_PROBES: AtomicU64 = AtomicU64::new(0);
     /// Positions at which a candidate was looked for, i.e. a hash lookup happened.
     pub static PROBES: AtomicU64 = AtomicU64::new(0);
     /// Positions written into the suffix store (levels with a chain only).
@@ -194,6 +195,7 @@ pub mod counters {
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub struct Snapshot {
         pub iterations: u64,
+        pub fast_probes: u64,
         pub probes: u64,
         pub suffix_inserts: u64,
         pub skipped: u64,
@@ -219,6 +221,7 @@ pub mod counters {
     pub fn snapshot() -> Snapshot {
         Snapshot {
             iterations: ITERATIONS.load(Ordering::Relaxed),
+            fast_probes: FAST_PROBES.load(Ordering::Relaxed),
             probes: PROBES.load(Ordering::Relaxed),
             suffix_inserts: SUFFIX_INSERTS.load(Ordering::Relaxed),
             skipped: SKIPPED.load(Ordering::Relaxed),
@@ -244,6 +247,7 @@ pub mod counters {
 
     pub fn reset() {
         ITERATIONS.store(0, Ordering::Relaxed);
+        FAST_PROBES.store(0, Ordering::Relaxed);
         PROBES.store(0, Ordering::Relaxed);
         SUFFIX_INSERTS.store(0, Ordering::Relaxed);
         SKIPPED.store(0, Ordering::Relaxed);
@@ -260,6 +264,16 @@ pub mod counters {
         TREE_CATCHUP.store(0, Ordering::Relaxed);
         TREE_AHEAD.store(0, Ordering::Relaxed);
         TREE_CATCHUP_CALLS.store(0, Ordering::Relaxed);
+    }
+
+    /// One iteration of the fast strategy's outer loop, before the match decision.
+    ///
+    /// `iteration()` only counts positions where a match was *stored*, so on data where most
+    /// positions are literals it says nothing about how much work the loop did. This one is per
+    /// step of the cursor.
+    #[inline(always)]
+    pub fn fast_probe() {
+        FAST_PROBES.fetch_add(1, Ordering::Relaxed);
     }
 
     /// One call into the cross-entry match count.
@@ -388,6 +402,7 @@ pub mod counters {
     #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
     pub struct Snapshot {
         pub iterations: u64,
+        pub fast_probes: u64,
         pub probes: u64,
         pub suffix_inserts: u64,
         pub skipped: u64,
@@ -469,6 +484,9 @@ pub mod counters {
 
     #[inline(always)]
     pub fn iteration() {}
+
+    #[inline(always)]
+    pub fn fast_probe() {}
 
     #[inline(always)]
     pub fn probe() {}
@@ -4708,6 +4726,7 @@ impl MatchGenerator {
                 let mut match_raw = table[hash0] as usize;
 
                 loop {
+                    counters::fast_probe();
                     // The reference writes `hash0` back before it compares anything, every turn
                     // of the loop: with two rotations per turn this is what registers every
                     // position, not only the ones that go on to a match.

@@ -1135,15 +1135,6 @@ fn compress_literals(
         return None;
     }
 
-    // All literals the same byte: RLE, as the reference does. A Huffman table for a one-symbol
-    // histogram has a zero-length code for that symbol, so it cannot encode anything - and the
-    // treeless path would hand the data to the previous block's table, which does not know the
-    // symbol at all.
-    if literals.iter().all(|&byte| byte == literals[0]) {
-        rle_literals(literals, writer);
-        return None;
-    }
-
     // The reference does not even attempt Huffman on a short literal run: `srcSize <=
     // COMPRESS_LITERALS_SIZE_MIN` (63) goes straight to `ZSTD_noCompressLiterals`, and the
     // threshold drops to 6 when a previous table is reusable, because then only the treeless
@@ -1174,6 +1165,17 @@ fn compress_literals(
     let min_lit_size = 8usize << shift;
     if literals.len() < min_lit_size {
         raw_literals(literals, writer);
+        return None;
+    }
+
+    // RLE comes *after* the size floor, not before it. `ZSTD_compressLiterals` reaches the RLE form
+    // only through `HUF_compress` returning 1, so a run shorter than `ZSTD_minLiteralsToCompress`
+    // is stored raw even when every byte is identical - and the type byte is what shows it: on a
+    // 20 MB input the final block holds one literal, we wrote `0x09` (type 01, RLE) where the
+    // reference writes `0x08` (type 00, raw). A Huffman table over a one-symbol histogram has a
+    // zero-length code, so RLE is the only compression left at that size.
+    if literals.iter().all(|&byte| byte == literals[0]) {
+        rle_literals(literals, writer);
         return None;
     }
 

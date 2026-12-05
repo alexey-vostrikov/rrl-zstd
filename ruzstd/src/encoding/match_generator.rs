@@ -1407,11 +1407,18 @@ impl BtTree {
         // `WINDOW_START_INDEX` are not data and must never be inserted.
         self.next_to_update = WINDOW_START_INDEX;
         // `btLog = chainLog - 1`, `btMask = (1 << btLog) - 1`, and `chainTable` holds `1 << chainLog`
-        // 32-bit entries - two per node, so `1 << (chain_log - 1)` nodes. The block-length floor stays
-        // for the rows whose tree is smaller than a block (a tree shorter than the block would alias
-        // positions inside it), but for levels 13..22 the reference's count is far larger and wins.
-        let nodes =
-            (1usize << (self.chain_log.saturating_sub(1))).max(SLICE_SIZE.next_power_of_two());
+        // 32-bit entries - two per node, so `1 << (chain_log - 1)` nodes. That is the reference's
+        // count and nothing else.
+        //
+        // There used to be a floor here, `max(SLICE_SIZE.next_power_of_two())`, on the reasoning that
+        // a ring shorter than a block would alias positions inside it. It does alias them - the
+        // reference aliases them too, and says so by stopping the descent at `matchIndex <= btLow`
+        // (`zstd_lazy.c:358`). The floor made the ring twice as wide as the reference's wherever
+        // `chainLog - 1 < 17`, which is every row for sources at or below 256 KiB: on the 131 072-byte
+        // log at level 11 (`chainLog = 17`) the ring covered 131 072 positions against the
+        // reference's 65 536, so the descent reached a candidate at offset 75 716 that the reference
+        // cuts off at `btLow = 11 556`.
+        let nodes = 1usize << (self.chain_log.saturating_sub(1));
         if self.nodes.len() != 2 * nodes {
             self.nodes = alloc::vec![0; 2 * nodes];
             self.mask = nodes - 1;

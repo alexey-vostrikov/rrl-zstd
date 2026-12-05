@@ -1,0 +1,51 @@
+--------------------------------------------------------------------------------
+Profile data file '/tmp/a.out' (creator: callgrind-3.16.1)
+--------------------------------------------------------------------------------
+I1 cache: 
+D1 cache: 
+LL cache: 
+Timerange: Basic block 0 - 9333012
+Trigger: Program termination
+Profiled target:  /ir/release/examples/framedump /tmp/az 13 corpus/acl-single-domain-1818.bin (PID 7, part 1)
+Events recorded:  Ir
+Events shown:     Ir
+Event sort order: Ir
+Thresholds:       99
+Include dirs:     
+User annotated:   
+Auto-annotation:  on
+
+--------------------------------------------------------------------------------
+Ir                  
+--------------------------------------------------------------------------------
+55,346,040 (100.0%)  PROGRAM TOTALS
+
+--------------------------------------------------------------------------------
+Ir                   file:function
+--------------------------------------------------------------------------------
+47,853,710 (86.46%)  ???:_RNvMs2_NtNtCs4WnkV5L3oSF_6ruzstd8encoding15match_generatorNtB5_6BtTree7descend [/ir/release/examples/framedump]
+ 5,151,283 ( 9.31%)  ???:_RNvMs2_NtNtCs4WnkV5L3oSF_6ruzstd8encoding15match_generatorNtB5_6BtTree15get_all_matches [/ir/release/examples/framedump]
+   453,237 ( 0.82%)  ???:_RINvXs6_NtNtCs4WnkV5L3oSF_6ruzstd8encoding15match_generatorNtB6_20MatchGeneratorDriverNtB8_7Matcher14start_matchingNCINvNtNtB8_6blocks10compressed17collect_sequencesBV_E0ECs4oKv29vm8Iv_9framedump [/ir/release/examples/framedump]
+   302,792 ( 0.55%)  ./string/../sysdeps/x86_64/multiarch/memmove-vec-unaligned-erms.S:__memcpy_avx_unaligned_erms [/lib/x86_64-linux-gnu/libc-2.31.so]
+   186,182 ( 0.34%)  ???:_RNvNtNtNtCs4WnkV5L3oSF_6ruzstd8encoding6blocks10compressed16encode_sequences [/ir/release/examples/framedump]
+   180,878 ( 0.33%)  ???:_RNvMs_NtNtCs4WnkV5L3oSF_6ruzstd8encoding3optNtB4_10PriceModel13rescale_freqs [/ir/release/examples/framedump]
+    87,429 ( 0.16%)  ???:_RNvNtNtNtCs4WnkV5L3oSF_6ruzstd8encoding6blocks10compressed14seq_codes_into [/ir/release/examples/framedump]
+    85,248 ( 0.15%)  ./string/../sysdeps/x86_64/multiarch/memset-vec-unaligned-erms.S:__memset_avx2_erms [/lib/x86_64-linux-gnu/libc-2.31.so]
+    78,477 ( 0.14%)  ???:_RNvMs_NtNtCs4WnkV5L3oSF_6ruzstd8encoding3optNtB4_10PriceModel12update_stats [/ir/release/examples/framedump]
+    72,880 ( 0.13%)  ???:_RNvMs_NtNtCs4WnkV5L3oSF_6ruzstd8encoding3optNtB4_10PriceModel15set_base_prices [/ir/release/examples/framedump]
+    71,550 ( 0.13%)  ./elf/dl-addr.c:_dl_addr [/lib/x86_64-linux-gnu/libc-2.31.so]
+    66,285 ( 0.12%)  ???:_RNvNtNtCs4WnkV5L3oSF_6ruzstd3fse11fse_encoder30build_table_from_probabilities [/ir/release/examples/framedump]
+    59,435 ( 0.11%)  ./elf/dl-lookup.c:do_lookup_x [/lib/x86_64-linux-gnu/ld-2.31.so]
+    52,078 ( 0.09%)  ./stdio-common/vfscanf-internal.c:__vfscanf_internal [/lib/x86_64-linux-gnu/libc-2.31.so]
+    47,658 ( 0.09%)  ???:_RNvMs_NtNtCs4WnkV5L3oSF_6ruzstd8encoding3optNtB4_10PriceModel16lit_length_price [/ir/release/examples/framedump]
+    47,124 ( 0.09%)  ???:_RNvMNtCs4WnkV5L3oSF_6ruzstd8xxhash64NtB2_8XxHash645write [/ir/release/examples/framedump]
+
+--------------------------------------------------------------------------------
+The following files chosen for auto-annotation could not be found:
+--------------------------------------------------------------------------------
+  ./elf/dl-addr.c
+  ./elf/dl-lookup.c
+  ./stdio-common/vfscanf-internal.c
+  ./string/../sysdeps/x86_64/multiarch/memmove-vec-unaligned-erms.S
+  ./string/../sysdeps/x86_64/multiarch/memset-vec-unaligned-erms.S
+

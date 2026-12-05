@@ -1440,8 +1440,11 @@ impl BtTree {
         // reference's 65 536, so the descent reached a candidate at offset 75 716 that the reference
         // cuts off at `btLow = 11 556`.
         let nodes = 1usize << (self.chain_log.saturating_sub(1));
-        if self.nodes.len() != 2 * nodes {
-            self.nodes = alloc::vec![0; 2 * nodes];
+        // One element past the ring is a scratch slot, written and never read. It stands in for the
+        // reference's `dummy32`: `descend` redirects the pointer that still has to be nullified to
+        // it instead of carrying an `Option` it would have to test on every visited node.
+        if self.nodes.len() != 2 * nodes + 1 {
+            self.nodes = alloc::vec![0; 2 * nodes + 1];
             self.mask = nodes - 1;
         } else {
             self.nodes.fill(0);
@@ -1531,10 +1534,12 @@ impl BtTree {
         let mut match_index = match_index_in;
         let mut common_smaller = 0usize;
         let mut common_larger = 0usize;
-        // A slot is `(array, index)`: `None` stands for the reference's `dummy32`, the scratch slot
-        // its pointers are redirected to when the descent stops on `btLow`.
-        let mut smaller_ptr = Some((false, curr & self.mask));
-        let mut larger_ptr = Some((true, curr & self.mask));
+        // Slots are plain indices into `nodes`, the way the reference's two `U32*` are plain
+        // pointers. When the descent has to stop writing (it reached `btLow`) the pointer is
+        // redirected to the scratch element past the ring, which is written and never read.
+        // Carrying an `Option` instead cost a tag test on every visited node.
+        let mut smaller_ptr = 2 * (curr & self.mask);
+        let mut larger_ptr = smaller_ptr + 1;
         let mut match_end_idx = curr + 8 + 1;
         let mut best_length = 8usize;
         // The reference's two bounds, kept apart because they answer different questions.
@@ -1593,37 +1598,29 @@ impl BtTree {
 
             if data[match_index + match_length - self.base] < data[curr + match_length - self.base]
             {
-                if let Some(slot) = smaller_ptr {
-                    self.set(slot, match_index as u32);
-                }
+                self.nodes[smaller_ptr] = match_index as u32;
                 common_smaller = match_length;
                 if match_index <= bt_low {
-                    smaller_ptr = None;
+                    smaller_ptr = self.scratch();
                     break;
                 }
                 // The next candidate is larger than `match` and closer to `curr`, so it is linked
                 // into the *larger* slot of the node just visited.
-                smaller_ptr = Some((true, node));
+                smaller_ptr = 2 * node + 1;
                 match_index = self.nodes[2 * node + 1] as usize;
             } else {
-                if let Some(slot) = larger_ptr {
-                    self.set(slot, match_index as u32);
-                }
+                self.nodes[larger_ptr] = match_index as u32;
                 common_larger = match_length;
                 if match_index <= bt_low {
-                    larger_ptr = None;
+                    larger_ptr = self.scratch();
                     break;
                 }
-                larger_ptr = Some((false, node));
+                larger_ptr = 2 * node;
                 match_index = self.nodes[2 * node] as usize;
             }
         }
-        if let Some(slot) = smaller_ptr {
-            self.set(slot, 0);
-        }
-        if let Some(slot) = larger_ptr {
-            self.set(slot, 0);
-        }
+        self.nodes[smaller_ptr] = 0;
+        self.nodes[larger_ptr] = 0;
         (best_length, match_end_idx)
     }
 
@@ -1739,6 +1736,13 @@ impl BtTree {
     #[inline(always)]
     fn set(&mut self, slot: (bool, usize), value: u32) {
         self.nodes[2 * slot.1 + slot.0 as usize] = value;
+    }
+
+    /// The scratch slot past the ring. Writing here is how a descent that ran out of ring says
+    /// "stop" without a branch on every write.
+    #[inline(always)]
+    fn scratch(&self) -> usize {
+        2 * (self.mask + 1)
     }
 
     /// `ZSTD_updateTree_internal`: catch the tree up to `target` (exclusive).
@@ -2458,8 +2462,10 @@ impl Matcher for MatchGeneratorDriver {
     #[cfg(feature = "instrumentation")]
     fn debug_dump_tree(&self, path: &str) {
         if let Some(tree) = self.match_generator.bt.as_ref() {
-            let mut bytes = alloc::vec![0u8; tree.nodes.len() * 4];
-            for (index, &node) in tree.nodes.iter().enumerate() {
+            // `len() - 1`: the last element is the scratch slot `descend` writes when it stops, and
+            // it is not part of the tree the reference dumps.
+            let mut bytes = alloc::vec![0u8; (tree.nodes.len() - 1) * 4];
+            for (index, &node) in tree.nodes.iter().take(tree.nodes.len() - 1).enumerate() {
                 bytes[index * 4..index * 4 + 4].copy_from_slice(&node.to_le_bytes());
             }
             std::fs::write(path, &bytes).unwrap();

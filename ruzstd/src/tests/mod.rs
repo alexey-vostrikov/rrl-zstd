@@ -3785,3 +3785,73 @@ fn a_full_destination_is_reported_and_never_truncates() {
     std::io::Read::read_to_end(&mut decoder, &mut round).expect("кадр обязан распаковываться");
     assert_eq!(data, round, "круг через try_compress разошёлся");
 }
+
+/// The reference's `golden-decompression-errors/`: three frames that must be *refused*.
+///
+/// The other golden directory holds frames that must decode; this one holds frames that must not.
+/// They exist because a decoder can be wrong in the second direction too - accepting a frame whose
+/// sequences section carries extra bits, whose Huffman state is truncated, or whose first offset is
+/// zero - and a test suite made only of valid frames never looks. `playTests.sh` uses
+/// `zeroSeq_extraneous` with `zstd -t` and dies if it decodes.
+///
+/// Our decoder already refuses all three, each with its own error, so this adds no fix. It adds the
+/// guard: without it nothing would notice if a change made one of them decode into plausible
+/// garbage, which is the failure mode that matters - garbage that decodes is worse than an error.
+///
+/// The variants are asserted exactly, not `is_err()`. They differ per file, and a test that only
+/// asked "did it fail" would keep passing if the three refusals were swapped for each other or for
+/// an unrelated one.
+#[test]
+fn the_reference_error_frames_are_refused_with_the_right_reason() {
+    use crate::decoding::StreamingDecoder;
+    use alloc::format;
+    use std::fs;
+    use std::io::Read;
+
+    /// What each frame contains, and the error it has to produce.
+    const CASES: &[(&str, &str, &str)] = &[
+        // A sequence whose offset is zero: the decoder would copy from the byte it is writing.
+        ("off0.bin.zst", "ZeroOffset", ""),
+        // A Huffman state that ends early: four literals decoded where the block declares seven.
+        (
+            "truncated_huff_state.zst",
+            "DecodedLiteralCountMismatch",
+            "decoded: 4, expected: 7",
+        ),
+        // A sequences section with 16 bits left over after the last sequence.
+        ("zeroSeq_extraneous.zst", "ExtraBits", "bits_remaining: 16"),
+    ];
+
+    for (name, variant, detail) in CASES {
+        let path = format!("./test_fixtures/golden-errors/{name}");
+        let raw = fs::read(&path).unwrap_or_else(|e| panic!("нет фикстуры {}: {}", path, e));
+
+        let mut decoder = StreamingDecoder::new(raw.as_slice())
+            .unwrap_or_else(|e| panic!("{name}: заголовок обязан читаться, но: {}", e));
+        let mut out = Vec::new();
+        let error = decoder
+            .read_to_end(&mut out)
+            .expect_err(&format!("{}: кадр обязан быть отвергнут", name));
+        let text = format!("{error:?}");
+
+        assert!(
+            text.contains(variant),
+            "{name}: ожидалась ошибка {}, получено {}",
+            variant,
+            text
+        );
+        if !detail.is_empty() {
+            assert!(
+                text.contains(detail),
+                "{name}: в ошибке нет «{}», получено {}",
+                detail,
+                text
+            );
+        }
+        assert!(
+            out.is_empty(),
+            "{name}: до отказа не должно быть выведено ни байта, получено {}",
+            out.len()
+        );
+    }
+}

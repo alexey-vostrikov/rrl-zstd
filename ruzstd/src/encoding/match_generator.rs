@@ -2718,11 +2718,25 @@ impl HashChain {
         const PRIME4: u32 = 2_654_435_761;
         const PRIME5: u64 = 889_523_592_379;
         const PRIME6: u64 = 227_718_039_650_203;
-        let word = |n: usize| -> u64 {
-            let mut buf = [0u8; 8];
-            let take = n.min(data.len().saturating_sub(idx));
-            buf[..take].copy_from_slice(&data[idx..idx + take]);
-            u64::from_le_bytes(buf)
+        // `ZSTD_hash4Ptr`/`hash5Ptr`/`hash6Ptr` are one `MEM_read32` or `MEM_read64` each. Here the
+        // word used to be assembled into a `[u8; 8]` through `min`/`saturating_sub`/
+        // `copy_from_slice`, once per position the catch-up inserts - that is per input byte - and
+        // it was 10.3% of a level-5 run on a 4 068-byte descriptor. The fast path is the reference's
+        // single load; the buffer survives only for the last few bytes of a block, where four or
+        // eight bytes are not there to read.
+        //
+        // Reading eight bytes for the four-byte case is safe for the same reason: `word(4) as u32`
+        // kept the low four anyway, and the short tail still takes what it took.
+        let word = |_n: usize| -> u64 {
+            match data.get(idx..).and_then(|tail| tail.first_chunk::<8>()) {
+                Some(chunk) => u64::from_le_bytes(*chunk),
+                None => {
+                    let mut buf = [0u8; 8];
+                    let take = 8.min(data.len().saturating_sub(idx));
+                    buf[..take].copy_from_slice(&data[idx..idx + take]);
+                    u64::from_le_bytes(buf)
+                }
+            }
         };
         match mls {
             4 => {

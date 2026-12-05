@@ -132,6 +132,7 @@ fn write_payload<M: Matcher>(
         literals,
         state.last_huff_table.as_ref(),
         state.parameters.strategy,
+        state.parameters.target_length.unwrap_or(0),
         &mut writer,
     ) {
         state.last_huff_table.replace(table);
@@ -1100,9 +1101,30 @@ fn compress_literals(
     literals: &[u8],
     last_table: Option<&huff0_encoder::HuffmanTable>,
     strategy: crate::encoding::parameters::Strategy,
+    target_length: u32,
     writer: &mut BitWriter<&mut Vec<u8>>,
 ) -> Option<huff0_encoder::HuffmanTable> {
     let reset_idx = writer.index();
+
+    // `ZSTD_literalsCompressionIsDisabled`: the `fast` strategy with a widened step never
+    // compresses literals at all.
+    //
+    // ```c
+    // return (cctxParams->cParams.strategy == ZSTD_fast) && (cctxParams->cParams.targetLength > 0);
+    // ```
+    //
+    // `targetLength` is the fast loop's step, so it is set exactly by the `--fast=N` levels and by
+    // no positive level: level 1's row has `targetLength = 0`, row 0 - the baseline the negative
+    // levels are built on - has 1. That asymmetry is the whole reason level 1 matched the reference
+    // byte for byte on the 8.6 MB log while `-1` was 21 % smaller than it: we compressed literals
+    // the reference stores raw. Measured on `log.txt`, `-1`: 583 281 against 743 121.
+    //
+    // The check comes before every other one in the reference, including the "too small to bother"
+    // floor, so it is first here too.
+    if strategy == crate::encoding::parameters::Strategy::Fast && target_length > 0 {
+        raw_literals(literals, writer);
+        return None;
+    }
 
     // A block whose bytes are all matches has no literals at all. An empty histogram has no
     // Huffman tree to build - `build_from_data` would walk an all-zero count array backwards and

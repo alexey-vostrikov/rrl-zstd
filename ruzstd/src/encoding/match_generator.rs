@@ -4363,17 +4363,6 @@ impl MatchGenerator {
                 }
             }
 
-            #[cfg(feature = "instrumentation")]
-            if std::env::var_os("FASTABS").is_some() {
-                std::eprintln!(
-                    "OURBLK dropped={} cur_len={} start_abs={} window_low={}",
-                    dropped,
-                    cur_len,
-                    dropped,
-                    window_low
-                );
-            }
-
             macro_rules! store {
                 ($lit_end:expr, $off_base:expr, $off:expr, $len:expr) => {{
                     handle_sequence(Sequence::Triple {
@@ -4535,10 +4524,6 @@ impl MatchGenerator {
                     }
 
                     let (off_base, at, off, len) = hit.unwrap();
-                    #[cfg(feature = "instrumentation")]
-                    if std::env::var_os("FASTABS").is_some() {
-                        std::eprintln!("OURM at={} off={} len={}", at, off, len);
-                    }
                     counters::iteration();
                     store!(at, off_base, off, len);
                     ip0 = at + len;

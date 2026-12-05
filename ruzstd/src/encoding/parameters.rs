@@ -1583,10 +1583,12 @@ mod tests {
                 level
             );
         }
+        // 18..22 are `btultra`/`btultra2`, which now run: their rows ask for `minMatch == 3` and
+        // the HC3 table supplies the three-byte matches a tree descent cannot see.
         for level in 18..=22i32 {
             assert!(
-                !large(level).strategy.is_implemented(),
-                "level {} at 8.6 MB names a parser this crate lacks",
+                large(level).strategy.is_implemented(),
+                "level {} at 8.6 MB names a parser this crate now runs",
                 level
             );
         }

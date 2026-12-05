@@ -672,35 +672,29 @@ mod tests {
     /// Levels 16 to 22 are the optimal parsers; the matcher must refuse them by name rather than
     /// run a weaker search under the same level number.
     #[test]
-    fn levels_with_an_unimplemented_parser_are_refused() {
+    fn every_numeric_level_now_compresses() {
+        // The refusal this used to assert is gone: 18..22 are `btultra`/`btultra2` and the HC3
+        // table gives them the three-byte matches they need. A level that quietly produced a
+        // different frame would be worse than a refusal, so this checks the frame decodes - the
+        // sequence stream is compared against the reference elsewhere (`scripts/seqparity.sh`),
+        // which is where parity can actually be stated.
         let data: Vec<u8> = (0..4096usize).map(|i| (i % 251) as u8).collect();
         for level in [16i32, 18, 22] {
-            let result = std::panic::catch_unwind(|| {
-                let mut output: Vec<u8> = Vec::new();
-                let mut compressor = FrameCompressor::with_source_size(
-                    super::CompressionLevel::numeric(level),
-                    data.len() as u64,
-                );
-                compressor.set_source(data.as_slice());
-                compressor.set_drain(&mut output);
-                compressor.compress();
-            });
-            let panic = result.expect_err("level {level} must not compress");
-            let message = panic
-                .downcast_ref::<alloc::string::String>()
-                .cloned()
-                .or_else(|| {
-                    panic
-                        .downcast_ref::<&str>()
-                        .map(alloc::string::ToString::to_string)
-                })
-                .unwrap_or_default();
-            assert!(
-                message.contains("not implemented") && message.contains("bt"),
-                "level {} panicked with '{}', which does not name the missing parser",
-                level,
-                message
+            let mut output: Vec<u8> = Vec::new();
+            let mut compressor = FrameCompressor::with_source_size(
+                super::CompressionLevel::numeric(level),
+                data.len() as u64,
             );
+            compressor.set_source(data.as_slice());
+            compressor.set_drain(&mut output);
+            compressor.compress();
+            assert!(!output.is_empty(), "level {} produced nothing", level);
+            let mut decoder = crate::decoding::StreamingDecoder::new(output.as_slice())
+                .expect("кадр обязан читаться собственным декодером");
+            let mut round: Vec<u8> = Vec::new();
+            std::io::Read::read_to_end(&mut decoder, &mut round)
+                .expect("кадр обязан распаковываться");
+            assert_eq!(data, round, "level {level}: байты обязаны совпасть");
         }
     }
 

@@ -729,6 +729,8 @@ mod tests {
             chain_log: None,
             search_log: None,
             target_length: Some(0),
+            row_finder: false,
+            window_log: 17,
         };
         let large = ruzstd::encoding::CompressionParameters {
             window_blocks: 16,

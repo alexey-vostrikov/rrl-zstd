@@ -138,6 +138,8 @@ mod tests {
             chain_log: Some(12),
             search_log: Some(2),
             target_length: Some(0),
+            row_finder: false,
+            window_log: 18,
         }
     }
 

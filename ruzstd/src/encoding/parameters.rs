@@ -212,7 +212,11 @@ impl Strategy {
     /// greedy and lazy still differ, so pointing them at the finder would trade a working path for
     /// an unverified one. The remaining difference is in the loop those two share with `lazy2`, not
     /// in the finder, and it is tracked separately.
-    pub const fn uses_row_finder(self) -> bool {
+    /// Whether the reference gives this strategy the row finder: `strategy >= ZSTD_greedy &&
+    /// strategy <= ZSTD_lazy2` (`zstd_compress.c:238`). The window test that goes with it lives on
+    /// [`CompressionParameters::row_finder`], because it is a property of the row and not of the
+    /// strategy.
+    pub const fn supports_row_finder(self) -> bool {
         matches!(self, Strategy::Greedy | Strategy::Lazy { .. })
     }
 
@@ -302,6 +306,24 @@ pub struct CompressionParameters {
     /// different reasons, so it stays inert and is documented instead. Every row this crate
     /// reaches has `targetLength` 0, 2, 4, 8 or 16; none of them change a byte today.
     pub target_length: Option<u32>,
+    /// Whether the row-based match finder runs instead of the hash chain.
+    ///
+    /// `ZSTD_resolveRowMatchFinderMode` (`zstd_compress.c:251`) decides it from the strategy *and*
+    /// the window: `ZSTD_rowMatchFinderSupported` is `strategy >= ZSTD_greedy && strategy <=
+    /// ZSTD_lazy2`, and the mode is enabled only when `windowLog > 14`. Below that the reference
+    /// runs the hash chain, which reaches candidates through `chainTable` with a different probe
+    /// budget and a different stopping rule.
+    ///
+    /// This was a strategy-only test, with a comment claiming "a window wider than 14 bits, which
+    /// is every input this project measures" - a claim never checked and false: 2 048 to 16 384
+    /// bytes are windowLog 11..14, and levels 4 to 8 diverged on all of them because the port ran
+    /// the row finder where the reference runs the chain.
+    pub row_finder: bool,
+    /// The row's `windowLog` after `ZSTD_adjustCParams_internal` shrank it to the source.
+    ///
+    /// Carried because the hash chain's bounds are the reference's own, not the matcher's: its
+    /// `lowLimit` is `curr - (1 << windowLog)`, so the number has to survive the resolution.
+    pub window_log: u32,
 }
 
 /// The size bands the reference uses to pick parameters, in bytes.
@@ -767,6 +789,10 @@ impl CompressionParameters {
             chain_log: Some(chain_log),
             search_log: Some(row.search_log),
             target_length: Some(row.target_length),
+            // `windowLog > 14`, the reference's lower bound. The window that matters here is the
+            // one the row resolved to, after the shrink to the source in `ZSTD_adjustCParams`.
+            row_finder: strategy.supports_row_finder() && window_log > 14,
+            window_log,
         }
     }
 
@@ -935,6 +961,11 @@ impl CompressionParameters {
             chain_log: None,
             search_log: None,
             target_length: None,
+            // These levels carry no `hashLog`, so the driver cannot build a row finder for them
+            // whatever this says; it stays false rather than claiming a mode nothing acts on.
+            row_finder: false,
+            // `DEFAULT_WINDOW_BLOCKS` is two blocks of 128 KiB, i.e. `windowLog` 18.
+            window_log: 17 + super::match_generator::DEFAULT_WINDOW_BLOCKS.trailing_zeros(),
         }
     }
 
@@ -1061,6 +1092,42 @@ mod tests {
                 level
             );
         }
+    }
+
+    /// The match finder is chosen from the strategy **and** the window, as the reference does.
+    ///
+    /// `ZSTD_resolveRowMatchFinderMode` (`zstd_compress.c:251`) enables the row finder only for
+    /// `strategy >= ZSTD_greedy && strategy <= ZSTD_lazy2` with `windowLog > 14`; below that the
+    /// hash chain runs, with its own hash width, probe budget and stopping rule. This was a
+    /// strategy-only test, so levels 4 to 8 ran the row finder on 2 048 to 16 384 byte sources
+    /// where the reference runs the chain, and diverged on every one of them.
+    #[test]
+    fn the_match_finder_follows_the_window_and_not_only_the_strategy() {
+        for level in 1..=22 {
+            for size in [
+                1024u64, 2048, 4096, 8192, 16384, 32768, 65_536, 131_072, 262_144,
+            ] {
+                let params =
+                    CompressionParameters::for_size(CompressionLevel::numeric(level), Some(size));
+                let expected = params.strategy.supports_row_finder() && params.window_log > 14;
+                assert_eq!(
+                    expected, params.row_finder,
+                    "level {} at {}: windowLog {}, strategy {:?}",
+                    level, size, params.window_log, params.strategy
+                );
+            }
+        }
+        // The two sides of the boundary, spelled out: level 5 asks for a window of 11 bits at
+        // 2 048 bytes and 17 at 131 072, and only the second gets the row finder.
+        let tiny = CompressionParameters::for_size(CompressionLevel::numeric(5), Some(2_048));
+        assert_eq!(11, tiny.window_log);
+        assert!(
+            !tiny.row_finder,
+            "windowLog 11 is the chain's, not the row's"
+        );
+        let large = CompressionParameters::for_size(CompressionLevel::numeric(5), Some(262_144));
+        assert_eq!(18, large.window_log);
+        assert!(large.row_finder);
     }
 
     /// The boundaries are inclusive on the smaller side, exactly as the reference's comparisons

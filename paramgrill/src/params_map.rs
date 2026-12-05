@@ -191,6 +191,11 @@ pub fn translate(params: &Params) -> Result<Translated, String> {
             chain_log: params.get(Var::Clog),
             search_log: Some(search_log),
             target_length: Some(target_length),
+            // Both derived, not searched: `wlog` is the row's own window and the reference picks
+            // the match finder from it (`windowLog > 14` gets the row finder), exactly as
+            // `ZSTD_resolveRowMatchFinderMode` does.
+            window_log,
+            row_finder: strategy.supports_row_finder() && window_log > 14,
         },
         notes,
     })

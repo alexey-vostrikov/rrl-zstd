@@ -579,3 +579,25 @@ pub(crate) mod fse;
 Выживший в `frame_header.rs` — `delete match arm 0` в `FrameHeader::descriptor`. Число 0 —
 свойство «окно не задано»: без него дескриптор получает флаг `single_segment`, и кадр читается
 по другой формуле. Тест на это пишется отдельно.
+
+## Проверка выживших в `fse_normalize_count` (ZSTD-4.3)
+
+Полный прогон `cargo mutants --file ruzstd/src/fse/fse_encoder.rs --re normalize` шёл больше
+двадцати минут и не уложился в разумное время: каждый мутант прогоняет весь набор тестов, а
+тестов теперь 249. Вместо ожидания три мутации внесены руками по одной — это отвечает на тот же
+вопрос быстрее и точнее, потому что видно, какой именно тест ловит.
+
+| мутация | что ломает | поймано |
+|---|---|---|
+| `count <= low_threshold` -> `count < low_threshold` | порог низкой вероятности | `a_count_on_the_low_probability_threshold_keeps_the_marker` |
+| `low_one = total * 3 >> (log+1)` -> `total * 2 >> (log+1)` | повтор в `FSE_normalizeM2` | `the_low_one_retry_matches_the_reference`, `the_normalization_matches_the_reference_where_the_branches_differ` |
+| `norm[max_v] += to_distribute` -> `+= 1` | раздача остатка | `every_histogram_normalizes_to_exactly_the_table_size`, `the_secondary_normalization_is_taken_when_the_primary_overshoots`, `the_normalization_matches_the_reference_where_the_branches_differ` |
+
+Все три в `caught`. История важна: первая версия теста на равномерную гистограмму **не ловила**
+первую мутацию, потому что на плоском распределении срабатывает проверка переполнения и
+`FSE_normalizeM2` пересчитывает всю таблицу заново, стирая выбор первичного прохода. Понадобился
+случай, где переполнение мало (20 против двадцати единиц, сумма 40) и первичный проход
+сохраняется — только тогда маркер `-1` виден.
+
+Остальные выжившие из более раннего замера (`low_one`, `low_threshold`, `alldist` в старой
+нумерации `mutator`) закрыты этими же тремя тестами.

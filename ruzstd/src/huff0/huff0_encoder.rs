@@ -618,7 +618,10 @@ impl HuffmanTable {
         // vector in turn produced an FSE table where one symbol had the entire
         // probability - a stream neither the reference decoder nor ours can
         // terminate.
-        let mut nodes = alloc::vec![Node::default(); 2 * 256 + 2];
+        // On the stack: this runs once per block, and the three buffers below were three heap
+        // allocations plus a 4 KiB `memset` each time, on a path that is the fixed cost of a small
+        // frame. 514 nodes is 4 KiB, the size of the workspace the reference keeps.
+        let mut nodes = [Node::default(); 2 * 256 + 2];
         // `build_tree` walks the symbols from the top down until it finds a non-zero count, so an
         // all-zero histogram drives it off the front of the array and panics with an index of
         // `usize::MAX`. There is no tree for that input; say so here instead of leaving the
@@ -637,34 +640,43 @@ impl HuffmanTable {
 
         // Canonical code lengths per symbol, then translate to the weight space
         // `build_from_weights` consumes (weight = max_nb_bits - nb_bits + 1).
-        let mut nb_bits = alloc::vec![0usize; counts.len()];
+        let symbol_count = counts.len();
+        let mut nb_bits = [0usize; 256];
         for n in 0..=non_null_rank {
             nb_bits[nodes[n + 1].byte as usize] = nodes[n + 1].nb_bits as usize;
         }
-        let weights = nb_bits
-            .iter()
-            .map(|&nb| if nb == 0 { 0 } else { max_nb_bits - nb + 1 })
-            .collect::<alloc::vec::Vec<usize>>();
-        (Self::build_from_weights(&weights), max_nb_bits as u32)
+        let mut weights = [0usize; 256];
+        for (symbol, &nb) in nb_bits[..symbol_count].iter().enumerate() {
+            weights[symbol] = if nb == 0 { 0 } else { max_nb_bits - nb + 1 };
+        }
+        (
+            Self::build_from_weights(&weights[..symbol_count]),
+            max_nb_bits as u32,
+        )
     }
 
     pub fn build_from_weights(weights: &[usize]) -> Self {
-        let mut sorted = Vec::with_capacity(weights.len());
+        // On the stack, for the same reason as the node array in `build_from_counts_at_log`: this
+        // is the per-block fixed cost, and 256 entries is a few hundred bytes.
+        #[derive(Clone, Copy, Default)]
         struct SortEntry {
             symbol: u8,
             weight: usize,
         }
+        let mut sorted = [SortEntry::default(); 256];
+        let mut sorted_len = 0usize;
 
-        // TODO this doesn't need to be a temporary Vec, it could be done in a [_; 264]
-        // only non-zero weights are interesting here
+        // Only non-zero weights are interesting here.
         for (symbol, weight) in weights.iter().copied().enumerate() {
             if weight > 0 {
-                sorted.push(SortEntry {
+                sorted[sorted_len] = SortEntry {
                     symbol: symbol as u8,
                     weight,
-                });
+                };
+                sorted_len += 1;
             }
         }
+        let sorted = &mut sorted[..sorted_len];
         // We process symbols ordered by weight and then ordered by symbol
         sorted.sort_by(|left, right| match left.weight.cmp(&right.weight) {
             Ordering::Equal => left.symbol.cmp(&right.symbol),

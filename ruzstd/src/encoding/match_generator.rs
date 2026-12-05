@@ -6,7 +6,7 @@
 //! The task here is to efficiently find matches in the already encoded data for the current suffix of the not yet encoded data.
 
 use alloc::vec::Vec;
-use core::convert::TryFrom;
+use core::convert::{TryFrom, TryInto};
 
 use super::parameters::CompressionParameters;
 use super::CompressionLevel;
@@ -589,10 +589,21 @@ fn fast_hash(buf: &[u8], at: usize, mls: usize, hlog: u32) -> usize {
     // identical bytes at an identical index and the same `hashLog` of 20. The whole tree therefore
     // learned a different shape at `minMatch == 3`, and level 18's stream came out 6 093 sequences
     // against the reference's 6 091.
-    let mut word = [0u8; 8];
-    let take = FAST_HASH_READ.min(buf.len() - at);
-    word[..take].copy_from_slice(&buf[at..at + take]);
-    let value = u64::from_le_bytes(word);
+    // Straight eight-byte load where the block allows it. The old form always went through a
+    // zeroed array and `copy_from_slice`, which is a length check plus a copy on a path that runs
+    // two to three times per turn of the fast loop; the padded form is only needed in the tail.
+    let tail = buf.len() - at;
+    let value = if tail >= FAST_HASH_READ {
+        u64::from_le_bytes(
+            buf[at..at + FAST_HASH_READ]
+                .try_into()
+                .expect("eight bytes"),
+        )
+    } else {
+        let mut word = [0u8; 8];
+        word[..tail].copy_from_slice(&buf[at..]);
+        u64::from_le_bytes(word)
+    };
     let (prime, shift) = match mls {
         // `ZSTD_hashPtr`'s `default: case 4:` - and `mls == 3` lands here too.
         0..=4 => (2_654_435_761u64, 32),
@@ -3994,12 +4005,17 @@ impl MatchGenerator {
         let a = &a[..limit];
         let b = &b[..limit];
 
+        // One index and one bound instead of two iterators advanced together: `while let (Some,
+        // Some)` makes the compiler prove both `next()` calls each turn, and this loop runs for
+        // every byte a match claims - 903 million bytes on the 8.6 MB log at level 13.
         let mut offset = 0;
-        let mut a_chunks = a.chunks_exact(8);
-        let mut b_chunks = b.chunks_exact(8);
-        while let (Some(x), Some(y)) = (a_chunks.next(), b_chunks.next()) {
-            let xw = u64::from_le_bytes(<[u8; 8]>::try_from(x).expect("chunk of eight"));
-            let yw = u64::from_le_bytes(<[u8; 8]>::try_from(y).expect("chunk of eight"));
+        while offset + 8 <= limit {
+            let xw = u64::from_le_bytes(
+                <[u8; 8]>::try_from(&a[offset..offset + 8]).expect("chunk of eight"),
+            );
+            let yw = u64::from_le_bytes(
+                <[u8; 8]>::try_from(&b[offset..offset + 8]).expect("chunk of eight"),
+            );
             let diff = xw ^ yw;
             if diff != 0 {
                 return offset + (diff.trailing_zeros() as usize / 8);

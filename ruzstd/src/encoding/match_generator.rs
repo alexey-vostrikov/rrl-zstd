@@ -4444,12 +4444,22 @@ impl MatchGenerator {
                         let src2 = ip2 - rep1;
                         if ip2 + 4 <= iend && read32(&buf, src2) == read32(&buf, ip2) {
                             // One byte of catch-up, not a loop: `mLength = ip0[-1] == match0[-1]`,
-                            // then both pointers step back by that 0 or 1.
+                            // then both pointers step back by that 0 or 1. The reference guards
+                            // this with neither `anchor` nor `prefixStartIndex`:
+                            //
+                            // ```c
+                            // mLength = ip0[-1] == match0[-1];
+                            // ip0 -= mLength;  match0 -= mLength;
+                            // ```
+                            //
+                            // so it takes the byte even when the candidate ends up behind the
+                            // block-end bound. Refusing it here shifted every following match one
+                            // byte forward - measured at `-16` on the 8.6 MB log: the reference's
+                            // 43-byte repcode at 3 014 672 came out as 42 bytes at 3 014 673.
                             let mut at = ip2;
                             let mut m0 = src2;
                             let mut len = 4;
-                            if at > prefix_start && m0 > prefix_start && buf[at - 1] == buf[m0 - 1]
-                            {
+                            if buf[at - 1] == buf[m0 - 1] {
                                 at -= 1;
                                 m0 -= 1;
                                 len += 1;

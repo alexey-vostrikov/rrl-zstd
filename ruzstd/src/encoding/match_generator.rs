@@ -4005,20 +4005,24 @@ impl MatchGenerator {
         let a = &a[..limit];
         let b = &b[..limit];
 
-        // One index and one bound instead of two iterators advanced together: `while let (Some,
-        // Some)` makes the compiler prove both `next()` calls each turn, and this loop runs for
-        // every byte a match claims - 903 million bytes on the 8.6 MB log at level 13.
+        // Compare whole eight-byte chunks and load them only when they differ.
+        //
+        // The previous version built two `u64`s from every chunk, xor'ed them and looked at
+        // `trailing_zeros` - correct, but it loads and converts on every iteration when the usual
+        // case is a chunk that matches. `chunks_exact(8)` also removes the index arithmetic and the
+        // bounds check the old `while offset + 8 <= limit` needed to prove.
+        //
+        // This loop runs for every byte a match claims, so the per-chunk cost is the whole story:
+        // 903 million bytes on the 8.6 MB log at level 13 in the earlier measurement, and 3.5% of a
+        // 65 520-byte level-1 run where it does not get inlined.
         let mut offset = 0;
-        while offset + 8 <= limit {
-            let xw = u64::from_le_bytes(
-                <[u8; 8]>::try_from(&a[offset..offset + 8]).expect("chunk of eight"),
-            );
-            let yw = u64::from_le_bytes(
-                <[u8; 8]>::try_from(&b[offset..offset + 8]).expect("chunk of eight"),
-            );
-            let diff = xw ^ yw;
-            if diff != 0 {
-                return offset + (diff.trailing_zeros() as usize / 8);
+        for (x, y) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+            // Slice equality of two eight-byte slices compiles to one eight-byte compare, and the
+            // common case stops here.
+            if x != y {
+                let xw = u64::from_le_bytes(<[u8; 8]>::try_from(x).expect("chunk of eight"));
+                let yw = u64::from_le_bytes(<[u8; 8]>::try_from(y).expect("chunk of eight"));
+                return offset + ((xw ^ yw).trailing_zeros() as usize / 8);
             }
             offset += 8;
         }

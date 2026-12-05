@@ -395,9 +395,18 @@ pub fn compress_block_split<M: Matcher>(
 
     for (index, &seq_end) in partitions.iter().enumerate() {
         let is_last = index + 1 == partitions.len();
-        let src_bytes = src_offsets[seq_end] - src_offsets[seq_start];
-        let lit_slice = &literals[lit_offsets[seq_start]..lit_offsets[seq_end]];
-        let src_slice = &block_src[src_offsets[seq_start]..src_offsets[seq_end]];
+        // `ZSTD_deriveSeqStoreChunk`: a chunk that reaches the end of the block also owns the
+        // trailing literals, the ones no sequence accounts for. Without this the last partition is
+        // short by that many bytes - three of them in the 8.6 MB log's block at 4 612 098 - and the
+        // decoder would stop short of the block end.
+        let (src_end, lit_end) = if is_last {
+            (block_src.len(), literals.len())
+        } else {
+            (src_offsets[seq_end], lit_offsets[seq_end])
+        };
+        let src_bytes = src_end - src_offsets[seq_start];
+        let lit_slice = &literals[lit_offsets[seq_start]..lit_end];
+        let src_slice = &block_src[src_offsets[seq_start]..src_end];
         let d_rep_before = d_rep;
 
         // `ZSTD_seqStore_resolveOffCodes` over this partition: rewrite repcodes the two histories

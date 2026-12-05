@@ -4345,7 +4345,13 @@ impl MatchGenerator {
         while ip < ilimit {
             let litlen = (ip - anchor) as u32;
             let ll0 = litlen == 0;
-            let length_to_beat = if ll0 { 3 } else { min_match };
+            // `getAllMatches(matches, ms, &nextToUpdate3, ip, iend, rep, ll0, minMatch)`
+            // (`zstd_opt.c:1131`) hands the row's `minMatch` in both cases, and
+            // `ZSTD_insertBtAndGetAllMatches` turns it into `bestLength = lengthToBeat - 1`
+            // (`:647`). This site used to answer 3 when the literal run was empty, which lowers the
+            // bar to a two-byte incumbent for a row that asks for four and lets a three-byte HC3
+            // hit through where the reference's bar is still three.
+            let length_to_beat = min_match;
 
             let Self {
                 bt,

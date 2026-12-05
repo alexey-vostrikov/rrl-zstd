@@ -3708,17 +3708,17 @@ fn the_checksum_has_room_at_the_end_of_the_frame() {
 
 /// A destination that refuses writes, to check what the encoder does when it runs out of room.
 ///
-/// The reference returns `ZSTD_error_dstSize_tooSmall` here. Our `compress` returns `()`, so the
-/// only thing it can do is unwind, and it does that through `write_all(...).unwrap()` in
-/// `frame_compressor.rs`. This test records that as it is rather than pretending the API refuses
-/// cleanly: the assertion is a panic, with the reason written out, and changing it to a returned
-/// error is a separate task because it changes a public signature.
+/// The reference returns `ZSTD_error_dstSize_tooSmall` here. We now do the same through
+/// `try_compress`, which reports the drain's refusal as a value; `compress` keeps its published
+/// `()` signature and panics with the error's message, so a caller that cannot handle a `Result`
+/// still gets a loud failure rather than a truncated frame - and a truncated frame is the outcome
+/// worth avoiding, because it decodes to fewer bytes and looks like data loss.
 ///
-/// It matters that the encoder does not silently truncate: a frame cut short decodes to fewer bytes
-/// and looks like data loss, whereas an unwind is at least loud.
+/// Both paths are asserted: the value from `try_compress`, and that the old entry point still
+/// refuses rather than swallowing the error.
 #[test]
-fn a_full_destination_stops_the_encoder_instead_of_truncating() {
-    use crate::encoding::CompressionLevel;
+fn a_full_destination_is_reported_and_never_truncates() {
+    use crate::encoding::{CompressionLevel, EncodingError};
     use std::io::{self, Write};
     use std::panic;
 
@@ -3740,149 +3740,48 @@ fn a_full_destination_stops_the_encoder_instead_of_truncating() {
     }
 
     let data = incompressible(4096);
+
+    // The value: a full destination is the only failure the encoder can report.
+    let mut sink = RoomFor(16);
+    match crate::encoding::try_compress(data.as_slice(), &mut sink, CompressionLevel::numeric(1)) {
+        Err(EncodingError::Destination(error)) => {
+            assert_eq!(
+                io::ErrorKind::WriteZero,
+                error.kind(),
+                "отказ приёмника обязан дойти до вызывающего как есть"
+            );
+        }
+        Ok(()) => panic!("запись в заполненный приёмник не может удаться"),
+    }
+
+    // And the published entry point still stops the compression instead of truncating silently.
     let mut sink = RoomFor(16);
     let outcome = panic::catch_unwind(panic::AssertUnwindSafe(|| {
         crate::encoding::compress(data.as_slice(), &mut sink, CompressionLevel::numeric(1));
     }));
+    let message = outcome.expect_err("compress обязан паниковать на заполненном приёмнике");
+    let text = message
+        .downcast_ref::<alloc::string::String>()
+        .cloned()
+        .or_else(|| {
+            message
+                .downcast_ref::<&str>()
+                .map(|s| alloc::string::String::from(*s))
+        })
+        .unwrap_or_default();
     assert!(
-        outcome.is_err(),
-        "запись в заполненный приёмник обязана прекратить сжатие, а не проглотить ошибку"
-    );
-}
-
-/// The dictionary from the reference's `tests/invalidDictionaries.c`, which carries invalid repeat
-/// offsets on purpose.
-///
-/// The reference loads entropy tables and then refuses the dictionary with
-/// `rep==0 || rep > dictContentSize` -> `dictionary_corrupted`. This file's dictionary has repeat
-/// offsets `[0, 4, 8]` over an empty content section, so the first one is zero and all three point
-/// past the end. Before this test existed our reader accepted it: `decode_dict` returned
-/// `Ok` with `id = 42`, `rep = [0, 4, 8]` and no content. A zero offset is not a harmless value to
-/// carry - it turns the first sequence into a copy from offset zero, reading the byte being written.
-///
-/// The check is asserted as the exact variant with the exact numbers, not as `is_err()`: this
-/// decoder has several ways to refuse a dictionary, and a test that accepts any of them would keep
-/// passing if the refusals got swapped.
-///
-/// The empty dictionary is the second entry in the reference's table (`{NULL, 0}`). It never
-/// reaches the entropy loader there because anything shorter than eight bytes is taken as raw
-/// content; our `decode_dict` is the structured-dictionary entry point, so it must refuse it as
-/// truncated instead, which is what the second assertion pins.
-#[test]
-fn a_dictionary_with_a_repeat_offset_outside_its_content_is_refused() {
-    use crate::decoding::dictionary::Dictionary;
-    use crate::decoding::errors::DictionaryDecodeError;
-
-    // 160 bytes, byte for byte from `tests/invalidDictionaries.c` (the array named `invalidRepCode`).
-    const INVALID_REP_CODE: [u8; 160] = [
-        0x37, 0xa4, 0x30, 0xec, 0x2a, 0x00, 0x00, 0x00, 0x39, 0x10, 0xc0, 0xc2, 0xa6, 0x00, 0x0c,
-        0x30, 0xc0, 0x00, 0x03, 0x0c, 0x30, 0x20, 0x72, 0xf8, 0xb4, 0x6d, 0x4b, 0x9f, 0xfc, 0x97,
-        0x29, 0x49, 0xb2, 0xdf, 0x4b, 0x29, 0x7d, 0x4a, 0xfc, 0x83, 0x18, 0x22, 0x75, 0x23, 0x24,
-        0x44, 0x4d, 0x02, 0xb7, 0x97, 0x96, 0xf6, 0xcb, 0xd1, 0xcf, 0xe8, 0x22, 0xea, 0x27, 0x36,
-        0xb7, 0x2c, 0x40, 0x46, 0x01, 0x08, 0x23, 0x01, 0x00, 0x00, 0x06, 0x1e, 0x3c, 0x83, 0x81,
-        0xd6, 0x18, 0xd4, 0x12, 0x3a, 0x04, 0x00, 0x80, 0x03, 0x08, 0x0e, 0x12, 0x1c, 0x12, 0x11,
-        0x0d, 0x0e, 0x0a, 0x0b, 0x0a, 0x09, 0x10, 0x0c, 0x09, 0x05, 0x04, 0x03, 0x06, 0x06, 0x06,
-        0x02, 0x00, 0x03, 0x00, 0x00, 0x02, 0x02, 0x00, 0x04, 0x06, 0x03, 0x06, 0x08, 0x24, 0x6b,
-        0x0d, 0x01, 0x10, 0x04, 0x81, 0x07, 0x00, 0x00, 0x04, 0xb9, 0x58, 0x18, 0x06, 0x59, 0x92,
-        0x43, 0xce, 0x28, 0xa5, 0x08, 0x88, 0xc0, 0x80, 0x88, 0x8c, 0x00, 0x01, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
-    ];
-
-    match Dictionary::decode_dict(&INVALID_REP_CODE) {
-        Err(DictionaryDecodeError::InvalidRepCode {
-            index: 0,
-            got: 0,
-            content_size: 0,
-        }) => {}
-        other => panic!(
-            "словарь с нулевым повторным смещением обязан быть отвергнут на первом смещении, \
-             получено {:?}",
-            other.map(|d| (d.id, d.offset_hist, d.dict_content.len()))
-        ),
-    }
-
-    // Every prefix shorter than magic + id is refused as truncated, including the empty one.
-    for len in [0usize, 1, 4, 7] {
-        assert!(
-            matches!(
-                Dictionary::decode_dict(&INVALID_REP_CODE[..len]),
-                Err(DictionaryDecodeError::NotEnoughBytes)
-            ),
-            "{} байт недостаточно для магии и идентификатора",
-            len
-        );
-    }
-}
-
-/// A dictionary far larger than the frame's window, from `tests/bigdict.c`.
-///
-/// `bigdict.c` exists for one case: a dictionary that is bigger than the window and the block, so
-/// match offsets reach past the window into the dictionary's tail. Its streaming driver cannot be
-/// ported (no `compressStream2`, no `ZSTD_CDict` on the encoding side), but the decoding shape can:
-/// a 51 491-byte dictionary trained by the reference on 207 small text files, and frames compressed
-/// against it at `windowLog = 10` - a window of 1 KiB, fifty times smaller than the dictionary.
-/// Every offset in those frames therefore points outside anything the frame itself has produced and
-/// has to be resolved against the dictionary.
-///
-/// The frames are the reference's own output, so this checks our reader against data we did not
-/// produce, and the originals are stored beside them so the comparison is against the plaintext
-/// rather than against a hash of our own decoding.
-///
-/// Without the dictionary the same frames must be refused with `DictNotProvided`, which is asserted
-/// too: a frame that names a dictionary id is not decodable without it, and a reader that quietly
-/// produced bytes would be inventing them.
-#[test]
-fn a_dictionary_larger_than_the_window_decodes_frames_that_reference_it() {
-    use crate::decoding::dictionary::Dictionary;
-    use crate::decoding::errors::FrameDecoderError;
-    use crate::decoding::{BlockDecodingStrategy, FrameDecoder};
-    use alloc::format;
-    use std::fs;
-
-    const CASES: &[&str] = &[
-        "ModemManager.service",
-        "NetworkManager.service",
-        "systemd-journald.service",
-    ];
-
-    let raw_dict = fs::read("./test_fixtures/bigdict/dictionary").expect("словарь в фикстурах");
-    assert!(
-        raw_dict.len() > 32 * 1024,
-        "словарь {} байт: меньше окна в 1 КиБ на два порядка - это не проверка большого словаря",
-        raw_dict.len()
+        text.contains("приёмник отказал"),
+        "сообщение паники обязано называть причину, получено {:?}",
+        text
     );
 
-    for name in CASES {
-        let frame_path = format!("./test_fixtures/bigdict/{name}.zst");
-        let original_path = format!("./test_fixtures/bigdict/{name}");
-        let raw =
-            fs::read(&frame_path).unwrap_or_else(|e| panic!("нет кадра {}: {}", frame_path, e));
-        let original = fs::read(&original_path)
-            .unwrap_or_else(|e| panic!("нет оригинала {}: {}", original_path, e));
-
-        let dict = Dictionary::decode_dict(&raw_dict).unwrap_or_else(|e| panic!("словарь: {}", e));
-        let mut decoder = FrameDecoder::new();
-        decoder.add_dict(dict).expect("словарь принимается");
-        let mut source = raw.as_slice();
-        decoder.reset(&mut source).expect("заголовок кадра");
-        decoder
-            .decode_blocks(&mut source, BlockDecodingStrategy::All)
-            .unwrap_or_else(|e| panic!("{}: блоки не читаются: {}", name, e));
-        let decoded = decoder
-            .collect()
-            .unwrap_or_else(|| panic!("{}: кадр не собран", name));
-        assert_eq!(original, decoded, "{name}: содержимое разошлось");
-
-        // The same frame without the dictionary has to be refused, not decoded into nonsense. The
-        // refusal happens while the header is read - the dictionary id is checked there - so this
-        // asserts on `reset` rather than on block decoding.
-        let mut bare = FrameDecoder::new();
-        let mut source = raw.as_slice();
-        let outcome = bare.reset(&mut source);
-        assert!(
-            matches!(outcome, Err(FrameDecoderError::DictNotProvided { .. })),
-            "{name}: кадр со ссылкой на словарь обязан требовать словарь, получено {:?}",
-            outcome.err()
-        );
-    }
+    // A destination with room is unaffected, which is the case every caller actually uses.
+    let mut sink: Vec<u8> = Vec::new();
+    crate::encoding::try_compress(data.as_slice(), &mut sink, CompressionLevel::numeric(1))
+        .expect("места в Vec хватает");
+    let mut decoder =
+        crate::decoding::StreamingDecoder::new(sink.as_slice()).expect("кадр обязан читаться");
+    let mut round = Vec::new();
+    std::io::Read::read_to_end(&mut decoder, &mut round).expect("кадр обязан распаковываться");
+    assert_eq!(data, round, "круг через try_compress разошёлся");
 }

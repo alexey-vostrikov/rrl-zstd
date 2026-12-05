@@ -317,6 +317,21 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
     /// To avoid endlessly encoding from a potentially endless source (like a network socket) you can use the
     /// [Read::take] function
     pub fn compress(&mut self) {
+        // The published signature returns `()`, and callers rely on that; a `Result` here would be
+        // a breaking change. The error is still available: `try_compress` returns it, and this
+        // wrapper panics with its message so that the failure at least says what happened instead
+        // of surfacing as a bare `io::Error` from an `unwrap`.
+        if let Err(error) = self.try_compress() {
+            panic!("сжатие прервано: {}", error);
+        }
+    }
+
+    /// Compress the source into the drain, reporting a failure to write instead of panicking.
+    ///
+    /// Same work as [`Self::compress`], which is the wrapper the published API keeps. The one
+    /// failure this can return is the drain refusing a write, which the reference reports as
+    /// `ZSTD_error_dstSize_tooSmall`.
+    pub fn try_compress(&mut self) -> Result<(), crate::encoding::EncodingError> {
         // Clearing buffers to allow re-using of the compressor
         // Not `reset(level)`: the parameters may have been chosen for a specific source size, and
         // going back to the level's row here would silently discard that choice.
@@ -473,7 +488,9 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 };
                 // Write the header, then the block
                 header.serialize(output);
-                drain.write_all(output).unwrap();
+                drain
+                    .write_all(output)
+                    .map_err(crate::encoding::EncodingError::Destination)?;
                 output.clear();
                 break;
             }
@@ -511,7 +528,9 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 self.state.matcher.debug_dump_tree(&path);
             }
             savings += read_bytes as i64 - output.len() as i64;
-            drain.write_all(output).unwrap();
+            drain
+                .write_all(output)
+                .map_err(crate::encoding::EncodingError::Destination)?;
             output.clear();
             // A bare `cfg` cannot annotate an expression statement, hence the block.
             #[cfg(feature = "instrumentation")]
@@ -532,8 +551,10 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             let content_checksum = self.hasher.finish();
             drain
                 .write_all(&(content_checksum as u32).to_le_bytes())
-                .unwrap();
+                .map_err(crate::encoding::EncodingError::Destination)?;
         }
+
+        Ok(())
     }
 
     /// Get a mutable reference to the source

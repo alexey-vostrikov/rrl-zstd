@@ -10,6 +10,10 @@ pub use streaming_decoder::StreamingDecoder;
 
 pub(crate) mod block_decoder;
 pub(crate) mod decode_buffer;
+/// Sequences as they come out of a frame, behind the `instrumentation` feature. The reference's
+/// `ZSTD_generateSequences` is not an oracle for a frame - see the module comment.
+#[cfg(feature = "instrumentation")]
+pub mod decseqdump;
 pub(crate) mod dictionary;
 pub(crate) mod frame;
 pub(crate) mod literals_section_decoder;

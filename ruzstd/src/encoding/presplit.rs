@@ -13,10 +13,11 @@
 //! here is randomised and the thresholds are integers, so an exact port is possible and is what
 //! follows.
 //!
-//! `ZSTD_splitBlock_fromBorders` is not ported: it is reached only by naming a pre-split level
-//! explicitly (`preBlockSplitterLevel` 2), and this crate exposes no such override - the automatic
-//! path derives 1..4 from the strategy and never lands on 0. [`PreSplitter::split_block`] asserts
-//! that rather than quietly not splitting.
+//! `ZSTD_splitBlock_fromBorders` is the cheapest of the two and the one the automatic path picks
+//! for `fast` (`splitLevels[1] == 0`, so levels 1 and 2 and every negative level). It compares the
+//! block's first and last 512-byte segments and, when they differ enough, places the cut by how the
+//! middle segment relates to each of them. That is why a `fast` frame's second block can be 32, 64
+//! or 96 KiB instead of a whole one.
 
 use super::parameters::Strategy;
 
@@ -33,6 +34,8 @@ const KNUTH: u32 = 0x9e37_79b9;
 const THRESHOLD_PENALTY_RATE: u64 = 16;
 const THRESHOLD_BASE: i64 = THRESHOLD_PENALTY_RATE as i64 - 2;
 const THRESHOLD_PENALTY: i64 = 3;
+/// `SEGMENT_SIZE` of `ZSTD_splitBlock_fromBorders`: the border and middle segments it compares.
+const BORDER_SEGMENT: usize = 512;
 
 /// One fingerprint: how often each hashed key occurred, and how many keys were seen at all.
 ///
@@ -92,6 +95,17 @@ fn record(fp: &mut Fingerprint, src: &[u8], rate: usize, hash_log: u32) {
     fp.events[..1 << hash_log].fill(0);
     fp.nb_events = 0;
     add_events(fp, src, rate, hash_log);
+}
+
+/// `HIST_add`: count raw byte occurrences, with no hashing at all.
+///
+/// `fromBorders` fingerprints 512-byte segments this way - one entry per byte value - and `nbEvents`
+/// is the segment's length rather than a sampled count.
+fn hist_add(fp: &mut Fingerprint, src: &[u8]) {
+    for &byte in src {
+        fp.events[usize::from(byte)] += 1;
+    }
+    fp.nb_events += src.len() as u64;
 }
 
 /// `fpDistance`: the normalised L1 distance between two fingerprints.
@@ -163,9 +177,12 @@ pub(crate) const fn presplit_mode(strategy: Strategy) -> PreSplit {
         // `splitLevels[1] = 0`. Every level whose row names `fast` - 1, 2 and all the negative
         // ones - lands here.
         Strategy::Fast => PreSplit::FromBorders,
-        // `splitLevels[2] = 1`: the one strategy the reference explicitly does not split, so this
-        // `Never` is the reference's own answer and not a gap in the port.
-        Strategy::DFast => PreSplit::Never,
+        // `splitLevels[2] = 1`, and `ZSTD_splitBlock(1)` is `byChunks(0)` - the coarsest chunk
+        // walk there is. This used to say `Never`, on the reading that a split level of 1 means
+        // "do not split": that is true only for an *explicitly requested* level, which
+        // `ZSTD_optimalBlockSize` short-circuits before the table lookup. On the automatic path
+        // the table has already answered 1, and 1 is a chunk walk.
+        Strategy::DFast => PreSplit::ByChunks(1),
         // `splitLevels[3] = 2`: `greedy`, which is `Lazy { depth: 0 }` here.
         Strategy::Greedy | Strategy::Lazy { depth: 0 } => PreSplit::ByChunks(2),
         // `splitLevels[4] = 2`: `lazy`.
@@ -202,12 +219,53 @@ impl PreSplitter {
     /// not have and which the automatic path cannot reach.
     pub(crate) fn split_block(&mut self, block: &[u8], split_level: u8) -> usize {
         assert!(
-            (1..=4).contains(&split_level),
-            "split level {} is not reachable from the automatic path; only \
-             `ZSTD_splitBlock_byChunks` (1..=4) is ported",
+            split_level <= 4,
+            "split level {} does not exist: the reference asserts 0..=4",
             split_level
         );
+        if split_level == 0 {
+            return self.split_from_borders(block);
+        }
         self.by_chunks(block, split_level - 1)
+    }
+
+    /// `ZSTD_splitBlock_fromBorders`: cut by comparing the block's borders.
+    ///
+    /// The first and last 512-byte segments are fingerprinted by byte frequency. If they are not
+    /// far enough apart the block is one block. Otherwise the middle segment is fingerprinted too
+    /// and the cut goes where that middle sits closer to: nearer the beginning means the content
+    /// changes late (96 KiB), nearer the end means it changes early (32 KiB), and when the two
+    /// distances are within a third of a segment the split is called at the halfway point.
+    ///
+    /// `minDistance` is `SEGMENT_SIZE * SEGMENT_SIZE / 3`, the scale of a 512-against-512
+    /// comparison, so it is a fixed number rather than a fraction of the distances measured.
+    fn split_from_borders(&mut self, block: &[u8]) -> usize {
+        let n = block.len();
+        debug_assert_eq!(n, 128 << 10, "the reference asserts a full block too");
+
+        self.past.clear();
+        self.new.clear();
+        hist_add(&mut self.past, &block[..BORDER_SEGMENT]);
+        hist_add(&mut self.new, &block[n - BORDER_SEGMENT..]);
+        // Penalty 0: unlike the chunk walk, the border comparison gets no grace period.
+        if !too_different(&self.past, &self.new, 0, 8) {
+            return n;
+        }
+
+        let mut middle = Fingerprint::new();
+        let mid_from = n / 2 - BORDER_SEGMENT / 2;
+        hist_add(&mut middle, &block[mid_from..mid_from + BORDER_SEGMENT]);
+        let dist_from_begin = distance(&self.past, &middle, 8);
+        let dist_from_end = distance(&self.new, &middle, 8);
+        let min_distance = (BORDER_SEGMENT * BORDER_SEGMENT / 3) as u64;
+        if dist_from_begin.abs_diff(dist_from_end) < min_distance {
+            return 64 << 10;
+        }
+        if dist_from_begin > dist_from_end {
+            32 << 10
+        } else {
+            96 << 10
+        }
     }
 
     /// `ZSTD_splitBlock_byChunks`: walk the block in chunks and cut at the first that diverges.
@@ -300,6 +358,33 @@ mod tests {
         assert_eq!(splitter.split_block(&block, 4), 128 << 10);
     }
 
+    /// `fromBorders` pins the same two blocks against the reference's own answers.
+    ///
+    /// Measured with `~/.cache/rrl-zstd-ref/ct/splitgolden.c`, which calls `ZSTD_splitBlock` at
+    /// level 0 on the very bytes these helpers build: a uniform block is not split (131 072) and a
+    /// block whose halves share nothing cuts at 65 536. This is the level the automatic path picks
+    /// for `fast`, so getting it wrong leaves levels 1 and 2 with the reference's block sizes but
+    /// not its boundaries.
+    #[test]
+    fn the_border_comparison_matches_the_reference() {
+        let mut block = alloc::vec![0u8; 128 << 10];
+        fill_uniform(&mut block);
+        let mut splitter = PreSplitter::new();
+        assert_eq!(
+            splitter.split_block(&block, 0),
+            128 << 10,
+            "равномерный блок: эталон не режет"
+        );
+
+        fill_switch(&mut block);
+        let mut splitter = PreSplitter::new();
+        assert_eq!(
+            splitter.split_block(&block, 0),
+            64 << 10,
+            "смена содержимого: эталон режет пополам"
+        );
+    }
+
     /// A block whose two halves share nothing splits exactly in the middle, and on every level the
     /// automatic path can derive - the coarse levels sample less but see the same discontinuity.
     #[test]
@@ -329,7 +414,7 @@ mod tests {
         // Index 0 (unused) is `ZSTD_fast`: `splitLevels[1] = 0`, the `fromBorders` path.
         assert_eq!(presplit_mode(Strategy::Fast), PreSplit::FromBorders);
         // `splitLevels[2] = 1`: the reference does not split this one at all.
-        assert_eq!(presplit_mode(Strategy::DFast), PreSplit::Never);
+        assert_eq!(presplit_mode(Strategy::DFast), PreSplit::ByChunks(1));
         // `splitLevels[3] = 2`: `greedy`.
         assert_eq!(presplit_mode(Strategy::Greedy), PreSplit::ByChunks(2));
         assert_eq!(

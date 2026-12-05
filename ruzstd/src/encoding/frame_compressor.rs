@@ -392,8 +392,11 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             crate::encoding::presplit::presplit_mode(self.state.parameters.strategy);
         let split_level = match presplit_mode {
             crate::encoding::presplit::PreSplit::ByChunks(level) => Some(level),
-            crate::encoding::presplit::PreSplit::Never
-            | crate::encoding::presplit::PreSplit::FromBorders => None,
+            // `fromBorders` is `ZSTD_splitBlock(0)`; it is the cheap border comparison that levels
+            // 1 and 2 use, so leaving it unsplit keeps every `fast` block a whole 128 KiB where the
+            // reference cuts it at 32, 64 or 96 KiB.
+            crate::encoding::presplit::PreSplit::FromBorders => Some(0),
+            crate::encoding::presplit::PreSplit::Never => None,
         };
         let mut splitter = split_level.map(|_| crate::encoding::presplit::PreSplitter::new());
         loop {

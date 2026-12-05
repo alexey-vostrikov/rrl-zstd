@@ -4545,7 +4545,14 @@ impl MatchGenerator {
                             let h = fast_hash(&buf, ip0 - 2, mls, hlog);
                             table[h] = (dropped + ip0 - 1) as u32;
                         }
-                        while rep2 > 0 && ip0 < ilimit {
+                        // `ip0 <= ilimit`, not `<`: the reference's chase runs at `ZSTD_fast`'s
+                        // `ilimit` (= `iend - 8`) *inclusively*, so it takes one more repeat match
+                        // per block than a strict bound does. That single position is where the
+                        // `-5` and `-16` levels first diverged on the 8.6 MB log: the reference
+                        // stores a repeat of length 8 starting exactly at `ilimit`, which lands on
+                        // the block's last byte, and a strict bound leaves those 8 bytes as
+                        // literals.
+                        while rep2 > 0 && ip0 <= ilimit {
                             if ip0 < rep2 {
                                 break;
                             }

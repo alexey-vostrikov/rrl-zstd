@@ -3510,3 +3510,77 @@ fn golden_inputs_compress_to_the_reference_frame() {
         }
     }
 }
+
+/// A match longer than its own offset, from the reference's `tests/longmatch.c`.
+///
+/// `longmatch.c` is a streaming stress test: it sets `windowLog` 18, `chainLog` 13, `hashLog` 14,
+/// `searchLog` 1, `minMatch` 7, `targetLength` 16, `strategy = fast`, compresses 4 GiB of a
+/// 256 KiB buffer in random slices, and exists to make the *decoder* segfault. The segfault it
+/// hunts is the overlapping copy: when `offset < matchLength` the decoder has to repeat bytes it is
+/// still writing, and an implementation that copies with `memcpy` walks off the written region.
+///
+/// Porting the streaming driver is impossible here (no `compressStream2`, no manual flush, and 4 GiB
+/// would not belong in a test anyway), so the shape that matters is reproduced directly: a 256 KiB
+/// buffer with period 62 compresses at those exact parameters into a 173-byte frame holding a
+/// single match of about 262 000 bytes at offset 62. Both directions are checked - the reference's
+/// frame decoded by us, and the same bytes through our own encoder and decoder - because the first
+/// pins the decoder against data we did not produce and the second pins that we emit such matches.
+#[test]
+fn matches_longer_than_their_offset_decode_to_the_repeating_input() {
+    use crate::decoding::StreamingDecoder;
+    use crate::encoding::{CompressionLevel, FrameCompressor};
+    use std::fs;
+    use std::io::Read;
+
+    const MATCH: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const SIZE: usize = 1 << 18;
+
+    let mut expected = Vec::with_capacity(SIZE + MATCH.len());
+    while expected.len() < SIZE {
+        expected.extend_from_slice(MATCH);
+    }
+    expected.truncate(SIZE);
+
+    // 1) The reference's frame, which we never produced.
+    let path = "./test_fixtures/longmatch/period62-wlog18.zst";
+    let raw = fs::read(path).unwrap_or_else(|e| panic!("нет фикстуры {}: {}", path, e));
+    assert!(
+        raw.len() < 1024,
+        "кадр на 256 КиБ периодических данных занимает {} байт - если он вырос,          это уже не проверка длинного совпадения",
+        raw.len()
+    );
+    let mut decoder = StreamingDecoder::new(raw.as_slice())
+        .unwrap_or_else(|e| panic!("кадр эталона не читается: {}", e));
+    let mut decoded = Vec::new();
+    decoder
+        .read_to_end(&mut decoded)
+        .unwrap_or_else(|e| panic!("кадр эталона не распаковывается: {}", e));
+    assert_eq!(
+        expected.len(),
+        decoded.len(),
+        "кадр эталона распаковался в {} байт вместо {}",
+        decoded.len(),
+        expected.len()
+    );
+    assert_eq!(expected, decoded, "содержимое кадра эталона разошлось");
+
+    // 2) The same input through our encoder, so the test also fails if we stop producing the match.
+    let mut out: Vec<u8> = Vec::new();
+    let mut compressor =
+        FrameCompressor::with_source_size(CompressionLevel::numeric(1), expected.len() as u64);
+    compressor.set_source(expected.as_slice());
+    compressor.set_drain(&mut out);
+    compressor.compress();
+    assert!(
+        out.len() < 1024,
+        "наш кадр занял {} байт: длинное совпадение не найдено",
+        out.len()
+    );
+    let mut decoder = StreamingDecoder::new(out.as_slice())
+        .unwrap_or_else(|e| panic!("наш кадр не читается: {}", e));
+    let mut round = Vec::new();
+    decoder
+        .read_to_end(&mut round)
+        .unwrap_or_else(|e| panic!("наш кадр не распаковывается: {}", e));
+    assert_eq!(expected, round, "круг через наш кодек разошёлся");
+}

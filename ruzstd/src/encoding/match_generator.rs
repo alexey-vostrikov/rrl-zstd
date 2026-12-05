@@ -3575,6 +3575,12 @@ impl MatchGenerator {
             self.bt_candidate_at(pos)
         } else if self.row.is_some() {
             self.row_candidate_at(pos)
+        } else if self.hc.is_some() {
+            // The lazy lookahead reaches the search through this function, so leaving the chain out
+            // of it sent every lookahead probe down the suffix store instead: on the 8 192-byte log
+            // at level 5 the reference searched 2677 positions where this port searched 2342, and
+            // the 335 it skipped are exactly the ones the lookahead would have asked for.
+            self.hc_candidate_at(pos)
         } else {
             self.hash_candidate_at::<false>(pos)
         }

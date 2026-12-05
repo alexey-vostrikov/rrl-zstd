@@ -3293,3 +3293,112 @@ fn a_match_after_a_long_unmatched_run_is_still_found() {
         assert_eq!(data, round, "{}: байты обязаны совпасть", name);
     }
 }
+
+/// Every frame the reference's `decodecorpus` produced, decoded and compared with the bytes it was
+/// generated from.
+///
+/// Why this and not one file: the corpus holds 101 frame/original pairs, and until now the tests
+/// opened two of them. A decoder gap that only shows on, say, a 4-byte window or a block whose
+/// literals are RLE was invisible, because no test ever decoded such a frame. The pairs are the
+/// reference's own output (`tests/decodecorpus` with a fixed seed), so this is an oracle and not a
+/// self-consistency check: decoding our own frames would agree with itself while both sides were
+/// wrong.
+///
+/// FAIL-FAST ON THE CORPUS ITSELF. A missing directory or an empty one must panic, not pass: a test
+/// that walks a directory and asserts nothing when it is absent reports agreement it never
+/// established, which is the failure mode this project has been bitten by before.
+#[test]
+fn every_decodecorpus_frame_decodes_to_its_original() {
+    use crate::decoding::StreamingDecoder;
+    use alloc::format;
+    use alloc::vec::Vec;
+    use std::fs;
+    use std::io::Read;
+
+    const EXPECTED_PAIRS: usize = 101;
+
+    let dir = "./decodecorpus_files";
+    let mut frames = Vec::new();
+    for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("нет корпуса {}: {}", dir, e))
+    {
+        let path = entry.expect("запись каталога").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("zst") {
+            frames.push(path);
+        }
+    }
+    frames.sort();
+    assert_eq!(
+        frames.len(),
+        EXPECTED_PAIRS,
+        "в корпусе {} кадров вместо {EXPECTED_PAIRS}: сверка изменила бы охват молча",
+        frames.len()
+    );
+
+    let mut failures = Vec::new();
+    // A loop that never compares anything is indistinguishable from a loop that finds nothing
+    // wrong, so the totals are asserted too: they prove real bytes went through the decoder.
+    let mut total_decoded = 0usize;
+    let mut total_original = 0usize;
+    for frame in &frames {
+        let original_path = frame.with_extension("");
+        let original = fs::read(&original_path).unwrap_or_else(|e| {
+            panic!(
+                "у кадра {} нет оригинала {}: {e}",
+                frame.display(),
+                original_path.display()
+            )
+        });
+
+        let raw =
+            fs::read(frame).unwrap_or_else(|e| panic!("не читается {}: {e}", frame.display()));
+        let decoded = match StreamingDecoder::new(raw.as_slice()) {
+            Ok(mut decoder) => {
+                let mut out = Vec::new();
+                match decoder.read_to_end(&mut out) {
+                    Ok(_) => out,
+                    Err(e) => {
+                        failures.push(format!("{}: ошибка распаковки: {e}", frame.display()));
+                        continue;
+                    }
+                }
+            }
+            Err(e) => {
+                failures.push(format!("{}: не читается заголовок: {e}", frame.display()));
+                continue;
+            }
+        };
+
+        total_decoded += decoded.len();
+        total_original += original.len();
+        if decoded != original {
+            let at = decoded
+                .iter()
+                .zip(original.iter())
+                .position(|(a, b)| a != b)
+                .unwrap_or(decoded.len().min(original.len()));
+            failures.push(format!(
+                "{}: {} байт против {} в оригинале, первое расхождение на {at}",
+                frame.display(),
+                decoded.len(),
+                original.len()
+            ));
+        }
+    }
+
+    assert_eq!(
+        total_decoded, total_original,
+        "суммарный размер распакованного не совпал с оригиналами"
+    );
+    assert!(
+        total_decoded > 1_000_000,
+        "корпус распаковался всего в {} байт: проверка вырождена",
+        total_decoded
+    );
+    assert!(
+        failures.is_empty(),
+        "разошлись {} кадров из {}:\n  {}",
+        failures.len(),
+        frames.len(),
+        failures.join("\n  ")
+    );
+}

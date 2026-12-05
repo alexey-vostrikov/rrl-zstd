@@ -151,65 +151,6 @@ fn write_payload<M: Matcher>(
         // computes everything; the previous version derived the codes here and then
         // re-derived the extra bits inside `encode_sequences`, doing the same
         // match on the same numbers twice for every sequence.
-        #[cfg(feature = "instrumentation")]
-        if std::env::var_os("SPLIT").is_some() {
-            // Literal counts come from the sequences, not from the codes: `SeqCode::ll` is the
-            // FSE *symbol* (0..=35), and pricing the split against symbol numbers put every chunk
-            // boundary in the wrong place - measured: a 955-sequence chunk read 2421 literals
-            // against the reference's 2220.
-            let mut offsets = alloc::vec::Vec::with_capacity(sequences.len() + 1);
-            let mut acc = 0usize;
-            offsets.push(0usize);
-            for sequence in sequences.iter() {
-                acc += sequence.ll as usize;
-                offsets.push(acc);
-            }
-            let splits = derive_block_splits(
-                &literals,
-                &codes,
-                &state.fse_tables,
-                prev_huff_table.as_ref(),
-                state.parameters.strategy,
-                &offsets,
-            );
-            std::eprintln!(
-                "SPLITOUR nbSeq={} lits={} n={}: {:?}",
-                codes.len(),
-                literals.len(),
-                splits.len(),
-                splits
-            );
-        }
-
-        // Diagnostic: the split the post-block splitter derives for this block. Left in under
-        // `instrumentation` because it is the only way to see the splitter's decision without
-        // wiring the partition emission, and it cannot affect a frame.
-        #[cfg(feature = "instrumentation")]
-        if std::env::var_os("SPLIT").is_some() {
-            let mut offsets = alloc::vec::Vec::with_capacity(sequences.len() + 1);
-            let mut acc = 0usize;
-            offsets.push(0usize);
-            for sequence in sequences.iter() {
-                acc += sequence.ll as usize;
-                offsets.push(acc);
-            }
-            let splits = derive_block_splits(
-                &literals,
-                &codes,
-                &state.fse_tables,
-                prev_huff_table.as_ref(),
-                state.parameters.strategy,
-                &offsets,
-            );
-            std::eprintln!(
-                "SPLITOUR nbSeq={} lits={} n={}: {:?}",
-                codes.len(),
-                literals.len(),
-                splits.len(),
-                splits
-            );
-        }
-
         let hist = Histograms::of(codes);
         let (first_ll, first_ml, first_of) = match codes.first() {
             Some(code) => (code.ll, code.ml, code.of),

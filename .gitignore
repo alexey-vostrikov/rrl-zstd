@@ -14,3 +14,10 @@ ruzstd/fuzz/corpus
 mutants.out/
 # scratch frames for section-level diffs
 .cmp/
+
+# cargo-fuzz: build products and crash artifacts are per-machine. The seed corpus under
+# `fuzz/corpus` *is* committed - a handful of real frames - because an empty corpus makes the
+# decoder target spend its budget on four-byte noise instead of near-valid headers.
+fuzz/target
+fuzz/artifacts
+fuzz/coverage

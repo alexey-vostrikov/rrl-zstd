@@ -1,0 +1,29 @@
+[package]
+name = "ruzstd-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ruzstd = { path = "../ruzstd" }
+
+# Detached from the parent workspace on purpose: `cargo fuzz` builds this crate with the nightly
+# toolchain and its own target directory, and a workspace member would pull the whole parent build
+# into every fuzz run.
+[workspace]
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "roundtrip"
+path = "fuzz_targets/roundtrip.rs"
+test = false
+doc = false

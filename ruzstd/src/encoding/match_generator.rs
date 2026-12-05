@@ -185,9 +185,14 @@ pub mod counters {
     }
 
     /// Print what a search returned, when the tracer is armed for this position.
-    pub fn trace(at: usize, what: &str) {
+    ///
+    /// The message is a closure on purpose. It used to be `&alloc::format!(...)`, which built the
+    /// string for every searched position whether or not the tracer was armed - and the no-op form
+    /// below cannot remove an argument the caller has already evaluated. On a 4 068-byte input at
+    /// level 5 that was 624 761 instructions, 18.6% of the run, in `alloc::fmt::format`.
+    pub fn trace(at: usize, what: impl FnOnce() -> alloc::string::String) {
         if trace_pos() == Some(at) {
-            std::eprintln!("TRACE {} {}", at, what);
+            std::eprintln!("TRACE {} {}", at, what());
         }
     }
 
@@ -480,7 +485,7 @@ pub mod counters {
     pub fn tree_backwards() {}
 
     #[inline(always)]
-    pub fn trace(_at: usize, _what: &str) {}
+    pub fn trace(_at: usize, _what: impl FnOnce() -> alloc::string::String) {}
 
     #[inline(always)]
     pub fn iteration() {}
@@ -3568,7 +3573,7 @@ impl MatchGenerator {
         // searched the wrong places - 8.6 MB at level 9 came out at 621 954 bytes against 488 591.
         let absolute = finder.base + (buf_len - block_len) + pos;
         let found = finder.search(buf, absolute, 1u32 << *search_log, *lazy_skipping);
-        counters::trace(*suffix_idx, &alloc::format!("row {:?}", found));
+        counters::trace(*suffix_idx, || alloc::format!("row {:?}", found));
         let _ = min_match;
         found
     }
@@ -3589,7 +3594,7 @@ impl MatchGenerator {
         // `GEN_ZSTD_BT_SEARCH_FN` asserts `MAX(4, MIN(6, minMatch)) == mls`: the tree's key is at
         // most six bytes wide even when a row asks for seven.
         let found = tree.best_match(bt_buf, absolute, nb_compares, self.min_match.min(6));
-        counters::trace(pos, &alloc::format!("tree {:?}", found));
+        counters::trace(pos, || alloc::format!("tree {:?}", found));
         found
     }
 
@@ -3787,7 +3792,7 @@ impl MatchGenerator {
             return None;
         }
         let len = self.count_match_back_at(pos, offset);
-        counters::trace(pos, &alloc::format!("rep1 off={} len={}", offset, len));
+        counters::trace(pos, || alloc::format!("rep1 off={} len={}", offset, len));
         (len >= MATCH_ACCEPT_LEN).then_some((offset, len))
     }
 

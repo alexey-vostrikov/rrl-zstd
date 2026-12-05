@@ -994,6 +994,118 @@ mod normalization {
         assert_ne!(&primary[..], norm, "первичный путь дал бы другую таблицу");
     }
 
+    /// The reference's "PR#1255" case: a flat histogram, every symbol equally frequent.
+    ///
+    /// The reference's own test only checks that this does not divide by zero. The values are worth
+    /// pinning as well, and they are not what one would guess: with `total >> tableLog == 1` and
+    /// every count equal to 1, every symbol falls into the low-probability branch, so with
+    /// `useLowProbCount` the answer is `-1` for all 32 entries, and the primary path's
+    /// "give the remainder to the largest" is not skipped by arithmetic accident but by
+    /// `-stillToDistribute >= (norm[largest] >> 1)` being true with a negative `norm[largest]`,
+    /// which sends the whole thing through `FSE_normalizeM2` - which then does nothing, because
+    /// `ToDistribute` is zero. Reading the reference's `fse_compress.c` is what settles this; a
+    /// guess would have said "one slot each, so 1".
+    ///
+    /// `useLowProbCount = false` is the same histogram without the marker: 1 for every entry. Both
+    /// are asserted, because a `<` where the reference has `<=` keeps the slot count right in both
+    /// cases and only changes which of the two answers comes out.
+    ///
+    /// The siblings cover other sizes, since a normaliser can be right at 32 and wrong at 8, and
+    /// `n = 31` - one symbol short of the table - is where the remainder is real and has to land on
+    /// exactly one symbol.
+    #[test]
+    fn a_flat_histogram_normalizes_to_the_reference_values() {
+        for (n, log) in [(8, 3), (16, 4), (32, 5)] {
+            let counts = alloc::vec![1usize; n];
+
+            // `useLowProbCount`: every symbol is at or below `total >> tableLog`, so every entry
+            // carries the marker instead of a count.
+            let mut buffer = [0i32; 256];
+            fse_normalize_count(log, &counts, n, true, &mut buffer);
+            assert_eq!(
+                alloc::vec![-1i32; n],
+                buffer[..n],
+                "n = {n}, log = {log}: равномерная гистограмма с маркером даёт -1 у всех"
+            );
+
+            // Without the marker the same branch yields 1, and the table is the identity.
+            let mut buffer = [0i32; 256];
+            fse_normalize_count(log, &counts, n, false, &mut buffer);
+            assert_eq!(
+                alloc::vec![1i32; n],
+                buffer[..n],
+                "n = {n}, log = {log}: без маркера равномерная гистограмма даёт 1 у всех"
+            );
+            assert_eq!(
+                1 << log,
+                slots(&buffer[..n]),
+                "таблица обязана быть заполнена"
+            );
+        }
+
+        // One symbol short of the table: the remainder is one slot and belongs to a single symbol.
+        let counts = alloc::vec![1usize; 31];
+        let mut buffer = [0i32; 256];
+        fse_normalize_count(5, &counts, 31, false, &mut buffer);
+        let norm = &buffer[..31];
+        assert_eq!(32, slots(norm), "31 символ в таблице на 32 слота");
+        assert_eq!(
+            1,
+            norm.iter().filter(|&&p| p == 2).count(),
+            "остаток в один слот достаётся ровно одному символу, получено {:?}",
+            norm
+        );
+        assert!(
+            norm.iter().all(|&p| p >= 1),
+            "ни один символ не может остаться без слота"
+        );
+    }
+
+    /// A symbol whose count sits exactly on the low-probability threshold keeps the marker, and
+    /// the difference is visible only when the secondary normalisation stays out of the way.
+    ///
+    /// `lowThreshold` is `total >> tableLog`, and the reference compares with `<=`, so a count equal
+    /// to it is a low-probability symbol. The flat histogram above cannot show this: there the
+    /// overshoot check `-stillToDistribute >= (norm[largest] >> 1)` comes out true and
+    /// `FSE_normalizeM2` recomputes the whole table from scratch, erasing whatever the primary pass
+    /// chose. This histogram - one symbol of 20 next to twenty of 1, total 40 - leaves an overshoot
+    /// of 4 against a half-winner of 8, so the primary pass stands and its choice is what the table
+    /// is built from.
+    ///
+    /// Switching the comparison to `<` keeps the sum at 32 and gives the same 12 slots to the
+    /// dominant symbol; only the twenty rare entries change from `-1` to `1`. That is precisely the
+    /// kind of mutation a sum check cannot see, and it changes the table layout, because a
+    /// low-probability marker is placed at the end of the table while a count of one is placed in
+    /// symbol order.
+    #[test]
+    fn a_count_on_the_low_probability_threshold_keeps_the_marker() {
+        let mut counts = alloc::vec![1usize; 21];
+        counts[0] = 20;
+        let total: usize = counts.iter().sum();
+        assert_eq!(40, total);
+
+        let mut buffer = [0i32; 256];
+        fse_normalize_count(5, &counts, total, true, &mut buffer);
+        let norm = &buffer[..counts.len()];
+
+        assert_eq!(32, slots(norm), "таблица обязана быть заполнена");
+        assert_eq!(12, norm[0], "доминирующий символ получает остаток");
+        assert!(
+            norm[1..].iter().all(|&p| p == -1),
+            "редкие символы помечены маркером, получено {:?}",
+            &norm[1..]
+        );
+
+        // And without the marker they are plain ones, which is the same table with the entries
+        // written out instead of referenced.
+        let mut buffer = [0i32; 256];
+        fse_normalize_count(5, &counts, total, false, &mut buffer);
+        let norm = &buffer[..counts.len()];
+        assert_eq!(32, slots(norm));
+        assert_eq!(12, norm[0]);
+        assert!(norm[1..].iter().all(|&p| p == 1));
+    }
+
     /// Whatever the histogram, the normalization has to fill the table exactly, keep every symbol
     /// that occurs at least one slot, and leave the rest at zero.
     ///

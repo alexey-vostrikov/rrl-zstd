@@ -5,6 +5,21 @@ How far our encoder's sequence stream is from the reference's, per level, measur
 and is close in size can still come from a different set of decisions, and only the stream shows
 which.
 
+> **The oracle changed (`ZSTD-1.28.19`).** The table below compares against
+> `ZSTD_generateSequences`, and that API does not describe a frame: its collector runs with the
+> post-block splitter switched off (`zstd_compress.c`: "Sequence collection not supported when
+> block splitting") and merges adjacent sequences. On a 4 MB input at level 5 both encoders now
+> write a frame with the same sha256, while `generateSequences` prints 73 477 sequences against
+> the 73 493 the frame holds. Every column below is therefore a measurement of a *third* path, not
+> of the frame - the numbers are real, but they answer a question the format does not ask. They are
+> kept as the historical record of how the middle levels converged, and they are reproducible only
+> with `SEQREF=seqlist`.
+>
+> `seqparity.sh` now compares frames byte for byte against a one-shot reference call, and then
+> checks that our encoder's stream matches what its own frame contains. The CLI was not a valid
+> base either: it streams, so `ZSTD_optimalBlockSize` ends blocks where the CLI refilled rather than
+> where the data said to (250 995 against 250 956 on the same 4 MB input).
+
 ## What the columns mean
 
 The comparison is keyed on the byte position a sequence starts at, not on its line number. One
@@ -93,13 +108,14 @@ table measures only the first.
 ```sh
 RRL_ZSTD_REF=~/.cache/rrl-zstd-ref scripts/ref-build.sh   # once
 scripts/seqparity.sh 13 /path/to/input.log                # one level
+SEQREF=seqlist scripts/seqparity.sh 13 input.log          # plus the advisory stream comparison
 ```
 
 Exit status carries the verdict, and the three outcomes are never folded together:
 
 ```
-0   both streams produced, every shared position equal, no position exclusive to one side
-1   both produced, they differ - count and first divergence printed
+0   frames identical to the reference and the encoder's stream agrees with its own frame
+1   frames differ, or the stream disagrees with its own frame - offset and counts printed
 2   not compared: no reference, no input, or a level the reference refused
 ```
 

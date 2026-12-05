@@ -1,6 +1,6 @@
 #!/bin/sh
-# Compare our sequence stream against the reference's, and refuse to report agreement it did not
-# establish.
+# Compare this port against the reference 1.6.0 on one input at one level, and refuse to report
+# agreement it did not establish.
 #
 # WHY THIS EXISTS AS A SCRIPT. Every claim about parity in this repository is eventually a claim
 # that two streams are equal. Three times now such a claim has been wrong for the same reason: the
@@ -8,37 +8,63 @@
 # prints 0 when B does not exist, because diff complains into a discarded stderr and pipes nothing.
 # So this script separates the three outcomes that matter, and never folds them together:
 #
-#   0   both files produced, every sequence equal
-#   1   both files produced, they differ          -> prints the count and where
-#   2   a file is missing, a tool is missing, a level is refused  -> says "not compared"
+#   0   frames identical and the encoder's stream agrees with the frame
+#   1   frames differ, or the stream disagrees with its own frame   -> says where
+#   2   a tool, the reference, or the input is missing; a level is refused  -> "not compared"
 #
 # Exit status 2 is not a weaker failure than 1: it means the question was never asked.
 #
+# WHAT CHANGED, AND WHY THE OLD SIDE WAS WRONG. This script used to diff our stream against
+# `ZSTD_generateSequences`. That API is not an oracle for a frame: its collector runs with the
+# post-block splitter switched off (`zstd_compress.c`: "Sequence collection not supported when
+# block splitting") and merges adjacent sequences, so where the splitter is active it describes a
+# path that is neither our encoder nor the frame. Measured on a 4 MB input at level 5: both sides
+# write a frame with the same sha256, while `generateSequences` prints 73 477 sequences against the
+# 73 493 the frame holds. The old comparison therefore convicted this port of a divergence no
+# decoder can see, and it did so in the direction that looks like a real defect.
+#
+# Nor is the CLI a valid base for a one-shot encoder: `programs/zstd` streams, and hands the library
+# chunks whose boundaries are its own, so `ZSTD_optimalBlockSize` sees a remainder under 128 KB and
+# ends a block early. On the same 4 MB input at level 5 the CLI writes 250 995 bytes, the one-shot
+# call writes 250 956, and 250 956 is what this port writes.
+#
+# So the comparison runs on the artifact both sides must agree on, in two steps:
+#
+#   1  frames: our frame against the reference's one-shot frame, byte for byte. Identical bytes
+#      subsume identical literals, offsets, lengths, repeat codes and entropy tables, and cannot be
+#      satisfied by two encoders that reach the same size through different decisions.
+#   2  stream: what our encoder says it emitted against what its own frame contains. Byte equality
+#      with the reference does not catch a dump that drifted from the code it claims to describe,
+#      and that is exactly how a sequence comparison once hid a repcode substitution.
+#
+# The positional stream comparison is kept behind `SEQREF=seqlist` because it localises a
+# divergence better than a byte offset does, but it is advisory: it can disagree with a frame that
+# both encoders agree on.
+#
 # USAGE
 #
-#   scripts/seqparity.sh <level> <file> [<maxBytes>]
+#   scripts/seqparity.sh <level> <file>
 #
 #   RRL_ZSTD_REF   directory printed by scripts/ref-build.sh (default ~/.cache/rrl-zstd-ref)
 #   SEQDUMP        path to the built `seqdump` example; built in the toolchain image when absent
-#
-# The reference reads at most <maxBytes>, defaulting to the file's size, so both sides see the same
-# bytes. A prefix shorter than the file is a legitimate way to localise a divergence cheaply.
+#   SEQDECODE      path to the built `seqdecode` example; built next to `seqdump` when absent
+#   SEQREF=seqlist also run the positional comparison against `ZSTD_generateSequences`
 set -u
 
 level=${1:-}
 file=${2:-}
 if [ -z "$level" ] || [ -z "$file" ]; then
-    echo "usage: $0 <level> <file> [<maxBytes>]" >&2
+    echo "usage: $0 <level> <file>" >&2
     exit 2
 fi
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
 refdir=${RRL_ZSTD_REF:-$HOME/.cache/rrl-zstd-ref}/1.6.0
-refseq="$refdir/seqlist"
+refoneshot="$refdir/oneshot"
 
-if [ ! -x "$refseq" ]; then
-    echo "not compared: no reference at $refseq" >&2
+if [ ! -x "$refoneshot" ]; then
+    echo "not compared: no reference oneshot at $refoneshot" >&2
     echo "run scripts/ref-build.sh and set RRL_ZSTD_REF" >&2
     exit 2
 fi
@@ -47,124 +73,162 @@ if [ ! -f "$file" ]; then
     exit 2
 fi
 
-size=${3:-$(wc -c <"$file" | tr -d ' ')}
-
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# The reference first: it is the cheaper side, and a refused level should fail before we spend a
-# compression pass on ours.
-if ! "$refseq" "$file" "$level" "$size" >"$work/ref" 2>"$work/ref.err"; then
+# The reference first: when it refuses the level there is nothing to compare, and finding that out
+# costs one cheap call instead of a compression pass on our side.
+if ! "$refoneshot" "$level" "$file" "$work/ref.zst" >"$work/ref.out" 2>"$work/ref.err"; then
     echo "not compared: the reference refused level $level on $file" >&2
     sed 's/^/  /' "$work/ref.err" >&2
     exit 2
 fi
 
-# Ours. Without SEQDUMP the example is built in the toolchain image, once: the release profile is
-# what every measurement uses, and a debug build would not be the same code path.
-bin=${SEQDUMP:-}
-if [ -z "$bin" ] || [ ! -x "$bin" ]; then
-    bin=$(command -v cargo >/dev/null 2>&1 && echo "" ) || true
-    cached=$(ls -t "$HOME/.cache/rrl/target-zstd/release/examples/seqdump" 2>/dev/null | head -1)
-    if [ -n "$cached" ] && [ -x "$cached" ]; then
-        bin=$cached
-    else
-        if ! command -v docker >/dev/null 2>&1; then
-            echo "not compared: no seqdump and no docker to build one" >&2
-            exit 2
-        fi
-        docker run --rm -v "$repo:/w" -v rrl-cargo-bullseye:/cargo -v "$HOME/.cache/rrl/target-zstd:/target" \
-            -w /w -u "$(id -u):$(id -g)" -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
-            rust:1.99.1-bullseye sh -c 'cargo build -q --release --features instrumentation -p ruzstd --example seqdump' \
-            >/dev/null 2>"$work/build.err" || {
-                echo "not compared: could not build seqdump" >&2
-                sed 's/^/  /' "$work/build.err" >&2
-                exit 2
-            }
-        bin="$HOME/.cache/rrl/target-zstd/release/examples/seqdump"
+# Without SEQDUMP/SEQDECODE the examples are built in the toolchain image, once: the release profile
+# is what every measurement uses, and a debug build would not be the same code path.
+build_example() {
+    name=$1
+    cached="$HOME/.cache/rrl/target-zstd/release/examples/$name"
+    if [ -x "$cached" ]; then
+        echo "$cached"
+        return 0
     fi
-fi
+    if ! command -v docker >/dev/null 2>&1; then
+        echo "not compared: no $name and no docker to build one" >&2
+        return 1
+    fi
+    docker run --rm -v "$repo:/w" -v rrl-cargo-bullseye:/cargo \
+        -v "$HOME/.cache/rrl/target-zstd:/target" -w /w -u "$(id -u):$(id -g)" \
+        -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
+        rust:1.99.1-bullseye sh -c \
+        "cargo build -q --release --features instrumentation -p ruzstd --example $name" \
+        >/dev/null 2>"$work/build.err" || {
+            echo "not compared: could not build $name" >&2
+            sed 's/^/  /' "$work/build.err" >&2
+            return 1
+        }
+    if [ ! -x "$cached" ]; then
+        echo "not compared: $name was built but is not at $cached" >&2
+        return 1
+    fi
+    echo "$cached"
+}
 
-if ! "$bin" "$level" "$file" >"$work/ours" 2>"$work/ours.err"; then
+seqdump=${SEQDUMP:-$(build_example seqdump)} || exit 2
+seqdecode=${SEQDECODE:-$(build_example seqdecode)} || exit 2
+
+# Our side: the frame and the stream the encoder reports, from one pass.
+if ! FRAME_OUT="$work/ours.zst" "$seqdump" "$level" "$file" >"$work/enc" 2>"$work/enc.err"; then
     echo "not compared: our encoder failed on $file at level $level" >&2
-    sed 's/^/  /' "$work/ours.err" >&2
+    sed 's/^/  /' "$work/enc.err" >&2
+    exit 2
+fi
+if [ ! -s "$work/ours.zst" ]; then
+    echo "not compared: our encoder produced no frame" >&2
     exit 2
 fi
 
-if [ ! -s "$work/ours" ] && [ ! -s "$work/ref" ]; then
+name=$(basename "$file")
+refsize=$(wc -c <"$work/ref.zst" | tr -d ' ')
+oursize=$(wc -c <"$work/ours.zst" | tr -d ' ')
+
+if ! cmp -s "$work/ref.zst" "$work/ours.zst"; then
+    printf 'level\tfile\treference\tours\tfirst_differing_byte\n'
+    first=$(cmp "$work/ref.zst" "$work/ours.zst" 2>/dev/null | sed -n 's/.*differ: byte \([0-9]*\).*/\1/p')
+    printf '%s\t%s\t%s\t%s\t%s\n' "$level" "$name" "$refsize" "$oursize" "${first:-?}"
+    # The streams are reported only to localise the reason; they are not the verdict.
+    if "$seqdecode" "$work/ours.zst" >"$work/dec" 2>/dev/null; then
+        awk '$2!=0' "$work/enc" | cut -d' ' -f1-3 >"$work/enc_c"
+        if [ -s "$work/dec" ] && [ -s "$work/enc_c" ]; then
+            echo "  our encoder: $(wc -l <"$work/enc_c") sequences; our frame: $(wc -l <"$work/dec")"
+        fi
+    fi
+    exit 1
+fi
+
+# The frames are identical. Now the stream the encoder claims must be the stream the frame holds.
+"$seqdecode" "$work/ours.zst" >"$work/dec" 2>"$work/dec.err" || {
+    echo "not compared: could not read the frame back" >&2
+    sed 's/^/  /' "$work/dec.err" >&2
+    exit 2
+}
+awk '$2!=0' "$work/enc" | cut -d' ' -f1-3 >"$work/enc_c"
+
+if [ ! -s "$work/dec" ] && [ ! -s "$work/enc_c" ]; then
     echo "not compared: both streams are empty; an empty stream is a failed dump, not agreement" >&2
     exit 2
 fi
 
-# The comparison is keyed on the position a sequence starts at, not on its line number. One
-# sequence that differs in length shifts every following line, so an index-keyed comparison reports
-# thousands of differences for a single divergence - measured: 3 972 "differing" against 385 when
-# the same streams are compared as text. Index-keyed numbers are also the ones that made a wrong
-# claim look reasonable earlier in this project, because they move with the shift rather than with
-# the disagreement. Keying on the position asks the question that matters: at this byte offset, did
-# both encoders choose the same literals, the same offset and the same length?
-exec python3 - "$level" "$file" "$work/ref" "$work/ours" <<'PY'
-import sys
+if ! cmp -s "$work/dec" "$work/enc_c"; then
+    printf 'level\tfile\tframe\tencoder_seqs\tframe_seqs\tfirst_differing_line\n'
+    first=$(cmp "$work/dec" "$work/enc_c" 2>/dev/null | sed -n 's/.*line \([0-9]*\).*/\1/p')
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$level" "$name" "$refsize" \
+        "$(wc -l <"$work/enc_c")" "$(wc -l <"$work/dec")" "${first:-?}"
+    echo "our encoder reports a stream its own frame does not contain"
+    exit 1
+fi
 
-level, name, ref_path, our_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+printf 'level\tfile\tframe\tsequences\tstatus\n'
+printf '%s\t%s\t%s\t%s\tidentical to the reference 1.6.0\n' \
+    "$level" "$name" "$refsize" "$(wc -l <"$work/dec")"
+
+if [ "${SEQREF:-}" = "seqlist" ]; then
+    echo
+    echo "positional comparison against ZSTD_generateSequences (advisory: that collector is not a frame):"
+    if [ ! -x "$refdir/seqlist" ]; then
+        echo "  not compared: no seqlist at $refdir/seqlist"
+    elif "$refdir/seqlist" "$file" "$level" "$(wc -c <"$file" | tr -d ' ')" >"$work/refseq" 2>/dev/null; then
+        # The comparison is keyed on the position a sequence starts at, not on its line number. One
+        # sequence that differs in length shifts every following line, so an index-keyed comparison
+        # reports thousands of differences for a single divergence - measured: 3 972 "differing"
+        # against 385 when the same streams are compared as text.
+        python3 - "$work/refseq" "$work/enc" <<'PY'
+import sys
 
 def walk(path):
     pos, out = 0, []
-    with open(path) as fh:
-        for line in fh:
-            f = line.split()
-            if len(f) < 3:
-                continue
-            ll, off, ml = int(f[0]), int(f[1]), int(f[2])
-            # The repcode, when the dump carries it: 1..=3 for a repcode, 0 for a full offset. A
-            # three-column comparison reports agreement on streams that code the same offsets and
-            # lengths through different symbols - which is what an entire offset table difference
-            # looked like. Missing fourth column is treated as "full offset", never as agreement.
-            rep = int(f[3]) if len(f) > 3 else 0
-            # `ZSTD_generateSequences` emits a zero-length sequence at the end of every block; it
-            # carries no decision and this crate has no reason to produce one. Dropping it is not a
-            # concession on parity: it is not a sequence.
-            if ll == 0 and off == 0 and ml == 0:
-                continue
-            out.append((pos, ll, off, ml, rep))
-            pos += ll + ml
+    for line in open(path):
+        f = line.split()
+        if len(f) < 3:
+            continue
+        ll, off, ml = int(f[0]), int(f[1]), int(f[2])
+        # The repcode, when the dump carries it: 1..=3 names a repcode, 0 is a full offset. A
+        # three-column comparison calls two streams equal that code the same offsets through
+        # different symbols - which is what an entire offset-table difference looked like.
+        rep = int(f[3]) if len(f) > 3 else 0
+        # A zero-length, zero-offset record is the collector's block terminator, not a sequence.
+        if ll == 0 and off == 0 and ml == 0:
+            continue
+        out.append((pos, ll, off, ml, rep))
+        pos += ll + ml
     return out
 
-ref, ours = walk(ref_path), walk(our_path)
+ref, ours = walk(sys.argv[1]), walk(sys.argv[2])
 ref_by_pos = {s[0]: s for s in ref}
 our_by_pos = {s[0]: s for s in ours}
-
-# Positions at which both sides emitted a sequence but chose differently, plus positions that only
-# one side reached. `only_ref` and `only_ours` are named apart from `differing` because they mean
-# different things: a position only the reference used is a match we failed to find, a position only
-# we used is one we found that the reference did not.
 both = sorted(set(ref_by_pos) & set(our_by_pos))
 differing = [p for p in both if ref_by_pos[p] != our_by_pos[p]]
 only_ref = sorted(set(ref_by_pos) - set(our_by_pos))
 only_ours = sorted(set(our_by_pos) - set(ref_by_pos))
-
+print(f"  ref {len(ref)} / ours {len(ours)} / differing {len(differing)}"
+      f" / only_ref {len(only_ref)} / only_ours {len(only_ours)}")
 candidates = sorted(differing + only_ref + only_ours)
-head = "level\tinput\tref\tours\tdiffering\tonly_ref\tonly_ours\tfirst_pos"
-row = (f"{level}\t{name}\t{len(ref)}\t{len(ours)}\t{len(differing)}"
-       f"\t{len(only_ref)}\t{len(only_ours)}")
-
-print(head)
 if not candidates:
-    # Equal counts are not enough on their own: the two streams could disagree everywhere and still
-    # have the same number of lines. This branch is only reached when every shared position matched
-    # and neither side had a position the other lacked.
-    print(row + "\t-")
-    print("streams agree: same sequences at the same positions")
-    sys.exit(0)
-
-first = candidates[0]
-print(f"{row}\t{first}")
-def fmt(s):
-    if s is None:
-        return "none"
-    rep = "" if s[4] == 0 else f" rep={s[4]}"
-    return f"pos={s[0]} literals={s[1]} offset={s[2]} len={s[3]}{rep}"
-print(f"  reference: {fmt(ref_by_pos.get(first))}")
-print(f"  ours:      {fmt(our_by_pos.get(first))}")
-sys.exit(1)
+    print("  advisory streams agree at every shared position")
+else:
+    first = candidates[0]
+    print(f"  first at pos={first}")
+    for label, by_pos in (("reference", ref_by_pos), ("ours", our_by_pos)):
+        s = by_pos.get(first)
+        if s is None:
+            print(f"    {label}: none")
+        else:
+            rep = "" if s[4] == 0 else f" rep={s[4]}"
+            print(f"    {label}: literals={s[1]} offset={s[2]} len={s[3]}{rep}")
 PY
+    else
+        echo "  not compared: the reference refused level $level"
+    fi
+fi
+
+exit 0

@@ -19,8 +19,9 @@
 #
 #   zstd                  the CLI, for frame sizes
 #   cparams_dump          `ZSTD_getCParams(level, srcSize, 0)` for the sizes we tabulate
-#   seqlist               one sequence per line, for diffing our stream against the reference's
-#   lib/libzstd.a         what the two harnesses are built against
+#   seqlist               one sequence per line, from `ZSTD_generateSequences`
+#   oneshot               one `ZSTD_compress2` call for a whole file, the shape our port has
+#   lib/libzstd.a         what the harnesses are built against
 #
 # `seqlist.c` and `cparams_dump.c` are OURS, not the reference's: they are small programs that
 # call the reference's API and print what it decided. They live in this repository under
@@ -36,7 +37,6 @@ SHA256=2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8
 URL="https://github.com/meta/zstd/releases/download/v${VERSION}/zstd-${VERSION}.tar.gz"
 
 here=$(cd "$(dirname "$0")" && pwd)
-repo=$(cd "$here/.." && pwd)
 root=${RRL_ZSTD_REF:-$HOME/.cache/rrl-zstd-ref}
 dest="$root/$VERSION"
 
@@ -68,12 +68,12 @@ run() {
     fi
 }
 
-if [ ! -f "$dest/seqlist" ] || [ ! -f "$dest/lib/libzstd.a" ] || [ ! -f "$dest/zstd" ]; then
+if [ ! -f "$dest/seqlist" ] || [ ! -f "$dest/oneshot" ] || [ ! -f "$dest/lib/libzstd.a" ] || [ ! -f "$dest/zstd" ]; then
     rm -rf "$dest"
     mkdir -p "$dest"
     echo "unpacking into $dest"
     tar -C "$dest" --strip-components=1 -xzf "$root/zstd-$VERSION.tar.gz"
-    cp "$here/reference/seqlist.c" "$here/reference/cparams_dump.c" "$dest/tests/"
+    cp "$here/reference/seqlist.c" "$here/reference/cparams_dump.c" "$here/reference/oneshot.c" "$dest/tests/"
 
     echo "building the static library, then the CLI"
     # The library first and on its own: `make -j zstd` in the root drives the same `obj/` tree
@@ -87,7 +87,8 @@ if [ ! -f "$dest/seqlist" ] || [ ! -f "$dest/lib/libzstd.a" ] || [ ! -f "$dest/z
 
     echo "building the harnesses"
     run 'cd /work/1.6.0 && cc -O2 -Ilib tests/cparams_dump.c lib/libzstd.a -pthread -o cparams_dump \
-         && cc -O2 -Ilib tests/seqlist.c lib/libzstd.a -pthread -o seqlist' \
+         && cc -O2 -Ilib tests/seqlist.c lib/libzstd.a -pthread -o seqlist \
+         && cc -O2 -Ilib tests/oneshot.c lib/libzstd.a -pthread -o oneshot' \
         || { echo "harness build failed" >&2; exit 1; }
 fi
 

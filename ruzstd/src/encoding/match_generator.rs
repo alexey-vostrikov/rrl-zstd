@@ -1124,13 +1124,28 @@ impl FastWindow {
             }
         }
         self.buf.extend_from_slice(data);
-        // Trim once the buffer holds a block more than the window needs, not on every
-        // block: each trim moves the whole window, so trimming half as often halves the
-        // copying. Any bound at or above `window_size` keeps the window valid; this one
-        // is a policy choice, not a correctness one.
-        let limit = window_size + data.len();
-        if self.buf.len() > limit {
-            let excess = self.buf.len() - window_size;
+        // Trim once the buffer holds two windows plus a block, and cut back to a window plus
+        // the block just appended.
+        //
+        // The extra block is not slack, it is the difference between keeping and losing a repeat.
+        // The reference bounds a block's repeats by `curr - windowLow` with `curr` at the block's
+        // **start**, so it can reach a full window behind that start; data up to `window` before
+        // the block must therefore still be in the buffer. Cutting back to `window_size` alone
+        // leaves only `window - block_len` behind the block, and every repeat that lands in that
+        // gap is silently dropped - measured at `-16` on the 8.6 MB log: `rep1 = 411 793` was
+        // zeroed at the start of block 23, and the reference's 43-byte repcode at 3 014 672 came
+        // out here as a 15-byte ordinary match.
+        // Keep everything from `block_start - window` onwards, and no more: that is exactly the
+        // reach the reference gives a block (`curr - windowLow`, `curr` at the block's start), so
+        // the buffer must hold a full window *before* the block, not a window that merely includes
+        // it. Cutting back to `window_size` alone leaves only `window - block_len` behind the
+        // block, and a repeat that lands in that gap is not merely missed - the data is gone, so
+        // the probe cannot be attempted at all. Trim once the slack exceeds a window, which keeps
+        // the copy amortised.
+        let block_start_abs = self.dropped + self.buf.len() - data.len();
+        let keep_from = block_start_abs.saturating_sub(window_size);
+        if keep_from > self.dropped + window_size {
+            let excess = keep_from - self.dropped;
             self.buf.drain(..excess);
             self.dropped += excess;
         }
@@ -4352,7 +4367,24 @@ impl MatchGenerator {
             let mut saved1 = 0usize;
             let mut saved2 = 0usize;
             {
-                let max_rep = ip0.saturating_sub(prefix_start);
+                // `ZSTD_getLowestPrefixIndex(ms, curr, cParams->windowLog)` is the window bound
+                // taken at the **start** of the block:
+                //
+                // ```c
+                // U32 const curr = (U32)(ip0 - base);
+                // U32 const windowLow = ZSTD_getLowestPrefixIndex(ms, curr, cParams->windowLog);
+                // U32 const maxRep = curr - windowLow;
+                // ```
+                //
+                // `prefix_start` above is a different value - the reference derives the *search*
+                // bound from `endIndex` (the block's end) - so the two must not share a variable.
+                // Measured at `-16` on the 8.6 MB log, block 23: the reference's `maxRep` is
+                // 524 288 while the end-of-block bound gives 393 218, so `rep1 = 411 793` survives
+                // there and was dropped here before the repeat could even be probed.
+                //
+                // `curr` counts from the frame's start, hence `dropped`: using the in-buffer index
+                // alone puts the bound a whole trimmed prefix short.
+                let max_rep = core::cmp::min(dropped + ip0, window);
                 if rep2 > max_rep {
                     saved2 = rep2;
                     rep2 = 0;
@@ -4400,12 +4432,17 @@ impl MatchGenerator {
                     // 1. The repeat offset, probed at `ip2`. `ZSTD_match4Found_*` accepts any
                     // four-byte candidate without consulting `minMatch`; `mls` only sizes the hash
                     // key, so there is no `min_emit` threshold in this loop.
+                    // No `src2 >= prefix_start` here: the reference's repeat probe in
+                    // `ZSTD_compressBlock_fast_noDict_generic` tests only `rep_offset1 > 0` and
+                    // `MEM_read32(ip2) == rval`, because `maxRep` has already guaranteed the
+                    // repeat stays inside the window. Requiring the candidate to clear
+                    // `prefixStartIndex` - which is a *block-end* bound, a block closer than the
+                    // window bound - refused repeats the reference takes. Measured at `-16` on the
+                    // 8.6 MB log, block 23: `src2` sits at 2 602 880 while `prefixStartIndex` is
+                    // 2 621 442, so the reference's 43-byte repcode at 3 014 672 was dropped here.
                     if rep1 > 0 && ip2 >= rep1 {
                         let src2 = ip2 - rep1;
-                        if src2 >= prefix_start
-                            && ip2 + 4 <= iend
-                            && read32(&buf, src2) == read32(&buf, ip2)
-                        {
+                        if ip2 + 4 <= iend && read32(&buf, src2) == read32(&buf, ip2) {
                             // One byte of catch-up, not a loop: `mLength = ip0[-1] == match0[-1]`,
                             // then both pointers step back by that 0 or 1.
                             let mut at = ip2;
@@ -5715,14 +5752,19 @@ mod window_and_store {
         assert_eq!(0, w.dropped, "при ровно window + block обрезки нет");
 
         w.append(&block, window);
+        // The buffer has to keep a full window **before** the block, not a window that merely
+        // includes it: a block's repeats reach `curr - windowLow` with `curr` at the block's
+        // start, so anything shorter than `window + block` loses data the reference still uses.
         assert!(
-            w.buf.len() <= window + SLICE_SIZE,
-            "буфер не должен превышать окно плюс блок, получено {}",
+            w.buf.len() >= window + SLICE_SIZE,
+            "после обрезки обязан остаться запас окно плюс блок, получено {}",
             w.buf.len()
         );
-        // After the trim the buffer holds exactly the window: everything appended beyond it was
-        // dropped, and `dropped` is the absolute position of `buf[0]`.
-        assert_eq!(window, w.buf.len(), "после обрезки в буфере ровно окно");
+        assert!(
+            w.buf.len() <= 2 * window + SLICE_SIZE,
+            "обрезать надо по достижении двух окон плюс блок, получено {}",
+            w.buf.len()
+        );
         assert_eq!(
             4 * SLICE_SIZE - w.buf.len(),
             w.dropped,
@@ -5739,14 +5781,20 @@ mod window_and_store {
         // absolute positions stored in `table` would be off by the first trim.
         w.append(&block, window);
         w.append(&block, window);
-        // Six blocks went in, the buffer keeps the last two, so four were dropped; the counter
-        // accumulates across trims rather than holding the latest excess.
+        // Six blocks went in; the trim fires once the slack passes a window, which happens on the
+        // sixth, so three blocks were dropped and the buffer keeps `window + block`. The counter
+        // accumulates across trims rather than holding the latest excess, which is why a second
+        // trim must not reset it to its own excess.
         assert_eq!(
-            4 * SLICE_SIZE,
+            3 * SLICE_SIZE,
             w.dropped,
             "сдвиг накапливается по всем обрезкам"
         );
-        assert_eq!(window, w.buf.len(), "после каждой обрезки в буфере окно");
+        assert_eq!(
+            window + SLICE_SIZE,
+            w.buf.len(),
+            "после обрезки в буфере окно плюс блок"
+        );
         // The whole window just kept is the last two blocks that were appended and not dropped.
         assert_eq!(block, &w.buf[w.buf.len() - SLICE_SIZE..]);
     }

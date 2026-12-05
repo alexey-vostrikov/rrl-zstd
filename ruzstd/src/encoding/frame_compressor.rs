@@ -1,14 +1,12 @@
 //! Utilities and interfaces for encoding an entire frame. Allows reusing resources
 
+#[cfg(feature = "hash")]
+use crate::xxhash64::XxHash64;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::convert::TryInto;
-#[cfg(feature = "hash")]
-use twox_hash::XxHash64;
 
 #[cfg(feature = "hash")]
-use core::hash::Hasher;
-
 use super::{
     block_header::BlockHeader, frame_header::FrameHeader, levels::*,
     match_generator::MatchGeneratorDriver, CompressionLevel, Matcher,
@@ -332,7 +330,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         self.state.fse_tables = FseTables::new();
         #[cfg(feature = "hash")]
         {
-            self.hasher = XxHash64::with_seed(0);
+            self.hasher.reset();
         }
         // The reference: `singleSegment = contentSizeFlag && (windowSize >= pledgedSrcSize)`, and
         // then the window descriptor is omitted because the window *is* the content. For a small

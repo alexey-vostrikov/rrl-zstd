@@ -1271,6 +1271,9 @@ impl DFastWindow {
 /// consequence: any descent that later writes that slot clears the mark as a side effect.
 const UNSORTED_MARK: u32 = 1;
 
+/// `ZSTD_HASHLOG3_MAX` (`zstd_compress.c:57`): the cap on the HC3 table, however wide the window.
+const HASH_LOG3_MAX: u32 = 17;
+
 struct BtTree {
     /// `hashLog`: bits of the bucket table, `1 << hash_log` slots.
     hash_log: u32,
@@ -1327,6 +1330,17 @@ struct BtTree {
     /// Zero means "empty" in both tables, so position zero of a frame is never stored - the same
     /// convention the tables already had when positions were buffer-relative.
     base: usize,
+    /// `ms->hashTable3`: the HC3 table, `1 << hash_log3` positions of three-byte keys.
+    ///
+    /// A descent reads eight bytes at a time, so with `minMatch == 3` it cannot report the short
+    /// matches the row asks for. The reference keeps a flat three-byte table for exactly that,
+    /// and `btultra`/`btultra2` are the rows that name `minMatch = 3`. Empty unless a frame asks
+    /// for it: it is the largest single table here, so a level that does not need it pays nothing.
+    hash3: Vec<u32>,
+    /// `ms->hashLog3`: `min(ZSTD_HASHLOG3_MAX, windowLog)`, zero when the table is absent.
+    hash_log3: u32,
+    /// `nextToUpdate3`: first position not yet written into `hash3`.
+    next_to_update3: usize,
 }
 
 // The reference marks an unsorted node by writing `ZSTD_DUBT_UNSORTED_MARK` (the value 1) into its
@@ -1356,6 +1370,9 @@ impl BtTree {
             next_to_update: WINDOW_START_INDEX,
             dict_limit: WINDOW_START_INDEX,
             base: 0,
+            hash3: Vec::new(),
+            hash_log3: 0,
+            next_to_update3: WINDOW_START_INDEX,
         }
     }
 
@@ -1419,7 +1436,44 @@ impl BtTree {
         } else {
             self.hash.fill(0);
         }
+        // `hashTable3` is zeroed on every reset in the reference too (`ZSTD_cwksp_clean_tables`),
+        // and `nextToUpdate3` starts where `nextToUpdate` does. Only allocated by a frame that asks
+        // for `minMatch == 3`, so this is a no-op for every other level.
+        if !self.hash3.is_empty() {
+            self.hash3.fill(0);
+        }
+        self.next_to_update3 = WINDOW_START_INDEX;
         self.next_to_update = 0;
+    }
+
+    /// `ZSTD_insertAndFindFirstIndexHash3` (`zstd_opt.c:413`): fill `hash3` up to `curr` and
+    /// return the newest position sharing `curr`'s three-byte key.
+    ///
+    /// The loop excludes `curr` itself, as the reference's `while (idx < target)` does, and the
+    /// table is sized `min(ZSTD_HASHLOG3_MAX, windowLog)` - `self.reach` is `1 << windowLog`, so
+    /// its trailing zeros are the log.
+    fn insert_and_find_first_index_hash3(&mut self, data: &[u8], curr: usize) -> usize {
+        if self.hash3.is_empty() {
+            let hash_log3 = HASH_LOG3_MAX.min(self.reach.trailing_zeros()).max(1);
+            self.hash_log3 = hash_log3;
+            self.hash3 = alloc::vec![0; 1usize << hash_log3];
+            self.next_to_update3 = self.next_to_update.max(WINDOW_START_INDEX);
+        }
+        let hash_log3 = self.hash_log3;
+        let mut idx = self.next_to_update3;
+        // `ZSTD_hash3Ptr` reads four bytes, so a position needs four of its own. The reference's
+        // callers stay eight bytes inside the block and never probe this guard.
+        while idx < curr && idx - self.base + 4 <= data.len() {
+            let h = fast_hash(data, idx - self.base, 3, hash_log3);
+            self.hash3[h] = idx as u32;
+            idx += 1;
+        }
+        self.next_to_update3 = idx;
+        if curr - self.base + 4 > data.len() {
+            return 0;
+        }
+        let h3 = fast_hash(data, curr - self.base, 3, hash_log3);
+        self.hash3[h3] as usize
     }
 
     /// Drop `amount` bytes from the front of the tree's view of the stream.
@@ -1753,7 +1807,14 @@ impl BtTree {
                 // measuring once is the same answer at half the work.
                 if rep_index >= self.base {
                     let rep_len = count_forward(data, self.base, curr, rep_index, iend);
-                    if rep_len >= MATCH_ACCEPT_LEN && rep_len > best_length {
+                    // `ZSTD_btGetAllMatches_internal` opens with
+                    // `U32 const minMatch = (mls == 3) ? 3 : 4;` and measures every repeat against
+                    // that, not against the tree's four. With `mls == 3` a repeat of exactly three
+                    // bytes is therefore a sequence - the 400 KB log at level 18 shows the
+                    // reference taking `(2 literals, off 151, len 3)` at position 541 where this
+                    // port walked 11 literals on.
+                    let rep_min = if mls == 3 { 3 } else { MATCH_ACCEPT_LEN };
+                    if rep_len >= rep_min && rep_len > best_length {
                         best_length = rep_len;
                         out.push(OptMatch {
                             off_base: rep_code - u32::from(ll0) + 1,
@@ -1766,6 +1827,43 @@ impl BtTree {
                     }
                 }
                 rep_code += 1;
+            }
+        }
+
+        // `/* HC3 match finder */`, `zstd_opt.c:696`: with `minMatch == 3` the tree cannot report a
+        // three-byte match (it compares eight bytes at a time), so the reference consults a flat
+        // three-byte table first - but only while nothing better has been found, which is what
+        // `bestLength < mls` says.
+        //
+        // `curr - matchIndex3 < (1 << 18)` is the reference's own heuristic: a three-byte match
+        // that far back is not worth its offset code.
+        if mls == 3 && best_length < 3 {
+            let window_low = self.lowest_match_index(curr).max(1);
+            let match_index3 = self.insert_and_find_first_index_hash3(data, curr);
+            if match_index3 >= window_low && curr - match_index3 < (1 << 18) {
+                let mlen = count_forward(data, self.base, curr, match_index3, iend);
+                if mlen >= 3 {
+                    // `bestLength = mlen` before the tree walk, as the reference does: the descent
+                    // only appends candidates *longer* than what is already recorded, so leaving
+                    // the threshold at zero makes it append short matches too and the optimiser can
+                    // pick one. Measured at level 18 on the 400 KB log, position 30 004: with the
+                    // threshold unset we chose a 3-byte match at offset 276 where the reference
+                    // takes 24 bytes at offset 301.
+                    best_length = mlen;
+                    let offset = (curr - match_index3) as u32;
+                    out.push(OptMatch {
+                        off_base: offset + 3,
+                        offset,
+                        length: mlen as u32,
+                    });
+                    // A match past the sufficient length, or one that reaches the end of the
+                    // block, is the best this position can do: the reference records it, sets
+                    // `nextToUpdate = curr + 1` to skip the insertion and returns.
+                    if mlen > sufficient_len as usize || curr + mlen == iend {
+                        self.next_to_update = curr + 1;
+                        return out.len();
+                    }
+                }
             }
         }
 
@@ -2175,10 +2273,7 @@ impl MatchGeneratorDriver {
         // the same number.
         assert!(
             parameters.strategy.is_implemented(),
-            "compression strategy {:?} is not implemented: this crate has fast, dfast, greedy, \
-             lazy, lazy2 and btlazy2. Levels 16..=22 of ZSTD_defaultCParameters are built from the \
-             optimal parsers (btopt, btultra, btultra2), so those levels translate exactly and \
-             cannot be run; level 15 (btlazy2) is the deepest one that works",
+            "compression strategy {:?} is not implemented",
             parameters.strategy
         );
         let vec_pool = &mut self.vec_pool;

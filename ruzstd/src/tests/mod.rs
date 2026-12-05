@@ -3402,3 +3402,111 @@ fn every_decodecorpus_frame_decodes_to_its_original() {
         failures.join("\n  ")
     );
 }
+
+/// The reference's own golden frames, decoded and compared against what its decoder produces.
+///
+/// `golden-decompression/` is what the reference keeps so that a decoder regression is caught on a
+/// handful of frames whose shape is known to be awkward: an RLE block as the *first* block (the
+/// decoder must not treat it as the last), a 128 KiB block, an empty block, and a two-byte
+/// sequence section. Each produces a specific output, and the values below were taken from
+/// `zstd -dc` of the same files, so this compares our decoder with the reference's rather than
+/// with itself.
+///
+/// The hashes are kept instead of the plaintext: `rle-first-block.zst` expands 45 bytes into 1 MiB,
+/// and storing that in the repository to compare forty-five bytes of input against it would be a
+/// poor trade. XXH64 is the format's own checksum, so it is already in the tree, and a hash
+/// mismatch here means a real byte difference, not a tolerance.
+#[test]
+fn golden_frames_decode_like_the_reference() {
+    use crate::decoding::StreamingDecoder;
+    use crate::xxhash64::XxHash64;
+    use alloc::format;
+    use std::fs;
+    use std::io::Read;
+
+    // (frame, decoded size, XXH64 of the reference's output)
+    const CASES: &[(&str, usize, u64)] = &[
+        ("block-128k.zst", 131_068, 0x2c25_4ff1_9aba_22ea),
+        ("empty-block.zst", 0, 0xef46_db37_51d8_e999),
+        ("rle-first-block.zst", 1_048_576, 0x87d2_a1b6_e116_3ef1),
+        ("zeroSeq_2B.zst", 13, 0x2de0_458b_04f9_6095),
+    ];
+
+    for (name, expected_len, expected_hash) in CASES {
+        let path = format!("./test_fixtures/golden/{name}");
+        let raw = fs::read(&path).unwrap_or_else(|e| panic!("нет фикстуры {}: {}", path, e));
+        let mut decoder = StreamingDecoder::new(raw.as_slice())
+            .unwrap_or_else(|e| panic!("{}: заголовок не читается: {}", name, e));
+        let mut out = Vec::new();
+        decoder
+            .read_to_end(&mut out)
+            .unwrap_or_else(|e| panic!("{}: не распаковывается: {}", name, e));
+
+        assert_eq!(
+            out.len(),
+            *expected_len,
+            "{name}: распаковалось {} байт вместо {}",
+            out.len(),
+            expected_len
+        );
+        let mut hasher = XxHash64::with_seed(0);
+        hasher.write(&out);
+        assert_eq!(
+            hasher.finish(),
+            *expected_hash,
+            "{name}: содержимое отличается от того, что выдаёт декодер эталона"
+        );
+    }
+}
+
+/// Compressing the reference's golden inputs must reproduce its frames byte for byte.
+///
+/// `golden-compression/` holds the inputs, not frames: `http` is 1 189 bytes of XML and
+/// `huffman-compressed-larger` is 143 bytes chosen so that Huffman coding makes the output *larger*
+/// than the input - the case where an encoder that always trusts its own Huffman decision produces
+/// a worse frame than the reference, which stores those literals raw. The expected frames beside
+/// them were produced by `ZSTD_compress2` at the same level on the same bytes.
+#[test]
+fn golden_inputs_compress_to_the_reference_frame() {
+    use crate::encoding::{CompressionLevel, FrameCompressor};
+    use alloc::format;
+    use std::fs;
+
+    const CASES: &[(&str, i32)] = &[
+        ("http", 1),
+        ("http", 9),
+        ("http", 19),
+        ("huffman-compressed-larger", 1),
+        ("huffman-compressed-larger", 9),
+        ("huffman-compressed-larger", 19),
+    ];
+
+    for (name, level) in CASES {
+        let input_path = format!("./test_fixtures/golden/{name}");
+        let expected_path = format!("./test_fixtures/golden/{name}-L{level}.zst");
+        let raw =
+            fs::read(&input_path).unwrap_or_else(|e| panic!("нет входа {}: {}", input_path, e));
+        let expected = fs::read(&expected_path)
+            .unwrap_or_else(|e| panic!("нет эталонного кадра {}: {}", expected_path, e));
+
+        let mut out: Vec<u8> = Vec::new();
+        let mut compressor =
+            FrameCompressor::with_source_size(CompressionLevel::numeric(*level), raw.len() as u64);
+        compressor.set_source(raw.as_slice());
+        compressor.set_drain(&mut out);
+        compressor.compress();
+
+        if out.len() != expected.len() || out != expected {
+            let at = out
+                .iter()
+                .zip(expected.iter())
+                .position(|(a, b)| a != b)
+                .unwrap_or(out.len().min(expected.len()));
+            panic!(
+                "{name} L{level}: кадр {} байт против {} у эталона, первое расхождение на {at}",
+                out.len(),
+                expected.len()
+            );
+        }
+    }
+}

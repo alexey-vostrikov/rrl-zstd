@@ -128,8 +128,6 @@ fn write_payload<M: Matcher>(
     // still rolls back to raw literals when the table does not pay for itself. Skipping the
     // attempt below that bound is not the same as skipping the rollback: it saves the histogram,
     // the sort and the table description, which the size test then throws away.
-    #[cfg(feature = "instrumentation")]
-    let lit_start_len = writer.index() / 8;
     if let Some(table) = compress_literals(
         literals,
         state.last_huff_table.as_ref(),
@@ -234,29 +232,6 @@ fn write_payload<M: Matcher>(
             dynamic_mult,
         );
 
-        #[cfg(feature = "instrumentation")]
-        let _modes_trace = {
-            fn name(m: &FseTableMode<'_>) -> &'static str {
-                match m {
-                    FseTableMode::Predefined(_) => "pre",
-                    FseTableMode::Rle(_) => "rle",
-                    FseTableMode::RepeateLast(_) => "rep",
-                    FseTableMode::Encoded(_) => "new",
-                }
-            }
-            let byte = encode_fse_table_modes(&ll_mode, &ml_mode, &of_mode);
-            std::eprintln!(
-                "MODES nb={} mode=0x{:02x} ll={} ml={} of={} rep_ll={} rep_ml={} rep_of={}",
-                codes.len(),
-                byte,
-                name(&ll_mode),
-                name(&ml_mode),
-                name(&of_mode),
-                state.fse_tables.ll_previous.is_some(),
-                state.fse_tables.ml_previous.is_some(),
-                state.fse_tables.of_previous.is_some(),
-            );
-        };
         writer.write_bits(encode_fse_table_modes(&ll_mode, &ml_mode, &of_mode), 8);
 
         encode_table(&ll_mode, &mut writer);
@@ -1192,7 +1167,15 @@ fn compress_literals(
     let prefer_repeat = strategy.reference_index() < 4 && literals.len() <= 1024;
     let reusable = last_table.filter(|table| table.covers(literals));
 
-    let new_encoder_table = huff0_encoder::HuffmanTable::build_from_data(literals);
+    // `HUF_flags_optimalDepth` is set from `ZSTD_btultra` up (`huf.h:117`), so those levels probe
+    // the Huffman depth instead of taking the FSE estimate. Levels 16 and 17 keep the estimate -
+    // which is why they matched byte for byte while 18 did not.
+    let optimal_depth = strategy.reference_index() >= 8;
+    let new_encoder_table = if optimal_depth {
+        huff0_encoder::HuffmanTable::build_from_data_optimal(literals)
+    } else {
+        huff0_encoder::HuffmanTable::build_from_data(literals)
+    };
     let (encoder_table, new_table) = match reusable {
         Some(previous) if prefer_repeat => (previous, false),
         Some(previous) => match new_encoder_table.description_len() {

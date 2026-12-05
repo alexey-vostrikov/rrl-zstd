@@ -3813,3 +3813,76 @@ fn a_dictionary_with_a_repeat_offset_outside_its_content_is_refused() {
         );
     }
 }
+
+/// A dictionary far larger than the frame's window, from `tests/bigdict.c`.
+///
+/// `bigdict.c` exists for one case: a dictionary that is bigger than the window and the block, so
+/// match offsets reach past the window into the dictionary's tail. Its streaming driver cannot be
+/// ported (no `compressStream2`, no `ZSTD_CDict` on the encoding side), but the decoding shape can:
+/// a 51 491-byte dictionary trained by the reference on 207 small text files, and frames compressed
+/// against it at `windowLog = 10` - a window of 1 KiB, fifty times smaller than the dictionary.
+/// Every offset in those frames therefore points outside anything the frame itself has produced and
+/// has to be resolved against the dictionary.
+///
+/// The frames are the reference's own output, so this checks our reader against data we did not
+/// produce, and the originals are stored beside them so the comparison is against the plaintext
+/// rather than against a hash of our own decoding.
+///
+/// Without the dictionary the same frames must be refused with `DictNotProvided`, which is asserted
+/// too: a frame that names a dictionary id is not decodable without it, and a reader that quietly
+/// produced bytes would be inventing them.
+#[test]
+fn a_dictionary_larger_than_the_window_decodes_frames_that_reference_it() {
+    use crate::decoding::dictionary::Dictionary;
+    use crate::decoding::errors::FrameDecoderError;
+    use crate::decoding::{BlockDecodingStrategy, FrameDecoder};
+    use alloc::format;
+    use std::fs;
+
+    const CASES: &[&str] = &[
+        "ModemManager.service",
+        "NetworkManager.service",
+        "systemd-journald.service",
+    ];
+
+    let raw_dict = fs::read("./test_fixtures/bigdict/dictionary").expect("словарь в фикстурах");
+    assert!(
+        raw_dict.len() > 32 * 1024,
+        "словарь {} байт: меньше окна в 1 КиБ на два порядка - это не проверка большого словаря",
+        raw_dict.len()
+    );
+
+    for name in CASES {
+        let frame_path = format!("./test_fixtures/bigdict/{name}.zst");
+        let original_path = format!("./test_fixtures/bigdict/{name}");
+        let raw =
+            fs::read(&frame_path).unwrap_or_else(|e| panic!("нет кадра {}: {}", frame_path, e));
+        let original = fs::read(&original_path)
+            .unwrap_or_else(|e| panic!("нет оригинала {}: {}", original_path, e));
+
+        let dict = Dictionary::decode_dict(&raw_dict).unwrap_or_else(|e| panic!("словарь: {}", e));
+        let mut decoder = FrameDecoder::new();
+        decoder.add_dict(dict).expect("словарь принимается");
+        let mut source = raw.as_slice();
+        decoder.reset(&mut source).expect("заголовок кадра");
+        decoder
+            .decode_blocks(&mut source, BlockDecodingStrategy::All)
+            .unwrap_or_else(|e| panic!("{}: блоки не читаются: {}", name, e));
+        let decoded = decoder
+            .collect()
+            .unwrap_or_else(|| panic!("{}: кадр не собран", name));
+        assert_eq!(original, decoded, "{name}: содержимое разошлось");
+
+        // The same frame without the dictionary has to be refused, not decoded into nonsense. The
+        // refusal happens while the header is read - the dictionary id is checked there - so this
+        // asserts on `reset` rather than on block decoding.
+        let mut bare = FrameDecoder::new();
+        let mut source = raw.as_slice();
+        let outcome = bare.reset(&mut source);
+        assert!(
+            matches!(outcome, Err(FrameDecoderError::DictNotProvided { .. })),
+            "{name}: кадр со ссылкой на словарь обязан требовать словарь, получено {:?}",
+            outcome.err()
+        );
+    }
+}

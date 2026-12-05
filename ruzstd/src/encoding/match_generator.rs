@@ -2805,18 +2805,24 @@ impl HashChain {
         while match_index >= low_limit && attempts > 0 {
             let match_pos = match_index;
             let current_ml = if match_pos < curr {
-                let read = |at: usize| -> u32 {
-                    let mut buf = [0u8; 4];
-                    let take = 4.min(iend.saturating_sub(at));
-                    buf[..take].copy_from_slice(&data[at - base..at - base + take]);
-                    u32::from_le_bytes(buf)
-                };
                 // `MEM_read32(match + ml - 3) == MEM_read32(ip + ml - 3)`: a four-byte window
                 // ending at `ml`, which is exactly the byte the candidate must improve on.
-                if read(match_pos + ml - 3) == read(ip + ml - 3) {
-                    count_forward(data, base, ip, match_pos, iend)
-                } else {
-                    0
+                //
+                // Read as one `first_chunk`, not through a buffer: the previous form allocated a
+                // `[u8; 4]`, clamped with `saturating_sub`/`min` and copied into it, twice per
+                // chain step, in the hot loop of `lazy`/`lazy2` - 12.8% of a 4 068-byte level-5
+                // run was in `hc_candidate_at` and the read that follows it. `first_chunk` is one
+                // length check and one four-byte load.
+                let word = |at: usize| -> Option<[u8; 4]> {
+                    data.get(at - base..)
+                        .and_then(|s| s.first_chunk::<4>())
+                        .copied()
+                };
+                match (word(ip + ml - 3), word(match_pos + ml - 3)) {
+                    (Some(ip_word), Some(match_word)) if ip_word == match_word => {
+                        count_forward(data, base, ip, match_pos, iend)
+                    }
+                    _ => 0,
                 }
             } else {
                 0

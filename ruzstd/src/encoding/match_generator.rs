@@ -4051,6 +4051,22 @@ impl MatchGenerator {
         let block_start = self.bt_buf.len().saturating_sub(block_len);
         let tree_base = self.bt.as_ref().map_or(0, |tree| tree.base);
 
+        // `ZSTD_compressBlock_opt_generic` opens with `U32 nextToUpdate3 = ms->nextToUpdate;` - a
+        // *local* snapshot, retaken at every block. Keeping it in the tree instead makes it advance
+        // densely across the whole frame, while `ms->nextToUpdate` jumps forward over repetitive
+        // areas (`ms->nextToUpdate = matchEndIdx - 8`). The reference therefore leaves those
+        // positions out of the HC3 table and this port wrote them, so a three-byte lookup could
+        // name a newer position than the reference's.
+        //
+        // Measured on the 400 KB log at level 18, position 135 570: the reference's HC3 answers
+        // 114 967 and this port answered 130 998, which is the difference between a 188-byte match
+        // at distance 20 603 and one at distance 4 572.
+        if let Some(tree) = self.bt.as_mut() {
+            if !tree.hash3.is_empty() {
+                tree.next_to_update3 = tree.next_to_update;
+            }
+        }
+
         self.price_model.rescale_freqs(
             &self.window.last().expect("block checked above").data,
             opt_level,

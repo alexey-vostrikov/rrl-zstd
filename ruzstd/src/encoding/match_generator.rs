@@ -4223,6 +4223,17 @@ impl MatchGenerator {
                 }
             }
 
+            #[cfg(feature = "instrumentation")]
+            if std::env::var_os("FASTABS").is_some() {
+                std::eprintln!(
+                    "OURBLK dropped={} cur_len={} start_abs={} window_low={}",
+                    dropped,
+                    cur_len,
+                    dropped,
+                    window_low
+                );
+            }
+
             macro_rules! store {
                 ($lit_end:expr, $off_base:expr, $off:expr, $len:expr) => {{
                     handle_sequence(Sequence::Triple {
@@ -4247,14 +4258,14 @@ impl MatchGenerator {
                 }
                 let mut hash0 = fast_hash(&buf, ip0, mls, hlog);
                 let mut hash1 = fast_hash(&buf, ip1, mls, hlog);
-                let mut match_idx = table[hash0] as usize;
+                let mut match_raw = table[hash0] as usize;
 
                 loop {
                     // The reference writes `hash0` back before it compares anything, every turn
                     // of the loop: with two rotations per turn this is what registers every
                     // position, not only the ones that go on to a match.
                     let mut current0 = dropped + ip0;
-                    table[hash0] = current0 as u32;
+                    table[hash0] = (current0 + 1) as u32;
                     let mut hit: Option<(u32, usize, usize, usize)> = None;
 
                     // 1. The repeat offset, probed at `ip2`. `ZSTD_match4Found_*` accepts any
@@ -4279,7 +4290,7 @@ impl MatchGenerator {
                             }
                             len += count_forward(&buf, 0, m0 + len, at + len, iend);
                             // Safe to write: `ip1` is before the `ip2` the search resumes from.
-                            table[hash1] = (dropped + ip1) as u32;
+                            table[hash1] = (dropped + ip1 + 1) as u32;
                             hit = Some((1, at, at - m0, len));
                         }
                     }
@@ -4287,11 +4298,14 @@ impl MatchGenerator {
                     // 2. The first hash probe, straight at `ip0`.
                     if hit.is_none() {
                         counters::probe();
-                        // Zero is position 0, not an empty slot: the table starts zeroed and
-                        // `ZSTD_match4Found` only asks whether the index is at or after
-                        // `prefixStartIndex`. Reading zero as "nothing stored" loses the match
-                        // that starts at the very beginning of the block.
-                        let cand_at = match_idx.checked_sub(dropped);
+                        // Entries are stored one past the position, so a zeroed slot is
+                        // unambiguously empty. The reference can leave zero meaning "position 0"
+                        // because its table origin sits two bytes before the source; ours does
+                        // not, and reading a zeroed slot as position 0 invented a four-byte match
+                        // at 679 777 on the 1 MB input that the reference never takes.
+                        let cand_at = match_raw
+                            .checked_sub(1)
+                            .and_then(|abs| abs.checked_sub(dropped));
                         if cand_at.is_some_and(|at| {
                             at >= prefix_start
                                 && at + 4 <= iend
@@ -4311,14 +4325,14 @@ impl MatchGenerator {
                             len += count_forward(&buf, 0, m0 + len, at + len, iend);
                             rep2 = rep1;
                             rep1 = at - m0;
-                            table[hash1] = (dropped + ip1) as u32;
+                            table[hash1] = (dropped + ip1 + 1) as u32;
                             hit = Some((rep1 as u32 + 3, at, rep1, len));
                         }
                     }
 
                     if hit.is_none() {
                         // 3. Look up `ip1`, rotate the pair forward by one and probe again.
-                        match_idx = table[hash1] as usize;
+                        match_raw = table[hash1] as usize;
                         let rotated = hash1;
                         hash1 = fast_hash(&buf, ip2, mls, hlog);
                         hash0 = rotated;
@@ -4326,14 +4340,17 @@ impl MatchGenerator {
                         ip1 = ip2;
                         ip2 = ip3;
                         current0 = dropped + ip0;
-                        table[hash0] = current0 as u32;
+                        table[hash0] = (current0 + 1) as u32;
 
                         counters::probe();
-                        // Zero is position 0, not an empty slot: the table starts zeroed and
-                        // `ZSTD_match4Found` only asks whether the index is at or after
-                        // `prefixStartIndex`. Reading zero as "nothing stored" loses the match
-                        // that starts at the very beginning of the block.
-                        let cand_at = match_idx.checked_sub(dropped);
+                        // Entries are stored one past the position, so a zeroed slot is
+                        // unambiguously empty. The reference can leave zero meaning "position 0"
+                        // because its table origin sits two bytes before the source; ours does
+                        // not, and reading a zeroed slot as position 0 invented a four-byte match
+                        // at 679 777 on the 1 MB input that the reference never takes.
+                        let cand_at = match_raw
+                            .checked_sub(1)
+                            .and_then(|abs| abs.checked_sub(dropped));
                         if cand_at.is_some_and(|at| {
                             at >= prefix_start
                                 && at + 4 <= iend
@@ -4354,11 +4371,11 @@ impl MatchGenerator {
                             // Written only when the search resumes close enough behind, so the
                             // index does not land at or past where the next match will start.
                             if step <= 4 {
-                                table[hash1] = (dropped + ip1) as u32;
+                                table[hash1] = (dropped + ip1 + 1) as u32;
                             }
                             hit = Some((rep1 as u32 + 3, at, rep1, len));
                         } else {
-                            match_idx = table[hash1] as usize;
+                            match_raw = table[hash1] as usize;
                             let rotated = hash1;
                             hash1 = fast_hash(&buf, ip2, mls, hlog);
                             hash0 = rotated;
@@ -4378,6 +4395,10 @@ impl MatchGenerator {
                     }
 
                     let (off_base, at, off, len) = hit.unwrap();
+                    #[cfg(feature = "instrumentation")]
+                    if std::env::var_os("FASTABS").is_some() {
+                        std::eprintln!("OURM at={} off={} len={}", at, off, len);
+                    }
                     counters::iteration();
                     store!(at, off_base, off, len);
                     ip0 = at + len;
@@ -4393,11 +4414,11 @@ impl MatchGenerator {
                         let cur_idx = current0 - dropped;
                         if cur_idx + 2 + FAST_HASH_READ <= iend {
                             let h = fast_hash(&buf, cur_idx + 2, mls, hlog);
-                            table[h] = (dropped + cur_idx + 2) as u32;
+                            table[h] = (dropped + cur_idx + 3) as u32;
                         }
                         if ip0 >= 2 && ip0 - 2 + FAST_HASH_READ <= iend {
                             let h = fast_hash(&buf, ip0 - 2, mls, hlog);
-                            table[h] = (dropped + ip0 - 2) as u32;
+                            table[h] = (dropped + ip0 - 1) as u32;
                         }
                         while rep2 > 0 && ip0 < ilimit {
                             if ip0 < rep2 {
@@ -4413,7 +4434,7 @@ impl MatchGenerator {
                             let len = 4 + count_forward(&buf, 0, src + 4, ip0 + 4, iend);
                             std::mem::swap(&mut rep1, &mut rep2);
                             let h = fast_hash(&buf, ip0, mls, hlog);
-                            table[h] = (dropped + ip0) as u32;
+                            table[h] = (dropped + ip0 + 1) as u32;
                             store!(ip0, 1, rep1, len);
                             ip0 += len;
                             anchor = ip0;
@@ -6262,14 +6283,14 @@ mod fast_strategy {
             (b"abcdefgh_abcdefgh_abcdefgh_", &[(9, 18, 9)]),
             (
                 b"aaaaabaaaaabaaaaabaaaaab",
-                &[(1, 4, 1), (2, 4, 1), (2, 4, 1), (7, 0, 0)],
+                &[(7, 4, 1), (2, 4, 1), (7, 0, 0)],
             ),
             (b"XYabcdefghXYabcdefghZZZZabcd", &[(10, 10, 10), (8, 0, 0)]),
             (b"zzabcdefghabcdefghabcdefghzz", &[(10, 16, 8), (2, 0, 0)]),
             (b"0123456789012345678", &[(19, 0, 0)]),
             (
                 b"the quick brown fox jumps over the lazy dog the quick brown",
-                &[(31, 4, 31), (9, 15, 44)],
+                &[(44, 15, 44)],
             ),
             (b"..abcdefgh..abcdefgh", &[(20, 0, 0)]),
             (b"aaa", &[(3, 0, 0)]),
@@ -6425,11 +6446,11 @@ mod fast_strategy {
         let all = inputs();
         let expected: [u64; 91] = [
             8968897823674875979,
-            15800250130052785424,
+            16323210011579728700,
             6632152193894783158,
             283625988550580351,
             9820180268645344662,
-            2314805823917777124,
+            13536655857154367136,
             12735942471367800458,
             1673693688308495103,
             3668733617649209051,
@@ -6471,7 +6492,7 @@ mod fast_strategy {
             3615289334694769772,
             4632979170189182871,
             6555077963385049690,
-            354014808022977913,
+            9361151007424298395,
             1673693688308495103,
             17236216784946145000,
             4180143815076611873,
@@ -6492,7 +6513,7 @@ mod fast_strategy {
             7983622736621489255,
             15944341024166944053,
             8380147268439694060,
-            10728064974093052035,
+            7664522545600476777,
             2484921910379791375,
             1773997103393078017,
             7057247777796691868,
@@ -6501,17 +6522,17 @@ mod fast_strategy {
             5452166708108925337,
             15984126536478929666,
             8067464498975055173,
-            12343708386345722876,
+            3112161255656096604,
             15065387635116115120,
-            17409038801930726284,
+            12127772042973145897,
             7801306236697433686,
-            11733914303862326252,
+            13940018054987131042,
             7381101221998963225,
-            8740175021123122033,
+            11759410055474210346,
             7801306236697433686,
             14664213713420787696,
             9761412604831933602,
-            9973189755637838655,
+            14493862288203956421,
             6532889830778596081,
             7995787956020770138,
             7095739940680261824,

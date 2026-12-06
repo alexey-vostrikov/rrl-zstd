@@ -7,7 +7,7 @@ patching it would defeat the point.
     scripts/cli-parity.sh                 # our release build, the cached 1.6.0 sources
     scripts/cli-parity.sh -z /path/zstd -r /path/1.6.0
 
-Current: **18 of 55 scripts pass**, 37 fail, `file-stat/*` excluded (9 scripts, see below).
+Current: **19 of 55 scripts pass**, 36 fail, `file-stat/*` excluded (9 scripts, see below).
 
 ## Why the script runs one directory at a time
 
@@ -21,10 +21,10 @@ it. An earlier single-pass count of "48 of 64" was measured this way by accident
 
 | scripts | cause | task |
 |---|---|---|
-| `compression/*` (17) | flags this CLI does not parse or refuses: `-C`/`--check`, `--no-check`, `--adapt`, `--patch-from`, `--long`, MT (`-T`), `--format=gzip` | ZSTD-4.17 |
+| `compression/*` (11) | flags this CLI refuses because they change the frame: `--adapt` and `--rsyncable` (4.23), `--patch-from` (4.22), `--long`/LDM (4.20), MT (`-T`, `--jobsize`, 4.21), `--format=gzip` (4.24) | 4.20–4.24 |
 | `file-handling/*` (12) | the reference's source-identity and parent-directory race guards: exact sentences (`zstd: <name> changed while opening -- ignored`), inode/size re-checks, and the `LD_PRELOAD` interposer in `tests/cli-tests/common/*.c` | ZSTD-4.18 |
 | `decompression/{golden,pass-through,skippable-overlap}` (3) | `-l`/`-d` over skippable frames and overlaps, pass-through edge cases | ZSTD-4.19 |
-| `determinism/{basic,multithread}` (2) | md5 of the stream at every level 1..19 and with `--long=18`; `--long` is refused, so the long cases cannot match | ZSTD-4.17 |
+| `determinism/{basic,multithread}` (2) | md5 of the stream at every level 1..19 and with `--long=18`; the level part already matches - `--long` is what is missing | ZSTD-4.20, 4.21 |
 | `dict-builder/*` (3) | `--train` through `dict_builder` | ZSTD-4.14 |
 | `progress/*` (2) | the progress meter | ZSTD-4.15 |
 | `basic/{list-short-skippable,bench-decompress-multiple}` (2) | `-l` over skippable/truncated headers; `-b` over several files | ZSTD-4.13, ZSTD-4.16 |

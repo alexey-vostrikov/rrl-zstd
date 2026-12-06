@@ -902,6 +902,7 @@ impl RowFinder {
         &mut self,
         data: &[u8],
         pos: usize,
+        end: usize,
         nb_attempts: u32,
         skipping: bool,
     ) -> Option<(usize, usize)> {
@@ -945,7 +946,11 @@ impl RowFinder {
             if candidate >= pos {
                 continue;
             }
-            let length = count_forward(data, self.base, pos, candidate, self.base + data.len());
+            // `ZSTD_RowFindBestMatch(ms, ip, iend, ...)`: the end is the caller's, not the buffer's.
+            // Inside an LDM segment that is the sequence's `litLength`, and a match that ran past
+            // it would swallow the literals of the long match that follows - on the 1 MiB text at
+            // level 9 that turned a 43-byte match at 5183 into a 51-byte one.
+            let length = count_forward(data, self.base, pos, candidate, end);
             if length >= self.mls {
                 let offset = pos - candidate;
                 // Strictly longer, as the reference tests it (`if (currentMl > ml)` in
@@ -3630,6 +3635,9 @@ impl MatchGenerator {
     /// and the current position on the way out - so this is the whole insertion path for the
     /// levels that use it, and `store_match` must not also register suffixes for them.
     fn row_candidate_at(&mut self, pos: usize) -> Option<(usize, usize)> {
+        // Read before the destructuring borrow: `block_end()` is `&self`, and the fields below are
+        // taken mutably.
+        let segment_end = self.block_end();
         let Self {
             row,
             row_buf: buf,
@@ -3650,7 +3658,9 @@ impl MatchGenerator {
         // the first window's worth of a large input stayed exact and everything after it silently
         // searched the wrong places - 8.6 MB at level 9 came out at 621 954 bytes against 488 591.
         let absolute = finder.base + (buf_len - block_len) + pos;
-        let found = finder.search(buf, absolute, 1u32 << *search_log, *lazy_skipping);
+        // The segment's end in the same absolute frame: `block_end()` is the reference's `iend`.
+        let end = finder.base + (buf_len - block_len) + segment_end;
+        let found = finder.search(buf, absolute, end, 1u32 << *search_log, *lazy_skipping);
         counters::trace(*suffix_idx, || alloc::format!("row {:?}", found));
         let _ = min_match;
         found
@@ -7331,7 +7341,9 @@ mod salted_hash_values {
         let mut found = None;
         let mut pos = 0;
         while pos + 8 <= data.len() {
-            if let Some(found_match) = finder.search(&data, pos, 1 << 4, false) {
+            // The test's buffer is the whole range: no LDM segment here.
+            let end = finder.base + data.len();
+            if let Some(found_match) = finder.search(&data, pos, end, 1 << 4, false) {
                 found = Some((pos, found_match));
                 break;
             }

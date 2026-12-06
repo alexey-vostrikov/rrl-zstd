@@ -30,6 +30,8 @@ use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+#[cfg(feature = "zlib")]
+use crate::args::OutputFormat;
 use ruzstd::decoding::errors::FrameDecoderError;
 use ruzstd::decoding::FrameDecoder;
 use ruzstd::decoding::StreamingDecoder;
@@ -254,6 +256,43 @@ fn compress(
         if same_file(input, path) {
             return Err("the output would be the input; refusing to truncate the source".into());
         }
+    }
+
+    #[cfg(feature = "zlib")]
+    if options.format == OutputFormat::Gzip {
+        // `FIO_compressGzFrame` clamps only the top: anything above `Z_BEST_COMPRESSION` becomes
+        // 9. The bottom is not clamped, and `deflateInit2` rejects both negative levels and (in
+        // this crate) level 0's stored-copy path, so both are named rather than approximated.
+        if numeric < 1 {
+            return Err(format!(
+                "--format=gzip refused: level {numeric} has no zlib equivalent here: deflate \\
+                 levels run 1 to 9, and level 0 - a stored copy - is not implemented"
+            ));
+        }
+        let level = numeric.min(9) as u8;
+        let mut raw = Vec::new();
+        let mut reader = reader;
+        reader
+            .read_to_end(&mut raw)
+            .map_err(|error| format!("cannot read the input: {error}"))?;
+        let payload = ruzstd::encoding::deflate::Deflater::new(i32::from(level))
+            .map_err(|error| error.to_string())?
+            .compress(&raw);
+        let frame = ruzstd::encoding::gzip::wrap(level, &payload, &raw);
+        let mut out: Box<dyn Write> = match &sink {
+            Some(path) => {
+                Box::new(BufWriter::new(File::create(path).map_err(|error| {
+                    format!("cannot create {}: {error}", path.display())
+                })?))
+            }
+            None => {
+                refuse_console(options, true)?;
+                Box::new(BufWriter::new(io::stdout()))
+            }
+        };
+        out.write_all(&frame)
+            .map_err(|error| format!("cannot write the output: {error}"))?;
+        return Ok(());
     }
     let target: Box<dyn Write> = match &sink {
         Some(path) => {

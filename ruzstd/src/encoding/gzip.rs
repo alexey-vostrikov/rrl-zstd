@@ -13,6 +13,19 @@
 //! `3` (`OS_CODE` for a Unix build). The trailer is the payload's CRC32 followed by its length,
 //! both little endian, both taken modulo 2^32.
 
+/// A whole gzip member around a deflate payload, the way `FIO_compressGzFrame` writes one.
+///
+/// `level` is the deflate level (1..=9); the header's `XFL`, the CRC and the size all follow from
+/// it and from the payload, so nothing here is a choice.
+#[must_use]
+pub fn wrap(level: u8, payload: &[u8], input: &[u8]) -> alloc::vec::Vec<u8> {
+    let mut out = alloc::vec::Vec::with_capacity(payload.len() + 18);
+    out.extend_from_slice(&header(level));
+    out.extend_from_slice(payload);
+    out.extend_from_slice(&trailer(crc32(input), input.len() as u32));
+    out
+}
+
 /// The ten byte gzip header zlib writes when `deflateInit2` is given `15 + 16`.
 ///
 /// `level` is the deflate level, which picks `XFL`; `os` is zlib's `OS_CODE`.

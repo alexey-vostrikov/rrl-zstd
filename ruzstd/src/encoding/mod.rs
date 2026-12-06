@@ -3,6 +3,10 @@
 pub(crate) mod block_header;
 pub(crate) mod blocks;
 pub(crate) mod frame_header;
+/// The gzip container the reference writes for `--format=gzip`, and the checksum it carries.
+/// Behind `zlib` because it is only reachable through that format.
+#[cfg(feature = "zlib")]
+pub mod gzip;
 pub(crate) mod ldm;
 #[cfg(feature = "instrumentation")]
 pub use ldm::print_block_sequences;

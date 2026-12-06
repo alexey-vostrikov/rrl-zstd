@@ -423,15 +423,26 @@ fn keys_that_would_change_the_frame_are_refused_by_name() {
 /// `-T#` is accepted and changes nothing observable; the note has to say so, because a user who
 /// asked for four threads deserves to hear that one was used.
 #[test]
-fn thread_and_memory_keys_are_accepted_with_a_note() {
+fn a_thread_count_is_noted_and_a_memory_limit_is_enforced() {
     let scratch = Scratch::new("notes");
     scratch.input("tmp", 4096);
 
-    let output = run(&scratch, &["-T4", "-M100", "-f", "-o", "out.zst", "tmp"]);
+    let output = run(&scratch, &["-T4", "-M1M", "-f", "-o", "out.zst", "tmp"]);
     assert_eq!(0, code(&output), "{}", stderr(&output));
     let text = stderr(&output);
-    assert!(text.contains("-T accepted"), "{}", text);
-    assert!(text.contains("-M accepted"), "{}", text);
+    // The thread count changes nothing here, and says so; `-M` is a real ceiling now, so it
+    // must not be described as accepted-with-no-effect.
+    assert!(text.contains("-T accepted"), "{text}", text = text);
+    assert!(!text.contains("-M accepted"), "{text}", text = text);
+
+    // A frame whose window exceeds the ceiling is refused with the reference's sentence.
+    let decoded = run(&scratch, &["-d", "-c", "-M1", "out.zst"]);
+    assert_eq!(1, code(&decoded));
+    assert!(
+        stderr(&decoded).contains("Window size larger than maximum"),
+        "{}",
+        stderr(&decoded)
+    );
 }
 
 /// The reference reads `ZSTD_CLEVEL` and lets the command line override it (lines 178-190).

@@ -30,6 +30,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use ruzstd::decoding::errors::FrameDecoderError;
 use ruzstd::decoding::FrameDecoder;
 use ruzstd::decoding::StreamingDecoder;
 use ruzstd::encoding::{CompressionLevel, FrameCompressor};
@@ -127,8 +128,49 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
+    // `--exclude-compressed`: an input that is already a frame is skipped rather than compressed
+    // again, which is what keeps `x.zst` from becoming `x.zst.zst`.
+    let mut jobs = inputs(&options);
+    if options.exclude_compressed && options.mode == Mode::Compress {
+        jobs.retain(|path| !has_frame_suffix(path));
+    }
+
+    // `--output-dir-flat` drops the input's directories, so two inputs can want the same output.
+    // The reference refuses every file in that case - writing the first and failing on the second
+    // would leave a half-done run - and points at `--output-dir-mirror`.
+    if options.output_dir.is_some() {
+        let mut seen: Vec<(std::ffi::OsString, &Path)> = Vec::new();
+        let mut collisions: Vec<std::ffi::OsString> = Vec::new();
+        for input in &jobs {
+            let name = match output_name(input, options.mode) {
+                Some(name) => name,
+                None => continue,
+            };
+            if seen.iter().any(|(other, _)| *other == name) {
+                if !collisions.contains(&name) {
+                    collisions.push(name);
+                }
+            } else {
+                seen.push((name, input));
+            }
+        }
+        if !collisions.is_empty() {
+            for name in collisions {
+                eprintln!(
+                    "zstd: {}: multiple input files map to the same output file name",
+                    name.to_string_lossy()
+                );
+            }
+            eprintln!(
+                "zstd: no files were processed; --output-dir-mirror can preserve the input \
+                 directory structure"
+            );
+            return ExitCode::from(1);
+        }
+    }
+
     let mut failed = false;
-    for input in inputs(&options) {
+    for input in jobs {
         if let Err(error) = run_one(&options, &input) {
             if options.quiet < 2 {
                 eprintln!("zstd: {}: {error}", input.display());
@@ -141,6 +183,25 @@ fn main() -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// Whether `path` already ends in a zstd suffix - what `--exclude-compressed` looks at.
+fn has_frame_suffix(path: &Path) -> bool {
+    path.extension()
+        .map(|extension| extension == "zst" || extension == "zstd" || extension == "tzst")
+        .unwrap_or(false)
+}
+
+/// The name a collision is reported under: the output's file name without the frame suffix.
+///
+/// `d1/x` and `d2/x` collide as `x`; `dt1/a.tar.zst` and `dt2/a.tzst` collide as `a.tar`.
+fn output_name(input: &Path, mode: Mode) -> Option<std::ffi::OsString> {
+    let name = input.file_name()?;
+    if mode == Mode::Decompress {
+        let stripped = strip_suffix(Path::new(name))?;
+        return stripped.file_name().map(|name| name.to_os_string());
+    }
+    Some(name.to_os_string())
 }
 
 /// The input list, with standard input standing in when nothing was named.
@@ -268,6 +329,11 @@ fn decompress(
 
     let mut reader = BufReader::new(reader);
     let mut decoder = FrameDecoder::new();
+    // `FIO_setMemLimit` -> `ZSTD_DCtx_setMaxWindowSize`: the ceiling is on the frame's window, and
+    // the reference reports it as `Window size larger than maximum : <requested> > <max>`.
+    if let Some(limit) = options.memory_limit {
+        decoder.set_max_window_size(u64::from(limit));
+    }
     let mut frames = 0usize;
     let mut written = 0u64;
     loop {
@@ -280,9 +346,31 @@ fn decompress(
         {
             break;
         }
+        // `FIO_passThrough`: the reference copies an input that is not a frame unchanged when
+        // pass-through is on, which is how `zstdcat not-compressed` prints the file. The decision
+        // comes before the decoder touches the input: a decoder consumes the bytes it tried to read
+        // as a magic, and a pass-through after that would lose them.
+        if frames == 0
+            && !test_only
+            && options.passes_through()
+            && !starts_with_a_frame(&mut reader)?
         {
-            let mut stream = StreamingDecoder::new_with_decoder(&mut reader, &mut decoder)
-                .map_err(|error| format!("not a zstd frame: {error}"))?;
+            written += io::copy(&mut reader, &mut target)
+                .map_err(|error| format!("cannot copy: {error}"))?;
+            break;
+        }
+        {
+            let stream = StreamingDecoder::new_with_decoder(&mut reader, &mut decoder);
+            let mut stream = match stream {
+                Ok(stream) => stream,
+                Err(FrameDecoderError::WindowSizeTooBig { requested, max }) => {
+                    return Err(format!(
+                        "{} : Window size larger than maximum : {requested} > {max} ",
+                        input.display()
+                    ));
+                }
+                Err(error) => return Err(format!("not a zstd frame: {error}")),
+            };
             written += io::copy(&mut stream, &mut target)
                 .map_err(|error| format!("cannot write: {error}"))?;
         }
@@ -317,6 +405,24 @@ fn decompress(
         finish_source(options, input);
     }
     Ok(())
+}
+
+/// The frame magics a decoder accepts: zstd itself, or a skippable frame, which the reference also
+/// passes through instead of refusing.
+///
+/// `fill_buf` is a peek - it does not consume - so the decision leaves the input intact for either
+/// the decoder or the copy.
+fn starts_with_a_frame(reader: &mut impl BufRead) -> Result<bool, String> {
+    let head = reader
+        .fill_buf()
+        .map_err(|error| format!("cannot read: {error}"))?;
+    if head.len() < 4 {
+        return Ok(false);
+    }
+    let magic = [head[0], head[1], head[2], head[3]];
+    let zstd = magic == [0x28, 0xb5, 0x2f, 0xfd];
+    let skippable = magic[1..] == [0x2a, 0x4d, 0x18] && (0x50..=0x5f).contains(&magic[0]);
+    Ok(zstd || skippable)
 }
 
 /// `-l`: what the frame header says, without decoding the blocks.
@@ -374,7 +480,7 @@ fn destination(
     if input == Path::new("-") {
         return Ok(None);
     }
-    let path = if compressing {
+    let named = if compressing {
         append_suffix(input, ".zst")
     } else {
         match strip_suffix(input) {
@@ -386,6 +492,15 @@ fn destination(
                 ))
             }
         }
+    };
+    // `--output-dir-flat`: the reference keeps only the file name, dropping the input's own
+    // directories, so `d1/x` and `d2/x` both want `out/x.zst` - a collision the caller refuses.
+    let path = match &options.output_dir {
+        Some(dir) => match named.file_name() {
+            Some(name) => dir.join(name),
+            None => named,
+        },
+        None => named,
     };
     overwrite_check(options, &path).map(Some)
 }
@@ -446,6 +561,11 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 fn strip_suffix(path: &Path) -> Option<PathBuf> {
     let text = path.as_os_str().to_str()?;
+    // `.tzst` is the reference's shorthand for `tar.zst`, and it restores `tar` rather than
+    // dropping the suffix: `a.tzst` becomes `a.tar`, which is what `cli-tests` expects.
+    if let Some(stem) = text.strip_suffix(".tzst") {
+        return Some(PathBuf::from(format!("{stem}.tar")));
+    }
     SUFFIXES
         .iter()
         .find_map(|suffix| text.strip_suffix(suffix).map(PathBuf::from))

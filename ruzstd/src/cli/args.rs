@@ -80,7 +80,7 @@ impl ParseError {
     pub fn message(&self) -> String {
         match self {
             ParseError::Incorrect(argument) => format!("Incorrect parameter: {argument} "),
-            ParseError::Fatal(message) => format!("error: {message} "),
+            ParseError::Fatal(message) => format!("error: {message}"),
         }
     }
 }
@@ -252,11 +252,7 @@ pub const SUPPORT: &[Support] = &[
     // Decompression
     ok("-l"),
     ok("--test"),
-    no(
-        "-M",
-        Effect::None,
-        "the memory limit is not enforced; a frame needing more already fails on allocation",
-    ),
+    ok("-M"),
     no(
         "--sparse",
         Effect::None,
@@ -329,8 +325,19 @@ pub struct Options {
     pub force: bool,
     /// `--rm`.
     pub remove_source: bool,
+    /// `--[no-]pass-through`. `None` means "not given", and then the reference's default applies:
+    /// pass-through is on when writing to standard output with `-f`, which is what makes
+    /// `zstdcat file-without-a-frame` print the file unchanged.
+    pub pass_through: Option<bool>,
     /// `-q` count.
     pub quiet: u8,
+    /// `--output-dir-flat`: every output goes into this directory, without the input's own path.
+    pub output_dir: Option<PathBuf>,
+    /// `--exclude-compressed`: skip an input that is already a zstd file.
+    pub exclude_compressed: bool,
+    /// `-M`, `--memory`, `--memlimit*`: the memory ceiling, in bytes, resolved from a 32-bit
+    /// number with the reference's suffixes (`K`, `KB`, `KiB`, `M`, `MB`, `MiB`, `G`, `GB`, `GiB`).
+    pub memory_limit: Option<u32>,
     /// `-v` count.
     pub verbose: u8,
     /// `-r`.
@@ -356,7 +363,11 @@ impl Default for Options {
             output: None,
             force: false,
             remove_source: false,
+            pass_through: None,
             quiet: 0,
+            output_dir: None,
+            exclude_compressed: false,
+            memory_limit: None,
             verbose: 0,
             recursive: false,
             files: Vec::new(),
@@ -399,6 +410,9 @@ pub fn apply_name_presets(options: &mut Options, program: &std::ffi::OsStr) {
             options.mode = Mode::Decompress;
             options.to_stdout = true;
             options.force = true;
+            // `zstdcat` also enables pass-through, so a file that is not a frame is copied
+            // unchanged instead of being refused.
+            options.pass_through = Some(true);
             // The reference sets its display level to 1 here, which is one `-q`.
             options.quiet = options.quiet.max(1);
         }
@@ -459,6 +473,15 @@ pub fn parse_named<I: IntoIterator<Item = std::ffi::OsString>>(
 /// reject a number that does not fit (`-5000000000`: `numeric value overflows 32-bit unsigned
 /// int`), and `--fast=200000` is accepted and clamped to 999. Reproducing the corrections keeps a
 /// script that asks for `-99` working; inventing refusals would not.
+impl Options {
+    /// `passThrough = prefs->overwrite && !strcmp(dstFileName, stdoutmark)` when the flag was not
+    /// given: the reference passes a non-frame through only when it would have written to standard
+    /// output and is allowed to overwrite.
+    pub fn passes_through(&self) -> bool {
+        self.pass_through.unwrap_or(self.force && self.to_stdout)
+    }
+}
+
 pub fn resolve(options: &mut Options) {
     // The ceilings are checked from the top of the axis down, and `--ultra` decides which one
     // applies: without it 19 is the maximum even if the number says 22 or 99.
@@ -505,7 +528,7 @@ fn apply_long(
         |rest: &mut Vec<std::ffi::OsString>, _flag: &str| -> Result<String, ParseError> {
             match rest.pop() {
                 Some(next) => Ok(next.to_string_lossy().into_owned()),
-                None => Err(ParseError::Fatal("missing command argument".to_string())),
+                None => Err(ParseError::Fatal("missing command argument ".to_string())),
             }
         };
 
@@ -542,6 +565,51 @@ fn apply_long(
         // so `--adapt=min=1,maxx=2` is an `Incorrect parameter` there rather than a key with no
         // effect. Validating the spelling here keeps that answer; actually adapting the level per
         // block is a separate question, recorded as an unsupported key.
+        // `FIO_setPassThroughFlag`: `--pass-through` copies an input that is not a frame as-is,
+        // `--no-pass-through` refuses it. The default is resolved in `Options::passes_through`.
+        // `--memory` and its two aliases: the number carries the reference's suffixes, so `32LB`
+        // is an incorrect parameter and `4G` overflows a 32-bit unsigned int.
+        // `--output-dir-flat`: the reference refuses an empty name with this exact sentence, and
+        // uses the directory for every input without keeping the input's own path.
+        "output-dir-flat" => {
+            let raw = match &value {
+                Some(raw) => raw.clone(),
+                None => value_or_next(rest, "")?,
+            };
+            if raw.is_empty() {
+                return Err(ParseError::Fatal(
+                    "output dir cannot be empty string (did you mean to pass '.' instead?)"
+                        .to_string(),
+                ));
+            }
+            options.output_dir = Some(PathBuf::from(raw));
+        }
+        // Only the refusal of an empty name is reproduced: mirroring the input tree is a separate
+        // behaviour, and a non-empty value stays recorded as unsupported rather than silently
+        // writing files flat.
+        "output-dir-mirror" => {
+            let raw = match &value {
+                Some(raw) => raw.clone(),
+                None => value_or_next(rest, "")?,
+            };
+            if raw.is_empty() {
+                return Err(ParseError::Fatal(
+                    "output dir cannot be empty string (did you mean to pass '.' instead?)"
+                        .to_string(),
+                ));
+            }
+            record(options, "--output-dir-mirror");
+        }
+        "exclude-compressed" => options.exclude_compressed = true,
+        "memory" | "memlimit" | "memlimit-decompress" => {
+            let raw = match &value {
+                Some(raw) => raw.clone(),
+                None => value_or_next(rest, "")?,
+            };
+            options.memory_limit = Some(read_size(&format!("--{name}"), &raw)?);
+        }
+        "pass-through" => options.pass_through = Some(true),
+        "no-pass-through" => options.pass_through = Some(false),
         "adapt" => {
             if let Some(raw) = &value {
                 check_adapt_parameters(raw)
@@ -551,7 +619,6 @@ fn apply_long(
         }
         "single-thread" => record(options, "--single-thread"),
         "rsyncable" => record(options, "--rsyncable"),
-        "exclude-compressed" => record(options, "--exclude-compressed"),
         "no-dictID" => record(options, "--no-dictID"),
         "compress-literals" => record(options, "--compress-literals"),
         "no-compress-literals" => record(options, "--no-compress-literals"),
@@ -596,9 +663,7 @@ fn apply_long(
             }
             record(options, &format!("--{name}"));
         }
-        "filelist" | "output-dir-flat" | "output-dir-mirror" | "train" | "train-legacy" => {
-            record(options, &format!("--{name}"))
-        }
+        "filelist" | "train" | "train-legacy" => record(options, &format!("--{name}")),
         _other => return Err(ParseError::Incorrect(whole.to_string())),
     }
     Ok(())
@@ -631,7 +696,7 @@ fn apply_short(
             }
             match rest.pop() {
                 Some(next) => Ok(next.to_string_lossy().into_owned()),
-                None => Err(ParseError::Fatal("missing command argument".to_string())),
+                None => Err(ParseError::Fatal("missing command argument ".to_string())),
             }
         };
         match letter {
@@ -668,8 +733,7 @@ fn apply_short(
             }
             'M' => {
                 let limit = take_value(rest)?;
-                read_number("-M", &limit)?;
-                record(options, "-M");
+                options.memory_limit = Some(read_size("-M", &limit)?);
             }
             'b' | 'e' | 'i' => {
                 if chars.peek().is_some() {
@@ -755,12 +819,57 @@ fn check_adapt_parameters(raw: &str) -> Result<(), ()> {
     Ok(())
 }
 
+/// `NEXT_UINT32`'s own message when the suffix is not one of the accepted spellings.
+const SUFFIX_MESSAGE: &str =
+    "only numeric values with optional suffixes K, KB, KiB, M, MB, MiB, G, GB, GiB are allowed ";
+
+/// `readU32FromCharChecked`, suffix rules included: `K`, `KB`, `KiB`, `M`, `MB`, `MiB`, `G`, `GB`,
+/// `GiB`, and nothing else. Uppercase only - the reference does not accept `kb` or `Kb`.
+///
+/// Overflow of the 32-bit accumulator is fatal (`numeric value overflows 32-bit unsigned int`);
+/// a bad suffix is an `Incorrect parameter`. `4G` is the former: 4 << 30 does not fit.
+fn read_size(flag: &str, raw: &str) -> Result<u32, ParseError> {
+    let digits_end = raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
+    let (digits, suffix) = raw.split_at(digits_end);
+    // No digits at all is zero, not an overflow: `readU32FromCharChecked` leaves the accumulator
+    // at zero and lets the suffix check produce the message, so `--memory=hello` is a suffix error.
+    let mut value: u32 = if digits.is_empty() {
+        0
+    } else {
+        digits.parse().map_err(|_| {
+            ParseError::Fatal("numeric value overflows 32-bit unsigned int ".to_string())
+        })?
+    };
+    if !suffix.is_empty() {
+        let (shift, rest) = match suffix.as_bytes()[0] {
+            b'K' => (10, &suffix[1..]),
+            b'M' => (20, &suffix[1..]),
+            b'G' => (30, &suffix[1..]),
+            _ => return Err(ParseError::Fatal(SUFFIX_MESSAGE.to_string())),
+        };
+        // `KiB`, `KB` and the bare letter; `i` may only be followed by `B`, `B` must end it.
+        let rest = rest.strip_prefix('i').unwrap_or(rest);
+        let rest = rest.strip_prefix('B').unwrap_or(rest);
+        if !rest.is_empty() {
+            return Err(ParseError::Fatal(SUFFIX_MESSAGE.to_string()));
+        }
+        if value > (u32::MAX >> shift) {
+            return Err(ParseError::Fatal(
+                "numeric value overflows 32-bit unsigned int ".to_string(),
+            ));
+        }
+        value <<= shift;
+    }
+    let _ = flag;
+    Ok(value)
+}
+
 fn read_number(flag: &str, raw: &str) -> Result<i32, ParseError> {
     // The reference's `readU32FromChar` accepts digits only, and reports an overflow with its own
     // sentence; a suffix like `-19MB` would be a different key there too, so it is not guessed at.
     raw.parse::<i32>().map_err(|error| match error.kind() {
         std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
-            ParseError::Fatal("numeric value overflows 32-bit unsigned int".to_string())
+            ParseError::Fatal("numeric value overflows 32-bit unsigned int ".to_string())
         }
         // The reference reports a malformed number the way it reports any key it does not accept:
         // the whole argument, then the usage block.
@@ -880,12 +989,14 @@ mod tests {
     /// `-T#` and `-M#` do not change the frame, so they are accepted; the run says so on stderr.
     #[test]
     fn keys_without_an_observable_effect_are_accepted() {
-        let options = parsed(&["-T4", "-M100", "--sparse", "f"]);
+        let options = parsed(&["-T4", "-M1G", "--sparse", "f"]);
         assert!(options.refusals().is_empty());
+        // `-M` is enforced now rather than recorded: it resolves to a window ceiling.
+        assert_eq!(Some(1 << 30), options.memory_limit);
         let mut seen: Vec<&str> = options.unsupported.iter().map(|(key, _, _)| *key).collect();
         seen.sort_unstable();
-        // Sorted by byte: `--` sorts before `-M` and `-T` because its second byte is `-`.
-        assert_eq!(vec!["--sparse", "-M", "-T"], seen);
+        // Sorted by byte: `--` sorts before `-T` because its second byte is `-`.
+        assert_eq!(vec!["--sparse", "-T"], seen);
         assert!(options
             .unsupported
             .iter()

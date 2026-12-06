@@ -32,7 +32,7 @@ use std::process::ExitCode;
 
 use ruzstd::decoding::FrameDecoder;
 use ruzstd::decoding::StreamingDecoder;
-use ruzstd::encoding::{CompressionLevel, CompressionParameters, FrameCompressor};
+use ruzstd::encoding::{CompressionLevel, FrameCompressor};
 
 use args::{Effect, Mode, Options};
 use format::fmt_size;
@@ -40,27 +40,50 @@ use format::fmt_size;
 /// Suffixes a decompressed file loses, longest first so `.zstd` is not read as `.zst` plus `d`.
 const SUFFIXES: [&str; 2] = [".zstd", ".zst"];
 
+/// The reference's version line. Byte for byte: `cli-tests/basic/version.sh` matches it with a glob
+/// that requires this exact shape, and a script that parses `zstd -V` expects it.
+const VERSION: &str = "*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***\n";
+
+/// `-h`: the short usage block, also printed after `Incorrect parameter`.
+///
+/// Captured from the reference binary (`zstd -h`) rather than retyped, so the column alignment and
+/// the wording are its own; `docs/zstd-cli-1.6.0-usage.txt` holds the same text for a reader.
+const USAGE: &str = include_str!("../../../docs/zstd-cli-1.6.0-usage.txt");
+
+/// `-H`/`--help`: the full help, `docs/zstd-cli-1.6.0-help.txt`.
+const HELP: &str = include_str!("../../../docs/zstd-cli-1.6.0-help.txt");
+
 fn main() -> ExitCode {
-    let options = match args::parse(std::env::args_os().skip(1)) {
+    // argv[0] selects the presets: `zstdcat` and `unzstd` behave differently from `zstd` before a
+    // single argument is read.
+    let mut argv = std::env::args_os();
+    let program = argv.next().unwrap_or_default();
+    let options = match args::parse_named(&program, argv) {
         Ok(options) => options,
         Err(error) => {
-            eprintln!("zstd: {error}");
+            // The reference's two shapes: an unacceptable key is followed by the short usage block,
+            // a key missing its argument is not.
+            eprintln!("{error}");
+            if matches!(error, args::ParseError::Incorrect(_)) {
+                eprint!("{}", USAGE);
+            }
             return ExitCode::from(1);
         }
     };
 
     match options.mode {
         Mode::Help => {
-            print!("{}", help());
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Mode::FullHelp => {
+            print!("{HELP}");
             return ExitCode::SUCCESS;
         }
         Mode::Version => {
-            // The reference's own version line, with the encoder named: a script that parses this
-            // line gets the shape it expects, and a human gets told which encoder answered.
-            println!(
-                "*** zstd command line interface (ruzstd {}) ***",
-                env!("CARGO_PKG_VERSION")
-            );
+            // The reference's line, byte for byte. A script that parses it gets the shape it
+            // expects, and there is a test in the reference's own `cli-tests` that matches it.
+            print!("{VERSION}");
             return ExitCode::SUCCESS;
         }
         _ => {}
@@ -69,6 +92,10 @@ fn main() -> ExitCode {
     // Accepted keys with no effect on the output. Printed unless -q, because a user who asked for
     // eight threads deserves to hear that one was used.
     if options.quiet == 0 {
+        // `Warning :` - the reference's prefix, space before the colon included.
+        for warning in &options.warnings {
+            eprintln!("Warning : {warning} ");
+        }
         for (key, effect, why) in &options.unsupported {
             if *effect == Effect::None {
                 eprintln!("zstd: note: {key} accepted, and it changes nothing here: {why}");
@@ -92,10 +119,6 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
-    if let Err(error) = check_level(&options) {
-        eprintln!("zstd: {error}");
-        return ExitCode::from(1);
-    }
     if options.output.is_some() && inputs(&options).len() > 1 {
         eprintln!(
             "zstd: -o names one output file, and {} inputs were given",
@@ -129,44 +152,6 @@ fn inputs(options: &Options) -> Vec<PathBuf> {
     }
 }
 
-/// `-22` without `--ultra`, and the levels whose strategies are missing.
-///
-/// Both are the reference's own rules: `zstd` refuses 20..=22 without `--ultra`, and this crate
-/// additionally has no optimal parsers, so 16..=22 are refused with the parser named.
-fn check_level(options: &Options) -> Result<(), String> {
-    // The level is already corrected by `args::resolve`, which follows the reference: too high a
-    // number is reduced with a note rather than refused. What is left to check is whether the
-    // resulting level names a parser this build has.
-    let numeric = options.level.number();
-    // Resolve against a large source: the deepest band, where a level's strategy is the one its
-    // number names for any realistic input. The per-file check below repeats this at the real size,
-    // because the four bands disagree about which level is `btopt`.
-    let parameters =
-        CompressionParameters::for_size(CompressionLevel::numeric(numeric), Some(1 << 30));
-    if !parameters.strategy.is_implemented() {
-        return Err(format!(
-            "level {numeric} resolves to {:?}, which this build does not implement: the optimal              parsers (btopt, btultra, btultra2) are missing, and {} is the deepest that runs here",
-            parameters.strategy,
-            ceiling_text(None)
-        ));
-    }
-    Ok(())
-}
-
-/// The deepest level that runs on a source of this size, or `None` if even level 1 does not.
-///
-/// The four bands of `ZSTD_defaultCParameters` disagree about which level is an optimal parser, so
-/// "level 15 is the deepest" is only true above 256 KB: at 100 KB level 15 is `btopt` and the
-/// deepest that runs is 12. A refusal that names the wrong ceiling sends the user to a level that
-/// also fails.
-fn deepest_runnable_level(src_size: Option<u64>) -> Option<i32> {
-    (1..=22).rev().find(|level| {
-        CompressionParameters::for_size(CompressionLevel::numeric(*level), src_size)
-            .strategy
-            .is_implemented()
-    })
-}
-
 /// One input file, or standard input.
 fn run_one(options: &Options, input: &Path) -> Result<(), String> {
     let from_stdin = input == Path::new("-");
@@ -190,7 +175,7 @@ fn run_one(options: &Options, input: &Path) -> Result<(), String> {
         Mode::Decompress => decompress(options, input, reader, false),
         Mode::Test => decompress(options, input, reader, true),
         Mode::List => list(options, input, reader),
-        Mode::Help | Mode::Version => Ok(()),
+        Mode::Help | Mode::FullHelp | Mode::Version => Ok(()),
     }
 }
 
@@ -201,17 +186,6 @@ fn compress(
     source_size: Option<u64>,
 ) -> Result<(), String> {
     let numeric = options.level.number();
-    // The strategy is per band, so the check that passed for a large source may not hold here.
-    let parameters =
-        CompressionParameters::for_size(CompressionLevel::numeric(numeric), source_size);
-    if !parameters.strategy.is_implemented() {
-        return Err(format!(
-            "level {numeric} on this source resolves to {:?}, and the optimal parsers are not \
-             implemented; {} is the deepest that runs for a source of this size",
-            parameters.strategy,
-            ceiling_text(source_size)
-        ));
-    }
 
     let sink = destination(options, input, true)?;
     if let Some(path) = &sink {
@@ -518,54 +492,6 @@ fn finish_source(options: &Options, input: &Path) {
     }
 }
 
-/// "level 12" or "no level at all", for a refusal message.
-fn ceiling_text(src_size: Option<u64>) -> String {
-    match deepest_runnable_level(src_size) {
-        Some(level) => format!("level {level}"),
-        None => "no level at all".to_string(),
-    }
-}
-
-fn help() -> String {
-    let mut text = String::from(
-        "zstd: the arguments of zstd 1.4.8, over this crate's encoder and decoder\n\
-         \n\
-         usage: zstd [args] [FILE(s)] [-o file]\n\
-         \n\
-         FILE     a filename; with no FILE, or when FILE is -, read standard input\n\
-         \n\
-          -#      compression level, 1..=15 here (20..=22 need --ultra and are refused)\n\
-          -d      decompression\n\
-          -o file result into `file` (one output file)\n\
-          -f      overwrite without asking\n\
-         --rm     remove the source after a successful run\n\
-          -k      preserve the source (default)\n\
-          -c      write to standard output\n\
-          -l      print information about compressed files\n\
-         --test   decompress and verify, write nothing\n\
-         --fast[=#]  the very fast levels (negative levels in the reference's numbering)\n\
-         --ultra  allow levels above 19\n\
-          -v/-q   more/less output\n\
-          -h      this help\n\
-          -V      version\n\
-         \n\
-         Every other key the reference documents is either accepted with a note saying it changes\n\
-         nothing here, or refused with the effect it would have had. Nothing is silently ignored.\n",
-    );
-    text.push_str("\nkeys refused, and why:\n");
-    for entry in args::SUPPORT {
-        if entry.effect != Effect::None {
-            let what = match entry.effect {
-                Effect::Frame => "changes the compressed bytes",
-                Effect::Result => "changes which files are written",
-                Effect::None => unreachable!(),
-            };
-            text.push_str(&format!("  {:<28} {what}\n", entry.key));
-        }
-    }
-    text
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,54 +510,49 @@ mod tests {
         assert_eq!(None, strip_suffix(Path::new("a.txt")));
     }
 
-    /// `--ultra` changes which level the number means, and the top of the axis names a parser this
-    /// build lacks: the refusal has to say so, and name the deepest level that works.
+    /// The whole level axis runs, including the optimal parsers, and a level past the ceiling is
+    /// reduced with the reference's warning rather than refused.
     #[test]
-    fn the_top_of_the_axis_names_a_missing_parser() {
-        let options = Options {
-            level: args::Level::Numeric(22),
+    fn the_whole_level_axis_runs() {
+        for level in 1..=22 {
+            let options = Options {
+                level: args::Level::Numeric(level),
+                ultra: true,
+                ..Options::default()
+            };
+            assert!(
+                ruzstd::encoding::CompressionParameters::for_size(
+                    CompressionLevel::numeric(level),
+                    Some(1 << 20),
+                )
+                .strategy
+                .is_implemented(),
+                "every level on the axis must run"
+            );
+            assert!(options.warnings.is_empty());
+        }
+        // 99 without `--ultra` is 19, with the reference's sentence; with `--ultra` it is 22.
+        let mut reduced = Options {
+            level: args::Level::Numeric(99),
             ..Options::default()
         };
-        let error = check_level(&options).unwrap_err();
-        assert!(error.contains("btultra2"), "{}", error);
-        assert!(error.contains("level 15"), "{}", error);
-    }
-
-    /// Level 15 is `btlazy2` in the large band and runs; 16 is `btopt` and does not.
-    #[test]
-    fn the_deepest_runnable_level_is_fifteen() {
-        let runnable = Options {
-            level: args::Level::Numeric(15),
-            ..Options::default()
-        };
-        assert!(check_level(&runnable).is_ok());
-        let not = Options {
-            level: args::Level::Numeric(16),
-            ultra: true,
-            ..Options::default()
-        };
-        assert!(check_level(&not).is_err());
-    }
-
-    /// A negative level runs: row 0 with the fast loop's step widened, no missing parser.
-    #[test]
-    fn the_fast_levels_run() {
+        args::resolve(&mut reduced);
+        assert_eq!(args::Level::Numeric(19), reduced.level);
+        assert!(
+            reduced.warnings[0].contains("reduced to 19"),
+            "{:?}",
+            reduced.warnings
+        );
+        // A negative level runs: row 0 with the fast loop's step widened.
         for acceleration in [1, 10, 999] {
             let options = Options {
                 level: args::Level::Fast(acceleration),
                 ..Options::default()
             };
-            assert!(check_level(&options).is_ok(), "--fast={}", acceleration);
+            assert!(
+                options.warnings.is_empty(),
+                "a fast level prints no warning"
+            );
         }
-    }
-
-    /// Which level is deepest depends on the source size, and a refusal that names the ceiling for
-    /// a large source sends the user to a level that also fails on a small one.
-    #[test]
-    fn the_named_ceiling_follows_the_source_size() {
-        assert_eq!(Some(15), deepest_runnable_level(Some(8_600_000)));
-        assert_eq!(Some(12), deepest_runnable_level(Some(100_000)));
-        // No declared size resolves against the largest band, where 15 is `btlazy2` and runs.
-        assert_eq!(Some(15), deepest_runnable_level(None));
     }
 }

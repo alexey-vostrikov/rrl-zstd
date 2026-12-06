@@ -207,7 +207,7 @@ fn the_output_can_be_stdout_or_a_named_file() {
     let forgotten = run(&scratch, &["tmp", "-fo"]);
     assert_eq!(1, code(&forgotten));
     assert!(
-        stderr(&forgotten).contains("needs an argument"),
+        stderr(&forgotten).contains("missing command argument"),
         "{}",
         stderr(&forgotten)
     );
@@ -445,9 +445,15 @@ fn an_unknown_key_is_an_error_not_a_silent_pass() {
     scratch.input("tmp", 4096);
     let output = run(&scratch, &["--no-such-key", "tmp"]);
     assert_eq!(1, code(&output));
+    // The reference's own wording, and the usage block after it.
     assert!(
-        stderr(&output).contains("unknown option"),
+        stderr(&output).contains("Incorrect parameter: --no-such-key"),
         "{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("Usage: zstd"),
+        "the usage block must follow an incorrect parameter: {}",
         stderr(&output)
     );
 }

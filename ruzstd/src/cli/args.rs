@@ -172,16 +172,7 @@ pub const SUPPORT: &[Support] = &[
     ok("--"),
     // Compression
     ok("--ultra"),
-    no(
-        "--long",
-        Effect::Frame,
-        "--long is not the window alone: it also sets ldmFlag, the reference's long-distance \
-         matcher, and raises the level ceiling as --ultra does. With the window pinned and no LDM \
-         the frame matches the reference only while the input fits the window (verified on 64 KiB, \
-         which is why this is a refusal rather than a wrong frame); above that, LDM finds matches \
-         outside it and the frames diverge - 1 243 243 vs 1 243 525 bytes at level 3 on 8 MB of \
-         text. The window this crate can build also stops at 16 blocks, 2 MiB",
-    ),
+    ok("--long"),
     ok("--fast"),
     no(
         "--adapt",
@@ -317,6 +308,12 @@ pub struct Options {
     pub mode: Mode,
     pub level: Level,
     pub ultra: bool,
+    /// `--long[=N]`: `windowLog` for the long-distance matcher, `None` when the flag is absent.
+    ///
+    /// The reference's `--long` sets three things (`zstdcli.c:1155`): this window, `ldmFlag`, and
+    /// the `--ultra` ceiling. The ceiling is applied where `ultra` is, because the reference raises
+    /// the same flag there; the window and the matcher go to the compressor together.
+    pub long: Option<u32>,
     /// `-c`: write to standard output.
     pub to_stdout: bool,
     /// `-o FILE`.
@@ -362,6 +359,7 @@ impl Default for Options {
             mode: Mode::Compress,
             level: Level::default(),
             ultra: false,
+            long: None,
             to_stdout: false,
             output: None,
             force: false,
@@ -515,6 +513,48 @@ pub fn resolve(options: &mut Options) {
         }
         _ => {}
     }
+
+    // `--long` is accepted only where this build can honour it. Both refusals below are by name and
+    // with the number, because the alternative is a frame that looks like it used the flag.
+    if let Some(window_log) = options.long {
+        const MAX_WINDOW_LOG: u32 = 21;
+        if window_log > MAX_WINDOW_LOG {
+            options.long = None;
+            options.unsupported.push((
+                "--long",
+                Effect::Frame,
+                "--long above 21 needs a bigger window than this matcher builds (16 blocks of \
+                 128 KiB, window log 21); clamping it would advertise a window the search cannot \
+                 fill, which is a different frame from the reference's",
+            ));
+        } else {
+            // Strategies below `btopt` are cut into segments around each long match, which needs
+            // the per-position loop; `fast` and `dfast` run one whole-block pass of their own.
+            // From `btopt` up the reference feeds long matches to the optimal parser as candidates
+            // instead of storing them. Neither path is ported.
+            let strategy = ruzstd::encoding::CompressionParameters::for_size(
+                ruzstd::encoding::CompressionLevel::numeric(options.level.number()),
+                None,
+            )
+            .strategy;
+            let cuttable = matches!(
+                strategy,
+                ruzstd::encoding::parameters::Strategy::Greedy
+                    | ruzstd::encoding::parameters::Strategy::Lazy { .. }
+                    | ruzstd::encoding::parameters::Strategy::BtLazy2
+            );
+            if !cuttable {
+                options.long = None;
+                options.unsupported.push((
+                    "--long",
+                    Effect::Frame,
+                    "long-distance matching is not implemented for this level's search: fast and \
+                     dfast run one whole-block pass that cannot be cut around a long match, and \
+                     the optimal parsers take long matches as candidates instead of storing them",
+                ));
+            }
+        }
+    }
 }
 
 /// A long key: `--name`, `--name=value`, or `--name value` for the ones that take an argument.
@@ -564,7 +604,17 @@ fn apply_long(
         "check" => options.checksum_flag = Some(true),
         "no-check" => options.checksum_flag = Some(false),
         "test" => options.mode = Mode::Test,
-        "long" => record(options, "--long"),
+        // `--long[=#]`: the value is optional and attached, never a separate argument -
+        // `longCommandWArg` matches the whole word, so `--long 18` leaves `18` to be read as the
+        // next argument, which here makes it an input file. `--long` alone means window log 27
+        // (`g_defaultMaxWindowLog`), and the flag also raises the level ceiling as `--ultra does`.
+        "long" => {
+            options.long = Some(match &value {
+                Some(raw) => read_number("--long", raw)? as u32,
+                None => 27,
+            });
+            options.ultra = true;
+        }
         // `parseAdaptParameters` in `zstdcli.c` accepts `min=` and `max=` and refuses anything else,
         // so `--adapt=min=1,maxx=2` is an `Incorrect parameter` there rather than a key with no
         // effect. Validating the spelling here keeps that answer; actually adapting the level per

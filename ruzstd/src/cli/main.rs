@@ -280,6 +280,11 @@ fn compress(
     if let Some(checksum) = options.checksum_flag {
         compressor.set_content_checksum(checksum);
     }
+    // `--long=N`: the window and the long-distance matcher together. The reference applies the
+    // window only when `--zstd` did not already set one, and this CLI has no `--zstd`.
+    if let Some(window_log) = options.long {
+        compressor.set_long_distance_matching(window_log);
+    }
     compressor.set_source(reader);
     let mut target = target;
     compressor.set_drain(&mut target);

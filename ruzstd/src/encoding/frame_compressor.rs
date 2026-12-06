@@ -280,12 +280,44 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
     /// they must agree, or the matcher emits an offset the declared window cannot express - and
     /// derives the LDM parameters from the strategy the way `ZSTD_ldm_adjustParameters` does.
     ///
-    /// The window is quantised to whole 128 KiB blocks here, and the matcher refuses more than
-    /// [`crate::encoding::match_generator::MAX_WINDOW_BLOCKS`] of them, so `N` above 21 does not
-    /// take effect yet.
+    /// Two things are still refused rather than approximated, and both abort: a window above
+    /// [`crate::encoding::match_generator::MAX_WINDOW_BLOCKS`] blocks (window log 21, where `--long`
+    /// alone asks for 27), and a strategy the matcher cannot cut into segments - `fast`, `dfast`
+    /// and the optimal parsers. See the assertions below for why each is a refusal and not a
+    /// fallback.
     pub fn set_long_distance_matching(&mut self, window_log: u32) {
+        // Refused rather than silently weaker, on both counts.
+        //
+        // The window: 16 blocks of 128 KiB is what this matcher can build, i.e. window log 21.
+        // `--long` alone asks for 27, and clamping that would advertise a window the frame header
+        // claims but the search cannot fill - a frame that differs from the reference's while
+        // looking like it honoured the flag.
         let blocks = 1usize << window_log.saturating_sub(17);
-        let blocks = blocks.min(crate::encoding::match_generator::MAX_WINDOW_BLOCKS);
+        assert!(
+            blocks <= crate::encoding::match_generator::MAX_WINDOW_BLOCKS,
+            "--long={window_log} needs a {blocks}-block window, and the matcher builds at most {} \
+             (window log {})",
+            crate::encoding::match_generator::MAX_WINDOW_BLOCKS,
+            17 + crate::encoding::match_generator::MAX_WINDOW_BLOCKS.trailing_zeros(),
+        );
+        // The strategy: `fast` and `dfast` run one whole-block pass and have no per-position loop
+        // for the long matches to cut into segments, and from `btopt` up the reference feeds them
+        // to the optimal parser as candidates instead of storing them. Neither path is implemented.
+        let strategy = self.state.parameters.strategy;
+        assert!(
+            !matches!(
+                strategy,
+                crate::encoding::parameters::Strategy::Fast
+                    | crate::encoding::parameters::Strategy::DFast
+                    | crate::encoding::parameters::Strategy::BtOpt
+                    | crate::encoding::parameters::Strategy::BtUltra
+                    | crate::encoding::parameters::Strategy::BtUltra2
+                    | crate::encoding::parameters::Strategy::None
+            ),
+            "long-distance matching is not implemented for the {strategy:?} strategy",
+            strategy = strategy,
+        );
+
         self.state.parameters.window_blocks = blocks;
         self.state.parameters.window_log = 17 + blocks.trailing_zeros();
         self.state.matcher.set_window_blocks(blocks);

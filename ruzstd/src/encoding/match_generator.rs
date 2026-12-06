@@ -76,15 +76,17 @@ const MATCH_ACCEPT_LEN: usize = 4;
 /// The largest window the built-in matcher will build: sixteen blocks, i.e. a 2 MiB
 /// window (`windowLog = 21`).
 ///
-/// This is not a preference but the widest column the parameter table asks for:
-/// `ZSTD_defaultCParameters` caps every level from 3 up at `windowLog` 21, and
-/// `CompressionParameters::for_size` returns sixteen blocks for a large source since that cap
-/// was adopted. The guard used to say eight, which no longer matched the table, and the
-/// mismatch was invisible in release builds because `set_window_blocks` only checks it with
-/// `debug_assert!`; a debug build compressed anything over 1 MiB and panicked with "window
-/// blocks out of range". The window the header advertises is what the decoder allocates, so
-/// the constant and the table have to agree.
-pub const MAX_WINDOW_BLOCKS: usize = 16;
+/// The widest window this matcher can build: 1024 blocks of 128 KiB, i.e. `windowLog` 27.
+///
+/// This is the reference's own ceiling - `ZSTD_WINDOWLOG_MAX_64` is 31, and `--long` without a
+/// value asks for 27 - so the table cannot name a window this refuses by size. It is not a tuning
+/// value: `set_window_blocks` only allocates what a source needs (`for_size` caps the count at the
+/// row's `windowLog`), so a small input never pays for this.
+///
+/// The guard itself is checked with `debug_assert!`, so it costs nothing in release; two earlier
+/// values of it (8, then 16) were each "the widest the table asks for" and each turned out to be
+/// wrong for a larger source, and the mismatch only showed as a panic on inputs above the window.
+pub const MAX_WINDOW_BLOCKS: usize = 1024;
 
 /// The window the built-in matcher uses unless told otherwise: two blocks (256 KiB,
 /// `windowLog = 18`). One block cannot reach into the previous block at all, which on

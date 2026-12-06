@@ -522,8 +522,18 @@ impl LdmState {
                     continue;
                 }
                 let mut best: Option<(usize, usize, LdmEntry)> = None;
+                // `cur->offset <= lowestIndex` in the reference: an entry further back than the
+                // window cannot be used, however good the match. Without this an LDM match may
+                // point past the window the frame declares - `ZSTD_window_enforceMaxDist` sets the
+                // bound from `maxDist = 1 << windowLog` at the *end* of the chunk, which is why it
+                // is computed from `block_end` and not from the position being searched.
+                let max_dist = 1usize << self.params.window_log;
+                let lowest_index = base + block_end.saturating_sub(max_dist);
                 for &entry in self.bucket(hash) {
-                    if entry.checksum != checksum || entry.offset == 0 {
+                    if entry.checksum != checksum
+                        || entry.offset == 0
+                        || entry.offset as usize <= lowest_index
+                    {
                         continue;
                     }
                     let match_pos = entry.offset as usize - base;

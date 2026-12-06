@@ -168,19 +168,19 @@ pub const SUPPORT: &[Support] = &[
         "not implemented; the output path is <input>.zst next to the input",
     ),
     ok("--check"),
-    no(
-        "--no-check",
-        Effect::Frame,
-        "the XXH64 checksum is part of the frame this build writes (the `hash` feature); dropping \
-         it would be a different frame",
-    ),
+    ok("--no-check"),
     ok("--"),
     // Compression
     ok("--ultra"),
     no(
         "--long",
         Effect::Frame,
-        "long-distance matching changes the window and the parameters, and is not implemented",
+        "--long is not the window alone: it also sets ldmFlag, the reference's long-distance \
+         matcher, and raises the level ceiling as --ultra does. With the window pinned and no LDM \
+         the frame matches the reference only while the input fits the window (verified on 64 KiB, \
+         which is why this is a refusal rather than a wrong frame); above that, LDM finds matches \
+         outside it and the frames diverge - 1 243 243 vs 1 243 525 bytes at level 3 on 8 MB of \
+         text. The window this crate can build also stops at 16 blocks, 2 MiB",
     ),
     ok("--fast"),
     no(
@@ -325,7 +325,10 @@ pub struct Options {
     pub force: bool,
     /// `--rm`.
     pub remove_source: bool,
-    /// `--[no-]pass-through`. `None` means "not given", and then the reference's default applies:
+    /// `--[no-]check` and `-C`: whether the frame carries the XXH64 checksum. `None` keeps the
+    /// build's default, which is on when the `hash` feature is compiled in.
+    pub checksum_flag: Option<bool>,
+    /// `--[no-]pass-through`, `None` means "not given", and then the reference's default applies:
     /// pass-through is on when writing to standard output with `-f`, which is what makes
     /// `zstdcat file-without-a-frame` print the file unchanged.
     pub pass_through: Option<bool>,
@@ -363,6 +366,7 @@ impl Default for Options {
             output: None,
             force: false,
             remove_source: false,
+            checksum_flag: None,
             pass_through: None,
             quiet: 0,
             output_dir: None,
@@ -557,8 +561,8 @@ fn apply_long(
         }
         "ultra" => options.ultra = true,
         "rm" => options.remove_source = true,
-        "check" => note(options, "--check", "the frame carries an XXH64 checksum"),
-        "no-check" => record(options, "--no-check"),
+        "check" => options.checksum_flag = Some(true),
+        "no-check" => options.checksum_flag = Some(false),
         "test" => options.mode = Mode::Test,
         "long" => record(options, "--long"),
         // `parseAdaptParameters` in `zstdcli.c` accepts `min=` and `max=` and refuses anything else,
@@ -703,6 +707,8 @@ fn apply_short(
             'd' => options.mode = Mode::Decompress,
             'z' => options.mode = Mode::Compress,
             'c' => options.to_stdout = true,
+            // `-C` is the reference's short spelling of `--check`; `-c` above is stdout.
+            'C' => options.checksum_flag = Some(true),
             'f' => options.force = true,
             'k' => (), // preserve the source: our behaviour already
             'q' => options.quiet = options.quiet.saturating_add(1),
@@ -971,7 +977,6 @@ mod tests {
             (vec!["--adapt", "f"], "--adapt"),
             (vec!["-B1024", "f"], "-B"),
             (vec!["--rsyncable", "f"], "--rsyncable"),
-            (vec!["--no-check", "f"], "--no-check"),
             (vec!["--compress-literals", "f"], "--compress-literals"),
             (
                 vec!["--no-compress-literals", "f"],

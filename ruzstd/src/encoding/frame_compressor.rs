@@ -42,6 +42,10 @@ pub struct FrameCompressor<R: Read, W: Write, M: Matcher> {
     state: CompressState<M>,
     #[cfg(feature = "hash")]
     hasher: XxHash64,
+    /// `ZSTD_c_checksumFlag`. On by default when the `hash` feature is compiled in, which is what
+    /// this build always had; `--no-check` turns it off, and then neither the frame header's flag
+    /// nor the trailing four bytes are written - the frame is the reference's no-checksum frame.
+    content_checksum: bool,
 }
 
 pub(crate) struct FseTables {
@@ -172,6 +176,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             },
             #[cfg(feature = "hash")]
             hasher: XxHash64::with_seed(0),
+            content_checksum: cfg!(feature = "hash"),
         }
     }
 
@@ -258,6 +263,15 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         &self.state.parameters
     }
 
+    /// `ZSTD_c_checksumFlag`: whether the frame ends with the XXH64 checksum.
+    ///
+    /// On when the `hash` feature is compiled in, which is the default here; `--no-check` turns it
+    /// off and the frame is then byte-identical to the reference's no-checksum frame - the header's
+    /// flag byte and the trailing word are the only difference.
+    pub fn set_content_checksum(&mut self, enabled: bool) {
+        self.content_checksum = enabled;
+    }
+
     /// The pledge for the *next* source, when one compressor is reused across sources of different
     /// lengths.
     ///
@@ -292,6 +306,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             compression_level,
             #[cfg(feature = "hash")]
             hasher: XxHash64::with_seed(0),
+            content_checksum: cfg!(feature = "hash"),
         }
     }
 
@@ -368,7 +383,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             // they genuinely do not know the size.
             frame_content_size: self.state.src_size,
             single_segment,
-            content_checksum: cfg!(feature = "hash"),
+            content_checksum: self.content_checksum,
             dictionary_id: None,
             window_size: if single_segment {
                 None
@@ -542,10 +557,10 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             }
         }
 
-        // If the `hash` feature is enabled, then `content_checksum` is set to true in the header
-        // and a 32 bit hash is written at the end of the data.
+        // With the checksum on, the header's flag is set and a 32-bit hash closes the frame;
+        // `--no-check` writes neither.
         #[cfg(feature = "hash")]
-        {
+        if self.content_checksum {
             // Because we only have the data as a reader, we need to read all of it to calculate the checksum
             // Possible TODO: create a wrapper around self.uncompressed data that hashes the data as it's read?
             let content_checksum = self.hasher.finish();
@@ -858,6 +873,43 @@ mod tests {
         let mut decoded = Vec::new();
         zstd::stream::copy_decode(output.as_slice(), &mut decoded).unwrap();
         assert_eq!(mock_data, decoded);
+    }
+
+    /// `--no-check` must produce the frame the reference produces: header flag clear, and no
+    /// trailing four bytes. Compressing the same data twice and diffing the lengths pins both.
+    #[cfg(feature = "hash")]
+    #[test]
+    fn the_checksum_flag_can_be_cleared() {
+        let data = b"the checksum is four bytes at the end of the frame, and a flag in the header";
+        let with = {
+            let mut out = Vec::new();
+            let mut compressor = FrameCompressor::new(super::CompressionLevel::Numeric(
+                crate::encoding::NumericLevel::new(3).unwrap(),
+            ));
+            compressor.set_source(&data[..]);
+            compressor.set_drain(&mut out);
+            compressor.compress();
+            out
+        };
+        let without = {
+            let mut out = Vec::new();
+            let mut compressor = FrameCompressor::new(super::CompressionLevel::Numeric(
+                crate::encoding::NumericLevel::new(3).unwrap(),
+            ));
+            compressor.set_content_checksum(false);
+            compressor.set_source(&data[..]);
+            compressor.set_drain(&mut out);
+            compressor.compress();
+            out
+        };
+        // Four bytes shorter, and the header's descriptor differs in one bit.
+        assert_eq!(with.len(), without.len() + 4);
+        assert_ne!(with[4], without[4]);
+        // The no-checksum frame is still a valid frame for our own decoder.
+        let mut decoder = FrameDecoder::new();
+        let mut decoded = Vec::with_capacity(data.len());
+        decoder.decode_all_to_vec(&without, &mut decoded).unwrap();
+        assert_eq!(&data[..], decoded.as_slice());
     }
 
     #[cfg(feature = "hash")]

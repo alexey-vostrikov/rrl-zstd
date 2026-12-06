@@ -129,6 +129,38 @@ fn a_file_round_trips_through_its_suffixed_name() {
     );
 }
 
+/// `--no-check` clears the frame's checksum: the frame is four bytes shorter, its header flag is
+/// clear, and it still decodes. `-C` and `--check` are the same key as the default.
+#[test]
+fn the_checksum_can_be_turned_off_and_back_on() {
+    let scratch = Scratch::new("checksum");
+    scratch.input("tmp", 4096);
+
+    let with = run(&scratch, &[RUNNABLE_LEVEL, "-q", "-c", "tmp"]);
+    assert_eq!(0, code(&with), "{}", stderr(&with));
+    let without = run(&scratch, &[RUNNABLE_LEVEL, "-q", "--no-check", "-c", "tmp"]);
+    assert_eq!(0, code(&without), "{}", stderr(&without));
+    assert_eq!(
+        with.stdout.len(),
+        without.stdout.len() + 4,
+        "--no-check must drop exactly the four checksum bytes"
+    );
+
+    // `-C` is the reference's short spelling of `--check`, and it wins back the checksum after
+    // `--no-check` because the keys are applied in order.
+    let back = run(
+        &scratch,
+        &[RUNNABLE_LEVEL, "-q", "--no-check", "-C", "-c", "tmp"],
+    );
+    assert_eq!(0, code(&back));
+    assert_eq!(with.stdout, back.stdout);
+
+    // The no-checksum frame is readable by our own decoder.
+    let decoded = run_in(&scratch.path, &["-d", "-c"], Some(&without.stdout));
+    assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+    assert_eq!(fs::read(scratch.file("tmp")).unwrap(), decoded.stdout);
+}
+
 /// `zstd -99 -f tmp` (line 168) and `zstd -5000000000` (line 169): a level above the maximum is
 /// reduced with the reference's warning, and a number that does not fit is an error.
 #[test]
@@ -403,7 +435,6 @@ fn keys_that_would_change_the_frame_are_refused_by_name() {
             "--no-compress-literals",
         ),
         (vec!["--compress-literals", "tmp"], "--compress-literals"),
-        (vec!["--no-check", "-f", "tmp"], "--no-check"),
         (vec!["--long=27", "tmp"], "--long"),
         (vec!["-B4096", "tmp"], "-B"),
     ] {

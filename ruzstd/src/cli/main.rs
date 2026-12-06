@@ -275,6 +275,11 @@ fn compress(
         Some(size) => FrameCompressor::with_source_size(level, size),
         None => FrameCompressor::new(level),
     };
+    // `ZSTD_c_checksumFlag`: the default is the build's, `--no-check` clears it and the frame
+    // becomes the reference's no-checksum frame.
+    if let Some(checksum) = options.checksum_flag {
+        compressor.set_content_checksum(checksum);
+    }
     compressor.set_source(reader);
     let mut target = target;
     compressor.set_drain(&mut target);

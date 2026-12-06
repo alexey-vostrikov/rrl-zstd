@@ -60,10 +60,25 @@ for dir in "$tests"/*/; do
     fi
     total=$((total + ${#scripts[@]}))
 
+    # `run.py` creates `bin/symlinks/zstd` on every start and dies with `FileExistsError` if it is
+    # already there. Per-directory runs leave one behind for the next directory, and a crashed run
+    # prints no `FAIL:` line - so counting only `FAIL:` lines silently turned every directory after
+    # the first into a pass. That is how a broken harness reported 55/55 while the CLI refused
+    # `--format=gzip`. Hence: clear the directory first, and treat a nonzero exit as the whole
+    # directory failing.
+    rm -rf "$tests/bin/symlinks"
     set +e
     (cd "$tests" && python3 run.py --zstd "$zstd_bin" --datagen "$datagen" \
         "${scripts[@]/#/$name/}") >"$work/$name.log" 2>&1
+    rc=$?
     set -e
+    if [ "$rc" -ne 0 ]; then
+        # Either the scripts failed (already listed line by line) or the runner itself broke.
+        if ! grep -qE '^FAIL: ' "$work/$name.log"; then
+            echo "$name/* (runner exited $rc)" >> "$work/fails"
+            sed -n '$p' "$work/$name.log" | sed 's|^|  '\''|;s|$|'\''|' >&2 || true
+        fi
+    fi
 
     # `FAIL: <dir>/<script>` marks a failing script; `.check_stderr` and friends are symptoms of
     # the same failure, so the count is one per script.

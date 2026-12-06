@@ -7,7 +7,7 @@ patching it would defeat the point.
     scripts/cli-parity.sh                 # our release build, the cached 1.6.0 sources
     scripts/cli-parity.sh -z /path/zstd -r /path/1.6.0
 
-Current: **19 of 55 scripts pass**, 36 fail, `file-stat/*` excluded (9 scripts, see below).
+Current: **28 of 55 scripts pass**, 27 fail, `file-stat/*` excluded (9 scripts, see below).
 
 ## Why the script runs one directory at a time
 
@@ -16,6 +16,14 @@ Current: **19 of 55 scripts pass**, 36 fail, `file-stat/*` excluded (9 scripts, 
 there and everything after it is *unrun*, not *failed* — the tally comes out looking better than
 the tree is. Running each directory separately keeps that damage inside the directory that caused
 it. An earlier single-pass count of "48 of 64" was measured this way by accident and was wrong.
+
+The per-directory split has a trap of its own, which the script now closes. `run.py` creates
+`bin/symlinks/zstd` at every start and dies with `FileExistsError` if the link is already there, so
+the second and every later directory exited before running a single script. A crashed run prints no
+`FAIL:` line, and counting `FAIL:` lines alone therefore reported those directories as passing:
+that produced a "55/55" that was pure artefact while the CLI still refused `--format=gzip`. The
+script now clears `bin/symlinks` before each directory and treats a nonzero runner exit as that
+whole directory failing. 28/55 is what the tree actually is.
 
 ## What fails, by class
 
@@ -28,7 +36,9 @@ it. An earlier single-pass count of "48 of 64" was measured this way by accident
 | `dict-builder/*` (3) | `--train` through `dict_builder` | ZSTD-4.14 |
 | `progress/*` (2) | the progress meter | ZSTD-4.15 |
 | `basic/{list-short-skippable,bench-decompress-multiple}` (2) | `-l` over skippable/truncated headers; `-b` over several files | ZSTD-4.13, ZSTD-4.16 |
-| `cltools/{zstdgrep,zstdless}` (2) | the `zstdgrep`/`zstdless` wrappers | ZSTD-4.19 |
+| `cltools/{zstdgrep,zstdless}` (2) | the `zstdgrep`/`zstdless` wrappers, which the suite installs next to the binary | ZSTD-4.19 |
+| `basic/memlimit_alias.sh` (1) | `--memory`'s alias spelling beside a `--long` window | ZSTD-4.24 follow-up |
+| `compression/*` (whole directory) | the runner aborts the directory on a failing `setup_once`; the per-script reasons are listed above | 4.20–4.24 |
 
 ## Excluded: `file-stat/*` (9 scripts)
 

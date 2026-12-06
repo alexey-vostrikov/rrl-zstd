@@ -4,6 +4,8 @@ pub(crate) mod block_header;
 pub(crate) mod blocks;
 pub(crate) mod frame_header;
 pub(crate) mod ldm;
+#[cfg(feature = "instrumentation")]
+pub use ldm::print_block_sequences;
 pub(crate) mod match_generator;
 pub(crate) mod offset_history;
 // Staged port: the price model is complete and pinned against the reference's own numbers, and the

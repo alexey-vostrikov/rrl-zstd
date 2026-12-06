@@ -490,7 +490,6 @@ impl LdmState {
         if block_end.saturating_sub(block_start) < min_match {
             return out;
         }
-        let low_prefix = 0usize;
         let mut hash_state = GearHash::new(&self.params);
         let mut ip = block_start;
         hash_state.reset(&window[ip..ip + min_match]);
@@ -529,6 +528,8 @@ impl LdmState {
                 // is computed from `block_end` and not from the position being searched.
                 let max_dist = 1usize << self.params.window_log;
                 let lowest_index = base + block_end.saturating_sub(max_dist);
+                // The same bound in `window` coordinates, which is what the byte comparisons use.
+                let low_limit = lowest_index.saturating_sub(base);
                 for &entry in self.bucket(hash) {
                     if entry.checksum != checksum
                         || entry.offset == 0
@@ -541,7 +542,7 @@ impl LdmState {
                     if forward < min_match {
                         continue;
                     }
-                    let backward = backwards_length(window, split, anchor, match_pos, low_prefix);
+                    let backward = backwards_length(window, split, anchor, match_pos, low_limit);
                     let total = forward + backward;
                     if best
                         .map(|(best_total, _, _)| total > best_total)
@@ -555,7 +556,12 @@ impl LdmState {
                     continue;
                 };
                 let match_pos = entry.offset as usize - base;
-                let backward = backwards_length(window, split, anchor, match_pos, low_prefix);
+                // The reference bounds the backward match by `lowPrefixPtr = base + dictLimit`, the
+                // window's low limit - not by `anchor`. That is what `ZSTD_window_enforceMaxDist`
+                // sets, and it is what stops a long match from being extended back past the window:
+                // on the 512 KiB case at level 9 the reference stops 177 bytes back while going to
+                // `anchor` would reach 62 321 bytes back, because the bytes happen to repeat.
+                let backward = backwards_length(window, split, anchor, match_pos, low_limit);
                 out.push(RawSeq {
                     lit_length: (split - backward - anchor) as u32,
                     match_length: (forward + backward) as u32,
@@ -609,6 +615,42 @@ fn backwards_length(window: &[u8], a: usize, anchor: usize, b: usize, base: usiz
         len += 1;
     }
     len
+}
+
+/// Print the raw LDM sequences block by block, for diffing against a harness linked with the
+/// reference's `libzstd.a` that calls `ZSTD_ldm_generateSequences` with the same parameters.
+///
+/// Under `instrumentation` for the same reason `seqdump` is: the only way to tell a search that
+/// finds different matches from one that finds the same matches and codes them differently is to
+/// put both streams side by side.
+#[cfg(feature = "instrumentation")]
+pub fn print_block_sequences(data: &[u8], window_log: u32, level: i32, block_size: usize) {
+    let parameters = crate::encoding::parameters::CompressionParameters::for_size(
+        crate::encoding::CompressionLevel::numeric(level),
+        Some(data.len() as u64),
+    );
+    let mut params = LdmParams::new(window_log);
+    params.adjust(parameters.strategy.reference_id());
+    let mut state = LdmState::new(params);
+    let mut pos = 0;
+    while pos < data.len() {
+        let take = block_size.min(data.len() - pos);
+        let seqs = state.generate(data, 0, pos, pos + take);
+        std::println!("BLOCK at {pos} size {take} seqs {}", seqs.len());
+        let mut at = pos;
+        for seq in &seqs {
+            std::println!(
+                "  lit={} ml={} off={}  -> lit_end={} match_end={}",
+                seq.lit_length,
+                seq.match_length,
+                seq.offset,
+                at + seq.lit_length as usize,
+                at + seq.lit_length as usize + seq.match_length as usize,
+            );
+            at += seq.lit_length as usize + seq.match_length as usize;
+        }
+        pos += take;
+    }
 }
 
 #[cfg(test)]

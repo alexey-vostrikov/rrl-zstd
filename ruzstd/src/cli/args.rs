@@ -527,32 +527,6 @@ pub fn resolve(options: &mut Options) {
                  128 KiB, window log 21); clamping it would advertise a window the search cannot \
                  fill, which is a different frame from the reference's",
             ));
-        } else {
-            // Strategies below `btopt` are cut into segments around each long match, which needs
-            // the per-position loop; `fast` and `dfast` run one whole-block pass of their own.
-            // From `btopt` up the reference feeds long matches to the optimal parser as candidates
-            // instead of storing them. Neither path is ported.
-            let strategy = ruzstd::encoding::CompressionParameters::for_size(
-                ruzstd::encoding::CompressionLevel::numeric(options.level.number()),
-                None,
-            )
-            .strategy;
-            let cuttable = matches!(
-                strategy,
-                ruzstd::encoding::parameters::Strategy::Greedy
-                    | ruzstd::encoding::parameters::Strategy::Lazy { .. }
-                    | ruzstd::encoding::parameters::Strategy::BtLazy2
-            );
-            if !cuttable {
-                options.long = None;
-                options.unsupported.push((
-                    "--long",
-                    Effect::Frame,
-                    "long-distance matching is not implemented for this level's search: fast and \
-                     dfast run one whole-block pass that cannot be cut around a long match, and \
-                     the optimal parsers take long matches as candidates instead of storing them",
-                ));
-            }
         }
     }
 }

@@ -4015,6 +4015,20 @@ impl MatchGenerator {
         self.count_match_back_at(pos, offset)
     }
 
+    /// `ZSTD_ldm_limitTableUpdate`: after a long match, let the search structures catch up only
+    /// part of the way.
+    ///
+    /// The reference calls this before compressing each literal segment. Without it the tree is
+    /// walked over the whole body of the long match - tens of thousands of positions - before the
+    /// next segment starts, which is work the reference deliberately skips: it advances its
+    /// insertion cursor to within `1024` of the current position and no further.
+    fn limit_table_update(&mut self, at: usize) {
+        if at > self.insert_idx + 1024 {
+            let gap = at - self.insert_idx - 1024;
+            self.insert_idx = at - gap.min(512);
+        }
+    }
+
     /// Whether `--long` can be honoured for the configured strategy.
     ///
     /// The reference has two LDM paths. Below `btopt` it compresses the literals between two long
@@ -4064,6 +4078,7 @@ impl MatchGenerator {
             //    Its trailing literals are not forwarded: they belong to the long match's sequence,
             //    exactly as `ZSTD_ldm_blockCompress` passes `newLitLength` to `ZSTD_storeSeq`.
             let mut tail_len = 0usize;
+            self.limit_table_update(ip);
             self.segment_end = Some(lit_end);
             self.suffix_idx = ip;
             self.last_idx_in_sequence = ip;
@@ -4101,7 +4116,9 @@ impl MatchGenerator {
         }
 
         // 3. The literals after the last long match, which is the reference's final
-        //    `blockCompressor(ms, seqStore, rep, ip, iend - ip)`.
+        //    `blockCompressor(ms, seqStore, rep, ip, iend - ip)`, preceded by the same limited
+        //    catch-up.
+        self.limit_table_update(ip);
         self.segment_end = Some(block_end);
         self.suffix_idx = ip;
         self.last_idx_in_sequence = ip;

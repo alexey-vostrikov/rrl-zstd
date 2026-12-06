@@ -424,6 +424,171 @@ impl GearHash {
     }
 }
 
+/// One of the reference's `rawSeq`: literals, then a match at `offset`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RawSeq {
+    pub(crate) lit_length: u32,
+    pub(crate) match_length: u32,
+    pub(crate) offset: u32,
+}
+
+/// `ldmEntry_t`: where a `minMatchLength`-byte string starts, plus the top half of its XXH64.
+#[derive(Copy, Clone, Default, Debug)]
+struct LdmEntry {
+    offset: u32,
+    checksum: u32,
+}
+
+/// The state `ZSTD_ldm_generateSequences` keeps across blocks: the bucket table, the per-bucket
+/// insertion offsets, and the scratch arrays for one pass of the rolling hash.
+pub(crate) struct LdmState {
+    pub(crate) params: LdmParams,
+    table: alloc::vec::Vec<LdmEntry>,
+    bucket_offsets: alloc::vec::Vec<u8>,
+    splits: [usize; LDM_BATCH_SIZE],
+}
+
+impl LdmState {
+    pub(crate) fn new(params: LdmParams) -> Self {
+        let h_bits = params.hash_log - params.bucket_size_log;
+        Self {
+            table: alloc::vec![LdmEntry::default(); 1usize << params.hash_log],
+            bucket_offsets: alloc::vec![0u8; 1usize << h_bits],
+            splits: [0; LDM_BATCH_SIZE],
+            params,
+        }
+    }
+
+    /// `ZSTD_ldm_insertEntry`: store at the bucket's next slot and advance its cursor.
+    fn insert(&mut self, hash: usize, entry: LdmEntry) {
+        let bucket_log = self.params.bucket_size_log;
+        let slot = self.bucket_offsets[hash] as usize;
+        self.table[(hash << bucket_log) + slot] = entry;
+        self.bucket_offsets[hash] = ((slot + 1) & ((1usize << bucket_log) - 1)) as u8;
+    }
+
+    fn bucket(&self, hash: usize) -> &[LdmEntry] {
+        let start = hash << self.params.bucket_size_log;
+        &self.table[start..start + (1usize << self.params.bucket_size_log)]
+    }
+
+    /// `ZSTD_ldm_generateSequences` for one block, without a dictionary.
+    ///
+    /// `window` is the whole matched region so far and `block_start` is where this block begins, so
+    /// offsets are distances inside `window` - the same frame of reference the reference uses with
+    /// `window.base`. Entries from earlier blocks stay in the table, which is what makes the match
+    /// reach further back than the level's window.
+    pub(crate) fn generate(&mut self, window: &[u8], block_start: usize) -> alloc::vec::Vec<RawSeq> {
+        let mut out = alloc::vec::Vec::new();
+        let min_match = self.params.min_match_length as usize;
+        if window.len() - block_start < min_match {
+            return out;
+        }
+        let low_prefix = 0usize;
+        let mut hash_state = GearHash::new(&self.params);
+        let mut ip = block_start;
+        hash_state.reset(&window[ip..ip + min_match]);
+        ip += min_match;
+        let ilimit = window.len().saturating_sub(HASH_READ_SIZE);
+        let mut anchor = block_start;
+
+        while ip < ilimit {
+            let (hashed, num_splits) = hash_state.feed(&window[ip..ilimit], &mut self.splits);
+            // First pass: hash each split and remember its bucket, so the lookups below can be
+            // separated from the hashing - the reference prefetches the bucket in between.
+            let mut pending: alloc::vec::Vec<(usize, usize, u32)> = alloc::vec::Vec::new();
+            for &split in &self.splits[..num_splits] {
+                let split = ip + split - min_match;
+                let (hash, checksum) = self.hash_at(window, split);
+                pending.push((split, hash, checksum));
+            }
+
+            for (split, hash, checksum) in pending {
+                let new_entry = LdmEntry {
+                    offset: split as u32,
+                    checksum,
+                };
+                // A split that would overlap the previous sequence is only registered.
+                if split < anchor {
+                    self.insert(hash, new_entry);
+                    continue;
+                }
+                let mut best: Option<(usize, usize, LdmEntry)> = None;
+                for &entry in self.bucket(hash) {
+                    if entry.checksum != checksum || entry.offset == 0 {
+                        continue;
+                    }
+                    let match_pos = entry.offset as usize;
+                    let forward = common_length(window, split, match_pos, window.len());
+                    if forward < min_match {
+                        continue;
+                    }
+                    let backward = backwards_length(window, split, anchor, match_pos, low_prefix);
+                    let total = forward + backward;
+                    if best.map(|(best_total, _, _)| total > best_total).unwrap_or(true) {
+                        best = Some((total, forward, entry));
+                    }
+                }
+                let Some((_total, forward, entry)) = best else {
+                    self.insert(hash, new_entry);
+                    continue;
+                };
+                let backward = backwards_length(window, split, anchor, entry.offset as usize, low_prefix);
+                out.push(RawSeq {
+                    lit_length: (split - backward - anchor) as u32,
+                    match_length: (forward + backward) as u32,
+                    offset: (split - entry.offset as usize) as u32,
+                });
+                self.insert(hash, new_entry);
+                anchor = split + forward;
+                // A match that runs past what this pass hashed is a repeating pattern; skipping it
+                // is the reference's 20x speedup on runs of one byte.
+                if anchor > ip + hashed {
+                    hash_state.reset(&window[anchor - min_match..anchor]);
+                    ip = anchor - hashed;
+                    break;
+                }
+            }
+            ip += hashed;
+        }
+        out
+    }
+
+    /// `XXH64(split, minMatchLength, 0)`: the low `hBits` index the bucket and the high half the
+    /// checksum, exactly as `ZSTD_ldm_generateSequences_internal` splits it.
+    fn hash_at(&self, window: &[u8], split: usize) -> (usize, u32) {
+        let min_match = self.params.min_match_length as usize;
+        let mut hasher = crate::xxhash64::XxHash64::with_seed(0);
+        hasher.write(&window[split..split + min_match]);
+        let xxhash = hasher.finish();
+        let h_bits = self.params.hash_log - self.params.bucket_size_log;
+        (
+            (xxhash & ((1u64 << h_bits) - 1)) as usize,
+            (xxhash >> 32) as u32,
+        )
+    }
+}
+
+/// `ZSTD_count`: bytes equal at `a` and `b`, not past `end`.
+fn common_length(window: &[u8], a: usize, b: usize, end: usize) -> usize {
+    let mut len = 0;
+    while a + len < end && b + len < end && window[a + len] == window[b + len] {
+        len += 1;
+    }
+    len
+}
+
+/// `ZSTD_ldm_countBackwardsMatch`: bytes equal before `a` and `b`, not before `anchor`/`base`.
+fn backwards_length(window: &[u8], a: usize, anchor: usize, b: usize, base: usize) -> usize {
+    let mut len = 0;
+    // The reference walks the pointers down, so the bound is tested against the current position,
+    // not the original one: `a - len > anchor`, not `a > anchor`.
+    while a > anchor + len && b > base + len && window[a - 1 - len] == window[b - 1 - len] {
+        len += 1;
+    }
+    len
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,6 +658,47 @@ mod tests {
             ],
             collected[..16].to_vec()
         );
+    }
+
+    /// The same 16 KiB input as the reference harness: 512 bytes of LCG, then each byte copied
+    /// from 512 back with bit 6 flipped for the first eight bytes of every 4096.
+    fn repeating_input(n: usize) -> Vec<u8> {
+        let mut state: u32 = 999;
+        let mut out = vec![0u8; n];
+        for i in 0..n {
+            if i < 512 {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                out[i] = ((state >> 16) & 0xff) as u8;
+            } else {
+                let flip = if i % 4096 < 8 { 0x40 } else { 0x00 };
+                out[i] = out[i - 512] ^ flip;
+            }
+        }
+        out
+    }
+
+    /// Sequences must be the reference's own, from `ZSTD_ldm_generateSequences` in a harness linked
+    /// against `libzstd.a`. The offsets are the interesting part: 512 for the near repeats and
+    /// 8192 once the whole 8 KiB period lines up, which is well outside the level's 256 KiB
+    /// window only in the larger cases but already beyond what a 512-byte matcher would find.
+    #[test]
+    fn sequences_match_the_reference() {
+        let data = repeating_input(16384);
+        let params = LdmParams {
+            window_log: 18,
+            hash_log: 11,
+            hash_rate_log: 7,
+            min_match_length: 64,
+            bucket_size_log: 4,
+        };
+        let mut state = LdmState::new(params);
+        let seqs = state.generate(&data, 0);
+
+        let got: Vec<(u32, u32, u32)> = seqs
+            .iter()
+            .map(|s| (s.lit_length, s.match_length, s.offset))
+            .collect();
+        assert_eq!(vec![(512, 3584, 512), (8, 4088, 512), (0, 8192, 8192)], got);
     }
 
     /// `ZSTD_ldm_adjustParameters` on the rows `--long` actually starts from: the split rate comes

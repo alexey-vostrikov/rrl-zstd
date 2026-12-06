@@ -478,10 +478,16 @@ impl LdmState {
     /// offsets are distances inside `window` - the same frame of reference the reference uses with
     /// `window.base`. Entries from earlier blocks stay in the table, which is what makes the match
     /// reach further back than the level's window.
-    pub(crate) fn generate(&mut self, window: &[u8], block_start: usize) -> alloc::vec::Vec<RawSeq> {
+    pub(crate) fn generate(
+        &mut self,
+        window: &[u8],
+        base: usize,
+        block_start: usize,
+        block_end: usize,
+    ) -> alloc::vec::Vec<RawSeq> {
         let mut out = alloc::vec::Vec::new();
         let min_match = self.params.min_match_length as usize;
-        if window.len() - block_start < min_match {
+        if block_end.saturating_sub(block_start) < min_match {
             return out;
         }
         let low_prefix = 0usize;
@@ -489,7 +495,7 @@ impl LdmState {
         let mut ip = block_start;
         hash_state.reset(&window[ip..ip + min_match]);
         ip += min_match;
-        let ilimit = window.len().saturating_sub(HASH_READ_SIZE);
+        let ilimit = block_end.saturating_sub(HASH_READ_SIZE);
         let mut anchor = block_start;
 
         while ip < ilimit {
@@ -505,7 +511,9 @@ impl LdmState {
 
             for (split, hash, checksum) in pending {
                 let new_entry = LdmEntry {
-                    offset: split as u32,
+                    // Absolute in the frame, not in `window`: the mirror is trimmed between
+                    // blocks, and an entry stored as a slice index would change meaning.
+                    offset: (base + split) as u32,
                     checksum,
                 };
                 // A split that would overlap the previous sequence is only registered.
@@ -518,14 +526,17 @@ impl LdmState {
                     if entry.checksum != checksum || entry.offset == 0 {
                         continue;
                     }
-                    let match_pos = entry.offset as usize;
-                    let forward = common_length(window, split, match_pos, window.len());
+                    let match_pos = entry.offset as usize - base;
+                    let forward = common_length(window, split, match_pos, block_end);
                     if forward < min_match {
                         continue;
                     }
                     let backward = backwards_length(window, split, anchor, match_pos, low_prefix);
                     let total = forward + backward;
-                    if best.map(|(best_total, _, _)| total > best_total).unwrap_or(true) {
+                    if best
+                        .map(|(best_total, _, _)| total > best_total)
+                        .unwrap_or(true)
+                    {
                         best = Some((total, forward, entry));
                     }
                 }
@@ -533,11 +544,12 @@ impl LdmState {
                     self.insert(hash, new_entry);
                     continue;
                 };
-                let backward = backwards_length(window, split, anchor, entry.offset as usize, low_prefix);
+                let match_pos = entry.offset as usize - base;
+                let backward = backwards_length(window, split, anchor, match_pos, low_prefix);
                 out.push(RawSeq {
                     lit_length: (split - backward - anchor) as u32,
                     match_length: (forward + backward) as u32,
-                    offset: (split - entry.offset as usize) as u32,
+                    offset: (split - match_pos) as u32,
                 });
                 self.insert(hash, new_entry);
                 anchor = split + forward;
@@ -692,7 +704,7 @@ mod tests {
             bucket_size_log: 4,
         };
         let mut state = LdmState::new(params);
-        let seqs = state.generate(&data, 0);
+        let seqs = state.generate(&data, 0, 0, data.len());
 
         let got: Vec<(u32, u32, u32)> = seqs
             .iter()

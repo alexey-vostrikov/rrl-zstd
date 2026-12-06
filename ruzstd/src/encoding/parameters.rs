@@ -93,6 +93,26 @@ pub enum Strategy {
 }
 
 impl Strategy {
+    /// The reference's numeric id for this strategy, as `ZSTD_strategy` numbers it.
+    ///
+    /// The long-distance matcher's parameters are derived from that number
+    /// (`ZSTD_ldm_adjustParameters`: the split rate is `7 - strategy/3`, and `btultra` and up halve
+    /// the minimum length), so a strategy without an id cannot be asked for LDM at all.
+    pub(crate) fn reference_id(self) -> u8 {
+        match self {
+            Self::Fast => 1,
+            Self::DFast => 2,
+            Self::Greedy => 3,
+            Self::Lazy { depth: 1 } => 4,
+            Self::Lazy { .. } => 5,
+            Self::BtLazy2 => 6,
+            Self::BtOpt => 7,
+            Self::BtUltra => 8,
+            Self::BtUltra2 => 9,
+            Self::None => 0,
+        }
+    }
+
     /// Whether the matcher can run this strategy.
     ///
     /// Every strategy `ZSTD_defaultCParameters` names now runs, so this answers `true`

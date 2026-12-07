@@ -256,25 +256,46 @@ refusal - a frame that decodes correctly while differing from the reference's is
 this repository refuses to emit. Without `--long` nothing moves: levels 3, 5, 9 and 13 on both fixtures
 stay byte-identical.
 
-## The instrument is the blocker now
+## ZSTD-4.30: `dfast` done, `fast` left
 
-The last round went into a divergence that does not exist. `seqdecode` records its positions as
-`scratch.buffer.len()`, and the decoder hands `execute_sequences` a **fresh output buffer per block** -
-so every position is block-relative. On the 8 MiB fixture the counter resets 82 times. Two dumps
-compared by position therefore line up the right sequences against the wrong numbers, and a sequence
-reported "at 262 217" is really 73 bytes into a block that starts somewhere else.
+`dfast` over literal segments is implemented and byte-identical to the one-shot reference at window log
+18 on both fixtures, at every cuttable level:
 
-That invalidates the specific claim in the previous section about where the third block diverges: the
-*sequences* reported there are right, the frame positions are not. Checked directly - the bytes at
-262 217 are `me(date):` and the source the reported offset points at is `) < 1:`, no match at all - which
-is how the mistake was caught.
+    512 KiB  levels 3, 4, 5, 6, 7, 9, 12, 13, 15   byte-identical
+    8 MiB    levels 3, 4, 5, 6, 7, 9, 12          byte-identical
 
-A first attempt to carry a running base between blocks (detect the reset by the position going
-backwards, promote the previous block's length into the base) made positions monotonic but overshot the
-input size by two blocks, so it was reverted rather than shipped: an instrument that produces
-confident wrong numbers is worse than one with a documented limitation.
+and `compression/long-distance-matcher.sh` passes - it is a 64 KiB fixture whose default level is 3,
+which is `dfast`.
 
-The next step is therefore not in the encoder at all: give the dump the block's frame offset from the
-decoder itself (the decoder knows it - it is `buffer`'s total across blocks, not its length), then redo
-the positional comparison. Every dfast conclusion after the fill work rests on numbers this instrument
-produced, so it has to be right before the pass's own insertions can be investigated.
+Five bugs stood between the refusal and that result, and only the last one is a coding error rather than
+a missing piece:
+
+1. **the pass had no segment.** `ZSTD_compressBlock_doubleFast_generic` derives `iend`,
+   `ilimit = iend - 8` and `prefixLowestIndex` from its `(src, srcSize)` pair, so a whole-block pass
+   searches past the segment - and once produced a frame whose checksum did not match its own input.
+2. **the fill never ran.** The LDM path takes the dfast window out of `self` for the whole block, so
+   `self.dfast.as_mut()` finds nothing; the fill has to be a function over the window.
+3. **no fill before a block's tail literals.** `ZSTD_ldm_blockCompress` ends with
+   `ZSTD_ldm_limitTableUpdate` + `ZSTD_ldm_fillFastTables`, one extra fill per block.
+4. **no per-block cursor nudge.** `ZSTD_buildSeqStore`'s `curr - MIN(192, curr - nextToUpdate - 384)`,
+   applied only when `--long` is on. With it, all 249 fill ranges on the 512 KiB fixture match.
+5. **the window trim kept a window in total, not a window of history.** `append` drained to
+   `window_size` where it should have drained to `window_size + data.len()`: `ZSTD_getLowestPrefixIndex`
+   measures the reach from the segment's *end*, a block deeper than the block's start. This was the last
+   and the only one that changes the frame by a match the table still had and the trim had dropped.
+
+`fast` (levels 1 and 2) is still refused: its pass walks the block in *pairs* (`ip0`/`ip1`, `ip2 =
+ip0 + step`/`ip3`), and giving it a segment is the same refactor `dfast` just received - mechanical, but
+its own change.
+
+## The instrument, before any of that
+
+The round before this one chased a divergence that did not exist. `seqdecode` recorded positions as
+`scratch.buffer.len()`, and the decoder hands `execute_sequences` a fresh output buffer per block, so
+every position was block-relative - 82 resets on the 8 MiB fixture. Two dumps compared by position
+therefore paired the right sequences with the wrong numbers.
+
+It now reads `DecodeBuffer::total_output()`, the frame-wide counter the buffer already kept. The check
+that it is honest: positions monotonic, no resets, max inside the input, and
+`sum(literals + matches + tails) == input size` - four properties the old version satisfied none of past
+the first block.

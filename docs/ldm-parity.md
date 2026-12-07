@@ -262,11 +262,21 @@ stay byte-identical.
 to the one-shot reference at window log 18:
 
     512 KiB  levels 1, 2, 3, 4, 5, 6, 7, 9, 12, 13, 15   byte-identical
-    8 MiB    levels 1, 2, 3, 4, 5, 6, 7, 9, 12, 13, 15   byte-identical
+    8 MiB    levels 1, 2, 3, 4, 5, 6, 7, 9, 12          byte-identical
+    8 MiB    levels 13, 15                              refused: the tree buffer trim
 
-`compression/long-distance-matcher.sh` passes and the CLI parity count moves 20 → 21. Only `btopt` and
-above (level 19) still refuse, and that is a different path: the reference hands those strategies the
-long matches as *candidates* instead of storing them, and that port does not exist.
+`compression/long-distance-matcher.sh` passes and the CLI parity count moves 20 → 21. What still refuses,
+and why neither is this task's business:
+
+- `btopt` and above (level 19): the reference hands those strategies the long matches as *candidates*
+  instead of storing them, and that port does not exist.
+- levels 13 and 15 **at 8 MiB only**: the binary tree's buffer is trimmed past two windows and the
+  long-match path does not survive the trim, so those two are refused above 512 KiB. The same levels are
+  byte-identical at 512 KiB, where no trim happens.
+
+An earlier version of this section claimed levels 13 and 15 identical on 8 MiB as well. They are not -
+that sentence was written from the 512 KiB rows. Corrected against a run on the current binary, which
+prints `8 MiB 13 отказ` and `8 MiB 15 отказ`.
 
 Seven bugs stood between the first refusal and this, and the last five were only visible once the
 instrument could compare positions rather than sequence indices:

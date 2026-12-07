@@ -86,21 +86,29 @@ the first candidate) and `ml=5 offBase=19083` (offset 19 080, source 15 035).
 Two things follow, and neither is a counting difference:
 
 - at the position where the two encoders part ways, the reference's row does **not** hold the entry
-  for input 15 032 (`curr` 15 034) at all. Ours does - that is the entry our row search returns, and
-  the bytes there really do match six of them, which is why our frame is the smaller one;
+  for input 15 032 (`curr` 15 034). Ours does - that is the entry our row search returns, and the
+  bytes there really do match six of them, which is why our frame is the smaller one;
 - the reference does hold the *next* position, 15 033 (`curr` 15 035), and sees it one position
-  later as a five-byte match. So this is not "the reference never had that data in its table"; one
-  position of it is missing while its neighbour is present.
+  later as a five-byte match.
 
-The tag cannot explain the absence: a tag is a hash of the bytes at the position, and the six bytes
-at input 15 032 equal the six at 34 112 by construction, so had 15 032 been inserted its tag would
-match the query's and it would appear in the list. The entry was never inserted.
+**A first reading of that was "the entry was never inserted", and it is wrong.** Tracing
+`ZSTD_row_update_internalImpl` shows the opposite - 15 034 is inserted, in the batch that also
+carries its neighbours:
 
-Which leaves the insertion policy as the suspect - `ZSTD_row_update_internal` inserts everything up
-to `ip` except when the gap exceeds 384 bytes, where it keeps 96 positions at the start and 32
-before the cursor and drops the middle, and `lazySkipping` drops the stretch outright. Why exactly
-15 032 falls outside what the reference keeps, while 15 033 is inside it, is the next question; the
-instrument for it is a print of the insertion range in `ZSTD_row_update_internalImpl`.
+    INS start=15029 end=15029 useCache=1
+    INS start=15030 end=15035 useCache=1      <- 15030 .. 15034, one cached-hash run
+    INS start=15036 end=15036 useCache=1
+
+So the reference inserts it and still does not list it 19 080 bytes later. Look at the oldest
+candidate it does list, 19 618: the query is 34 114, so nothing in that row is older than 14 496
+bytes. A row of `2^rowLog` slots cycles through its entries, and in 19 080 bytes this one cycled
+often enough to drop a position that was inserted. Retention, not insertion, is what differs: our
+row still holds something 19 080 back.
+
+Which moves the question to the row's occupancy in our port - either far fewer insertions land in
+it (the skip rules), or its `rowLog`/salt differ so the same bytes hash to a different, less loaded
+row. Both are testable by printing the row index and the oldest slot in each of the two rows at the
+query.
 
 ## What the harness itself taught
 

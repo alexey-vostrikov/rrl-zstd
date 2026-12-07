@@ -225,7 +225,20 @@ fn main() -> ExitCode {
             failed = true;
             continue;
         }
-        if let Err(error) = run_one(&options, &input) {
+        // The source is opened here rather than inside `run_one` because `FIO_openSrcFile`'s
+        // sentences carry the name in their own grammar - `zstd: can't stat x : ... -- ignored ` -
+        // and prefixing them with `x: ` would say it twice.
+        let reader = match open_source(&options, &input) {
+            Ok(reader) => reader,
+            Err(message) => {
+                if options.quiet < 2 {
+                    eprintln!("zstd: {message}");
+                }
+                failed = true;
+                continue;
+            }
+        };
+        if let Err(error) = run_one(&options, &input, reader) {
             if options.quiet < 2 {
                 eprintln!("zstd: {}: {error}", display_name(&input));
             }
@@ -333,15 +346,73 @@ fn display_name(input: &Path) -> String {
     }
 }
 
-/// One input file, or standard input.
-fn run_one(options: &Options, input: &Path) -> Result<(), String> {
-    let from_stdin = input == Path::new("-");
-    let reader: Box<dyn Read> = if from_stdin {
-        Box::new(io::stdin())
-    } else {
-        Box::new(File::open(input).map_err(|error| format!("cannot open: {error}"))?)
+/// `strerror`'s text alone, without the `(os error N)` that Rust's `Display` appends.
+///
+/// The reference prints `strerror(errno)`, and the suite compares its sentences character for
+/// character: `zstd: can't stat x : No such file or directory -- ignored `. Keeping Rust's suffix
+/// would fail every one of those comparisons on a message that is otherwise identical.
+fn strerror(error: &io::Error) -> String {
+    let text = error.to_string();
+    match text.find(" (os error ") {
+        Some(at) => text[..at].to_string(),
+        None => text,
+    }
+}
+
+/// `FIO_openSrcFile` (`fileio.c:833`): stat the name, refuse what is not a file, open it, and
+/// re-check that what was opened is what was stat'ed.
+///
+/// Five steps, five sentences, and the suite compares all of them. A missing input is not
+/// "cannot open" here: the reference stats first, so the answer is `can't stat %s : %s -- ignored `
+/// with a trailing space, and the run carries on to the next file. `--force` is what widens the
+/// accepted kinds, and only by block devices - a character device such as `/dev/null` stays
+/// refused, which is why `-f /dev/null` is an error in the reference.
+///
+/// The identity re-check is what makes a file swapped between the stat and the open a refusal
+/// rather than a wrong answer: the reference compares `st_dev`/`st_ino` from `stat` with the ones
+/// from `fstat` on the opened descriptor. Without it a name that was replaced in that window is
+/// silently read as whatever it points at now.
+fn open_source(options: &Options, input: &Path) -> Result<Box<dyn Read>, String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    if input == Path::new("-") {
+        return Ok(Box::new(io::stdin()));
+    }
+    let name = input.display().to_string();
+    let before = match std::fs::metadata(input) {
+        Ok(meta) => meta,
+        Err(error) => {
+            return Err(format!(
+                "can't stat {} : {} -- ignored ",
+                name,
+                strerror(&error)
+            ))
+        }
     };
-    let source_size = if from_stdin {
+    let kind = before.file_type();
+    // Regular files, FIFOs and process-substitution descriptors are read; a block device only
+    // under `-f`. Symlinks are already resolved by `metadata`, as `UTIL_stat` resolves them.
+    let accepted = kind.is_file() || kind.is_fifo() || (options.force && kind.is_block_device());
+    if !accepted {
+        return Err(format!("{} is not a regular file -- ignored ", name));
+    }
+    let file = File::open(input).map_err(|error| format!("{}: {} ", name, strerror(&error)))?;
+    let after = file.metadata().map_err(|error| {
+        format!(
+            "can't stat open file {} : {} -- ignored ",
+            name,
+            strerror(&error)
+        )
+    })?;
+    if before.dev() != after.dev() || before.ino() != after.ino() {
+        return Err(format!("{} changed while opening -- ignored", name));
+    }
+    Ok(Box::new(file))
+}
+
+/// One input file, or standard input.
+fn run_one(options: &Options, input: &Path, reader: Box<dyn Read>) -> Result<(), String> {
+    let source_size = if input == Path::new("-") {
         None
     } else {
         std::fs::metadata(input).ok().map(|meta| meta.len())

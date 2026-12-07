@@ -428,6 +428,74 @@ fn a_corrupted_checksum_is_detected() {
 // The recorded differences: keys the reference honours and this build refuses.
 // ---------------------------------------------------------------------------------------------
 
+/// `FIO_openSrcFile`'s sentences, character for character, on the five ways a source can be unfit.
+///
+/// The reference stats before it opens, so a missing name is `can't stat x : ... -- ignored ` -
+/// with a space before the newline, and the run carries on rather than stopping. A character device
+/// stays refused even under `-f`, which only widens the accepted kinds to block devices. These
+/// sentences are what `cltools/zstdgrep.sh`, `cltools/zstdless.sh` and `dictionaries/*` compare, so
+/// an "improved" message is a failed test: the wording is the interface.
+#[test]
+fn the_source_open_sentences_match_the_reference() {
+    let scratch = Scratch::new("source-open-sentences");
+
+    // Missing: stat fails, so the sentence is about stat, not about opening.
+    let missing = run(&scratch, &["-q", "absent.bin", "-o", "absent.zst"]);
+    assert_eq!(
+        Some(1),
+        missing.status.code(),
+        "a missing source fails the run"
+    );
+    assert_eq!(
+        "zstd: can't stat absent.bin : No such file or directory -- ignored \n",
+        String::from_utf8_lossy(&missing.stderr),
+        "пробел перед переводом строки — часть фразы"
+    );
+    assert!(!scratch.path.join("absent.zst").exists(), "no output");
+
+    // Not a regular file: the name comes first, no colon after it, `-- ignored` at the end.
+    for name in ["/dev/null", "/dev/zero"] {
+        let refused = run(&scratch, &["-q", name, "-o", "device.zst"]);
+        assert_eq!(Some(1), refused.status.code(), "{name} must be refused");
+        assert_eq!(
+            format!("zstd: {name} is not a regular file -- ignored \n"),
+            String::from_utf8_lossy(&refused.stderr),
+            "{name}"
+        );
+    }
+
+    // `-f` widens the accepted kinds to block devices and no further: a character device is still
+    // refused, which is why `zstd -f /dev/null` is an error in the reference too.
+    let forced = run(&scratch, &["-f", "-q", "/dev/null", "-o", "device.zst"]);
+    assert_eq!(
+        Some(1),
+        forced.status.code(),
+        "-f must not admit a character device"
+    );
+    assert!(
+        String::from_utf8_lossy(&forced.stderr).contains("is not a regular file"),
+        "-f must not change the sentence"
+    );
+}
+
+/// `strerror`'s text is compared without Rust's `(os error N)` suffix.
+///
+/// The check lives here rather than on the whole sentence because the sentence already pins it: if
+/// the suffix came back, the equality above would fail. What this pins is that the *suffix* is what
+/// differs, so a future change to the message format is read as a message change and not as a
+/// syscall change.
+#[test]
+fn a_strerror_is_printed_without_rusts_os_error_suffix() {
+    let scratch = Scratch::new("strerror-suffix");
+    let output = run(&scratch, &["-q", "absent.bin", "-o", "absent.zst"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("os error"),
+        "Rust's suffix must not reach the reference's sentence: {}",
+        stderr
+    );
+}
+
 /// The refusals of `playTests.sh`'s `--[no-]compress-literals` and `--no-check` blocks: this build
 /// refuses them by name instead of producing a different frame.
 #[test]

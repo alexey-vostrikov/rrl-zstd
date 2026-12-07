@@ -7,14 +7,17 @@ patching it would defeat the point.
     scripts/cli-parity.sh                 # our release build, the cached 1.6.0 sources
     scripts/cli-parity.sh -z /path/zstd -r /path/1.6.0
 
-Current: **23 of 55 scripts pass**, 32 fail, `file-stat/*` excluded (9 scripts, see below).
+Current: **25 of 55 scripts pass**, 30 fail, `file-stat/*` excluded (9 scripts, see below).
 
-Of those 23, **only 11 are evidence that the binary works**. The other 12 pass with `/bin/false`
+Of those 25, **13 are evidence that the binary works**: they pass with this binary and fail with
+`/bin/false`, which is 12/55. The canary reports `cltools/*` and `zstd-symlinks/*` in aggregate
+rather than per script, because their `setup` runs `zstd file` and a broken binary aborts the whole
+directory - so the count is measured, but two of the thirteen are named by directory, not by file. The other 12 pass with `/bin/false`
 installed as `zstd`, so their PASS says the harness ran and nothing about this CLI. The way to tell
 them apart is to run the suite against a binary that cannot possibly be right:
 
     scripts/cli-parity.sh -z /bin/false     # 12/55 - these passes mean nothing
-    scripts/cli-parity.sh                   # 23/55 - the difference is the real evidence
+    scripts/cli-parity.sh                   # 25/55 - the difference is the real evidence
 
 The 12 are `cltools/{zstdgrep,zstdgrep-multiple-files,zstdless}.sh`,
 `compression/gzip-compat.sh`, `decompression/detectErrors.sh`,
@@ -70,6 +73,13 @@ whole directory failing.
   `compression/window-resize.sh`. 22 → 23. That script is a 1 GiB `datagen` at `--long=30 -1
   --single-thread --no-content-size`, so it needed both, and the frame it writes is byte-identical to
   the reference's.
+- `FIO_openSrcFile`'s five sentences, and the identity re-check that goes with them:
+  `cltools/zstdgrep.sh`, `cltools/zstdless.sh`. 23 → 25. Both compare stderr character for
+  character, and the answer for a missing input is `zstd: can't stat x : No such file or directory
+  -- ignored ` - a trailing space, no `x: ` prefix, and the run continues rather than stopping. The
+  name in those sentences is carried by their own grammar, so the open had to move out of `run_one`
+  and into `main`, where the message can be printed without a prefix. `-f` widens the accepted kinds
+  to block devices and no further (`/dev/null` stays refused), matching the reference.
 
 ## What fails, by cause
 

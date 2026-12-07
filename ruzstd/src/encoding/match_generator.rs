@@ -1949,20 +1949,6 @@ impl BtTree {
                 }
             }
         }
-
-        #[cfg(feature = "instrumentation")]
-        if std::env::var_os("KEY").is_some() && (30010..=30014).contains(&curr) {
-            let at = curr - self.base;
-            std::eprintln!(
-                "KEY curr={} base={} at={} hlog={} bytes={:02x?} buf_len={}",
-                curr,
-                self.base,
-                at,
-                self.hash_log,
-                &data[at.min(data.len())..(at + 4).min(data.len())],
-                data.len()
-            );
-        }
         let mut match_index =
             self.hash[fast_hash(data, curr - self.base, mls, self.hash_log)] as usize;
         self.hash[fast_hash(data, curr - self.base, mls, self.hash_log)] = curr as u32;

@@ -17,6 +17,10 @@ pub mod decseqdump;
 pub(crate) mod dictionary;
 pub(crate) mod frame;
 pub(crate) mod literals_section_decoder;
+/// Reading lz4 frames, behind the same feature that writes them: a codec that can only write is
+/// half a codec, and `-d` on our own frames is the first thing that catches an encoder bug.
+#[cfg(feature = "lz4")]
+pub mod lz4;
 mod ringbuffer;
 #[allow(dead_code)]
 pub(crate) mod scratch;

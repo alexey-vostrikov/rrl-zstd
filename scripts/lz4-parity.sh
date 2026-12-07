@@ -94,6 +94,15 @@ for input in "$corpus"/*.bin; do
                 note "$name" "$tag" "decodes wrong through the reference"
                 fail=$((fail + 1))
             fi
+            # And the other direction, which is the half that used to fail with BadMagicNumber:
+            # this crate's decoder on the reference's frame. Two decoders that both read one
+            # encoder's output are not the same as a decoder that reads its own.
+            if "$zstd_bin" -q -d -c "$work/ref.lz4" | cmp -s - "$input"; then
+                pass=$((pass + 1))
+            else
+                note "$name" "$tag" "the reference's frame decodes wrong through ours"
+                fail=$((fail + 1))
+            fi
         else
             note "$name" "$tag" "differs: ours=$(stat -c%s "$work/ours.lz4") ref=$(stat -c%s "$work/ref.lz4")"
             fail=$((fail + 1))

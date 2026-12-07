@@ -15,9 +15,12 @@ pub fn execute_sequences(
         // The frame position of this sequence: everything decoded so far. Taken before the literals
         // are pushed, because the position is where the sequence *starts*, and a caller that
         // reconstructs it from a running sum of `literal + match` drifts by every block's tail
-        // literals.
+        // literals. It has to come from the buffer's frame-wide counter, not `buffer.len()`: the
+        // decoder hands this function a fresh output buffer per block, so a length-based position
+        // restarts at zero at every boundary - 82 times on the 8 MiB fixture, which is enough to
+        // pair every sequence with the wrong number and convict an encoder that is not wrong.
         #[cfg(feature = "instrumentation")]
-        let position = scratch.buffer.len() as u32;
+        let position = scratch.buffer.total_output() as u32;
 
         if seq.ll > 0 {
             let high = literals_copy_counter + seq.ll as usize;
@@ -59,7 +62,7 @@ pub fn execute_sequences(
         let rest_literals = &scratch.literals_buffer[literals_copy_counter..];
         #[cfg(feature = "instrumentation")]
         crate::decoding::decseqdump::record_tail(
-            scratch.buffer.len() as u32,
+            scratch.buffer.total_output() as u32,
             rest_literals.len() as u32,
         );
         scratch.buffer.push(rest_literals);

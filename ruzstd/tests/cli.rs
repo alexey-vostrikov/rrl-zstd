@@ -936,6 +936,81 @@ fn pass_through_covers_standard_input() {
     assert!(stderr(&refused).contains("unsupported format "));
 }
 
+/// `-l` walks the whole chain of frames, skipping skippable ones by their declared length.
+///
+/// The listing is a header walk, so its edge cases are all about boundaries: an empty file has no
+/// frame at all, a skippable header shorter than its eight bytes cannot say how far to skip, and a
+/// header that declares a payload past the end of the file is refused with the position it would
+/// have sought to - the reference prints that number and the suite greps for it.
+///
+/// Taken from `basic/list-short-skippable.sh`, which covers both magic bounds and every truncated
+/// length; here the boundaries are pinned once and the numbers checked, because the script already
+/// covers the exhaustive matrix.
+#[test]
+fn listing_walks_the_frame_chain_and_refuses_short_headers() {
+    let scratch = Scratch::new("list-skippable");
+
+    // No frame at all: incomplete, not "zero frames, fine".
+    fs::write(scratch.file("empty.zst"), []).unwrap();
+    let empty = run(&scratch, &["-l", "empty.zst"]);
+    assert_eq!(1, code(&empty), "пустой файл — отказ");
+    assert!(
+        stderr(&empty).contains("incomplete"),
+        "пустой файл обязан назвать причину: {}",
+        stderr(&empty)
+    );
+
+    // A skippable header cut anywhere short of eight bytes: incomplete, and - this is the part the
+    // script greps for separately - it must not use the length it did get as if it were complete.
+    for taken in 1..8usize {
+        let mut short = vec![0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0];
+        short.truncate(taken);
+        fs::write(scratch.file("short.zst"), &short).unwrap();
+        let output = run(&scratch, &["-l", "short.zst"]);
+        assert_eq!(1, code(&output), "{taken} байт: отказ");
+        assert!(
+            stderr(&output).contains("incomplete"),
+            "{taken} байт: {}",
+            stderr(&output)
+        );
+        assert!(
+            !stderr(&output).contains("seeked to position"),
+            "{} байт: длину из неполного заголовка использовать нельзя",
+            taken
+        );
+    }
+
+    // A complete eight-byte header with no payload is a frame the walk steps over.
+    fs::write(
+        scratch.file("zero.zst"),
+        [0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0],
+    )
+    .unwrap();
+    let zero = run(&scratch, &["-l", "zero.zst"]);
+    assert_eq!(0, code(&zero), "{}", stderr(&zero));
+    let row = String::from_utf8_lossy(&zero.stdout).into_owned();
+    assert!(
+        row.contains("zero.zst") && row.contains('1'),
+        "нулевой skippable обязан попасть в строку со счётчиком: {}",
+        row
+    );
+
+    // A payload that ends exactly at 2^32: the reference answers with the position, which is the
+    // signed-64-bit seek fix its own comment asks to preserve.
+    fs::write(
+        scratch.file("large.zst"),
+        [0x50, 0x2a, 0x4d, 0x18, 0xf8, 0xff, 0xff, 0xff],
+    )
+    .unwrap();
+    let large = run(&scratch, &["-l", "large.zst"]);
+    assert_eq!(1, code(&large), "за 2^32 — отказ");
+    assert!(
+        stderr(&large).contains("seeked to position 4294967296"),
+        "позиция обязана быть названа: {}",
+        stderr(&large)
+    );
+}
+
 /// A skippable frame is a length and that many bytes to ignore: it is walked past, it is not an
 /// error, and a frame after it is still decoded.
 #[test]

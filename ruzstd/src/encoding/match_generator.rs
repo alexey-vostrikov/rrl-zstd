@@ -1249,6 +1249,7 @@ impl FastWindow {
 ///
 /// Positions are absolute, so trimming the oldest bytes moves `dropped` instead of rebasing the
 /// tables - the same trick [`FastWindow`] uses.
+#[derive(Default)]
 struct DFastWindow {
     buf: Vec<u8>,
     /// Absolute position of `buf[0]`.
@@ -1269,6 +1270,8 @@ struct DFastWindow {
     window: usize,
     /// Length of the block being compressed.
     cur_len: usize,
+    /// `ms->nextToUpdate`: where `ZSTD_ldm_fillFastTables` starts filling ahead of a segment.
+    next_to_update: usize,
 }
 
 impl DFastWindow {
@@ -1291,6 +1294,7 @@ impl DFastWindow {
             mls,
             window: window_size,
             cur_len: 0,
+            next_to_update: 0,
         }
     }
 
@@ -1306,9 +1310,16 @@ impl DFastWindow {
     /// the source's size band, so both tables keep their key lengths for the whole frame.
     fn append(&mut self, data: &[u8], window_size: usize) {
         self.buf.extend_from_slice(data);
+        // The trim keeps a full window of history *before* the block, not a full window in total.
+        // `ZSTD_getLowestPrefixIndex(ms, endIndex, windowLog)` measures the reach from the segment's
+        // **end**, so at the end of a 128 KiB block the low bound is `end - 2^windowLog` - a block
+        // deeper than the block's own start. Draining to `window_size` kept `window_size -
+        // data.len()` bytes of history, a block short: measured at level 3 on the 512 KiB fixture,
+        // the reference matched five bytes at offset 237 382 through a table entry this trim had
+        // already dropped.
         let limit = window_size + data.len();
         if self.buf.len() > limit {
-            let excess = self.buf.len() - window_size;
+            let excess = self.buf.len() - limit;
             self.buf.drain(..excess);
             self.dropped += excess;
         }
@@ -4100,8 +4111,12 @@ impl MatchGenerator {
         // forward skips the body of a long match for all of them at once. This port keeps a cursor
         // per structure, so the same limit has to be applied to each, or the segment that follows a
         // long match enters with positions the reference never inserted.
-        let Some(block_len) = self.window.last().map(|entry| entry.data.len()) else {
-            return;
+        let block_len = match self.window.last() {
+            Some(entry) => entry.data.len(),
+            None => match self.dfast.as_ref() {
+                Some(dfast) => dfast.cur_len,
+                None => return,
+            },
         };
         if let Some(finder) = self.row.as_mut() {
             let shift = finder.base + (self.row_buf.len() - block_len);
@@ -4110,6 +4125,42 @@ impl MatchGenerator {
         if let Some(tree) = self.bt.as_mut() {
             let shift = tree.base + (self.bt_buf.len() - block_len);
             tree.next_to_update = limited_cursor(tree.next_to_update, shift + at);
+        }
+        if let Some(dfast) = self.dfast.as_mut() {
+            let shift = dfast.dropped + (dfast.buf.len() - block_len);
+            dfast.next_to_update = limited_cursor(dfast.next_to_update, shift + at);
+        }
+    }
+
+    /// `ZSTD_ldm_fillFastTables` for dfast: bring both tables up to a segment's first byte.
+    ///
+    /// `ZSTD_fillDoubleHashTable(..., ZSTD_dtlm_fast)` walks the range in steps of three and writes
+    /// the short table at the step and the long table at the step too; the two extra positions are
+    /// loaded only for dictionaries. It does not move `next_to_update`.
+    fn dfast_fill_upto(&mut self, to_abs: usize) {
+        if let Some(dfast) = self.dfast.as_mut() {
+            Self::dfast_fill_in(dfast, to_abs);
+        }
+    }
+
+    /// The fill itself, over a window the caller owns.
+    ///
+    /// Needed as its own function because the LDM path takes the window out of `self` for the whole
+    /// block: a fill that went through `self.dfast` finds nothing there and silently does nothing.
+    fn dfast_fill_in(dfast: &mut DFastWindow, to_abs: usize) {
+        const FILL_STEP: usize = 3;
+        let end = to_abs.saturating_sub(FAST_HASH_READ);
+        let mut at = dfast.next_to_update.max(dfast.dropped);
+        while at + FILL_STEP - 1 <= end {
+            let local = at - dfast.dropped;
+            if local + FAST_HASH_READ > dfast.buf.len() {
+                break;
+            }
+            let long = fast_hash(&dfast.buf, local, 8, dfast.hbits_l);
+            let short = fast_hash(&dfast.buf, local, dfast.mls, dfast.hbits_s);
+            dfast.table_long[long] = at as u32;
+            dfast.table_short[short] = at as u32;
+            at += FILL_STEP;
         }
     }
 
@@ -4123,11 +4174,7 @@ impl MatchGenerator {
     /// pass of their own. Asking for `--long` there is a configuration this crate refuses rather
     /// than a frame it produces differently.
     fn ldm_applies(&self) -> bool {
-        self.ldm.is_some()
-            && self.fast.is_none()
-            && self.dfast.is_none()
-            && self.opt_level == 0
-            && !self.bt_opt
+        self.ldm.is_some() && self.fast.is_none() && self.opt_level == 0 && !self.bt_opt
     }
 
     /// `ZSTD_ldm_blockCompress`, the path for strategies below `btopt`.
@@ -4138,6 +4185,10 @@ impl MatchGenerator {
     /// The segment is what [`Self::block_end`] bounds; the long match is stored here rather than
     /// searched, so its offset may reach much further back than the level's window.
     fn start_matching_with_ldm(&mut self, handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>)) {
+        if self.dfast.is_some() {
+            self.start_matching_with_ldm_dfast(handle_sequence);
+            return;
+        }
         // Two frames of reference, and they must not be confused: `suffix_idx` and
         // `segment_end` index the last window entry, while the LDM's table holds positions in the
         // frame, so the mirror hands it `flat`-relative bounds.
@@ -4166,10 +4217,20 @@ impl MatchGenerator {
             self.segment_end = Some(lit_end);
             self.suffix_idx = ip;
             self.last_idx_in_sequence = ip;
-            while self.next_sequence(|sequence| match sequence {
+            let mut forward = |sequence: Sequence<'_>| match sequence {
                 Sequence::Literals { literals } => tail_len = literals.len(),
                 triple => handle_sequence(triple),
-            }) {}
+            };
+            if self.dfast.is_some() {
+                let block_start = self
+                    .dfast
+                    .as_ref()
+                    .map_or(0, |dfast| dfast.buf.len() - dfast.cur_len);
+                self.dfast_fill_upto(block_start + ip);
+                self.dfast_range(block_start + ip, block_start + lit_end, &mut forward);
+            } else {
+                while self.next_sequence(&mut forward) {}
+            }
             self.segment_end = None;
 
             // 2. The long match itself, as a full offset. The reference rotates the repeat history
@@ -4208,6 +4269,91 @@ impl MatchGenerator {
         self.last_idx_in_sequence = ip;
         while self.next_sequence(&mut *handle_sequence) {}
         self.segment_end = None;
+    }
+
+    /// `ZSTD_ldm_blockCompress` for `dfast`, whose window is the strategy's own buffer.
+    fn start_matching_with_ldm_dfast(
+        &mut self,
+        handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>),
+    ) {
+        let Some(mut dfast) = self.dfast.take() else {
+            return;
+        };
+        let block_len = dfast.cur_len;
+        let block_start = dfast.buf.len() - block_len;
+        let base = dfast.dropped;
+
+        let mut ldm = self.ldm.take().expect("ldm_applies checked this");
+        let seqs = ldm.generate(&dfast.buf, base, block_start, block_start + block_len);
+        self.ldm = Some(ldm);
+
+        let mut rep = self.rep;
+        let mut ip = 0usize;
+        for raw in seqs {
+            let lit_end = ip + raw.lit_length as usize;
+            if lit_end > block_len {
+                break;
+            }
+            let mut tail_len = 0usize;
+            // Applied to the window held here, not through `self`: the window is out of `self` for
+            // the duration, so the hook in `limit_table_update` would silently do nothing.
+            dfast.next_to_update = limited_cursor(dfast.next_to_update, base + block_start + ip);
+            Self::dfast_fill_in(&mut dfast, base + block_start + ip);
+            {
+                let mut forward = |sequence: Sequence<'_>| match sequence {
+                    Sequence::Literals { literals } => tail_len = literals.len(),
+                    triple => handle_sequence(triple),
+                };
+                let _ = Self::dfast_range_in(
+                    &mut dfast,
+                    &mut rep,
+                    block_start + ip,
+                    block_start + lit_end,
+                    &mut forward,
+                );
+            }
+
+            let offset = raw.offset as usize;
+            let match_len = raw.match_length as usize;
+            if match_len == 0 || offset == 0 || lit_end + match_len > block_len {
+                ip = lit_end;
+                continue;
+            }
+            let start_lit = lit_end - tail_len;
+            let literals = &dfast.buf[block_start + start_lit..block_start + lit_end];
+            rep[2] = rep[1];
+            rep[1] = rep[0];
+            rep[0] = offset as u32;
+            handle_sequence(Sequence::Triple {
+                literals,
+                offset,
+                match_len,
+                off_base: Some(offset as u32 + 3),
+            });
+            ip = lit_end + match_len;
+        }
+
+        // The block's own tail literals - unlike a segment's trailing literals, which belong to the
+        // long match that follows - must be stored, and `ZSTD_ldm_blockCompress` fills the tables
+        // before them as well. One fill per block is exactly the count by which the reference's fill
+        // list was longer than this port's.
+        dfast.next_to_update = limited_cursor(dfast.next_to_update, base + block_start + ip);
+        Self::dfast_fill_in(&mut dfast, base + block_start + ip);
+        {
+            let mut forward = |sequence: Sequence<'_>| handle_sequence(sequence);
+            let _ = Self::dfast_range_in(
+                &mut dfast,
+                &mut rep,
+                block_start + ip,
+                block_start + block_len,
+                &mut forward,
+            );
+        }
+
+        self.rep = rep;
+        self.suffix_idx = block_len;
+        self.last_idx_in_sequence = block_len;
+        self.dfast = Some(dfast);
     }
 
     /// The end of the stretch the current call may search, as an index into the last window entry.
@@ -5299,9 +5445,47 @@ impl MatchGenerator {
     /// to walk it through, so it is the loop from `zstd_double_fast.c` itself, which is what
     /// `store_match` was ported from in the first place.
     fn start_matching_dfast(&mut self, handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>)) {
-        let Some(dfast) = self.dfast.take() else {
+        let Some((start, end)) = self
+            .dfast
+            .as_ref()
+            .map(|dfast| (dfast.buf.len() - dfast.cur_len, dfast.buf.len()))
+        else {
             return;
         };
+        self.dfast_range(start, end, handle_sequence);
+    }
+
+    /// The same pass over an explicit stretch of the window buffer.
+    ///
+    /// `ZSTD_ldm_blockCompress` hands the block compressor one literal segment at a time, so `iend`,
+    /// `ilimit` and `prefixLowestIndex` are all measured from the segment. The entry point above is
+    /// the case where the segment is the block.
+    fn dfast_range(
+        &mut self,
+        start: usize,
+        iend: usize,
+        handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>),
+    ) {
+        let Some(mut dfast) = self.dfast.take() else {
+            return;
+        };
+        let mut rep = self.rep;
+        let cursor = Self::dfast_range_in(&mut dfast, &mut rep, start, iend, handle_sequence);
+        self.rep = rep;
+        self.suffix_idx = cursor;
+        self.last_idx_in_sequence = cursor;
+        self.dfast = Some(dfast);
+    }
+
+    /// The pass itself over a window the caller owns; returns the block-relative cursor it stopped
+    /// at, which is what the caller's `suffix_idx` must become.
+    fn dfast_range_in(
+        dfast: &mut DFastWindow,
+        rep_in: &mut [u32; 3],
+        start: usize,
+        iend: usize,
+        handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>),
+    ) -> usize {
         let DFastWindow {
             buf,
             dropped,
@@ -5312,12 +5496,13 @@ impl MatchGenerator {
             mls,
             window,
             cur_len,
-        } = dfast;
-        let iend = buf.len();
-        let start = iend - cur_len;
-        let mut rep = self.rep;
+            next_to_update,
+        } = core::mem::take(dfast);
+        let block_end = buf.len();
+        let block_start = block_end - cur_len;
+        let mut rep = *rep_in;
 
-        if cur_len > FAST_HASH_READ {
+        if iend - start > FAST_HASH_READ {
             let ilimit = iend - FAST_HASH_READ;
             let mut ip = start;
             let mut anchor = start;
@@ -5618,10 +5803,8 @@ impl MatchGenerator {
             });
         }
 
-        self.rep = rep;
-        self.suffix_idx = cur_len;
-        self.last_idx_in_sequence = cur_len;
-        self.dfast = Some(DFastWindow {
+        *rep_in = rep;
+        *dfast = DFastWindow {
             buf,
             dropped,
             table_long,
@@ -5631,7 +5814,9 @@ impl MatchGenerator {
             mls,
             window,
             cur_len,
-        });
+            next_to_update,
+        };
+        iend - block_start
     }
 
     /// Process bytes and add the suffixes to the suffix store up to a specific index
@@ -5727,6 +5912,19 @@ impl MatchGenerator {
         if let Some(dfast) = self.dfast.as_mut() {
             dfast.append(data, window);
             dfast.cur_len = data.len();
+            // `ZSTD_buildSeqStore`'s "limited update after a very long match":
+            // `if (curr > nextToUpdate + 384) nextToUpdate = curr - MIN(192, curr - nextToUpdate -
+            // 384)`. dfast reads the cursor only when `--long` makes the LDM path fill ahead of a
+            // segment, so this is skipped without it. With it, all 249 fill ranges the reference
+            // performs on the 512 KiB fixture match this port's element for element.
+            if self.ldm.is_some() {
+                let block_start = dfast.dropped + dfast.buf.len() - data.len();
+                let behind = block_start.saturating_sub(dfast.next_to_update);
+                if behind > INSERT_SKIP_THRESHOLD {
+                    dfast.next_to_update =
+                        block_start - BLOCK_CATCH_UP_CAP.min(behind - INSERT_SKIP_THRESHOLD);
+                }
+            }
         }
         self.suffix_idx = 0;
         self.last_idx_in_sequence = 0;

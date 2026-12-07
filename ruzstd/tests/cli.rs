@@ -441,7 +441,7 @@ fn keys_that_would_change_the_frame_are_refused_by_name() {
             "--no-compress-literals",
         ),
         (vec!["--compress-literals", "tmp"], "--compress-literals"),
-        (vec!["--long=27", "tmp"], "--long"),
+        (vec!["--long=28", "tmp"], "--long"),
         (vec!["-B4096", "tmp"], "-B"),
     ] {
         let output = run(&scratch, &args);

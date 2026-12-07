@@ -504,13 +504,13 @@ fn compress(
         let strategy = CompressionParameters::for_size(level, source_size).strategy;
         if !matches!(
             strategy,
-            Strategy::Greedy | Strategy::Lazy { .. } | Strategy::BtLazy2
+            Strategy::Greedy | Strategy::Lazy { .. } | Strategy::BtLazy2 | Strategy::DFast
         ) {
             return Err(format!(
                 "--long refused: would change the compressed bytes: long-distance matching is not \
-                 implemented for the {strategy:?} search this level uses at this size: fast and \
-                 dfast run one whole-block pass that cannot be cut around a long match, and the \
-                 optimal parsers take long matches as candidates instead of storing them"
+                 implemented for the {strategy:?} search this level uses at this size: fast runs \
+                 one whole-block pass that cannot be cut around a long match, and the optimal \
+                 parsers take long matches as candidates instead of storing them"
             ));
         }
         // `btlazy2` works, but only while the binary tree's buffer is not trimmed: past two windows

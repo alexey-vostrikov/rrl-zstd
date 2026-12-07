@@ -279,6 +279,23 @@ fn write_payload<M: Matcher>(
 /// or RLE moves the *decoder's* offset history but not the encoder's, so `cRep` (what the seqStore
 /// implies) and `dRep` (what the decoder will have) are simulated side by side, and a repcode that
 /// they disagree on is rewritten to the full offset it means (`ZSTD_seqStore_resolveOffCodes`).
+/// `ZSTD_minGain(srcSize, strategy)`: how much smaller a compressed block has to be before it is
+/// worth writing at all.
+///
+/// The reference applies this in `ZSTD_entropyCompressSeqStore`, which both of its block paths go
+/// through, so a block - split or not - that comes within this margin of the source goes out raw.
+/// Using the bare source size instead keeps blocks that save a handful of bytes, and a 8 KiB
+/// partition of high-entropy input is exactly that: the reference writes it raw, this port wrote
+/// 8183 bytes of compressed block, and the frames differed by those nine bytes.
+pub(crate) fn min_gain(src_size: usize, strategy: crate::encoding::Strategy) -> usize {
+    let minlog = if strategy.reference_index() >= 8 {
+        strategy.reference_index() - 1
+    } else {
+        6
+    };
+    (src_size >> minlog) + 2
+}
+
 pub fn compress_block_split<M: Matcher>(
     state: &mut CompressState<M>,
     last_block: bool,
@@ -339,8 +356,12 @@ pub fn compress_block_split<M: Matcher>(
         let mut payload = alloc::vec::Vec::new();
         write_payload(state, &literals, &codes, &mut payload);
         let src_len = block_src.len();
+        // `ZSTD_entropyCompressSeqStore`'s compressibility check, which the reference's
+        // single-block path runs too. Without the margin a partition that saves a few bytes is kept
+        // as a compressed block where the reference writes it raw.
+        let max_c_size = src_len.saturating_sub(min_gain(src_len, state.parameters.strategy));
         let usable = !payload.is_empty()
-            && payload.len() < src_len
+            && payload.len() < max_c_size
             && payload.len() <= MAX_BLOCK_SIZE as usize;
         if usable {
             BlockHeader {
@@ -418,12 +439,7 @@ pub fn compress_block_split<M: Matcher>(
 
         // `ZSTD_minGain`: a partition that does not pay for itself goes out raw, and the decoder's
         // history then skips it entirely.
-        let min_log = if state.parameters.strategy.reference_index() >= 8 {
-            state.parameters.strategy.reference_index() - 1
-        } else {
-            6
-        };
-        let max_c_size = src_bytes.saturating_sub((src_bytes >> min_log) + 2);
+        let max_c_size = src_bytes.saturating_sub(min_gain(src_bytes, state.parameters.strategy));
         let usable = !payload.is_empty()
             && payload.len() < max_c_size
             && payload.len() <= MAX_BLOCK_SIZE as usize;

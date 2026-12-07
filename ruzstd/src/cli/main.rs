@@ -504,7 +504,11 @@ fn compress(
         let strategy = CompressionParameters::for_size(level, source_size).strategy;
         if !matches!(
             strategy,
-            Strategy::Greedy | Strategy::Lazy { .. } | Strategy::BtLazy2 | Strategy::DFast
+            Strategy::Greedy
+                | Strategy::Lazy { .. }
+                | Strategy::BtLazy2
+                | Strategy::DFast
+                | Strategy::Fast
         ) {
             return Err(format!(
                 "--long refused: would change the compressed bytes: long-distance matching is not \

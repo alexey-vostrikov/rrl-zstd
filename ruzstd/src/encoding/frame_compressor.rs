@@ -315,8 +315,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         assert!(
             !matches!(
                 strategy,
-                crate::encoding::parameters::Strategy::Fast
-                    | crate::encoding::parameters::Strategy::BtOpt
+                crate::encoding::parameters::Strategy::BtOpt
                     | crate::encoding::parameters::Strategy::BtUltra
                     | crate::encoding::parameters::Strategy::BtUltra2
                     | crate::encoding::parameters::Strategy::None

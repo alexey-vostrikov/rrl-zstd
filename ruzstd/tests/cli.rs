@@ -525,6 +525,40 @@ fn the_source_open_sentences_match_the_reference() {
     );
 }
 
+/// A broken pledge is the reference's `error 11`, in its own sentence.
+///
+/// The status matters as much as the text: `FIO_compressFilename` returns 11 for
+/// `ERROR(srcSize_wrong)` and 1 for everything else, and a script that checks `$?` sees the number.
+/// The printing differs too - the numbered errors carry no input name and end with a space - so
+/// both halves are pinned here rather than only the message.
+#[test]
+fn a_broken_pledge_answers_error_eleven() {
+    let scratch = Scratch::new("pledge-broken");
+    let output = run_in(
+        &scratch.path,
+        &["-q", "--stream-size=1000"],
+        Some(b"only twelve\n"),
+    );
+    assert_eq!(Some(11), output.status.code(), "the reference's code is 11");
+    assert_eq!(
+        "zstd: error 11 : Src size is incorrect \n",
+        String::from_utf8_lossy(&output.stderr),
+        "номер, двоеточие и пробел перед переводом строки - часть фразы"
+    );
+
+    // A pledge that holds compresses, so the refusal is about the mismatch and not about the flag.
+    let matched = run_in(
+        &scratch.path,
+        &["-q", "--stream-size=12"],
+        Some(b"only twelve\n"),
+    );
+    assert_eq!(
+        Some(0),
+        matched.status.code(),
+        "a matching pledge compresses"
+    );
+}
+
 /// `strerror`'s text is compared without Rust's `(os error N)` suffix.
 ///
 /// The check lives here rather than on the whole sentence because the sentence already pins it: if

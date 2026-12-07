@@ -214,6 +214,10 @@ fn main() -> ExitCode {
     }
 
     let mut failed = false;
+    // `FIO_compressFilename`'s exit code is not always 1: a broken pledge is 11 in the reference,
+    // and a script that checks the status sees the number. Kept as the largest code asked for so
+    // far, so several bad inputs still answer with the most specific failure rather than the last.
+    let mut exit_code: u8 = 0;
     for input in jobs {
         // `FIO_compressFilename`/`FIO_decompressSrcFile` refuse a directory by name, in a shape of
         // its own: no `path: ` prefix, a trailing space, `-- ignored`. Without `-r` that is the
@@ -239,14 +243,22 @@ fn main() -> ExitCode {
             }
         };
         if let Err(error) = run_one(&options, &input, reader) {
-            if options.quiet < 2 {
+            // A broken pledge is one of the reference's numbered errors, printed in its own shape:
+            // `zstd: error 11 : Src size is incorrect` with a trailing space and no input name.
+            // Every other failure keeps the `name: text` form.
+            if error == SRC_SIZE_INCORRECT {
+                if options.quiet < 2 {
+                    eprintln!("zstd: error 11 : {error} ");
+                }
+                exit_code = exit_code.max(11);
+            } else if options.quiet < 2 {
                 eprintln!("zstd: {}: {error}", display_name(&input));
             }
             failed = true;
         }
     }
     if failed {
-        ExitCode::from(1)
+        ExitCode::from(exit_code.max(1))
     } else {
         ExitCode::SUCCESS
     }
@@ -335,6 +347,14 @@ fn collect_files(dir: &Path, follow_links: bool, quiet: u8, out: &mut Vec<PathBu
         }
     }
 }
+
+/// `ERROR(srcSize_wrong)`'s text, and the reason a pledge is checked at all: the reference refuses
+/// a stream that does not match the size it was told, and this string is what a script greps for.
+///
+/// A constant rather than two literals because the exit code is chosen by comparing against it -
+/// the message and the number are one fact in the reference (`error 11`), and a typo in either must
+/// not leave them disagreeing.
+const SRC_SIZE_INCORRECT: &str = "Src size is incorrect";
 
 /// The name the reference gives an input in its own messages: standard input is `/*stdin*\`, not
 /// `-`, and a script that matches the message sees the same token either way.
@@ -428,7 +448,7 @@ fn run_one(options: &Options, input: &Path, reader: Box<dyn Read>) -> Result<(),
                     .read_to_end(&mut all)
                     .map_err(|error| format!("cannot read the input: {error}"))?;
                 if all.len() as u64 != pledged {
-                    return Err("Src size is incorrect".to_string());
+                    return Err(SRC_SIZE_INCORRECT.to_string());
                 }
                 (
                     Box::new(io::Cursor::new(all)) as Box<dyn Read>,

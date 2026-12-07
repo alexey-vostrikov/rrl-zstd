@@ -579,6 +579,23 @@ fn ins_trace(tag: &str, table: &str, idx: usize) {
     }
 }
 
+/// The stream of *stored sequences*, in the reference's own order and units: literals, offset,
+/// match length. Paired with [`ins_trace`] it separates a matcher that looks at the wrong place
+/// from one that looks at the right place and decides differently.
+#[inline(always)]
+fn seq_trace(lit_len: usize, offset: usize, match_len: usize) {
+    #[cfg(feature = "instrumentation")]
+    {
+        if std::env::var_os("INS_TRACE").is_some() {
+            std::eprintln!("SEQ {} {} {}", lit_len, offset, match_len);
+        }
+    }
+    #[cfg(not(feature = "instrumentation"))]
+    {
+        let _ = (lit_len, offset, match_len);
+    }
+}
+
 /// Bits of the long (eight-byte key) table in [`DFastWindow`]: `hashLog` of the reference's dfast
 /// row, `ZSTD_getCParams(3, 8_600_000, 0)` in zstd 1.4.8.
 const DFAST_HASH_LOG: u32 = 17;
@@ -5267,6 +5284,7 @@ impl MatchGenerator {
             macro_rules! emit {
                 ($lit_end:expr, $off:expr, $len:expr, $is_rep:expr) => {{
                     let lit_len = $lit_end - anchor;
+                    seq_trace(lit_len, $off, $len);
                     let off_base = crate::encoding::offset_history::code_offset(
                         &mut rep,
                         $off as u32,
@@ -5287,6 +5305,24 @@ impl MatchGenerator {
             // edge drift forward with `ip` and accept candidates up to one block further back than
             // the reference at the start of a block.
             let window_low = iend.saturating_sub(window);
+
+            // `U32 const maxRep = current - windowLow` at the block's *first* position: a repeat
+            // that reaches outside the prefix cannot be probed, so the reference zeroes it for the
+            // block and puts it back at the end. Both saved values have to outlive the loop, and
+            // the order of the two tests is the reference's - `offset_2` first.
+            let mut saved1 = 0usize;
+            let mut saved2 = 0usize;
+            {
+                let max_rep = core::cmp::min(dropped + ip, window);
+                if rep[1] as usize > max_rep {
+                    saved2 = rep[1] as usize;
+                    rep[1] = 0;
+                }
+                if rep[0] as usize > max_rep {
+                    saved1 = rep[0] as usize;
+                    rep[0] = 0;
+                }
+            }
             // The reference's step is not a function of the literal run: it starts at one after
             // every stored match and grows by one every `kStepIncr` positions walked, so the loop
             // walks consecutive bytes at first and sparser ones only in long literal runs.
@@ -5295,6 +5331,13 @@ impl MatchGenerator {
 
             while ip < ilimit {
                 let ip1 = ip + step;
+                // `if (ip1 > ilimit) goto _cleanup`: the reference stops searching before the
+                // block's tail rather than probing a position it would then have to skip. The
+                // tail becomes literals, and the difference is visible in the last sequences of a
+                // block.
+                if ip1 > ilimit {
+                    break;
+                }
                 let h2 = fast_hash(&buf, ip, 8, hbits_l);
                 let h = fast_hash(&buf, ip, mls, hbits_s);
                 let curr = dropped + ip;
@@ -5360,7 +5403,13 @@ impl MatchGenerator {
                     }
                 }
 
-                // 3. The short table. A hit here means "look one byte further in the long table
+                // `hl1 = ZSTD_hashPtr(ip1, ...)` then `idxl1 = hashLong[hl1]`, read on **every**
+                // iteration and after the cursor write above - so when both positions hash to the
+                // same slot the read sees `curr`, which is what the reference wants.
+                let hl1 = fast_hash(&buf, ip1, 8, hbits_l);
+                let match_index_l1 = table_long[hl1] as usize;
+
+                // 3. The short table. A hit here means "look one step further in the long table
                 // first"; only when that misses is the short candidate the one stored.
                 if found.is_none() && match_index_s > dropped {
                     let short_at = match_index_s - dropped;
@@ -5379,18 +5428,15 @@ impl MatchGenerator {
                         let mut match_start = ip;
                         let mut len = 4 + count_forward(&buf, 0, at + 4, ip + 4, iend);
 
-                        let h3 = fast_hash(&buf, ip + 1, 8, hbits_l);
-                        let match_index_l3 = table_long[h3] as usize;
-                        table_long[h3] = (curr + 1) as u32;
-                        if match_index_l3 > dropped {
-                            let at3 = match_index_l3 - dropped;
+                        if match_index_l1 > dropped {
+                            let at3 = match_index_l1 - dropped;
                             if at3 + FAST_HASH_READ <= iend
                                 && at3 >= window_low
-                                && read64(&buf, at3) == read64(&buf, ip + 1)
+                                && read64(&buf, at3) == read64(&buf, ip1)
                             {
-                                let l1 = 8 + count_forward(&buf, 0, at3 + 8, ip + 9, iend);
+                                let l1 = 8 + count_forward(&buf, 0, at3 + 8, ip1 + 8, iend);
                                 if l1 > len {
-                                    match_start = ip + 1;
+                                    match_start = ip1;
                                     at = at3;
                                     len = l1;
                                 }
@@ -5503,6 +5549,16 @@ impl MatchGenerator {
                 step = 1;
                 next_step = ip + DFAST_STEP_INCR;
             }
+
+            // The reference's cleanup, in its order: the second saved offset rotates into the
+            // first only when the first had been dropped and has since become valid again.
+            saved2 = if saved1 != 0 && rep[0] != 0 {
+                saved1
+            } else {
+                saved2
+            };
+            rep[0] = if rep[0] != 0 { rep[0] } else { saved1 as u32 };
+            rep[1] = if rep[1] != 0 { rep[1] } else { saved2 as u32 };
 
             if anchor < iend {
                 handle_sequence(Sequence::Literals {

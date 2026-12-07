@@ -255,3 +255,26 @@ The scaffolding plus all three fixes reproduces the 95/98-byte state and lives i
 refusal - a frame that decodes correctly while differing from the reference's is the quiet divergence
 this repository refuses to emit. Without `--long` nothing moves: levels 3, 5, 9 and 13 on both fixtures
 stay byte-identical.
+
+## The instrument is the blocker now
+
+The last round went into a divergence that does not exist. `seqdecode` records its positions as
+`scratch.buffer.len()`, and the decoder hands `execute_sequences` a **fresh output buffer per block** -
+so every position is block-relative. On the 8 MiB fixture the counter resets 82 times. Two dumps
+compared by position therefore line up the right sequences against the wrong numbers, and a sequence
+reported "at 262 217" is really 73 bytes into a block that starts somewhere else.
+
+That invalidates the specific claim in the previous section about where the third block diverges: the
+*sequences* reported there are right, the frame positions are not. Checked directly - the bytes at
+262 217 are `me(date):` and the source the reported offset points at is `) < 1:`, no match at all - which
+is how the mistake was caught.
+
+A first attempt to carry a running base between blocks (detect the reset by the position going
+backwards, promote the previous block's length into the base) made positions monotonic but overshot the
+input size by two blocks, so it was reverted rather than shipped: an instrument that produces
+confident wrong numbers is worse than one with a documented limitation.
+
+The next step is therefore not in the encoder at all: give the dump the block's frame offset from the
+decoder itself (the decoder knows it - it is `buffer`'s total across blocks, not its length), then redo
+the positional comparison. Every dfast conclusion after the fill work rests on numbers this instrument
+produced, so it has to be right before the pass's own insertions can be investigated.

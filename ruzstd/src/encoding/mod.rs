@@ -7,6 +7,8 @@ pub(crate) mod frame_header;
 /// Behind `zlib` because it is only reachable through that format.
 #[cfg(feature = "zlib")]
 pub mod gzip;
+#[cfg(feature = "lz4")]
+pub mod lz4;
 
 /// zlib's deflate, copied into this crate; behind `zlib` for the same reason as [`gzip`].
 #[cfg(feature = "zlib")]

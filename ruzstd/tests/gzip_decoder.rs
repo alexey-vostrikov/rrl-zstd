@@ -158,6 +158,7 @@ fn a_non_member_is_refused() {
 }
 
 #[test]
-fn an_empty_input_decodes_to_nothing() {
-    assert_eq!(Vec::<u8>::new(), decompress(b"").unwrap());
+fn an_empty_input_is_an_error() {
+    // flate2's `empty_error_once` and the reference's frame loop agree: no bytes is not a member.
+    assert!(matches!(decompress(b""), Err(Error::UnexpectedEof)));
 }

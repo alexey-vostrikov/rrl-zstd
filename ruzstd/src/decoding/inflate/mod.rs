@@ -83,46 +83,53 @@ pub enum Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The message text is zlib's, so a report reads the same whichever decoder produced it.
+        // The reference does not print zlib's message strings: `FIO_decompressGzFrame` prints
+        // `inflate error %d` for any `Z_DATA_ERROR` and `premature gz end` for `Z_BUF_ERROR`. So the
+        // first part of each line is exactly what the reference prints; the parenthetical detail is
+        // this crate's, and it is what makes the failure diagnosable.
+        if matches!(self, Self::UnexpectedEof) {
+            return f.write_str("premature gz end");
+        }
+        f.write_str("inflate error -3")?;
+        f.write_str(" (")?;
         match self {
-            Self::IncorrectHeader => f.write_str("gzip: incorrect header check"),
+            Self::IncorrectHeader => f.write_str("incorrect header check")?,
             Self::UnknownMethod { method } => {
-                write!(f, "gzip: unknown compression method {method}")
+                write!(f, "unknown compression method {method}")?;
             }
-            Self::UnknownFlags { flags } => {
-                write!(f, "gzip: unknown header flags set {flags:#06x}")
-            }
+            Self::UnknownFlags { flags } => write!(f, "unknown header flags set {flags:#06x}")?,
             Self::HeaderCrc { stored, calculated } => write!(
                 f,
-                "gzip: header crc mismatch: stored {stored:#06x}, header is {calculated:#06x}"
-            ),
-            Self::InvalidBlockType => f.write_str("gzip: invalid block type"),
-            Self::InvalidStoredLengths => f.write_str("gzip: invalid stored block lengths"),
+                "header crc mismatch: stored {stored:#06x}, header is {calculated:#06x}"
+            )?,
+            Self::InvalidBlockType => f.write_str("invalid block type")?,
+            Self::InvalidStoredLengths => f.write_str("invalid stored block lengths")?,
             Self::TooManySymbols { lengths, distances } => write!(
                 f,
-                "gzip: too many length or distance symbols ({lengths} + {distances})"
-            ),
-            Self::InvalidCodeLengths => f.write_str("gzip: invalid code lengths set"),
-            Self::InvalidBitLengthRepeat => f.write_str("gzip: invalid bit length repeat"),
-            Self::MissingEndOfBlock => f.write_str("gzip: invalid code -- missing end-of-block"),
-            Self::InvalidLengths => f.write_str("gzip: invalid literal/lengths set"),
-            Self::InvalidDistances => f.write_str("gzip: invalid distances set"),
-            Self::InvalidLengthCode => f.write_str("gzip: invalid literal/length code"),
-            Self::InvalidDistanceCode => f.write_str("gzip: invalid distance code"),
+                "too many length or distance symbols ({lengths} + {distances})"
+            )?,
+            Self::InvalidCodeLengths => f.write_str("invalid code lengths set")?,
+            Self::InvalidBitLengthRepeat => f.write_str("invalid bit length repeat")?,
+            Self::MissingEndOfBlock => f.write_str("invalid code -- missing end-of-block")?,
+            Self::InvalidLengths => f.write_str("invalid literal/lengths set")?,
+            Self::InvalidDistances => f.write_str("invalid distances set")?,
+            Self::InvalidLengthCode => f.write_str("invalid literal/length code")?,
+            Self::InvalidDistanceCode => f.write_str("invalid distance code")?,
             Self::DistanceTooFarBack { distance, produced } => write!(
                 f,
-                "gzip: invalid distance too far back ({distance} > {produced} produced)"
-            ),
+                "invalid distance too far back ({distance} > {produced} produced)"
+            )?,
             Self::IncorrectDataCheck { stored, calculated } => write!(
                 f,
-                "gzip: incorrect data check: stored {stored:#010x}, data is {calculated:#010x}"
-            ),
+                "incorrect data check: stored {stored:#010x}, data is {calculated:#010x}"
+            )?,
             Self::IncorrectLengthCheck { stored, calculated } => write!(
                 f,
-                "gzip: incorrect length check: stored {stored}, decoded {calculated}"
-            ),
-            Self::UnexpectedEof => f.write_str("gzip: unexpected end of file"),
+                "incorrect length check: stored {stored}, decoded {calculated}"
+            )?,
+            Self::UnexpectedEof => unreachable!("handled above"),
         }
+        f.write_str(")")
     }
 }
 
@@ -144,10 +151,14 @@ pub fn starts_with_frame(bytes: &[u8]) -> bool {
 ///
 /// Returns [`Error`] for a damaged member: the same conditions zlib reports as `Z_DATA_ERROR`.
 pub fn decompress(input: &[u8]) -> Result<Vec<u8>, Error> {
+    // No input at all is not an empty member: the reference rejects an empty source with
+    // `unexpected end of file` before it ever looks at a magic number (`fileio.c`, the frame loop),
+    // and zlib's `inflate` would answer `Z_BUF_ERROR` for the same reason.
+    if input.is_empty() {
+        return Err(Error::UnexpectedEof);
+    }
     let mut out = Vec::new();
     let mut offset = 0usize;
-    // An empty input is an empty gzip file, not a member: the reference writes one member even for
-    // zero bytes, so nothing at all means nothing to do.
     while offset < input.len() {
         let (decoded, consumed) = decompress_member(&input[offset..])?;
         out.extend_from_slice(&decoded);

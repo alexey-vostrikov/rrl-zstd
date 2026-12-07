@@ -418,6 +418,16 @@ fn decompress(
     // bytes, which is why `zstd -d file.gz` needs no flag. The peek does not consume, so a
     // non-lz4 input reaches the zstd path exactly as before.
     #[cfg(feature = "lz4")]
+    // `fileio.c` rejects an empty source before it looks at a magic number, whichever format the
+    // file was meant to be: "srcFile is empty (which is invalid)".
+    if reader
+        .fill_buf()
+        .map_err(|error| format!("cannot read: {error}"))?
+        .is_empty()
+    {
+        return Err("unexpected end of file".to_string());
+    }
+
     if peek_is_lz4(&mut reader)? {
         return decompress_lz4(options, input, reader, test_only, sink.as_deref());
     }

@@ -40,14 +40,15 @@ equality above certifies that bound and nothing else.
 
 ## The frames still differ, and the difference is in the segments
 
-Frames, against the one-shot reference with the same window:
+Frames, against the one-shot reference with the same window (`4cb5864` onwards; the numbers before
+that fix are in its message):
 
-| input | level | ours | reference | |
+| input | level | ours | reference | difference |
 |---|---|---|---|---|
-| 512 KiB | 5 | 121 162 | 121 193 | differs, ours smaller |
-| 512 KiB | 9 | 115 314 | 115 367 | differs, ours smaller |
-| 8 MiB | 5 | 1 755 763 | 1 757 458 | differs, ours smaller |
-| 8 MiB | 9 | 1 661 559 | 1 664 323 | differs, ours smaller |
+| 512 KiB | 5 | 121 162 | 121 193 | −31 |
+| 512 KiB | 9 | 115 311 | 115 367 | −56 |
+| 8 MiB | 5 | 1 756 789 | 1 757 458 | −669 |
+| 8 MiB | 9 | 1 662 420 | 1 664 323 | −1 903 |
 
 Localised on the 512 KiB fixture at level 9. Decoding both frames (`seqdecode`) gives streams that
 agree until offset 34 112 and converge again at 34 151; the first differing sequence is:
@@ -65,6 +66,41 @@ catch-up (`ZSTD_ldm_limitTableUpdate`), and the trailing literals the segment re
 The direction is consistent: ours is smaller on all four rows, so we are accepting a match the
 reference rejects rather than missing one, which points at a table entry that exists here and not
 there.
+
+## The entry, by position
+
+That guess is now a measurement. A debug copy of the reference prints the row candidate list
+(`matchBuffer`, the indices `ZSTD_RowFindBestMatch` is about to compare) for the position in
+question. The reference's index space starts at 0 for its own base, and `curr = input offset + 2`
+(`ZSTD_WINDOW_START_INDEX`), so input 34 112 is `curr = 34 114`:
+
+    CAND curr=34114 nbMatches=10 lowLimit=2 nextToUpdate=34114
+         idxs: 28438 25025 23809 23362 22644 22623 22474 21774 21730 19618
+
+    CAND curr=34115 nbMatches=1 nextToUpdate=34115
+         idxs: 15035
+
+and the two searches returned, at those positions, `ml=5 offBase=5679` (offset 5 676, source 28 438 -
+the first candidate) and `ml=5 offBase=19083` (offset 19 080, source 15 035).
+
+Two things follow, and neither is a counting difference:
+
+- at the position where the two encoders part ways, the reference's row does **not** hold the entry
+  for input 15 032 (`curr` 15 034) at all. Ours does - that is the entry our row search returns, and
+  the bytes there really do match six of them, which is why our frame is the smaller one;
+- the reference does hold the *next* position, 15 033 (`curr` 15 035), and sees it one position
+  later as a five-byte match. So this is not "the reference never had that data in its table"; one
+  position of it is missing while its neighbour is present.
+
+The tag cannot explain the absence: a tag is a hash of the bytes at the position, and the six bytes
+at input 15 032 equal the six at 34 112 by construction, so had 15 032 been inserted its tag would
+match the query's and it would appear in the list. The entry was never inserted.
+
+Which leaves the insertion policy as the suspect - `ZSTD_row_update_internal` inserts everything up
+to `ip` except when the gap exceeds 384 bytes, where it keeps 96 positions at the start and 32
+before the cursor and drops the middle, and `lazySkipping` drops the stretch outright. Why exactly
+15 032 falls outside what the reference keeps, while 15 033 is inside it, is the next question; the
+instrument for it is a print of the insertion range in `ZSTD_row_update_internalImpl`.
 
 ## What the harness itself taught
 

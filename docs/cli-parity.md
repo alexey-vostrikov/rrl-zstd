@@ -7,7 +7,12 @@ patching it would defeat the point.
     scripts/cli-parity.sh                 # our release build, the cached 1.6.0 sources
     scripts/cli-parity.sh -z /path/zstd -r /path/1.6.0
 
-Current: **28 of 55 scripts pass**, 27 fail, `file-stat/*` excluded (9 scripts, see below).
+Current: **19 of 55 scripts pass**, 36 fail, `file-stat/*` excluded (9 scripts, see below).
+
+The tally moves by a script or two between runs of the *same* binary, because a few scripts depend on
+what the previous one left in the scratch directory. So the number alone is not evidence of progress:
+a change is measured by running the old binary and the new one in the same session and diffing the two
+failure lists. That comparison is what the per-commit notes record.
 
 ## Why the script runs one directory at a time
 
@@ -23,22 +28,24 @@ the second and every later directory exited before running a single script. A cr
 `FAIL:` line, and counting `FAIL:` lines alone therefore reported those directories as passing:
 that produced a "55/55" that was pure artefact while the CLI still refused `--format=gzip`. The
 script now clears `bin/symlinks` before each directory and treats a nonzero runner exit as that
-whole directory failing. 28/55 is what the tree actually is.
+whole directory failing. 19/55 is what the tree actually is.
 
 ## What fails, by class
 
 | scripts | cause | task |
 |---|---|---|
-| `compression/*` (11) | flags this CLI refuses because they change the frame: `--adapt` and `--rsyncable` (4.23), `--patch-from` (4.22), `--long`/LDM (4.20), MT (`-T`, `--jobsize`, 4.21), `--format=gzip` (4.24) | 4.20–4.24 |
-| `file-handling/*` (12) | the reference's source-identity and parent-directory race guards: exact sentences (`zstd: <name> changed while opening -- ignored`), inode/size re-checks, and the `LD_PRELOAD` interposer in `tests/cli-tests/common/*.c` | ZSTD-4.18 |
-| `decompression/{golden,pass-through,skippable-overlap}` (3) | `-l`/`-d` over skippable frames and overlaps, pass-through edge cases | ZSTD-4.19 |
+| `compression/*` (11) | flags this CLI refuses because they change the frame: `--adapt` and `--rsyncable` (4.23), `--patch-from` (4.22), `--long`/LDM (4.20), MT (`-T`, `--jobsize`, 4.21); `--no-compress-literals` and `--stream-size` are the honest refusals named below | 4.20–4.24 |
+| `file-handling/*` (11) | the reference's source-identity and parent-directory race guards: exact sentences (`zstd: <name> changed while opening -- ignored`), inode/size re-checks, and the `LD_PRELOAD` interposer in `tests/cli-tests/common/*.c` | ZSTD-4.18 |
 | `determinism/{basic,multithread}` (2) | md5 of the stream at every level 1..19 and with `--long=18`; the level part already matches - `--long` is what is missing | ZSTD-4.20, 4.21 |
 | `dict-builder/*` (3) | `--train` through `dict_builder` | ZSTD-4.14 |
 | `progress/*` (2) | the progress meter | ZSTD-4.15 |
-| `basic/{list-short-skippable,bench-decompress-multiple}` (2) | `-l` over skippable/truncated headers; `-b` over several files | ZSTD-4.13, ZSTD-4.16 |
+| `basic/{list-short-skippable,bench-decompress-multiple}` (2) | `-l` over a skippable frame ahead of the header; `-b` over several files | ZSTD-4.13, ZSTD-4.16 |
 | `cltools/{zstdgrep,zstdless}` (2) | the `zstdgrep`/`zstdless` wrappers, which the suite installs next to the binary | ZSTD-4.19 |
-| `basic/memlimit_alias.sh` (1) | `--memory`'s alias spelling beside a `--long` window | ZSTD-4.24 follow-up |
-| `compression/*` (whole directory) | the runner aborts the directory on a failing `setup_once`; the per-script reasons are listed above | 4.20–4.24 |
+| `dictionaries/*` | the runner aborts the directory on its failing `setup_once` (`--train`) | ZSTD-4.14 |
+| `compression/golden.sh` (1) | needs `--output-dir-mirror` beside `-rf` and `--target-compressed-block-size` | 4.24 follow-up |
+
+Fixed by the `-r` and pass-through work (`af7d4ba`, `af5c1d2`): `decompression/golden.sh`,
+`decompression/pass-through.sh`, `decompression/skippable-overlap.sh`.
 
 ## Excluded: `file-stat/*` (9 scripts)
 
@@ -65,3 +72,10 @@ compared byte for byte; `basic/args.sh` matches the two error shapes (`Incorrect
 followed by the usage block, and `error: missing command argument ` without it); `basic/memlimit*`
 matches the suffix grammar and the two failure messages; `basic/output_dir*` matches the
 empty-directory refusal and the collision sentence; `zstd-symlinks/zstdcat.sh` matches pass-through.
+
+Since the pass-through work the decompression side matches on more than messages: `-d` picks the
+decoder by magic in the reference's order, a skippable frame is walked over, a short input is
+`unknown header`, an unknown one is `unsupported format `, and the per-file summary is
+`%-20s: %llu bytes ` character for character. Two deliberate differences remain, both named in the
+code: xz/lzma is recognised but has no decoder here, and gzip/lz4 need their features enabled at
+build time.

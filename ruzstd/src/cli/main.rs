@@ -538,6 +538,37 @@ fn compress(
             .map_err(|error| format!("cannot write the output: {error}"))?;
         return Ok(());
     }
+    // `--long` and the strategy: checked here, before the output file exists.
+    //
+    // The check used to run after `File::create` below, so a refusal left a zero-length `.zst`
+    // behind - a file a caller that ignored the exit status reads as a valid empty frame. The
+    // reference creates nothing it then refuses, and neither will this.
+    //
+    // The strategy a level runs depends on the source size, so the question can only be asked
+    // where the size is known. `fast` and `dfast` run one whole-block pass and have no per-position
+    // loop for long matches to cut into segments, and from `btopt` up the reference feeds them to
+    // the optimal parser as candidates instead of storing them. Neither path is implemented, and
+    // the assertion in `set_long_distance_matching` is the last line of defence behind this.
+    if options.long.is_some() {
+        let strategy =
+            CompressionParameters::for_size(CompressionLevel::numeric(numeric), source_size)
+                .strategy;
+        if !matches!(
+            strategy,
+            Strategy::Greedy
+                | Strategy::Lazy { .. }
+                | Strategy::BtLazy2
+                | Strategy::DFast
+                | Strategy::Fast
+        ) {
+            return Err(format!(
+                "--long refused: would change the compressed bytes: long-distance matching is not \
+                 implemented for the {strategy:?} search this level uses at this size: fast runs \
+                 one whole-block pass that cannot be cut around a long match, and the optimal \
+                 parsers take long matches as candidates instead of storing them"
+            ));
+        }
+    }
     let target: Box<dyn Write> = match &sink {
         Some(path) => {
             Box::new(BufWriter::new(File::create(path).map_err(|error| {
@@ -576,28 +607,8 @@ fn compress(
     // and `btlazy2` for a large one - so the "can this search be cut around a long match" question
     // can only be answered here, where the size is known. Asking it from the argument parser, which
     // has no size, picks the large row and then panics on a small file.
+    // `--long` is validated before the output is created - see the top of this function.
     if let Some(window_log) = options.long {
-        let strategy = CompressionParameters::for_size(level, source_size).strategy;
-        if !matches!(
-            strategy,
-            Strategy::Greedy
-                | Strategy::Lazy { .. }
-                | Strategy::BtLazy2
-                | Strategy::DFast
-                | Strategy::Fast
-        ) {
-            return Err(format!(
-                "--long refused: would change the compressed bytes: long-distance matching is not \
-                 implemented for the {strategy:?} search this level uses at this size: fast runs \
-                 one whole-block pass that cannot be cut around a long match, and the optimal \
-                 parsers take long matches as candidates instead of storing them"
-            ));
-        }
-        // `btlazy2` needs no special case any more. It used to refuse past two windows because the
-        // tree's descent counted matches past the end of the literal segment - and, once the window
-        // trimmed, counted through the wrong `base` entirely - so the tree was linked differently
-        // from the reference's and the frame decoded to different bytes. Both are fixed, and levels
-        // 11 to 15 are byte-identical to the reference at window log 18 on 512 KiB and on 8 MiB.
         compressor.set_long_distance_matching(window_log);
     }
     // `--row-match-finder` / `--no-row-match-finder`: the row's own answer is what the reference

@@ -428,6 +428,53 @@ fn a_corrupted_checksum_is_detected() {
 // The recorded differences: keys the reference honours and this build refuses.
 // ---------------------------------------------------------------------------------------------
 
+/// A refused run creates no output file.
+///
+/// The `--long` check used to run after `File::create`, so a refusal left a zero-length `.zst`
+/// behind - a file that a caller ignoring the exit status reads as a valid empty frame. The check
+/// now runs before the sink exists, and this pins that: the refusal is the run, and the run leaves
+/// nothing behind.
+///
+/// Level 13 on a small source is `btopt`, where this port does not implement long-distance
+/// matching, so the refusal is predictable; level 3 on the same source is `greedy`, which does, and
+/// it must still write its file.
+#[test]
+fn a_refused_run_leaves_no_output_file() {
+    let scratch = Scratch::new("refusal-leaves-no-output");
+    fs::write(scratch.path.join("small.bin"), b"abcabcabc\0\0\0").expect("write");
+
+    let refused = run(
+        &scratch,
+        &["-f", "-13", "--long", "small.bin", "-o", "small.zst"],
+    );
+    assert_eq!(Some(1), refused.status.code(), "refusal fails the run");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("--long refused"),
+        "the refusal must say why: {}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(
+        !scratch.path.join("small.zst").exists(),
+        "a refusal must not leave a truncated frame behind"
+    );
+
+    // The same source at a level whose strategy can carry long matches still writes its output,
+    // so the refusal is about this level and not about `--long` in general.
+    let accepted = run(
+        &scratch,
+        &["-f", "-3", "--long", "small.bin", "-o", "small3.zst"],
+    );
+    assert_eq!(Some(0), accepted.status.code(), "level 3 accepts --long");
+    assert!(
+        scratch
+            .path
+            .join("small3.zst")
+            .metadata()
+            .is_ok_and(|m| m.len() > 0),
+        "an accepted run writes a non-empty frame"
+    );
+}
+
 /// `FIO_openSrcFile`'s sentences, character for character, on the five ways a source can be unfit.
 ///
 /// The reference stats before it opens, so a missing name is `can't stat x : ... -- ignored ` -

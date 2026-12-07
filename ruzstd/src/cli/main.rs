@@ -513,6 +513,28 @@ fn compress(
                  optimal parsers take long matches as candidates instead of storing them"
             ));
         }
+        // `btlazy2` works, but only while the binary tree's buffer is not trimmed: past two windows
+        // the tree drops its front, and from that block on the long-match path produces the wrong
+        // bytes - not a different frame, a frame that decodes to something else. Measured at level
+        // 13, window log 18: 512 KiB (exactly two windows) is byte-identical to the reference, while
+        // 1 MiB is wrong from block 4 and 8 MiB decodes a block to 131 093 bytes against a maximum
+        // of 131 072. The cut is what the corruption starts at, so the refusal is placed at the cut
+        // rather than at whatever input size happened to be measured.
+        if matches!(strategy, Strategy::BtLazy2) {
+            let window = 1u64 << window_log;
+            if let Some(size) = source_size {
+                if size > 2 * window {
+                    return Err(format!(
+                        "--long refused: would produce a frame that decodes to the wrong bytes: the \
+                         {strategy:?} search keeps its tree in a buffer trimmed once the input \
+                         passes two windows ({size} bytes against {window}-byte window log \
+                         {window_log}), and the long-match path does not survive that trim. Nothing \
+                         in the frame says so - the block length stays legal while the content \
+                         changes - so this is refused rather than written"
+                    ));
+                }
+            }
+        }
         compressor.set_long_distance_matching(window_log);
     }
     compressor.set_source(reader);

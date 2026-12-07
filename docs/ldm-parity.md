@@ -67,41 +67,29 @@ both fixtures is still byte-identical to the reference.
 
 ## What is left, on the 512 KiB fixture at level 9
 
-The streams agree up to input 454 052 and converge again at 454 164; the whole difference is twelve
-bytes:
+The streams agree up to input 454 021 and converge again at 454 133; the whole difference is one
+decision inside an LDM literal segment:
 
-    reference  lit=13  off= 3903  ml=99
-    ours       lit= 0  rep=1      ml=12   then lit=1 off=3903 ml=99
+    reference  13 literals        454021 .. 454034,   then off=3903 ml=99  -> 454133
+    ours       off=84 ml=12       454021 .. 454033,   then 1 literal, off=3903 ml=99 -> 454133
 
-An earlier reading of this - "our segment bound is not the reference's" - was **wrong**, and the
-traces now say so. Printing every segment the encoder hands the block compressor:
+We take a twelve-byte match at offset 84 where the reference writes thirteen literals; the long
+match that follows is the same on both sides and starts one byte later here because of it.
 
-    SEG frame_start=409600 lit_end=453651 ml=95 off=6215
-    SEG frame_start=409600 lit_end=453746 ... (the 298-literal segment)
-    SEG frame_start=409600 lit_end=454063 ml=99 off=3903
+Two readings that were wrong before this one, both corrected by traces rather than argument:
 
-454 063 is exactly the reference's segment end: its loop runs with `iend = 454065` in its own index
-space, which starts at 0 for the frame's first byte and reserves two (`ZSTD_WINDOW_START_INDEX`), so
-its 454 065 is our 454 063. The LDM list the encoder uses is the harness's list, sequence for
-sequence - the equality established earlier holds on this path too.
+- "our segment bound is not the reference's" - no. Printing every segment the encoder hands the
+  block compressor shows `lit_end=454063` before the 99-byte long match, which is the reference's
+  `iend = 454065` in its own index space (it reserves two bytes at the front,
+  `ZSTD_WINDOW_START_INDEX`). Segments agree.
+- "the difference is at 454 052 and is a repeat" - no. The divergent sequence *ends* at 454 133; the
+  decision is at 454 021, and the offset is 84, not a repcode. Summing `(lit, match)` columns gives
+  endpoints, not starts; reading a row as a start moves every conclusion by one sequence.
 
-What differs is the loop's last position. The reference's rule is `ilimit = iend - 16` for the row
-path, so with `iend = 454 063` it stops at 454 047; the 13 bytes from 454 052 are tail literals.
-This crate searched at 454 052 - the tail test `block_end - suffix_idx <= tail` should have stopped
-it there with 11 bytes left - and took a 12-byte repeat, which then ends one byte past the segment
-end.
+So the question left is a single probe: why this crate searches at 454 021 in a segment that ends at
+454 063 while the reference does not - the reference's loop bound there is `ilimit = iend - 16`, and
+454 021 is well inside it, so the answer is not the bound but what the loop found and rejected.
 
-So the next question is narrower than every one before it: why the tail test admitted a probe at
-454 052 in a segment ending at 454 063. The two candidates are the value `block_end()` returned at
-that moment (the segment end is set per long match, and the last segment's end may be taken from the
-block rather than the segment) and the `tail` value for the row path (`SEARCH_TAIL +
-ROW_HASH_CACHE_SIZE` = 16), whose arithmetic is the same in both implementations.
-
-Two pitfalls recorded, both of which cost time here:
-
-- `suffix_idx` and `block_end` are **block-relative**, and the frame position of a block-relative
-  index is `flat_dropped + (flat.len() - block_len) + index`. A diagnostic keyed on a frame offset
-  prints nothing and reads as "the search never happens".
-- the reference's own offsets are two below the frame's (`ZSTD_WINDOW_START_INDEX`), so a comparison
-  of the two index spaces off by two looks like a real divergence in exactly the position that is
-  actually equal.
+The instrument for it already exists: the debug copy of the reference prints `LOOP ip=... ilimit=...
+iend=... off1=... off2=...` for its own index space, and this crate's `TRACE_POS` prints what its
+search returned. Comparing the two at 454 021 (reference index 454 023) is the next step.

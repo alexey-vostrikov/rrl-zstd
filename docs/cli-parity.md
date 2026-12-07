@@ -7,24 +7,32 @@ patching it would defeat the point.
     scripts/cli-parity.sh                 # our release build, the cached 1.6.0 sources
     scripts/cli-parity.sh -z /path/zstd -r /path/1.6.0
 
-Current: **25 of 55 scripts pass**, 30 fail, `file-stat/*` excluded (9 scripts, see below).
+Current: **27 of 55 scripts pass**, 28 fail, `file-stat/*` excluded (9 scripts, see below).
 
-Of those 25, **13 are evidence that the binary works**: they pass with this binary and fail with
-`/bin/false`, which is 12/55. The canary reports `cltools/*` and `zstd-symlinks/*` in aggregate
-rather than per script, because their `setup` runs `zstd file` and a broken binary aborts the whole
-directory - so the count is measured, but two of the thirteen are named by directory, not by file. The other 12 pass with `/bin/false`
-installed as `zstd`, so their PASS says the harness ran and nothing about this CLI. The way to tell
-them apart is to run the suite against a binary that cannot possibly be right:
+The control run - the same suite with `/bin/false` installed as `zstd` - passes 12. Comparing the two
+lists of failures, the 27 split three ways:
+
+| | count | what it means |
+|---|---|---|
+| fails with `/bin/false`, passes here | 23 | evidence that this binary works |
+| passes both here and with `/bin/false` | 4 | the harness ran; says nothing about this CLI |
+| passes with `/bin/false`, fails here | 8 | also nothing about this CLI - with a binary that does nothing, nothing gets checked |
+
+So **23 of 27 are evidence**, up from 13 at the previous count. The control run lists `cltools/*` and
+`zstd-symlinks/*` in aggregate rather than per script, because their `setup` runs `zstd file` and a
+broken binary aborts the whole directory - so those two entries stand for more than two scripts, and
+23 is a count of report lines, not of files.
 
     scripts/cli-parity.sh -z /bin/false     # 12/55 - these passes mean nothing
-    scripts/cli-parity.sh                   # 25/55 - the difference is the real evidence
+    scripts/cli-parity.sh                   # 27/55 - the difference is the real evidence
 
-The 12 are `cltools/{zstdgrep,zstdgrep-multiple-files,zstdless}.sh`,
-`compression/gzip-compat.sh`, `decompression/detectErrors.sh`,
-`dictionaries/{dictionary-mismatch,golden}.sh`, `file-handling/{create,dst-rm,search-only,sigint,
-source-identity,source-rm,source-size}-parent-race.sh` and `zstd-symlinks/zstdcat.sh`. Most of them
-run a wrapper (`zstdgrep`, `zstdless`) or a guard that exits early (`[ -z "$EXEC_PREFIX" ] || exit 0`,
-the 32-bit check), so the binary never decides the outcome.
+The 8 that pass only with `/bin/false` are `compression/gzip-compat.sh` and
+`file-handling/{create,dst-rm,search-only,sigint,source-identity,source-rm,source-size}-parent-race.sh`.
+Seven of those eight drive a race through an `LD_PRELOAD` interposer that hooks `fopen`, while this
+port opens with `open64`, so the hook never fires: with a real binary the scenario does not happen and
+the script's own grep fails, while `/bin/false` produces no output at all and the grep passes on an
+empty file. That is why they are counted as neither evidence nor a defect here - see ZSTD-4.18 for the
+re-check that this port does perform.
 
 The tally moves by a script or two between runs of the *same* binary, because a few scripts depend on
 what the previous one left in the scratch directory. So the number alone is not evidence of progress:
@@ -80,12 +88,20 @@ whole directory failing.
   name in those sentences is carried by their own grammar, so the open had to move out of `run_one`
   and into `main`, where the message can be printed without a prefix. `-f` widens the accepted kinds
   to block devices and no further (`/dev/null` stays refused), matching the reference.
+- `--[no-]compress-literals`, `--stream-size`, `--size-hint`:
+  `compression/compress-literals.sh`, `compression/stream-size.sh`. 25 → 27. The literal switch
+  reaches four places - the literals section, the optimal parser's price (eight bits a literal), the
+  base prices, and the block splitter's size estimate - and the last one was the one that moved the
+  cuts: five blocks where the reference writes six. `--stream-size` pledges a size for a stream and
+  refuses a broken pledge with the reference's `error 11`. `--size-hint` picks a parameter row and is
+  exact from 128 KiB up; below that the window would be smaller than one block, which this matcher
+  cannot express - see `docs/ldm-parity.md`.
 
 ## What fails, by cause
 
 | scripts | cause |
 |---|---|
-| `compression/{adapt,compress-literals,stream-size}.sh` | encoder switches that change the bytes, refused loudly on purpose: `--adapt refused: … changes the frame per block`, `--no-compress-literals refused: … forcing literal mode changes the frame`, `--stream-size refused: … the frame content size in the header would change`. `stream-size.sh` also wants `--size-hint`, refused for the same reason: the hint picks the parameter row. |
+| `compression/adapt.sh` | the encoder switch that changes the bytes, refused loudly on purpose: `--adapt refused: … changes the frame per block`. |
 | `compression/{levels,patch-from,mt-stream-size}.sh` | flags the parser does not know at all, answered `Incorrect parameter`: `--max` (levels.sh), `--patch-from=` (patch-from.sh), `--jobsize=` (mt-stream-size.sh). `levels.sh` also expects `--fast=5000000000` to overflow 32 bits and `ZSTD_CLEVEL` to set the level; `--max` is what stops it first. |
 | `compression/{multi-threaded,mt-stream-size}.sh`, `determinism/multithread.sh` | multithreading. `-T` is accepted as a no-op with a note (`single-threaded: the frame is that of one thread`), but `--jobsize`, `--auto-threads` and the multithreaded frame are absent, so the scripts read a single-threaded frame and the `-T` md5s cannot match. |
 | `compression/{verbose-wlog}.sh` | verbose output. Both scripts read `-vv` output and `-l -v` output, and the reference opens both with its banner line `*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***`, which this CLI does not print. Everything after the banner in `-l -v` does match, character for character, on a single-frame file. |

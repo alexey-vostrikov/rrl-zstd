@@ -517,31 +517,11 @@ fn compress(
                  parsers take long matches as candidates instead of storing them"
             ));
         }
-        // `btlazy2` still refuses `--long` past two windows, for a narrower reason than before. The
-        // corruption is gone: the descent's byte comparison was reading past the block edge and is
-        // fixed, so 512 KiB and 1 MiB at window log 18 are byte-identical to the reference and the
-        // 8 MiB frames decode correctly. What remains is a divergence in the tree's own links once
-        // the buffer is trimmed - measured at level 13 on 8 MiB: the node at 3 989 787 is a leaf in
-        // the reference and carries a child here, and the search at 3 990 940 descends through it to
-        // a 16-byte match the reference never sees. That costs one byte at level 13, four at 14, and
-        // gains three at 15. A frame one byte off parity is still not parity, so the cut stays where
-        // the divergence starts rather than where the corruption used to.
-        if matches!(strategy, Strategy::BtLazy2) {
-            let window = 1u64 << window_log;
-            if let Some(size) = source_size {
-                if size > 2 * window {
-                    return Err(format!(
-                        "--long refused: does not reach byte parity with the reference: the \
-                         {strategy:?} search keeps its tree in a buffer trimmed once the input \
-                         passes two windows ({size} bytes against {window}-byte window log \
-                         {window_log}), and past that trim the tree's links diverge from the \
-                         reference's. The frame decodes correctly and is off by a few bytes, not \
-                         more - but a frame that is off by a few bytes is not the same frame, so \
-                         this is refused rather than written"
-                    ));
-                }
-            }
-        }
+        // `btlazy2` needs no special case any more. It used to refuse past two windows because the
+        // tree's descent counted matches past the end of the literal segment - and, once the window
+        // trimmed, counted through the wrong `base` entirely - so the tree was linked differently
+        // from the reference's and the frame decoded to different bytes. Both are fixed, and levels
+        // 11 to 15 are byte-identical to the reference at window log 18 on 512 KiB and on 8 MiB.
         compressor.set_long_distance_matching(window_log);
     }
     compressor.set_source(reader);

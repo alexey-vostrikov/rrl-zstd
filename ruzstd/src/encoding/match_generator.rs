@@ -1081,7 +1081,6 @@ fn read64(buf: &[u8], at: usize) -> u64 {
 /// Length of the common prefix of `buf[a..end]` and `buf[b..end]`, eight bytes at a
 /// time. `end` is the end of the current block: a match may not run into bytes that do
 /// not exist yet.
-#[inline(always)]
 fn count_forward(buf: &[u8], base: usize, a: usize, b: usize, end: usize) -> usize {
     let (a, b, end) = (a - base, b - base, end - base);
     // `saturating_sub`, not `-`: a tree descent can reach a position whose guaranteed common length
@@ -1694,8 +1693,16 @@ impl BtTree {
         // (`zstd_lazy.c:303`). With a window narrower than the ring those two differ by exactly the
         // gap that left this port writing children the reference never writes.
         bt_low: usize,
+        // Where the comparison stops, absolute. The reference passes the caller's `iend` into both
+        // `ZSTD_insertBt1` and `ZSTD_insertDUBT1`, and inside `ZSTD_ldm_blockCompress` that is the
+        // *literal segment's* end. Using the end of the whole buffer instead let a descent count
+        // past the segment and even past the block: at 3 989 787 it saw 24 bytes where the segment
+        // allowed 0 beyond nine, kept descending, and wrote node 3 989 267 a child the reference
+        // leaves empty - which the search at 3 990 940 then followed to a 16-byte match that is not
+        // there.
+        end: usize,
     ) -> (usize, usize) {
-        let iend = self.base + data.len();
+        let iend = end;
         // The loop reads these every visit; copied out so it does not reload `self` from the stack.
         // The ring itself is bound after `lowest_match_index`, which needs `&self`.
         let base = self.base;
@@ -1782,6 +1789,7 @@ impl BtTree {
             }
 
             if s[match_index + match_length - base] < s[curr + match_length - base] {
+                {}
                 nodes[smaller_ptr] = match_index as u32;
                 common_smaller = match_length;
                 if match_index <= bt_low {
@@ -1793,6 +1801,7 @@ impl BtTree {
                 smaller_ptr = 2 * node + 1;
                 match_index = nodes[2 * node + 1] as usize;
             } else {
+                {}
                 nodes[larger_ptr] = match_index as u32;
                 common_larger = match_length;
                 if match_index <= bt_low {
@@ -1819,8 +1828,15 @@ impl BtTree {
     /// This is the *optimal parser's* insertion, a full descent per position. `btlazy2` does not
     /// use it: see [`Self::update_dubt`] for what it does instead and why the difference is worth
     /// 12 node visits per position.
-    fn insert_bt1(&mut self, data: &[u8], curr: usize, nb_compares: u32, mls: usize) -> usize {
-        let iend = self.base + data.len();
+    fn insert_bt1(
+        &mut self,
+        data: &[u8],
+        curr: usize,
+        nb_compares: u32,
+        mls: usize,
+        end: usize,
+    ) -> usize {
+        let iend = end;
         // The reference asserts `ip <= iend - 8`: the hash reads eight bytes. A block shorter than
         // that has no tree to speak of, and nothing to insert.
         if curr + 8 > iend {
@@ -1834,7 +1850,7 @@ impl BtTree {
         // `ZSTD_insertBt1`: the descent stops at the ring's own edge.
         let bt_low = curr.saturating_sub(self.mask);
         let (best_length, match_end_idx) =
-            self.descend(data, curr, match_index, nb_compares, bt_low);
+            self.descend(data, curr, match_index, nb_compares, bt_low, end);
 
         let positions = if best_length > 384 {
             192.min(best_length - 384)
@@ -1887,7 +1903,14 @@ impl BtTree {
     ///
     /// The first candidate is the chain link [`Self::update_dubt`] left in the node's *smaller*
     /// slot, not a hash lookup: the hash already points at the newest position of the bucket.
-    fn insert_dubt1(&mut self, data: &[u8], curr: usize, nb_compares: u32, unsort_limit: usize) {
+    fn insert_dubt1(
+        &mut self,
+        data: &[u8],
+        curr: usize,
+        nb_compares: u32,
+        unsort_limit: usize,
+        end: usize,
+    ) {
         let match_index = self.nodes[2 * (curr & self.mask)] as usize;
         // The mark needs no explicit clearing: `descend` finishes by writing 0 to both of this
         // position's slots, which is exactly how the reference drops it.
@@ -1906,7 +1929,7 @@ impl BtTree {
         // 2 498 319's child slot, which the reference leaves alone. The later search at 2 641 018
         // followed that link instead of the reference's chain on to 1 292 656, and took 18 bytes
         // through 129 231 where the reference takes 32 through 1 348 362.
-        self.descend(data, curr, match_index, nb_compares, unsort_limit);
+        self.descend(data, curr, match_index, nb_compares, unsort_limit, end);
     }
 
     /// Whether a node still carries the unsorted mark. Read from the slot itself, as the reference
@@ -1928,10 +1951,17 @@ impl BtTree {
     /// it - so positions that the forward pass stepped over without searching are still entered.
     /// `btlazy2` uses [`Self::update_dubt`] instead, which is the same idea with a far cheaper and
     /// approximate insertion.
-    fn update_tree(&mut self, data: &[u8], target: usize, nb_compares: u32, mls: usize) {
+    fn update_tree(
+        &mut self,
+        data: &[u8],
+        target: usize,
+        nb_compares: u32,
+        mls: usize,
+        end: usize,
+    ) {
         let mut idx = self.next_to_update;
         while idx < target {
-            let step = self.insert_bt1(data, idx, nb_compares, mls);
+            let step = self.insert_bt1(data, idx, nb_compares, mls, end);
             idx += step;
         }
         self.next_to_update = target;
@@ -1977,7 +2007,7 @@ impl BtTree {
         }
         // `ZSTD_updateTree_internal`, which `ZSTD_btGetAllMatches_internal` does next: the forward
         // pass skips positions when it steps over literals, and this fills them in.
-        self.update_tree(data, curr, nb_compares, mls);
+        self.update_tree(data, curr, nb_compares, mls, iend);
         if curr + mls > iend {
             return 0;
         }
@@ -2251,7 +2281,7 @@ impl BtTree {
         match_index = previous_candidate;
         while match_index != 0 {
             let next_candidate = self.nodes[2 * (match_index & self.mask) + 1] as usize;
-            self.insert_dubt1(data, match_index, nb_candidates, unsort_limit);
+            self.insert_dubt1(data, match_index, nb_candidates, unsort_limit, iend);
             match_index = next_candidate;
             nb_candidates += 1;
         }
@@ -8470,12 +8500,12 @@ mod bt_tree {
         // so the first two inserts find an empty tree and advance by one.
         assert_eq!(
             1,
-            tree.insert_bt1(&data, 0, 32, MIN_MATCH_LEN),
+            tree.insert_bt1(&data, 0, 32, MIN_MATCH_LEN, data.len()),
             "первая вставка"
         );
         assert_eq!(
             1,
-            tree.insert_bt1(&data, 1, 32, MIN_MATCH_LEN),
+            tree.insert_bt1(&data, 1, 32, MIN_MATCH_LEN, data.len()),
             "второй кандидат - позиция 0"
         );
 
@@ -8484,7 +8514,7 @@ mod bt_tree {
         // is the skip.
         assert_eq!(
             4085,
-            tree.insert_bt1(&data, 2, 32, MIN_MATCH_LEN),
+            tree.insert_bt1(&data, 2, 32, MIN_MATCH_LEN, data.len()),
             "пропуск по хвосту блока"
         );
     }
@@ -8562,13 +8592,46 @@ mod bt_tree {
         // Not a frame, so there is no reserved prefix: positions 0 and 1 are ordinary data here. The
         // reference's `dictLimit` is 0 in exactly this situation.
         tree.dict_limit = 0;
-        tree.update_tree(&data, 41, 8, MIN_MATCH_LEN);
+        tree.update_tree(&data, 41, 8, MIN_MATCH_LEN, data.len());
 
         assert_eq!(
             Some((40, 40)),
             tree.best_match_within(&data, 41, data.len(), 8, MIN_MATCH_LEN),
             "второе повторение единицы целиком"
         );
+    }
+
+    /// The descent stops at the end it is given, not at the end of the buffer.
+    ///
+    /// `ZSTD_insertBt1` and `ZSTD_insertDUBT1` both take the caller's `iend`, and inside
+    /// `ZSTD_ldm_blockCompress` that is the end of the literal segment. Counting to the end of the
+    /// whole buffer instead let a descent run past the segment, find a longer common prefix than the
+    /// segment allowed, and link a child the reference leaves empty - at level 13 on the 8 MiB
+    /// fixture that cost the tree its parity and, with it, the frame.
+    ///
+    /// The two runs below differ only in the bound: the same forty-byte run is behind the cursor,
+    /// nineteen bytes of it are visible to the first and all forty to the second.
+    #[test]
+    fn the_descent_counts_only_up_to_the_end_it_is_given() {
+        let mut data: alloc::vec::Vec<u8> = alloc::vec![b'|'];
+        let unit: alloc::vec::Vec<u8> = (0..40u8).map(|i| 0x20 + i).collect();
+        data.extend_from_slice(&unit);
+        data.extend_from_slice(&unit);
+        assert_eq!(81, data.len(), "вход на котором снято число");
+
+        let mut tree = BtTree::new(8, 8, 1 << 16, 16);
+        tree.prepare();
+        tree.dict_limit = 0;
+
+        // Position 41 is the second copy of the unit, position 1 the first.
+        let (bounded, _) = tree.descend(&data, 41, 1, 8, 0, 60);
+        let (whole, _) = tree.descend(&data, 41, 1, 8, 0, data.len());
+
+        assert_eq!(
+            19, bounded,
+            "предел 60 оставляет за курсором девятнадцать байт"
+        );
+        assert_eq!(40, whole, "весь буфер отдаёт сорок");
     }
 
     /// The tree searches a bucket that is 41 entries deep, and the stream it produces is

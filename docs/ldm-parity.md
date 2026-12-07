@@ -262,21 +262,15 @@ stay byte-identical.
 to the one-shot reference at window log 18:
 
     512 KiB  levels 1, 2, 3, 4, 5, 6, 7, 9, 12, 13, 15   byte-identical
-    8 MiB    levels 1, 2, 3, 4, 5, 6, 7, 9, 12          byte-identical
-    8 MiB    levels 13, 15                              refused: the tree buffer trim
+    8 MiB    levels 1, 2, 3, 4, 5, 6, 7, 9, 12, 13, 15   byte-identical
 
-`compression/long-distance-matcher.sh` passes and the CLI parity count moves 20 → 21. What still refuses,
-and why neither is this task's business:
+`compression/long-distance-matcher.sh` passes and the CLI parity count moves 20 → 21. Only `btopt` and
+above (level 19) still refuse, and that is a different path: the reference hands those strategies the
+long matches as *candidates* instead of storing them, and that port does not exist.
 
-- `btopt` and above (level 19): the reference hands those strategies the long matches as *candidates*
-  instead of storing them, and that port does not exist.
-- levels 13 and 15 **at 8 MiB only**: the binary tree's buffer is trimmed past two windows and the
-  long-match path does not survive the trim, so those two are refused above 512 KiB. The same levels are
-  byte-identical at 512 KiB, where no trim happens.
-
-An earlier version of this section claimed levels 13 and 15 identical on 8 MiB as well. They are not -
-that sentence was written from the 512 KiB rows. Corrected against a run on the current binary, which
-prints `8 MiB 13 отказ` and `8 MiB 15 отказ`.
+Two corrections were made to this section after it was first written, both against a run rather than a
+re-reading of the tables: the claim that levels 13 and 15 were identical at 8 MiB (they were refused at
+the time - see ZSTD-4.31 below), and then the refusal itself, which is gone now that the cause was found.
 
 Seven bugs stood between the first refusal and this, and the last five were only visible once the
 instrument could compare positions rather than sequence indices:
@@ -314,3 +308,43 @@ It now reads `DecodeBuffer::total_output()`, the frame-wide counter the buffer a
 that it is honest: positions monotonic, no resets, max inside the input, and
 `sum(literals + matches + tails) == input size` - four properties the old version satisfied none of past
 the first block.
+
+## ZSTD-4.31: `btlazy2` and the trimmed tree
+
+`btlazy2` (levels 11 to 15) used to refuse `--long` past two windows. The reason on the refusal was
+honest - a frame that decoded to different bytes - and there were two bugs under it, both in the binary
+tree's descent.
+
+**The comparison ran through the wrong `base`.** `descend` holds the window twice: as `data`, indexed by
+absolute position, and as `s = &data[..iend - base]`, indexed relative to the base. The direction test
+used the second, correctly; the length count handed the *relative* slice to `count_forward` with
+`base = 0` while passing absolute positions, so `limit = end - max(a, b)` went negative as soon as the
+window trimmed and `saturating_sub` turned it into an empty range. Every candidate then compared as zero
+bytes equal. A tree carries no lengths - it carries links, and the links are written from the comparison's
+outcome - so the descent linked children the reference leaves empty. Seven hundredths of a percent of the
+time it showed as a frame that decoded to something else: at level 13 on the 8 MiB fixture, a block that
+generated 131 093 bytes against a maximum of 131 072.
+
+**The count was bounded by the buffer, not by the segment.** `ZSTD_insertBt1` and `ZSTD_insertDUBT1` both
+take the caller's `iend`, and inside `ZSTD_ldm_blockCompress` that is the end of the literal segment.
+This port's descent derived `iend` from `base + data.len()`, i.e. the end of the whole window buffer, so a
+descent could count past the segment and past the block. Measured at level 13, window log 18, position
+3 989 787: the reference's bound was 3 989 838 and it stopped after seven nodes; the buffer's end was
+4 014 082, so this port counted 51 bytes where the segment allowed 9, kept descending, and wrote node
+3 989 267 a child the reference leaves empty. The search at 3 990 940 then followed that child to a 16-byte
+match that is not there, and emitted one 17-byte sequence where the reference emits 12 bytes at offset 178
+followed by 5 at 2875 - one byte on the frame at level 13, four at 14, and three the other way at 15.
+
+Both are fixed, and the refusal is gone with them:
+
+    512 KiB, window log 18, levels 11..15   byte-identical, with and without --long
+    8 MiB,   window log 18, levels 11..15   byte-identical, with and without --long
+    8 MiB,   window log 20, levels 13, 15   byte-identical
+
+Nothing else moves: levels 1, 3, 5, 9, 12, 13, 15, 16, 17 and 19 without `--long` are byte-identical on
+both fixtures, except level 19 at 8 MiB, which is off by 17 bytes - an optimal-parser gap that measures
+the same before and after this work and is not part of it.
+
+The lesson worth keeping is the one both bugs share: a search structure's *state* is not what it returns.
+Two encoders can return the same match at the same position and still have built different trees, and the
+difference shows up thousands of positions later, as one sequence instead of two.

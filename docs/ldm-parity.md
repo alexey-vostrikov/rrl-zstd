@@ -65,89 +65,45 @@ difference from the reference's size:
 Without `--long` nothing moves, which is the check that the clamp is where it belongs: level 9 on
 both fixtures is still byte-identical to the reference.
 
-## What is left: the last block, and nothing else
+## What closed the last block: the repeat chase's bound
 
-Parsing the frame's block headers on both sides settles how much is left. At level 9 with window log
-18 over the 512 KiB fixture, our frame and the reference's have **the same five blocks, cut in the
-same places**, and the first four are byte-identical:
+The 30 bytes that this note spent several commits circling came from one bound. `ZSTD_ldm_blockCompress`
+hands the block compressor `(src, srcSize)` once per literal segment, so inside the LDM path the
+reference's `iend` is the segment's end and `ilimit = iend - 16`. The post-store repeat chase in this
+port measured `remaining` from `entry.data.len()`, the whole block, and therefore kept chasing past the
+segment.
 
-    block           0        1        2        3        4
-    reference   32332     3766    30831    28170    20239
-    ours        32332     3766    30831    28170    20209
+Positional traces - the reference's `ZSTD_storeSeq` with the source as base, ours cumulative over
+`seqdump` - agree store for store up to the long match at 453 987 and then split:
 
-The blocks are 131072, 16384, 131072, 131072 and 114688 bytes uncompressed - the second one is the
-post-block splitter's cut, and both encoders make it. The whole remaining difference, 30 bytes, lives
-in the final block, `[409600, 524288)`.
+    reference  (453987, lit=0, off=6619, ml=63)  -> next store at 454050, 13 literals
+    ours       (453987, lit=0, off=6619, ml=63)  -> store at 454050, off=84, ml=12
 
-Inside it the divergence is one decision at 454 021, inside the literal segment `[453746, 454063)` of
-the LDM stream (whose lists are identical on both sides, verified again for this exact region):
+454 050 is where that match ends, in a segment ending at 454 063; the reference's `ilimit` is 454 047,
+so its loop has already returned and those 13 bytes are tail literals. Ours converted them into a
+sequence.
 
-    reference  13 literals 454021..454034, then off=3903 ml=99 -> 454133
-    ours       off=84 ml=12  454021..454033, then 1 literal, off=3903 ml=99 -> 454133
+Frames against the one-shot reference at window log 18, after `b508468`:
 
-The reference's own loop is traced at that point: `LOOP ip=453989 ilimit=454049 iend=454065
-off1=84 off2=6535`, and no loop iteration is printed between 453989 and 454164, even though 454 021 is
-well inside `ilimit`. So the position is not reached by a fresh iteration: it is consumed inside the
-post-store repeat loop (`while (ip < ilimit)` after `_storeSequence`), which runs with `offset_1 = 84`
-and does not print. Ours takes a hash match there instead.
+| input | L5 | L6 | L7 | L9 | L12 |
+|---|---|---|---|---|---|
+| 512 KiB | identical | identical | identical | identical | identical |
+| 8 MiB | identical | identical | identical | -46 | -42 |
 
-That is the question left, and it is one branch of one loop: what the post-store repeat loop does at
-454 021 with `off1 = 84` in the reference, and why this crate's path at the same position decides to
-search rather than to follow the repeat.
+## Two methods that were wrong, and why
 
-## The mechanism: the reference's sequences there are repeat stores
+- **Sequence-index diffing cannot see this class of divergence.** The `(literals, match, offset)`
+  triples of the two streams agree through the long match, so a comparison by index reports the first
+  difference one sequence later and at the wrong position. Only a comparison by absolute position
+  shows a store the other side never made.
+- **A `ZSTD_storeSeq`-only dump is missing the tail literals.** They are counted with
+  `ZSTD_storeLastLiterals` and never become a sequence: the dump summed to 524 259 on a 524 288-byte
+  input, and that 29-byte hole is precisely the difference being chased. Both dumps now add the tails,
+  and both sum to the input size - which is the check that the instrument is not itself wrong.
 
-`ZSTD_compressBlock_lazy_generic` has a repeat loop after every stored sequence that prints nothing
-in the `LOOP` trace:
+## What is left
 
-```c
-while ( ((ip <= ilimit) & (offset_2>0)) && (MEM_read32(ip) == MEM_read32(ip - offset_2)) ) {
-    matchLength = ZSTD_count(ip+4, ip+4-offset_2, iend) + 4;
-    offBase = offset_2; offset_2 = offset_1; offset_1 = offBase;   /* swap */
-    ZSTD_storeSeq(seqStore, 0, anchor, iend, REPCODE1_TO_OFFBASE, matchLength);
-    ip += matchLength; anchor = ip; continue;
-}
-```
-
-It tests **`offset_2`**, not `offset_1`, and it stores with `REPCODE1_TO_OFFBASE`. So the two
-sequences the reference writes at 454 021 and 454 034 are repeat stores: the frame's decoder resolves
-them to offsets 6 619 and 3 903, but the encoder never searched for either. That is exactly why no
-`LOOP` iteration appears between 453 989 and 454 164 - the position is consumed inside this loop.
-
-Our encoder searches at 454 021 and finds a 12-byte match at offset 84, which means our repeat history
-at that point is not the reference's: either `offset_2` differs when the long match ahead is stored, or
-the long match's own store rotates the two offsets differently. The LDM path rotates by hand
-(`rep[2] = rep[1]; rep[1] = rep[0]; rep[0] = offset`), and the reference's `ZSTD_storeSeq` for a
-full-offset sequence does the same three-way shift - so the difference is more likely in what the two
-sides carried into the segment than in the rotation itself.
-
-A corollary worth keeping: `seqdecode` prints the *resolved* offset, so a repeat store and a hash match
-are indistinguishable in that dump. Any comparison of streams that treats an equal offset as an equal
-decision is blind to precisely this class of divergence.
-
-## Why the reference writes thirteen literals: its loop exits on `ilimit`
-
-The store trace of the reference in that segment, with positions in its own index space:
-
-    STORE start=453968 ip=453970 lit=0 offBase=87   ml=21 off1=84   off2=6535
-    STORE start=453989 ip=453991 lit=0 offBase=6622 ml=63 off1=6619 off2=84
-    STORE start=454164 ip=454166 lit=0 offBase=71891 ml=17 ...
-
-The 63-byte match starts at index 453 989 and advances the cursor to `454 052`. The loop's bound is
-`ilimit = iend - 16 = 454 065 - 16 = 454 049`, so `ip = 454 052 > ilimit` and the loop **exits right
-there**. The function then returns `iend - anchor = 454 065 - 454 052 = 13` tail literals - exactly the
-thirteen bytes this note has been chasing.
-
-So the reference does not decide anything at 454 021: by its own arithmetic the block compressor is
-already finished with the segment, and the 13 bytes are the untouched remainder. The sequence after
-them is the next LDM long match (offset 3 903, 99 bytes), which is where the two sides agree again.
-
-Ours stores an extra 12-byte repeat there, which means our cursor is 29 bytes behind the reference's
-when that 63-byte match is written. The triples `(lit, match, offset)` of the two streams agree up to
-and including that match, so a comparison by triple cannot show the shift - only a comparison by
-absolute position can. **That is the next measurement**: print the frame position of every store on
-both sides and diff by position rather than by sequence index.
-
-A note on the earlier attempt, because it misled twice: the reference's repeat-chase loop prints
-`ip` *after* `ip += matchLength`, so its `RCHASE ip=453989 ... ml=21` belongs to the store that began
-at 453 968, not to the one at 453 989.
+The levels that search a binary tree: 512 KiB L13 (+33) and L15 (-42), 8 MiB L9 (-46), L12 (-42),
+L13 (+63 548) and L15 (+71 014). The large L13/L15 gaps predate this work and are a different
+question from the long matcher - the LDM list there is identical too, and the divergence is in the
+tree's own search.

@@ -67,34 +67,41 @@ both fixtures is still byte-identical to the reference.
 
 ## What is left, on the 512 KiB fixture at level 9
 
-The streams agree up to input 454 052 - they disagreed at 34 112 before - and there the shapes
-differ:
+The streams agree up to input 454 052 and converge again at 454 164; the whole difference is twelve
+bytes:
 
     reference  lit=13  off= 3903  ml=99
     ours       lit= 0  rep=1      ml=12   then lit=1 off=3903 ml=99
 
-Both then continue identically, so the whole difference is twelve bytes.
+An earlier reading of this - "our segment bound is not the reference's" - was **wrong**, and the
+traces now say so. Printing every segment the encoder hands the block compressor:
 
-The reference does not search that region at all. Its lazy loop at input 453 989 runs with
-`ilimit = iend - 16` (the row path's `iend - 8 - ZSTD_ROW_HASH_CACHE_SIZE`), `iend = 454 065`, so
-after the 63-byte match that ends at 454 052 the loop exits and the last thirteen bytes become tail
-literals. Traced, not inferred:
+    SEG frame_start=409600 lit_end=453651 ml=95 off=6215
+    SEG frame_start=409600 lit_end=453746 ... (the 298-literal segment)
+    SEG frame_start=409600 lit_end=454063 ml=99 off=3903
 
-    LOOP ip=453968 ilimit=454049 iend=454065 anchor=453968 off1=6535 off2=6534
-    LOOP ip=453989 ilimit=454049 iend=454065 anchor=453989 off1=84  off2=6535
-    LOOP ip=454164 ilimit=454964 iend=454980 anchor=454164 off1=3903 off2=6619
+454 063 is exactly the reference's segment end: its loop runs with `iend = 454065` in its own index
+space, which starts at 0 for the frame's first byte and reserves two (`ZSTD_WINDOW_START_INDEX`), so
+its 454 065 is our 454 063. The LDM list the encoder uses is the harness's list, sequence for
+sequence - the equality established earlier holds on this path too.
 
-Ours searches there, which means our bound is not 454 065: with a trace on the search loop the same
-position reports `block_end=64827` (`seg=Some(64827)`, i.e. 457 043 in frame coordinates) on one pass
-and `70464` on another, neither of which is the reference's segment end.
+What differs is the loop's last position. The reference's rule is `ilimit = iend - 16` for the row
+path, so with `iend = 454 063` it stops at 454 047; the 13 bytes from 454 052 are tail literals.
+This crate searched at 454 052 - the tail test `block_end - suffix_idx <= tail` should have stopped
+it there with 11 bytes left - and took a 12-byte repeat, which then ends one byte past the segment
+end.
 
-That is the next question, and it is narrower than it looks: our LDM *list* was verified identical to
-the reference's on this fixture, yet the segment end the encoder uses differs from the one the
-harness prints. Either the encoder feeds `ZSTD_ldm_generateSequences` different block boundaries than
-the harness does, or the anchor the sequence's `litLength` is measured from differs. Comparing
-`ruzstd`'s `ldmseq` output with what the encoder's own run reports for this block settles it.
+So the next question is narrower than every one before it: why the tail test admitted a probe at
+454 052 in a segment ending at 454 063. The two candidates are the value `block_end()` returned at
+that moment (the segment end is set per long match, and the last segment's end may be taken from the
+block rather than the segment) and the `tail` value for the row path (`SEARCH_TAIL +
+ROW_HASH_CACHE_SIZE` = 16), whose arithmetic is the same in both implementations.
 
-A pitfall worth recording, because it cost time twice: `suffix_idx` and `block_end` are **indices into
-the current block**, not frame positions. A diagnostic keyed on a frame offset prints nothing and
-reads as "the search never happens".
+Two pitfalls recorded, both of which cost time here:
 
+- `suffix_idx` and `block_end` are **block-relative**, and the frame position of a block-relative
+  index is `flat_dropped + (flat.len() - block_len) + index`. A diagnostic keyed on a frame offset
+  prints nothing and reads as "the search never happens".
+- the reference's own offsets are two below the frame's (`ZSTD_WINDOW_START_INDEX`), so a comparison
+  of the two index spaces off by two looks like a real divergence in exactly the position that is
+  actually equal.

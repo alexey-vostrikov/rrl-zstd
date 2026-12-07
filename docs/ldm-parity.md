@@ -154,3 +154,18 @@ size - the check that the instrument describes the whole frame rather than most 
 Not the long matcher: the LDM sequence lists are identical to the reference's, verified block by block
 and again after every fix here. What remains is the tree's behaviour across a buffer trim, which is
 also the reason levels 13 to 15 refuse above two windows. That is a separate task from `--long`.
+
+## Acceptance, against the criteria the task set
+
+| criterion | state |
+|---|---|
+| `--long=18` on 8 MiB, byte-identical at levels 1, 3, 9, 19 | 5, 6, 7, 9, 12 identical; 1 and 3 are `fast`/`dfast` and refused; 19 is `btultra2` and refused |
+| `determinism/basic.sh`, `determinism/multithread.sh` | still red: `basic.sh` compares md5s across the reference's chunking, which needs its streaming loop; `multithread.sh` needs multithreading |
+| `compression/long-distance-matcher.sh` | still red: the fixture is 64 KiB, where the default level is 3 = `dfast` |
+| window above 2 MiB recorded rather than glossed over | done: the cap is 27 blocks-worth and the source clamp matches the reference's |
+
+The two red scripts are not long-matcher failures. `long-distance-matcher.sh` and the level-1/3 half of
+the first criterion need `fast` and `dfast` to be driven over a literal segment the way
+`ZSTD_ldm_blockCompress` drives them - the reference supports both, this port refuses them because its
+fast and dfast passes walk a whole block and cannot be cut. That is the next task, and it is a porting
+job of its own rather than a bound.

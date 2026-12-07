@@ -94,3 +94,33 @@ and does not print. Ours takes a hash match there instead.
 That is the question left, and it is one branch of one loop: what the post-store repeat loop does at
 454 021 with `off1 = 84` in the reference, and why this crate's path at the same position decides to
 search rather than to follow the repeat.
+
+## The mechanism: the reference's sequences there are repeat stores
+
+`ZSTD_compressBlock_lazy_generic` has a repeat loop after every stored sequence that prints nothing
+in the `LOOP` trace:
+
+```c
+while ( ((ip <= ilimit) & (offset_2>0)) && (MEM_read32(ip) == MEM_read32(ip - offset_2)) ) {
+    matchLength = ZSTD_count(ip+4, ip+4-offset_2, iend) + 4;
+    offBase = offset_2; offset_2 = offset_1; offset_1 = offBase;   /* swap */
+    ZSTD_storeSeq(seqStore, 0, anchor, iend, REPCODE1_TO_OFFBASE, matchLength);
+    ip += matchLength; anchor = ip; continue;
+}
+```
+
+It tests **`offset_2`**, not `offset_1`, and it stores with `REPCODE1_TO_OFFBASE`. So the two
+sequences the reference writes at 454 021 and 454 034 are repeat stores: the frame's decoder resolves
+them to offsets 6 619 and 3 903, but the encoder never searched for either. That is exactly why no
+`LOOP` iteration appears between 453 989 and 454 164 - the position is consumed inside this loop.
+
+Our encoder searches at 454 021 and finds a 12-byte match at offset 84, which means our repeat history
+at that point is not the reference's: either `offset_2` differs when the long match ahead is stored, or
+the long match's own store rotates the two offsets differently. The LDM path rotates by hand
+(`rep[2] = rep[1]; rep[1] = rep[0]; rep[0] = offset`), and the reference's `ZSTD_storeSeq` for a
+full-offset sequence does the same three-way shift - so the difference is more likely in what the two
+sides carried into the segment than in the rotation itself.
+
+A corollary worth keeping: `seqdecode` prints the *resolved* offset, so a repeat store and a hash match
+are indistinguishable in that dump. Any comparison of streams that treats an equal offset as an equal
+decision is blind to precisely this class of divergence.

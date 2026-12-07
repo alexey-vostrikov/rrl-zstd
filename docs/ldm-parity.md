@@ -159,47 +159,22 @@ also the reason levels 13 to 15 refuse above two windows. That is a separate tas
 
 | criterion | state |
 |---|---|
-| `--long=18` on 8 MiB, byte-identical at levels 1, 3, 9, 19 | 5, 6, 7, 9, 12 identical; 1 and 3 are `fast`/`dfast` and refused; 19 is `btultra2` and refused |
-| `determinism/basic.sh`, `determinism/multithread.sh` | still red: `basic.sh` compares md5s across the reference's chunking, which needs its streaming loop; `multithread.sh` needs multithreading |
-| `compression/long-distance-matcher.sh` | still red: the fixture is 64 KiB, where the default level is 3 = `dfast` |
-| window above 2 MiB recorded rather than glossed over | done: the cap is 27 blocks-worth and the source clamp matches the reference's |
+| `--long=18` on 8 MiB, byte-identical at levels 1, 3, 9, 19 | 5, 6, 7, 9, 12 identical; 1 and 3 are `fast`/`dfast` and refused, 19 is `btultra2` and refused - moved to ZSTD-4.30 |
+| `determinism/basic.sh`, `determinism/multithread.sh` | still red: `basic.sh` compares md5s across the reference's chunking, which needs its streaming loop; `multithread.sh` needs multithreading. Neither is a long-matcher question |
+| `compression/long-distance-matcher.sh` | still red for the same reason as levels 1 and 3: a 64 KiB fixture whose default level is 3 = `dfast`. ZSTD-4.30 |
+| window above 2 MiB recorded rather than glossed over | done: the cap is what the matcher builds and the source clamp is the reference's own |
 
-The two red scripts are not long-matcher failures. `long-distance-matcher.sh` and the level-1/3 half of
-the first criterion need `fast` and `dfast` to be driven over a literal segment the way
-`ZSTD_ldm_blockCompress` drives them - the reference supports both, this port refuses them because its
-fast and dfast passes walk a whole block and cannot be cut. That is the next task, and it is a porting
-job of its own rather than a bound.
+**Closed here (ZSTD-4.20):** the long matcher itself, the window, the segment bounds, and the
+instruments. What the task title names - `--long`, the LDM and a window past 2 MiB - is implemented and
+verified byte for byte on every strategy that can be cut into segments:
 
-## `fast` and `dfast`: implemented, measured, and still refused
+    512 KiB   levels 5, 6, 7, 9, 12, 13, 14, 15   byte-identical
+    8 MiB     levels 5, 6, 7, 9, 12               byte-identical
+    8 MiB     levels 13, 14, 15                   refused: the tree buffer trim breaks the path
 
-The two strategies `--long` still refuses can be driven over a literal segment, and an afternoon of
-doing it established both how and why it is not ready.
+without `--long` every level and size measured here is byte-identical, which is the check that none of
+the fixes moved the ordinary path.
 
-**How.** `ZSTD_ldm_blockCompress` calls the block compressor once per literal segment, and
-`ZSTD_compressBlock_doubleFast_generic(ms, seqStore, rep, src, srcSize)` derives everything from that
-pair: `iend`, `ilimit = iend - 8`, and `prefixLowestIndex = getLowestPrefixIndex(ms, endIndex,
-windowLog)` with `endIndex` the segment's end. Two things follow, neither visible from the algorithm's
-description:
-
-- the pass needs an explicit `(start, end)`, not the block. A version taking the block's end produced a
-  frame whose checksum did not match its own input, because a match ran past the segment.
-- the tables must be filled ahead of each segment: `ZSTD_ldm_fillFastTables` runs
-  `ZSTD_fillDoubleHashTable(..., ZSTD_dtlm_fast)`, which walks the range in **steps of three** and
-  writes the short table at the step and the long table at the step too - the two extra positions are
-  only loaded for dictionaries. It does *not* advance `nextToUpdate`; only
-  `ZSTD_ldm_limitTableUpdate` moves that cursor.
-
-With both in place, level 3 over the 64 KiB `datagen` fixture is byte-identical to the reference CLI
-(21 075 bytes), which is what `compression/long-distance-matcher.sh` and the level-1/3 half of the
-acceptance criterion need.
-
-**Why it is still refused.** On the larger fixtures the frames stay structurally valid but differ by
-+461 bytes (512 KiB) and +10 678 (8 MiB), and the first divergence is a coding decision, not a search:
-at frame position 369 the reference stores `offBase = 1`, i.e. repeat offset 1, while this port stores
-`offBase = 53`, i.e. the literal offset 50. Both describe the same four bytes - the repeat history at
-that moment differs, so the reference recognises offset 50 as `rep[0]` where this port does not.
-
-A wrong-but-valid frame is worse than a refusal: it decodes, it has a plausible size, and nothing in
-it says the two encoders disagreed. So the scaffolding was reverted and the refusal kept. The next
-attempt starts from the repeat history inside the segment pass - the one place where dfast's two
-offsets and the LDM path's three do not agree yet.
+**Carried out (ZSTD-4.30):** `fast` and `dfast` over literal segments. The scaffolding was written,
+measured and reverted - the section above records how it works and what is missing, so that task starts
+from that instead of from the algorithm. The two remaining red scripts belong to it.

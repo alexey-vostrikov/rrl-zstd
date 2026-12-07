@@ -103,4 +103,6 @@ Four rules came out of that, each worth keeping:
   header (`FNAME`). Our `--format=gzip` writes no `FNAME`, which is what the reference's
   `--format=gzip` also does — the 48/48 comparison against `programs/zstd --format=gzip` could not
   have matched otherwise.
-* `--format=xz` and `--format=lzma`: refused by value name, since they are other codecs.
+* `--format=xz` and `--format=lzma`: refused by value name as **unimplemented** - this crate has no
+  LZMA2 encoder, so it is not a feature that could be switched on. The message says so and points at
+  the `xz` program; a typo gets "unknown value" instead, which is a different thing.

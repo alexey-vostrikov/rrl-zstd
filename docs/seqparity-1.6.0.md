@@ -207,3 +207,32 @@ segmentation followed from the first.
 The lesson is the same shape as the tree one: a size that matches is not a stream that matches, and a
 stream that matches is not a frame that matches. The three have to be compared in that order, and the
 last one is the only one the format cares about.
+
+## When the levels are not the levels
+
+Two days of this port were spent chasing a divergence at "level 21" that did not exist. The CLI and
+the reference harness were not running the same level.
+
+`zstd -21` is level 19. The reference CLI clamps anything above 19 unless `--ultra` is given, and
+prints `Warning : compression level higher than max, reduced to 19.` - this crate copies that
+behaviour deliberately, including the sentence. The one-shot harness used as the oracle
+(`scripts/reference/oneshot.c`) sets the level through `ZSTD_CCtx_setParameter`, where no such clamp
+exists. So `zstd -21` against `oneshot 21` compared level 19 against level 21, and the difference it
+reported was entirely the difference between those two rows.
+
+What that produced: a frame 1 496 bytes larger than "the reference", a plausible story about the
+seeding pass's window shift, one commit that "fixed" 1 350 of those bytes, and a documented
+divergence at levels 21 and 22 that was not there. With `--ultra` on both sides, levels 19, 20, 21
+and 22 are byte-identical on both fixtures, and the "fix" measures nothing - it was reverted once the
+clamp was found.
+
+The rule that would have caught it: assert that both sides ran what you think they ran, before
+believing a difference. A warning on stderr was printed on every one of those runs and discarded,
+because the sizes were being read and the text was not. When a comparison disagrees, read the tool's
+own output before instrumenting the encoder.
+
+Measured after the clamp was accounted for - `--ultra` for the levels above 19, this crate's CLI
+against the one-shot harness, no `--long`:
+
+    512 KiB  levels 1, 3, 5, 9, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22   byte-identical
+    8 MiB    levels 1, 3, 5, 9, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22   byte-identical

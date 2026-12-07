@@ -3313,11 +3313,20 @@ impl MatchGenerator {
                     // from it rather than from the cursor.
                     let mut best_pos = start;
                     let mut ip = self.suffix_idx;
-                    let data_len = self.window.last().unwrap().data.len();
+                    // The lookahead's bound is the *segment's* end, not the block's: inside
+                    // `ZSTD_ldm_blockCompress` the reference hands its block compressor one literal
+                    // segment at a time, so its `ilimit = iend - 16` is measured from the segment.
+                    // Bounding by `data.len()` let the lookahead probe past it - measured on the
+                    // 8 MiB fixture at level 9, window log 18: at 1459394, in a segment ending at
+                    // 1459409, the reference's bound is 1459393 and it never searched there, while
+                    // this lookahead did and adopted a 13-byte match at offset 1751 that the
+                    // reference's row does not even contain (traced: its candidates at that
+                    // position are 14 entries, none of them the source 1751 back).
+                    let segment_end = self.block_end();
                     'lookahead: loop {
                         // The same tail bound as the main scan: candidates and
                         // registrations below MIN_MATCH_LEN would read past the slice.
-                        if ip + self.search_tail().max(self.min_match) >= data_len {
+                        if ip + self.search_tail().max(self.min_match) >= segment_end {
                             break 'lookahead;
                         }
                         ip += 1;
@@ -3361,7 +3370,7 @@ impl MatchGenerator {
                             }
                         }
                         if self.lazy_depth >= 2
-                            && ip + self.search_tail().max(self.min_match) < data_len
+                            && ip + self.search_tail().max(self.min_match) < segment_end
                         {
                             ip += 1;
                             let lits = ip - self.last_idx_in_sequence;

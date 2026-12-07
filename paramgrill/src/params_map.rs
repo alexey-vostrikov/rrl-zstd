@@ -6,7 +6,7 @@
 //! every translation returns the notes it had to make. A caller prints them; nothing is silently
 //! rounded.
 
-use ruzstd::encoding::{CompressionParameters, Strategy, MAX_WINDOW_BLOCKS};
+use ruzstd::encoding::{CompressionParameters, Strategy};
 
 use crate::params::{Params, Var};
 
@@ -22,13 +22,18 @@ pub fn effective_window_log(blocks: usize) -> u32 {
     17 + blocks.ilog2()
 }
 
-/// Blocks needed for a `windowLog`, clamped to what the matcher keeps.
+/// Blocks needed for a `windowLog`, clamped to what the *parameter table* can express.
+///
+/// The `min(4)` is not the matcher's ceiling: that is [`MAX_WINDOW_BLOCKS`] and only `--long`
+/// reaches it, through the long-distance matcher rather than through a parameter row. The rows this
+/// translation feeds stop at `windowLog` 21, i.e. 16 blocks, so a wider `wlog` here would name a
+/// window no row can build. Keeping the two ceilings apart is why the clamp is a literal and not the
+/// constant.
 fn blocks_for_window_log(window_log: u32) -> usize {
     if window_log <= 17 {
         return 1;
     }
-    let blocks = 1usize << (window_log - 17).min(4);
-    blocks.min(MAX_WINDOW_BLOCKS)
+    1usize << (window_log - 17).min(4)
 }
 
 /// Strategy number to the crate's enum, or an error naming the strategies that are missing.
@@ -238,11 +243,20 @@ mod tests {
     }
 
     #[test]
-    fn a_large_window_is_capped_at_what_the_matcher_keeps() {
+    fn a_large_window_is_capped_at_what_the_parameter_table_can_name() {
+        use ruzstd::encoding::MAX_WINDOW_BLOCKS;
+
         let params = Params::parse_spec("w31").unwrap();
         let translated = translate(&params).unwrap();
-        assert_eq!(translated.parameters.window_blocks, MAX_WINDOW_BLOCKS);
-        assert_eq!(effective_window_log(MAX_WINDOW_BLOCKS), 21);
+        // 16 blocks of 128 KiB is `windowLog` 21, where the reference's rows stop. The matcher
+        // itself can keep `MAX_WINDOW_BLOCKS` (1024, `windowLog` 27) but only `--long` asks for
+        // that, and it does not go through this translation - so 16 is the number to pin here.
+        assert_eq!(translated.parameters.window_blocks, 16);
+        assert_eq!(
+            effective_window_log(translated.parameters.window_blocks),
+            21
+        );
+        assert!(MAX_WINDOW_BLOCKS >= translated.parameters.window_blocks);
     }
 
     #[test]

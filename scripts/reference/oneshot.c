@@ -10,7 +10,11 @@
  *
  * This is the shape `FrameCompressor` has, which is what makes the two comparable at all.
  *
- * usage: oneshot <level> <in> <out>    (the frame size is printed to stdout)
+ * A fifth argument turns the long-distance matcher on, the way `--long=N` does in the CLI: the
+ * window log is set and `ldmFlag` with it. `--long` also raises the level ceiling as `--ultra`
+ * does, which matters only above level 19, so this does not repeat it.
+ *
+ * usage: oneshot <level> <in> <out> [windowLog]    (the frame size is printed to stdout)
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,7 +23,7 @@
 #include "zstd.h"
 
 int main(int argc, char **argv) {
-    if (argc < 4) { fprintf(stderr, "usage: %s <level> <in> <out>\n", argv[0]); return 2; }
+    if (argc < 4) { fprintf(stderr, "usage: %s <level> <in> <out> [windowLog]\n", argv[0]); return 2; }
 
     int level = atoi(argv[1]);
     FILE *f = fopen(argv[2], "rb");
@@ -37,6 +41,11 @@ int main(int argc, char **argv) {
     ZSTD_CCtx *cctx = ZSTD_createCCtx();
     ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, level);
     ZSTD_CCtx_setParameter(cctx, ZSTD_c_checksumFlag, 1);
+    if (argc > 4) {
+        int const windowLog = atoi(argv[4]);
+        ZSTD_CCtx_setParameter(cctx, ZSTD_c_windowLog, windowLog);
+        ZSTD_CCtx_setParameter(cctx, ZSTD_c_enableLongDistanceMatching, 1);
+    }
 
     size_t r = ZSTD_compress2(cctx, dst, cap, src, (size_t)n);
     if (ZSTD_isError(r)) { fprintf(stderr, "compress: %s\n", ZSTD_getErrorName(r)); return 1; }

@@ -4942,12 +4942,6 @@ impl MatchGenerator {
             // tree, the real one must start from the same empty tree a fresh frame has.
             if let Some(tree) = self.bt.as_mut() {
                 tree.prepare();
-                // `ZSTD_initStats_ultra` ends with `ms->nextToUpdate = ms->window.dictLimit`,
-                // and its shift makes that the block's first byte. `prepare` leaves the cursor at
-                // zero, so the real pass re-inserted positions the seeding pass had already taught
-                // it to skip - measured at level 21 on the 8 MiB fixture, this alone is 1 350 of
-                // the 1 496 bytes the frame was short by.
-                tree.next_to_update = block_start;
             }
             self.rep = rep_before;
         }

@@ -859,6 +859,14 @@ impl RowFinder {
             return;
         }
         let hash = salted_hash(data, local, self.mls, self.hash_bits(), ROW_HASH_SALT);
+        self.insert_hashed(hash, pos);
+    }
+
+    /// The write, once the hash is known.
+    ///
+    /// `search` already hashed the position it is about to insert; hashing it a second time costs a
+    /// load of `mls` bytes and a multiply per position, and it was being paid on every probe.
+    fn insert_hashed(&mut self, hash: usize, pos: usize) {
         let row = (hash >> ROW_HASH_TAG_BITS) << self.row_log;
         let tag = (hash & 0xFF) as u8;
         let slot = self.next_index(row);
@@ -964,7 +972,9 @@ impl RowFinder {
                 }
             }
         }
-        self.insert(data, pos);
+        // The hash is already computed above; recomputing it here hashed every probed position
+        // twice. The bounds check `insert` performs is the one two lines up.
+        self.insert_hashed(hash, pos);
         self.next_to_insert = pos + 1;
         best
     }

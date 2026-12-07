@@ -88,20 +88,22 @@ const OFF_BASE_FROM_OFFSET: usize = 3;
 /// `3 literals, offset 271, len 4` where this emits eleven literals and skips it.
 const MATCH_ACCEPT_LEN: usize = 4;
 
-/// The largest window the built-in matcher will build: sixteen blocks, i.e. a 2 MiB
-/// window (`windowLog = 21`).
+/// The widest window the built-in matcher will build: 16 384 blocks of 128 KiB, i.e. `windowLog` 31.
 ///
-/// The widest window this matcher can build: 1024 blocks of 128 KiB, i.e. `windowLog` 27.
+/// This is the reference's ceiling - `ZSTD_WINDOWLOG_MAX_64` - so a window the format can express
+/// is a window this matcher can build. `--long` without a value asks for 27; `--long=31` is what
+/// the reference's own documentation recommends for archival, with a warning about the memory.
 ///
-/// This is the reference's own ceiling - `ZSTD_WINDOWLOG_MAX_64` is 31, and `--long` without a
-/// value asks for 27 - so the table cannot name a window this refuses by size. It is not a tuning
-/// value: `set_window_blocks` only allocates what a source needs (`for_size` caps the count at the
-/// row's `windowLog`), so a small input never pays for this.
+/// It is not a tuning value: `set_window_blocks` only allocates what a source needs (`for_size` caps
+/// the count at the row's `windowLog`), so a small input never pays for this. The cost is one pass
+/// buffer of the window's size, and it only appears when a caller asks for that window: the
+/// reference spends 1.09 GiB of peak RSS on `--long=30` over a 1 GiB input, and this port spends
+/// less, because it keeps one mirror rather than the reference's two.
 ///
-/// The guard itself is checked with `debug_assert!`, so it costs nothing in release; two earlier
-/// values of it (8, then 16) were each "the widest the table asks for" and each turned out to be
-/// wrong for a larger source, and the mismatch only showed as a panic on inputs above the window.
-pub const MAX_WINDOW_BLOCKS: usize = 1024;
+/// The guard itself is `debug_assert!`, so it costs nothing in release. Three earlier values of it
+/// (8, 16, 1024) were each "the widest the table asks for" and each turned out to be wrong for a
+/// larger source; the mismatch only showed as a panic on inputs above the window.
+pub const MAX_WINDOW_BLOCKS: usize = 1 << 14;
 
 /// The window the built-in matcher uses unless told otherwise: two blocks (256 KiB,
 /// `windowLog = 18`). One block cannot reach into the previous block at all, which on

@@ -493,6 +493,11 @@ fn compress(
     if let Some(checksum) = options.checksum_flag {
         compressor.set_content_checksum(checksum);
     }
+    // `ZSTD_c_contentSizeFlag`: `--no-content-size` drops the size from the header and, with it,
+    // `singleSegment` - the reference ties the two together.
+    if let Some(content_size) = options.content_size {
+        compressor.set_content_size(content_size);
+    }
     // `--long=N`: the window and the long-distance matcher together. The reference applies the
     // window only when `--zstd` did not already set one, and this CLI has no `--zstd`.
     //

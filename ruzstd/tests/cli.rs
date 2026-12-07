@@ -441,7 +441,9 @@ fn keys_that_would_change_the_frame_are_refused_by_name() {
             "--no-compress-literals",
         ),
         (vec!["--compress-literals", "tmp"], "--compress-literals"),
-        (vec!["--long=28", "tmp"], "--long"),
+        // `--long=28` used to be here, and the ceiling was 27. It is 31 now - the format's own
+        // `ZSTD_WINDOWLOG_MAX_64` - so the first value that is still refused is 32.
+        (vec!["--long=32", "tmp"], "--long"),
         (vec!["-B4096", "tmp"], "-B"),
     ] {
         let output = run(&scratch, &args);

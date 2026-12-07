@@ -348,3 +348,31 @@ the same before and after this work and is not part of it.
 The lesson worth keeping is the one both bugs share: a search structure's *state* is not what it returns.
 Two encoders can return the same match at the same position and still have built different trees, and the
 difference shows up thousands of positions later, as one sequence instead of two.
+
+## The window ceiling: 27 was not the format's
+
+`--long=N` refused anything above 27, on the grounds that the matcher builds 1 024 blocks of 128 KiB.
+That is what the parameter table asked for, not what the format allows: `ZSTD_WINDOWLOG_MAX_64` is 31,
+and the reference's own documentation recommends `--long=31` for archival. Two earlier values of the
+same constant (8, then 16) had each been "the widest the table asks for" and each turned out to refuse
+a window the reference accepts. This was the third.
+
+The ceiling is now the format's: 16 384 blocks, `windowLog` 31. `--long=32` is the first value still
+refused, and the message names it as a window the descriptor cannot express rather than as a limit of
+this matcher.
+
+What it costs, measured rather than argued. The same 1 GiB `datagen` input at `--long=30 -1
+--single-thread`:
+
+| | peak RSS | time |
+|---|---|---|
+| reference 1.6.0 | 1 116 712 KiB | 7.98 s |
+| this port | 1 117 448 KiB | 15.7 s |
+
+So the window materialises in one mirror here too, not in three: 1.09 GiB of peak for a 1 GiB window,
+the same figure the reference spends. The frame is byte-identical.
+
+`--no-content-size` came with it, because that is what the reference's own `compression/window-resize.sh`
+runs beside `--long=30`. It clears `ZSTD_c_contentSizeFlag` and, with it, `singleSegment` - the
+reference computes `singleSegment = contentSizeFlag && (windowSize >= pledgedSrcSize)`, so a frame that
+will not state its size cannot claim the window *is* the content either.

@@ -46,6 +46,13 @@ pub struct FrameCompressor<R: Read, W: Write, M: Matcher> {
     /// this build always had; `--no-check` turns it off, and then neither the frame header's flag
     /// nor the trailing four bytes are written - the frame is the reference's no-checksum frame.
     content_checksum: bool,
+    /// `ZSTD_c_contentSizeFlag`: whether the frame header carries the source size.
+    ///
+    /// On by default; `--no-content-size` turns it off, and then the header has no size field and
+    /// `singleSegment` is forced off with it - the reference computes
+    /// `singleSegment = contentSizeFlag && (windowSize >= pledgedSrcSize)`, so a frame told not to
+    /// state its size cannot claim to be a single segment either.
+    content_size: bool,
 }
 
 pub(crate) struct FseTables {
@@ -177,6 +184,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             #[cfg(feature = "hash")]
             hasher: XxHash64::with_seed(0),
             content_checksum: cfg!(feature = "hash"),
+            content_size: true,
         }
     }
 
@@ -270,6 +278,15 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
     /// flag byte and the trailing word are the only difference.
     pub fn set_content_checksum(&mut self, enabled: bool) {
         self.content_checksum = enabled;
+    }
+
+    /// `ZSTD_c_contentSizeFlag`: whether the frame header states the source size.
+    ///
+    /// On by default. `--no-content-size` clears it, and the header then carries no size field -
+    /// which also turns `singleSegment` off, because a frame that will not state its size cannot
+    /// claim the window *is* the content.
+    pub fn set_content_size(&mut self, enabled: bool) {
+        self.content_size = enabled;
     }
 
     /// `--long=N`: turn the reference's long-distance matcher on with a window of `2^N` bytes.
@@ -389,6 +406,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             #[cfg(feature = "hash")]
             hasher: XxHash64::with_seed(0),
             content_checksum: cfg!(feature = "hash"),
+            content_size: true,
         }
     }
 
@@ -448,10 +466,11 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // then the window descriptor is omitted because the window *is* the content. For a small
         // input that is a shorter header and, more to the point, the same header the reference
         // writes - ours differed on every source smaller than its own window.
-        let single_segment = self
-            .state
-            .src_size
-            .is_some_and(|size| size <= self.state.matcher.window_size());
+        let single_segment = self.content_size
+            && self
+                .state
+                .src_size
+                .is_some_and(|size| size <= self.state.matcher.window_size());
         let source = self.uncompressed_data.as_mut().unwrap();
         let drain = self.compressed_data.as_mut().unwrap();
         // As the frame is compressed, it's stored here
@@ -463,7 +482,11 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             // the reference's in its very first field - the reference writes `0x84` (a four-byte
             // content size) where this wrote `0x04`. Streaming callers still get no field, because
             // they genuinely do not know the size.
-            frame_content_size: self.state.src_size,
+            frame_content_size: if self.content_size {
+                self.state.src_size
+            } else {
+                None
+            },
             single_segment,
             content_checksum: self.content_checksum,
             dictionary_id: None,
@@ -745,6 +768,36 @@ mod tests {
                 "{blocks} block(s) should declare windowLog {expected_log}"
             );
         }
+    }
+
+    /// `--no-content-size`: the header states no size, and loses `singleSegment` with it.
+    ///
+    /// The reference computes `singleSegment = contentSizeFlag && (windowSize >= pledgedSrcSize)`,
+    /// so the two move together. This matters beyond the header: a single-segment frame declares no
+    /// window and the decoder allocates the content size instead, so claiming one while dropping
+    /// the size field is a frame the decoder cannot size.
+    #[test]
+    fn the_content_size_flag_moves_the_header_and_single_segment_together() {
+        let data = vec![7u8; 1024];
+        let header_flags = |content_size: bool| {
+            let mut output: Vec<u8> = Vec::new();
+            let mut compressor = FrameCompressor::with_source_size(
+                super::CompressionLevel::Default,
+                data.len() as u64,
+            );
+            compressor.set_content_size(content_size);
+            compressor.set_source(data.as_slice());
+            compressor.set_drain(&mut output);
+            compressor.compress();
+            // Frame header descriptor: bit 5 is `singleSegment`, bits 6-7 the size-field width.
+            (output[4] >> 5) & 1
+        };
+        assert_eq!(1, header_flags(true), "с размером кадр односегментный");
+        assert_eq!(
+            0,
+            header_flags(false),
+            "--no-content-size обязан снять и singleSegment"
+        );
     }
 
     /// The hash-chain search produces a decodable frame on an input that spans two blocks.

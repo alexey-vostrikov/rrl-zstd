@@ -7,14 +7,14 @@ patching it would defeat the point.
     scripts/cli-parity.sh                 # our release build, the cached 1.6.0 sources
     scripts/cli-parity.sh -z /path/zstd -r /path/1.6.0
 
-Current: **22 of 55 scripts pass**, 33 fail, `file-stat/*` excluded (9 scripts, see below).
+Current: **23 of 55 scripts pass**, 32 fail, `file-stat/*` excluded (9 scripts, see below).
 
-Of those 22, **only 10 are evidence that the binary works**. The other 12 pass with `/bin/false`
+Of those 23, **only 11 are evidence that the binary works**. The other 12 pass with `/bin/false`
 installed as `zstd`, so their PASS says the harness ran and nothing about this CLI. The way to tell
 them apart is to run the suite against a binary that cannot possibly be right:
 
     scripts/cli-parity.sh -z /bin/false     # 12/55 - these passes mean nothing
-    scripts/cli-parity.sh                   # 22/55 - the difference is the real evidence
+    scripts/cli-parity.sh                   # 23/55 - the difference is the real evidence
 
 The 12 are `cltools/{zstdgrep,zstdgrep-multiple-files,zstdless}.sh`,
 `compression/gzip-compat.sh`, `decompression/detectErrors.sh`,
@@ -66,13 +66,17 @@ whole directory failing.
 - `4488d79` (`--[no-]row-match-finder`, plus the block-relative cursor the chain path had):
   `compression/row-match-finder.sh`. 21 → 22. The script does discriminate - it fails with
   `/bin/false` - it just could not be reached before, because the flag was refused.
+- the window ceiling moved from `windowLog` 27 to the format's 31, and `--no-content-size` with it:
+  `compression/window-resize.sh`. 22 → 23. That script is a 1 GiB `datagen` at `--long=30 -1
+  --single-thread --no-content-size`, so it needed both, and the frame it writes is byte-identical to
+  the reference's.
 
 ## What fails, by cause
 
 | scripts | cause |
 |---|---|
 | `compression/{adapt,compress-literals,stream-size}.sh` | encoder switches that change the bytes, refused loudly on purpose: `--adapt refused: … changes the frame per block`, `--no-compress-literals refused: … forcing literal mode changes the frame`, `--stream-size refused: … the frame content size in the header would change`. `stream-size.sh` also wants `--size-hint`, refused for the same reason: the hint picks the parameter row. |
-| `compression/{levels,row-match-finder,patch-from,mt-stream-size,window-resize}.sh` | flags the parser does not know at all, answered `Incorrect parameter`: `--max` (levels.sh), `--row-match-finder` / `--no-row-match-finder` (row-match-finder.sh), `--patch-from=` (patch-from.sh), `--jobsize=` (mt-stream-size.sh), `--no-content-size` (window-resize.sh, beside `--long=30`). `levels.sh` also expects `--fast=5000000000` to overflow 32 bits and `ZSTD_CLEVEL` to set the level; `--max` is what stops it first. |
+| `compression/{levels,patch-from,mt-stream-size}.sh` | flags the parser does not know at all, answered `Incorrect parameter`: `--max` (levels.sh), `--patch-from=` (patch-from.sh), `--jobsize=` (mt-stream-size.sh). `levels.sh` also expects `--fast=5000000000` to overflow 32 bits and `ZSTD_CLEVEL` to set the level; `--max` is what stops it first. |
 | `compression/{multi-threaded,mt-stream-size}.sh`, `determinism/multithread.sh` | multithreading. `-T` is accepted as a no-op with a note (`single-threaded: the frame is that of one thread`), but `--jobsize`, `--auto-threads` and the multithreaded frame are absent, so the scripts read a single-threaded frame and the `-T` md5s cannot match. |
 | `compression/{verbose-wlog}.sh` | verbose output. Both scripts read `-vv` output and `-l -v` output, and the reference opens both with its banner line `*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***`, which this CLI does not print. Everything after the banner in `-l -v` does match, character for character, on a single-frame file. |
 | `progress/{progress,no-progress}.sh` | the progress meter. |

@@ -362,6 +362,12 @@ pub struct Options {
     /// the `--ultra` ceiling. The ceiling is applied where `ultra` is, because the reference raises
     /// the same flag there; the window and the matcher go to the compressor together.
     pub long: Option<u32>,
+    /// `--content-size` / `--no-content-size`: `ZSTD_c_contentSizeFlag`, the header's size field.
+    ///
+    /// `None` keeps the default, which is "write it when the size is known". `Some(false)` is
+    /// `--no-content-size`, which also turns `singleSegment` off - see
+    /// `FrameCompressor::set_content_size`.
+    pub content_size: Option<bool>,
     /// `--row-match-finder` / `--no-row-match-finder`: `ZSTD_c_useRowMatchFinder`.
     ///
     /// `None` is the reference's `ZSTD_ps_auto`, which is what every level normally runs: the row
@@ -416,6 +422,7 @@ impl Default for Options {
             format: OutputFormat::default(),
             ultra: false,
             long: None,
+            content_size: None,
             row_match_finder: None,
             to_stdout: false,
             output: None,
@@ -587,15 +594,17 @@ pub fn resolve(options: &mut Options) {
     // `--long` is accepted only where this build can honour it. Both refusals below are by name and
     // with the number, because the alternative is a frame that looks like it used the flag.
     if let Some(window_log) = options.long {
-        const MAX_WINDOW_LOG: u32 = 27;
+        // `ZSTD_WINDOWLOG_MAX_64`: the reference refuses above 31 and so does this. The bound is
+        // the format's, not the matcher's - `MAX_WINDOW_BLOCKS` is 16 384 blocks, which is exactly
+        // window log 31.
+        const MAX_WINDOW_LOG: u32 = 31;
         if window_log > MAX_WINDOW_LOG {
             options.long = None;
             options.unsupported.push((
                 "--long",
                 Effect::Frame,
-                "--long above 27 needs a bigger window than this matcher builds (1024 blocks of \
-                 128 KiB, window log 27); clamping it would advertise a window the search cannot \
-                 fill, which is a different frame from the reference's",
+                "--long above 31 is not a window the format can express: the window descriptor \
+                 carries an exponent up to 31, and the reference refuses the same values",
             ));
         }
     }
@@ -718,6 +727,8 @@ fn apply_long(
         // `ZSTD_c_useRowMatchFinder`, both spellings. Not `record`ed: the choice is real in this
         // port - the row finder and the hash chain are both implemented and already swap on the
         // resolved flag - so these are honoured rather than refused.
+        "content-size" => options.content_size = Some(true),
+        "no-content-size" => options.content_size = Some(false),
         "row-match-finder" => options.row_match_finder = Some(true),
         "no-row-match-finder" => options.row_match_finder = Some(false),
         "single-thread" => record(options, "--single-thread"),
@@ -1141,22 +1152,31 @@ mod tests {
     /// touched, and they must never be reported as merely noted.
     #[test]
     fn the_longest_supported_window_is_accepted() {
-        // `--long` alone is the reference's window log 27, and the matcher builds that many blocks
-        // (`MAX_WINDOW_BLOCKS`), so the flag has to be accepted rather than refused as it was while
-        // the cap still said 21. `--long=28` is the first value beyond it and is pinned as refused
-        // by `frame_changing_keys_are_refused`.
-        for text in ["--long", "--long=27"] {
+        // The ceiling is the format's, `ZSTD_WINDOWLOG_MAX_64` = 31: the window descriptor carries
+        // an exponent up to 31 and the matcher builds 16 384 blocks, which is exactly that. Two
+        // earlier caps here (21, then 27) were "the widest the table asks for" rather than the
+        // widest the format allows, and each refused a window the reference accepts.
+        for (text, expected) in [
+            ("--long", 27),
+            ("--long=27", 27),
+            ("--long=30", 30),
+            ("--long=31", 31),
+        ] {
             let options = parse([std::ffi::OsString::from(text), "f".into()]).expect("accepted");
-            assert_eq!(Some(27), options.long, "{text} must set the window");
+            assert_eq!(Some(expected), options.long, "{text} must set the window");
             assert!(options.unsupported.is_empty(), "{} must not be noted", text);
         }
+        // `--long=32` is beyond the format and stays refused, by name.
+        let refused = parse(["--long=32".into(), "f".into()]).expect("parsed");
+        assert_eq!(None, refused.long, "a refused window must not be set");
+        assert_eq!(1, refused.unsupported.len());
     }
 
     #[test]
     fn frame_changing_keys_are_refused() {
         #[allow(unused_mut)]
         let mut cases: Vec<(Vec<&str>, &str)> = vec![
-            (vec!["--long=28", "f"], "--long"),
+            (vec!["--long=32", "f"], "--long"),
             (vec!["--adapt", "f"], "--adapt"),
             (vec!["-B1024", "f"], "-B"),
             (vec!["--rsyncable", "f"], "--rsyncable"),

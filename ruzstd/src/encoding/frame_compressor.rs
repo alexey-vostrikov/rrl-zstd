@@ -94,6 +94,20 @@ pub(crate) struct FrameRun {
     /// whole frame. `ZSTD_optimalBlockSize` only splits once the frame has saved at least three
     /// bytes, which is why the first block of every frame stays whole.
     savings: i64,
+    /// Bytes the caller has supplied that no block has consumed yet, and whether this frame is
+    /// being driven from slices instead of from a `Read`.
+    ///
+    /// Empty and `false` for the blocking path, which reads its source directly. The streaming path
+    /// puts each chunk here and takes blocks out of it, so nothing larger than one block is ever
+    /// held: that is what lets a caller compress a stream it cannot hold in memory.
+    stream_in: alloc::vec::Vec<u8>,
+    stream_mode: bool,
+    /// Bytes already handed to the caller, counted from the front of the drain vector.
+    ///
+    /// An offset rather than `Vec::drain` on every call: with a one-byte output slice a frame is
+    /// handed over one byte at a time, and draining from the front of a large vector each time is
+    /// quadratic in the frame's size.
+    queued_from: usize,
     /// `None` when the strategy never pre-splits; `Some(0)` is the cheap `fromBorders` border
     /// comparison that levels 1 and 2 use.
     split_level: Option<u8>,
@@ -114,6 +128,9 @@ impl Default for FrameRun {
             phase: FramePhase::Start,
             remaining: None,
             carried: alloc::vec::Vec::new(),
+            stream_in: alloc::vec::Vec::new(),
+            stream_mode: false,
+            queued_from: 0,
             savings: 0,
             split_level: None,
             splitter: None,
@@ -564,8 +581,9 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
     /// the bytes are those of the function this replaced.
     pub fn try_compress(&mut self) -> Result<(), crate::encoding::EncodingError> {
         self.begin_frame()?;
-        loop {
-            let (block, last_block) = self.read_block()?;
+        // `None` cannot happen on this path - the blocking call always ends its input - so the loop
+        // simply stops, which keeps a future change from silently writing a short frame.
+        while let Some((block, last_block)) = self.read_block(true)? {
             if self.encode_block(block, last_block)? {
                 break;
             }
@@ -634,6 +652,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         }
         frame.remaining = self.state.src_size;
         frame.carried.clear();
+        frame.queued_from = 0;
         frame.savings = 0;
         #[cfg(feature = "instrumentation")]
         {
@@ -668,16 +687,29 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
     /// and let the pre-splitter cut where the reference cuts. The cut is what makes the parser's
     /// block match the reference's - without it a match crossing that boundary is one sequence here
     /// and two there.
+    ///
+    /// `end_input` says whether more source will arrive after what is already buffered. The
+    /// blocking path always answers yes, because it reads its `Read` to end-of-file. The streaming
+    /// path answers no on `Continue`: a partial block is then *not* a block, and `Ok(None)` means
+    /// "nothing to encode yet, hand me more input". Returning `None` rather than emitting a short
+    /// block is what keeps the frame identical to the blocking one - a block the caller's chunking
+    /// happened to cut is a different frame from a block the encoder chose.
     pub(crate) fn read_block(
         &mut self,
-    ) -> Result<(alloc::vec::Vec<u8>, bool), crate::encoding::EncodingError> {
+        end_input: bool,
+    ) -> Result<Option<(alloc::vec::Vec<u8>, bool)>, crate::encoding::EncodingError> {
         let this = &mut *self;
         let frame = &mut this.frame;
         let matcher = &mut this.state.matcher;
-        let source = this
-            .uncompressed_data
-            .as_mut()
-            .expect("a source must be set before compressing");
+        // Nothing to encode yet: a streamed frame only makes a block when a full one is available,
+        // unless the caller said the input has ended. Returning here rather than filling a short
+        // buffer is what avoids both a wrong block boundary and a 128 KiB allocation per call.
+        if frame.stream_mode
+            && !end_input
+            && frame.carried.len() + frame.stream_in.len() < SLICE_SIZE
+        {
+            return Ok(None);
+        }
         let carried_len = frame.carried.len();
         // The reference's `blockSize = min(128 KB, remaining)`, where `remaining` counts from
         // the current position - carry and unread source together. Sizing the buffer from the
@@ -704,16 +736,32 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         }
         let mut read_bytes = carried_len;
         let mut last_block = false;
-        'read_loop: loop {
-            if read_bytes == uncompressed_data.len() {
-                break 'read_loop;
+        if frame.stream_mode {
+            // The caller's bytes first, then nothing: in this mode the source is not read at all,
+            // and `end_input` is what says the stream has ended.
+            let room = uncompressed_data.len() - read_bytes;
+            let take = room.min(frame.stream_in.len());
+            uncompressed_data[read_bytes..read_bytes + take]
+                .copy_from_slice(&frame.stream_in[..take]);
+            frame.stream_in.drain(..take);
+            read_bytes += take;
+            last_block = end_input && read_bytes < uncompressed_data.len();
+        } else {
+            let source = this
+                .uncompressed_data
+                .as_mut()
+                .expect("a source must be set before compressing");
+            'read_loop: loop {
+                if read_bytes == uncompressed_data.len() {
+                    break 'read_loop;
+                }
+                let new_bytes = source.read(&mut uncompressed_data[read_bytes..]).unwrap();
+                if new_bytes == 0 {
+                    last_block = true;
+                    break 'read_loop;
+                }
+                read_bytes += new_bytes;
             }
-            let new_bytes = source.read(&mut uncompressed_data[read_bytes..]).unwrap();
-            if new_bytes == 0 {
-                last_block = true;
-                break 'read_loop;
-            }
-            read_bytes += new_bytes;
         }
         // A pledged size also says where the frame ends: reading exactly the pledge must
         // close the frame here, or the loop would read one more (empty) block and the frame
@@ -738,7 +786,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 }
             }
         }
-        Ok((uncompressed_data, last_block))
+        Ok(Some((uncompressed_data, last_block)))
     }
 
     /// Step three: encode the block into the shared buffer, push it out, and say whether the frame
@@ -901,6 +949,85 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
     /// Get the current compression level
     pub fn compression_level(&self) -> CompressionLevel {
         self.compression_level
+    }
+}
+
+/// The streaming path's hooks, on the one concrete encoder the streaming API uses.
+///
+/// They live here rather than on the generic encoder because they assume `W` is a `Vec` they can
+/// drain out of: [`crate::encoding::stream::CompressStream`] keeps the frame's output in a vector
+/// and hands it to the caller slice by slice, which a generic `Write` cannot do.
+impl FrameCompressor<&'static [u8], alloc::vec::Vec<u8>, MatchGeneratorDriver> {
+    /// Switch this encoder into stream mode and give it an empty source and drain.
+    ///
+    /// `read_block` then takes its bytes from `frame.stream_in` instead of calling `Read`, and the
+    /// vec drain is what `stream_drain_into` copies out of.
+    pub(crate) fn stream_start(&mut self) {
+        const NOTHING: &[u8] = &[];
+        self.uncompressed_data = Some(NOTHING);
+        self.compressed_data = Some(alloc::vec::Vec::new());
+        self.frame.stream_mode = true;
+        self.frame.stream_in.clear();
+        self.frame.carried.clear();
+    }
+
+    /// Give the encoder more source bytes.
+    pub(crate) fn stream_push(&mut self, input: &[u8]) {
+        self.frame.stream_in.extend_from_slice(input);
+    }
+
+    /// Whether the frame has not started yet, i.e. the header still has to be written.
+    pub(crate) fn stream_not_started(&self) -> bool {
+        self.frame.phase == FramePhase::Start
+    }
+
+    /// Whether the last block and the checksum are already out.
+    pub(crate) fn stream_finished(&self) -> bool {
+        self.frame.phase == FramePhase::Done
+    }
+
+    /// Bytes the encoder holds: output it could not hand over yet, plus source no block has taken.
+    pub(crate) fn stream_pending(&self) -> usize {
+        let queued = self
+            .compressed_data
+            .as_ref()
+            .map_or(0, |queued| queued.len() - self.frame.queued_from);
+        queued + self.frame.output.len() + self.frame.stream_in.len()
+    }
+
+    /// Copy out what the encoder has produced, up to `output`'s room, and return how much moved.
+    ///
+    /// The header rides in `frame.output` until a block is written, because the reference writes the
+    /// two together and `savings` counts the header on the first block. So it is copied first, and
+    /// only then what the drain holds - the other order would let a later block out ahead of it.
+    pub(crate) fn stream_drain_into(&mut self, output: &mut [u8]) -> usize {
+        let mut written = 0;
+        if !self.frame.output.is_empty() {
+            let take = self.frame.output.len().min(output.len());
+            output[..take].copy_from_slice(&self.frame.output[..take]);
+            self.frame.output.drain(..take);
+            written += take;
+        }
+        if let Some(queued) = self.compressed_data.as_mut() {
+            let from = self.frame.queued_from;
+            let take = (queued.len() - from).min(output.len() - written);
+            output[written..written + take].copy_from_slice(&queued[from..from + take]);
+            self.frame.queued_from += take;
+            written += take;
+            // Only when everything has been handed over is the buffer emptied; until then the
+            // offset is what keeps the copy out of the front of the vector.
+            if self.frame.queued_from == queued.len() {
+                queued.clear();
+                self.frame.queued_from = 0;
+            }
+        }
+        written
+    }
+
+    /// Source bytes buffered but not yet in a block: what a previous split carried over plus what
+    /// the caller has handed in since.
+    pub(crate) fn stream_buffered(&self) -> usize {
+        self.frame.carried.len() + self.frame.stream_in.len()
     }
 }
 
@@ -1606,7 +1733,10 @@ mod tests {
             compressor.set_drain(&mut stepwise);
             compressor.begin_frame().expect("header");
             loop {
-                let (block, last_block) = compressor.read_block().expect("block");
+                let (block, last_block) = compressor
+                    .read_block(true)
+                    .expect("block")
+                    .expect("the blocking path always ends its input");
                 if compressor.encode_block(block, last_block).expect("encode") {
                     break;
                 }

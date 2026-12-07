@@ -579,14 +579,14 @@ pub fn resolve(options: &mut Options) {
     // `--long` is accepted only where this build can honour it. Both refusals below are by name and
     // with the number, because the alternative is a frame that looks like it used the flag.
     if let Some(window_log) = options.long {
-        const MAX_WINDOW_LOG: u32 = 21;
+        const MAX_WINDOW_LOG: u32 = 27;
         if window_log > MAX_WINDOW_LOG {
             options.long = None;
             options.unsupported.push((
                 "--long",
                 Effect::Frame,
-                "--long above 21 needs a bigger window than this matcher builds (16 blocks of \
-                 128 KiB, window log 21); clamping it would advertise a window the search cannot \
+                "--long above 27 needs a bigger window than this matcher builds (1024 blocks of \
+                 128 KiB, window log 27); clamping it would advertise a window the search cannot \
                  fill, which is a different frame from the reference's",
             ));
         }
@@ -1127,10 +1127,23 @@ mod tests {
     /// The keys that would change the compressed bytes must stop the run before any file is
     /// touched, and they must never be reported as merely noted.
     #[test]
+    fn the_longest_supported_window_is_accepted() {
+        // `--long` alone is the reference's window log 27, and the matcher builds that many blocks
+        // (`MAX_WINDOW_BLOCKS`), so the flag has to be accepted rather than refused as it was while
+        // the cap still said 21. `--long=28` is the first value beyond it and is pinned as refused
+        // by `frame_changing_keys_are_refused`.
+        for text in ["--long", "--long=27"] {
+            let options = parse([std::ffi::OsString::from(text), "f".into()]).expect("accepted");
+            assert_eq!(Some(27), options.long, "{text} must set the window");
+            assert!(options.unsupported.is_empty(), "{} must not be noted", text);
+        }
+    }
+
+    #[test]
     fn frame_changing_keys_are_refused() {
         #[allow(unused_mut)]
         let mut cases: Vec<(Vec<&str>, &str)> = vec![
-            (vec!["--long=27", "f"], "--long"),
+            (vec!["--long=28", "f"], "--long"),
             (vec!["--adapt", "f"], "--adapt"),
             (vec!["-B1024", "f"], "-B"),
             (vec!["--rsyncable", "f"], "--rsyncable"),

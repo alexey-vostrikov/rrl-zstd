@@ -169,3 +169,37 @@ the first criterion need `fast` and `dfast` to be driven over a literal segment 
 `ZSTD_ldm_blockCompress` drives them - the reference supports both, this port refuses them because its
 fast and dfast passes walk a whole block and cannot be cut. That is the next task, and it is a porting
 job of its own rather than a bound.
+
+## `fast` and `dfast`: implemented, measured, and still refused
+
+The two strategies `--long` still refuses can be driven over a literal segment, and an afternoon of
+doing it established both how and why it is not ready.
+
+**How.** `ZSTD_ldm_blockCompress` calls the block compressor once per literal segment, and
+`ZSTD_compressBlock_doubleFast_generic(ms, seqStore, rep, src, srcSize)` derives everything from that
+pair: `iend`, `ilimit = iend - 8`, and `prefixLowestIndex = getLowestPrefixIndex(ms, endIndex,
+windowLog)` with `endIndex` the segment's end. Two things follow, neither visible from the algorithm's
+description:
+
+- the pass needs an explicit `(start, end)`, not the block. A version taking the block's end produced a
+  frame whose checksum did not match its own input, because a match ran past the segment.
+- the tables must be filled ahead of each segment: `ZSTD_ldm_fillFastTables` runs
+  `ZSTD_fillDoubleHashTable(..., ZSTD_dtlm_fast)`, which walks the range in **steps of three** and
+  writes the short table at the step and the long table at the step too - the two extra positions are
+  only loaded for dictionaries. It does *not* advance `nextToUpdate`; only
+  `ZSTD_ldm_limitTableUpdate` moves that cursor.
+
+With both in place, level 3 over the 64 KiB `datagen` fixture is byte-identical to the reference CLI
+(21 075 bytes), which is what `compression/long-distance-matcher.sh` and the level-1/3 half of the
+acceptance criterion need.
+
+**Why it is still refused.** On the larger fixtures the frames stay structurally valid but differ by
++461 bytes (512 KiB) and +10 678 (8 MiB), and the first divergence is a coding decision, not a search:
+at frame position 369 the reference stores `offBase = 1`, i.e. repeat offset 1, while this port stores
+`offBase = 53`, i.e. the literal offset 50. Both describe the same four bytes - the repeat history at
+that moment differs, so the reference recognises offset 50 as `rep[0]` where this port does not.
+
+A wrong-but-valid frame is worse than a refusal: it decodes, it has a plausible size, and nothing in
+it says the two encoders disagreed. So the scaffolding was reverted and the refusal kept. The next
+attempt starts from the repeat history inside the segment pass - the one place where dfast's two
+offsets and the LDM path's three do not agree yet.

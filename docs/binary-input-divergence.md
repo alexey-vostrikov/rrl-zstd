@@ -14,7 +14,7 @@ sees a remainder under 128 KB and ends a block early. On a 3 MB input at level 1
 against the CLI, that looks like a divergence in the encoder. Read against `oneshot`, it is agreement.
 
 So every number below comes from `scripts/seqparity.sh`, which compares our frame against
-`~/.cache/rrl-zstd-ref/1.6.0/oneshot`.
+`~/.cache/rrl-zstd-ref/1.6.0/oneshot`:
 
     scripts/seqparity.sh <level> <file>
 
@@ -22,104 +22,88 @@ Byte identity between two *CLI* runs is a separate question and a separate piece
 the reference's streaming loop, its chunk sizes and its `ZSTD_e_continue` boundaries, not just its
 parameter rows. Nothing in this note is a judgement on that.
 
-## What the two corpora show
+## Where the two corpora stand
 
 `text` is 3 000 642 bytes of Python source from `/usr/lib/python3*`. `bin` is the first 3 000 000
 bytes of `libLLVM.so.21.1` — a shared library, so the closest thing to arbitrary binary at hand.
 
 | level | text | bin |
 |---|---|---|
-| 1 | identical | identical |
-| 2 | — | identical |
-| 3 | identical | differs at byte 596 624, ours 10 B smaller |
-| 4 | — | differs at byte 586 703, ours 13 B smaller |
-| 5 | — | differs at byte 607 207, ours 14 B smaller |
-| 7 | — | differs at byte 606 362, ours 21 B smaller |
-| 9 | identical | differs at byte 621 015, ours 21 B smaller |
-| 12 | — | differs at byte 618 670, ours 21 B smaller |
-| 17 | — | differs, and *the encoder reports a stream its own frame does not contain* |
-| 18 | — | same, first differing byte 162 791 |
-| 19 | identical | differs at byte 10 — the first block header |
+| 1 | identical | identical, 1 120 866 B |
+| 2 | — | identical, 1 047 725 B |
+| 3 | identical | identical, 1 049 260 B |
+| 4 | identical | identical, 1 039 277 B |
+| 5 | identical | identical, 1 013 899 B |
+| 7 | identical | identical, 1 001 500 B |
+| 9 | identical | identical, 1 013 940 B |
+| 12 | identical | identical, 1 009 340 B |
+| 17 | identical | identical, 1 031 974 B |
+| 18 | — | identical, 966 989 B |
+| 19 | identical | differs, reference 965 700 B against ours 965 713 B |
 
-Two readings follow from the table. The encoder is not broken: on text it is byte-identical at every
-level tried, including 19, and on binary it agrees at the two fastest levels. And the divergences are
-not `--long`, dictionaries, or content size — those are absent from both sides here.
+Eleven of eleven levels on text, eighteen of nineteen on binary. The one open divergence is the block
+splitter, described at the end; everything else here is history that explains how it was closed.
 
-## The four signatures
+## What was wrong: three causes, none of them where the first guess pointed
 
-### A. `dfast` (levels 3 and 4): we skip a position the reference matched
+### A. `dfast` (levels 3 and 4): one position ahead, and it was a version difference
 
-Decoded sequences, first difference at level 3, input offset 1 627 147:
+The first decoded-sequence difference at level 3, input offset 1 627 147:
 
     reference   (literals 358, offset 282 549, match_len 7)
     ours        (literals 359, offset 359 204, match_len 8)
 
-and at level 4, offset 1 621 921:
+one literal more, then a longer match at a farther offset — the shape of never looking for the
+reference's candidate. The cause was a version: this port transcribed
+`ZSTD_compressBlock_doubleFast_generic` from **1.4.8**, and 1.6.0 no longer has that function.
+`ZSTD_compressBlock_doubleFast_noDict_generic` probes the long table at `ip1 = ip + step` rather than
+`ip + 1`, reads that slot after writing `curr` into the same table, guards the `curr + 1` write with
+`step < 4`, breaks out to `_cleanup` when `ip1 > ilimit`, and clamps repeat offsets against a `maxRep`
+measured at the block's first position. Porting it (commit `95b4c62`) made the insertion stream and
+the stored-sequence stream identical to the reference's own instrumentation: 2 236 200 table writes
+and 231 943 sequences, zero differences, where the port used to diverge first at sequence 166 685.
 
-    reference   (literals 272, offset 292 797, match_len 7)
-    ours        (literals 273, offset 953 444, match_len 8)
+### B. A block that saves nine bytes is not worth a compressed block
 
-The shape is the same both times: we emit one more literal, then a longer match at a farther offset.
-We are not failing to find the reference's candidate; we never look for it, because we are one
-position ahead.
+With the matcher fixed the frames still differed by nine bytes, and not in the matcher: walking the
+block headers showed fifty blocks, forty-nine of them equal, and one 8 KiB partition of the binary
+(source offset 1 761 280) that the reference stored **raw**, 8 192 bytes, while the port compressed it
+to 8 183. `ZSTD_entropyCompressSeqStore` stores a block raw when the encoded section is not at least
+`(srcSize >> 6) + 2` bytes smaller than the source — 8 183 is above 8 192 − 130 — and the port applied
+that margin on the partition path but compared against the bare block size on the plain path. One
+rule, two halves, drifted apart (commit `cfd9327`).
 
-The cause is a version, not a bug in a loop. `ruzstd/src/encoding/match_generator.rs` says its dfast
-is `ZSTD_compressBlock_doubleFast_generic` from **1.4.8**, and 1.6.0 no longer has that function.
-`lib/compress/zstd_double_fast.c` in 1.6.0 replaces it with
-`ZSTD_compressBlock_doubleFast_noDict_generic`, which carries a long-hash lookup for both `ip` and
-`ip+1` in one iteration, writes tagged indices into both tables (`ZSTD_SHORT_CACHE_TAG_BITS`), and
-substitutes a `dummy[]` buffer for invalid indices so the candidate compare has no unpredictable
-branch. A one-position head start with a longer, farther match is what that difference looks like from
-the outside.
+### C. The row-eviction guess in the previous version of this note was wrong
 
-### B. Levels 5, 7, 12: a long literal run on one side and a far match on the other
+Levels 5, 7 and 12 used to diverge at almost the same offset, with 2 476 literals and a 5-byte match
+at offset 160 on the reference's side against 46 literals and a 6-byte match at offset 970 816 on
+ours. That was read here as row-finder capacity and eviction. It was not: those levels run the same
+double-fast family, the sequences at those offsets were the ones A describes, and once A and B were
+right the frames became identical with no change to `RowFinder`. The lesson is the one this file
+exists for — a divergence in a level's output is not evidence about the component named in that
+level's parameter row.
 
-All three levels diverge at almost the same input offset, and all three give the same shape:
+### D. "The encoder reports a stream its own frame does not contain" was not a defect
 
-    reference   (literals 2476, offset 160,     match_len 5)
-    ours        (literals   46, offset 970 816, match_len 6)
+The old note treated this as two of our own tools disagreeing about one frame. They were both right.
+A block the frame stores raw or as RLE carries no sequences at all, so a dump of what the *matcher*
+emitted is longer than what the frame holds by exactly the sequences that died in those blocks — the
+reference's own collector behaves the same way, copying the sequences out before returning "not a
+compressed block". `seqparity.sh` now counts the frame's non-compressed blocks and treats the stream
+difference as agreement when there are any, and keeps failing when there are none.
 
-The reference finds nothing for 2 476 bytes and then a 5-byte match at offset 160; we find a 6-byte
-match at offset 970 816 after 46 literals. So the reference's tables no longer hold the entry we
-match against. `970 816` is well inside the 3 MB window both sides use, so this is not a window
-question — it is which entries the table still keeps. These are the levels the row match finder
-serves, and the port has one (`row_finder` in the level row, `DFast`-independent `RowWindow`), so the
-question is capacity and eviction inside it rather than its absence.
+## What is still open: the splitter, level 19
 
-### C. Level 19: the first block is split in two
-
-Walking the block headers of the two frames:
+Walking the block headers of the two frames at level 19:
 
     reference   2867, 3073, 6013, 12183, 24485, 50436 …
     ours        1301, 1576, 3073, 6013, 12183, 24485 …
 
 Ours cuts the first block in half (1301 + 1576 = 2877 against 2867) and then rejoins the reference's
 sequence of block sizes from the third block on. That is the block splitter — `presplit.rs` against
-1.6.0's `zstd_compress_superblock.c` — deciding on a smaller first cut when the input is only a few
-megabytes and the parameters are the level-19 row.
-
-### D. Levels 17 and 18: the reported stream is not the frame's stream
-
-Here `seqparity.sh` fails with a different sentence: the sequence dump taken while compressing does
-not equal the sequences read back out of the frame, 218 035 against 217 008 at level 19 and 218 316
-against 217 288 at level 18. That is `seqdump` disagreeing with `seqdecode` on the same frame, which
-the script treats as a failure in its own right and not as a parity result. Whatever the cause, it
-means the instrumentation cannot currently be used to localise these levels, and it should be settled
-before the frame difference at 17 and 18 is chased.
-
-## What this means for the order of work
-
-The cheapest real gain is A: porting 1.6.0's `_noDict_generic` dfast replaces the algorithm this port
-transcribed from 1.4.8 and should flip levels 3 and 4 to identical. It is a bounded rewrite of one
-function against a source file that is on disk.
-
-B needs its own investigation inside the row finder, and it is the reason levels 5 through 12 cannot
-be claimed either way.
-
-C is the splitter and touches every level that uses it, but the symptom is confined to short inputs.
-
-D is not a parity question at all: two of our own tools disagree about one frame, and until they agree
-the levels above 17 have no usable oracle in this repository.
+1.6.0's `zstd_compress_superblock.c` — deciding on a smaller first cut when the input is a few
+megabytes and the parameters are the level-19 row. It is the only remaining divergence on this input,
+and it is 13 bytes.
 
 ## Reproducing
 

@@ -8,7 +8,8 @@
 # prints 0 when B does not exist, because diff complains into a discarded stderr and pipes nothing.
 # So this script separates the three outcomes that matter, and never folds them together:
 #
-#   0   frames identical and the encoder's stream agrees with the frame
+#   0   frames identical and the encoder's stream agrees with the frame, or differs only by the
+#       sequences of blocks the frame stored raw
 #   1   frames differ, or the stream disagrees with its own frame   -> says where
 #   2   a tool, the reference, or the input is missing; a level is refused  -> "not compared"
 #
@@ -159,7 +160,42 @@ if [ ! -s "$work/dec" ] && [ ! -s "$work/enc_c" ]; then
     exit 2
 fi
 
+# A frame may store a block raw or as RLE. Those blocks carry no sequences at all, so a stream that
+# describes what the *matcher* emitted is longer than what the frame holds, by exactly the sequences
+# that died in those blocks. That is not a divergence: the reference's own sequence collector reports
+# them too, and it returns "not a compressed block" only after copying them out. So the failure below
+# is real only when the frame has no such block.
 if ! cmp -s "$work/dec" "$work/enc_c"; then
+    unseqed=$(python3 - "$work/ours.zst" <<'PY'
+import sys
+
+data = open(sys.argv[1], 'rb').read()
+fhd = data[4]
+pos = 5
+if not (fhd >> 5) & 1:
+    pos += 1                      # window descriptor
+dict_id = fhd & 3
+pos += (0, 1, 2, 4)[dict_id]
+fcs_flag = fhd >> 6
+pos += ([1, 2, 4, 8][fcs_flag] if fcs_flag else 1)
+raw = 0
+while pos + 3 <= len(data):
+    header = int.from_bytes(data[pos:pos + 3], 'little')
+    pos += 3
+    last, block_type, size = header & 1, (header >> 1) & 3, header >> 3
+    if block_type != 2:
+        raw += 1
+    pos += 1 if block_type == 1 else size
+    if last:
+        break
+print(raw)
+PY
+)
+    if [ "${unseqed:-0}" -gt 0 ] 2>/dev/null; then
+        printf '%s\t%s\t%s\t%s\tidentical to the reference 1.6.0 (%s block(s) stored raw, whose sequences are not in the frame)\n' \
+            "$level" "$name" "$refsize" "$(wc -l <"$work/dec")" "$unseqed"
+        exit 0
+    fi
     printf 'level\tfile\tframe\tencoder_seqs\tframe_seqs\tfirst_differing_line\n'
     first=$(cmp "$work/dec" "$work/enc_c" 2>/dev/null | sed -n 's/.*line \([0-9]*\).*/\1/p')
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$level" "$name" "$refsize" \

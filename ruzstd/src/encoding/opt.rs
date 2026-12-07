@@ -180,6 +180,8 @@ pub(crate) struct PriceModel {
     lit_length_sum: u32,
     match_length_sum: u32,
     off_code_sum: u32,
+    /// `ZSTD_ps_disable` for literals: eight bits each, no frequency model at all.
+    compressed_literals: bool,
     lit_sum_base_price: u32,
     lit_length_sum_base_price: u32,
     match_length_sum_base_price: u32,
@@ -215,11 +217,23 @@ impl PriceModel {
             lit_length_sum: 0,
             match_length_sum: 0,
             off_code_sum: 0,
+            compressed_literals: true,
             lit_sum_base_price: 0,
             lit_length_sum_base_price: 0,
             match_length_sum_base_price: 0,
             off_code_sum_base_price: 0,
         }
+    }
+
+    /// `ZSTD_c_literalCompressionMode == ZSTD_ps_disable`, taken once per frame.
+    ///
+    /// The four places the reference reads it are all in this type: the price of a literal run
+    /// (`ZSTD_rawLiteralsCost`), the base prices (`ZSTD_setBasePrices`), the first-block seeding
+    /// (`ZSTD_rescaleFreqs`) and the statistics update (`ZSTD_updateStats`). Setting only the
+    /// literals section and not this model would write raw literals while still pricing them by
+    /// frequency, which picks different matches and therefore a different frame.
+    pub(crate) fn set_compressed_literals(&mut self, enabled: bool) {
+        self.compressed_literals = enabled;
     }
 
     /// `ZSTD_rescaleFreqs`: on the first block, seed the statistics; afterwards, halve them so they
@@ -235,11 +249,15 @@ impl PriceModel {
 
             // `HIST_count_simple` over the source, then downscale by 8 so the first block does not
             // dominate a whole frame. `base_0possible`: a symbol absent from the source stays zero.
+            // `if (compressedLiterals)`: with raw literals there is no histogram to build, and the
+            // reference leaves both the frequencies and the sum at zero.
             self.lit_freq = [0; 256];
-            for &byte in src {
-                self.lit_freq[byte as usize] = self.lit_freq[byte as usize].wrapping_add(1);
+            if self.compressed_literals {
+                for &byte in src {
+                    self.lit_freq[byte as usize] = self.lit_freq[byte as usize].wrapping_add(1);
+                }
+                self.lit_sum = downscale_stats(&mut self.lit_freq, 8, false);
             }
-            self.lit_sum = downscale_stats(&mut self.lit_freq, 8, false);
 
             self.lit_length_freq = BASE_LL_FREQS;
             self.lit_length_sum = BASE_LL_FREQS.iter().sum();
@@ -250,7 +268,11 @@ impl PriceModel {
             self.off_code_freq = BASE_OFF_FREQS;
             self.off_code_sum = BASE_OFF_FREQS.iter().sum();
         } else {
-            self.lit_sum = scale_stats(&mut self.lit_freq, 12);
+            // `if (compressedLiterals) optPtr->litSum = ZSTD_scaleStats(...)`: with raw literals the
+            // literal statistics are never collected and never scaled.
+            if self.compressed_literals {
+                self.lit_sum = scale_stats(&mut self.lit_freq, 12);
+            }
             self.lit_length_sum = scale_stats(&mut self.lit_length_freq, 11);
             self.match_length_sum = scale_stats(&mut self.match_length_freq, 11);
             self.off_code_sum = scale_stats(&mut self.off_code_freq, 11);
@@ -277,7 +299,12 @@ impl PriceModel {
     }
 
     pub(crate) fn set_base_prices(&mut self, opt_level: u8) {
-        self.lit_sum_base_price = weight(self.lit_sum, opt_level);
+        // `ZSTD_setBasePrices` guards the literal base with `ZSTD_compressedLiterals` and leaves it
+        // stale otherwise. Nothing reads it in that mode - the raw price is eight bits - but the
+        // guard is kept so the two stay in step if that ever changes.
+        if self.compressed_literals {
+            self.lit_sum_base_price = weight(self.lit_sum, opt_level);
+        }
         self.lit_length_sum_base_price = weight(self.lit_length_sum, opt_level);
         self.match_length_sum_base_price = weight(self.match_length_sum, opt_level);
         self.off_code_sum_base_price = weight(self.off_code_sum, opt_level);
@@ -289,6 +316,12 @@ impl PriceModel {
     pub(crate) fn raw_literals_cost(&self, literals: &[u8], opt_level: u8) -> u32 {
         if literals.is_empty() {
             return 0;
+        }
+        // `if (!ZSTD_compressedLiterals(optPtr)) return (litLength << 3) * BITCOST_MULTIPLIER;`
+        // - the check comes before the predefined table, because eight bits a literal is a fact and
+        // not an estimate.
+        if !self.compressed_literals {
+            return (literals.len() as u32 * 8) * BITCOST_MULTIPLIER;
         }
         if self.price_type == PriceType::Predef {
             return (literals.len() as u32 * 6) * BITCOST_MULTIPLIER;
@@ -363,12 +396,17 @@ impl PriceModel {
         off_base: u32,
         match_length: u32,
     ) {
-        for &byte in literals {
-            self.lit_freq[byte as usize] = self.lit_freq[byte as usize].wrapping_add(LITFREQ_ADD);
+        // `if (ZSTD_compressedLiterals(optPtr))`: with raw literals the frequencies are never fed,
+        // so they stay at zero for the whole frame.
+        if self.compressed_literals {
+            for &byte in literals {
+                self.lit_freq[byte as usize] =
+                    self.lit_freq[byte as usize].wrapping_add(LITFREQ_ADD);
+            }
+            self.lit_sum = self
+                .lit_sum
+                .wrapping_add(literals.len() as u32 * LITFREQ_ADD);
         }
-        self.lit_sum = self
-            .lit_sum
-            .wrapping_add(literals.len() as u32 * LITFREQ_ADD);
 
         let ll_code = ll_code(ll);
         self.lit_length_freq[ll_code] = self.lit_length_freq[ll_code].wrapping_add(1);

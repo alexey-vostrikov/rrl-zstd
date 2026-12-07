@@ -14,7 +14,13 @@
  * window log is set and `ldmFlag` with it. `--long` also raises the level ceiling as `--ultra`
  * does, which matters only above level 19, so this does not repeat it.
  *
- * usage: oneshot <level> <in> <out> [windowLog]    (the frame size is printed to stdout)
+ * A fifth argument of the form `no-literals` turns literal compression off, the way
+ * `--no-compress-literals` does; the window log argument is skipped then, since the two tests never
+ * need both at once. Keeping this in the oracle rather than comparing against the CLI matters here
+ * for the same reason it does above: the block splitter reads `savings`, so a different block
+ * boundary changes which blocks it splits.
+ *
+ * usage: oneshot <level> <in> <out> [windowLog | no-literals]   (size printed to stdout)
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,10 +44,30 @@ int main(int argc, char **argv) {
 
     size_t cap = ZSTD_compressBound((size_t)n);
     void *dst = malloc(cap);
+    ZSTD_inBuffer in = { src, (size_t)n, 0 };
+    ZSTD_outBuffer out = { dst, cap, 0 };
     ZSTD_CCtx *cctx = ZSTD_createCCtx();
     ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, level);
     ZSTD_CCtx_setParameter(cctx, ZSTD_c_checksumFlag, 1);
-    if (argc > 4) {
+    /* `hint=<N>` is `--size-hint=N`: parameters chosen for that size, while the frame still says
+     * the size is unknown. That is `ZSTD_c_srcSizeHint` plus a streaming call, because
+     * `ZSTD_compress2` pledges the size and a pledged size makes the hint irrelevant - the same
+     * reason the CLI only applies it when the input is stdin. */
+    int const hint_mode = argc > 4 && strncmp(argv[4], "hint=", 5) == 0;
+    if (hint_mode) {
+        ZSTD_CCtx_setParameter(cctx, ZSTD_c_srcSizeHint, atoi(argv[4] + 5));
+        size_t r = ZSTD_compressStream2(cctx, &out, &in, ZSTD_e_end);
+        if (ZSTD_isError(r)) { fprintf(stderr, "compress: %s\n", ZSTD_getErrorName(r)); return 1; }
+        FILE *o = fopen(argv[3], "wb");
+        if (!o) { perror("out"); return 1; }
+        if (fwrite(out.dst, 1, out.pos, o) != out.pos) { fclose(o); return 1; }
+        fclose(o);
+        printf("%zu\n", out.pos);
+        return 0;
+    }
+    if (argc > 4 && strcmp(argv[4], "no-literals") == 0) {
+        ZSTD_CCtx_setParameter(cctx, ZSTD_c_literalCompressionMode, ZSTD_ps_disable);
+    } else if (argc > 4) {
         int const windowLog = atoi(argv[4]);
         ZSTD_CCtx_setParameter(cctx, ZSTD_c_windowLog, windowLog);
         ZSTD_CCtx_setParameter(cctx, ZSTD_c_enableLongDistanceMatching, 1);

@@ -195,6 +195,13 @@ pub const SUPPORT: &[Support] = &[
     ok("--ultra"),
     ok("--long"),
     ok("--fast"),
+    // `--stream-size` pledges a size for a streamed source, `--size-hint` picks the parameter row
+    // for one, and `--[no-]compress-literals` drives `ZSTD_c_literalCompressionMode`. All four
+    // change the frame, and all four are implemented, so they are `ok` rather than refusals.
+    ok("--stream-size"),
+    ok("--size-hint"),
+    ok("--compress-literals"),
+    ok("--no-compress-literals"),
     no(
         "--adapt",
         Effect::Frame,
@@ -227,16 +234,6 @@ pub const SUPPORT: &[Support] = &[
         "not implemented; every named file is compressed",
     ),
     no(
-        "--stream-size",
-        Effect::Frame,
-        "the frame content size in the header would change; this build writes no content size",
-    ),
-    no(
-        "--size-hint",
-        Effect::Frame,
-        "the hint picks the parameter row, and is not implemented",
-    ),
-    no(
         "--target-compressed-block-size",
         Effect::Frame,
         "block sizing is not implemented",
@@ -245,16 +242,6 @@ pub const SUPPORT: &[Support] = &[
         "--no-dictID",
         Effect::Frame,
         "no dictionary support, so there is no dictionary ID to withhold",
-    ),
-    no(
-        "--compress-literals",
-        Effect::Frame,
-        "forcing literal mode changes the frame, and is not implemented",
-    ),
-    no(
-        "--no-compress-literals",
-        Effect::Frame,
-        "forcing literal mode changes the frame, and is not implemented",
     ),
     // With `zlib` the flag is honoured for `zstd` and `gzip`; the other values are refused by the
     // parser, which can name the value the user actually asked for. Without it, gzip is refusable
@@ -368,6 +355,23 @@ pub struct Options {
     /// `--no-content-size`, which also turns `singleSegment` off - see
     /// `FrameCompressor::set_content_size`.
     pub content_size: Option<bool>,
+    /// `--[no-]compress-literals`: `ZSTD_c_literalCompressionMode`.
+    ///
+    /// `None` is the reference's `ZSTD_ps_auto`, which lets the strategy decide inside the
+    /// encoder - the `fast` rule that stores literals raw when the loop is widened. `Some(false)` is
+    /// `ZSTD_ps_disable` and forces the raw form at every level.
+    pub literal_compression: Option<bool>,
+    /// `--stream-size=N`: the size of a streamed input, pledged to the encoder.
+    ///
+    /// Only for standard input, and only when the file's own size is unknown - the reference reads
+    /// it as `FIO_setStreamSrcSize` and turns it into `ZSTD_CCtx_setPledgedSrcSize`, so the frame
+    /// states its size and the block loop knows how much is left.
+    pub stream_size: Option<u64>,
+    /// `--size-hint=N`: the size to choose parameters for, when the real size is unknown.
+    ///
+    /// `ZSTD_c_srcSizeHint`. It does not state the size in the frame: it only lets the parameter
+    /// table pick the row it would for an input of that length.
+    pub size_hint: Option<u64>,
     /// `--row-match-finder` / `--no-row-match-finder`: `ZSTD_c_useRowMatchFinder`.
     ///
     /// `None` is the reference's `ZSTD_ps_auto`, which is what every level normally runs: the row
@@ -423,6 +427,9 @@ impl Default for Options {
             ultra: false,
             long: None,
             content_size: None,
+            literal_compression: None,
+            stream_size: None,
+            size_hint: None,
             row_match_finder: None,
             to_stdout: false,
             output: None,
@@ -736,8 +743,8 @@ fn apply_long(
         "asyncio" => record(options, "--asyncio"),
         "no-asyncio" => record(options, "--no-asyncio"),
         "no-dictID" => record(options, "--no-dictID"),
-        "compress-literals" => record(options, "--compress-literals"),
-        "no-compress-literals" => record(options, "--no-compress-literals"),
+        "compress-literals" => options.literal_compression = Some(true),
+        "no-compress-literals" => options.literal_compression = Some(false),
         "progress" | "no-progress" => note(
             options,
             &format!("--{name}"),
@@ -750,7 +757,21 @@ fn apply_long(
             }
             record(options, "--priority");
         }
-        "stream-size" | "size-hint" | "target-compressed-block-size" | "maxdict" | "dictID" => {
+        "stream-size" => {
+            let raw = match value {
+                Some(raw) => raw,
+                None => value_or_next(rest, whole)?,
+            };
+            options.stream_size = Some(u64::from(read_size("--stream-size", &raw)?));
+        }
+        "size-hint" => {
+            let raw = match value {
+                Some(raw) => raw,
+                None => value_or_next(rest, whole)?,
+            };
+            options.size_hint = Some(u64::from(read_size("--size-hint", &raw)?));
+        }
+        "target-compressed-block-size" | "maxdict" | "dictID" => {
             if value.is_none() {
                 value_or_next(rest, whole)?;
             }
@@ -1180,13 +1201,6 @@ mod tests {
             (vec!["--adapt", "f"], "--adapt"),
             (vec!["-B1024", "f"], "-B"),
             (vec!["--rsyncable", "f"], "--rsyncable"),
-            (vec!["--compress-literals", "f"], "--compress-literals"),
-            (
-                vec!["--no-compress-literals", "f"],
-                "--no-compress-literals",
-            ),
-            (vec!["--stream-size=100", "f"], "--stream-size"),
-            (vec!["--size-hint=1000", "f"], "--size-hint"),
             (vec!["-D", "dict", "f"], "-D"),
         ];
         // `--format=gzip` and `--format=lz4` are only refusable when their feature is compiled out;

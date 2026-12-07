@@ -551,11 +551,6 @@ fn keys_that_would_change_the_frame_are_refused_by_name() {
     scratch.input("tmp", 4096);
 
     for (args, key) in [
-        (
-            vec!["--no-compress-literals", "tmp"],
-            "--no-compress-literals",
-        ),
-        (vec!["--compress-literals", "tmp"], "--compress-literals"),
         // `--long=28` used to be here, and the ceiling was 27. It is 31 now - the format's own
         // `ZSTD_WINDOWLOG_MAX_64` - so the first value that is still refused is 32.
         (vec!["--long=32", "tmp"], "--long"),

@@ -412,10 +412,33 @@ fn open_source(options: &Options, input: &Path) -> Result<Box<dyn Read>, String>
 
 /// One input file, or standard input.
 fn run_one(options: &Options, input: &Path, reader: Box<dyn Read>) -> Result<(), String> {
-    let source_size = if input == Path::new("-") {
-        None
+    // `--stream-size=N`: the reference sets `pledgedSrcSize` from it only when the file's own size
+    // is unknown, which for standard input is always. A named file keeps its real size.
+    let (reader, source_size) = if input == Path::new("-") {
+        match options.stream_size {
+            Some(pledged) => {
+                // A pledge is a promise, and the reference treats a broken one as an error rather
+                // than compressing what it got: `ZSTD_compressStream2` answers `Src size is
+                // incorrect` (exit 11) when the stream ends early or late. Compressing the short
+                // read instead would write a frame that says 1 000 bytes and holds 550, which the
+                // decoder rejects - a silent corruption dressed as success.
+                let mut all = Vec::new();
+                let mut reader = reader;
+                reader
+                    .read_to_end(&mut all)
+                    .map_err(|error| format!("cannot read the input: {error}"))?;
+                if all.len() as u64 != pledged {
+                    return Err("Src size is incorrect".to_string());
+                }
+                (
+                    Box::new(io::Cursor::new(all)) as Box<dyn Read>,
+                    Some(pledged),
+                )
+            }
+            None => (reader, None),
+        }
     } else {
-        std::fs::metadata(input).ok().map(|meta| meta.len())
+        (reader, std::fs::metadata(input).ok().map(|meta| meta.len()))
     };
 
     match options.mode {
@@ -590,6 +613,11 @@ fn compress(
         Some(size) => FrameCompressor::with_source_size(level, size),
         None => FrameCompressor::new(level),
     };
+    // `--size-hint`: choose the row for this size while leaving the header's size unknown. Applied
+    // before the checksum and window flags so a later `--long` still wins over the row's window.
+    if let Some(hint) = options.size_hint {
+        compressor.set_size_hint(hint);
+    }
     // `ZSTD_c_checksumFlag`: the default is the build's, `--no-check` clears it and the frame
     // becomes the reference's no-checksum frame.
     if let Some(checksum) = options.checksum_flag {
@@ -610,6 +638,10 @@ fn compress(
     // `--long` is validated before the output is created - see the top of this function.
     if let Some(window_log) = options.long {
         compressor.set_long_distance_matching(window_log);
+    }
+    // `--no-compress-literals`: raw literals, and the price model told so.
+    if let Some(literal_compression) = options.literal_compression {
+        compressor.set_literal_compression(literal_compression);
     }
     // `--row-match-finder` / `--no-row-match-finder`: the row's own answer is what the reference
     // calls `ZSTD_ps_auto`, and an explicit setting overrides it for the strategies that have a

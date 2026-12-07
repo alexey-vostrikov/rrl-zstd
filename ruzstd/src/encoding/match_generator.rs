@@ -2474,6 +2474,10 @@ pub struct MatchGeneratorDriver {
     suffix_pool: Vec<SuffixStore>,
     match_generator: MatchGenerator,
     slice_size: usize,
+    /// `ZSTD_c_literalCompressionMode`: kept here rather than only in the inner matcher because
+    /// `reset_with` rebuilds the matcher from parameters at the start of every frame, and a
+    /// setting that is not a compression parameter would be lost with it.
+    compressed_literals: bool,
 }
 
 /// A block is one 128 KiB slice. Our own matcher keeps several so it can point at the
@@ -2483,6 +2487,14 @@ pub(crate) const SLICE_SIZE: usize = 1024 * 128;
 impl MatchGeneratorDriver {
     /// Replace the window with `blocks` slices of [`SLICE_SIZE`]. Must be called before
     /// the compressor has seen any data: the window is rebuilt from scratch.
+    pub(crate) fn set_compressed_literals(&mut self, enabled: bool) {
+        self.compressed_literals = enabled;
+        self.match_generator.compressed_literals = enabled;
+        self.match_generator
+            .price_model
+            .set_compressed_literals(enabled);
+    }
+
     pub(crate) fn set_window_blocks(&mut self, blocks: usize) {
         debug_assert!(
             (1..=MAX_WINDOW_BLOCKS).contains(&blocks),
@@ -2502,6 +2514,7 @@ impl MatchGeneratorDriver {
             suffix_pool: Vec::new(),
             match_generator: MatchGenerator::new(max_slices_in_window * slice_size),
             slice_size,
+            compressed_literals: true,
         }
     }
 }
@@ -2526,6 +2539,12 @@ impl MatchGeneratorDriver {
         self.match_generator.lazy_depth = parameters.strategy.lazy_depth();
         self.match_generator.chain_depth = parameters.chain_depth;
         self.match_generator.min_match = parameters.min_match;
+        // `ZSTD_setLiteralCompressionMode` lives on the context rather than in `cParams`, and this
+        // rebuild runs per frame, so the setting is carried across from the driver each time.
+        self.match_generator.compressed_literals = self.compressed_literals;
+        self.match_generator
+            .price_model
+            .set_compressed_literals(self.compressed_literals);
 
         self.match_generator.reset(|mut data, mut suffixes| {
             data.resize(data.capacity(), 0);
@@ -3225,6 +3244,13 @@ pub(crate) struct MatchGenerator {
     /// It persists across blocks by design: the reference downscales these statistics instead of
     /// resetting them, so the price of a symbol depends on the whole frame so far.
     price_model: super::opt::PriceModel,
+    /// `ZSTD_c_literalCompressionMode == ZSTD_ps_disable`: literals go out raw, and the optimal
+    /// parser prices them at eight bits each instead of by frequency.
+    ///
+    /// The reference keeps this on `optState_t` and reads it in four places - the price, the base
+    /// prices, the first-block seeding and the statistics update - so it has to reach the model
+    /// and not only the literals section.
+    compressed_literals: bool,
     /// `optLevel` of the optimal parser: 0 for `btopt`, 2 for `btultra`/`btultra2`. It selects the
     /// weight function, so it is part of the algorithm rather than a tuning flag.
     opt_level: u8,
@@ -3279,6 +3305,7 @@ impl MatchGenerator {
             insert_idx: 0,
             lazy_skipping: false,
             price_model: super::opt::PriceModel::new(),
+            compressed_literals: true,
             opt_level: 0,
             bt_opt: false,
             opt_target_length: 0,

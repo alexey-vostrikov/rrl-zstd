@@ -376,3 +376,39 @@ the same figure the reference spends. The frame is byte-identical.
 runs beside `--long=30`. It clears `ZSTD_c_contentSizeFlag` and, with it, `singleSegment` - the
 reference computes `singleSegment = contentSizeFlag && (windowSize >= pledgedSrcSize)`, so a frame that
 will not state its size cannot claim the window *is* the content either.
+
+## The window cannot go below one block, and `--size-hint` shows it
+
+The matcher sizes its window in whole 128 KiB blocks, so the smallest window it can build is
+`windowLog` 17. That is exact for every level and every window the table asks for, because the table
+never asks for less - but `--size-hint` can, and the header then advertises a window the reference
+would not.
+
+The parameter row is not the problem: it matches the reference exactly. Measured with
+`examples/params` against `ZSTD_getCParams` at level 13:
+
+| hint | windowLog | row |
+|---|---|---|
+| 1 000 | 10 | matches |
+| 7 000 | 13 | matches |
+| 65 537 | 17 | matches |
+| 400 000 | 19 | matches |
+
+The frame differs only where the row's window is below 17, because that is where this port rounds up:
+
+| hint | ours | reference | |
+|---|---|---|---|
+| 4 096 | 19 730 | 22 095 | differs |
+| 16 384 | 19 186 | 19 431 | differs |
+| 32 768 | 19 584 | 19 509 | differs |
+| 65 536 | 19 577 | 19 580 | differs |
+| 65 537 | 19 515 | 19 515 | equal |
+| 200 000 | 19 247 | 19 247 | equal |
+
+So the boundary is the block: hints up to 65 536 (`windowLog` 16) are compressed with a 128 KiB
+window where the reference uses the smaller one, and every hint from 65 537 up is byte-identical.
+The frames are valid and round-trip - a larger window is legal - but they are not the reference's,
+which is the only thing this port counts as parity.
+
+Recorded rather than smoothed over: the fix is a window that is not a whole number of blocks, which
+is a change to the matcher's structuring and not a flag.

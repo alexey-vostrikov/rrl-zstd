@@ -132,6 +132,7 @@ fn write_payload<M: Matcher>(
         state.last_huff_table.as_ref(),
         state.parameters.strategy,
         state.parameters.target_length.unwrap_or(0),
+        state.compressed_literals,
         &mut writer,
     ) {
         state.last_huff_table.replace(table);
@@ -345,6 +346,7 @@ pub fn compress_block_split<M: Matcher>(
             prev_table.as_ref(),
             state.parameters.strategy,
             &lit_offsets,
+            state.compressed_literals,
         )
     } else {
         alloc::vec::Vec::new()
@@ -1153,9 +1155,18 @@ fn compress_literals(
     last_table: Option<&huff0_encoder::HuffmanTable>,
     strategy: crate::encoding::parameters::Strategy,
     target_length: u32,
+    compressed: bool,
     writer: &mut BitWriter<&mut Vec<u8>>,
 ) -> Option<huff0_encoder::HuffmanTable> {
     let reset_idx = writer.index();
+
+    // `--no-compress-literals`: `ZSTD_literalsCompressionIsDisabled` is true because the mode is
+    // `ZSTD_ps_disable` rather than because of the `fast` rule below, and the answer is the same -
+    // `ZSTD_noCompressLiterals`, which is the raw form with no table.
+    if !compressed {
+        raw_literals(literals, writer);
+        return None;
+    }
 
     // `ZSTD_literalsCompressionIsDisabled`: the `fast` strategy with a widened step never
     // compresses literals at all.
@@ -1406,10 +1417,17 @@ fn estimate_literals(
     literals: &[u8],
     last_table: Option<&huff0_encoder::HuffmanTable>,
     strategy: crate::encoding::parameters::Strategy,
+    compressed: bool,
 ) -> usize {
     let lit_size = literals.len();
     let header = 3 + usize::from(lit_size >= 1024) + usize::from(lit_size >= 16384);
 
+    // `if (hufMetadata->hType == set_basic) return litSize;`: with literal compression disabled the
+    // metadata says `set_basic` for every chunk, so the estimate is the raw run and no tree is
+    // grown for it. This is what the block splitter reads, so getting it wrong moves the cuts.
+    if !compressed {
+        return lit_size;
+    }
     if literals.is_empty() {
         return lit_size; // `set_basic`: nothing to write but the run itself
     }
@@ -1632,10 +1650,11 @@ fn estimate_block_size(
     fse_tables: &crate::encoding::frame_compressor::FseTables,
     last_huff_table: Option<&huff0_encoder::HuffmanTable>,
     strategy: crate::encoding::parameters::Strategy,
+    compressed_literals: bool,
 ) -> usize {
     let counts = Histograms::of(codes);
     let seq_size = estimate_sequences(&counts, codes, fse_tables, strategy);
-    let lit_size_est = estimate_literals(literals, last_huff_table, strategy);
+    let lit_size_est = estimate_literals(literals, last_huff_table, strategy, compressed_literals);
     #[cfg(feature = "instrumentation")]
     if std::env::var_os("CMP").is_some() && matches!(codes.len(), 1909 | 954 | 477 | 478 | 955) {
         std::eprintln!(
@@ -1666,6 +1685,7 @@ fn derive_splits_helper(
     fse_tables: &crate::encoding::frame_compressor::FseTables,
     last_huff_table: Option<&huff0_encoder::HuffmanTable>,
     strategy: crate::encoding::parameters::Strategy,
+    compressed_literals: bool,
 ) {
     if end - start < MIN_SEQUENCES_BLOCK_SPLITTING || splits.len() >= MAX_NB_BLOCK_SPLITS {
         return;
@@ -1680,6 +1700,7 @@ fn derive_splits_helper(
         fse_tables,
         last_huff_table,
         strategy,
+        compressed_literals,
     );
     let e1 = estimate_chunk(
         start,
@@ -1690,6 +1711,7 @@ fn derive_splits_helper(
         fse_tables,
         last_huff_table,
         strategy,
+        compressed_literals,
     );
     let e2 = estimate_chunk(
         mid,
@@ -1700,6 +1722,7 @@ fn derive_splits_helper(
         fse_tables,
         last_huff_table,
         strategy,
+        compressed_literals,
     );
     #[cfg(feature = "instrumentation")]
     if std::env::var_os("SPLIT2").is_some() {
@@ -1716,6 +1739,7 @@ fn derive_splits_helper(
             fse_tables,
             last_huff_table,
             strategy,
+            compressed_literals,
         );
         if splits.len() >= MAX_NB_BLOCK_SPLITS {
             return;
@@ -1731,6 +1755,7 @@ fn derive_splits_helper(
             fse_tables,
             last_huff_table,
             strategy,
+            compressed_literals,
         );
     }
 }
@@ -1751,6 +1776,7 @@ fn estimate_chunk(
     fse_tables: &crate::encoding::frame_compressor::FseTables,
     last_huff_table: Option<&huff0_encoder::HuffmanTable>,
     strategy: crate::encoding::parameters::Strategy,
+    compressed_literals: bool,
 ) -> usize {
     let lit_start = seq_lit_offsets[start];
     let lit_end = if end == codes.len() {
@@ -1764,6 +1790,7 @@ fn estimate_chunk(
         fse_tables,
         last_huff_table,
         strategy,
+        compressed_literals,
     )
 }
 
@@ -1778,6 +1805,7 @@ pub(crate) fn derive_block_splits(
     last_huff_table: Option<&huff0_encoder::HuffmanTable>,
     strategy: crate::encoding::parameters::Strategy,
     seq_lit_offsets: &[usize],
+    compressed_literals: bool,
 ) -> alloc::vec::Vec<u32> {
     let mut splits = alloc::vec::Vec::new();
     if codes.len() <= 4 {
@@ -1793,6 +1821,7 @@ pub(crate) fn derive_block_splits(
         fse_tables,
         last_huff_table,
         strategy,
+        compressed_literals,
     );
     splits
 }
@@ -1851,12 +1880,12 @@ mod literal_estimate_depth {
         assert_eq!(price_of(&optimal, &literals), 1400, "оценка с перебором");
 
         assert_eq!(
-            estimate_literals(&literals, None, Strategy::BtUltra2),
+            estimate_literals(&literals, None, Strategy::BtUltra2, true),
             1400,
             "от btultra оценка обязана считать таблицу с перебором глубины"
         );
         assert_eq!(
-            estimate_literals(&literals, None, Strategy::Lazy { depth: 2 }),
+            estimate_literals(&literals, None, Strategy::Lazy { depth: 2 }, true),
             1401,
             "ниже btultra перебора нет, и оценка остаётся на дешёвой таблице"
         );
@@ -2105,6 +2134,7 @@ mod section_direct {
             sequences: Vec::new(),
             codes: Vec::new(),
             src_size: None,
+            compressed_literals: true,
         }
     }
 

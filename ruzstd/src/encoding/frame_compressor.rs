@@ -153,6 +153,11 @@ pub(crate) struct CompressState<M: Matcher> {
     /// `with_source_size` and reused later keeps the pledge it was built with - the same reason
     /// `parameters` lives here.
     pub(crate) src_size: Option<u64>,
+    /// `ZSTD_c_literalCompressionMode`: whether the literals section may use Huffman at all.
+    ///
+    /// On by default. `--no-compress-literals` turns it off, and with it the optimal parser's
+    /// per-byte pricing - see `PriceModel::set_compressed_literals`.
+    pub(crate) compressed_literals: bool,
 }
 
 impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
@@ -180,6 +185,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
                 sequences: alloc::vec::Vec::new(),
                 codes: alloc::vec::Vec::new(),
                 src_size: None,
+                compressed_literals: true,
             },
             #[cfg(feature = "hash")]
             hasher: XxHash64::with_seed(0),
@@ -261,6 +267,30 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         compressor.state.parameters = parameters;
         compressor.state.src_size = Some(src_size);
         compressor
+    }
+
+    /// `ZSTD_c_srcSizeHint`: choose parameters for a size the source may have, without pledging it.
+    ///
+    /// The reference reads the hint in `ZSTD_getCParamsFromCCtxParams` only when the real size is
+    /// `ZSTD_CONTENTSIZE_UNKNOWN`, and uses it for the parameter row alone - the frame header still
+    /// says the size is unknown, and the block loop still reads until end of file. So this rebuilds
+    /// the row from the hint and leaves `src_size` untouched; doing it the other way round would
+    /// write a size into the header that nobody measured.
+    pub fn set_size_hint(&mut self, hint: u64) {
+        if self.state.src_size.is_some() {
+            // `srcSizeHint == ZSTD_CONTENTSIZE_UNKNOWN` is the reference's condition; a pledged size
+            // makes the hint irrelevant, and honouring it here would choose a row for a size the
+            // frame does not have.
+            return;
+        }
+        let parameters = crate::encoding::parameters::CompressionParameters::for_size(
+            self.compression_level,
+            Some(hint),
+        );
+        self.state
+            .matcher
+            .set_window_blocks(parameters.window_blocks);
+        self.state.parameters = parameters;
     }
 
     /// The parameters this compressor will use.
@@ -371,6 +401,17 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         self.state.parameters = self.state.parameters.with_row_match_finder(mode);
     }
 
+    /// `ZSTD_c_literalCompressionMode == ZSTD_ps_disable`: `--no-compress-literals`.
+    ///
+    /// Reaches two places, and both are needed for the frame to match: the literals section, which
+    /// then writes the raw form, and the optimal parser's price model, which prices a literal at
+    /// eight bits instead of by frequency. Pricing raw literals by frequency would pick different
+    /// matches and produce a different frame with the same literals section type.
+    pub fn set_literal_compression(&mut self, enabled: bool) {
+        self.state.compressed_literals = enabled;
+        self.state.matcher.set_compressed_literals(enabled);
+    }
+
     /// The pledge for the *next* source, when one compressor is reused across sources of different
     /// lengths.
     ///
@@ -401,6 +442,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 sequences: alloc::vec::Vec::new(),
                 codes: alloc::vec::Vec::new(),
                 src_size: None,
+                compressed_literals: true,
             },
             compression_level,
             #[cfg(feature = "hash")]

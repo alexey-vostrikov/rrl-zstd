@@ -31,7 +31,6 @@ use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-#[cfg(any(feature = "zlib", feature = "lz4", feature = "lzma"))]
 use crate::args::OutputFormat;
 use ruzstd::decoding::errors::FrameDecoderError;
 use ruzstd::decoding::FrameDecoder;

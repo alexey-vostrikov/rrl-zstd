@@ -362,6 +362,13 @@ pub struct Options {
     /// the `--ultra` ceiling. The ceiling is applied where `ultra` is, because the reference raises
     /// the same flag there; the window and the matcher go to the compressor together.
     pub long: Option<u32>,
+    /// `--row-match-finder` / `--no-row-match-finder`: `ZSTD_c_useRowMatchFinder`.
+    ///
+    /// `None` is the reference's `ZSTD_ps_auto`, which is what every level normally runs: the row
+    /// finder for `greedy`/`lazy`/`lazy2` with a window above 14 bits, the hash chain below that.
+    /// `Some` forces the answer, and only those three strategies have an answer to force - see
+    /// `CompressionParameters::with_row_match_finder`.
+    pub row_match_finder: Option<bool>,
     /// `-c`: write to standard output.
     pub to_stdout: bool,
     /// `-o FILE`.
@@ -409,6 +416,7 @@ impl Default for Options {
             format: OutputFormat::default(),
             ultra: false,
             long: None,
+            row_match_finder: None,
             to_stdout: false,
             output: None,
             force: false,
@@ -707,6 +715,11 @@ fn apply_long(
             }
             record(options, "--adapt");
         }
+        // `ZSTD_c_useRowMatchFinder`, both spellings. Not `record`ed: the choice is real in this
+        // port - the row finder and the hash chain are both implemented and already swap on the
+        // resolved flag - so these are honoured rather than refused.
+        "row-match-finder" => options.row_match_finder = Some(true),
+        "no-row-match-finder" => options.row_match_finder = Some(false),
         "single-thread" => record(options, "--single-thread"),
         "rsyncable" => record(options, "--rsyncable"),
         "asyncio" => record(options, "--asyncio"),

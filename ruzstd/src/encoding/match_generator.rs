@@ -2909,6 +2909,28 @@ impl HashChain {
         }
     }
 
+    /// Drop the positions the contiguous mirror no longer holds.
+    ///
+    /// The reference never widens this problem: its tables are indexed in a `base` that moves and
+    /// its visibility is bounded per block by `lowLimit`, so nothing below `lowLimit` is ever read.
+    /// This port keeps the mirror in a `Vec` that is trimmed from the front, and the chain's
+    /// cursor was left pointing into the dropped part. The cursor is an absolute position, so
+    /// `idx - base` then underflowed: `hash_ptr` read out of the slice, the table stored a position
+    /// below the window, and the search returned an offset wider than the window the frame
+    /// declares - the decoder rejects such a frame outright.
+    ///
+    /// Measured with `--no-row-match-finder` at level 5, which is the only way to reach this path
+    /// for a window above 14 bits: one block (131 072 bytes) decodes, two (262 144) do not.
+    ///
+    /// Clamping to the base is enough rather than rebuilding the tables: every candidate below
+    /// `lowLimit` is filtered by [`Self::find_best`] before it is read, which is the same guard the
+    /// reference leans on.
+    fn trim_front(&mut self, dropped: usize) {
+        if (self.next_to_update as usize) < dropped {
+            self.next_to_update = dropped as u32;
+        }
+    }
+
     /// `ZSTD_hashPtr` (`zstd_compress_internal.h:932`), for the three widths a row can ask for.
     ///
     /// `mls` is `MAX(4, MIN(6, minMatch))` here, so only 4, 5 and 6 occur. The reference's
@@ -3921,17 +3943,27 @@ impl MatchGenerator {
         let lowest_valid = self.flat_dropped;
         let search_log = self.search_log;
         let window_log = self.window_log;
-        let found = self.hc.as_mut()?.find_best(
+        // `pos` is block-relative and every table here is absolute, which is the same conversion
+        // `count_match_back_at` does one way and `commit_flat_window` the other. Passing it
+        // through unchanged was invisible while the window held one block - the two spaces
+        // coincide - and wrong from the second block on: the chain hashed and counted from the
+        // window's first byte instead of the cursor, so the offsets it returned pointed at the
+        // wrong place. The frame it wrote was truncated and both decoders rejected it.
+        //
+        // Measured with `--no-row-match-finder` at level 5, which is the only way to reach this
+        // path above a 14-bit window: one block decodes, two do not.
+        let block_len = self.window.last().map_or(0, |entry| entry.data.len());
+        let cursor = self.flat_dropped + self.flat.len() - block_len + pos;
+        self.hc.as_mut()?.find_best(
             &self.flat,
             self.flat_dropped,
-            pos,
+            cursor,
             mls,
             search_log,
             window_log,
             lowest_valid,
             lazy_skipping,
-        );
-        found
+        )
     }
 
     fn hash_candidate_at<const SIMPLE: bool>(&self, pos: usize) -> Option<(usize, usize)> {
@@ -6187,6 +6219,11 @@ impl MatchGenerator {
             let excess = history - keep;
             self.flat.drain(..excess);
             self.flat_dropped += excess;
+            // The mirror moved; every structure that indexes it has to know. The row finder and
+            // the tree carry their own `base`; the chain's cursor is the one that was left behind.
+            if let Some(chain) = self.hc.as_mut() {
+                chain.trim_front(self.flat_dropped);
+            }
         }
 
         if let Some(last_len) = self.window.last().map(|last| last.data.len()) {

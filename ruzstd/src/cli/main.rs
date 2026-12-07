@@ -524,6 +524,10 @@ fn compress(
         // 11 to 15 are byte-identical to the reference at window log 18 on 512 KiB and on 8 MiB.
         compressor.set_long_distance_matching(window_log);
     }
+    // `--row-match-finder` / `--no-row-match-finder`: the row's own answer is what the reference
+    // calls `ZSTD_ps_auto`, and an explicit setting overrides it for the strategies that have a
+    // choice - see `CompressionParameters::with_row_match_finder`.
+    compressor.set_row_match_finder(options.row_match_finder);
     compressor.set_source(reader);
     let mut target = target;
     compressor.set_drain(&mut target);

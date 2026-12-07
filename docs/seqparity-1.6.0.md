@@ -183,3 +183,27 @@ a divergence. And positions are relative to a `base` two bytes before the input,
 This is how the descent's lower bound was found: the arrays agreed through the first 16 blocks and
 diverged at node 1325712, which narrowed the search to what differs between block 15 and block 16
 rather than to the whole encoder.
+
+## When the sequences match and the frame still does not
+
+Level 19 on the 8 MiB fixture was 17 bytes larger with an *identical* sequence stream: 493 645
+sequences on both sides, compared position by position, no divergence. The difference was where the
+frame cut those sequences into blocks - our 90 blocks against the reference's 89, and the first
+divergence a reference block of 30 596 against our 14 888 + 15 722.
+
+That is the post-block splitter, `ZSTD_deriveBlockSplits`: it prices the first and second half of a
+sequence store against the whole and cuts while the halves are cheaper. It prices with
+`ZSTD_buildBlockEntropyStats`, and there the strategy decides which Huffman table the estimate is
+built from - `HUF_flags_optimalDepth` from `btultra` up, so those levels probe each table depth and
+keep the cheapest, while everything below takes the size-based estimate. This crate's estimator took
+the estimate at every level.
+
+One chunk of 2 065 literals was the whole difference: the cheap table described itself in 69 bytes
+and paid 1 322 for the data, the probed table in 62 and 1 328. Seven bytes of header for six of
+data, net one. That byte turned the halves' 30 854 into a tie with the whole's 30 855, and a tie is
+not `halves < whole` - the reference kept the block, we split it, and five blocks' worth of
+segmentation followed from the first.
+
+The lesson is the same shape as the tree one: a size that matches is not a stream that matches, and a
+stream that matches is not a frame that matches. The three have to be compared in that order, and the
+last one is the only one the format cares about.

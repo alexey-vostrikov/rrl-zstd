@@ -123,19 +123,29 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
-    if options.output.is_some() && inputs(&options).len() > 1 {
-        eprintln!(
-            "zstd: -o names one output file, and {} inputs were given",
-            inputs(&options).len()
-        );
-        return ExitCode::from(1);
+    // `-r` first: the reference expands the name list in `zstdcli.c` before any file work, so a
+    // directory and the files inside it are indistinguishable from the moment the operation starts.
+    let mut jobs = inputs(&options);
+    if options.recursive {
+        // `followLinks` in the reference is 1 under `-f`, which is the only switch that sets it.
+        jobs = expand_inputs(&jobs, options.force, options.quiet);
     }
 
     // `--exclude-compressed`: an input that is already a frame is skipped rather than compressed
     // again, which is what keeps `x.zst` from becoming `x.zst.zst`.
-    let mut jobs = inputs(&options);
     if options.exclude_compressed && options.mode == Mode::Compress {
         jobs.retain(|path| !has_frame_suffix(path));
+    }
+
+    // One output name cannot serve several files. The check is here rather than before expansion
+    // because `-o x` over a directory that holds one file is legitimate, and that is the case the
+    // reference also accepts; two files would have to be concatenated, and `-o` here does not.
+    if options.output.is_some() && jobs.len() > 1 {
+        eprintln!(
+            "zstd: -o names one output file, and {} inputs were given",
+            jobs.len()
+        );
+        return ExitCode::from(1);
     }
 
     // `--output-dir-flat` drops the input's directories, so two inputs can want the same output.
@@ -174,6 +184,16 @@ fn main() -> ExitCode {
 
     let mut failed = false;
     for input in jobs {
+        // `FIO_compressFilename`/`FIO_decompressSrcFile` refuse a directory by name, in a shape of
+        // its own: no `path: ` prefix, a trailing space, `-- ignored`. Without `-r` that is the
+        // answer for a directory argument, and the run counts as failed.
+        if input != Path::new("-") && input.is_dir() {
+            if options.quiet < 2 {
+                eprintln!("zstd: {} is a directory -- ignored ", input.display());
+            }
+            failed = true;
+            continue;
+        }
         if let Err(error) = run_one(&options, &input) {
             if options.quiet < 2 {
                 eprintln!("zstd: {}: {error}", input.display());
@@ -216,17 +236,69 @@ fn inputs(options: &Options) -> Vec<PathBuf> {
     }
 }
 
+/// `-r`: a directory argument becomes the files inside it, recursively - `UTIL_expandFNT`.
+///
+/// The order is the filesystem's, not sorted, because the reference fills its list from `readdir`
+/// and never sorts it: two runs over the same tree process the same files in the same order, but a
+/// test that expected alphabetical order would be testing something the reference does not promise.
+///
+/// A name that is not a directory is kept as given, whether or not it exists - the reference makes
+/// the same distinction, and a missing file has to fail at open time with the name the user typed.
+fn expand_inputs(inputs: &[PathBuf], follow_links: bool, quiet: u8) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for input in inputs {
+        if input.is_dir() {
+            collect_files(input, follow_links, quiet, &mut out);
+        } else {
+            out.push(input.clone());
+        }
+    }
+    out
+}
+
+/// One directory, `UTIL_prepareFileList`.
+fn collect_files(dir: &Path, follow_links: bool, quiet: u8, out: &mut Vec<PathBuf>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            // The reference prints this and contributes no files: a directory it cannot read is not
+            // a failed run, it is a directory it never saw. Silently dropping it would hide a typo
+            // in a path, so it is said out loud at the level the reference uses.
+            if quiet < 2 {
+                eprintln!("Cannot open directory '{}': {}", dir.display(), error);
+            }
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        // The link test comes before the directory test, so a symlink to a directory is skipped too
+        // - which is the reference's order and the reason `-f` is what enables following links.
+        let is_link = entry
+            .file_type()
+            .map(|kind| kind.is_symlink())
+            .unwrap_or(false);
+        if is_link && !follow_links {
+            if quiet < 2 {
+                eprintln!("Warning : {} is a symbolic link, ignoring", path.display());
+            }
+            continue;
+        }
+        if path.is_dir() {
+            collect_files(&path, follow_links, quiet, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
 /// One input file, or standard input.
 fn run_one(options: &Options, input: &Path) -> Result<(), String> {
     let from_stdin = input == Path::new("-");
     let reader: Box<dyn Read> = if from_stdin {
         Box::new(io::stdin())
     } else {
-        let file = File::open(input).map_err(|error| format!("cannot open: {error}"))?;
-        if file.metadata().map(|meta| meta.is_dir()).unwrap_or(false) {
-            return Err("is a directory; -r is parsed but not implemented".to_string());
-        }
-        Box::new(file)
+        Box::new(File::open(input).map_err(|error| format!("cannot open: {error}"))?)
     };
     let source_size = if from_stdin {
         None
@@ -417,7 +489,6 @@ fn decompress(
     // `FIO_determineCompressedFormat`: the reference picks the decoder from the input's first
     // bytes, which is why `zstd -d file.gz` needs no flag. The peek does not consume, so a
     // non-lz4 input reaches the zstd path exactly as before.
-    #[cfg(feature = "lz4")]
     // `fileio.c` rejects an empty source before it looks at a magic number, whichever format the
     // file was meant to be: "srcFile is empty (which is invalid)".
     if reader
@@ -428,6 +499,7 @@ fn decompress(
         return Err("unexpected end of file".to_string());
     }
 
+    #[cfg(feature = "lz4")]
     if peek_is_lz4(&mut reader)? {
         return decompress_lz4(options, input, reader, test_only, sink.as_deref());
     }

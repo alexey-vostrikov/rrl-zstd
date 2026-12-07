@@ -499,3 +499,148 @@ fn an_unknown_key_is_an_error_not_a_silent_pass() {
         stderr(&output)
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// `-r`: the directory walk the reference does before any file work (`UTIL_expandFNT`)
+// ---------------------------------------------------------------------------------------------
+
+/// A tree with two files at different depths, plus a directory that holds nothing.
+fn tree(scratch: &Scratch) -> PathBuf {
+    let root = scratch.file("tree");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::create_dir_all(root.join("empty")).unwrap();
+    fs::write(root.join("a.txt"), b"first file\n").unwrap();
+    fs::write(root.join("sub/b.txt"), b"second file\n").unwrap();
+    root
+}
+
+/// `zstd -r dir` compresses every file under `dir` and nothing else: the outputs land next to the
+/// inputs, in subdirectories included, and each frame decodes back to its file.
+#[test]
+fn recursive_compression_walks_the_whole_tree() {
+    let scratch = Scratch::new("recursive-compress");
+    let root = tree(&scratch);
+
+    assert_eq!(
+        0,
+        code(&run(&scratch, &[RUNNABLE_LEVEL, "-q", "-r", "tree"]))
+    );
+
+    for (relative, payload) in [("a.txt", "first file\n"), ("sub/b.txt", "second file\n")] {
+        let frame = root.join(format!("{relative}.zst"));
+        assert!(frame.is_file(), "{} was not compressed", relative);
+        let decoded = run(&scratch, &["-d", "-c", frame.to_str().unwrap()]);
+        assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+        assert_eq!(payload.as_bytes(), decoded.stdout.as_slice());
+    }
+    // A directory with no files in it produces no output, and is not an error.
+    assert!(!root.join("empty").read_dir().unwrap().any(|entry| entry
+        .map(|entry| entry.path().extension().is_some_and(|ext| ext == "zst"))
+        .unwrap_or(false)));
+}
+
+/// The other direction: `-r -d` over the tree returns both files to their contents, so the walk is
+/// applied to the frame names the same way.
+#[test]
+fn recursive_decompression_returns_the_tree() {
+    let scratch = Scratch::new("recursive-decompress");
+    let root = tree(&scratch);
+    assert_eq!(
+        0,
+        code(&run(&scratch, &[RUNNABLE_LEVEL, "-q", "-r", "tree"]))
+    );
+
+    fs::remove_file(root.join("a.txt")).unwrap();
+    fs::remove_file(root.join("sub/b.txt")).unwrap();
+    assert_eq!(0, code(&run(&scratch, &["-q", "-r", "-d", "tree"])));
+
+    assert_eq!(
+        b"first file\n",
+        fs::read(root.join("a.txt")).unwrap().as_slice()
+    );
+    assert_eq!(
+        b"second file\n",
+        fs::read(root.join("sub/b.txt")).unwrap().as_slice()
+    );
+}
+
+/// Without `-r` a directory is refused by name - `FIO_decompressSrcFile`'s own line, which has no
+/// `path: ` prefix - and the run counts as failed rather than silently doing nothing.
+#[test]
+fn a_directory_without_r_is_ignored_by_name() {
+    let scratch = Scratch::new("directory-ignored");
+    tree(&scratch);
+    let output = run(&scratch, &[RUNNABLE_LEVEL, "tree"]);
+    assert_eq!(1, code(&output));
+    assert!(
+        stderr(&output).contains("zstd: tree is a directory -- ignored"),
+        "unexpected message: {}",
+        stderr(&output)
+    );
+}
+
+/// A symbolic link inside the tree is skipped, with the reference's warning. The link test comes
+/// before the directory test, so a link to a directory is skipped as well.
+#[test]
+#[cfg(unix)]
+fn a_symlink_inside_the_tree_is_skipped() {
+    let scratch = Scratch::new("recursive-symlink");
+    let root = tree(&scratch);
+    std::os::unix::fs::symlink("a.txt", root.join("link.txt")).unwrap();
+    std::os::unix::fs::symlink("sub", root.join("linkdir")).unwrap();
+
+    let output = run(&scratch, &[RUNNABLE_LEVEL, "-r", "tree"]);
+    assert_eq!(0, code(&output), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("Warning : tree/link.txt is a symbolic link, ignoring"),
+        "unexpected message: {}",
+        stderr(&output)
+    );
+    assert!(stderr(&output).contains("tree/linkdir is a symbolic link, ignoring"));
+    assert!(!root.join("link.txt.zst").exists());
+    assert!(!root.join("linkdir.zst").exists());
+}
+
+/// `-f` is the switch that sets `followLinks` in the reference, so the link is compressed under its
+/// own name - the target is not replaced, which is what "follow" means here.
+#[test]
+#[cfg(unix)]
+fn force_follows_links_inside_the_tree() {
+    let scratch = Scratch::new("recursive-follow");
+    let root = tree(&scratch);
+    std::os::unix::fs::symlink("a.txt", root.join("link.txt")).unwrap();
+
+    let output = run(&scratch, &[RUNNABLE_LEVEL, "-q", "-f", "-r", "tree"]);
+    assert_eq!(0, code(&output), "{}", stderr(&output));
+    assert!(root.join("link.txt.zst").is_file());
+    let decoded = run(&scratch, &["-d", "-c", "tree/link.txt.zst"]);
+    assert_eq!(b"first file\n", decoded.stdout.as_slice());
+}
+
+/// `--exclude-compressed` is applied after the walk, so an already-compressed file inside the tree
+/// is left alone instead of becoming `x.zst.zst`.
+#[test]
+fn exclude_compressed_applies_to_the_walked_files() {
+    let scratch = Scratch::new("recursive-exclude");
+    let root = tree(&scratch);
+    assert_eq!(
+        0,
+        code(&run(&scratch, &[RUNNABLE_LEVEL, "-q", "-r", "tree"]))
+    );
+    // The rule is the *name*, not the content: `UTIL_isCompressedFile` compares the extension.
+    // Both halves are pinned, because "skip already-compressed files" reads like a content check and
+    // is not one - a frame called `copy.bin` is compressed again, and the reference does the same.
+    fs::copy(root.join("a.txt.zst"), root.join("already-frame.bin")).unwrap();
+
+    let again = run(
+        &scratch,
+        &[RUNNABLE_LEVEL, "-f", "-r", "--exclude-compressed", "tree"],
+    );
+    assert_eq!(0, code(&again), "{}", stderr(&again));
+    assert!(!root.join("a.txt.zst.zst").exists());
+    assert!(!root.join("sub/b.txt.zst.zst").exists());
+    assert!(
+        root.join("already-frame.bin.zst").exists(),
+        "a frame without the suffix is compressed again, as the reference does"
+    );
+}

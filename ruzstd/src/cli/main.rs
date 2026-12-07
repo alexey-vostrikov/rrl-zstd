@@ -31,7 +31,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-#[cfg(any(feature = "zlib", feature = "lz4"))]
+#[cfg(any(feature = "zlib", feature = "lz4", feature = "lzma"))]
 use crate::args::OutputFormat;
 use ruzstd::decoding::errors::FrameDecoderError;
 use ruzstd::decoding::FrameDecoder;
@@ -42,8 +42,28 @@ use ruzstd::encoding::{CompressionLevel, CompressionParameters, FrameCompressor}
 use args::{Effect, Mode, Options};
 use format::size_field;
 
-/// Suffixes a decompressed file loses, longest first so `.zstd` is not read as `.zst` plus `d`.
-const SUFFIXES: [&str; 2] = [".zstd", ".zst"];
+/// Suffixes a decompressed file loses, and what it loses them for.
+///
+/// This is the reference's `suffixList` (`fileio.c`), in its order and with its meaning: the `t` forms
+/// are shorthand for `tar.<format>` and restore `tar` rather than dropping the suffix, so `a.tzst`
+/// becomes `a.tar`. Longest first, otherwise `.zstd` would be read as `.zst` plus a stray `d`.
+/// The same list as one string, for the message a user sees when the suffix is not in it - the
+/// reference prints `suffixListStr` in `FIO_determineDstName`, and a message that does not say what
+/// was expected sends the reader to the source.
+const SUFFIX_LIST_TEXT: &str = ".zst/.tzst/.zstd/.gz/.tgz/.lzma/.xz/.txz/.lz4/.tlz4";
+
+const SUFFIXES: [(&str, &str); 10] = [
+    (".zstd", ""),
+    (".tzst", ".tar"),
+    (".zst", ""),
+    (".tlz4", ".tar"),
+    (".lz4", ""),
+    (".tgz", ".tar"),
+    (".txz", ".tar"),
+    (".lzma", ""),
+    (".xz", ""),
+    (".gz", ""),
+];
 
 /// The reference's version line. Byte for byte: `cli-tests/basic/version.sh` matches it with a glob
 /// that requires this exact shape, and a script that parses `zstd -V` expects it.
@@ -420,6 +440,34 @@ fn compress(
             .map_err(|error| format!("cannot write the output: {error}"))?;
         return Ok(());
     }
+    #[cfg(feature = "lzma")]
+    if matches!(options.format, OutputFormat::Xz | OutputFormat::Lzma) {
+        // `FIO_compressLzmaFrame` clamps the level to 0..=9 itself, and `lzma::compress` does the
+        // same, so `-19 --format=xz` writes level 9 rather than being refused. The container is the
+        // only difference between the two formats: `.lzma` is LZMA1 alone, `xz` is LZMA2 inside the
+        // xz container with a CRC64 check, exactly as the two liblzma init calls differ.
+        let plain = options.format == OutputFormat::Lzma;
+        let mut raw = Vec::new();
+        let mut reader = reader;
+        reader
+            .read_to_end(&mut raw)
+            .map_err(|error| format!("cannot read the input: {error}"))?;
+        let frame = ruzstd::encoding::lzma::compress(numeric, plain, &raw)?;
+        let mut out: Box<dyn Write> = match &sink {
+            Some(path) => {
+                Box::new(BufWriter::new(File::create(path).map_err(|error| {
+                    format!("cannot create {}: {error}", path.display())
+                })?))
+            }
+            None => {
+                refuse_console(options, true)?;
+                Box::new(BufWriter::new(io::stdout()))
+            }
+        };
+        out.write_all(&frame)
+            .map_err(|error| format!("cannot write the output: {error}"))?;
+        return Ok(());
+    }
     let target: Box<dyn Write> = match &sink {
         Some(path) => {
             Box::new(BufWriter::new(File::create(path).map_err(|error| {
@@ -567,14 +615,21 @@ fn decompress(
             }
         }
         Detected::Xz => {
-            // A recognised format with no decoder here. The reference links liblzma and decodes it;
-            // this crate has no LZMA2 codec at all, so the answer names the format and the way out
-            // instead of pretending the file is not compressed.
-            return Err(
-                "xz/lzma file cannot be uncompressed: this crate has no LZMA2 decoder, \
-                        use the `xz` program -- ignored"
-                    .to_string(),
-            );
+            #[cfg(feature = "lzma")]
+            {
+                return decompress_lzma(options, input, reader, test_only, sink.as_deref());
+            }
+            // A recognised format with no decoder in this build. The reference links liblzma and
+            // decodes it; saying which feature is missing is the difference between "this build"
+            // and "this file".
+            #[cfg(not(feature = "lzma"))]
+            {
+                return Err(
+                    "xz/lzma file cannot be uncompressed: this build has no LZMA2 decoder \
+                            (the `lzma` feature is off) -- ignored"
+                        .to_string(),
+                );
+            }
         }
         Detected::Unknown => {
             // `FIO_passThrough`: an input this build cannot read is copied unchanged when -f asked
@@ -774,6 +829,31 @@ fn decompress_lz4(
     write_decoded(options, input, &decoded, test_only, sink)
 }
 
+/// `-d`/`-t` for an `xz` or `.lzma` stream.
+///
+/// The container is detected by the decoder itself (`lzma_auto_decoder`), which is the same test the
+/// reference makes by hand before picking one of its two decoders - so a `.lzma` file whose `5d 00`
+/// magic was recognised by [`detect`] is decoded as `.lzma`, not handed to the xz decoder.
+///
+/// `--memory` is `prefs->memLimit` in the reference, which liblzma refuses to exceed; `None` there is
+/// an unlimited decoder, and `u64::MAX` says the same thing here.
+#[cfg(feature = "lzma")]
+fn decompress_lzma(
+    options: &Options,
+    input: &Path,
+    mut reader: impl Read,
+    test_only: bool,
+    sink: Option<&Path>,
+) -> Result<(), String> {
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read: {error}"))?;
+    let limit = options.memory_limit.map_or(u64::MAX, u64::from);
+    let decoded = ruzstd::encoding::lzma::decompress(&bytes, limit)?;
+    write_decoded(options, input, &decoded, test_only, sink)
+}
+
 /// `-d`/`-t` for a gzip member (or several, which the reference decodes one after another).
 ///
 /// zlib's `inflate` here takes a slice for the same reason the lz4 decoder does: the input is read
@@ -815,7 +895,7 @@ fn open_sink(options: &Options, sink: Option<&Path>) -> Result<Box<dyn Write>, S
 ///
 /// Both format decoders end here; the destination rules are the reference's (`FIO_openDstFile`,
 /// `FIO_checkFilenameCollisions` aside) and are identical whichever codec produced the bytes.
-#[cfg(any(feature = "lz4", feature = "zlib"))]
+#[cfg(any(feature = "lz4", feature = "zlib", feature = "lzma"))]
 fn write_decoded(
     options: &Options,
     input: &Path,
@@ -910,14 +990,16 @@ fn destination(
         return Ok(None);
     }
     let named = if compressing {
-        append_suffix(input, ".zst")
+        append_suffix(input, compression_suffix(options.format))
     } else {
         match strip_suffix(input) {
             Some(path) => path,
             None => {
                 return Err(format!(
-                    "{}: not a .zst or .zstd file, so there is no name to decompress it to; use -o",
-                    input.display()
+                    "{}: unknown suffix ({} expected), so there is no name to decompress it to; \
+                     use -o",
+                    input.display(),
+                    SUFFIX_LIST_TEXT
                 ))
             }
         }
@@ -988,16 +1070,27 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// The suffix the reference appends when it writes a container.
+///
+/// `zstdcli.c` starts from `ZSTD_EXTENSION` and reassigns it as the format is parsed, so
+/// `zstd --format=xz t.txt` writes `t.txt.xz` and never `t.txt.zst`. Reproducing only the bytes and
+/// not the name would leave the file unrecognisable to every other tool.
+fn compression_suffix(format: OutputFormat) -> &'static str {
+    match format {
+        OutputFormat::Zstd => ".zst",
+        OutputFormat::Gzip => ".gz",
+        OutputFormat::Lz4 => ".lz4",
+        OutputFormat::Xz => ".xz",
+        OutputFormat::Lzma => ".lzma",
+    }
+}
+
 fn strip_suffix(path: &Path) -> Option<PathBuf> {
     let text = path.as_os_str().to_str()?;
-    // `.tzst` is the reference's shorthand for `tar.zst`, and it restores `tar` rather than
-    // dropping the suffix: `a.tzst` becomes `a.tar`, which is what `cli-tests` expects.
-    if let Some(stem) = text.strip_suffix(".tzst") {
-        return Some(PathBuf::from(format!("{stem}.tar")));
-    }
-    SUFFIXES
-        .iter()
-        .find_map(|suffix| text.strip_suffix(suffix).map(PathBuf::from))
+    SUFFIXES.iter().find_map(|(suffix, replacement)| {
+        text.strip_suffix(suffix)
+            .map(|stem| PathBuf::from(format!("{stem}{replacement}")))
+    })
 }
 
 /// `FIO_compressFilename_dstFile`'s closing line.

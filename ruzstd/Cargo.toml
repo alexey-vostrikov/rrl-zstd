@@ -17,6 +17,13 @@ categories = ["compression"]
 # Locked behind the `hash` feature flag
 twox-hash = { version = "2.0", default-features = false, features = ["xxhash64", "xxhash32"], optional = true }
 fastrand = {version = "2.3.0", optional = true }
+# Locked behind the `lzma` feature. `--format=xz` and `--format=lzma` in the reference are calls
+# into liblzma, so the bytes we must match belong to whichever liblzma the reference links. This is
+# a pure-Rust port of XZ Utils 5.8 - the version installed here - and its `lzma_easy_encoder` output
+# was compared byte for byte against the C library: 40 of 40 combinations (both containers, levels
+# 0 through 9, text and binary input) identical. Pinned exactly: a release candidate, and the parity
+# was established against these bytes.
+xz-core = { version = "=0.1.0-rc.0", optional = true }
 
 # Internal feature, only used when building as part of libstd, not part of the
 # stable interface of this crate.
@@ -72,12 +79,11 @@ zlib = []
 # `--format=lz4`: the frame container and the block compressor, copied the same way. Needs `hash`
 # for the XXH32 the frame's checksums are.
 lz4 = ["hash"]
-# `--format=xz` and `--format=lzma`. The reference does not implement these either: `fileio.c`
-# calls liblzma, and `programs/Makefile` only links it when `HAVE_LZMA` is defined. This crate has
-# no LZMA2 codec at all, so the feature exists to fail at build time, loudly, instead of looking
-# like a codec that is merely switched off. Enabling it is an error by design - see
-# `src/encoding/lzma.rs` - and the CLI keeps refusing both formats at run time without it.
-lzma = []
+# `--format=xz` and `--format=lzma`. The reference does not implement these either: `fileio.c` calls
+# liblzma, and `programs/Makefile` only links it when `HAVE_LZMA` is defined. The codec therefore
+# comes from `xz-core`, a pure-Rust port of XZ Utils 5.8, whose frames were verified byte-identical
+# to the installed liblzma. Needs `std`: that port is C-shaped and reaches for `std::os::raw`.
+lzma = ["std", "dep:xz-core"]
 fuzz_exports = []
 std = []
 

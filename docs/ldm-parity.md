@@ -38,77 +38,50 @@ running position. With `--long=18`:
 The bound the backward count needs is the window's low limit, not the current block's `anchor`; the
 equality above certifies that bound and nothing else.
 
-## The frames still differ, and the difference is in the segments
+## The window does not only move the window
 
-Frames, against the one-shot reference with the same window (`4cb5864` onwards; the numbers before
-that fix are in its message):
+The frames differed, and the first cause was not in the matcher at all. `--long=N` sets
+`windowLog` by hand, and the reference **re-runs `ZSTD_adjustCParams_internal` afterwards**, whose
+second half shrinks the tables to the window it now sees: `hashLog` to at most `windowLog + 1`, and
+`chainLog` so that the strategy's `cycleLog` stays within the window. This crate set the window and
+left the tables at the size the level's row had asked for.
 
-| input | level | ours | reference | difference |
-|---|---|---|---|---|
-| 512 KiB | 5 | 121 162 | 121 193 | −31 |
-| 512 KiB | 9 | 115 311 | 115 367 | −56 |
-| 8 MiB | 5 | 1 756 789 | 1 757 458 | −669 |
-| 8 MiB | 9 | 1 662 420 | 1 664 323 | −1 903 |
+Measured at level 9 over 512 KiB: the row's `hashLog` is 20, the reference under `--long=18` reports
+`rowHashLog` 15 with `rowLog` 4, i.e. a table of 19 bits - one bit narrower. A row of a one-bit-wider
+table keeps different entries alive, and the difference is visible in the frame: at input 34 112 this
+crate returned a six-byte match at offset 19 080 (source 15 032) where the reference returns five at
+5 676 (source 28 438). Both are real matches; only one of them is in a table the reference built.
 
-Localised on the 512 KiB fixture at level 9. Decoding both frames (`seqdecode`) gives streams that
-agree until offset 34 112 and converge again at 34 151; the first differing sequence is:
+With the clamp (`CompressionParameters::with_window_log`, applied by `set_long_distance_matching`),
+difference from the reference's size:
 
-    reference  lit=0  off=  5676  ml=5      then lit=0  off=17220  ml=5
-    ours       lit=0  off= 19080  ml=6      then lit=3  off=   57  ml=12
+| input | level | ours | reference | difference | before |
+|---|---|---|---|---|---|
+| 512 KiB | 5 | 121 162 | 121 193 | −31 | −31 |
+| 512 KiB | 9 | 115 337 | 115 367 | −30 | −56 |
+| 8 MiB | 5 | 1 756 789 | 1 757 458 | −669 | −1 695 |
+| 8 MiB | 9 | 1 663 871 | 1 664 323 | −452 | −2 764 |
 
-That position sits inside a literal segment, not inside a long match: the LDM sequence before it
-ends at 33 766 and the next one starts at 34 604, so `ZSTD_ldm_blockCompress` handed the block
-compressor an 838-byte segment and the two compressions of that segment disagree. Since the LDM
-lists are identical, the finder is not the cause. What remains is the state the block compressor
-enters the segment with - the repeat history rotated to the long match's offset, the table update
-catch-up (`ZSTD_ldm_limitTableUpdate`), and the trailing literals the segment returns.
+Without `--long` nothing moves, which is the check that the clamp is where it belongs: level 9 on
+both fixtures is still byte-identical to the reference.
 
-The direction is consistent: ours is smaller on all four rows, so we are accepting a match the
-reference rejects rather than missing one, which points at a table entry that exists here and not
-there.
+## What is left, on the 512 KiB fixture at level 9
 
-## The entry, by position
+The streams now agree up to input 454 133 - they disagreed at 34 112 before - and there the shapes
+differ:
 
-That guess is now a measurement. A debug copy of the reference prints the row candidate list
-(`matchBuffer`, the indices `ZSTD_RowFindBestMatch` is about to compare) for the position in
-question. The reference's index space starts at 0 for its own base, and `curr = input offset + 2`
-(`ZSTD_WINDOW_START_INDEX`), so input 34 112 is `curr = 34 114`:
+    reference  lit=13  off= 3903  ml=99
+    ours       lit= 0  off=   84  ml=12   then lit=1 off=3903 ml=99
 
-    CAND curr=34114 nbMatches=10 lowLimit=2 nextToUpdate=34114
-         idxs: 28438 25025 23809 23362 22644 22623 22474 21774 21730 19618
+We take a twelve-byte match at offset 84 that the reference does not take, and pay for it with the
+thirteen literals it would have written. This is no longer the long matcher: the position is inside a
+literal segment of the LDM stream, and both lists of long matches are identical. The offset-84
+candidate is a short one, inside the window, so the row finder is asked a question it answers
+differently from `ZSTD_RowFindBestMatch` - either a candidate the reference's row has lost, or the
+lazy loop's decision to take it.
 
-    CAND curr=34115 nbMatches=1 nextToUpdate=34115
-         idxs: 15035
-
-and the two searches returned, at those positions, `ml=5 offBase=5679` (offset 5 676, source 28 438 -
-the first candidate) and `ml=5 offBase=19083` (offset 19 080, source 15 035).
-
-Two things follow, and neither is a counting difference:
-
-- at the position where the two encoders part ways, the reference's row does **not** hold the entry
-  for input 15 032 (`curr` 15 034). Ours does - that is the entry our row search returns, and the
-  bytes there really do match six of them, which is why our frame is the smaller one;
-- the reference does hold the *next* position, 15 033 (`curr` 15 035), and sees it one position
-  later as a five-byte match.
-
-**A first reading of that was "the entry was never inserted", and it is wrong.** Tracing
-`ZSTD_row_update_internalImpl` shows the opposite - 15 034 is inserted, in the batch that also
-carries its neighbours:
-
-    INS start=15029 end=15029 useCache=1
-    INS start=15030 end=15035 useCache=1      <- 15030 .. 15034, one cached-hash run
-    INS start=15036 end=15036 useCache=1
-
-So the reference inserts it and still does not list it 19 080 bytes later. Look at the oldest
-candidate it does list, 19 618: the query is 34 114, so nothing in that row is older than 14 496
-bytes. A row of `2^rowLog` slots cycles through its entries, and in 19 080 bytes this one cycled
-often enough to drop a position that was inserted. Retention, not insertion, is what differs: our
-row still holds something 19 080 back.
-
-Which moves the question to the row's occupancy in our port - either far fewer insertions land in
-it (the skip rules), or its `rowLog`/salt differ so the same bytes hash to a different, less loaded
-row. Both are testable by printing the row index and the oldest slot in each of the two rows at the
-query.
+That is the next question, and it is a much narrower one than the last: one position, one candidate,
+one decision.
 
 ## What the harness itself taught
 

@@ -320,6 +320,13 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
 
         self.state.parameters.window_blocks = blocks;
         self.state.parameters.window_log = 17 + blocks.trailing_zeros();
+        // The window is not the only parameter `--long` moves. The reference re-runs
+        // `ZSTD_adjustCParams_internal` after the window is set by hand, and that pass shrinks
+        // `hashLog` to at most `windowLog + 1`; without it the row table stays sized for the window
+        // the level would have had, which is a real difference and not a memory one - see
+        // [`crate::encoding::parameters::CompressionParameters::with_window_log`].
+        let window_log = self.state.parameters.window_log;
+        self.state.parameters = self.state.parameters.with_window_log(window_log);
         self.state.matcher.set_window_blocks(blocks);
 
         let mut ldm = crate::encoding::ldm::LdmParams::new(self.state.parameters.window_log);

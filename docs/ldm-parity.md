@@ -65,31 +65,32 @@ difference from the reference's size:
 Without `--long` nothing moves, which is the check that the clamp is where it belongs: level 9 on
 both fixtures is still byte-identical to the reference.
 
-## What is left, on the 512 KiB fixture at level 9
+## What is left: the last block, and nothing else
 
-The streams agree up to input 454 021 and converge again at 454 133; the whole difference is one
-decision inside an LDM literal segment:
+Parsing the frame's block headers on both sides settles how much is left. At level 9 with window log
+18 over the 512 KiB fixture, our frame and the reference's have **the same five blocks, cut in the
+same places**, and the first four are byte-identical:
 
-    reference  13 literals        454021 .. 454034,   then off=3903 ml=99  -> 454133
-    ours       off=84 ml=12       454021 .. 454033,   then 1 literal, off=3903 ml=99 -> 454133
+    block           0        1        2        3        4
+    reference   32332     3766    30831    28170    20239
+    ours        32332     3766    30831    28170    20209
 
-We take a twelve-byte match at offset 84 where the reference writes thirteen literals; the long
-match that follows is the same on both sides and starts one byte later here because of it.
+The blocks are 131072, 16384, 131072, 131072 and 114688 bytes uncompressed - the second one is the
+post-block splitter's cut, and both encoders make it. The whole remaining difference, 30 bytes, lives
+in the final block, `[409600, 524288)`.
 
-Two readings that were wrong before this one, both corrected by traces rather than argument:
+Inside it the divergence is one decision at 454 021, inside the literal segment `[453746, 454063)` of
+the LDM stream (whose lists are identical on both sides, verified again for this exact region):
 
-- "our segment bound is not the reference's" - no. Printing every segment the encoder hands the
-  block compressor shows `lit_end=454063` before the 99-byte long match, which is the reference's
-  `iend = 454065` in its own index space (it reserves two bytes at the front,
-  `ZSTD_WINDOW_START_INDEX`). Segments agree.
-- "the difference is at 454 052 and is a repeat" - no. The divergent sequence *ends* at 454 133; the
-  decision is at 454 021, and the offset is 84, not a repcode. Summing `(lit, match)` columns gives
-  endpoints, not starts; reading a row as a start moves every conclusion by one sequence.
+    reference  13 literals 454021..454034, then off=3903 ml=99 -> 454133
+    ours       off=84 ml=12  454021..454033, then 1 literal, off=3903 ml=99 -> 454133
 
-So the question left is a single probe: why this crate searches at 454 021 in a segment that ends at
-454 063 while the reference does not - the reference's loop bound there is `ilimit = iend - 16`, and
-454 021 is well inside it, so the answer is not the bound but what the loop found and rejected.
+The reference's own loop is traced at that point: `LOOP ip=453989 ilimit=454049 iend=454065
+off1=84 off2=6535`, and no loop iteration is printed between 453989 and 454164, even though 454 021 is
+well inside `ilimit`. So the position is not reached by a fresh iteration: it is consumed inside the
+post-store repeat loop (`while (ip < ilimit)` after `_storeSequence`), which runs with `offset_1 = 84`
+and does not print. Ours takes a hash match there instead.
 
-The instrument for it already exists: the debug copy of the reference prints `LOOP ip=... ilimit=...
-iend=... off1=... off2=...` for its own index space, and this crate's `TRACE_POS` prints what its
-search returned. Comparing the two at 454 021 (reference index 454 023) is the next step.
+That is the question left, and it is one branch of one loop: what the post-store repeat loop does at
+454 021 with `off1 = 84` in the reference, and why this crate's path at the same position decides to
+search rather than to follow the repeat.

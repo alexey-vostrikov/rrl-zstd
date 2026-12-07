@@ -212,38 +212,46 @@ is byte-identical to it without `--long`, so the discrepancy has to come from th
 likely a write the reference skips because it is inside a stretch the fill already covered, or a write
 the port repeats because its cursor still points behind the fill's start.
 
-## ZSTD-4.30, third attempt: two real bugs, and the gap down to 95 bytes
+## ZSTD-4.30, third attempt: four bugs, and the gap down to 95 bytes
 
-`dfast` under `--long` went from +461 bytes (512 KiB) and +10 678 (8 MiB) to **+95 and +5 523**, by
-finding two bugs the earlier attempts had hidden. Neither is visible without a positional comparison of
-the *table fill ranges*, which is the instrument this took three attempts to reach.
+`dfast` under `--long` went from +461 bytes (512 KiB) and +10 678 (8 MiB) to **+95 and +5 523**. Four
+bugs came out of it, and each one needed a different instrument.
 
-**Bug one: the fill never ran.** The LDM path takes the dfast window out of `self` for the whole block,
-so a fill written as `self.dfast.as_mut()` finds nothing there and returns without filling. The
-segments after a long match therefore searched tables the reference had already populated. Fixed by
-making the fill a function over the window (`dfast_fill_in`), called on the local copy. Effect: +461 →
-+114.
+**One: the fill never ran.** The LDM path takes the dfast window out of `self` for the whole block, so a
+fill written as `self.dfast.as_mut()` finds nothing there and returns without filling. Segments after a
+long match searched a table the reference had already populated. Fixed by making the fill a function
+over the window (`dfast_fill_in`). +461 → +114.
 
-**Bug two: no fill before a block's tail literals.** `ZSTD_ldm_blockCompress` ends with
-`ZSTD_ldm_limitTableUpdate(ms, ip); ZSTD_ldm_fillFastTables(ms, ip);` before compressing the rest of
-the block - one extra fill per block, four on a 512 KiB input, which is exactly the count by which the
-reference's fill list was longer than this port's. Effect: +114 → +95.
+**Two: no fill before a block's tail literals.** `ZSTD_ldm_blockCompress` ends with
+`ZSTD_ldm_limitTableUpdate(ms, ip); ZSTD_ldm_fillFastTables(ms, ip);` before compressing the rest of the
+block - one extra fill per block, four on 512 KiB, exactly the count by which the reference's fill list
+was longer than this port's. +114 → +95.
 
-With both, the fill ranges now match the reference's element for element, apart from the cursor they
-start at. That remaining difference is the last known one:
+**Three: the per-block cursor nudge.** `ZSTD_buildSeqStore` runs `if (curr > nextToUpdate + 384)
+nextToUpdate = curr - MIN(192, curr - nextToUpdate - 384)` before selecting sequences. dfast never reads
+that cursor unless LDM fills from it, so it is skipped without `--long`. With it, **all 249 fill ranges
+the reference performs on the 512 KiB fixture match this port's element for element**, at every block
+boundary.
 
-    block 2, first segment:  reference starts filling at 130 880 = 131 072 - 192
-                             this port starts at          130 560 = 131 072 - 512
+**Four, and not fixed: the pass's own writes.** With the fills now identical the frame still differs -
+by 98 bytes instead of 95, so the nudge is right and something else is wrong - and the first divergence
+is at 262 217, i.e. 73 bytes into the third block:
 
-which is the clamp of `ZSTD_ldm_limitTableUpdate` applied to a cursor 1 216 bytes behind instead of one
-1 216 bytes ahead. The rule that produces 130 880 is `ZSTD_buildSeqStore`'s per-block nudge
-(`if (curr > nextToUpdate + 384) nextToUpdate = curr - MIN(192, curr - nextToUpdate - 384)`), and
-applying it here was measured twice: **both times the output got worse** (+95 → +98, +5 523 → +5 688).
-So the rule is right in principle and wrong somewhere in this port - most likely in *when* it runs
-relative to the block's first segment, and that is where the next attempt should start.
+    reference  0 literals, offBase 237382, 5 bytes      (a table find at offset 237 379)
+    ours       4 literals, offBase  1327, 6 bytes
 
-The scaffolding, with both fixes, is reproduced by
-`~/.hermes/cache/scratch/apply-dfast-scaffold.py` (outside the repository, because it produces a
-divergent frame and the refusal is what ships). Without `--long` nothing moves: level 3, 5, 9 and 13 on
-both fixtures stay byte-identical, which is the check that these paths are inert when no segment is
-being cut.
+The entry the reference uses is not in this port's table at that point. Both streams are identical up
+to that position, both encoders cut the same four blocks with the same compressed sizes for the first
+three, and the fills are identical - so the difference is inside the pass's own insertions: the probe
+write, `ip1` when `step < 4`, the repeat chase, and the "complementary insertion" of `curr+2`, `ip-2`,
+`ip-1` after every stored match. That is where the next attempt starts, and it needs the same treatment
+this one got: print who writes the missing slot on both sides (`WATCH_HASH` prints
+`probe`/`fill`/`curr+2`/`repchase` with the position on the reference side already).
+
+## What is recorded outside the repository
+
+The scaffolding plus all three fixes reproduces the 95/98-byte state and lives in
+`~/.hermes/cache/scratch/apply-dfast-scaffold.py`; it is not committed because what ships is still the
+refusal - a frame that decodes correctly while differing from the reference's is the quiet divergence
+this repository refuses to emit. Without `--long` nothing moves: levels 3, 5, 9 and 13 on both fixtures
+stay byte-identical.

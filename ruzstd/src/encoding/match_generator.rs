@@ -2067,10 +2067,18 @@ impl BtTree {
     /// The reference's own repeat-offset tests are not repeated here: the caller has already asked
     /// [`MatchGenerator::repeat_candidate_at`] at the same position and combines the two answers
     /// with [`MatchGenerator::combine`], which is where `lazy2` gets them from too.
-    fn best_match(
+    /// The same search with the caller's own end bound.
+    ///
+    /// `ZSTD_DUBT_findBestMatch(ms, ip, iLimit, ...)` bounds every count by `iLimit`, and inside
+    /// `ZSTD_ldm_blockCompress` that limit is the *literal segment's* end, not the block's. Searching
+    /// to the block's end let a tree match run past the segment, and past the block when the
+    /// segment was the last one: at levels 13 to 15 with `--long=18` the frame came out corrupt,
+    /// the decoder reporting a block that generates 131 093 bytes where 131 072 is the maximum.
+    fn best_match_within(
         &mut self,
         data: &[u8],
         pos: usize,
+        end: usize,
         nb_compares: u32,
         mls: usize,
     ) -> Option<(usize, usize)> {
@@ -2086,7 +2094,7 @@ impl BtTree {
         // `ZSTD_updateDUBT` rather than a full descent per position: see [`Self::update_dubt`].
         self.update_dubt(data, pos, mls);
 
-        let iend = self.base + data.len();
+        let iend = end;
         if pos + mls > iend {
             return None;
         }
@@ -3712,6 +3720,13 @@ impl MatchGenerator {
 
     fn bt_candidate_at(&mut self, pos: usize) -> Option<(usize, usize)> {
         let nb_compares = 1u32 << self.search_log;
+        // The bound is the segment's end, not the block's: read before the destructuring borrow
+        // because `block_end()` is `&self`. `ZSTD_DUBT_findBestMatch` counts to its `iLimit`, and
+        // inside `ZSTD_ldm_blockCompress` that limit is the literal segment's end. Without it a tree
+        // match could run past the segment and, on the last segment, past the block: levels 13 to 15
+        // with `--long=18` produced a frame whose block decoded to 131 093 bytes against a maximum
+        // of 131 072, i.e. an invalid frame rather than a different one.
+        let segment_end = self.block_end();
         let Self {
             bt, window, bt_buf, ..
         } = self;
@@ -3723,9 +3738,11 @@ impl MatchGenerator {
         // The tree stores absolute positions; `pos` is an index into this block, and the block
         // starts at `block_start` inside `bt_buf`, which itself starts at `base`.
         let absolute = tree.base + block_start + pos;
+        let end = tree.base + block_start + segment_end;
         // `GEN_ZSTD_BT_SEARCH_FN` asserts `MAX(4, MIN(6, minMatch)) == mls`: the tree's key is at
         // most six bytes wide even when a row asks for seven.
-        let found = tree.best_match(bt_buf, absolute, nb_compares, self.min_match.min(6));
+        let found =
+            tree.best_match_within(bt_buf, absolute, end, nb_compares, self.min_match.min(6));
         counters::trace(pos, || alloc::format!("tree {:?}", found));
         found
     }
@@ -6306,7 +6323,7 @@ mod dubt {
         tree.nodes[2 * ((pos + 7) & tree.mask)] = (pos - 16) as u32;
         tree.hash[bucket] = (pos + 7) as u32;
 
-        match tree.best_match(&data, pos, 32, super::MIN_MATCH_LEN) {
+        match tree.best_match_within(&data, pos, data.len(), 32, super::MIN_MATCH_LEN) {
             None => {}
             Some((offset, len)) => {
                 assert!(
@@ -8169,7 +8186,7 @@ mod bt_tree {
 
         assert_eq!(
             Some((40, 40)),
-            tree.best_match(&data, 41, 8, MIN_MATCH_LEN),
+            tree.best_match_within(&data, 41, data.len(), 8, MIN_MATCH_LEN),
             "второе повторение единицы целиком"
         );
     }

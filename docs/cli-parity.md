@@ -7,7 +7,15 @@ patching it would defeat the point.
     scripts/cli-parity.sh                 # our release build, the cached 1.6.0 sources
     scripts/cli-parity.sh -z /path/zstd -r /path/1.6.0
 
-Current: **21 of 55 scripts pass**, 34 fail, `file-stat/*` excluded (9 scripts, see below).
+Current: **30 of 55 scripts pass**, 25 fail, `file-stat/*` excluded (9 scripts, see below).
+
+That number moved from a recorded 21 without a single script being fixed, and the reason is worth
+keeping: a `bin/zstd` symlink left in the reference checkout shadowed the binary under test. `run.py`
+puts `bin/` ahead of the `bin/symlinks/` it builds from `--zstd`, so a hand-made `ln -s <build>
+bin/zstd` makes `-z` mean nothing and every run measure the same binary. Two builds then produce
+identical failure lists, which reads as "nothing moved" and is really "nothing was compared". The
+script now removes such a symlink before each directory and says so on stderr. The 21 was measured
+that way; 30 is what the tree actually does.
 
 The tally moves by a script or two between runs of the *same* binary, because a few scripts depend on
 what the previous one left in the scratch directory. So the number alone is not evidence of progress:
@@ -45,6 +53,9 @@ whole directory failing.
   so it needed the segment path in `zstd_double_fast.c`'s port and then in `zstd_fast.c`'s - and it
   checks the frame decodes, not that it matches, so it was red for a refusal rather than a byte.
 - `989b515` (a level may sit inside a cluster, so `-7f` is level 7 with `--force`): no script moves.
+- the stale-symlink guard: the count reads 30/55 instead of 21/55, and no script changed - see above.
+- `4488d79` (`--[no-]row-match-finder`, plus the block-relative cursor the chain path had): no
+  script moves, because the one that names the flags cannot tell a working binary from `/bin/false`.
 
 ## What fails, by cause
 
@@ -55,6 +66,7 @@ whole directory failing.
 | `compression/{multi-threaded,mt-stream-size}.sh`, `determinism/multithread.sh` | multithreading. `-T` is accepted as a no-op with a note (`single-threaded: the frame is that of one thread`), but `--jobsize`, `--auto-threads` and the multithreaded frame are absent, so the scripts read a single-threaded frame and the `-T` md5s cannot match. |
 | `compression/{verbose-wlog}.sh` | verbose output. Both scripts read `-vv` output and `-l -v` output, and the reference opens both with its banner line `*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***`, which this CLI does not print. Everything after the banner in `-l -v` does match, character for character, on a single-frame file. |
 | `progress/{progress,no-progress}.sh` | the progress meter. |
+| `compression/row-match-finder.sh` | **not evidence.** It runs two commands and checks nothing else, and it passes even with `/bin/false` installed as `zstd` - measured, so its PASS says only that the harness ran. The flags it names are implemented (`4488d79`) and verified against the encoder directly instead. |
 | `dict-builder/*` (3), `dictionaries/*` (1) | `--train` is absent. In `dictionaries/` the failing `setup_once` aborts the whole directory, so that one entry stands for the directory, not for one script. |
 | `basic/bench-decompress-multiple.sh` | `-b` over several files. |
 | `cltools/{zstdgrep,zstdless}.sh` | the two wrapper scripts, which the suite installs next to the binary. |

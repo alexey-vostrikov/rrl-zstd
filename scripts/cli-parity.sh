@@ -67,6 +67,19 @@ for dir in "$tests"/*/; do
     # `--format=gzip`. Hence: clear the directory first, and treat a nonzero exit as the whole
     # directory failing.
     rm -rf "$tests/bin/symlinks"
+    # `bin/` precedes `bin/symlinks/` on the `PATH` `run.py` builds, so a `bin/zstd` left behind in
+    # the checkout shadows the binary this script was told to measure. One gets left behind easily -
+    # `ln -s <build> bin/zstd` is the obvious way to run a single script by hand - and the symptom is
+    # the opposite of loud: every comparison silently measures the *other* binary, `-z` stops
+    # meaning anything, and two runs of two different builds produce identical failure lists. That
+    # is how a "no script moved" reading was produced here while a flag was in fact being accepted.
+    #
+    # The reference checkout ships no `bin/zstd`; `bin/unzstd` and `bin/zstdcat` are relative links
+    # to it, so they go too and `bin/symlinks` supplies all three.
+    if [ -L "$tests/bin/zstd" ]; then
+        rm -f "$tests/bin/zstd" "$tests/bin/unzstd" "$tests/bin/zstdcat"
+        echo "notice: removed a stale bin/zstd symlink that would shadow $zstd_bin" >&2
+    fi
     set +e
     (cd "$tests" && python3 run.py --zstd "$zstd_bin" --datagen "$datagen" \
         "${scripts[@]/#/$name/}") >"$work/$name.log" 2>&1

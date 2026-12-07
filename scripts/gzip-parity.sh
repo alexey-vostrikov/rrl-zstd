@@ -14,8 +14,9 @@
 # Levels: 1, 5, 9 and 19. The last one is not a deflate level - the reference clamps anything above
 # `Z_BEST_COMPRESSION` down to 9 - so it also pins the clamp.
 #
-# A nonzero exit means at least one case differed; the count is printed either way, because "N of M"
-# is the number that belongs in a report.
+# Each case is checked twice: the bytes have to match the reference, and our decoder has to return
+# the input from both members. A nonzero exit means at least one case differed; the counts are
+# printed either way, because "N of M" is the number that belongs in a report.
 set -euo pipefail
 
 zstd_bin="${ZSTD_BIN:-$HOME/.cache/rrl/target-zstd/release/zstd}"
@@ -67,6 +68,8 @@ fi
 
 identical=0
 differ=0
+decoded=0
+undecodable=0
 for file in "$corpus"/*; do
     for level in 1 3 5 9 19; do
         if ! "$zstd_bin" -q --format=gzip -"$level" -c "$file" > "$work/ours.gz" 2>"$work/err"; then
@@ -83,8 +86,23 @@ for file in "$corpus"/*; do
                 "$(basename "$file")" "$level" \
                 "$(stat -c%s "$work/ours.gz")" "$(stat -c%s "$work/ref.gz")"
         fi
+        # And the reading half, which used to answer `BadMagicNumber`: our decoder on the
+        # reference's member, then on our own, and `-t` on both. The bytes have to come back.
+        readable=1
+        "$zstd_bin" -q -d -c "$work/ref.gz" | cmp -s - "$file" || readable=0
+        "$zstd_bin" -q -d -c "$work/ours.gz" | cmp -s - "$file" || readable=0
+        "$zstd_bin" -q -t "$work/ref.gz" 2>/dev/null || readable=0
+        "$zstd_bin" -q -t "$work/ours.gz" 2>/dev/null || readable=0
+        if [[ $readable -eq 1 ]]; then
+            decoded=$((decoded + 1))
+        else
+            undecodable=$((undecodable + 1))
+            printf 'FAIL %s L%s: our decoder did not return the input\n' \
+                "$(basename "$file")" "$level"
+        fi
     done
 done
 
-printf 'gzip parity: %d of %d identical\n' "$identical" "$((identical + differ))"
-[[ $differ -eq 0 ]]
+printf 'gzip parity: %d of %d identical, %d of %d decoded\n' \
+    "$identical" "$((identical + differ))" "$decoded" "$((decoded + undecodable))"
+[[ $((differ + undecodable)) -eq 0 ]]

@@ -421,6 +421,10 @@ fn decompress(
     if peek_is_lz4(&mut reader)? {
         return decompress_lz4(options, input, reader, test_only, sink.as_deref());
     }
+    #[cfg(feature = "zlib")]
+    if peek_is_gzip(&mut reader)? {
+        return decompress_gzip(options, input, reader, test_only, sink.as_deref());
+    }
 
     let mut target: Box<dyn Write> = match &sink {
         Some(path) => {
@@ -523,6 +527,14 @@ fn peek_is_lz4(reader: &mut impl BufRead) -> Result<bool, String> {
     Ok(ruzstd::decoding::lz4::starts_with_frame(head))
 }
 
+#[cfg(feature = "zlib")]
+fn peek_is_gzip(reader: &mut impl BufRead) -> Result<bool, String> {
+    let head = reader
+        .fill_buf()
+        .map_err(|error| format!("cannot read: {error}"))?;
+    Ok(ruzstd::decoding::inflate::starts_with_frame(head))
+}
+
 /// `-d`/`-t` for an lz4 frame.
 ///
 /// The whole input is read before decoding because the frame layer here takes a slice: an lz4
@@ -541,10 +553,45 @@ fn decompress_lz4(
     reader
         .read_to_end(&mut bytes)
         .map_err(|error| format!("cannot read: {error}"))?;
-    // The name is added once, by the caller: `decompress_lz4` is called from inside the same
+    // The name is added once, by the caller: these helpers are called from inside the same
     // function that prints `zstd: <file>: ...`, and spelling it here produced it twice.
     let decoded = ruzstd::decoding::lz4::decompress(&bytes).map_err(|error| error.to_string())?;
+    write_decoded(options, input, &decoded, test_only, sink)
+}
 
+/// `-d`/`-t` for a gzip member (or several, which the reference decodes one after another).
+///
+/// zlib's `inflate` here takes a slice for the same reason the lz4 decoder does: the input is read
+/// whole, so a partial stream is an error at the end rather than a resumption point.
+#[cfg(feature = "zlib")]
+fn decompress_gzip(
+    options: &Options,
+    input: &Path,
+    mut reader: impl Read,
+    test_only: bool,
+    sink: Option<&Path>,
+) -> Result<(), String> {
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read: {error}"))?;
+    let decoded =
+        ruzstd::decoding::inflate::decompress(&bytes).map_err(|error| error.to_string())?;
+    write_decoded(options, input, &decoded, test_only, sink)
+}
+
+/// Write a already-decoded buffer to the sink, or report `OK` for `-t`.
+///
+/// Both format decoders end here; the destination rules are the reference's (`FIO_openDstFile`,
+/// `FIO_checkFilenameCollisions` aside) and are identical whichever codec produced the bytes.
+#[cfg(any(feature = "lz4", feature = "zlib"))]
+fn write_decoded(
+    options: &Options,
+    input: &Path,
+    decoded: &[u8],
+    test_only: bool,
+    sink: Option<&Path>,
+) -> Result<(), String> {
     if test_only {
         if options.quiet == 0 {
             eprintln!("{} : OK", input.display());
@@ -565,7 +612,7 @@ fn decompress_lz4(
         }
     };
     target
-        .write_all(&decoded)
+        .write_all(decoded)
         .map_err(|error| format!("cannot write: {error}"))?;
     target
         .flush()

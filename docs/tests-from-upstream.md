@@ -75,7 +75,7 @@
 | проект | файлов тестов у нас | проверок | чего не хватает, чтобы взять больше |
 | --- | --- | --- | --- |
 | lz4 1.10.0 | 3 (+ генератор) | 8 + 11 + 10 эталонных кадров | `destSize`, LZ4HC, `decompress_safe_partial` |
-| zlib 1.3.1 | 1 | 4 | inflate |
+| zlib 1.3.1 | 2 | 14 + 8 фикстур | `inflate_fast`, resumable states |
 | lz4_flex 0.14.2 | (в `lz4_upstream.rs`) | 1 | — |
 | flate2 1.1.11 | 0 | 0 | inflate |
 

@@ -94,10 +94,41 @@ Four rules came out of that, each worth keeping:
    empty block, so the arithmetic has to wrap exactly as C does. Compressing nothing is a legal
    20-byte member; panicking on it was ours alone.
 
-## Not done
+## Reading
 
-* `--format=gzip -d`: decompressing a gzip member. zstd's CLI passes that to zlib's `inflate`; the
-  decoder here is zstd's. This is a separate task.
+`--format=gzip -d` and `-t` now work: `ruzstd/src/decoding/inflate/` is a port of zlib's `inflate.c`
+and `inftrees.c`, and the container parse (`HEAD`..`HCRC`, then the trailer) follows `inflate`'s
+gzip path - `inflateInit2(15 + 16)`, which is what `FIO_decompressGzFrame` calls.
+
+Two things decide how faithful this is, and neither is the decode loop:
+
+* **the Huffman tables.** `inftrees.c` builds a root table plus sub-tables and marks unused entries
+  invalid; that is where a wrong bit pattern becomes `invalid literal/length code` instead of a
+  wrong byte. Building the tables some other way (canonical codes plus a search) decodes the same
+  valid streams and reports different errors. The port keeps the structure, the `ENOUGH_LENS` /
+  `ENOUGH_DISTS` budgets and the reversal trick that walks the canonical codes backwards.
+* **the incomplete-code rule.** `inftrees.c` refuses an incomplete set "unless it is a single
+  one-bit code", but `fixedtables()` builds the fixed distance code - 30 five-bit codes in 32 slots -
+  and *ignores* the refusal. Both behaviours are reproduced separately, because collapsing them
+  would either reject every fixed block or accept dynamic blocks the reference rejects.
+
+Not ported, and why: the resumable states (`Z_BLOCK`, `Z_TREES`, dictionary resumption), because the
+input here is a slice; `inflate_fast`'s 32-bit path, because it changes speed and not results; and
+the zlib wrapper with Adler-32, because the reference only asks for gzip.
+
+Members are decoded one after another, so `cat a.gz b.gz` decodes to both payloads, which is what
+the reference does with a concatenation. Every rejection zlib makes is an error here with the same
+message text: trailer CRC (`incorrect data check`), ISIZE (`incorrect length check`), a match
+reaching before the output (`invalid distance too far back`), an over-subscribed code, a repeat with
+nothing to repeat, and a truncated member.
+
+Checked by `scripts/gzip-parity.sh`, which now reports two numbers: the 40 encoder cases against
+`programs/zstd --format=gzip`, and 40 of 40 decode cases - our decoder returning the input from the
+reference's member and from our own, plus `-t` on both. `tests/gzip_decoder.rs` adds the zlib-written
+fixtures (`level1/6/9`, `noise`, `slide`, `empty`), flate2's `good-file.gz` and `multi-member.gz`,
+round trips at all nine levels over three corpus shapes, and the corruption cases.
+
+## Not done
 * The `gzip` symlink mode (`tests/cli-tests/compression/gzip-compat.sh`): it requires `--fast`,
   `--best`, `-n`/`--no-name` and, in the default case, the original file name embedded in the
   header (`FNAME`). Our `--format=gzip` writes no `FNAME`, which is what the reference's

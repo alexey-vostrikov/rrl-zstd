@@ -266,6 +266,19 @@ pub const SUPPORT: &[Support] = &[
     ),
     // Decompression
     ok("-l"),
+    // Asynchronous I/O changes when bytes are read, not which bytes or what they become: the frame
+    // is identical either way, so accepting it silently is the honest thing. The reference has both
+    // spellings and its own tests pass them.
+    no(
+        "--asyncio",
+        Effect::None,
+        "this build reads synchronously; the bytes and the frame are the same either way",
+    ),
+    no(
+        "--no-asyncio",
+        Effect::None,
+        "this build already reads synchronously",
+    ),
     ok("--test"),
     ok("-M"),
     no(
@@ -509,8 +522,21 @@ impl Options {
     /// `passThrough = prefs->overwrite && !strcmp(dstFileName, stdoutmark)` when the flag was not
     /// given: the reference passes a non-frame through only when it would have written to standard
     /// output and is allowed to overwrite.
-    pub fn passes_through(&self) -> bool {
-        self.pass_through.unwrap_or(self.force && self.to_stdout)
+    /// The reference's `g_displayLevel`: it starts at 2, `-v` adds one and `-q` takes one away, and
+    /// several messages - the summary line included - are gated on the value rather than on a flag.
+    pub fn display_level(&self) -> i16 {
+        2 + i16::from(self.verbose) - i16::from(self.quiet)
+    }
+
+    /// Whether an input this build cannot read is copied unchanged - `FIO_decompressDstFile`'s
+    /// `passThrough = prefs->overwrite && dstFileName == stdoutmark`, plus the explicit flag.
+    ///
+    /// `to_stdout` is not just `-c`: a decompression whose input is standard input writes to
+    /// standard output by default, and `zstd -df < file` passes the file through for that reason.
+    /// Passing it in keeps this a question about the *job*, which is what the reference asks too.
+    /// The same rule for one job, whose destination is known.
+    pub fn passes_through_to(&self, to_stdout: bool) -> bool {
+        self.pass_through.unwrap_or(self.force && to_stdout)
     }
 }
 
@@ -624,7 +650,7 @@ fn apply_long(
         // effect. Validating the spelling here keeps that answer; actually adapting the level per
         // block is a separate question, recorded as an unsupported key.
         // `FIO_setPassThroughFlag`: `--pass-through` copies an input that is not a frame as-is,
-        // `--no-pass-through` refuses it. The default is resolved in `Options::passes_through`.
+        // `--no-pass-through` refuses it. The default is resolved in `Options::passes_through_to`.
         // `--memory` and its two aliases: the number carries the reference's suffixes, so `32LB`
         // is an incorrect parameter and `4G` overflows a 32-bit unsigned int.
         // `--output-dir-flat`: the reference refuses an empty name with this exact sentence, and
@@ -677,6 +703,8 @@ fn apply_long(
         }
         "single-thread" => record(options, "--single-thread"),
         "rsyncable" => record(options, "--rsyncable"),
+        "asyncio" => record(options, "--asyncio"),
+        "no-asyncio" => record(options, "--no-asyncio"),
         "no-dictID" => record(options, "--no-dictID"),
         "compress-literals" => record(options, "--compress-literals"),
         "no-compress-literals" => record(options, "--no-compress-literals"),

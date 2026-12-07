@@ -7,12 +7,17 @@ patching it would defeat the point.
     scripts/cli-parity.sh                 # our release build, the cached 1.6.0 sources
     scripts/cli-parity.sh -z /path/zstd -r /path/1.6.0
 
-Current: **19 of 55 scripts pass**, 36 fail, `file-stat/*` excluded (9 scripts, see below).
+Current: **20 of 55 scripts pass**, 35 fail, `file-stat/*` excluded (9 scripts, see below).
 
 The tally moves by a script or two between runs of the *same* binary, because a few scripts depend on
 what the previous one left in the scratch directory. So the number alone is not evidence of progress:
 a change is measured by running the old binary and the new one in the same session and diffing the two
 failure lists. That comparison is what the per-commit notes record.
+
+The binary the script measures must be the one built after the change. A release build is not implied
+by `cargo test`: an earlier reading of the level-parsing fix below was blocked only by a stale
+`release/zstd`, and the two runs that produced 20/55 had to be checked against each other before the
+number was believed. They agree, so 20/55 is what the tree is.
 
 ## Why the script runs one directory at a time
 
@@ -28,24 +33,49 @@ the second and every later directory exited before running a single script. A cr
 `FAIL:` line, and counting `FAIL:` lines alone therefore reported those directories as passing:
 that produced a "55/55" that was pure artefact while the CLI still refused `--format=gzip`. The
 script now clears `bin/symlinks` before each directory and treats a nonzero runner exit as that
-whole directory failing. 19/55 is what the tree actually is.
+whole directory failing.
 
-## What fails, by class
+## How the count moved
 
-| scripts | cause | task |
-|---|---|---|
-| `compression/*` (11) | flags this CLI refuses because they change the frame: `--adapt` and `--rsyncable` (4.23), `--patch-from` (4.22), `--long`/LDM (4.20), MT (`-T`, `--jobsize`, 4.21); `--no-compress-literals` and `--stream-size` are the honest refusals named below | 4.20–4.24 |
-| `file-handling/*` (11) | the reference's source-identity and parent-directory race guards: exact sentences (`zstd: <name> changed while opening -- ignored`), inode/size re-checks, and the `LD_PRELOAD` interposer in `tests/cli-tests/common/*.c` | ZSTD-4.18 |
-| `determinism/{basic,multithread}` (2) | md5 of the stream at every level 1..19 and with `--long=18`; the level part already matches - `--long` is what is missing | ZSTD-4.20, 4.21 |
-| `dict-builder/*` (3) | `--train` through `dict_builder` | ZSTD-4.14 |
-| `progress/*` (2) | the progress meter | ZSTD-4.15 |
-| `basic/{list-short-skippable,bench-decompress-multiple}` (2) | `-l` over a skippable frame ahead of the header; `-b` over several files | ZSTD-4.13, ZSTD-4.16 |
-| `cltools/{zstdgrep,zstdless}` (2) | the `zstdgrep`/`zstdless` wrappers, which the suite installs next to the binary | ZSTD-4.19 |
-| `dictionaries/*` | the runner aborts the directory on its failing `setup_once` (`--train`) | ZSTD-4.14 |
-| `compression/golden.sh` (1) | needs `--output-dir-mirror` beside `-rf` and `--target-compressed-block-size` | 4.24 follow-up |
+- `af7d4ba` (`-r`) and `af5c1d2` (pass-through, sizes): `decompression/golden.sh`,
+  `decompression/pass-through.sh`, `decompression/skippable-overlap.sh`.
+- `3406ebd` (`-l` as a header walk): `basic/list-short-skippable.sh`. 19 → 20.
+- `989b515` (a level may sit inside a cluster, so `-7f` is level 7 with `--force`): no script moves.
+  `compression/row-match-finder.sh` was failing at `Incorrect parameter: -#7f` and now fails one step
+  later, at `Incorrect parameter: --row-match-finder`, which the parser still does not know. The fix
+  is real and pinned by `args::tests::a_level_does_not_have_to_be_the_whole_cluster`; it is simply not
+  what that script is blocked on.
 
-Fixed by the `-r` and pass-through work (`af7d4ba`, `af5c1d2`): `decompression/golden.sh`,
-`decompression/pass-through.sh`, `decompression/skippable-overlap.sh`.
+## What fails, by cause
+
+| scripts | cause |
+|---|---|
+| `compression/{adapt,compress-literals,stream-size,long-distance-matcher}.sh` | encoder switches that change the bytes, refused loudly on purpose: `--adapt refused: … changes the frame per block`, `--no-compress-literals refused: … forcing literal mode changes the frame`, `--stream-size refused: … the frame content size in the header would change`, `--long refused: … above 21 needs a bigger window than this matcher builds`. `stream-size.sh` also wants `--size-hint`, refused for the same reason: the hint picks the parameter row. |
+| `compression/{levels,row-match-finder,patch-from,mt-stream-size,window-resize}.sh` | flags the parser does not know at all, answered `Incorrect parameter`: `--max` (levels.sh), `--row-match-finder` / `--no-row-match-finder` (row-match-finder.sh), `--patch-from=` (patch-from.sh), `--jobsize=` (mt-stream-size.sh), `--no-content-size` (window-resize.sh, beside `--long=30`). `levels.sh` also expects `--fast=5000000000` to overflow 32 bits and `ZSTD_CLEVEL` to set the level; `--max` is what stops it first. |
+| `compression/{multi-threaded,mt-stream-size}.sh`, `determinism/multithread.sh` | multithreading. `-T` is accepted as a no-op with a note (`single-threaded: the frame is that of one thread`), but `--jobsize`, `--auto-threads` and the multithreaded frame are absent, so the scripts read a single-threaded frame and the `-T` md5s cannot match. |
+| `compression/{verbose-wlog}.sh` | verbose output. Both scripts read `-vv` output and `-l -v` output, and the reference opens both with its banner line `*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***`, which this CLI does not print. Everything after the banner in `-l -v` does match, character for character, on a single-frame file. |
+| `progress/{progress,no-progress}.sh` | the progress meter. |
+| `dict-builder/*` (3), `dictionaries/*` (1) | `--train` is absent. In `dictionaries/` the failing `setup_once` aborts the whole directory, so that one entry stands for the directory, not for one script. |
+| `basic/bench-decompress-multiple.sh` | `-b` over several files. |
+| `cltools/{zstdgrep,zstdless}.sh` | the two wrapper scripts, which the suite installs next to the binary. |
+| `compression/golden.sh` | `--output-dir-mirror` refused (`would change which files are written`), beside `-rf` and `--target-compressed-block-size`. |
+| `file-handling/*` (11) | the reference's source-identity and parent-directory race guards: exact sentences (`zstd: <name> changed while opening -- ignored`), inode/size re-checks, and the `LD_PRELOAD` interposer in `tests/cli-tests/common/*.c`. ZSTD-4.18. |
+
+## A defect the suite exposes, not just a gap
+
+`compression/gzip-compat.sh` fails for a reason worth separating from the missing flags. Invoked
+through the `gzip` symlink the reference compresses **to gzip**, and this CLI writes a **zstd frame
+to `file.zst`**:
+
+    $ ln -s .../zstd gzip && ./gzip -k file
+    file                 :316.67%   (     6 B =>     19 B, file.zst)
+    $ file file.zst
+    file.zst: Zstandard compressed data (v0.8+)
+
+The invocation name is not consulted when the format is chosen. A wrong-format file under the right
+name is worse than a refusal, because `gzip -d` on it later reads as corruption rather than as an
+unsupported operation. The script also needs `--best` and `-n`/`--no-name`, so it stays red until
+both the dispatch and those two flags exist; the dispatch is the part that should not wait.
 
 ## Excluded: `file-stat/*` (9 scripts)
 
@@ -73,9 +103,18 @@ followed by the usage block, and `error: missing command argument ` without it);
 matches the suffix grammar and the two failure messages; `basic/output_dir*` matches the
 empty-directory refusal and the collision sentence; `zstd-symlinks/zstdcat.sh` matches pass-through.
 
-Since the pass-through work the decompression side matches on more than messages: `-d` picks the
-decoder by magic in the reference's order, a skippable frame is walked over, a short input is
-`unknown header`, an unknown one is `unsupported format `, and the per-file summary is
-`%-20s: %llu bytes ` character for character. Two deliberate differences remain, both named in the
-code: xz/lzma is recognised but has no decoder here, and gzip/lz4 need their features enabled at
-build time.
+The decompression side matches on more than messages: `-d` picks the decoder by magic in the
+reference's order, a skippable frame is walked over, a short input is `unknown header`, an unknown
+one is `unsupported format `, and the per-file summary is `%-20s: %llu bytes ` character for
+character.
+
+`-l` is a header walk rather than a decode, as `FIO_analyzeFrames` is: frames are found by magic,
+the header is parsed, blocks are skipped by their declared lengths and the checksum read when the
+descriptor says it is there, so a frame whose dictionary is not installed still lists. Positions are
+`fseek`'s — seeking past the end is allowed, and that is how a skippable frame declaring more bytes
+than the file holds is reported (`seeked to position 4294967296, which is beyond file size of 8`)
+rather than refused. The three short-input cases are three different sentences, and the row is
+`%6d  %5d  %6.*f%4s  %8.*f%4s  %5.3f  %5s  %s` with the unit right-aligned in four columns.
+
+Two deliberate differences remain, both named in the code: xz/lzma is recognised but has no decoder
+here, and gzip/lz4 need their features enabled at build time.

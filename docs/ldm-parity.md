@@ -67,26 +67,34 @@ both fixtures is still byte-identical to the reference.
 
 ## What is left, on the 512 KiB fixture at level 9
 
-The streams now agree up to input 454 133 - they disagreed at 34 112 before - and there the shapes
+The streams agree up to input 454 052 - they disagreed at 34 112 before - and there the shapes
 differ:
 
     reference  lit=13  off= 3903  ml=99
-    ours       lit= 0  off=   84  ml=12   then lit=1 off=3903 ml=99
+    ours       lit= 0  rep=1      ml=12   then lit=1 off=3903 ml=99
 
-We take a twelve-byte match at offset 84 that the reference does not take, and pay for it with the
-thirteen literals it would have written. This is no longer the long matcher: the position is inside a
-literal segment of the LDM stream, and both lists of long matches are identical. The offset-84
-candidate is a short one, inside the window, so the row finder is asked a question it answers
-differently from `ZSTD_RowFindBestMatch` - either a candidate the reference's row has lost, or the
-lazy loop's decision to take it.
+Both then continue identically, so the whole difference is twelve bytes.
 
-That is the next question, and it is a much narrower one than the last: one position, one candidate,
-one decision.
+The reference does not search that region at all. Its lazy loop at input 453 989 runs with
+`ilimit = iend - 16` (the row path's `iend - 8 - ZSTD_ROW_HASH_CACHE_SIZE`), `iend = 454 065`, so
+after the 63-byte match that ends at 454 052 the loop exits and the last thirteen bytes become tail
+literals. Traced, not inferred:
 
-## What the harness itself taught
+    LOOP ip=453968 ilimit=454049 iend=454065 anchor=453968 off1=6535 off2=6534
+    LOOP ip=453989 ilimit=454049 iend=454065 anchor=453989 off1=84  off2=6535
+    LOOP ip=454164 ilimit=454964 iend=454980 anchor=454164 off1=3903 off2=6619
 
-Two mistakes in `ldmseq.c` looked like results before they were fixed, and both are noted in the
-file: `RawSeqStore_t` is `{seq, pos, posInSequence, size, capacity}`, so a positional initializer
-in the obvious order leaves `capacity` at zero and the reference prints zero sequences; and the
-running position must start at the block start, or the first block agrees and every later one looks
-different while the sequences are equal.
+Ours searches there, which means our bound is not 454 065: with a trace on the search loop the same
+position reports `block_end=64827` (`seg=Some(64827)`, i.e. 457 043 in frame coordinates) on one pass
+and `70464` on another, neither of which is the reference's segment end.
+
+That is the next question, and it is narrower than it looks: our LDM *list* was verified identical to
+the reference's on this fixture, yet the segment end the encoder uses differs from the one the
+harness prints. Either the encoder feeds `ZSTD_ldm_generateSequences` different block boundaries than
+the harness does, or the anchor the sequence's `litLength` is measured from differs. Comparing
+`ruzstd`'s `ldmseq` output with what the encoder's own run reports for this block settles it.
+
+A pitfall worth recording, because it cost time twice: `suffix_idx` and `block_end` are **indices into
+the current block**, not frame positions. A diagnostic keyed on a frame offset prints nothing and
+reads as "the search never happens".
+

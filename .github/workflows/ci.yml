@@ -18,12 +18,15 @@ jobs:
           uses: taiki-e/install-action@v2
           with:
             tool: cargo-hack, cargo-msrv
+        # `lzma` is excluded on purpose: it is a declared feature that refuses to compile (there is
+        # no LZMA2 codec in this crate), so every powerset combination containing it would fail.
+        # Its refusal has its own gate, `scripts/feature-lzma.sh`.
         - name: check
-          run: cargo hack check --workspace --feature-powerset --exclude-features rustc-dep-of-std
+          run: cargo hack check --workspace --feature-powerset --exclude-features rustc-dep-of-std,lzma
         - name: cargo hack clippy
-          run: cargo hack clippy --workspace --feature-powerset --exclude-features rustc-dep-of-std
+          run: cargo hack clippy --workspace --feature-powerset --exclude-features rustc-dep-of-std,lzma
         - name: cargo hack test
-          run: cargo hack test --workspace --feature-powerset --exclude-features rustc-dep-of-std
+          run: cargo hack test --workspace --feature-powerset --exclude-features rustc-dep-of-std,lzma
         - name: Verify MSRV (cli)
           run: cargo msrv verify --path cli/
         - name: Verify MSRV (lib)

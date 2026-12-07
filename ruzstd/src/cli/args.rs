@@ -18,8 +18,8 @@ use std::path::PathBuf;
 ///
 /// The reference writes zstd by default and switches to another container when asked: gzip around
 /// zlib's deflate, an lz4 frame, or `xz`/`lzma` around liblzma. Of those this crate implements the
-/// first three (the last two only when their feature is compiled in); `xz` and `lzma` are refused
-/// as unimplemented, because there is no LZMA2 encoder here to wrap.
+/// first three; `xz` and `lzma` are refused as unimplemented, because there is no LZMA2 codec here
+/// to wrap - the reference's own support for them lives in liblzma, not in its sources.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 #[allow(dead_code)] // which variants are reachable depends on the enabled codec features
 pub enum OutputFormat {
@@ -725,13 +725,14 @@ fn apply_long(
                 // A named refusal rather than the table's general one: `--format` is honoured, the
                 // *value* is what this build cannot deliver, and a user who asked for xz must not
                 // be told the flag itself is missing. `xz` and `lzma` are not "another feature you
-                // can enable": there is no liblzma port here at all, and saying `unimplemented` is
-                // the difference between a user waiting for a flag and knowing to use `xz` itself.
+                // can enable": the `lzma` feature is a build-time refusal, because there is no
+                // liblzma port here at all, and saying `unimplemented` is the difference between a
+                // user waiting for a flag and knowing to use `xz` itself.
                 "xz" | "lzma" => options.unsupported.push((
                     "--format",
                     Effect::Frame,
-                    "unimplemented: this crate has no LZMA2 encoder, so `xz` and `lzma` frames \
-                     cannot be written; use the `xz` program for them",
+                    "unimplemented: this crate has no LZMA2 codec, so `xz` and `lzma` frames \
+                     cannot be written or read; use the `xz` program for them",
                 )),
                 // A typo also lands here. Naming the accepted values is more useful than calling the
                 // value unimplemented, which would suggest it exists somewhere.
@@ -1116,9 +1117,10 @@ mod tests {
         assert_eq!(vec!["--format"], refused(&["--format=lz4", "f"]));
     }
 
-    /// `xz` and `lzma` are not a compile-time switch: there is no LZMA2 encoder in this crate, so
-    /// they are refused as unimplemented rather than as "disabled". A typo is a different matter and
-    /// must not be called unimplemented - that would suggest the value exists somewhere.
+    /// `xz` and `lzma` are not a compile-time switch a user forgot to flip: there is no LZMA2 codec
+    /// in this crate (the `lzma` feature refuses to build at all), so they are refused as
+    /// unimplemented rather than as "disabled". A typo is a different matter and must not be called
+    /// unimplemented - that would suggest the value exists somewhere.
     #[test]
     fn xz_and_lzma_are_refused_as_unimplemented() {
         for value in ["xz", "lzma"] {

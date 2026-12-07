@@ -72,6 +72,12 @@ zlib = []
 # `--format=lz4`: the frame container and the block compressor, copied the same way. Needs `hash`
 # for the XXH32 the frame's checksums are.
 lz4 = ["hash"]
+# `--format=xz` and `--format=lzma`. The reference does not implement these either: `fileio.c`
+# calls liblzma, and `programs/Makefile` only links it when `HAVE_LZMA` is defined. This crate has
+# no LZMA2 codec at all, so the feature exists to fail at build time, loudly, instead of looking
+# like a codec that is merely switched off. Enabling it is an error by design - see
+# `src/encoding/lzma.rs` - and the CLI keeps refusing both formats at run time without it.
+lzma = []
 fuzz_exports = []
 std = []
 

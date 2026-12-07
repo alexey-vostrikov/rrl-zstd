@@ -178,3 +178,36 @@ the fixes moved the ordinary path.
 **Carried out (ZSTD-4.30):** `fast` and `dfast` over literal segments. The scaffolding was written,
 measured and reverted - the section above records how it works and what is missing, so that task starts
 from that instead of from the algorithm. The two remaining red scripts belong to it.
+
+## ZSTD-4.30: the scaffolding, second attempt, and what it narrowed to
+
+The scaffolding was rebuilt (explicit `(start, end)` pass, `dfast_fill_upto`, `@` cursor field) and
+measured. Two results, one of them an improvement that did not move the frame size.
+
+**A real bug was found and fixed on the way.** Storing the block's own tail literals - as opposed to a
+segment's trailing literals, which belong to the long match that follows - moved the first divergent
+position from **369 to 18 268**. Everything before that now matches store for store, including the
+`lit=1, offBase=1` case that looked like a repeat-history problem: replaying `ZSTD_updateRep` over the
+reference's own dump shows its history at that point is `[50, 61, 233]`, identical to this port's, and
+the code is right on both sides.
+
+**What is left is a table-state difference, not a coding one.** At 18 268 the two encoders both take a
+five-byte match and both code it as a full offset, but through different sources: the reference finds
+offset 250, this port offset 778. So the short/long hash tables hold different entries by then.
+
+Two candidate causes were tested and ruled out:
+
+- the per-block cursor nudge. `ZSTD_buildSeqStore` runs `if (curr > nextToUpdate + 384) nextToUpdate =
+  curr - MIN(192, curr - nextToUpdate - 384)` before selecting sequences; the row path here already
+  has it, dfast had no cursor at all until this work. Adding it to `commit_flat_window` changed the
+  output by **zero bytes** on both fixtures, so it is not the cause - which also means the cursor was
+  already close enough that the rule never fires.
+- the fill phase. `ZSTD_fillDoubleHashTable(..., ZSTD_dtlm_fast)` starts at the cursor and steps by
+  three; the port does the same and the write positions agree.
+
+Not yet ruled out, and the next thing to instrument: what the *pass itself* writes into the tables
+between two segments. The reference's dfast writes at `ip`, at `ip1` when `step < 4`, in the rep chase,
+and in the "complementary insertion" after each stored match (`curr + 2`, `ip - 2`, `ip - 1`); the port
+is byte-identical to it without `--long`, so the discrepancy has to come from the interaction - most
+likely a write the reference skips because it is inside a stretch the fill already covered, or a write
+the port repeats because its cursor still points behind the fill's start.

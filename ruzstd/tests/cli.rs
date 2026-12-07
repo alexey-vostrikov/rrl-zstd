@@ -704,15 +704,18 @@ fn an_xz_file_is_named_rather_than_mistaken_for_zstd() {
     let message = stderr(&output);
     assert!(
         message.contains("LZMA2"),
-        "the codec must be named: {message}"
+        "the codec must be named: {}",
+        message
     );
     assert!(
         message.contains("xz"),
-        "the way out must be named: {message}"
+        "the way out must be named: {}",
+        message
     );
     assert!(
         !message.contains("BadMagicNumber"),
-        "a recognised format must not be reported as a bad magic: {message}"
+        "a recognised format must not be reported as a bad magic: {}",
+        message
     );
 }
 
@@ -782,7 +785,8 @@ fn the_summary_lines_match_the_reference() {
     let message = stderr(&loud);
     assert!(
         message.starts_with("file                 :230.00%   (    10 B =>     23 B, file.zst) "),
-        "compression summary: {message:?}"
+        "compression summary: {:?}",
+        message
     );
 
     let restored = scratch.file("out.bin");

@@ -101,9 +101,56 @@ Frames against the one-shot reference at window log 18, after `b508468`:
   input, and that 29-byte hole is precisely the difference being chased. Both dumps now add the tails,
   and both sum to the input size - which is the check that the instrument is not itself wrong.
 
-## What is left
+## Where the frames stand
 
-The levels that search a binary tree: 512 KiB L13 (+33) and L15 (-42), 8 MiB L9 (-46), L12 (-42),
-L13 (+63 548) and L15 (+71 014). The large L13/L15 gaps predate this work and are a different
-question from the long matcher - the LDM list there is identical too, and the divergence is in the
-tree's own search.
+At window log 18, against the one-shot reference, after the four segment-bound fixes:
+
+| input | levels 5, 6, 7, 9, 12 | levels 13, 14, 15 |
+|---|---|---|
+| 512 KiB | byte-identical | byte-identical |
+| 8 MiB | byte-identical | refused, not written |
+
+Without `--long` every one of those level and size pairs is byte-identical, which is the check that
+none of the fixes touched the ordinary path: `block_end()` equals the block's own end when no LDM
+segment is active.
+
+## The bound was wrong in three places, not one
+
+`ZSTD_ldm_blockCompress` hands its block compressor `(src, srcSize)` once per literal segment, so
+inside the LDM path the reference's `iend` - and therefore its `ilimit = iend - 16` - is measured from
+the segment. Three sites here measured from the block instead:
+
+| site | symptom |
+|---|---|
+| the post-store repeat chase | a 12-byte repeat the reference never writes, 13 tail literals lost, 30 bytes |
+| the depth-1/depth-2 lookahead | a 13-byte match at a position the reference never searches |
+| `BtTree::best_match` | levels 13 to 15 produced a **corrupt** frame: a block decoding to 131 093 bytes against a maximum of 131 072 |
+
+The first two are byte differences; the third is a wrong file. It was there before any of this work
+and it is the reason `--long` is now refused for `btlazy2` once the tree's buffer is trimmed, i.e. past
+two windows - below that the path is exact, above it the tree drops its front and the long-match
+sequences built from it stop describing the input.
+
+## Instruments, and the two that were lying
+
+A comparison needs absolute positions and complete coverage, and both were missing:
+
+- `seqdecode` reported no positions, so a caller reconstructed them by summing `literal + match` - a
+  sum that drifts behind the true position by every block's tail literals (595 bytes over 87 blocks on
+  the 8 MiB fixture, larger than any divergence being hunted).
+- tail literals were not recorded at all, so the dump summed to 524 259 on a 524 288-byte input. That
+  29-byte hole was the divergence itself.
+- a diff by sequence index cannot show a store the other side never made: the triples agree through
+  it. Only a diff by position can.
+- `RCHASE ip=...` in the reference's own trace prints the cursor *after* `ip += matchLength`, so it
+  belongs to the store that began earlier. Reading it as the current position moves every conclusion
+  by one sequence.
+
+`seqdecode` now records positions and tails behind `SEQ_POS`, and both dumps sum exactly to the input
+size - the check that the instrument describes the whole frame rather than most of it.
+
+## What is left for this task
+
+Not the long matcher: the LDM sequence lists are identical to the reference's, verified block by block
+and again after every fix here. What remains is the tree's behaviour across a buffer trim, which is
+also the reason levels 13 to 15 refuse above two windows. That is a separate task from `--long`.

@@ -124,3 +124,30 @@ sides carried into the segment than in the rotation itself.
 A corollary worth keeping: `seqdecode` prints the *resolved* offset, so a repeat store and a hash match
 are indistinguishable in that dump. Any comparison of streams that treats an equal offset as an equal
 decision is blind to precisely this class of divergence.
+
+## Why the reference writes thirteen literals: its loop exits on `ilimit`
+
+The store trace of the reference in that segment, with positions in its own index space:
+
+    STORE start=453968 ip=453970 lit=0 offBase=87   ml=21 off1=84   off2=6535
+    STORE start=453989 ip=453991 lit=0 offBase=6622 ml=63 off1=6619 off2=84
+    STORE start=454164 ip=454166 lit=0 offBase=71891 ml=17 ...
+
+The 63-byte match starts at index 453 989 and advances the cursor to `454 052`. The loop's bound is
+`ilimit = iend - 16 = 454 065 - 16 = 454 049`, so `ip = 454 052 > ilimit` and the loop **exits right
+there**. The function then returns `iend - anchor = 454 065 - 454 052 = 13` tail literals - exactly the
+thirteen bytes this note has been chasing.
+
+So the reference does not decide anything at 454 021: by its own arithmetic the block compressor is
+already finished with the segment, and the 13 bytes are the untouched remainder. The sequence after
+them is the next LDM long match (offset 3 903, 99 bytes), which is where the two sides agree again.
+
+Ours stores an extra 12-byte repeat there, which means our cursor is 29 bytes behind the reference's
+when that 63-byte match is written. The triples `(lit, match, offset)` of the two streams agree up to
+and including that match, so a comparison by triple cannot show the shift - only a comparison by
+absolute position can. **That is the next measurement**: print the frame position of every store on
+both sides and diff by position rather than by sequence index.
+
+A note on the earlier attempt, because it misled twice: the reference's repeat-chase loop prints
+`ip` *after* `ip += matchLength`, so its `RCHASE ip=453989 ... ml=21` belongs to the store that began
+at 453 968, not to the one at 453 989.

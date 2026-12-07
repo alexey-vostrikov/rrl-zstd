@@ -59,6 +59,21 @@ const SEARCH_TAIL: usize = 8;
 /// `highbit(999999999)` = 29 rather than against a real offset.
 const SENTINEL_OFF_BASE: usize = 999_999_999;
 
+/// `ZSTD_ldm_limitTableUpdate`'s arithmetic, for one insertion cursor.
+///
+/// After a long match the reference lets the search structures catch up only part of the way: it
+/// moves `nextToUpdate` to within 1024 bytes of the position, and no more than 512 bytes at a time.
+/// The body of a long match therefore never enters the tables, which is deliberate - those
+/// positions are either covered by the long match itself or not worth a slot.
+fn limited_cursor(cursor: usize, target: usize) -> usize {
+    if target > cursor + 1024 {
+        let gap = target - cursor - 1024;
+        target - gap.min(512)
+    } else {
+        cursor
+    }
+}
+
 /// `OFFSET_TO_OFFBASE(offset)`: a literal offset `o` is stored as `o + ZSTD_REP_NUM`.
 const OFF_BASE_FROM_OFFSET: usize = 3;
 
@@ -4046,9 +4061,22 @@ impl MatchGenerator {
     /// next segment starts, which is work the reference deliberately skips: it advances its
     /// insertion cursor to within `1024` of the current position and no further.
     fn limit_table_update(&mut self, at: usize) {
-        if at > self.insert_idx + 1024 {
-            let gap = at - self.insert_idx - 1024;
-            self.insert_idx = at - gap.min(512);
+        self.insert_idx = limited_cursor(self.insert_idx, at);
+        // The reference has one cursor, `ms->nextToUpdate`, and every search structure reads it:
+        // the hash chain, the row finder and the binary tree all catch up from there, so moving it
+        // forward skips the body of a long match for all of them at once. This port keeps a cursor
+        // per structure, so the same limit has to be applied to each, or the segment that follows a
+        // long match enters with positions the reference never inserted.
+        let Some(block_len) = self.window.last().map(|entry| entry.data.len()) else {
+            return;
+        };
+        if let Some(finder) = self.row.as_mut() {
+            let shift = finder.base + (self.row_buf.len() - block_len);
+            finder.next_to_insert = limited_cursor(finder.next_to_insert, shift + at);
+        }
+        if let Some(tree) = self.bt.as_mut() {
+            let shift = tree.base + (self.bt_buf.len() - block_len);
+            tree.next_to_update = limited_cursor(tree.next_to_update, shift + at);
         }
     }
 

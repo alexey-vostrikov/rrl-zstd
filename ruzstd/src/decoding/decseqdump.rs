@@ -15,18 +15,38 @@
 use alloc::vec::Vec;
 use std::sync::Mutex;
 
-static SEQUENCES: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
+/// One recorded sequence: `(start position, literal length, offset, match length)`.
+///
+/// The position is the frame offset of the sequence's first literal. It is recorded here rather than
+/// reconstructed by whoever reads the dump because the reconstruction is wrong by exactly the tail
+/// literals: a block ends with literals that never become a sequence, so a running sum of
+/// `literal + match` lengths drifts behind the true position at every block boundary. On the 8 MiB
+/// fixture that drift is 595 bytes over 87 blocks, which is larger than any divergence being hunted.
+type Recorded = (u32, u32, u32, u32);
 
-/// `(literal_length, offset, match_length)` in the order the frame stores them, with the offset
-/// already resolved through the repeat-offset history.
-pub fn record(literals: u32, offset: u32, match_len: u32) {
+static SEQUENCES: Mutex<Vec<Recorded>> = Mutex::new(Vec::new());
+
+/// `(position, literal_length, offset, match_length)` in the order the frame stores them, with the
+/// offset already resolved through the repeat-offset history.
+pub fn record(pos: u32, literals: u32, offset: u32, match_len: u32) {
     if let Ok(mut guard) = SEQUENCES.lock() {
-        guard.push((literals, offset, match_len));
+        guard.push((pos, literals, offset, match_len));
+    }
+}
+
+/// The literals a block ends with, which are not part of any sequence.
+///
+/// `ZSTD_storeLastLiterals` writes them straight into the literal buffer, so a dump that only sees
+/// sequences is missing them - and it is missing exactly the bytes a comparison needs when the
+/// question is "which of us wrote a sequence the other wrote as literals".
+pub fn record_tail(pos: u32, literals: u32) {
+    if let Ok(mut guard) = SEQUENCES.lock() {
+        guard.push((pos, 0, 0, literals));
     }
 }
 
 /// Drain what was recorded, leaving the buffer empty for the next frame.
-pub fn take() -> Vec<(u32, u32, u32)> {
+pub fn take() -> Vec<Recorded> {
     match SEQUENCES.lock() {
         Ok(mut guard) => core::mem::take(&mut *guard),
         Err(_) => Vec::new(),

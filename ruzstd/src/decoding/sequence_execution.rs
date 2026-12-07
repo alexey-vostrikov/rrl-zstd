@@ -12,6 +12,12 @@ pub fn execute_sequences(
 
     for idx in 0..scratch.sequences.len() {
         let seq = scratch.sequences[idx];
+        // The frame position of this sequence: everything decoded so far. Taken before the literals
+        // are pushed, because the position is where the sequence *starts*, and a caller that
+        // reconstructs it from a running sum of `literal + match` drifts by every block's tail
+        // literals.
+        #[cfg(feature = "instrumentation")]
+        let position = scratch.buffer.len() as u32;
 
         if seq.ll > 0 {
             let high = literals_copy_counter + seq.ll as usize;
@@ -32,7 +38,7 @@ pub fn execute_sequences(
             return Err(ExecuteSequencesError::ZeroOffset);
         }
         #[cfg(feature = "instrumentation")]
-        crate::decoding::decseqdump::record(seq.ll, actual_offset, seq.ml);
+        crate::decoding::decseqdump::record(position, seq.ll, actual_offset, seq.ml);
         if seq.ml > 0 {
             scratch
                 .buffer
@@ -51,6 +57,11 @@ pub fn execute_sequences(
     }
     if literals_copy_counter < scratch.literals_buffer.len() {
         let rest_literals = &scratch.literals_buffer[literals_copy_counter..];
+        #[cfg(feature = "instrumentation")]
+        crate::decoding::decseqdump::record_tail(
+            scratch.buffer.len() as u32,
+            rest_literals.len() as u32,
+        );
         scratch.buffer.push(rest_literals);
         seq_sum += rest_literals.len() as u32;
         if seq_sum as usize > max_block_decoded_len {

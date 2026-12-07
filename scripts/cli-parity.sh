@@ -67,18 +67,30 @@ for dir in "$tests"/*/; do
     # `--format=gzip`. Hence: clear the directory first, and treat a nonzero exit as the whole
     # directory failing.
     rm -rf "$tests/bin/symlinks"
-    # `bin/` precedes `bin/symlinks/` on the `PATH` `run.py` builds, so a `bin/zstd` left behind in
-    # the checkout shadows the binary this script was told to measure. One gets left behind easily -
-    # `ln -s <build> bin/zstd` is the obvious way to run a single script by hand - and the symptom is
-    # the opposite of loud: every comparison silently measures the *other* binary, `-z` stops
-    # meaning anything, and two runs of two different builds produce identical failure lists. That
-    # is how a "no script moved" reading was produced here while a flag was in fact being accepted.
+    # `run.py` puts `bin/` ahead of `bin/symlinks/` on the `PATH`, and `bin/symlinks/zstd` is only
+    # referenced through `$ZSTD_SYMLINK_DIR` - so the binary the scripts actually call is `bin/zstd`,
+    # and if that does not exist they fall through to whatever `zstd` is installed on the machine.
+    # This checkout is sources only (`programs/zstd` is not built), so it falls back to
+    # `/usr/bin/zstd` 1.5.7: `--zstd` then means nothing, and a flag the machine's version happens
+    # to know is reported as supported by this build.
     #
-    # The reference checkout ships no `bin/zstd`; `bin/unzstd` and `bin/zstdcat` are relative links
-    # to it, so they go too and `bin/symlinks` supplies all three.
-    if [ -L "$tests/bin/zstd" ]; then
-        rm -f "$tests/bin/zstd" "$tests/bin/unzstd" "$tests/bin/zstdcat"
-        echo "notice: removed a stale bin/zstd symlink that would shadow $zstd_bin" >&2
+    # Both directions were measured. With a stale `bin/zstd` pointing at an earlier build, `--zstd
+    # /bin/false` still "passed" `compression/row-match-finder.sh`; with no `bin/zstd` at all, the
+    # same command fails correctly but everything else runs against 1.5.7. So the link is *set* to
+    # the binary under test, every run, which is what upstream's `make cli-tests` does.
+    ln -sfn "$zstd_bin" "$tests/bin/zstd"
+    # `bin/unzstd` and `bin/zstdcat` are relative links to `bin/zstd`; they come with the checkout
+    # and now resolve to the binary under test as well. Recreate them if a run removed them.
+    for alias in unzstd zstdcat; do
+        [ -e "$tests/bin/$alias" ] || ln -sfn zstd "$tests/bin/$alias"
+    done
+    # Fail fast if the harness would still run something else. The whole point of `-z` is that the
+    # number describes one binary; a run that quietly measured the machine's zstd is not a worse
+    # measurement, it is not a measurement.
+    resolved=$(PATH="$tests/bin:$PATH" command -v zstd)
+    if [ "$(readlink -f "$resolved")" != "$(readlink -f "$zstd_bin")" ]; then
+        echo "harness would run $resolved, not $zstd_bin" >&2
+        exit 2
     fi
     set +e
     (cd "$tests" && python3 run.py --zstd "$zstd_bin" --datagen "$datagen" \

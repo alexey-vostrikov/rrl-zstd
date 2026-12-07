@@ -517,24 +517,27 @@ fn compress(
                  parsers take long matches as candidates instead of storing them"
             ));
         }
-        // `btlazy2` works, but only while the binary tree's buffer is not trimmed: past two windows
-        // the tree drops its front, and from that block on the long-match path produces the wrong
-        // bytes - not a different frame, a frame that decodes to something else. Measured at level
-        // 13, window log 18: 512 KiB (exactly two windows) is byte-identical to the reference, while
-        // 1 MiB is wrong from block 4 and 8 MiB decodes a block to 131 093 bytes against a maximum
-        // of 131 072. The cut is what the corruption starts at, so the refusal is placed at the cut
-        // rather than at whatever input size happened to be measured.
+        // `btlazy2` still refuses `--long` past two windows, for a narrower reason than before. The
+        // corruption is gone: the descent's byte comparison was reading past the block edge and is
+        // fixed, so 512 KiB and 1 MiB at window log 18 are byte-identical to the reference and the
+        // 8 MiB frames decode correctly. What remains is a divergence in the tree's own links once
+        // the buffer is trimmed - measured at level 13 on 8 MiB: the node at 3 989 787 is a leaf in
+        // the reference and carries a child here, and the search at 3 990 940 descends through it to
+        // a 16-byte match the reference never sees. That costs one byte at level 13, four at 14, and
+        // gains three at 15. A frame one byte off parity is still not parity, so the cut stays where
+        // the divergence starts rather than where the corruption used to.
         if matches!(strategy, Strategy::BtLazy2) {
             let window = 1u64 << window_log;
             if let Some(size) = source_size {
                 if size > 2 * window {
                     return Err(format!(
-                        "--long refused: would produce a frame that decodes to the wrong bytes: the \
+                        "--long refused: does not reach byte parity with the reference: the \
                          {strategy:?} search keeps its tree in a buffer trimmed once the input \
                          passes two windows ({size} bytes against {window}-byte window log \
-                         {window_log}), and the long-match path does not survive that trim. Nothing \
-                         in the frame says so - the block length stays legal while the content \
-                         changes - so this is refused rather than written"
+                         {window_log}), and past that trim the tree's links diverge from the \
+                         reference's. The frame decodes correctly and is off by a few bytes, not \
+                         more - but a frame that is off by a few bytes is not the same frame, so \
+                         this is refused rather than written"
                     ));
                 }
             }

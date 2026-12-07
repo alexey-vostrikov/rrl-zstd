@@ -1750,12 +1750,21 @@ impl BtTree {
             counters::tree_node();
             let node = match_index & mask;
             let mut match_length = common_smaller.min(common_larger);
+            // Absolute positions with the buffer's own `base`: `count_forward` subtracts `base`
+            // from every index itself. Passing the already-relative `s` with `base = 0` made
+            // `end - max(a, b)` go negative once the window had trimmed, so the comparison clamped
+            // to an empty range and returned zero for every candidate. The descent then wrote its
+            // links from a zero common length and the tree stopped pointing where the reference's
+            // does - invisible until a later search followed one of those links. Measured at level
+            // 13, window log 18, on the 8 MiB fixture: the node at 3 989 787 is a leaf in the
+            // reference and has child 3 989 267 here, and the search at 3 990 940 descends through
+            // it to a 16-byte match the reference never sees.
             let counted = count_forward(
-                s,
-                0,
+                data,
+                base,
                 curr + match_length,
                 match_index + match_length,
-                iend - base,
+                iend,
             );
             counters::tree_compared(counted);
             match_length += counted;

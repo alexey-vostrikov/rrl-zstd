@@ -21,11 +21,12 @@
 #   cparams_dump          `ZSTD_getCParams(level, srcSize, 0)` for the sizes we tabulate
 #   seqlist               one sequence per line, from `ZSTD_generateSequences`
 #   oneshot               one `ZSTD_compress2` call for a whole file, the shape our port has
+#   ldmseq                the long-distance matcher's own sequences, block by block, for `--long`
 #   lib/libzstd.a         what the harnesses are built against
 #
-# `seqlist.c` and `cparams_dump.c` are OURS, not the reference's: they are small programs that
-# call the reference's API and print what it decided. They live in this repository under
-# `scripts/reference/` so that the harness is versioned with the code it checks.
+# `seqlist.c`, `cparams_dump.c`, `oneshot.c` and `ldmseq.c` are OURS, not the reference's: they are
+# small programs that call the reference's API and print what it decided. They live in this
+# repository under `scripts/reference/` so that the harness is versioned with the code it checks.
 #
 # FAIL-FAST. A digest mismatch, a missing tool, or a build failure exits non-zero with the reason.
 # Falling back to another version, or to a binary already in PATH, would silently change the
@@ -68,12 +69,12 @@ run() {
     fi
 }
 
-if [ ! -f "$dest/seqlist" ] || [ ! -f "$dest/oneshot" ] || [ ! -f "$dest/lib/libzstd.a" ] || [ ! -f "$dest/zstd" ]; then
+if [ ! -f "$dest/seqlist" ] || [ ! -f "$dest/oneshot" ] || [ ! -f "$dest/ldmseq" ] || [ ! -f "$dest/lib/libzstd.a" ] || [ ! -f "$dest/zstd" ]; then
     rm -rf "$dest"
     mkdir -p "$dest"
     echo "unpacking into $dest"
     tar -C "$dest" --strip-components=1 -xzf "$root/zstd-$VERSION.tar.gz"
-    cp "$here/reference/seqlist.c" "$here/reference/cparams_dump.c" "$here/reference/oneshot.c" "$dest/tests/"
+    cp "$here/reference/seqlist.c" "$here/reference/cparams_dump.c" "$here/reference/oneshot.c" "$here/reference/ldmseq.c" "$dest/tests/"
 
     echo "building the static library, then the CLI"
     # The library first and on its own: `make -j zstd` in the root drives the same `obj/` tree
@@ -88,7 +89,8 @@ if [ ! -f "$dest/seqlist" ] || [ ! -f "$dest/oneshot" ] || [ ! -f "$dest/lib/lib
     echo "building the harnesses"
     run 'cd /work/1.6.0 && cc -O2 -Ilib tests/cparams_dump.c lib/libzstd.a -pthread -o cparams_dump \
          && cc -O2 -Ilib tests/seqlist.c lib/libzstd.a -pthread -o seqlist \
-         && cc -O2 -Ilib tests/oneshot.c lib/libzstd.a -pthread -o oneshot' \
+         && cc -O2 -Ilib tests/oneshot.c lib/libzstd.a -pthread -o oneshot \
+         && cc -O2 -Ilib -Ilib/compress tests/ldmseq.c lib/libzstd.a -pthread -o ldmseq' \
         || { echo "harness build failed" >&2; exit 1; }
 fi
 

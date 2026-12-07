@@ -85,6 +85,23 @@ pub fn size_field(size: u64, verbose: bool) -> String {
     )
 }
 
+/// The size in a field of `width` columns with the suffix right-aligned in four (`%*.*f%4s`).
+///
+/// The listing needs two widths of the same shape - six for a single file's compressed size, eight
+/// for its uncompressed size - so the width is a parameter rather than a second function.
+pub fn size_field_at(size: u64, verbose: bool, width: usize) -> String {
+    let human = human_size(size, verbose);
+    let number = format!(
+        "{:>width$.precision$}",
+        human.value,
+        width = width,
+        precision = human.precision
+    );
+    // `%4s` right-aligns the *unit* in four columns, so `" B"` renders as `"   B"` and `" KiB"`
+    // fills its field exactly.
+    format!("{number}{:>4}", human.suffix)
+}
+
 /// Converts a [`std::time::Duration`] to a human readable format.
 #[allow(dead_code)]
 pub fn fmt_duration(duration: std::time::Duration) -> String {

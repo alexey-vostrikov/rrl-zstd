@@ -24,6 +24,7 @@
 
 mod args;
 mod format;
+mod list;
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
@@ -182,6 +183,17 @@ fn main() -> ExitCode {
         }
     }
 
+    // `-l` is a pass of its own: the column header and the total span the whole run, and a listing
+    // seeks, so it is not something `run_one` can do file by file.
+    if options.mode == Mode::List {
+        let names: Vec<String> = jobs.iter().map(|job| job.display().to_string()).collect();
+        return if list::list_all(&names, options.display_level()) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
+    }
+
     let mut failed = false;
     for input in jobs {
         // `FIO_compressFilename`/`FIO_decompressSrcFile` refuse a directory by name, in a shape of
@@ -320,7 +332,8 @@ fn run_one(options: &Options, input: &Path) -> Result<(), String> {
         Mode::Compress => compress(options, input, reader, source_size),
         Mode::Decompress => decompress(options, input, reader, false),
         Mode::Test => decompress(options, input, reader, true),
-        Mode::List => list(options, input, reader),
+        // Unreachable: `main` handles `-l` before it walks the inputs.
+        Mode::List => Ok(()),
         Mode::Help | Mode::FullHelp | Mode::Version => Ok(()),
     }
 }
@@ -880,44 +893,6 @@ fn starts_with_a_frame(reader: &mut impl BufRead) -> Result<bool, String> {
 }
 
 /// `-l`: what the frame header says, without decoding the blocks.
-fn list(options: &Options, input: &Path, reader: Box<dyn Read>) -> Result<(), String> {
-    let compressed = std::fs::metadata(input).map(|meta| meta.len()).unwrap_or(0);
-    let mut reader = BufReader::new(reader);
-    let mut decoder = FrameDecoder::new();
-    decoder
-        .init(&mut reader)
-        .map_err(|error| format!("not a zstd frame: {error}"))?;
-    let content = decoder.content_size();
-    // The checksum's four bytes sit after the last block, so reading the *value* would mean
-    // decoding the frame. `-l` is a header read, and the header says whether a checksum is there:
-    // that flag is what a reader of `zstd -l` is looking at, and reporting "None" from a value that
-    // is simply not read yet would be wrong.
-    let checksum = if decoder.content_checksum_flag() {
-        "XXH64"
-    } else {
-        "None"
-    };
-    if options.quiet == 0 {
-        println!("Frames  Compressed  Uncompressed  Check  Filename");
-    }
-    // A frame with no content size in its header - which is every frame this build writes - says
-    // so rather than printing a zero that reads like an empty file.
-    let uncompressed = if content == 0 {
-        "unknown".to_string()
-    } else {
-        content.to_string()
-    };
-    println!(
-        "{:>6}  {:>10}  {:>12}  {:>5}  {}",
-        1,
-        compressed,
-        uncompressed,
-        checksum,
-        input.display()
-    );
-    Ok(())
-}
-
 /// Where the output goes, or `None` for standard output.
 fn destination(
     options: &Options,

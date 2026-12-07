@@ -3538,11 +3538,18 @@ impl MatchGenerator {
         loop {
             // `while (ip <= ilimit)` in the reference's rep chase, with the same shortened `ilimit`
             // the row path uses - so a repeat is not chased into the last sixteen bytes.
-            let remaining = self
-                .window
-                .last()
-                .map_or(0, |entry| entry.data.len())
-                .saturating_sub(self.suffix_idx);
+            //
+            // The bound is the *segment's* end, not the block's. Inside `ZSTD_ldm_blockCompress`
+            // the reference hands its block compressor `(src, srcSize)` per literal segment, so
+            // `iend` there is the segment end and `ilimit = iend - 16` is measured from it. This
+            // loop measured from `entry.data.len()`, the whole block, so after a long match the
+            // chase kept running into bytes the segment does not own. Measured on the 512 KiB
+            // Python fixture at level 9, window log 18: the 63-byte match at 453 987 leaves the
+            // cursor at 454 050 in a segment ending at 454 063, where the reference's `ilimit` is
+            // 454 047 and it stops; here the chase went on, took a 12-byte repeat at 454 050 and
+            // turned the reference's 13 tail literals into a sequence - the last 30 bytes of the
+            // frame, and the only difference left in it.
+            let remaining = self.block_end().saturating_sub(self.suffix_idx);
             // `ip <= ilimit`, not `<`: the reference's chase runs while `ip` is still *at*
             // `iend - 8`, so a repeat that starts exactly eight bytes before the end of the block
             // is still chased and the last eight bytes are not forced into literals. This site had

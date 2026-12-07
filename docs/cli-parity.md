@@ -7,7 +7,7 @@ patching it would defeat the point.
     scripts/cli-parity.sh                 # our release build, the cached 1.6.0 sources
     scripts/cli-parity.sh -z /path/zstd -r /path/1.6.0
 
-Current: **20 of 55 scripts pass**, 35 fail, `file-stat/*` excluded (9 scripts, see below).
+Current: **21 of 55 scripts pass**, 34 fail, `file-stat/*` excluded (9 scripts, see below).
 
 The tally moves by a script or two between runs of the *same* binary, because a few scripts depend on
 what the previous one left in the scratch directory. So the number alone is not evidence of progress:
@@ -40,17 +40,17 @@ whole directory failing.
 - `af7d4ba` (`-r`) and `af5c1d2` (pass-through, sizes): `decompression/golden.sh`,
   `decompression/pass-through.sh`, `decompression/skippable-overlap.sh`.
 - `3406ebd` (`-l` as a header walk): `basic/list-short-skippable.sh`. 19 → 20.
+- `022f919` (`--long` for every cuttable strategy, including `fast`): `compression/long-distance-matcher.sh`.
+  20 → 21. That script is a 64 KiB `datagen` fixture compressed at the default level, which is `dfast`,
+  so it needed the segment path in `zstd_double_fast.c`'s port and then in `zstd_fast.c`'s - and it
+  checks the frame decodes, not that it matches, so it was red for a refusal rather than a byte.
 - `989b515` (a level may sit inside a cluster, so `-7f` is level 7 with `--force`): no script moves.
-  `compression/row-match-finder.sh` was failing at `Incorrect parameter: -#7f` and now fails one step
-  later, at `Incorrect parameter: --row-match-finder`, which the parser still does not know. The fix
-  is real and pinned by `args::tests::a_level_does_not_have_to_be_the_whole_cluster`; it is simply not
-  what that script is blocked on.
 
 ## What fails, by cause
 
 | scripts | cause |
 |---|---|
-| `compression/{adapt,compress-literals,stream-size,long-distance-matcher}.sh` | encoder switches that change the bytes, refused loudly on purpose: `--adapt refused: … changes the frame per block`, `--no-compress-literals refused: … forcing literal mode changes the frame`, `--stream-size refused: … the frame content size in the header would change`, `--long refused: … above 21 needs a bigger window than this matcher builds`. `stream-size.sh` also wants `--size-hint`, refused for the same reason: the hint picks the parameter row. |
+| `compression/{adapt,compress-literals,stream-size}.sh` | encoder switches that change the bytes, refused loudly on purpose: `--adapt refused: … changes the frame per block`, `--no-compress-literals refused: … forcing literal mode changes the frame`, `--stream-size refused: … the frame content size in the header would change`. `stream-size.sh` also wants `--size-hint`, refused for the same reason: the hint picks the parameter row. |
 | `compression/{levels,row-match-finder,patch-from,mt-stream-size,window-resize}.sh` | flags the parser does not know at all, answered `Incorrect parameter`: `--max` (levels.sh), `--row-match-finder` / `--no-row-match-finder` (row-match-finder.sh), `--patch-from=` (patch-from.sh), `--jobsize=` (mt-stream-size.sh), `--no-content-size` (window-resize.sh, beside `--long=30`). `levels.sh` also expects `--fast=5000000000` to overflow 32 bits and `ZSTD_CLEVEL` to set the level; `--max` is what stops it first. |
 | `compression/{multi-threaded,mt-stream-size}.sh`, `determinism/multithread.sh` | multithreading. `-T` is accepted as a no-op with a note (`single-threaded: the frame is that of one thread`), but `--jobsize`, `--auto-threads` and the multithreaded frame are absent, so the scripts read a single-threaded frame and the `-T` md5s cannot match. |
 | `compression/{verbose-wlog}.sh` | verbose output. Both scripts read `-vv` output and `-l -v` output, and the reference opens both with its banner line `*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***`, which this CLI does not print. Everything after the banner in `-l -v` does match, character for character, on a single-frame file. |

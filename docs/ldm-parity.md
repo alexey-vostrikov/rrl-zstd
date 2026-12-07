@@ -256,44 +256,49 @@ refusal - a frame that decodes correctly while differing from the reference's is
 this repository refuses to emit. Without `--long` nothing moves: levels 3, 5, 9 and 13 on both fixtures
 stay byte-identical.
 
-## ZSTD-4.30: `dfast` done, `fast` left
+## ZSTD-4.30: the flat-window strategies over literal segments
 
-`dfast` over literal segments is implemented and byte-identical to the one-shot reference at window log
-18 on both fixtures, at every cuttable level:
+`--long` now works for every strategy that can be cut into segments, and the frames are byte-identical
+to the one-shot reference at window log 18:
 
-    512 KiB  levels 3, 4, 5, 6, 7, 9, 12, 13, 15   byte-identical
-    8 MiB    levels 3, 4, 5, 6, 7, 9, 12          byte-identical
+    512 KiB  levels 1, 2, 3, 4, 5, 6, 7, 9, 12, 13, 15   byte-identical
+    8 MiB    levels 1, 2, 3, 4, 5, 6, 7, 9, 12, 13, 15   byte-identical
 
-and `compression/long-distance-matcher.sh` passes - it is a 64 KiB fixture whose default level is 3,
-which is `dfast`.
+`compression/long-distance-matcher.sh` passes and the CLI parity count moves 20 → 21. Only `btopt` and
+above (level 19) still refuse, and that is a different path: the reference hands those strategies the
+long matches as *candidates* instead of storing them, and that port does not exist.
 
-Five bugs stood between the refusal and that result, and only the last one is a coding error rather than
-a missing piece:
+Seven bugs stood between the first refusal and this, and the last five were only visible once the
+instrument could compare positions rather than sequence indices:
 
 1. **the pass had no segment.** `ZSTD_compressBlock_doubleFast_generic` derives `iend`,
    `ilimit = iend - 8` and `prefixLowestIndex` from its `(src, srcSize)` pair, so a whole-block pass
    searches past the segment - and once produced a frame whose checksum did not match its own input.
-2. **the fill never ran.** The LDM path takes the dfast window out of `self` for the whole block, so
-   `self.dfast.as_mut()` finds nothing; the fill has to be a function over the window.
+   `fast` has the same contract.
+2. **the fill never ran.** The LDM path takes the window out of `self` for the whole block, so a fill
+   written as `self.dfast.as_mut()` finds nothing; it has to be a function over the window.
 3. **no fill before a block's tail literals.** `ZSTD_ldm_blockCompress` ends with
    `ZSTD_ldm_limitTableUpdate` + `ZSTD_ldm_fillFastTables`, one extra fill per block.
 4. **no per-block cursor nudge.** `ZSTD_buildSeqStore`'s `curr - MIN(192, curr - nextToUpdate - 384)`,
-   applied only when `--long` is on. With it, all 249 fill ranges on the 512 KiB fixture match.
-5. **the window trim kept a window in total, not a window of history.** `append` drained to
-   `window_size` where it should have drained to `window_size + data.len()`: `ZSTD_getLowestPrefixIndex`
-   measures the reach from the segment's *end*, a block deeper than the block's start. This was the last
-   and the only one that changes the frame by a match the table still had and the trim had dropped.
-
-`fast` (levels 1 and 2) is still refused: its pass walks the block in *pairs* (`ip0`/`ip1`, `ip2 =
-ip0 + step`/`ip3`), and giving it a segment is the same refactor `dfast` just received - mechanical, but
-its own change.
+   applied only when `--long` is on. With it, all 249 fill ranges on the 512 KiB fixture match - for
+   `fast` as well as `dfast`, and the second time it was this nudge that closed `fast`'s last 19 bytes.
+5. **the dfast window trim kept a window in total, not a window of history.** `append` drained to
+   `window_size` where it should have drained to `window_size + data.len()`:
+   `ZSTD_getLowestPrefixIndex` measures the reach from the segment's *end*, a block deeper than the
+   block's start.
+6. **the fast fill stored raw positions.** That table keeps `position + 1` so a zeroed slot stays
+   unambiguously empty - the probe writes `current0 + 1` for exactly that reason - so `fill` and `probe`
+   disagreed by one byte and a slot filled with position 0 read back as "empty". 1 751 bytes → 19.
+7. **`fast` and `dfast` were about to be two copies of one walk.** They are driven identically by
+   `ZSTD_ldm_blockCompress` and differ only in the pass, so the walk is written once against a
+   `FlatWindow` enum. Not a bug, but the reason the sixth one had to be found twice.
 
 ## The instrument, before any of that
 
-The round before this one chased a divergence that did not exist. `seqdecode` recorded positions as
+One round went into a divergence that did not exist. `seqdecode` recorded positions as
 `scratch.buffer.len()`, and the decoder hands `execute_sequences` a fresh output buffer per block, so
-every position was block-relative - 82 resets on the 8 MiB fixture. Two dumps compared by position
-therefore paired the right sequences with the wrong numbers.
+every position was block-relative - 82 resets on the 8 MiB fixture - and two dumps compared by position
+paired the right sequences with the wrong numbers.
 
 It now reads `DecodeBuffer::total_output()`, the frame-wide counter the buffer already kept. The check
 that it is honest: positions monotonic, no resets, max inside the input, and

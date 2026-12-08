@@ -592,15 +592,17 @@ impl PinnedDir {
 
     /// Whether `path` names something directly inside the pinned directory.
     ///
-    /// By identity, not by spelling. The whole point of the pin is that the name may later resolve
-    /// elsewhere, and a string comparison misses the case the parent-race suite builds: the run
-    /// keeps `work/job.zst`, `work` is replaced by a symlink, and the path still *reads* as `work`
-    /// while the directory it would reach is another one. Comparing the two directories by
-    /// `st_dev`/`st_ino` answers "yes, this name belongs to the directory I hold" - which is what
-    /// makes the write, the timestamp and the removal land where the run put them.
+    /// By spelling that survives a swap, not by identity. Identity was the wrong question here and
+    /// it cost the sentinel in `search-only-parent-race.sh`: the pin holds `work`, the interposer
+    /// replaces `work` with a symlink pointing at `protected/`, and comparing the two directories by
+    /// `st_dev`/`st_ino` then answers "not mine" - so the call fell back to the plain path, which
+    /// follows the symlink and unlinked a file the run never wrote.
+    ///
+    /// The reference asks nothing at all: `UTIL_removeInDir` takes its `dirfd` and the base name.
+    /// The question that has to be answered is only "was this name spelled against the directory I
+    /// pinned", and canonicalising both sides answers it under a swap too, because the pin and the
+    /// name move together when the directory is replaced.
     fn holds(&self, path: &Path) -> bool {
-        use std::os::unix::fs::MetadataExt;
-
         let parent = match path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
             _ => Path::new("."),
@@ -608,8 +610,11 @@ impl PinnedDir {
         if parent == self.path {
             return true;
         }
-        match (std::fs::metadata(parent), self.dir.metadata()) {
-            (Ok(outer), Ok(held)) => outer.dev() == held.dev() && outer.ino() == held.ino(),
+        match (
+            std::fs::canonicalize(parent),
+            std::fs::canonicalize(&self.path),
+        ) {
+            (Ok(outer), Ok(held)) => outer == held,
             _ => false,
         }
     }
@@ -809,6 +814,7 @@ fn create_output(
     pinned: Option<&PinnedDir>,
     path: &Path,
     origin: Option<Origin>,
+    own: &mut Option<PinnedDir>,
 ) -> io::Result<OutputFile> {
     let name = path.file_name().map(|name| {
         use std::os::unix::ffi::OsStrExt;
@@ -819,16 +825,22 @@ fn create_output(
         return OutputFile::create(&child, origin, dir, name);
     }
     // A destination in another directory gets its own pin, so a swap that lands between this point
-    // and the write does not redirect it either. The pin is bound to a name rather than built
-    // inline: it owns the descriptor the path is resolved through, and dropping it before the
-    // `create` would leave the name dangling - which the summary test caught as an `ENOENT` on a
-    // path that had just been produced.
-    let own = PinnedDir::pin(path);
-    match own.as_ref().and_then(|dir| dir.child(path)) {
-        // `own` is dropped as this function returns, so its descriptor cannot be handed on: the
-        // timestamp step falls back to the name, which for a destination outside the source's
-        // directory is the same answer.
-        Some(child) => OutputFile::create(&child, origin, None, name),
+    // and the write does not redirect it either. The pin is handed back to the caller for the steps
+    // that happen after the file is closed - the removal of a failed run's partial output, above
+    // all - because re-pinning then would follow the swap and reach the stranger.
+    match PinnedDir::pin(path) {
+        Some(dir) => {
+            let child = dir.child(path);
+            let descriptor = dir.descriptor();
+            let created = match child {
+                Some(child) => OutputFile::create(&child, origin, Some(descriptor), name),
+                None => OutputFile::create(path, origin, None, name),
+            };
+            if created.is_ok() {
+                *own = Some(dir);
+            }
+            created
+        }
         None => OutputFile::create(path, origin, None, name),
     }
 }
@@ -1272,7 +1284,7 @@ fn compress(
         let frame = ruzstd::encoding::gzip::wrap(level, &payload, &raw);
         let mut out: Box<dyn Write> = match &sink {
             Some(path) => Box::new(BufWriter::new(
-                create_output(pinned, path, origin)
+                create_output(pinned, path, origin, &mut None)
                     .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
             )),
             None => {
@@ -1305,7 +1317,7 @@ fn compress(
             .map_err(|error| format!("--format=lz4 refused: {error}"))?;
         let mut out: Box<dyn Write> = match &sink {
             Some(path) => Box::new(BufWriter::new(
-                create_output(pinned, path, origin)
+                create_output(pinned, path, origin, &mut None)
                     .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
             )),
             None => {
@@ -1335,7 +1347,7 @@ fn compress(
         let frame = ruzstd::encoding::lzma::compress(numeric, plain, &raw)?;
         let mut out: Box<dyn Write> = match &sink {
             Some(path) => Box::new(BufWriter::new(
-                create_output(pinned, path, origin)
+                create_output(pinned, path, origin, &mut None)
                     .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
             )),
             None => {
@@ -1384,7 +1396,7 @@ fn compress(
     }
     let target: Box<dyn Write> = match &sink {
         Some(path) => Box::new(BufWriter::new(
-            create_output(pinned, path, origin)
+            create_output(pinned, path, origin, &mut None)
                 .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
         )),
         None => {
@@ -1554,6 +1566,16 @@ impl<W: Write> Write for Counting<W> {
     }
 }
 
+/// Where the destination went, and the directory it was created in.
+///
+/// Kept together because the failure path needs both: the name to remove, and the pin that still
+/// names the directory the run wrote into after a swap has moved the path.
+#[derive(Default)]
+struct PlacedSink {
+    path: Option<PathBuf>,
+    pin: Option<PinnedDir>,
+}
+
 /// Decode, to a file or to the sink. `test_only` is `--test`: the output goes nowhere and the
 /// checksum is compared, which is the whole point of the mode.
 fn decompress(
@@ -1564,7 +1586,7 @@ fn decompress(
     pinned: Option<&PinnedDir>,
     origin: Option<&Origin>,
 ) -> Result<Counts, String> {
-    let mut sink_made: Option<PathBuf> = None;
+    let mut placed = PlacedSink::default();
     let outcome = decompress_inner(
         options,
         input,
@@ -1572,15 +1594,19 @@ fn decompress(
         test_only,
         pinned,
         origin,
-        &mut sink_made,
+        &mut placed,
     );
     // `FIO_removeFile` after a failed decode: the reference removes the partial output it created,
     // and removes it *in the directory it wrote it in* - `dst-rm-parent-race.sh` swaps that
     // directory for a symlink during the close, and a removal by name would fall on the file the
-    // symlink points at.
+    // symlink points at. The pin is the one `create_output` made, not a fresh one: a fresh pin would
+    // resolve the swapped name and reach the stranger.
     if outcome.is_err() {
-        if let Some(path) = &sink_made {
-            let target = pinned
+        if let Some(path) = &placed.path {
+            let target = placed
+                .pin
+                .as_ref()
+                .or(pinned)
                 .and_then(|dir| dir.child(path))
                 .unwrap_or_else(|| path.to_path_buf());
             let _ = std::fs::remove_file(&target);
@@ -1596,7 +1622,7 @@ fn decompress_inner(
     test_only: bool,
     pinned: Option<&PinnedDir>,
     origin: Option<&Origin>,
-    sink_made: &mut Option<PathBuf>,
+    placed: &mut PlacedSink,
 ) -> Result<Counts, String> {
     // The destination is resolved once: asking twice would create the file twice, and the second
     // answer could differ from the first.
@@ -1609,7 +1635,7 @@ fn decompress_inner(
                 return Err(OUTPUT_IS_INPUT.to_string());
             }
         }
-        *sink_made = sink.clone();
+        placed.path = sink.clone();
         sink
     };
     let mut reader = BufReader::new(reader);
@@ -1710,7 +1736,7 @@ fn decompress_inner(
 
     let mut target: Box<dyn Write> = match &sink {
         Some(path) => Box::new(BufWriter::new(
-            create_output(pinned, path, origin.cloned())
+            create_output(pinned, path, origin.cloned(), &mut placed.pin)
                 .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
         )),
         None if test_only => Box::new(io::sink()),
@@ -1963,7 +1989,7 @@ fn open_sink(
 ) -> Result<Box<dyn Write>, String> {
     match sink {
         Some(path) => Ok(Box::new(BufWriter::new(
-            create_output(pinned, path, None)
+            create_output(pinned, path, None, &mut None)
                 .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
         ))),
         None => {
@@ -1996,7 +2022,7 @@ fn write_decoded(
     let written = decoded.len() as u64;
     let mut target: Box<dyn Write> = match sink {
         Some(path) => Box::new(BufWriter::new(
-            create_output(pinned, path, None)
+            create_output(pinned, path, None, &mut None)
                 .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
         )),
         None => {

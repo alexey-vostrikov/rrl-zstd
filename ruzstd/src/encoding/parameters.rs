@@ -622,6 +622,39 @@ const DEFAULT_PARAMETERS: [[ReferenceRow; 23]; 4] = [
 ];
 
 impl CompressionParameters {
+    /// `printActualCParams`'s line (`zstdcli.c:770`): the reference's own seven columns.
+    ///
+    /// Printed at `-vv` while compressing, and the numbers are the row's, not the frame's: the
+    /// reference asks `ZSTD_getCParams(level, fileSize, 0)` and only then overrides with anything
+    /// `--zstd=` named, so for a stream (`fileSize` unknown) it prints the unclamped row. That is
+    /// the value `compression/verbose-wlog.sh` matches with `*wlog=23*`.
+    ///
+    /// `wlog` is derived from this crate's window, which is kept in 128 KiB blocks; `strategy` is
+    /// the reference's enum number, where `lazy` and `lazy2` are 4 and 5.
+    pub fn display_line(&self) -> alloc::string::String {
+        let wlog = 17 + (self.window_blocks.max(1) as f64).log2().round() as u32;
+        let strategy = match self.strategy {
+            Strategy::Fast => 1,
+            Strategy::DFast => 2,
+            Strategy::Greedy => 3,
+            Strategy::Lazy { depth } if depth >= 2 => 5,
+            Strategy::Lazy { .. } => 4,
+            Strategy::BtLazy2 => 6,
+            Strategy::BtOpt => 7,
+            Strategy::BtUltra => 8,
+            Strategy::BtUltra2 => 9,
+            Strategy::None => 0,
+        };
+        alloc::format!(
+            "--zstd=wlog={wlog},clog={},hlog={},slog={},mml={},tlen={},strat={strategy}",
+            self.chain_log.unwrap_or(wlog),
+            self.hash_log.unwrap_or(wlog + 1),
+            self.search_log.unwrap_or(0),
+            self.min_match,
+            self.target_length.unwrap_or(0),
+        )
+    }
+
     /// The parameters for `level` on a source of `src_size` bytes.
     ///
     /// A numeric level ([`CompressionLevel::Numeric`]) takes its row from

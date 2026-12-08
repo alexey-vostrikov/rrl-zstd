@@ -171,3 +171,20 @@ rather than refused. The three short-input cases are three different sentences, 
 
 Two deliberate differences remain, both named in the code: xz/lzma is recognised but has no decoder
 here, and gzip/lz4 need their features enabled at build time.
+
+## Keys that are accepted with a narrower meaning than the reference's
+
+`--max` is the reference's extreme row (`zstdcli.c:1066`): `ultra = 1`, `ldmFlag = 1`, and
+`setMaxCompression`, which pins every parameter - `windowLog` 31, the largest `chainLog`,
+`hashLog`, `searchLog` and `targetLength`, `minMatch` 3, `btultra2`, and the long-distance matcher
+with its largest bucket and hash logs.
+
+This build answers it with level 22 and `--ultra` implied. That is byte-identical to the reference's
+`--max` for a source no larger than one window - measured on `datagen`'s default 65 537 bytes, where
+both frames come out at 18 936 bytes and compare equal. The long-distance matcher is not engaged,
+because this engine's LDM still differs from the reference's at the `btultra2` search level 22 uses
+(`docs/ldm-parity.md`), and on a source larger than a window the two frames will differ.
+
+`compression/levels.sh` is the script that exercises it, and it passes on the size ordering and the
+decode rather than on a byte comparison - which is why this note exists: the script does not measure
+the difference, and a reader could otherwise take it as full parity.

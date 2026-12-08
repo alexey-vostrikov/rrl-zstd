@@ -120,6 +120,12 @@ fn main() -> ExitCode {
         _ => {}
     }
 
+    // `init_cLevel` runs before the argument list is read, so its diagnostics are printed whatever
+    // `-q` says: at that point the display level is still the default. That is why these lines are
+    // emitted first, before the banner, and with no prefix of their own.
+    for line in &options.verbatim {
+        eprintln!("{line}");
+    }
     // `zstdcli.c` opens a run at level 3 with the banner, once, before any file work: `-v` prints
     // it, `-q` does not, and `--version` has already returned by now.
     if options.display_level() >= 3 {
@@ -128,6 +134,14 @@ fn main() -> ExitCode {
 
     // Accepted keys with no effect on the output. Printed unless -q, because a user who asked for
     // eight threads deserves to hear that one was used.
+    //
+    // `options.verbatim` comes first and is separate: its lines are the reference's own, printed at
+    // display level 2 with no prefix at all (`ZSTD_CLEVEL`'s diagnostics).
+    if options.display_level() >= 2 {
+        for line in &options.verbatim {
+            eprintln!("{line}");
+        }
+    }
     if options.quiet == 0 {
         // `Warning :` - the reference's prefix, space before the colon included.
         for warning in &options.warnings {
@@ -1850,6 +1864,12 @@ fn compress(
         Some(size) => FrameCompressor::with_source_size(level, size),
         None => FrameCompressor::new(level),
     };
+    // `printActualCParams`, `DISPLAYLEVEL(4, ...)`: `-vv` prints the row the run resolved, in the
+    // reference's seven columns. It comes before compression, as it does there, and it is the row
+    // rather than the frame: a stream has no size to clamp it with.
+    if options.display_level() >= 4 {
+        eprintln!("{}", compressor.parameters().display_line());
+    }
     // `--size-hint`: choose the row for this size while leaving the header's size unknown. Applied
     // before the checksum and window flags so a later `--long` still wins over the row's window.
     if let Some(hint) = options.size_hint {
@@ -2785,6 +2805,12 @@ fn stderr_is_console(options: &Options) -> bool {
 
 /// Whether this file's output goes to standard output.
 fn writes_to_stdout(options: &Options, input: &Path) -> bool {
+    // `-t` has no destination at all, so nothing is written to the console and the level stays:
+    // `zstd -t < f.zst` prints its summary, which the reference's `hasStdout` (`zstdcli.c:1595`,
+    // "the outFileName is the stdout mark") also leaves alone.
+    if options.mode == Mode::Test {
+        return false;
+    }
     options.to_stdout || (options.output.is_none() && input == Path::new("-"))
 }
 

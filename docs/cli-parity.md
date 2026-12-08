@@ -15,7 +15,7 @@ documented, not on a crash or a wrong exit code for something this binary claims
 | script | why it fails | status |
 |---|---|---|
 | `basic/bench-decompress-multiple.sh` | `-b` is refused: benchmarking is not in this binary | refusal, by design |
-| `compression/adapt.sh` | `--adapt` is refused: the level would change per block | refusal, by design |
+| `compression/adapt.sh` | `--adapt` is accepted and clamps like the no-MT reference, but the script needs `faster speed , lighter compression`, which a no-MT build never prints | no-MT behaviour, cannot pass |
 | `compression/golden.sh` | `--target-compressed-block-size` is refused: block sizing is not implemented | refusal, by design |
 | `compression/verbose-wlog.sh` | `--long` on a pipe is refused, so the `wlog=27` frame is never produced | refusal, see below |
 | `determinism/basic.sh` | fourteen `--long=18` records out of twenty-four, all on multi-block inputs | encoder, see below |
@@ -71,6 +71,64 @@ interposer that hooks `fopen`, while this port opens with `open64`, so the hook 
 check here is weaker than their names suggest even though they now pass. They are counted as evidence
 because they fail under `/bin/false`, but that weight is the harness's, not theirs. See ZSTD-4.18 for
 the re-check that this port does perform.
+
+### `--adapt` without threads
+
+`--adapt[=min=#,max=#]` is accepted and validated the way a build with `ZSTD_MULTITHREAD` undefined
+accepts it, and it adapts nothing. The adaptation is not a property of the flag: it lives in the
+worker's job handler (`programs/fileio.c:1935-2022`) behind `if (zfp.currentJobID > 1)`, with the
+comment "only possible if nbWorkers >= 1". A single-threaded run never has a second job, so the
+branch cannot be reached. Measured: the no-MT reference on 100 MB of `datagen` with
+`--adapt -vvvv -19 --zstd=wlog=10` never prints `faster speed , lighter compression`, while the
+multithreaded reference does. This is the same reason there is no `-T`: see the section above.
+
+Parsing is `parseAdaptParameters` (`zstdcli.c:627-647`): `min=` and `max=` comma-separated and
+nothing else, values read by `readIntFromChar` (optional `-`, then `readU32FromCharChecked` with its
+`K`/`MB`/`GiB` suffixes, then a signed 32-bit range check). Each bound is clamped on its own to
+`ZSTD_minCLevel()`/`ZSTD_maxCLevel()` = -131072/22 **before** the two are compared, so
+`--adapt=min=200000` is the range `[22, 22]` rather than a refusal. `min > max` after the clamps is
+`Incorrect parameter: <argv> ` and the usage block; a value past `INT_MAX` is
+`error: numeric value overflows 32-bit int ` - trailing space, no usage block, because
+`readIntFromChar` exits before `parseAdaptParameters`.
+
+On `datagen -g65537`, `-f ... -c`:
+
+| argument | no-MT reference | this binary |
+|---|---|---|
+| `--adapt` | rc 0, 21075 B, md5 `90c89043…` | rc 0, same bytes |
+| `--adapt=min=-200000` | rc 0, 21075 B, same md5 | rc 0, same bytes |
+| `--adapt=min=200000` | rc 0, 18936 B, md5 `868b30d5…` (level pulled to 22) | rc 0, same bytes |
+| `--adapt=min=9,max=1` | rc 1, `Incorrect parameter: --adapt=min=9,max=1 ` | the same line |
+| `--adapt=max=3000000000` | rc 1, `error: numeric value overflows 32-bit int ` | the same line |
+| `--adapt=foo`, `--adapt=min=abc`, `--adapt=`, `--adapt=min=1,max=` | rc 1, `Incorrect parameter: <argv> ` | the same lines |
+
+The clamped range is visible at `-vvvv`. The reference prints `--adapt=min=%d,max=%d` on its
+`FIO_displayCompressionParameters` line (`programs/fileio.c:2485`), a line this CLI does not emit at
+all; the segment is appended to the `--zstd=` row instead, carrying the reference's values:
+
+    ref: --zstd=wlog=17,clog=18,hlog=17,slog=5,mml=3,tlen=256,strat=9
+         --format=.zst --no-sparse --jobsize=0 --adapt=min=-131072,max=22 --memory=134217728 ...
+    our: --zstd=wlog=17,clog=18,hlog=17,slog=5,mml=3,tlen=256,strat=9 --adapt=min=-131072,max=22
+
+`zstdcli.c:1649-1650` also pulls the level into the clamped range, and that is not adaptation, so it
+is implemented here too: `--adapt=min=1,max=5 -19` is byte-identical to `-5` in both binaries
+(591 271 B on `datagen -g2000000`; `-19` alone is 484 787 B), and `--adapt=min=200000 -19` is
+byte-identical to level 22. One divergence remains, and it is the floor of this encoder's fast axis:
+the reference can be pulled down to -131072, this port stops at -999 (`NumericLevel::MIN`), so
+`--adapt=max=-200000` runs at -999 here (2 000 062 B) where the reference runs at -131072
+(2 000 061 B). The reported bound is still the reference's -131072.
+
+`compression/adapt.sh` cannot pass in either build, for the same reason. Its first failing line is
+22, `zstd --adapt -vvvv -19 --zstd=wlog=10 file100M -o /dev/null 2>&1 | grep -q "faster speed ,
+lighter compression"`; the no-MT reference exits 1 there and never reaches line 25, which greps for
+the same sentence. This port fails on the same line and at no earlier one - its `--zstd=wlog=10` is
+refused on that line, `2>&1` feeds the refusal to the grep, and the grep still finds nothing. Before
+ZSTD-4.23 the script died at line 4, `zstd -f file --adapt -c | zstd -t`, where the flag itself was
+refused. So the red script is not a regression and not a debt of this task: it is what a no-MT build
+does.
+
+`--rsyncable` is the same shape and is unchanged: a no-MT reference accepts it and does not change
+the frame (599 117 B with and without, byte-identical), and this port behaves the same.
 
 The tally moves by a script or two between runs of the *same* binary, because a few scripts depend on
 what the previous one left in the scratch directory. So the number alone is not evidence of progress:
@@ -144,7 +202,7 @@ whole directory failing.
 | scripts | cause |
 |---|---|
 | `basic/bench-decompress-multiple.sh` | benchmarking: `-b` is refused because it is not in this binary. |
-| `compression/adapt.sh` | the encoder switch that changes the bytes, refused loudly on purpose: `--adapt refused: … changes the frame per block`. |
+| `compression/adapt.sh` | `--adapt` is implemented as a no-MT reference implements it: parsed, clamped, and never adapting, because the adaptation loop is in the worker's job handler. The script greps for `faster speed , lighter compression`, which the no-MT reference does not print either. |
 | `compression/golden.sh` | `--target-compressed-block-size` is refused: block sizing is not implemented. |
 | `compression/verbose-wlog.sh` | `--long` on a pipe is refused, so the `wlog=27` frame the script expects is never produced. Both `-vv` encoder lines and the `-l` decoder line already match otherwise. |
 | `determinism/basic.sh` | the encoder's block splitting differs on multi-block `--long=18` inputs: fourteen of the twenty-four records differ, all on multi-block files. |

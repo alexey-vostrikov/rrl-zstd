@@ -2979,6 +2979,33 @@ impl MatchGeneratorDriver {
         space.extend_from_slice(content);
         let len = space.len();
         self.commit_space(space);
+        // `ZSTD_fillHashTable` / `ZSTD_insertAndFindFirstIndex`: the reference does not merely
+        // append the dictionary, it *indexes* every position of it, so the first block's search
+        // finds what is already there. Skipping this left the dictionary buying nothing at all -
+        // measured: a 1 000-byte source came out at 555 bytes against the reference's 315.
+        //
+        // Before the cursors move, not after: `register_upto` walks from `insert_idx`, so setting
+        // it to `len` first makes the call a no-op - which is exactly what the first attempt did.
+        //
+        // The flat-window strategies (`fast`, `dfast`) keep no window entry at all, so their tables
+        // are filled from their own buffer; asking them for suffix-store positions panicked on an
+        // empty window. Both are `ZSTD_fillHashTable`'s two shapes.
+        if self.match_generator.own_window().is_some() {
+            let end_abs = match (&self.match_generator.fast, &self.match_generator.dfast) {
+                (Some(fast), _) => fast.dropped + fast.buf.len(),
+                (_, Some(dfast)) => dfast.dropped + dfast.buf.len(),
+                _ => 0,
+            };
+            if let Some(mut fast) = self.match_generator.fast.take() {
+                MatchGenerator::fast_fill_in(&mut fast, end_abs);
+                self.match_generator.fast = Some(fast);
+            } else if let Some(mut dfast) = self.match_generator.dfast.take() {
+                MatchGenerator::dfast_fill_in(&mut dfast, end_abs);
+                self.match_generator.dfast = Some(dfast);
+            }
+            return;
+        }
+        self.match_generator.register_upto(len, false);
         // After history, not before it: the search for the first block starts here, and every
         // offset it produces is measured back from this point - which is what makes a match into
         // the dictionary possible at all.

@@ -2048,7 +2048,14 @@ fn compress(
     // reference's seven columns. It comes before compression, as it does there, and it is the row
     // rather than the frame: a stream has no size to clamp it with.
     if options.display_level() >= 4 {
-        eprintln!("{}", compressor.parameters().display_line());
+        let mut line = compressor.parameters().display_line();
+        // `FIO_displayCompressionParameters` prints the clamped range as `--adapt=min=%d,max=%d`
+        // (`fileio.c:2485`). Its own line is not emitted here, so the segment joins the parameter
+        // row; the values are the reference's, clamps included.
+        if let Some((min, max)) = options.adapt {
+            line.push_str(&format!(" --adapt=min={min},max={max}"));
+        }
+        eprintln!("{line}");
     }
     // `--size-hint`: choose the row for this size while leaving the header's size unknown. Applied
     // before the checksum and window flags so a later `--long` still wins over the row's window.

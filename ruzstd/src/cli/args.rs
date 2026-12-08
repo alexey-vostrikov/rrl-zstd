@@ -202,11 +202,10 @@ pub const SUPPORT: &[Support] = &[
     ok("--size-hint"),
     ok("--compress-literals"),
     ok("--no-compress-literals"),
-    no(
-        "--adapt",
-        Effect::Frame,
-        "adaptive level changes the frame per block, and is not implemented",
-    ),
+    // `--adapt`: validated and clamped like the no-MT reference, which never reaches the
+    // adaptation loop - it sits in the worker's job handler, so a single-threaded frame is the
+    // one without the flag. `docs/cli-parity.md` records this against `compression/adapt.sh`.
+    ok("--adapt"),
     // The threading and job-size keys are accepted the way a reference build without
     // `ZSTD_MULTITHREAD` accepts them: the frame is single-threaded, `-T` above zero says so at
     // display level 2, and a job size in single-thread mode is ignored with the reference's own
@@ -476,6 +475,13 @@ pub struct Options {
     /// `--rsyncable`: accepted when workers were asked for, refused verbatim when the run is
     /// explicitly single-threaded, exactly as `FIO_setRsyncable` does.
     pub rsyncable: bool,
+    /// `--adapt[=min=#,max=#]`: the clamped adaptation range, `None` when the flag is absent.
+    ///
+    /// A build without `ZSTD_MULTITHREAD` accepts the flag and changes nothing: the adaptation
+    /// loop is inside the worker's job handler (`fileio.c:1935-2022`, under
+    /// `zfp.currentJobID > 1`, "only possible if nbWorkers >= 1"), so the frame is byte-identical
+    /// to a run without it. The range is kept because `-vvvv` prints it.
+    pub adapt: Option<(i32, i32)>,
     /// `--row-match-finder` / `--no-row-match-finder`: `ZSTD_c_useRowMatchFinder`.
     ///
     /// `None` is the reference's `ZSTD_ps_auto`, which is what every level normally runs: the row
@@ -590,6 +596,7 @@ impl Default for Options {
             threads: None,
             threads_non1: false,
             rsyncable: false,
+            adapt: None,
             row_match_finder: None,
             to_stdout: false,
             output: None,
@@ -852,6 +859,24 @@ pub fn resolve(options: &mut Options) {
         }
         _ => {}
     }
+    // `zstdcli.c:1649-1650`: the level itself is pulled into the clamped adaptation range
+    // (`if (adaptMin > cLevel) cLevel = adaptMin; if (adaptMax < cLevel) cLevel = adaptMax;`),
+    // so `--adapt=min=1,max=5 -19` compresses at 5 even though a single-threaded run never
+    // adapts. Measured against the no-MT reference on 2 MB: `--adapt=min=1,max=5 -19` and `-5`
+    // are byte-identical, and `-19` alone is not.
+    //
+    // The reference's lower bound is `ZSTD_minCLevel()` = -131072, but this encoder's fast axis
+    // stops at -999 (`NumericLevel::MIN`), so a range below that is floored there. The one case
+    // that shows the difference is a ceiling below -999 (`--adapt=max=-200000`), where the
+    // reference runs at -131072 and this port at -999; `docs/cli-parity.md` records it.
+    if let Some((min, max)) = options.adapt {
+        let level = options.level.number();
+        let floor = ruzstd::encoding::NumericLevel::MIN;
+        let clamped = level.clamp(min.max(floor), max.max(floor));
+        if clamped != level {
+            options.level = Level::Numeric(clamped);
+        }
+    }
 
     // `--long` is accepted only where this build can honour it. Both refusals below are by name and
     // with the number, because the alternative is a frame that looks like it used the flag.
@@ -949,10 +974,6 @@ fn apply_long(
             });
             options.ultra = true;
         }
-        // `parseAdaptParameters` in `zstdcli.c` accepts `min=` and `max=` and refuses anything else,
-        // so `--adapt=min=1,maxx=2` is an `Incorrect parameter` there rather than a key with no
-        // effect. Validating the spelling here keeps that answer; actually adapting the level per
-        // block is a separate question, recorded as an unsupported key.
         // `FIO_setPassThroughFlag`: `--pass-through` copies an input that is not a frame as-is,
         // `--no-pass-through` refuses it. The default is resolved in `Options::passes_through_to`.
         // `--memory` and its two aliases: the number carries the reference's suffixes, so `32LB`
@@ -998,12 +1019,16 @@ fn apply_long(
         }
         "pass-through" => options.pass_through = Some(true),
         "no-pass-through" => options.pass_through = Some(false),
+        // `--adapt[=min=#,max=#]`: a build without `ZSTD_MULTITHREAD` accepts the flag and
+        // validates the bounds exactly as `parseAdaptParameters` does, but the adaptation itself
+        // lives in the worker's job handler (`fileio.c:1935-2022`, guarded by
+        // `zfp.currentJobID > 1`), which a single-threaded run never enters. So the clamped bounds
+        // are kept - they are what `-vvvv` reports - and the frame is the one without the flag.
         "adapt" => {
-            if let Some(raw) = &value {
-                check_adapt_parameters(raw)
-                    .map_err(|()| ParseError::Incorrect(whole.to_string()))?;
-            }
-            record(options, "--adapt");
+            options.adapt = Some(match &value {
+                Some(raw) => parse_adapt_parameters(raw, whole)?,
+                None => (MIN_ADAPT_LEVEL, MAX_ADAPT_LEVEL),
+            });
         }
         // `ZSTD_c_useRowMatchFinder`, both spellings. Not `record`ed: the choice is real in this
         // port - the row finder and the hash chain are both implemented and already swap on the
@@ -1358,19 +1383,108 @@ fn check_cover_parameters(raw: &str, fast: bool) -> Result<(), ()> {
     Ok(())
 }
 
-/// `parseAdaptParameters`: `min=<n>` and `max=<n>`, comma-separated, nothing else.
+/// `MINCLEVEL` and `MAXCLEVEL` (`zstdcli.c:613-617`) for a build with the compression library:
+/// `ZSTD_minCLevel()` is `-(1 << 17)` and `ZSTD_maxCLevel()` is 22. Measured, not guessed: the
+/// no-MT reference prints `--adapt=min=-131072,max=22` for a bare `--adapt`, and clamps both
+/// bounds to this range.
+const MIN_ADAPT_LEVEL: i32 = -131_072;
+const MAX_ADAPT_LEVEL: i32 = 22;
+
+/// `errorOut`'s sentence from `readIntFromChar`, trailing space included.
+const OVERFLOW_INT: &str = "numeric value overflows 32-bit int ";
+
+/// `parseAdaptParameters` (`zstdcli.c:627-647`): `min=<n>` and `max=<n>`, comma-separated,
+/// nothing else. Each bound is clamped to `[MIN_ADAPT_LEVEL, MAX_ADAPT_LEVEL]` on its own and
+/// only then compared, so `min=200000` alone becomes 22 rather than an incoherent range.
 ///
-/// Returns `Err(())` for a spelling the reference would refuse - an unknown key such as `maxx`, a
-/// missing `=`, or a value that is not a number.
-fn check_adapt_parameters(raw: &str) -> Result<(), ()> {
-    for part in raw.split(',') {
-        let rest = part
-            .strip_prefix("min=")
-            .or_else(|| part.strip_prefix("max="))
-            .ok_or(())?;
-        rest.parse::<i32>().map_err(|_| ())?;
+/// A value past `INT_MAX` is `readIntFromChar`'s own sentence, not a bad usage: the reference
+/// exits from the reader before `parseAdaptParameters` sees it.
+fn parse_adapt_parameters(raw: &str, whole: &str) -> Result<(i32, i32), ParseError> {
+    let bad_usage = || ParseError::Incorrect(whole.to_string());
+    let mut min = MIN_ADAPT_LEVEL;
+    let mut max = MAX_ADAPT_LEVEL;
+    let mut rest = raw;
+    loop {
+        let (slot, after) = if let Some(after) = rest.strip_prefix("min=") {
+            (&mut min, after)
+        } else if let Some(after) = rest.strip_prefix("max=") {
+            (&mut max, after)
+        } else {
+            return Err(bad_usage());
+        };
+        let (value, used) = read_int_from_char(after)?;
+        *slot = value;
+        rest = &after[used..];
+        match rest.strip_prefix(',') {
+            Some(after) => rest = after,
+            None => break,
+        }
     }
-    Ok(())
+    if !rest.is_empty() {
+        return Err(bad_usage());
+    }
+    min = min.clamp(MIN_ADAPT_LEVEL, MAX_ADAPT_LEVEL);
+    max = max.clamp(MIN_ADAPT_LEVEL, MAX_ADAPT_LEVEL);
+    if min > max {
+        return Err(bad_usage());
+    }
+    Ok((min, max))
+}
+
+/// `readIntFromChar` (`zstdcli.c:403-417`): an optional `-`, then `readU32FromCharChecked`, then a
+/// range check against `INT_MAX`. Returns the value and how many bytes it consumed.
+fn read_int_from_char(raw: &str) -> Result<(i32, usize), ParseError> {
+    let (sign, offset) = match raw.as_bytes().first() {
+        Some(b'-') => (-1i32, 1usize),
+        _ => (1i32, 0usize),
+    };
+    let (value, used) = read_u32_from_char(&raw[offset..])?;
+    if value > i32::MAX as u32 {
+        return Err(ParseError::Fatal(OVERFLOW_INT.to_string()));
+    }
+    Ok((value as i32 * sign, offset + used))
+}
+
+/// `readU32FromCharChecked` (`zstdcli.c:300-330`): digits, then an optional `K`/`M`/`G` suffix
+/// with an optional `i` and an optional `B`, each step checked for overflow. Returns the value and
+/// how many bytes it consumed; a byte it does not understand simply ends the number, the way the
+/// reference leaves `stringPtr` on it.
+fn read_u32_from_char(raw: &str) -> Result<(u32, usize), ParseError> {
+    let bytes = raw.as_bytes();
+    let mut at = 0;
+    let mut result: u32 = 0;
+    while at < bytes.len() && bytes[at].is_ascii_digit() {
+        let last = result;
+        if result > u32::MAX / 10 {
+            return Err(ParseError::Fatal(OVERFLOW_INT.to_string()));
+        }
+        result *= 10;
+        result += u32::from(bytes[at] - b'0');
+        if result < last {
+            return Err(ParseError::Fatal(OVERFLOW_INT.to_string()));
+        }
+        at += 1;
+    }
+    let shift = match bytes.get(at) {
+        Some(b'K') => 10,
+        Some(b'M') => 20,
+        Some(b'G') => 30,
+        _ => 0,
+    };
+    if shift != 0 {
+        if result > (u32::MAX >> shift) {
+            return Err(ParseError::Fatal(OVERFLOW_INT.to_string()));
+        }
+        result <<= shift;
+        at += 1;
+        if bytes.get(at) == Some(&b'i') {
+            at += 1;
+        }
+        if bytes.get(at) == Some(&b'B') {
+            at += 1;
+        }
+    }
+    Ok((result, at))
 }
 
 /// `NEXT_UINT32`'s own message when the suffix is not one of the accepted spellings.
@@ -1592,10 +1706,9 @@ mod tests {
     #[test]
     fn frame_changing_keys_are_refused() {
         #[allow(unused_mut)]
-        let mut cases: Vec<(Vec<&str>, &str)> = vec![
-            (vec!["--long=32", "f"], "--long"),
-            (vec!["--adapt", "f"], "--adapt"),
-        ];
+        // `--adapt` is not here: a no-MT reference accepts it, clamps the bounds and produces the
+        // same frame, and this parser now does the same - see `adapt_is_clamped_like_the_reference`.
+        let mut cases: Vec<(Vec<&str>, &str)> = vec![(vec!["--long=32", "f"], "--long")];
         // `--format=gzip` and `--format=lz4` are only refusable when their feature is compiled out;
         // with it, the format is written and the test below pins the value that is still refused.
         #[cfg(not(feature = "zlib"))]

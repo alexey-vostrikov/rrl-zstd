@@ -196,6 +196,23 @@ fn main() -> ExitCode {
         return train(&options, &names);
     }
 
+    // `zstdcli.c:1584-1591`: the two combinations a patch run cannot mean. Both sentences are
+    // checked after the name list is expanded, because "multiple files" is a fact about the list
+    // the run will actually process, and both are printed at display level 1 - `-q` still shows
+    // them, `-qq` does not.
+    if options.dictionary.is_some() && options.patch_from.is_some() {
+        if options.display_level() >= 1 {
+            eprintln!("error : can't use -D and --patch-from=# at the same time ");
+        }
+        return ExitCode::from(1);
+    }
+    if options.patch_from.is_some() && jobs.len() > 1 {
+        if options.display_level() >= 1 {
+            eprintln!("error : can't use --patch-from=# on multiple files ");
+        }
+        return ExitCode::from(1);
+    }
+
     // `--exclude-compressed`: an input that is already a frame is skipped rather than compressed
     // again, which is what keeps `x.zst` from becoming `x.zst.zst`.
     if options.exclude_compressed && options.mode == Mode::Compress {
@@ -369,6 +386,13 @@ fn main() -> ExitCode {
                         eprintln!("zstd: error 11 : {error} ");
                     }
                     exit_code = exit_code.max(11);
+                } else if error == PATCH_FROM_STDIN {
+                    // EXM_THROW's shape, number included: a script compares the status and the
+                    // line, and both are the reference's.
+                    if options.display_level() >= 1 {
+                        eprintln!("zstd: error 42 : {error} ");
+                    }
+                    exit_code = exit_code.max(42);
                 } else if options.quiet < 2 {
                     // Two shapes carry their own `zstd: ` already, in the reference's layout: the
                     // decoding errors (`%-20s : Decoding error (%u) : %s `) and the output-aliases-
@@ -490,6 +514,11 @@ fn collect_files(dir: &Path, follow_links: bool, quiet: u8, out: &mut Vec<PathBu
 /// the message and the number are one fact in the reference (`error 11`), and a typo in either must
 /// not leave them disagreeing.
 const SRC_SIZE_INCORRECT: &str = "Src size is incorrect";
+
+/// `FIO_adjustMemLimitForPatchFromMode`'s refusal when a patch run reads standard input: there is
+/// no file size to derive the window from, so the caller has to pledge one with `--stream-size`.
+/// The reference prints it as EXM_THROW's `zstd: error 42 : ... ` and exits with 42.
+const PATCH_FROM_STDIN: &str = "Using --patch-from with stdin requires --stream-size";
 
 /// The name the reference gives an input in its own messages: standard input is `/*stdin*\`, not
 /// `-`, and a script that matches the message sees the same token either way.
@@ -1619,6 +1648,29 @@ fn load_dictionary(path: &Path) -> Result<LoadedDictionary, String> {
     })
 }
 
+/// `FIO_initDict` for a patch run: the file's bytes, with no parsing at all.
+///
+/// A patch is `ZSTD_CCtx_refPrefix`/`ZSTD_DCtx_refPrefix`, and both take a pointer and a size -
+/// there is no dictionary header to interpret even when the file begins with the dictionary
+/// magic. Reading it through [`load_dictionary`] would strip those four bytes, which is a
+/// different prefix and therefore a different frame.
+fn load_patch(path: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|error| format!("{}: {} ", path.display(), strerror(&error)))
+}
+
+/// `FIO_highbit64(v) + 1` for a source size, i.e. the window log `--patch-from` derives.
+///
+/// `FIO_highbit64` shifts `v` right once and counts the remaining shifts, which is
+/// `floor(log2(v))`; adding one makes it the source's bit length. An empty source has no bit to
+/// point at and gets `ZSTD_WINDOWLOG_MIN`, exactly as the reference's comment says.
+fn patch_window_log(source_size: u64) -> u32 {
+    if source_size == 0 {
+        10
+    } else {
+        64 - source_size.leading_zeros()
+    }
+}
+
 /// The decoder's view of the same file: a `Dictionary` with whatever tables it carries.
 ///
 /// A formatted dictionary keeps its entropy tables, which the decoder uses for the first block when
@@ -1913,9 +1965,37 @@ fn compress(
     // which resolves against the large row, exactly as the reference does with
     // `ZSTD_CONTENTSIZE_UNKNOWN`.
     let level = CompressionLevel::numeric(numeric);
-    let mut compressor = match source_size {
-        Some(size) => FrameCompressor::with_source_size(level, size),
-        None => FrameCompressor::new(level),
+    // `--patch-from`: the reference file's bytes are read before anything else about the run is
+    // settled, because both their *size* and the source's size decide the window below. Reading
+    // happens here rather than in the argument parser for the same reason `-D`'s does: a usage
+    // error must not open a file, and by now the run is known to be a compression of one input.
+    //
+    // A streamed source has no size, so `FIO_adjustMemLimitForPatchFromMode` cannot derive a
+    // window and refuses; `--stream-size` is the way to give it one.
+    let mut patch = match &options.patch_from {
+        Some(path) => {
+            let Some(size) = source_size else {
+                return Err(PATCH_FROM_STDIN.to_string());
+            };
+            Some((load_patch(path)?, size))
+        }
+        None => None,
+    };
+    let mut compressor = match (&patch, source_size) {
+        // The row is chosen for source *plus* prefix (`ZSTD_getCParams(cLevel, srcSize,
+        // dictSize)` sums them for its size band), while the frame still pledges the source
+        // alone - the prefix is history, not content.
+        (Some((prefix, _)), Some(size)) => {
+            let parameters = CompressionParameters::for_size(
+                level,
+                Some(size.saturating_add(prefix.len() as u64)),
+            );
+            FrameCompressor::with_parameters(parameters, Some(size))
+        }
+        _ => match source_size {
+            Some(size) => FrameCompressor::with_source_size(level, size),
+            None => FrameCompressor::new(level),
+        },
     };
     // `printActualCParams`, `DISPLAYLEVEL(4, ...)`: `-vv` prints the row the run resolved, in the
     // reference's seven columns. It comes before compression, as it does there, and it is the row
@@ -1963,7 +2043,38 @@ fn compress(
     // `--no-dictID` is `ZSTD_c_dictIDFlag = 0`: the id is withheld from the header, not from the
     // compression. The frame then decodes only when the caller supplies the same dictionary, which
     // is the reference's contract for the flag and why it is legal to write such a frame.
-    if let Some(path) = &options.dictionary {
+    if let Some((prefix, patch_size)) = patch.take() {
+        // `FIO_adjustParamsForPatchFromMode` (`fileio.c:1448`). The window is the bit length of
+        // the *source*: a prefix can only be reached as far back as the source's own window
+        // allows, so asking for the patch's size would advertise memory the frame cannot use.
+        let file_window_log = patch_window_log(patch_size);
+        if file_window_log > 31 && options.display_level() >= 1 {
+            eprintln!("Max window log exceeded by file (compression ratio will suffer)");
+        }
+        let file_window_log = file_window_log.clamp(10, 31);
+        // `fileWindowLog > ZSTD_cycleLog(cParams.chainLog, cParams.strategy)` turns LDM on: the
+        // level's own search cannot reach as far back as the file needs, and the long-distance
+        // matcher is the reference's answer. `--long` already asked for it and says nothing.
+        let parameters = *compressor.parameters();
+        let chain_log = parameters.chain_log.unwrap_or(0);
+        let cycle_log = match parameters.strategy {
+            Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => {
+                chain_log.saturating_sub(1)
+            }
+            _ => chain_log,
+        };
+        if file_window_log > cycle_log {
+            if options.long.is_none() && options.display_level() >= 2 {
+                eprintln!("long mode automatically triggered");
+            }
+            compressor.set_long_distance_matching(file_window_log);
+        }
+        // After the LDM decision, which has its own floor of one 128 KiB block: the reference
+        // sets the long-distance parameters first and the window second, and the window it
+        // states is the one from the formula - 64 KiB for a 50 KB source.
+        compressor.set_window_log(file_window_log);
+        compressor.set_prefix(prefix);
+    } else if let Some(path) = &options.dictionary {
         let dictionary = load_dictionary(path)?;
         let id = if options.no_dict_id {
             None
@@ -2269,9 +2380,18 @@ fn decompress_inner(
     // `-D`: `FIO_loadDecompressDictionary` + `ZSTD_DCtx_loadDictionary`. Loaded before the first
     // frame is initialised, because `FrameDecoder::reset` looks the dictionary up by the id the
     // frame header names - attaching it later would mean the first frame decoded without it.
-    if let Some(path) = &options.dictionary {
+    //
+    // `--patch-from`/`--patch-apply` take the other reference entry point, `ZSTD_DCtx_refPrefix`:
+    // the file is history as it stands, with no header parsed. A formatted dictionary handed to a
+    // patch run is therefore *content*, magic bytes included - which is what the writer used.
+    if let Some(path) = options.patch_from.as_ref().or(options.dictionary.as_ref()) {
+        let dictionary = if options.patch_from.is_some() {
+            ruzstd::decoding::Dictionary::from_raw_content(load_patch(path)?)
+        } else {
+            load_dictionary_for_decoder(path)?
+        };
         decoder
-            .add_dict(load_dictionary_for_decoder(path)?)
+            .add_dict(dictionary)
             .map_err(|error| format!("{} : Decoding error : {error} ", path.display()))?;
     }
     // `FIO_setMemLimit` -> `ZSTD_DCtx_setMaxWindowSize`: the ceiling is on the frame's window, and

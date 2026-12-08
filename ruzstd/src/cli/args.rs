@@ -507,6 +507,19 @@ pub struct Options {
     /// run that ends in a usage error should not have opened anything, and the reference reads the
     /// dictionary in `FIO_loadDecompressDictionary` after the arguments are settled.
     pub dictionary: Option<PathBuf>,
+    /// `--patch-from=FILE` / `--patch-apply=FILE`: the reference file the encoder uses as a
+    /// prefix, or the decoder as its history.
+    ///
+    /// One field for both spellings because the reference keeps one variable
+    /// (`patchFromDictFileName`) and gives it to the same machinery in both directions; the
+    /// spelling decides the direction (`--patch-apply` is `-d`) and the decoder's memory ceiling,
+    /// both settled at parse time.
+    ///
+    /// This is deliberately *not* [`Self::dictionary`]: `-D` loads a dictionary (a formatted file
+    /// has its header parsed and its id used), while a patch is a verbatim prefix - its bytes are
+    /// history, no header is read and the frame names no id. The two are also mutually exclusive,
+    /// which the reference states after the argument loop.
+    pub patch_from: Option<PathBuf>,
     /// `-q` count.
     pub quiet: u8,
     /// `--[no-]progress`.
@@ -587,6 +600,7 @@ impl Default for Options {
             fake_stderr_is_console: false,
             file_count: 0,
             dictionary: None,
+            patch_from: None,
             output_dir: None,
             gzip_name: false,
             stdout_rm_note: false,
@@ -1140,6 +1154,30 @@ fn apply_long(
             };
             options.block_size = Some(u64::from(read_size(&format!("--{name}"), &raw)?));
         }
+        // `--patch-from=FILE` and `--patch-apply=FILE` (`zstdcli.c:1153-1154`). The first raises
+        // the level ceiling as `--ultra` does, because a patch is usually asked for at the top
+        // levels. The second is the decompressing spelling and raises the decoder's memory ceiling
+        // to `ZSTD_WINDOWLOG_MAX`, since the frame may name a window the default limit refuses.
+        "patch-from" => {
+            let raw = match &value {
+                Some(raw) => raw.clone(),
+                None => value_or_next(rest, "--patch-from")?,
+            };
+            options.patch_from = Some(PathBuf::from(raw));
+            options.ultra = true;
+        }
+        "patch-apply" => {
+            let raw = match &value {
+                Some(raw) => raw.clone(),
+                None => value_or_next(rest, "--patch-apply")?,
+            };
+            options.patch_from = Some(PathBuf::from(raw));
+            options.mode = Mode::Decompress;
+            // `memLimit = 1U << ZSTD_WINDOWLOG_MAX`, which is 2^31 on every platform the
+            // reference builds for. A later `-M` still wins, because the reference assigns both
+            // while walking the arguments.
+            options.memory_limit = Some(1u32 << 31);
+        }
         "filelist" => record(options, "--filelist"),
         _other => return Err(ParseError::Incorrect(whole.to_string())),
     }
@@ -1383,6 +1421,26 @@ mod tests {
             .into_iter()
             .map(|(key, _, _)| key)
             .collect()
+    }
+
+    /// `--patch-from` raises the ceiling like `--ultra`; `--patch-apply` is `-d` with the
+    /// decoder's memory ceiling. Both name the same file, and neither touches `-D`'s field.
+    #[test]
+    fn a_patch_names_one_file_and_its_direction() {
+        let from = parsed(&["-9", "--patch-from=old", "new"]);
+        assert_eq!(Some(PathBuf::from("old")), from.patch_from);
+        assert!(from.ultra, "--patch-from sets ultra");
+        assert_eq!(Mode::Compress, from.mode);
+        assert_eq!(None, from.dictionary);
+
+        let apply = parsed(&["--patch-apply", "old", "p.zst"]);
+        assert_eq!(Some(PathBuf::from("old")), apply.patch_from);
+        assert_eq!(Mode::Decompress, apply.mode);
+        assert_eq!(Some(1u32 << 31), apply.memory_limit);
+
+        // A later `-M` wins, as it does in the reference: both assign while walking the list.
+        let limited = parsed(&["--patch-apply=old", "-M", "64M", "p.zst"]);
+        assert_eq!(Some(64 * 1024 * 1024), limited.memory_limit);
     }
 
     #[test]

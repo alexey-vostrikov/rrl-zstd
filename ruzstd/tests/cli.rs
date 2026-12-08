@@ -1363,3 +1363,167 @@ fn the_summary_lines_match_the_reference() {
         "decompression summary"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// `--patch-from` / `--patch-apply` (`zstdcli.c:1153-1154`, `fileio.c:1448-1474`)
+// ---------------------------------------------------------------------------------------------
+
+/// The reference binary, when the checkout has one next to it.
+///
+/// It is a local artifact rather than a dependency, so a test that needs it says so and skips -
+/// see `training_writes_a_dictionary_the_reference_accepts`, which uses the same path.
+fn reference_binary() -> Option<PathBuf> {
+    let path = PathBuf::from(std::env::var("RRL_ZSTD_REF").unwrap_or_else(|_| {
+        format!(
+            "{}/.cache/rrl-zstd-ref/1.6.0/zstd",
+            std::env::var("HOME").unwrap_or_default()
+        )
+    }));
+    path.exists().then_some(path)
+}
+
+/// `old` and the same bytes with a 112-byte run spliced in for 100 at offset 1000.
+///
+/// The length change is deliberate: it is what `tests/datagen` plus the reference's own patch
+/// fixture produces (50 000 bytes becomes 50 012), so the frame has to carry a size the prefix
+/// cannot supply. Either side of the change is one long match into the prefix, which is the shape
+/// `--patch-from` exists for.
+fn patch_fixture(scratch: &Scratch) -> Vec<u8> {
+    let old = scratch.input("old", 50_000);
+    let mut new = fs::read(old).expect("read old");
+    let mut changed = Vec::new();
+    for _ in 0..12 {
+        changed.extend_from_slice(b"PATCHED");
+    }
+    changed.extend_from_slice(&[b'X'; 28]);
+    new.splice(1000..1100, changed);
+    fs::write(scratch.file("new"), &new).expect("write new");
+    new
+}
+
+/// The frame `--patch-from` writes decodes to `new` here and in the reference, with `-D` and with
+/// the patch spellings, and it is a patch-sized frame rather than a copy of the source.
+#[test]
+fn patch_from_writes_a_frame_both_decoders_read() {
+    let scratch = Scratch::new("patch-from");
+    let new = patch_fixture(&scratch);
+
+    let compressed = run(
+        &scratch,
+        &["-q", RUNNABLE_LEVEL, "--patch-from=old", "new", "-c"],
+    );
+    assert_eq!(0, code(&compressed), "{}", stderr(&compressed));
+    let frame = compressed.stdout;
+    // 50 KB compressed against itself: the reference's own frame is 52 bytes at this level, and
+    // the ceiling is what makes "a patch, not a copy" the assertion - the plain frame is ~15 KB.
+    assert!(
+        frame.len() <= 200,
+        "the patch frame is {} bytes; a frame that ignored the prefix would be thousands",
+        frame.len()
+    );
+    fs::write(scratch.file("new.zst"), &frame).expect("frame");
+
+    // This decoder: `-D old` is the same content, and the reference reads a prefix frame through
+    // the dictionary path because both put the bytes in front of the window.
+    let ours = run(&scratch, &["-q", "-d", "-D", "old", "-c", "new.zst"]);
+    assert_eq!(0, code(&ours), "{}", stderr(&ours));
+    assert_eq!(new, ours.stdout, "our decoder must return the new bytes");
+
+    // `--patch-apply` is the decompressing spelling: the flag alone selects `-d`, and the same
+    // file is the prefix.
+    let applied = run(&scratch, &["-q", "--patch-apply=old", "-c", "new.zst"]);
+    assert_eq!(0, code(&applied), "{}", stderr(&applied));
+    assert_eq!(
+        new, applied.stdout,
+        "--patch-apply must return the new bytes"
+    );
+
+    let Some(reference) = reference_binary() else {
+        eprintln!("эталон недоступен, проверка внешнего декодера пропущена");
+        return;
+    };
+    for args in [
+        vec!["-q", "-d", "-D", "old", "-c", "new.zst"],
+        vec!["-q", "-d", "--patch-from=old", "-c", "new.zst"],
+        vec!["-q", "--patch-apply=old", "-c", "new.zst"],
+    ] {
+        let decoded = std::process::Command::new(&reference)
+            .args(&args)
+            .current_dir(&scratch.path)
+            .output()
+            .expect("эталон запускается");
+        assert_eq!(
+            0,
+            decoded.status.code().unwrap_or(-1),
+            "эталон отказался читать наш patch-кадр {:?}: {}",
+            args,
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        assert_eq!(new, decoded.stdout, "эталон вернул не те байты: {:?}", args);
+    }
+}
+
+/// The two combinations the reference refuses, with its sentences byte for byte - the trailing
+/// space and `error :` belong to the interface.
+#[test]
+fn patch_from_refuses_d_and_multiple_files_verbatim() {
+    let scratch = Scratch::new("patch-errors");
+    patch_fixture(&scratch);
+
+    let conflict = run(
+        &scratch,
+        &[
+            "-q",
+            RUNNABLE_LEVEL,
+            "-D",
+            "old",
+            "--patch-from=old",
+            "new",
+            "-c",
+        ],
+    );
+    assert_eq!(1, code(&conflict));
+    assert_eq!(
+        "error : can't use -D and --patch-from=# at the same time \n",
+        stderr(&conflict)
+    );
+
+    let multiple = run(
+        &scratch,
+        &["-q", RUNNABLE_LEVEL, "--patch-from=old", "old", "new", "-c"],
+    );
+    assert_eq!(1, code(&multiple));
+    assert_eq!(
+        "error : can't use --patch-from=# on multiple files \n",
+        stderr(&multiple)
+    );
+}
+
+/// A patch run over standard input has no file size to derive its window from, so the reference
+/// stops with its numbered error - 42 - before it writes anything.
+#[test]
+fn patch_from_stdin_needs_a_pledged_size() {
+    let scratch = Scratch::new("patch-stdin");
+    let new = patch_fixture(&scratch);
+
+    let refused = run_in(
+        &scratch.path,
+        &["-q", RUNNABLE_LEVEL, "--patch-from=old", "-c"],
+        Some(&new),
+    );
+    assert_eq!(42, code(&refused));
+    assert_eq!(
+        "zstd: error 42 : Using --patch-from with stdin requires --stream-size \n",
+        stderr(&refused)
+    );
+
+    // `--stream-size` gives the window formula its size, and the frame is then the same patch.
+    let pledge = format!("--stream-size={}", new.len());
+    let accepted = run_in(
+        &scratch.path,
+        &["-q", RUNNABLE_LEVEL, "--patch-from=old", &pledge, "-c"],
+        Some(&new),
+    );
+    assert_eq!(0, code(&accepted), "{}", stderr(&accepted));
+    assert!(accepted.stdout.len() <= 200, "{}", accepted.stdout.len());
+}

@@ -210,6 +210,19 @@ impl FseTables {
     }
 }
 
+/// Which of the reference's two history loaders put bytes in front of the source.
+///
+/// The distinction is the API's, not a detail of the frame: `ZSTD_CCtx_loadDictionary` may parse
+/// a formatted dictionary and take entropy tables and an id from it, while `ZSTD_CCtx_refPrefix`
+/// takes the bytes as they are and never names an id in the header. A `bool` would let a caller
+/// ask for one and get the other's header.
+pub(crate) enum History {
+    /// `ZSTD_CCtx_loadDictionary`: a dictionary file's content.
+    Dictionary(alloc::vec::Vec<u8>),
+    /// `ZSTD_CCtx_refPrefix`: a patch file, verbatim.
+    Prefix(alloc::vec::Vec<u8>),
+}
+
 pub(crate) struct CompressState<M: Matcher> {
     pub(crate) matcher: M,
     /// What the matcher was configured with. Held here rather than recomputed in `compress` so a
@@ -244,13 +257,15 @@ pub(crate) struct CompressState<M: Matcher> {
     /// On by default. `--no-compress-literals` turns it off, and with it the optimal parser's
     /// per-byte pricing - see `PriceModel::set_compressed_literals`.
     pub(crate) compressed_literals: bool,
-    /// `-D` on a run that compresses: the dictionary's content, used as the window's prefix.
+    /// The bytes that become history before the first block, and which of the reference's two
+    /// entry points put them there.
     ///
-    /// The reference's `ZSTD_loadDictionaryContent` copies the dictionary into the match state
-    /// before the first block, so the first block can already find matches inside it, and offsets
-    /// it produces point into the dictionary. That is the whole reason a dictionary helps a small
-    /// input - the matches exist before the input starts.
-    pub(crate) dictionary: Option<alloc::vec::Vec<u8>>,
+    /// `ZSTD_loadDictionaryContent` copies either kind into the match state before the first
+    /// block, so the first block can already find matches inside it, and the offsets it produces
+    /// point into the history. That is the whole reason a dictionary or a patch helps a small
+    /// input - the matches exist before the input starts. The two differ in what the frame and the
+    /// tables may say about them, and [`History`] keeps that a type rather than a flag.
+    pub(crate) history: Option<History>,
     /// The id written into the frame header so a decoder can pick the same dictionary. `None` is a
     /// frame that needs none, which is what a raw-content dictionary carries - it has no id.
     pub(crate) dictionary_id: Option<u32>,
@@ -296,7 +311,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
                 codes: alloc::vec::Vec::new(),
                 src_size: None,
                 compressed_literals: true,
-                dictionary: None,
+                history: None,
                 dictionary_id: None,
                 blocks_written: 0,
             },
@@ -563,9 +578,47 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
     ///
     /// `id` is `None` for a raw-content dictionary, which has no id to name - the reference writes
     /// no dictionary field for one either, and the decoder then needs the bytes supplied by hand.
+    /// This is `ZSTD_CCtx_loadDictionary`, not `ZSTD_CCtx_refPrefix`: a *formatted* dictionary is
+    /// allowed to contribute entropy tables as well as content. The CLI resolves the file and
+    /// passes the content here; the table load is the dictionary path's to grow, and until it
+    /// exists a formatted dictionary contributes its content only - the same bytes as before.
     pub fn set_dictionary(&mut self, content: alloc::vec::Vec<u8>, id: Option<u32>) {
-        self.state.dictionary = Some(content);
+        self.state.history = Some(History::Dictionary(content));
         self.state.dictionary_id = id;
+    }
+
+    /// `ZSTD_CCtx_refPrefix`: the bytes are history, verbatim.
+    ///
+    /// `--patch-from` is the CLI's caller. The reference takes the file as it stands - a
+    /// formatted dictionary's header included, because there is no parsing step in `refPrefix` -
+    /// writes no dictionary id into the frame, and does not load any table from it. Splitting
+    /// this from [`Self::set_dictionary`] keeps those three promises in the type instead of in a
+    /// boolean that the next caller would have to remember to set.
+    pub fn set_prefix(&mut self, content: alloc::vec::Vec<u8>) {
+        self.state.history = Some(History::Prefix(content));
+        // `ZSTD_CCtx_refPrefix` clears every dictionary the context had; the id is part of that.
+        self.state.dictionary_id = None;
+    }
+
+    /// The window a patch reader needs, in bytes, from the reference's `windowLog`.
+    ///
+    /// `FIO_adjustParamsForPatchFromMode` computes the window from the *source* size, not from
+    /// the patch: the history is only useful to the extent the source can reach back into it.
+    /// The matcher takes bytes while the parameter row and the frame header take the exponent, so
+    /// both are set here, and `ZSTD_adjustCParams_internal`'s hash/chain shrink is applied through
+    /// [`CompressionParameters::with_window_log`] for the same reason `--long` applies it.
+    ///
+    /// Unlike [`Self::set_long_distance_matching`] this accepts a window below one 128 KiB block:
+    /// `ZSTD_WINDOWLOG_MIN` is 10, and a 50 KB source after `--patch-from` gets a 64 KiB window,
+    /// not the matcher's block size.
+    pub fn set_window_log(&mut self, window_log: u32) {
+        let window_log = window_log.clamp(10, 31);
+        self.state.matcher.set_window_size(1usize << window_log);
+        self.state.parameters = self.state.parameters.with_window_log(window_log);
+        // `with_window_log` keeps a named level's row untouched when it carries no `hashLog`;
+        // the exponent is still the caller's, and the frame header reads the matcher, so the
+        // field has to say the same thing either way.
+        self.state.parameters.window_log = window_log;
     }
 
     /// `ZSTD_c_useRowMatchFinder`: force the row finder on or off, or leave the row's answer.
@@ -619,7 +672,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 codes: alloc::vec::Vec::new(),
                 src_size: None,
                 compressed_literals: true,
-                dictionary: None,
+                history: None,
                 dictionary_id: None,
                 blocks_written: 0,
             },
@@ -700,12 +753,18 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // block, as history. Only its tail matters when it is longer than the window - an offset
         // can never reach past the window, so the bytes the search cannot address are dropped
         // rather than kept and ignored.
-        if let Some(dictionary) = self.state.dictionary.take() {
+        if let Some(history) = self.state.history.take() {
+            // Both variants seed the same way today: this crate does not yet load a formatted
+            // dictionary's entropy tables, so the *content* is all either one contributes. The
+            // match is exhaustive so that adding that load later cannot be forgotten here.
+            let content = match history {
+                History::Dictionary(content) | History::Prefix(content) => content,
+            };
             let window = self.state.matcher.window_size() as usize;
-            let tail = if dictionary.len() > window {
-                dictionary[dictionary.len() - window..].to_vec()
+            let tail = if content.len() > window {
+                content[content.len() - window..].to_vec()
             } else {
-                dictionary
+                content
             };
             self.state.matcher.seed_dictionary(&tail);
         }

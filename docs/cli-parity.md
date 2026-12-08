@@ -7,32 +7,54 @@ patching it would defeat the point.
     scripts/cli-parity.sh                 # our release build, the cached 1.6.0 sources
     scripts/cli-parity.sh -z /path/zstd -r /path/1.6.0
 
-Current: **27 of 55 scripts pass**, 28 fail, `file-stat/*` excluded (9 scripts, see below).
+Current: **46 of 55 scripts pass**, 9 fail, `file-stat/*` excluded (9 scripts, see below).
 
-The control run - the same suite with `/bin/false` installed as `zstd` - passes 12. Comparing the two
-lists of failures, the 27 split three ways:
+Every one of the nine fails on a deliberate refusal or on the one encoder difference already
+documented, not on a crash or a wrong exit code for something this binary claims to do:
+
+| script | why it fails | status |
+|---|---|---|
+| `basic/bench-decompress-multiple.sh` | `-b` is refused: benchmarking is not in this binary | refusal, by design |
+| `compression/adapt.sh` | `--adapt` is refused: the level would change per block | refusal, by design |
+| `compression/golden.sh` | `--target-compressed-block-size` is refused: block sizing is not implemented | refusal, by design |
+| `compression/mt-stream-size.sh` | `-T` is accepted but single-threaded, so the frame is not the reference's multithreaded one | `-T` note, by design |
+| `compression/multi-threaded.sh` | same | `-T` note, by design |
+| `determinism/multithread.sh` | same | `-T` note, by design |
+| `compression/patch-from.sh` | `--patch-from` is not implemented and is rejected as an unknown parameter | not implemented |
+| `compression/verbose-wlog.sh` | `--long` on a pipe is refused, so the `wlog=27` frame is never produced | refusal, see below |
+| `determinism/basic.sh` | sixteen `--long=18` lines on multi-block inputs | encoder, see below |
+
+Two of these were checked line by line rather than inferred from the name. In
+`basic/bench-decompress-multiple.sh` the decode-only line `zstd -qq -t` over the seven frames
+**passes**; only the `-b` lines fail. In `compression/verbose-wlog.sh` both `-vv` in the encoder
+(`--zstd=wlog=23,...`) and `-l` in the decoder (`Window Size: 8388608 B`) already match the
+expected globs; the script dies where `--long` on stdin is refused.
+
+The control run - the same suite with `/bin/false` installed as `zstd` - passes 12 of 55. Comparing the
+two failure lists, re-measured at this tally:
 
 | | count | what it means |
 |---|---|---|
-| fails with `/bin/false`, passes here | 23 | evidence that this binary works |
-| passes both here and with `/bin/false` | 4 | the harness ran; says nothing about this CLI |
-| passes with `/bin/false`, fails here | 8 | also nothing about this CLI - with a binary that does nothing, nothing gets checked |
+| fails with `/bin/false`, passes here | 34 | evidence that this binary works |
+| passes both here and with `/bin/false` | 12 | the harness ran; says nothing about this CLI |
+| passes with `/bin/false`, fails here | 0 | nothing - and a sign the suite is not being gamed |
+| fails both | 9 | the nine listed at the top |
 
-So **23 of 27 are evidence**, up from 13 at the previous count. The control run lists `cltools/*` and
+So **34 of 46 passes are evidence**. The earlier reading of this comparison - 23 of 27, with eight
+scripts passing only under `/bin/false` - no longer holds: those eight now pass here as well, and all
+nine of this binary's failures fail under `/bin/false` too. The control run lists `cltools/*` and
 `zstd-symlinks/*` in aggregate rather than per script, because their `setup` runs `zstd file` and a
 broken binary aborts the whole directory - so those two entries stand for more than two scripts, and
-23 is a count of report lines, not of files.
+34 is a count of report lines, not of files.
 
     scripts/cli-parity.sh -z /bin/false     # 12/55 - these passes mean nothing
-    scripts/cli-parity.sh                   # 27/55 - the difference is the real evidence
+    scripts/cli-parity.sh                   # 46/55 - the difference is the real evidence
 
-The 8 that pass only with `/bin/false` are `compression/gzip-compat.sh` and
-`file-handling/{create,dst-rm,search-only,sigint,source-identity,source-rm,source-size}-parent-race.sh`.
-Seven of those eight drive a race through an `LD_PRELOAD` interposer that hooks `fopen`, while this
-port opens with `open64`, so the hook never fires: with a real binary the scenario does not happen and
-the script's own grep fails, while `/bin/false` produces no output at all and the grep passes on an
-empty file. That is why they are counted as neither evidence nor a defect here - see ZSTD-4.18 for the
-re-check that this port does perform.
+Seven of the eight `file-handling/*-parent-race.sh` scripts drive their race through an `LD_PRELOAD`
+interposer that hooks `fopen`, while this port opens with `open64`, so the hook never fires: what they
+check here is weaker than their names suggest even though they now pass. They are counted as evidence
+because they fail under `/bin/false`, but that weight is the harness's, not theirs. See ZSTD-4.18 for
+the re-check that this port does perform.
 
 The tally moves by a script or two between runs of the *same* binary, because a few scripts depend on
 what the previous one left in the scratch directory. So the number alone is not evidence of progress:

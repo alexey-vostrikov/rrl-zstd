@@ -2658,9 +2658,23 @@ impl MatchGeneratorDriver {
             (1..=MAX_WINDOW_BLOCKS).contains(&blocks),
             "window blocks out of range"
         );
-        let window = blocks * self.slice_size;
-        if self.match_generator.max_window_size != window {
-            self.match_generator = MatchGenerator::new(window);
+        self.set_window_size(blocks * self.slice_size);
+    }
+
+    /// Size the window in bytes rather than in whole slices.
+    ///
+    /// A block count cannot express a window below one slice, and the reference's parameter table
+    /// asks for one whenever the source is narrow (`windowLog` 10 to 16, `--size-hint` is how a
+    /// caller gets there). For every wider window the two agree - the count is
+    /// `ceil(size / SLICE_SIZE)` capped at the row's `windowLog` - so this replaces the count
+    /// rather than sitting beside it.
+    ///
+    /// The mirror and the row/tree buffers are byte-addressed already, so an arbitrary size needs
+    /// no other change. The block size follows the window: see [`Self::block_size`].
+    pub(crate) fn set_window_size(&mut self, bytes: usize) {
+        debug_assert!(bytes > 0, "a window must have room for at least one byte");
+        if self.match_generator.max_window_size != bytes {
+            self.match_generator = MatchGenerator::new(bytes);
         }
     }
 
@@ -2796,7 +2810,13 @@ impl MatchGeneratorDriver {
             Some(BtTree::new(
                 parameters.hash_log.unwrap_or(0),
                 parameters.chain_log.unwrap_or(0),
-                parameters.window_blocks * SLICE_SIZE,
+                // The tree's reach is the window the frame declares, not the block count's worth of
+                // buffer. `window_blocks * SLICE_SIZE` is how much history is *allocated*, and with
+                // a narrow window it is far more than is allowed: at `--size-hint` 16384 the count
+                // is one block, 131 072 bytes, against a 16 384-byte window, so the descent happily
+                // returned offsets the decoder cannot honour and the frame was corrupt. The row
+                // finder and both flat strategies already take `window`.
+                window,
                 parameters.window_log,
             ))
         } else {
@@ -2874,6 +2894,17 @@ impl Matcher for MatchGeneratorDriver {
         self.match_generator.max_window_size as u64
     }
 
+    /// `min(128 KiB, window)`, the reference's `blockSize`.
+    ///
+    /// A decoder sizes its window from the frame header and rejects a block larger than that window
+    /// (`ZSTD_decompressFrame`: `fParams.blockSizeMax = MIN(windowSize, ZSTD_BLOCKSIZE_MAX)`), so a
+    /// narrow window narrows the block as well - the reference computes exactly this in
+    /// `ZSTD_resetCCtx_internal`. Keeping 128 KiB blocks behind a 4 KiB window produced frames its
+    /// own decoder refuses.
+    fn block_size(&self) -> usize {
+        self.slice_size.min(self.match_generator.max_window_size)
+    }
+
     /// The dictionary is history, and `load_dictionary_content` is where that history is appended
     /// without being searched as a block.
     fn seed_dictionary(&mut self, content: &[u8]) {
@@ -2931,30 +2962,43 @@ impl Matcher for MatchGeneratorDriver {
     }
 
     fn start_matching(&mut self, mut handle_sequence: impl for<'a> FnMut(Sequence<'a>)) {
+        // One invariant for every strategy: a sequence's offset cannot exceed the window the frame
+        // header declares. A decoder sizes its window from that byte and refuses a frame whose
+        // offset reaches past it, so an offset here is a corrupt frame rather than a worse match -
+        // and it is exactly what a narrow window exposed when the search still saw 128 KiB of
+        // history (`--size-hint` 16384 and below produced frames this crate could not decode).
+        let window = self.match_generator.max_window_size;
+        let mut checked = move |sequence: Sequence<'_>| {
+            if let Sequence::Triple { offset, .. } = sequence {
+                debug_assert!(
+                    offset <= window,
+                    "sequence offset {} exceeds the {}-byte window",
+                    offset,
+                    window
+                );
+            }
+            handle_sequence(sequence);
+        };
         // `--long`: the reference's `ZSTD_ldm_blockCompress`. Routed before the per-strategy
         // dispatch because the long matches cut the block into segments, and every strategy has to
         // see those boundaries.
         if self.match_generator.ldm_applies() {
-            self.match_generator
-                .start_matching_with_ldm(&mut handle_sequence);
+            self.match_generator.start_matching_with_ldm(&mut checked);
             return;
         }
         if self.match_generator.opt_level > 0 || self.match_generator.bt_opt {
-            self.match_generator
-                .start_matching_opt(&mut handle_sequence);
+            self.match_generator.start_matching_opt(&mut checked);
             return;
         }
         if self.match_generator.fast.is_some() {
-            self.match_generator
-                .start_matching_fast(&mut handle_sequence);
+            self.match_generator.start_matching_fast(&mut checked);
             return;
         }
         if self.match_generator.dfast.is_some() {
-            self.match_generator
-                .start_matching_dfast(&mut handle_sequence);
+            self.match_generator.start_matching_dfast(&mut checked);
             return;
         }
-        while self.match_generator.next_sequence(&mut handle_sequence) {}
+        while self.match_generator.next_sequence(&mut checked) {}
     }
     fn skip_matching(&mut self) {
         self.match_generator.skip_matching();

@@ -330,6 +330,40 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         compressor
     }
 
+    /// Give the matcher the window the parameter row asks for.
+    ///
+    /// The row states a `windowLog`; the matcher takes bytes, and two things about the row must hold
+    /// at once:
+    ///
+    /// - `window_blocks` is how much history was allocated for this source, and it is what every
+    ///   level has always used. `window_log` on a named level is *not* the window - it is the row's
+    ///   value and the chain's `lowLimit` reads it - so the window must not be derived from it;
+    /// - below one block the block count cannot express the window at all. `--size-hint` 4096 asks
+    ///   for `windowLog` 12, and `window_blocks` answers one block, 128 KiB.
+    ///
+    /// So the count stays authoritative where it can express the row - that is, whenever the row
+    /// asks for a block or more - and the row's `windowLog` is used only in the narrow case it was
+    /// written for. Measured: everything at 128 KiB and above keeps its exact bytes.
+    fn set_matcher_window(
+        matcher: &mut MatchGeneratorDriver,
+        parameters: &crate::encoding::parameters::CompressionParameters,
+    ) {
+        let blocks_window = parameters
+            .window_blocks
+            .max(1)
+            .saturating_mul(SLICE_SIZE)
+            .min(MAX_WINDOW_BLOCKS * SLICE_SIZE);
+        let row_window = 1usize
+            .checked_shl(parameters.window_log)
+            .unwrap_or(usize::MAX);
+        let bytes = if row_window < SLICE_SIZE {
+            row_window
+        } else {
+            blocks_window
+        };
+        matcher.set_window_size(bytes);
+    }
+
     /// Build a compressor from explicit parameters rather than from a level.
     ///
     /// The parameters are what `paramgrill` searches over: every field of
@@ -337,10 +371,10 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
     /// strategy that no level in the table produces. `src_size` is the pledge described on
     /// [`Self::with_source_size`] - `None` keeps the unknown-size path.
     ///
-    /// The window is quantised to whole 128 KiB blocks, which is the matcher's granularity: a
-    /// `window_log` below 17 collapses to one block, and the reference's 10-16 have no equivalent
-    /// here. Callers that report the reference's columns should say so rather than pretend the
-    /// value was honoured.
+    /// The window comes from `parameters.window_log`, in bytes, so a caller can name a window below
+    /// one 128 KiB block - which is what `--size-hint` does when it narrows the source. The block
+    /// size follows the window (`min(128 KiB, window)`), because a decoder rejects a block wider than
+    /// the window the header declares.
     pub fn with_parameters(
         parameters: crate::encoding::parameters::CompressionParameters,
         src_size: Option<u64>,
@@ -348,10 +382,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         let mut compressor = Self::new(CompressionLevel::Numeric(
             crate::encoding::NumericLevel::new(9).expect("level 9 is in range"),
         ));
-        compressor
-            .state
-            .matcher
-            .set_window_blocks(parameters.window_blocks);
+        Self::set_matcher_window(&mut compressor.state.matcher, &parameters);
         compressor.state.parameters = parameters;
         compressor.state.src_size = src_size;
         compressor
@@ -374,10 +405,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             Some(src_size),
         );
         let mut compressor = Self::new(compression_level);
-        compressor
-            .state
-            .matcher
-            .set_window_blocks(parameters.window_blocks);
+        Self::set_matcher_window(&mut compressor.state.matcher, &parameters);
         compressor.state.parameters = parameters;
         compressor.state.src_size = Some(src_size);
         compressor
@@ -401,9 +429,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             self.compression_level,
             Some(hint),
         );
-        self.state
-            .matcher
-            .set_window_blocks(parameters.window_blocks);
+        Self::set_matcher_window(&mut self.state.matcher, &parameters);
         self.state.parameters = parameters;
     }
 
@@ -696,11 +722,14 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // then the window descriptor is omitted because the window *is* the content. For a small
         // input that is a shorter header and, more to the point, the same header the reference
         // writes - ours differed on every source smaller than its own window.
-        let single_segment = self.content_size
-            && self
-                .state
-                .src_size
-                .is_some_and(|size| size <= self.state.matcher.window_size());
+        // The window the header promises is the matcher's, rounded up to a power of two: that is the
+        // buffer the search can actually reach, so declaring it is what tells the decoder how much
+        // history it has to keep. For every window of 128 KiB and above this is unchanged; it is
+        // only different where `--size-hint` narrows the window below one block, and there the old
+        // code declared 128 KiB while the search was given 4 KiB.
+        let window_size = self.state.matcher.window_size();
+        let single_segment =
+            self.content_size && self.state.src_size.is_some_and(|size| size <= window_size);
         let header = FrameHeader {
             // The pledged size, when the caller gave one. Leaving it out was wrong twice over: a
             // decoder cannot size its output buffer from the header, and the frame differed from
@@ -718,7 +747,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             window_size: if single_segment {
                 None
             } else {
-                Some(self.state.matcher.window_size())
+                Some(window_size)
             },
         };
         // The frame's own state, reset here so a second frame on one compressor cannot inherit a
@@ -783,12 +812,16 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         let this = &mut *self;
         let frame = &mut this.frame;
         let matcher = &mut this.state.matcher;
+        // `min(128 KiB, window)`: the block cannot be wider than the window the header will declare,
+        // because the decoder rejects that. For every production window this is 128 KiB and nothing
+        // changes; it only narrows where `--size-hint` narrows the window.
+        let block_size = matcher.block_size();
         // Nothing to encode yet: a streamed frame only makes a block when a full one is available,
         // unless the caller said the input has ended. Returning here rather than filling a short
         // buffer is what avoids both a wrong block boundary and a 128 KiB allocation per call.
         if frame.stream_mode
             && !end_input
-            && frame.carried.len() + frame.stream_in.len() < SLICE_SIZE
+            && frame.carried.len() + frame.stream_in.len() < block_size
         {
             return Ok(None);
         }
@@ -800,7 +833,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // reading anything, so the block comes out short and the next one is never split.
         let mut uncompressed_data = match frame.remaining {
             Some(left) => {
-                let room = SLICE_SIZE.saturating_sub(carried_len);
+                let room = block_size.saturating_sub(carried_len);
                 let wanted = carried_len
                     + if left < room as u64 {
                         left as usize
@@ -809,8 +842,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                     };
                 matcher.get_next_space_sized(wanted)
             }
-            None if carried_len == 0 => matcher.get_next_space(),
-            None => matcher.get_next_space_sized(SLICE_SIZE),
+            None => matcher.get_next_space_sized(block_size),
         };
         if carried_len > 0 {
             uncompressed_data[..carried_len].copy_from_slice(&frame.carried);
@@ -857,9 +889,13 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         uncompressed_data.truncate(read_bytes);
 
         // `ZSTD_optimalBlockSize`: only a full block is considered, and only once the frame has
-        // saved something. The first block of every frame therefore stays whole.
+        // saved something. The first block of every frame therefore stays whole. "Full" is 128 KiB
+        // on both counts - `srcSize` and the block cap - and the reference skips the splitter
+        // outright when the block cap is below it: `if (srcSize < 128 KB || blockSizeMax < 128 KB)
+        // return MIN(srcSize, blockSizeMax);`. A narrowed block therefore arrives here shorter than
+        // `block_size`, never equal to it, but the guard says so rather than relying on that.
         if let (Some(level), Some(splitter)) = (frame.split_level, frame.splitter.as_mut()) {
-            if read_bytes == SLICE_SIZE && frame.savings >= 3 {
+            if read_bytes == block_size && block_size == SLICE_SIZE && frame.savings >= 3 {
                 let at = splitter.split_block(&uncompressed_data, level);
                 if at < read_bytes {
                     frame.carried = uncompressed_data.split_off(at);

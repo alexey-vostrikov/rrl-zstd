@@ -1816,10 +1816,13 @@ fn report_multiple(options: &Options, processed: u32, totals: Counts) {
     if processed == 0 || options.file_count <= 1 {
         return;
     }
-    // The run-level summary answers to the display level alone. Borrowing a file's name here was
-    // wrong: the "is the output standard output" adjustment is about the data stream, and a run of
-    // several files has no single one to ask about.
-    let level = options.display_level();
+    // The run-level summary answers to the display level alone, but that level is lowered once for
+    // the whole run when the output is standard output (`zstdcli.c:1596`: `hasStdout &&
+    // g_displayLevel==2 -> 1`). Using the per-file level here was wrong in the other direction: it
+    // asked about one file's destination and silenced the summary whenever *that* file happened to
+    // go to stdout. `pass-through.sh` caught it - `zstd -dcf a b` printed `2 files decompressed`
+    // where the reference prints nothing.
+    let level = run_level(options);
     if !summary_enabled(options, level) {
         return;
     }
@@ -1874,6 +1877,21 @@ fn writes_to_stdout(options: &Options, input: &Path) -> bool {
 fn effective_level(options: &Options, input: &Path) -> i16 {
     let level = options.display_level();
     if writes_to_stdout(options, input) && level == 2 {
+        1
+    } else {
+        level
+    }
+}
+
+/// The display level of the run as a whole: `zstdcli.c:1596` lowers level 2 to 1 once, when the
+/// `-o`/`-c` target is standard output.
+///
+/// This differs from `effective_level` in what it asks about: that one asks where *this file's*
+/// bytes go - a bare `zstd -d x.zst` writes to a file while standard input writes to the console -
+/// and this one asks what the command line named, which is what the reference's `hasStdout` means.
+fn run_level(options: &Options) -> i16 {
+    let level = options.display_level();
+    if options.to_stdout && level == 2 {
         1
     } else {
         level

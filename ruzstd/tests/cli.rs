@@ -1166,6 +1166,28 @@ fn training_writes_a_dictionary_the_reference_accepts() {
         restored.stdout,
         "эталон обязан вернуть исходные байты"
     );
+
+    // And this decoder, on the same frame with the same dictionary: the acceptance for the
+    // dictionary feature is that a dictionary-compressed frame is readable here, not only there.
+    // The dictionary is raw content, which is the shape this build's `--train` writes, so this also
+    // pins that a dictionary built here is readable here.
+    let ours = run(&scratch, &["-dcq", "-D", "trained.dict", "rec0.zst"]);
+    assert_eq!(0, code(&ours), "наш декодер: {}", stderr(&ours));
+    assert_eq!(
+        fs::read(scratch.file("rec0")).unwrap(),
+        ours.stdout,
+        "наш декодер обязан вернуть исходные байты"
+    );
+
+    // Without the dictionary the frame cannot be decoded, and the run has to say so rather than
+    // produce a short file: a frame whose header names a dictionary id is not decodable alone.
+    let without = run(&scratch, &["-dcq", "rec0.zst"]);
+    assert_ne!(0, code(&without), "без словаря кадр обязан не читаться");
+    assert!(
+        stderr(&without).contains("dictionary"),
+        "отказ обязан назвать причину: {}",
+        stderr(&without)
+    );
 }
 
 /// `-l` walks the whole chain of frames, skipping skippable ones by their declared length.

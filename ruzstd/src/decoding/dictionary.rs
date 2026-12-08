@@ -40,6 +40,23 @@ pub struct Dictionary {
 pub const MAGIC_NUM: [u8; 4] = [0x37, 0xA4, 0x30, 0xEC];
 
 impl Dictionary {
+    /// A raw-content dictionary: the bytes as the window's prefix, no entropy tables, id zero.
+    ///
+    /// The format's other shape. `ZSTD_DCtx_loadDictionary` treats a file without the magic this
+    /// way, and it is what a builder that is not the reference's produces - this crate's own
+    /// `--train` among them. Constructing it needs the scratch types, which are crate-private, so
+    /// the constructor lives here rather than at the call site.
+    pub fn from_raw_content(content: alloc::vec::Vec<u8>) -> Dictionary {
+        Dictionary {
+            id: 0,
+            fse: FSEScratch::new(),
+            huf: HuffmanScratch::new(),
+            dict_content: content,
+            // `ZSTD_createDDict` keeps the format's default history for a content-only dictionary,
+            // so a frame's first sequence prices its repeats against these three.
+            offset_hist: [1, 4, 8],
+        }
+    }
     /// Parses the dictionary from `raw` and set the tables
     /// it returns the dict_id for checking with the frame's `dict_id``
     pub fn decode_dict(raw: &[u8]) -> Result<Dictionary, DictionaryDecodeError> {

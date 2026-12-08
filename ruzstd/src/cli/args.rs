@@ -457,6 +457,13 @@ pub struct Options {
     /// pass-through is on when writing to standard output with `-f`, which is what makes
     /// `zstdcat file-without-a-frame` print the file unchanged.
     pub pass_through: Option<bool>,
+    /// `-D FILE`: the dictionary to decompress with. `None` is no dictionary, which the reference
+    /// spells as an absent `dictFileName`.
+    ///
+    /// Kept as a path rather than a loaded `Dictionary` because parsing must not touch the file: a
+    /// run that ends in a usage error should not have opened anything, and the reference reads the
+    /// dictionary in `FIO_loadDecompressDictionary` after the arguments are settled.
+    pub dictionary: Option<PathBuf>,
     /// `-q` count.
     pub quiet: u8,
     /// `--[no-]progress`.
@@ -519,6 +526,7 @@ impl Default for Options {
             progress: ProgressSetting::Auto,
             fake_stderr_is_console: false,
             file_count: 0,
+            dictionary: None,
             output_dir: None,
             exclude_compressed: false,
             memory_limit: None,
@@ -541,6 +549,19 @@ impl Options {
             .copied()
             .filter(|(_, effect, _)| *effect != Effect::None)
             .collect();
+        // `-D FILE` on a run that compresses: the decoder reads dictionaries, the encoder here does
+        // not, so accepting the key on `-d` and refusing it on compression keeps the promise exact -
+        // the key is honoured where it changes the answer, and named where it would silently not.
+        //
+        // Same shape as `-B`: the key cannot be judged while it is read, because the mode may be set
+        // by a later argument (`-D d -d`, `-d -D d`) or by the name the binary was invoked under.
+        if self.dictionary.is_some() && self.mode == Mode::Compress {
+            refusals.push((
+            "-D",
+            Effect::Frame,
+            "the encoder cannot attach a dictionary, so a dictionary-compressed frame would differ",
+        ));
+        }
         // `-B#` is `--bench`'s chunk size everywhere except a training run, where it is `--split`.
         // The two places cannot be told apart while reading the key, so the answer is decided here,
         // once the whole command line is known.
@@ -1060,10 +1081,7 @@ fn apply_short(
             'H' => options.mode = Mode::FullHelp,
             'V' => options.mode = Mode::Version,
             'o' => options.output = Some(PathBuf::from(take_value(rest)?)),
-            'D' => {
-                take_value(rest)?;
-                record(options, "-D");
-            }
+            'D' => options.dictionary = Some(PathBuf::from(take_value(rest)?)),
             'T' => {
                 let threads = take_value(rest)?;
                 read_number("-T", &threads)?;

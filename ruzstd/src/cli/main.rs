@@ -886,6 +886,30 @@ fn train(options: &Options, names: &[PathBuf]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Read the file `-D` named and turn it into a decoder dictionary.
+///
+/// A file with the dictionary magic (`0xEC30A437`) carries entropy tables and a content prefix, and
+/// `Dictionary::decode_dict` reads both. A file without it is *raw content* - which is exactly what
+/// this crate's own `--train` writes - and the reference handles it by treating the bytes as the
+/// window's prefix with fresh tables. Both shapes appear in the suite: `dictionaries/golden.sh`
+/// feeds a trained dictionary, and a dictionary built by our `--train` is raw.
+fn load_dictionary(path: &Path) -> Result<ruzstd::decoding::Dictionary, String> {
+    use ruzstd::decoding::Dictionary;
+
+    let raw = std::fs::read(path)
+        .map_err(|error| format!("{}: {} ", path.display(), strerror(&error)))?;
+    // `MAGIC_NUM` is `0xEC30A437` little-endian, i.e. these four bytes in file order.
+    if raw.len() >= 4 && raw[..4] == [0x37, 0xA4, 0x30, 0xEC] {
+        // Formatted: the magic promises entropy tables and a content prefix, so a failure here is a
+        // broken file rather than a raw dictionary, and saying so beats decoding nothing.
+        return Dictionary::decode_dict(&raw)
+            .map_err(|error| format!("{}: {}", path.display(), error));
+    }
+    // Raw content - the shape this crate's own `--train` writes, so a dictionary built here is
+    // readable here.
+    Ok(Dictionary::from_raw_content(raw))
+}
+
 /// One input file, or standard input.
 fn run_one(
     options: &Options,
@@ -1359,6 +1383,14 @@ fn decompress(
     };
 
     let mut decoder = FrameDecoder::new();
+    // `-D`: `FIO_loadDecompressDictionary` + `ZSTD_DCtx_loadDictionary`. Loaded before the first
+    // frame is initialised, because `FrameDecoder::reset` looks the dictionary up by the id the
+    // frame header names - attaching it later would mean the first frame decoded without it.
+    if let Some(path) = &options.dictionary {
+        decoder
+            .add_dict(load_dictionary(path)?)
+            .map_err(|error| format!("{} : Decoding error : {error} ", path.display()))?;
+    }
     // `FIO_setMemLimit` -> `ZSTD_DCtx_setMaxWindowSize`: the ceiling is on the frame's window, and
     // the reference reports it as `Window size larger than maximum : <requested> > <max>`.
     if let Some(limit) = options.memory_limit {

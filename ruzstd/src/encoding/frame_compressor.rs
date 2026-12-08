@@ -244,6 +244,16 @@ pub(crate) struct CompressState<M: Matcher> {
     /// On by default. `--no-compress-literals` turns it off, and with it the optimal parser's
     /// per-byte pricing - see `PriceModel::set_compressed_literals`.
     pub(crate) compressed_literals: bool,
+    /// `-D` on a run that compresses: the dictionary's content, used as the window's prefix.
+    ///
+    /// The reference's `ZSTD_loadDictionaryContent` copies the dictionary into the match state
+    /// before the first block, so the first block can already find matches inside it, and offsets
+    /// it produces point into the dictionary. That is the whole reason a dictionary helps a small
+    /// input - the matches exist before the input starts.
+    pub(crate) dictionary: Option<alloc::vec::Vec<u8>>,
+    /// The id written into the frame header so a decoder can pick the same dictionary. `None` is a
+    /// frame that needs none, which is what a raw-content dictionary carries - it has no id.
+    pub(crate) dictionary_id: Option<u32>,
 }
 
 impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
@@ -272,6 +282,8 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
                 codes: alloc::vec::Vec::new(),
                 src_size: None,
                 compressed_literals: true,
+                dictionary: None,
+                dictionary_id: None,
             },
             #[cfg(feature = "hash")]
             hasher: XxHash64::with_seed(0),
@@ -481,6 +493,15 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         self.state.matcher.set_ldm(None);
     }
 
+    /// `-D` on a run that compresses: the dictionary's content and the id to write into the header.
+    ///
+    /// `id` is `None` for a raw-content dictionary, which has no id to name - the reference writes
+    /// no dictionary field for one either, and the decoder then needs the bytes supplied by hand.
+    pub fn set_dictionary(&mut self, content: alloc::vec::Vec<u8>, id: Option<u32>) {
+        self.state.dictionary = Some(content);
+        self.state.dictionary_id = id;
+    }
+
     /// `ZSTD_c_useRowMatchFinder`: force the row finder on or off, or leave the row's answer.
     ///
     /// Takes effect on the next [`Self::compress`]: `try_compress` rebuilds the search structures
@@ -532,6 +553,8 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 codes: alloc::vec::Vec::new(),
                 src_size: None,
                 compressed_literals: true,
+                dictionary: None,
+                dictionary_id: None,
             },
             compression_level,
             #[cfg(feature = "hash")]
@@ -606,6 +629,19 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         self.state
             .matcher
             .reset_with_parameters(&self.state.parameters, self.compression_level);
+        // `ZSTD_loadDictionaryContent`: the dictionary goes into the match state before the first
+        // block, as history. Only its tail matters when it is longer than the window - an offset
+        // can never reach past the window, so the bytes the search cannot address are dropped
+        // rather than kept and ignored.
+        if let Some(dictionary) = self.state.dictionary.take() {
+            let window = self.state.matcher.window_size() as usize;
+            let tail = if dictionary.len() > window {
+                dictionary[dictionary.len() - window..].to_vec()
+            } else {
+                dictionary
+            };
+            self.state.matcher.seed_dictionary(&tail);
+        }
         self.state.last_huff_table = None;
         self.state.rep_offsets = super::offset_history::INITIAL_REP_OFFSETS;
         // Repeat-table mode refers to a table from an earlier block of the same
@@ -637,7 +673,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             },
             single_segment,
             content_checksum: self.content_checksum,
-            dictionary_id: None,
+            dictionary_id: self.state.dictionary_id.map(u64::from),
             window_size: if single_segment {
                 None
             } else {

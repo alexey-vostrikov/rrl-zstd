@@ -886,14 +886,20 @@ fn train(options: &Options, names: &[PathBuf]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Read the file `-D` named and turn it into a decoder dictionary.
+/// A dictionary read from disk, in the two pieces a caller needs: the content that becomes the
+/// window's prefix, and the id a frame header may name.
+struct LoadedDictionary {
+    content: Vec<u8>,
+    id: Option<u32>,
+}
+
+/// Read the file `-D` named.
 ///
-/// A file with the dictionary magic (`0xEC30A437`) carries entropy tables and a content prefix, and
-/// `Dictionary::decode_dict` reads both. A file without it is *raw content* - which is exactly what
-/// this crate's own `--train` writes - and the reference handles it by treating the bytes as the
-/// window's prefix with fresh tables. Both shapes appear in the suite: `dictionaries/golden.sh`
-/// feeds a trained dictionary, and a dictionary built by our `--train` is raw.
-fn load_dictionary(path: &Path) -> Result<ruzstd::decoding::Dictionary, String> {
+/// A file with the dictionary magic (`0xEC30A437`) carries entropy tables and a content prefix; its
+/// id is the one a frame names, which is what makes `dictionaries/dictionary-mismatch.sh` possible -
+/// the wrong dictionary is caught by the id before a byte is decoded. A file without the magic is
+/// *raw content*, which is exactly what this crate's own `--train` writes, and it has no id at all.
+fn load_dictionary(path: &Path) -> Result<LoadedDictionary, String> {
     use ruzstd::decoding::Dictionary;
 
     let raw = std::fs::read(path)
@@ -902,11 +908,32 @@ fn load_dictionary(path: &Path) -> Result<ruzstd::decoding::Dictionary, String> 
     if raw.len() >= 4 && raw[..4] == [0x37, 0xA4, 0x30, 0xEC] {
         // Formatted: the magic promises entropy tables and a content prefix, so a failure here is a
         // broken file rather than a raw dictionary, and saying so beats decoding nothing.
+        let dictionary = Dictionary::decode_dict(&raw)
+            .map_err(|error| format!("{}: {}", path.display(), error))?;
+        return Ok(LoadedDictionary {
+            id: Some(dictionary.id),
+            content: dictionary.dict_content,
+        });
+    }
+    Ok(LoadedDictionary {
+        content: raw,
+        id: None,
+    })
+}
+
+/// The decoder's view of the same file: a `Dictionary` with whatever tables it carries.
+///
+/// A formatted dictionary keeps its entropy tables, which the decoder uses for the first block when
+/// the frame was written against it; a raw one has none and the frame has to carry its own.
+fn load_dictionary_for_decoder(path: &Path) -> Result<ruzstd::decoding::Dictionary, String> {
+    use ruzstd::decoding::Dictionary;
+
+    let raw = std::fs::read(path)
+        .map_err(|error| format!("{}: {} ", path.display(), strerror(&error)))?;
+    if raw.len() >= 4 && raw[..4] == [0x37, 0xA4, 0x30, 0xEC] {
         return Dictionary::decode_dict(&raw)
             .map_err(|error| format!("{}: {}", path.display(), error));
     }
-    // Raw content - the shape this crate's own `--train` writes, so a dictionary built here is
-    // readable here.
     Ok(Dictionary::from_raw_content(raw))
 }
 
@@ -1170,6 +1197,12 @@ fn compress(
     // calls `ZSTD_ps_auto`, and an explicit setting overrides it for the strategies that have a
     // choice - see `CompressionParameters::with_row_match_finder`.
     compressor.set_row_match_finder(options.row_match_finder);
+    // `-D` on compression: the dictionary's content becomes the window's prefix, so the first block
+    // already finds matches inside it, and its id goes into the header when it has one.
+    if let Some(path) = &options.dictionary {
+        let dictionary = load_dictionary(path)?;
+        compressor.set_dictionary(dictionary.content, dictionary.id);
+    }
     let read_count = Rc::new(Cell::new(0u64));
     let written_count = Rc::new(Cell::new(0u64));
     compressor.set_source(Counting::new(reader, Rc::clone(&read_count)));
@@ -1388,7 +1421,7 @@ fn decompress(
     // frame header names - attaching it later would mean the first frame decoded without it.
     if let Some(path) = &options.dictionary {
         decoder
-            .add_dict(load_dictionary(path)?)
+            .add_dict(load_dictionary_for_decoder(path)?)
             .map_err(|error| format!("{} : Decoding error : {error} ", path.display()))?;
     }
     // `FIO_setMemLimit` -> `ZSTD_DCtx_setMaxWindowSize`: the ceiling is on the frame's window, and

@@ -1140,7 +1140,11 @@ const EXPECTED_HUFF0: &[(&str, &str)] = &[
     ("all-high", "NotEnoughBytesInSource { got: 2, need: 4 }"),
     ("leftover-3", "Ok(3)"),
     ("leftover-5", "Ok(4)"),
-    ("deep-weights", "WeightBiggerThanMaxNumBits { got: 12 }"),
+    // A weight of twelve used to be refused here (`WeightBiggerThanMaxNumBits { got: 12 }`), which
+    // was wrong: `HUF_TABLELOG_MAX` is 12 and the reference stores such a table - the golden
+    // `http-dict-missing-symbols` dictionary carries one. The table is still corrupt, so it now
+    // fails on the next check instead of on the weight.
+    ("deep-weights", "LeftoverIsNotAPowerOf2 { got: 6144 }"),
 ];
 
 #[test]

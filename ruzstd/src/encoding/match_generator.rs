@@ -2868,6 +2868,12 @@ impl Matcher for MatchGeneratorDriver {
         self.match_generator.max_window_size as u64
     }
 
+    /// The dictionary is history, and `load_dictionary_content` is where that history is appended
+    /// without being searched as a block.
+    fn seed_dictionary(&mut self, content: &[u8]) {
+        self.load_dictionary_content(content);
+    }
+
     fn get_next_space(&mut self) -> Vec<u8> {
         self.take_pooled(self.slice_size)
     }
@@ -2956,6 +2962,30 @@ impl MatchGeneratorDriver {
     /// in, through [`crate::encoding::ldm::LdmParams::adjust`].
     pub(crate) fn set_ldm(&mut self, params: Option<crate::encoding::ldm::LdmParams>) {
         self.match_generator.ldm = params.map(crate::encoding::ldm::LdmState::new);
+    }
+
+    /// `ZSTD_loadDictionaryContent`: put the dictionary into the match state as history.
+    ///
+    /// Deliberately not `add_data`: that path ends by treating what it appended as the *current*
+    /// block, with `suffix_idx` and `last_idx_in_sequence` reset to zero, and the first real block
+    /// would then be searched from the wrong cursor. This appends the bytes and leaves the cursors
+    /// past them, which is where a block boundary after history belongs.
+    pub(crate) fn load_dictionary_content(&mut self, content: &[u8]) {
+        if content.is_empty() {
+            return;
+        }
+        let mut space = self.get_next_space_sized(content.len());
+        space.clear();
+        space.extend_from_slice(content);
+        let len = space.len();
+        self.commit_space(space);
+        // After history, not before it: the search for the first block starts here, and every
+        // offset it produces is measured back from this point - which is what makes a match into
+        // the dictionary possible at all.
+        let generator = &mut self.match_generator;
+        generator.suffix_idx = len;
+        generator.last_idx_in_sequence = len;
+        generator.insert_idx = len;
     }
 }
 

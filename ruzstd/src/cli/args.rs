@@ -156,12 +156,7 @@ pub const SUPPORT: &[Support] = &[
     // runs: 1..=22, with 20..=22 needing `--ultra` exactly as in the reference.
     ok("-#"),
     ok("-d"),
-    no(
-        "-D",
-        Effect::Frame,
-        "no dictionary path: the encoder cannot attach one, so a dictionary-compressed frame \
-         would differ",
-    ),
+    ok("-D"),
     ok("-o"),
     ok("-f"),
     ok("--rm"),
@@ -549,19 +544,8 @@ impl Options {
             .copied()
             .filter(|(_, effect, _)| *effect != Effect::None)
             .collect();
-        // `-D FILE` on a run that compresses: the decoder reads dictionaries, the encoder here does
-        // not, so accepting the key on `-d` and refusing it on compression keeps the promise exact -
-        // the key is honoured where it changes the answer, and named where it would silently not.
-        //
-        // Same shape as `-B`: the key cannot be judged while it is read, because the mode may be set
-        // by a later argument (`-D d -d`, `-d -D d`) or by the name the binary was invoked under.
-        if self.dictionary.is_some() && self.mode == Mode::Compress {
-            refusals.push((
-            "-D",
-            Effect::Frame,
-            "the encoder cannot attach a dictionary, so a dictionary-compressed frame would differ",
-        ));
-        }
+        // `-D FILE` is honoured on both directions now: the decoder reads dictionaries with `add_dict`,
+        // and the encoder seeds its window with the content and names the id in the header.
         // `-B#` is `--bench`'s chunk size everywhere except a training run, where it is `--split`.
         // The two places cannot be told apart while reading the key, so the answer is decided here,
         // once the whole command line is known.
@@ -1375,7 +1359,6 @@ mod tests {
             (vec!["--adapt", "f"], "--adapt"),
             (vec!["-B1024", "f"], "-B"),
             (vec!["--rsyncable", "f"], "--rsyncable"),
-            (vec!["-D", "dict", "f"], "-D"),
         ];
         // `--format=gzip` and `--format=lz4` are only refusable when their feature is compiled out;
         // with it, the format is written and the test below pins the value that is still refused.

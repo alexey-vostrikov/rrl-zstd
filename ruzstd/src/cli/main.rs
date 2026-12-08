@@ -131,6 +131,11 @@ fn main() -> ExitCode {
     if options.display_level() >= 3 {
         eprint!("{VERSION}");
     }
+    // `DISPLAYLEVEL(3, "Note: src files are not removed when output is stdout \n")`: printed after
+    // the banner, as the reference prints it while it settles the run's settings.
+    if options.stdout_rm_note && options.display_level() >= 3 {
+        eprintln!("Note: src files are not removed when output is stdout ");
+    }
 
     // Accepted keys with no effect on the output. Printed unless -q, because a user who asked for
     // eight threads deserves to hear that one was used.
@@ -1180,7 +1185,28 @@ fn dup_fd(fd: i32) -> i32 {
     copy
 }
 
-/// Create the destination, through the pinned directory when there is one.
+/// Close a destination the side formats wrote in one go, and finish the source the way the main
+/// path does.
+///
+/// The gzip, lz4 and xz/lzma branches each write one buffer and return, which used to skip both the
+/// flush and `finish_source` - so `gzip file` with the source-removal preset left `file` behind and
+/// `--rm` did nothing at all in those modes. Measured with a `gzip` symlink: the source survived
+/// every run.
+fn finish_side_format<W: Write>(
+    mut out: W,
+    options: &Options,
+    input: &Path,
+    pinned: Option<&PinnedDir>,
+    read: u64,
+    written: u64,
+) -> Result<Counts, String> {
+    out.flush()
+        .map_err(|error| format!("cannot flush: {error}"))?;
+    drop(out);
+    finish_source(options, input, pinned);
+    Ok(Counts { read, written })
+}
+
 fn create_output(
     options: &Options,
     pinned: Option<&PinnedDir>,
@@ -1750,15 +1776,22 @@ fn compress(
     #[cfg(feature = "zlib")]
     if options.format == OutputFormat::Gzip {
         // `FIO_compressGzFrame` clamps only the top: anything above `Z_BEST_COMPRESSION` becomes
-        // 9. The bottom is not clamped, and `deflateInit2` rejects both negative levels and (in
-        // this crate) level 0's stored-copy path, so both are named rather than approximated.
-        if numeric < 1 {
-            return Err(format!(
-                "--format=gzip refused: level {numeric} has no zlib equivalent here: deflate \\
-                 levels run 1 to 9, and level 0 - a stored copy - is not implemented"
-            ));
+        // 9. A negative level reaches `deflateInit2` unchanged, and zlib reads `-1` as
+        // `Z_DEFAULT_COMPRESSION`, i.e. what `-6` means - measured against the reference, where
+        // `gzip --fast` and `gzip -6` produce the same 60 968-byte member for 200 KB of `datagen`.
+        // Level 0 asks for a stored copy, which this crate's deflater does not implement, so that
+        // one is named rather than approximated.
+        if numeric == 0 {
+            return Err(
+                "--format=gzip refused: level 0 is a stored copy, which this deflater does not \
+                 implement; levels 1 to 9 compress and -1, like zlib, means the default (6)"
+                    .to_string(),
+            );
         }
-        let level = numeric.min(9) as u8;
+        let level = match numeric {
+            negative if negative < 0 => 6,
+            positive => positive.min(9) as u8,
+        };
         let mut raw = Vec::new();
         let mut reader = reader;
         reader
@@ -1771,10 +1804,14 @@ fn compress(
         let mut out = sink_for(options, sink.as_deref(), pinned, origin, shared.clone())?;
         out.write_all(&frame)
             .map_err(|error| format!("cannot write the output: {error}"))?;
-        return Ok(Counts {
-            read: raw.len() as u64,
-            written: frame.len() as u64,
-        });
+        return finish_side_format(
+            out,
+            options,
+            input,
+            pinned,
+            raw.len() as u64,
+            frame.len() as u64,
+        );
     }
     #[cfg(feature = "lz4")]
     if options.format == OutputFormat::Lz4 {
@@ -1795,10 +1832,14 @@ fn compress(
         let mut out = sink_for(options, sink.as_deref(), pinned, origin, shared.clone())?;
         out.write_all(&frame)
             .map_err(|error| format!("cannot write the output: {error}"))?;
-        return Ok(Counts {
-            read: raw.len() as u64,
-            written: frame.len() as u64,
-        });
+        return finish_side_format(
+            out,
+            options,
+            input,
+            pinned,
+            raw.len() as u64,
+            frame.len() as u64,
+        );
     }
     #[cfg(feature = "lzma")]
     if matches!(options.format, OutputFormat::Xz | OutputFormat::Lzma) {
@@ -1816,10 +1857,14 @@ fn compress(
         let mut out = sink_for(options, sink.as_deref(), pinned, origin, shared.clone())?;
         out.write_all(&frame)
             .map_err(|error| format!("cannot write the output: {error}"))?;
-        return Ok(Counts {
-            read: raw.len() as u64,
-            written: frame.len() as u64,
-        });
+        return finish_side_format(
+            out,
+            options,
+            input,
+            pinned,
+            raw.len() as u64,
+            frame.len() as u64,
+        );
     }
     // `--long` and the strategy: checked here, before the output file exists.
     //

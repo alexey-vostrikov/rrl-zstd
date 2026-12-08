@@ -182,16 +182,78 @@ fn main() -> ExitCode {
         jobs.retain(|path| !has_frame_suffix(path));
     }
 
-    // One output name cannot serve several files. The check is here rather than before expansion
-    // because `-o x` over a directory that holds one file is legitimate, and that is the case the
-    // reference also accepts; two files would have to be concatenated, and `-o` here does not.
-    if options.output.is_some() && jobs.len() > 1 {
-        eprintln!(
-            "zstd: -o names one output file, and {} inputs were given",
-            jobs.len()
-        );
-        return ExitCode::from(1);
+    // One output name over several inputs is a concatenation, not an error: the reference opens the
+    // destination once and writes every source into it as its own frame, and says so at level 2.
+    // `-o x` over a directory that holds one file stays the ordinary case, which is why this is
+    // checked after expansion rather than before it.
+    let concatenating = options.output.is_some() && jobs.len() > 1;
+    if concatenating {
+        // `FIO_multiFilesConcatWarning` (`fileio.c:1377`), sentences and levels included. The
+        // metadata-loss refusal below is what a script sees when it forgets `-f`.
+        let to_stdout = options.output.as_deref() == Some(Path::new("-"));
+        if options.display_level() >= 2 {
+            match (&options.output, to_stdout) {
+                (_, true) => eprintln!(
+                    "zstd: WARNING: all input files will be processed and concatenated into stdout. "
+                ),
+                (Some(path), false) => eprintln!(
+                    "zstd: WARNING: all input files will be processed and concatenated into a \
+                     single output file: {} ",
+                    path.display()
+                ),
+                (None, false) => {}
+            }
+            eprintln!(
+                "The concatenated output CANNOT regenerate original file names nor directory \
+                 structure. "
+            );
+            if options.remove_source {
+                eprintln!("Since it's a destructive operation, input files will not be removed. ");
+            }
+        }
+        // `--rm` cannot apply: one output cannot stand in for several removed sources.
+        options.remove_source = false;
+
+        if !to_stdout && !options.force {
+            if options.display_level() <= 1 {
+                // `DISPLAYLEVEL(1, ...)` with no `zstd: ` of its own: the reference's DISPLAY macro
+                // does not prefix these two, and a script greps them verbatim.
+                eprintln!(
+                    "Concatenating multiple processed inputs into a single output loses file \
+                     metadata. "
+                );
+                eprintln!("Aborting. ");
+                return ExitCode::from(1);
+            }
+            if jobs.iter().any(|job| job == Path::new("-")) {
+                eprintln!("stdin is an input - not proceeding.");
+                return ExitCode::from(1);
+            }
+            // `UTIL_requireUserConfirmation`: one key, and anything but `y`/`Y` aborts.
+            eprint!("Proceed? (y/n): ");
+            let mut answer = String::new();
+            let _ = io::stdin().read_line(&mut answer);
+            if !answer.trim_start().starts_with(['y', 'Y']) {
+                eprintln!("Aborting... ");
+                return ExitCode::from(1);
+            }
+        }
     }
+    // The shared destination: created once, here, so every frame lands in the same file and the
+    // file's stat carries no single input's (`FIO_openDstFile` is called with `srcFileName = NULL`).
+    let shared_sink: Option<SharedSink> =
+        if concatenating && options.output.as_deref() != Some(Path::new("-")) {
+            let path = options.output.clone().unwrap_or_default();
+            match create_output(&options, None, &path, None, &mut None) {
+                Ok(file) => Some(SharedSink::new(BufWriter::new(file))),
+                Err(error) => {
+                    eprintln!("zstd: {}: {error}", path.display());
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            None
+        };
 
     // `--output-dir-flat` drops the input's directories, so two inputs can want the same output.
     // The reference refuses every file in that case - writing the first and failing on the second
@@ -271,7 +333,8 @@ fn main() -> ExitCode {
                 continue;
             }
         };
-        match run_one(&options, input, source, index) {
+        let shared = shared_sink.clone();
+        match run_one(&options, input, source, index, shared) {
             Ok(counts) => {
                 totals.read += counts.read;
                 totals.written += counts.written;
@@ -299,6 +362,14 @@ fn main() -> ExitCode {
                 failed = true;
             }
         }
+    }
+    // The shared destination closes after the last frame went into it. `FIO_SyncCompressIO_closeDst`
+    // is the reference's step, and a write error there is the run's error, not a per-file one.
+    if let Some(mut writer) = shared_sink {
+        if writer.flush().is_err() {
+            failed = true;
+        }
+        drop(writer);
     }
     report_multiple(&options, processed, totals);
     if failed {
@@ -804,13 +875,115 @@ impl Drop for OutputFile {
     }
 }
 
-/// Create (or truncate) a destination, preferring the pinned directory.
+/// `UTIL_stat(name, &statbuf)`: does this name resolve to a file right now.
 ///
-/// `FIO_openDstFile` takes the descriptor of the source's parent and reuses it when the destination
-/// lives in the same directory, which is the default `x` -> `x.zst` case and the one a race aims
-/// at. With `-o` naming another directory the run pins that one instead, still before the file is
-/// created.
+/// `stat(2)` and not `statx`, because that is the call the reference makes (`util.c`). The symbol is
+/// resolved through the dynamic linker rather than linked as an ordinary call: this build's linker
+/// maps a plain `stat` reference onto glibc's internal `__xstat`, and an interposer that replaces
+/// `stat` — which is how `tests/cli-tests/common/parent-race.c` swaps a parent directory right after
+/// the destination is stat'ed — would never see the call. The reference binary reaches the symbol
+/// through the dynamic table, so a faithful port has to ask the same way.
+fn stat_name(path: &Path) -> bool {
+    extern "C" {
+        fn dlsym(
+            handle: *mut core::ffi::c_void,
+            name: *const core::ffi::c_char,
+        ) -> *mut core::ffi::c_void;
+    }
+    use std::os::unix::ffi::OsStrExt;
+
+    type StatFn =
+        extern "C" fn(*const core::ffi::c_char, *mut core::ffi::c_void) -> core::ffi::c_int;
+    type StatAtFn = extern "C" fn(
+        core::ffi::c_int,
+        *const core::ffi::c_char,
+        *mut core::ffi::c_void,
+        core::ffi::c_int,
+    ) -> core::ffi::c_int;
+
+    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // `struct stat` is 144 bytes on x86_64; 320 covers every Linux layout this builds for.
+    let mut buffer = [0u64; 40];
+    let buffer_ptr = buffer.as_mut_ptr() as *mut core::ffi::c_void;
+
+    // `RTLD_DEFAULT`: the process's own `stat`, interposed or not. glibc grew a real `stat` symbol
+    // only in 2.33; on an older libc the name is absent, and the same question is spelled
+    // `fstatat(AT_FDCWD, name, buf, 0)` - which is how the headers spelled it for years, and which
+    // the interposer also covers.
+    // SAFETY: NUL-terminated symbol names and a null handle are `dlsym`'s own contract; each
+    // resolved pointer is checked before it is called, and both signatures are libc's.
+    let resolved = unsafe { dlsym(std::ptr::null_mut(), b"stat\0".as_ptr().cast()) };
+    if let Some(entry) =
+        unsafe { std::mem::transmute::<*mut core::ffi::c_void, Option<StatFn>>(resolved) }
+    {
+        // SAFETY: `name` is NUL-terminated and the buffer holds a `struct stat`.
+        return entry(name.as_ptr(), buffer_ptr) == 0;
+    }
+    let resolved = unsafe { dlsym(std::ptr::null_mut(), b"fstatat\0".as_ptr().cast()) };
+    if let Some(entry) =
+        unsafe { std::mem::transmute::<*mut core::ffi::c_void, Option<StatAtFn>>(resolved) }
+    {
+        // `AT_FDCWD`: the name is resolved against the working directory, as `stat` resolves it.
+        const AT_FDCWD: core::ffi::c_int = -100;
+        // SAFETY: as above, with the four arguments `fstatat` takes.
+        return entry(AT_FDCWD, name.as_ptr(), buffer_ptr, 0) == 0;
+    }
+
+    // Before glibc 2.33 neither name existed: the headers spelled the same question as `__xstat`,
+    // with a leading `_STAT_VER` argument. `1` is that version on every architecture this builds
+    // for, and it is what `__xstat` in the reference's own libc is called with.
+    type XStatFn = extern "C" fn(
+        core::ffi::c_int,
+        *const core::ffi::c_char,
+        *mut core::ffi::c_void,
+    ) -> core::ffi::c_int;
+    type XStatAtFn = extern "C" fn(
+        core::ffi::c_int,
+        core::ffi::c_int,
+        *const core::ffi::c_char,
+        *mut core::ffi::c_void,
+        core::ffi::c_int,
+    ) -> core::ffi::c_int;
+    const STAT_VER: core::ffi::c_int = 1;
+    let resolved = unsafe { dlsym(std::ptr::null_mut(), b"__xstat\0".as_ptr().cast()) };
+    if let Some(entry) =
+        unsafe { std::mem::transmute::<*mut core::ffi::c_void, Option<XStatFn>>(resolved) }
+    {
+        // SAFETY: the version, a NUL-terminated name and a `struct stat` buffer.
+        return entry(STAT_VER, name.as_ptr(), buffer_ptr) == 0;
+    }
+    let resolved = unsafe { dlsym(std::ptr::null_mut(), b"__fxstatat\0".as_ptr().cast()) };
+    let Some(entry) =
+        (unsafe { std::mem::transmute::<*mut core::ffi::c_void, Option<XStatAtFn>>(resolved) })
+    else {
+        return false;
+    };
+    const AT_FDCWD_OLD: core::ffi::c_int = -100;
+    // SAFETY: as above, with the `__fxstatat` argument list.
+    entry(STAT_VER, AT_FDCWD_OLD, name.as_ptr(), buffer_ptr, 0) == 0
+}
+
+/// `FIO_openDstFile`'s refusal, in its own shape when the destination already exists.
+///
+/// `zstd: %s already exists; not overwritten  ` - two trailing spaces, printed at level 1 by the
+/// opener itself, so the per-file `name: ` prefix the loop would add does not belong on it. A
+/// script that greps the sentence sees it exactly once.
+fn output_error(path: &Path, error: &io::Error) -> String {
+    if error.kind() == io::ErrorKind::AlreadyExists {
+        return format!("zstd: {} already exists; not overwritten  ", path.display());
+    }
+    format!("cannot create {}: {error}", path.display())
+}
+
+/// `FIO_openDstFile`: create the destination, refusing to overwrite an existing one without `-f`.
+///
+/// The order is the reference's and every step of it matters under a swapped parent: the directory
+/// is pinned first, then the name is asked about with `stat`, and only then is the file created
+/// through the descriptor. Pinning after the `stat` would pin the replacement.
 fn create_output(
+    options: &Options,
     pinned: Option<&PinnedDir>,
     path: &Path,
     origin: Option<Origin>,
@@ -820,34 +993,107 @@ fn create_output(
         use std::os::unix::ffi::OsStrExt;
         std::ffi::CString::new(name.as_bytes()).unwrap_or_default()
     });
-    if let Some(child) = pinned.and_then(|dir| dir.child(path)) {
-        let dir = pinned.map(PinnedDir::descriptor);
-        return OutputFile::create(&child, origin, dir, name);
-    }
     // A destination in another directory gets its own pin, so a swap that lands between this point
     // and the write does not redirect it either. The pin is handed back to the caller for the steps
     // that happen after the file is closed - the removal of a failed run's partial output, above
     // all - because re-pinning then would follow the swap and reach the stranger.
-    match PinnedDir::pin(path) {
-        Some(dir) => {
-            let child = dir.child(path);
-            let descriptor = dir.descriptor();
-            let created = match child {
-                Some(child) => OutputFile::create(&child, origin, Some(descriptor), name),
-                None => OutputFile::create(path, origin, None, name),
-            };
-            if created.is_ok() {
-                *own = Some(dir);
-            }
-            created
+    //
+    // The pin has to be the one that *holds* this name: a destination reached through the source's
+    // directory is the ordinary case, and `-o` into another directory is not that. Taking the
+    // source's pin regardless paired its descriptor with this file's base name, and the timestamp
+    // step then stamped a file that was never written.
+    let own_dir = match pinned {
+        Some(dir) if dir.holds(path) => None,
+        _ => PinnedDir::pin(path),
+    };
+    let holder: Option<&PinnedDir> = match pinned {
+        Some(dir) if own_dir.is_none() => Some(dir),
+        _ => own_dir.as_ref(),
+    };
+    let child = holder.and_then(|dir| dir.child(path));
+    let descriptor = holder.map(PinnedDir::descriptor);
+
+    // `UTIL_stat(dstFileName, ...)`, then `prefs->overwrite`: the refusal belongs here, where the
+    // reference has it, rather than at the point the name is chosen.
+    if stat_name(path) && !options.force {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} exists; use -f to overwrite", path.display()),
+        ));
+    }
+
+    let created = match child {
+        Some(child) => OutputFile::create(&child, origin, descriptor, name),
+        None => OutputFile::create(path, origin, descriptor, name),
+    };
+    if created.is_ok() {
+        if let Some(dir) = own_dir {
+            *own = Some(dir);
         }
-        None => OutputFile::create(path, origin, None, name),
+    }
+    created
+}
+
+/// The destination that several inputs are concatenated into.
+///
+/// Owned by the run and handed to each job as a cheap handle, so one file is opened once and every
+/// frame is appended to it - which is what `FIO_compressMultipleFilenames` does with the `FILE*` it
+/// opens before its loop. A shared cell rather than a borrow because the jobs run one at a time but
+/// each of them owns its destination for the length of the call, exactly as the source is owned.
+#[derive(Clone)]
+struct SharedSink {
+    inner: Rc<RefCell<Box<dyn Write>>>,
+}
+
+impl SharedSink {
+    fn new<W: Write + 'static>(writer: W) -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(Box::new(writer))),
+        }
+    }
+}
+
+impl Write for SharedSink {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.inner.borrow_mut().write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.borrow_mut().flush()
+    }
+}
+
+/// One job's destination: the run's shared stream when several inputs are concatenated into one
+/// output, a file created here otherwise, or standard output when the console rules allow it.
+///
+/// `FIO_openDstFile` is called once for a concatenation - by `FIO_compressMultipleFilenames`, with
+/// `srcFileName = NULL` - and every source then writes into that same stream. Reaching this with a
+/// shared writer means exactly that, so nothing is created and no stat is transferred: the file
+/// belongs to the run, not to any one input.
+fn sink_for(
+    options: &Options,
+    sink: Option<&Path>,
+    pinned: Option<&PinnedDir>,
+    origin: Option<Origin>,
+    shared: Option<SharedSink>,
+) -> Result<Box<dyn Write>, String> {
+    if let Some(writer) = shared {
+        return Ok(Box::new(writer));
+    }
+    match sink {
+        Some(path) => Ok(Box::new(BufWriter::new(
+            create_output(options, pinned, path, origin, &mut None)
+                .map_err(|error| output_error(path, &error))?,
+        ))),
+        None => {
+            refuse_console(options, true)?;
+            Ok(Box::new(BufWriter::new(io::stdout())))
+        }
     }
 }
 
 /// Everything `FIO_openSrcFile` hands back: the stream, what it says about itself, and the
 /// directory it was reached through.
-///
 /// One struct rather than a tuple, because the three travel together to every later step - the
 /// destination's creation, the mode transfer, and `--rm` - and a tuple that long is unreadable at
 /// the call sites as well as in the signature.
@@ -1180,6 +1426,7 @@ fn run_one(
     input: &Path,
     source: OpenedSource,
     index: usize,
+    shared: Option<SharedSink>,
 ) -> Result<Counts, String> {
     let OpenedSource {
         reader,
@@ -1216,9 +1463,17 @@ fn run_one(
     };
 
     match options.mode {
-        Mode::Compress => compress(options, input, reader, source_size, origin, pinned, index),
+        Mode::Compress => compress(
+            &Job { options, shared },
+            input,
+            reader,
+            source_size,
+            origin,
+            pinned,
+            index,
+        ),
         Mode::Decompress => decompress(
-            options,
+            &Job { options, shared },
             input,
             reader,
             false,
@@ -1226,7 +1481,7 @@ fn run_one(
             origin.as_ref(),
         ),
         Mode::Test => decompress(
-            options,
+            &Job { options, shared },
             input,
             reader,
             true,
@@ -1242,8 +1497,18 @@ fn run_one(
     }
 }
 
+/// One job: the options it runs under, and the destination it may share with the rest of the run.
+///
+/// A struct rather than two more parameters because both travel together into every job - and
+/// because the per-job functions were already at the arity a linter tolerates.
+struct Job<'a> {
+    options: &'a Options,
+    /// `Some` when several inputs are concatenated into one output: the file this job appends to.
+    shared: Option<SharedSink>,
+}
+
 fn compress(
-    options: &Options,
+    job: &Job,
     input: &Path,
     reader: Box<dyn Read>,
     source_size: Option<u64>,
@@ -1251,13 +1516,20 @@ fn compress(
     pinned: Option<PinnedDir>,
     index: usize,
 ) -> Result<Counts, String> {
+    let options = job.options;
+    let shared = job.shared.clone();
     let pinned = pinned.as_ref();
     let numeric = options.level.number();
 
     let sink = destination(options, input, true)?;
-    if let Some(path) = &sink {
-        if output_is_the_source(pinned, origin.as_ref(), input, path) {
-            return Err(OUTPUT_IS_INPUT.to_string());
+    // A shared destination was opened and checked once, by the run that concatenates several inputs
+    // into it: `FIO_compressFilename_srcFile` passes `srcFileName = NULL` for that case, so there is
+    // no name to compare and no second create.
+    if shared.is_none() {
+        if let Some(path) = &sink {
+            if output_is_the_source(pinned, origin.as_ref(), input, path) {
+                return Err(OUTPUT_IS_INPUT.to_string());
+            }
         }
     }
 
@@ -1282,16 +1554,7 @@ fn compress(
             .map_err(|error| error.to_string())?
             .compress(&raw);
         let frame = ruzstd::encoding::gzip::wrap(level, &payload, &raw);
-        let mut out: Box<dyn Write> = match &sink {
-            Some(path) => Box::new(BufWriter::new(
-                create_output(pinned, path, origin, &mut None)
-                    .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
-            )),
-            None => {
-                refuse_console(options, true)?;
-                Box::new(BufWriter::new(io::stdout()))
-            }
-        };
+        let mut out = sink_for(options, sink.as_deref(), pinned, origin, shared.clone())?;
         out.write_all(&frame)
             .map_err(|error| format!("cannot write the output: {error}"))?;
         return Ok(Counts {
@@ -1315,16 +1578,7 @@ fn compress(
         let checksum = options.checksum_flag.unwrap_or(true);
         let frame = ruzstd::encoding::lz4::wrap(&raw, level, checksum, true)
             .map_err(|error| format!("--format=lz4 refused: {error}"))?;
-        let mut out: Box<dyn Write> = match &sink {
-            Some(path) => Box::new(BufWriter::new(
-                create_output(pinned, path, origin, &mut None)
-                    .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
-            )),
-            None => {
-                refuse_console(options, true)?;
-                Box::new(BufWriter::new(io::stdout()))
-            }
-        };
+        let mut out = sink_for(options, sink.as_deref(), pinned, origin, shared.clone())?;
         out.write_all(&frame)
             .map_err(|error| format!("cannot write the output: {error}"))?;
         return Ok(Counts {
@@ -1345,16 +1599,7 @@ fn compress(
             .read_to_end(&mut raw)
             .map_err(|error| format!("cannot read the input: {error}"))?;
         let frame = ruzstd::encoding::lzma::compress(numeric, plain, &raw)?;
-        let mut out: Box<dyn Write> = match &sink {
-            Some(path) => Box::new(BufWriter::new(
-                create_output(pinned, path, origin, &mut None)
-                    .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
-            )),
-            None => {
-                refuse_console(options, true)?;
-                Box::new(BufWriter::new(io::stdout()))
-            }
-        };
+        let mut out = sink_for(options, sink.as_deref(), pinned, origin, shared.clone())?;
         out.write_all(&frame)
             .map_err(|error| format!("cannot write the output: {error}"))?;
         return Ok(Counts {
@@ -1394,16 +1639,7 @@ fn compress(
             ));
         }
     }
-    let target: Box<dyn Write> = match &sink {
-        Some(path) => Box::new(BufWriter::new(
-            create_output(pinned, path, origin, &mut None)
-                .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
-        )),
-        None => {
-            refuse_console(options, true)?;
-            Box::new(BufWriter::new(io::stdout()))
-        }
-    };
+    let target = sink_for(options, sink.as_deref(), pinned, origin, shared.clone())?;
     // A pledged size of zero means "an empty file", not "unknown": `for_size(Some(0))` lands in the
     // <=16 KB band, where level 12 is `btopt` - so claiming zero for standard input would both pick
     // the wrong row and panic on a level that works everywhere else. Unknown is the `new` path,
@@ -1579,7 +1815,7 @@ struct PlacedSink {
 /// Decode, to a file or to the sink. `test_only` is `--test`: the output goes nowhere and the
 /// checksum is compared, which is the whole point of the mode.
 fn decompress(
-    options: &Options,
+    job: &Job,
     input: &Path,
     reader: Box<dyn Read>,
     test_only: bool,
@@ -1587,15 +1823,7 @@ fn decompress(
     origin: Option<&Origin>,
 ) -> Result<Counts, String> {
     let mut placed = PlacedSink::default();
-    let outcome = decompress_inner(
-        options,
-        input,
-        reader,
-        test_only,
-        pinned,
-        origin,
-        &mut placed,
-    );
+    let outcome = decompress_inner(job, input, reader, test_only, pinned, origin, &mut placed);
     // `FIO_removeFile` after a failed decode: the reference removes the partial output it created,
     // and removes it *in the directory it wrote it in* - `dst-rm-parent-race.sh` swaps that
     // directory for a symlink during the close, and a removal by name would fall on the file the
@@ -1616,7 +1844,7 @@ fn decompress(
 }
 
 fn decompress_inner(
-    options: &Options,
+    job: &Job,
     input: &Path,
     reader: Box<dyn Read>,
     test_only: bool,
@@ -1624,10 +1852,16 @@ fn decompress_inner(
     origin: Option<&Origin>,
     placed: &mut PlacedSink,
 ) -> Result<Counts, String> {
+    let options = job.options;
+    let shared = job.shared.clone();
     // The destination is resolved once: asking twice would create the file twice, and the second
     // answer could differ from the first.
     let sink = if test_only {
         None
+    } else if shared.is_some() {
+        // The concatenating run opened and checked the destination itself; this job only writes
+        // into it, and it owns none of it (`FIO_decompressDstFile` with a shared `dstFile`).
+        destination(options, input, false)?
     } else {
         let sink = destination(options, input, false)?;
         if let Some(path) = &sink {
@@ -1661,7 +1895,7 @@ fn decompress_inner(
     // `unknown header`, unless pass-through is on, in which case there is nothing to fail about.
     if head.len() < 4 && detected == Detected::Unknown {
         if passes_through && !test_only {
-            let mut target = open_sink(options, sink.as_deref(), pinned)?;
+            let mut target = open_sink(options, sink.as_deref(), pinned, shared.clone())?;
             io::copy(&mut reader, &mut target).map_err(|error| format!("cannot copy: {error}"))?;
             target
                 .flush()
@@ -1721,7 +1955,7 @@ fn decompress_inner(
             // `FIO_passThrough`: an input this build cannot read is copied unchanged when -f asked
             // for it, and refused with the reference's own wording otherwise.
             if passes_through && !test_only {
-                let mut target = open_sink(options, sink.as_deref(), pinned)?;
+                let mut target = open_sink(options, sink.as_deref(), pinned, shared.clone())?;
                 io::copy(&mut reader, &mut target)
                     .map_err(|error| format!("cannot copy: {error}"))?;
                 target
@@ -1734,16 +1968,19 @@ fn decompress_inner(
         Detected::Zstd => {}
     }
 
-    let mut target: Box<dyn Write> = match &sink {
-        Some(path) => Box::new(BufWriter::new(
-            create_output(pinned, path, origin.cloned(), &mut placed.pin)
-                .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
-        )),
-        None if test_only => Box::new(io::sink()),
-        None => {
-            refuse_console(options, false)?;
-            Box::new(BufWriter::new(io::stdout()))
-        }
+    let mut target: Box<dyn Write> = match shared {
+        Some(writer) => Box::new(writer),
+        None => match &sink {
+            Some(path) => Box::new(BufWriter::new(
+                create_output(options, pinned, path, origin.cloned(), &mut placed.pin)
+                    .map_err(|error| output_error(path, &error))?,
+            )),
+            None if test_only => Box::new(io::sink()),
+            None => {
+                refuse_console(options, false)?;
+                Box::new(BufWriter::new(io::stdout()))
+            }
+        },
     };
 
     let mut decoder = FrameDecoder::new();
@@ -1986,11 +2223,15 @@ fn open_sink(
     options: &Options,
     sink: Option<&Path>,
     pinned: Option<&PinnedDir>,
+    shared: Option<SharedSink>,
 ) -> Result<Box<dyn Write>, String> {
+    if let Some(writer) = shared {
+        return Ok(Box::new(writer));
+    }
     match sink {
         Some(path) => Ok(Box::new(BufWriter::new(
-            create_output(pinned, path, None, &mut None)
-                .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
+            create_output(options, pinned, path, None, &mut None)
+                .map_err(|error| output_error(path, &error))?,
         ))),
         None => {
             refuse_console(options, false)?;
@@ -2022,8 +2263,8 @@ fn write_decoded(
     let written = decoded.len() as u64;
     let mut target: Box<dyn Write> = match sink {
         Some(path) => Box::new(BufWriter::new(
-            create_output(pinned, path, None, &mut None)
-                .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
+            create_output(options, pinned, path, None, &mut None)
+                .map_err(|error| output_error(path, &error))?,
         )),
         None => {
             refuse_console(options, false)?;
@@ -2089,7 +2330,7 @@ fn destination(
         return Ok(None);
     }
     if let Some(path) = &options.output {
-        return overwrite_check(options, path).map(Some);
+        return Ok(Some(path.clone()));
     }
     // Standard input with no `-o` goes to standard output, as in the reference.
     if input == Path::new("-") {
@@ -2119,14 +2360,7 @@ fn destination(
         },
         None => named,
     };
-    overwrite_check(options, &path).map(Some)
-}
-
-fn overwrite_check(options: &Options, path: &Path) -> Result<PathBuf, String> {
-    if path.exists() && !options.force {
-        return Err(format!("{} exists; use -f to overwrite", path.display()));
-    }
-    Ok(path.to_path_buf())
+    Ok(Some(path))
 }
 
 /// The input must never be the output, with or without `-f` - `FIO_openDstFile`'s identity check.

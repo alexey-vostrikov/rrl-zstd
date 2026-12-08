@@ -325,7 +325,13 @@ fn an_existing_output_is_not_overwritten_without_force() {
     assert_eq!(0, code(&run(&scratch, &[RUNNABLE_LEVEL, "-f", "tmp"])));
     let again = run(&scratch, &[RUNNABLE_LEVEL, "-q", "tmp"]);
     assert_eq!(1, code(&again), "the second run must refuse");
-    assert!(stderr(&again).contains("use -f"), "{}", stderr(&again));
+    // The reference's sentence (`FIO_openDstFile`), with its two trailing spaces and no `name: `
+    // prefix: `zstd -q tmp` prints `zstd: tmp.zst already exists; not overwritten  `.
+    assert!(
+        stderr(&again).contains("already exists; not overwritten"),
+        "{}",
+        stderr(&again)
+    );
     assert_eq!(
         0,
         code(&run(&scratch, &[RUNNABLE_LEVEL, "-q", "-f", "tmp"]))

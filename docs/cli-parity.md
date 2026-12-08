@@ -7,9 +7,9 @@ patching it would defeat the point.
     scripts/cli-parity.sh                 # our release build, the cached 1.6.0 sources
     scripts/cli-parity.sh -z /path/zstd -r /path/1.6.0
 
-Current: **46 of 55 scripts pass**, 9 fail, `file-stat/*` excluded (9 scripts, see below).
+Current: **47 of 55 scripts pass**, 8 fail, `file-stat/*` excluded (9 scripts, see below).
 
-Every one of the nine fails on a deliberate refusal or on the one encoder difference already
+Every one of the eight fails on a deliberate refusal or on the one encoder difference already
 documented, not on a crash or a wrong exit code for something this binary claims to do:
 
 | script | why it fails | status |
@@ -20,9 +20,9 @@ documented, not on a crash or a wrong exit code for something this binary claims
 | `compression/mt-stream-size.sh` | `-T` is accepted but single-threaded, so the frame is not the reference's multithreaded one | `-T` note, by design |
 | `compression/multi-threaded.sh` | same | `-T` note, by design |
 | `determinism/multithread.sh` | same | `-T` note, by design |
-| `compression/patch-from.sh` | `--patch-from` is not implemented and is rejected as an unknown parameter | not implemented |
+| `compression/patch-from.sh` | now passes: `--patch-from` / `--patch-apply` are implemented | fixed |
 | `compression/verbose-wlog.sh` | `--long` on a pipe is refused, so the `wlog=27` frame is never produced | refusal, see below |
-| `determinism/basic.sh` | sixteen `--long=18` lines on multi-block inputs | encoder, see below |
+| `determinism/basic.sh` | fourteen `--long=18` records out of twenty-four, all on multi-block inputs | encoder, see below |
 
 Two of these were checked line by line rather than inferred from the name. In
 `basic/bench-decompress-multiple.sh` the decode-only line `zstd -qq -t` over the seven frames
@@ -40,7 +40,7 @@ two failure lists, re-measured at this tally:
 | passes with `/bin/false`, fails here | 0 | nothing - and a sign the suite is not being gamed |
 | fails both | 9 | the nine listed at the top |
 
-So **34 of 46 passes are evidence**. The earlier reading of this comparison - 23 of 27, with eight
+So **34 of 47 passes are evidence**. The earlier reading of this comparison - 23 of 27, with eight
 scripts passing only under `/bin/false` - no longer holds: those eight now pass here as well, and all
 nine of this binary's failures fail under `/bin/false` too. The control run lists `cltools/*` and
 `zstd-symlinks/*` in aggregate rather than per script, because their `setup` runs `zstd file` and a
@@ -48,7 +48,7 @@ broken binary aborts the whole directory - so those two entries stand for more t
 34 is a count of report lines, not of files.
 
     scripts/cli-parity.sh -z /bin/false     # 12/55 - these passes mean nothing
-    scripts/cli-parity.sh                   # 46/55 - the difference is the real evidence
+    scripts/cli-parity.sh                   # 47/55 - the difference is the real evidence
 
 Seven of the eight `file-handling/*-parent-race.sh` scripts drive their race through an `LD_PRELOAD`
 interposer that hooks `fopen`, while this port opens with `open64`, so the hook never fires: what they
@@ -124,7 +124,7 @@ whole directory failing.
 | scripts | cause |
 |---|---|
 | `compression/adapt.sh` | the encoder switch that changes the bytes, refused loudly on purpose: `--adapt refused: … changes the frame per block`. |
-| `compression/{levels,patch-from,mt-stream-size}.sh` | flags the parser does not know at all, answered `Incorrect parameter`: `--max` (levels.sh), `--patch-from=` (patch-from.sh), `--jobsize=` (mt-stream-size.sh). `levels.sh` also expects `--fast=5000000000` to overflow 32 bits and `ZSTD_CLEVEL` to set the level; `--max` is what stops it first. |
+| `compression/{levels,mt-stream-size}.sh` | flags the parser does not know at all, answered `Incorrect parameter`: `--max` (levels.sh), `--jobsize=` (mt-stream-size.sh). `levels.sh` also expects `--fast=5000000000` to overflow 32 bits and `ZSTD_CLEVEL` to set the level; `--max` is what stops it first. `patch-from.sh` used to be here too and now passes: `--patch-from` and `--patch-apply` are implemented. |
 | `compression/{multi-threaded,mt-stream-size}.sh`, `determinism/multithread.sh` | multithreading. `-T` is accepted as a no-op with a note (`single-threaded: the frame is that of one thread`), but `--jobsize`, `--auto-threads` and the multithreaded frame are absent, so the scripts read a single-threaded frame and the `-T` md5s cannot match. |
 | `compression/{verbose-wlog}.sh` | verbose output. Both scripts read `-vv` output and `-l -v` output, and the reference opens both with its banner line `*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***`, which this CLI does not print. Everything after the banner in `-l -v` does match, character for character, on a single-frame file. |
 | `progress/{progress,no-progress}.sh` | the progress meter. |
@@ -301,7 +301,7 @@ above confirm it on the periodic fixture.
 
 ## Where `--long` still differs, and why byte parity there is not a property of the algorithm
 
-The sixteen `--long=18` lines above come from a single mechanism that has nothing to do with
+The fourteen `--long=18` records above come from a single mechanism that has nothing to do with
 long-distance matching: **the reference's frame depends on how its CLI feeds the compressor.**
 
 Same input, same level, same binary, file versus pipe:

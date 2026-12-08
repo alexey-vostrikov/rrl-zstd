@@ -26,12 +26,14 @@ mod args;
 mod format;
 mod list;
 
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::rc::Rc;
 
-use crate::args::OutputFormat;
+use crate::args::{OutputFormat, ProgressSetting};
 use ruzstd::decoding::errors::FrameDecoderError;
 use ruzstd::decoding::FrameDecoder;
 use ruzstd::decoding::StreamingDecoder;
@@ -39,7 +41,6 @@ use ruzstd::encoding::parameters::Strategy;
 use ruzstd::encoding::{CompressionLevel, CompressionParameters, FrameCompressor};
 
 use args::{Effect, Mode, Options};
-use format::size_field;
 
 /// Suffixes a decompressed file loses, and what it loses them for.
 ///
@@ -67,6 +68,8 @@ const SUFFIXES: [(&str, &str); 10] = [
 /// The reference's version line. Byte for byte: `cli-tests/basic/version.sh` matches it with a glob
 /// that requires this exact shape, and a script that parses `zstd -V` expects it.
 const VERSION: &str = "*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***\n";
+/// What the reference calls `stdoutmark`: the name it shows for standard output in a summary.
+const STDOUT_MARK: &str = "/*stdout*\\";
 
 /// `-h`: the short usage block, also printed after `Incorrect parameter`.
 ///
@@ -82,7 +85,7 @@ fn main() -> ExitCode {
     // single argument is read.
     let mut argv = std::env::args_os();
     let program = argv.next().unwrap_or_default();
-    let options = match args::parse_named(&program, argv) {
+    let mut options = match args::parse_named(&program, argv) {
         Ok(options) => options,
         Err(error) => {
             // The reference's two shapes: an unacceptable key is followed by the short usage block,
@@ -111,6 +114,12 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         _ => {}
+    }
+
+    // `zstdcli.c` opens a run at level 3 with the banner, once, before any file work: `-v` prints
+    // it, `-q` does not, and `--version` has already returned by now.
+    if options.display_level() >= 3 {
+        eprint!("{VERSION}");
     }
 
     // Accepted keys with no effect on the output. Printed unless -q, because a user who asked for
@@ -218,7 +227,11 @@ fn main() -> ExitCode {
     // and a script that checks the status sees the number. Kept as the largest code asked for so
     // far, so several bad inputs still answer with the most specific failure rather than the last.
     let mut exit_code: u8 = 0;
-    for input in jobs {
+    // `fCtx->nbFilesTotal` and the two totals the multi-file summary is printed from.
+    options.file_count = jobs.len();
+    let mut totals = Counts::default();
+    let mut processed = 0u32;
+    for (index, input) in jobs.iter().enumerate() {
         // `FIO_compressFilename`/`FIO_decompressSrcFile` refuse a directory by name, in a shape of
         // its own: no `path: ` prefix, a trailing space, `-- ignored`. Without `-r` that is the
         // answer for a directory argument, and the run counts as failed.
@@ -232,7 +245,7 @@ fn main() -> ExitCode {
         // The source is opened here rather than inside `run_one` because `FIO_openSrcFile`'s
         // sentences carry the name in their own grammar - `zstd: can't stat x : ... -- ignored ` -
         // and prefixing them with `x: ` would say it twice.
-        let reader = match open_source(&options, &input) {
+        let reader = match open_source(&options, input) {
             Ok(reader) => reader,
             Err(message) => {
                 if options.quiet < 2 {
@@ -242,21 +255,29 @@ fn main() -> ExitCode {
                 continue;
             }
         };
-        if let Err(error) = run_one(&options, &input, reader) {
-            // A broken pledge is one of the reference's numbered errors, printed in its own shape:
-            // `zstd: error 11 : Src size is incorrect` with a trailing space and no input name.
-            // Every other failure keeps the `name: text` form.
-            if error == SRC_SIZE_INCORRECT {
-                if options.quiet < 2 {
-                    eprintln!("zstd: error 11 : {error} ");
-                }
-                exit_code = exit_code.max(11);
-            } else if options.quiet < 2 {
-                eprintln!("zstd: {}: {error}", display_name(&input));
+        match run_one(&options, input, reader, index) {
+            Ok(counts) => {
+                totals.read += counts.read;
+                totals.written += counts.written;
+                processed += 1;
             }
-            failed = true;
+            Err(error) => {
+                // A broken pledge is one of the reference's numbered errors, printed in its own shape:
+                // `zstd: error 11 : Src size is incorrect` with a trailing space and no input name.
+                // Every other failure keeps the `name: text` form.
+                if error == SRC_SIZE_INCORRECT {
+                    if options.quiet < 2 {
+                        eprintln!("zstd: error 11 : {error} ");
+                    }
+                    exit_code = exit_code.max(11);
+                } else if options.quiet < 2 {
+                    eprintln!("zstd: {}: {error}", display_name(input));
+                }
+                failed = true;
+            }
         }
     }
+    report_multiple(&options, processed, totals);
     if failed {
         ExitCode::from(exit_code.max(1))
     } else {
@@ -431,7 +452,12 @@ fn open_source(options: &Options, input: &Path) -> Result<Box<dyn Read>, String>
 }
 
 /// One input file, or standard input.
-fn run_one(options: &Options, input: &Path, reader: Box<dyn Read>) -> Result<(), String> {
+fn run_one(
+    options: &Options,
+    input: &Path,
+    reader: Box<dyn Read>,
+    index: usize,
+) -> Result<Counts, String> {
     // `--stream-size=N`: the reference sets `pledgedSrcSize` from it only when the file's own size
     // is unknown, which for standard input is always. A named file keeps its real size.
     let (reader, source_size) = if input == Path::new("-") {
@@ -462,12 +488,12 @@ fn run_one(options: &Options, input: &Path, reader: Box<dyn Read>) -> Result<(),
     };
 
     match options.mode {
-        Mode::Compress => compress(options, input, reader, source_size),
+        Mode::Compress => compress(options, input, reader, source_size, index),
         Mode::Decompress => decompress(options, input, reader, false),
         Mode::Test => decompress(options, input, reader, true),
         // Unreachable: `main` handles `-l` before it walks the inputs.
-        Mode::List => Ok(()),
-        Mode::Help | Mode::FullHelp | Mode::Version => Ok(()),
+        Mode::List => Ok(Counts::default()),
+        Mode::Help | Mode::FullHelp | Mode::Version => Ok(Counts::default()),
     }
 }
 
@@ -476,7 +502,8 @@ fn compress(
     input: &Path,
     reader: Box<dyn Read>,
     source_size: Option<u64>,
-) -> Result<(), String> {
+    index: usize,
+) -> Result<Counts, String> {
     let numeric = options.level.number();
 
     let sink = destination(options, input, true)?;
@@ -520,7 +547,10 @@ fn compress(
         };
         out.write_all(&frame)
             .map_err(|error| format!("cannot write the output: {error}"))?;
-        return Ok(());
+        return Ok(Counts {
+            read: raw.len() as u64,
+            written: frame.len() as u64,
+        });
     }
     #[cfg(feature = "lz4")]
     if options.format == OutputFormat::Lz4 {
@@ -551,7 +581,10 @@ fn compress(
         };
         out.write_all(&frame)
             .map_err(|error| format!("cannot write the output: {error}"))?;
-        return Ok(());
+        return Ok(Counts {
+            read: raw.len() as u64,
+            written: frame.len() as u64,
+        });
     }
     #[cfg(feature = "lzma")]
     if matches!(options.format, OutputFormat::Xz | OutputFormat::Lzma) {
@@ -579,7 +612,10 @@ fn compress(
         };
         out.write_all(&frame)
             .map_err(|error| format!("cannot write the output: {error}"))?;
-        return Ok(());
+        return Ok(Counts {
+            read: raw.len() as u64,
+            written: frame.len() as u64,
+        });
     }
     // `--long` and the strategy: checked here, before the output file exists.
     //
@@ -667,8 +703,10 @@ fn compress(
     // calls `ZSTD_ps_auto`, and an explicit setting overrides it for the strategies that have a
     // choice - see `CompressionParameters::with_row_match_finder`.
     compressor.set_row_match_finder(options.row_match_finder);
-    compressor.set_source(reader);
-    let mut target = target;
+    let read_count = Rc::new(Cell::new(0u64));
+    let written_count = Rc::new(Cell::new(0u64));
+    compressor.set_source(Counting::new(reader, Rc::clone(&read_count)));
+    let mut target = Counting::new(target, Rc::clone(&written_count));
     compressor.set_drain(&mut target);
     compressor.compress();
     target
@@ -676,11 +714,66 @@ fn compress(
         .map_err(|error| format!("cannot flush: {error}"))?;
     drop(target);
 
-    if let Some(path) = &sink {
-        report(options, input, path, source_size)?;
+    let read = read_count.get();
+    let produced = written_count.get();
+    let verbose = options.display_level() > 3;
+    let showing_progress = should_display_progress(options, input);
+    if showing_progress {
+        print_compress_progress(options, input, index, read, source_size, produced, verbose);
+    }
+    if should_display_file_summary(options, input) {
+        if showing_progress {
+            // The reference blanks the meter's line before the summary goes over it.
+            clear_progress_line();
+        }
+        let target_name = match &sink {
+            Some(path) => path.display().to_string(),
+            None => STDOUT_MARK.to_string(),
+        };
+        report(input, &target_name, read, produced, verbose);
     }
     finish_source(options, input);
-    Ok(())
+    Ok(Counts {
+        read,
+        written: produced,
+    })
+}
+
+/// A stream that counts the bytes passing through it.
+///
+/// The compressor owns both ends - it is handed the reader and a `&mut` to the drain - so the
+/// summary's sizes and the progress meter's counters have to come back out through a cell rather
+/// than a return value. Counting here is also the honest answer for a stream: the reference's
+/// summary for standard input reports the bytes it read, not a size it never knew.
+struct Counting<T> {
+    inner: T,
+    count: Rc<Cell<u64>>,
+}
+
+impl<T> Counting<T> {
+    fn new(inner: T, count: Rc<Cell<u64>>) -> Self {
+        Self { inner, count }
+    }
+}
+
+impl<R: Read> Read for Counting<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.count.set(self.count.get() + read as u64);
+        Ok(read)
+    }
+}
+
+impl<W: Write> Write for Counting<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.count.set(self.count.get() + written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// Decode, to a file or to the sink. `test_only` is `--test`: the output goes nowhere and the
@@ -690,7 +783,7 @@ fn decompress(
     input: &Path,
     reader: Box<dyn Read>,
     test_only: bool,
-) -> Result<(), String> {
+) -> Result<Counts, String> {
     // The destination is resolved once: asking twice would create the file twice, and the second
     // answer could differ from the first.
     let sink = if test_only {
@@ -734,7 +827,7 @@ fn decompress(
             target
                 .flush()
                 .map_err(|error| format!("cannot flush: {error}"))?;
-            return Ok(());
+            return Ok(Counts::default());
         }
         return Err("unknown header ".to_string());
     }
@@ -742,7 +835,8 @@ fn decompress(
         Detected::Lz4 => {
             #[cfg(feature = "lz4")]
             {
-                return decompress_lz4(options, input, reader, test_only, sink.as_deref());
+                return decompress_lz4(options, input, reader, test_only, sink.as_deref())
+                    .map(|()| Counts::default());
             }
             #[cfg(not(feature = "lz4"))]
             {
@@ -755,7 +849,8 @@ fn decompress(
         Detected::Gzip => {
             #[cfg(feature = "zlib")]
             {
-                return decompress_gzip(options, input, reader, test_only, sink.as_deref());
+                return decompress_gzip(options, input, reader, test_only, sink.as_deref())
+                    .map(|()| Counts::default());
             }
             #[cfg(not(feature = "zlib"))]
             {
@@ -768,7 +863,8 @@ fn decompress(
         Detected::Xz => {
             #[cfg(feature = "lzma")]
             {
-                return decompress_lzma(options, input, reader, test_only, sink.as_deref());
+                return decompress_lzma(options, input, reader, test_only, sink.as_deref())
+                    .map(|()| Counts::default());
             }
             // A recognised format with no decoder in this build. The reference links liblzma and
             // decodes it; saying which feature is missing is the difference between "this build"
@@ -792,7 +888,7 @@ fn decompress(
                 target
                     .flush()
                     .map_err(|error| format!("cannot flush: {error}"))?;
-                return Ok(());
+                return Ok(Counts::default());
             }
             return Err("unsupported format ".to_string());
         }
@@ -896,21 +992,14 @@ fn decompress(
         .map_err(|error| format!("cannot flush: {error}"))?;
     drop(target);
 
-    if test_only {
-        if options.quiet == 0 {
-            // `DISPLAY_SUMMARY("%-20s: %llu bytes \n", ...)`: the byte count, not a frame count.
-            // `-t` prints the same line as a real decompression, which is how a script can compare
-            // the two runs.
-            let _ = (frames, skips);
-            eprintln!("{:<20}: {} bytes ", display_name(input), written);
-        }
-    } else if sink.is_some() && options.quiet == 0 {
-        eprintln!("{:<20}: {} bytes ", display_name(input), written);
-    }
+    // `DISPLAY_SUMMARY("%-20s: %llu bytes \n", ...)`: the byte count, not a frame count. `-t` prints
+    // the same line as a real decompression, which is how a script can compare the two runs.
+    let _ = (frames, skips);
+    report_decompressed(options, input, written);
     if !test_only {
         finish_source(options, input);
     }
-    Ok(())
+    Ok(Counts { read: 0, written })
 }
 
 /// Whether the input starts with an lz4 magic, peeking so the bytes stay for the decoder.
@@ -1055,7 +1144,7 @@ fn write_decoded(
     sink: Option<&Path>,
 ) -> Result<(), String> {
     if test_only {
-        if options.quiet == 0 {
+        if should_display_summary(options, input) {
             eprintln!("{} : OK", input.display());
         }
         return Ok(());
@@ -1081,9 +1170,7 @@ fn write_decoded(
         .map_err(|error| format!("cannot flush: {error}"))?;
     drop(target);
 
-    if sink.is_some() && options.quiet == 0 {
-        eprintln!("{:<20}: {} bytes ", display_name(input), written);
-    }
+    report_decompressed(options, input, written);
     finish_source(options, input);
     Ok(())
 }
@@ -1244,46 +1331,228 @@ fn strip_suffix(path: &Path) -> Option<PathBuf> {
     })
 }
 
+/// What one file contributed to the run's totals.
+///
+/// `fCtx->totalBytesInput` and `totalBytesOutput`: the multi-file summary prints both, and the
+/// per-file one prints its own pair, so every path that compresses or decompresses reports them.
+#[derive(Default, Clone, Copy)]
+struct Counts {
+    read: u64,
+    written: u64,
+}
+
+/// `FIO_shouldDisplayFileSummary`: one file, or a verbose run.
+///
+/// With several files the reference prints one summary for the run instead of one per file, and
+/// only `-vvv` brings the per-file lines back.
+fn should_display_file_summary(options: &Options, input: &Path) -> bool {
+    should_display_summary(options, input)
+        && (options.file_count <= 1 || effective_level(options, input) >= 3)
+}
+
+/// `FIO_shouldDisplayMultipleFileSummary` and the line it prints.
+///
+/// `%3d files compressed : %.2f%% (%6.*f%4s => %6.*f%4s)` for compression and
+/// `%d files decompressed : %6llu bytes total ` for decompression - two different sentences, which
+/// is why the mode is asked here rather than inferred from the totals.
+fn report_multiple(options: &Options, processed: u32, totals: Counts) {
+    if processed == 0 || options.file_count <= 1 {
+        return;
+    }
+    // The run-level summary answers to the display level alone. Borrowing a file's name here was
+    // wrong: the "is the output standard output" adjustment is about the data stream, and a run of
+    // several files has no single one to ask about.
+    let level = options.display_level();
+    if !summary_enabled(options, level) {
+        return;
+    }
+    let verbose = level > 3;
+    if progress_enabled(options, level) {
+        clear_progress_line();
+    }
+    match options.mode {
+        Mode::Compress => {
+            if totals.read == 0 {
+                eprintln!(
+                    "{:3} files compressed : ({} => {})",
+                    processed,
+                    crate::format::size_field_at(0, verbose, 6),
+                    crate::format::size_field_at(totals.written, verbose, 6)
+                );
+            } else {
+                eprintln!(
+                    "{:3} files compressed : {:.2}% ({} => {})",
+                    processed,
+                    100.0 * totals.written as f64 / totals.read as f64,
+                    crate::format::size_field_at(totals.read, verbose, 6),
+                    crate::format::size_field_at(totals.written, verbose, 6)
+                );
+            }
+        }
+        _ => eprintln!(
+            "{} files decompressed : {:>6} bytes total ",
+            processed, totals.written
+        ),
+    }
+}
+
+/// Whether standard error counts as a console.
+///
+/// `UTIL_isConsole(stderr)` in the reference, with its tests' own override: `--fake-stderr-is-console`
+/// exists so the progress paths can be exercised from a script, which is exactly what
+/// `tests/cli-tests/progress/*` does.
+fn stderr_is_console(options: &Options) -> bool {
+    options.fake_stderr_is_console || io::stderr().is_terminal()
+}
+
+/// Whether this file's output goes to standard output.
+fn writes_to_stdout(options: &Options, input: &Path) -> bool {
+    options.to_stdout || (options.output.is_none() && input == Path::new("-"))
+}
+
+/// The display level, after the reference's one automatic adjustment.
+///
+/// `zstdcli.c:1596`: `if (hasStdout && (g_displayLevel==2)) g_displayLevel=1;` - a run whose output
+/// is standard output prints no summary by default, because the summary would land in the data.
+fn effective_level(options: &Options, input: &Path) -> i16 {
+    let level = options.display_level();
+    if writes_to_stdout(options, input) && level == 2 {
+        1
+    } else {
+        level
+    }
+}
+
+/// `SHOULD_DISPLAY_SUMMARY()`: `displayLevel >= 2 || progressSetting == always`, and at least level
+/// one, because the line itself is printed with `DISPLAYLEVEL(1, ...)`.
+fn should_display_summary(options: &Options, input: &Path) -> bool {
+    summary_enabled(options, effective_level(options, input))
+}
+
+/// The summary rule on a level alone, for a caller that has no input of its own - the run-level
+/// summary being the one case.
+fn summary_enabled(options: &Options, level: i16) -> bool {
+    level >= 1 && (level >= 2 || options.progress == ProgressSetting::Always)
+}
+
+/// The progress rule on a level alone.
+fn progress_enabled(options: &Options, level: i16) -> bool {
+    options.progress != ProgressSetting::Never
+        && (options.progress == ProgressSetting::Always || stderr_is_console(options))
+        && summary_enabled(options, level)
+}
+
+/// `SHOULD_DISPLAY_PROGRESS()`: the summary's gate, the progress setting, and a console to write to.
+///
+/// `zstdcli.c:1599` resolves `auto` to `never` when stderr is not a console, so the three states
+/// collapse to two questions here.
+fn should_display_progress(options: &Options, input: &Path) -> bool {
+    progress_enabled(options, effective_level(options, input))
+}
+
+/// `DISPLAY_PROGRESS("\r%79s\r", "")`: blank the line the meter writes over.
+///
+/// It goes out with `\r` and no newline: everything the reference prints between the start of a file
+/// and its summary is one line, which is why its tests match a whole run against one glob.
+fn clear_progress_line() {
+    eprint!("\r{:79}\r", "");
+}
+
+/// `Compress: i/N files. Current: name ` and then `Read:%6.*f%4s `/`%6.*f%4s`, then ` ==> %2.f%%`.
+///
+/// The prefixed form appears only when the run holds more than one file, which is the reference's
+/// `if (fCtx->nbFilesTotal > 1)`. The name is padded into eighteen columns and, past that, keeps
+/// only its tail with a leading `...`, so the meter does not jump around as names change length.
+fn print_compress_progress(
+    options: &Options,
+    input: &Path,
+    index: usize,
+    consumed: u64,
+    total: Option<u64>,
+    produced: u64,
+    verbose: bool,
+) {
+    let share = produced as f64 / (consumed + u64::from(consumed == 0)) as f64 * 100.0;
+    clear_progress_line();
+    if options.file_count > 1 {
+        let name = display_name(input);
+        let shown = if name.chars().count() > 18 {
+            format!("...{}", &name[name.len().saturating_sub(15)..])
+        } else {
+            format!("{name:>18}")
+        };
+        eprint!(
+            "Compress: {}/{} files. Current: {shown} ",
+            index + 1,
+            options.file_count
+        );
+    }
+    eprint!(
+        "Read:{} ",
+        crate::format::size_field_at(consumed, verbose, 6)
+    );
+    if let Some(total) = total {
+        eprint!("/{}", crate::format::size_field_at(total, verbose, 6));
+    }
+    eprint!(" ==> {share:2.0}%");
+}
+
+/// `\r%-20.20s : %.*f%s...     ` - the decompression meter, which carries no ratio.
+fn print_decompress_progress(name: &str, written: u64, verbose: bool) {
+    clear_progress_line();
+    eprint!(
+        "\r{name:<20.20} : {}...     ",
+        crate::format::size_plain(written, verbose)
+    );
+}
+
+/// The decompression meter and summary: `Decompressed : N B` while working, then
+/// `%-20s: %llu bytes `.
+///
+/// Both are gated the same way the compression ones are, which is why `-q` silences them and
+/// `--progress` brings them back.
+fn report_decompressed(options: &Options, input: &Path, written: u64) {
+    let verbose = options.display_level() > 3;
+    let name = display_name(input);
+    let showing_progress = should_display_progress(options, input);
+    if showing_progress {
+        print_decompress_progress(&name, written, verbose);
+        // The reference blanks the meter's line before printing the summary over it.
+        clear_progress_line();
+    }
+    if should_display_file_summary(options, input) {
+        eprintln!("{name:<20}: {written} bytes ");
+    }
+}
+
 /// `FIO_compressFilename_dstFile`'s closing line.
 ///
 /// `%-20s :%6.2f%%   (%6.*f%s => %6.*f%s, %s) \n` - the name in twenty columns, the ratio in six,
 /// then both sizes in six with their unit, and the target last. It is reproduced character for
 /// character (including the space before the newline) because the reference's tests compare it as
 /// text.
-fn report(
-    options: &Options,
-    input: &Path,
-    output: &Path,
-    source_size: Option<u64>,
-) -> Result<(), String> {
-    if options.quiet > 0 {
-        return Ok(());
-    }
-    let compressed = std::fs::metadata(output)
-        .map(|meta| meta.len())
-        .map_err(|error| format!("cannot stat {}: {error}", output.display()))?;
-    // The ratio needs an input size; a stream has none until it has been read, and the reference
-    // then prints the same line with two spaces where the ratio would be rather than inventing one.
-    // `util.c` stops scaling sizes above display level 3, which is `-vv`, not `-v`.
-    let verbose = options.display_level() > 3;
-    match source_size {
-        Some(source) if source > 0 => eprintln!(
+fn report(input: &Path, target_name: &str, source: u64, produced: u64, verbose: bool) {
+    // The name and the ratio come from what was actually read and written, not from a stat: a
+    // stream has no size to stat, and the reference's own summary for standard input shows the
+    // bytes it read.
+    if source > 0 {
+        eprintln!(
             "{:<20} :{:>6.2}%   ({} => {}, {}) ",
-            input.display(),
-            100.0 * compressed as f64 / source as f64,
-            size_field(source, verbose),
-            size_field(compressed, verbose),
-            output.display()
-        ),
-        _ => eprintln!(
+            display_name(input),
+            100.0 * produced as f64 / source as f64,
+            crate::format::size_field(source, verbose),
+            crate::format::size_field(produced, verbose),
+            target_name
+        );
+    } else {
+        eprintln!(
             "{:<20} :  ({} => {}, {}) ",
-            input.display(),
-            size_field(0, verbose),
-            size_field(compressed, verbose),
-            output.display()
-        ),
+            display_name(input),
+            crate::format::size_field(0, verbose),
+            crate::format::size_field(produced, verbose),
+            target_name
+        );
     }
-    Ok(())
 }
 
 fn finish_source(options: &Options, input: &Path) {

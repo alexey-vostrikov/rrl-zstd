@@ -936,6 +936,88 @@ fn pass_through_covers_standard_input() {
     assert!(stderr(&refused).contains("unsupported format "));
 }
 
+/// `--progress` prints a meter even when stderr is redirected; without it, nothing.
+///
+/// The reference decides this twice: `zstdcli.c` turns `auto` into `never` when stderr is not a
+/// console, and `SHOULD_DISPLAY_SUMMARY()` widens the summary to level 1 when progress is forced.
+/// `--fake-stderr-is-console` is its own test hook for the first half, so both halves are pinned
+/// here rather than left to the shell scripts.
+#[test]
+fn progress_is_printed_only_when_asked_for_or_on_a_console() {
+    let scratch = Scratch::new("progress-meter");
+    let data = scratch.input("in.bin", 70000);
+    let bytes = fs::read(&data).unwrap();
+
+    let run_stdin = |args: &[&str]| {
+        let mut command = Command::new(zstd());
+        command.args(args).current_dir(&scratch.path);
+        command.stdin(Stdio::piped());
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().expect("spawn");
+        use std::io::Write as _;
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(&bytes)
+            .expect("write");
+        drop(child.stdin.take());
+        child.wait_with_output().expect("wait")
+    };
+
+    // Redirected stderr, no flag: the summary may appear, the meter must not.
+    let quiet = run_stdin(&[]);
+    assert_eq!(0, code(&quiet), "{}", stderr(&quiet));
+    assert!(
+        !stderr(&quiet).contains("Read:"),
+        "без флага в отрезанный stderr индикатор не печатается: {}",
+        stderr(&quiet)
+    );
+
+    // `--progress`: the meter appears even though stderr is a pipe.
+    let loud = run_stdin(&["--progress"]);
+    assert_eq!(0, code(&loud), "{}", stderr(&loud));
+    let text = stderr(&loud);
+    assert!(text.contains("Read:"), "ожидался индикатор: {}", text);
+    assert!(
+        text.contains("/*stdout*\\") || text.contains("stdout"),
+        "сводка обязана назвать приёмник: {}",
+        text
+    );
+
+    // The console hook only matters where a summary would print at all, so these two cases write to
+    // a file: with standard output the level drops to one and the reference prints nothing, hook or
+    // no hook (`progress.sh` expects exactly that for "compress pipe to pipe").
+    let to_file = |args: &[&str]| {
+        let mut full = args.to_vec();
+        full.extend_from_slice(&["-f", "in.bin", "-o", "out.zst"]);
+        run(&scratch, &full)
+    };
+
+    // `--no-progress` with the console hook: the meter stays away, the summary does not.
+    let refused = to_file(&["--no-progress", "--fake-stderr-is-console"]);
+    assert_eq!(0, code(&refused), "{}", stderr(&refused));
+    assert!(
+        !stderr(&refused).contains("Read:"),
+        "--no-progress обязан убрать индикатор: {}",
+        stderr(&refused)
+    );
+    assert!(
+        stderr(&refused).contains("out.zst"),
+        "сводка при этом остаётся: {}",
+        stderr(&refused)
+    );
+
+    // And with the hook alone the meter is back, which is what makes the flag meaningful.
+    let console = to_file(&["--fake-stderr-is-console"]);
+    assert_eq!(0, code(&console), "{}", stderr(&console));
+    assert!(
+        stderr(&console).contains("Read:"),
+        "--fake-stderr-is-console обязан включить индикатор: {}",
+        stderr(&console)
+    );
+}
+
 /// `-l` walks the whole chain of frames, skipping skippable ones by their declared length.
 ///
 /// The listing is a header walk, so its edge cases are all about boundaries: an empty file has no

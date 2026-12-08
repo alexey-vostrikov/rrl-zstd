@@ -441,6 +441,26 @@ is named, the safe statement is the descriptor one, which *is* reproduced exactl
 Recorded rather than smoothed over: the fix is a window that is not a whole number of blocks, which
 is a change to the matcher's structuring and not a flag.
 
+**That fix is in, and the boundary moved.** The window is now bytes rather than a block count, and
+the block follows it (`min(128 KiB, window)`) because the format ties the two: a decoder sets
+`blockSizeMax = MIN(windowSize, ZSTD_BLOCKSIZE_MAX)` and rejects a wider block. Every hint from 1 024
+to 131 072 now writes the reference's own window descriptor -
+
+| hint | descriptor | this port | reference |
+|---|---|---:|---:|
+| 1 024 | `0x00` | 483 953 | 484 890 |
+| 4 096 | `0x10` | 346 454 | 346 539 |
+| 16 384 | `0x20` | 299 367 | 299 437 |
+| 65 536 | `0x30` | 294 668 | 294 680 |
+| 65 537 | `0x38` | 294 246 | 294 258 |
+
+- and every one of those frames decodes. Before, 1 024 and 4 096 aborted in the pre-splitter and
+  16 384 / 65 536 produced frames this crate rejected: the tree's descent was bounded by the buffer
+  (`window_blocks * SLICE_SIZE`) instead of by the declared window, so it returned offsets up to
+  131 072 under a 16 KiB window. What remains is the same encoder-side difference as everywhere else
+  in this document, not a window difference: the descriptors are identical and the sizes are within
+  0.02 % to 0.2 %.
+
 ## Dictionaries: indexed, not merely appended
 
 `ZSTD_loadDictionaryContent` does two things, and only the first was here until now: it appends the

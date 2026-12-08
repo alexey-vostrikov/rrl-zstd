@@ -34,6 +34,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 use std::time::SystemTime;
 
 use crate::args::{OutputFormat, ProgressSetting};
@@ -710,8 +711,20 @@ struct OutputFile {
     /// still names the directory the run wrote into), and a swapped *output* keeps the timestamp on
     /// the link instead of passing it to the file the link points at.
     dir: Option<i32>,
-    /// The destination's last path component, for the same call.
+    /// The destination's last path component, for the artefact and for the `dirfd` form of the
+    /// timestamp call.
     name: Option<std::ffi::CString>,
+    /// The destination as written, used for the timestamp when no directory descriptor was kept.
+    ///
+    /// `utimensat` resolves this against the working directory, which is how `UTIL_utime` behaves
+    /// without an `openat`-capable platform - and the only option when the pin was handed back to
+    /// the caller rather than held here.
+    path: Option<std::ffi::CString>,
+    /// The name the SIGINT handler removes, kept alive for as long as the file is registered.
+    artefact: Option<std::ffi::CString>,
+    /// A descriptor this file owns: a duplicate of the pin's, for a destination whose pin the caller
+    /// takes back. Closed when the file is dropped, after the timestamp step used it.
+    owned_dir: Option<i32>,
 }
 
 extern "C" {
@@ -724,6 +737,7 @@ extern "C" {
     ) -> usize;
     fn fflush(stream: *mut core::ffi::c_void) -> core::ffi::c_int;
     fn close(fd: core::ffi::c_int) -> core::ffi::c_int;
+    fn dup(fd: core::ffi::c_int) -> core::ffi::c_int;
     fn fchmod(fd: core::ffi::c_int, mode: u32) -> core::ffi::c_int;
     fn utimensat(
         dirfd: core::ffi::c_int,
@@ -746,16 +760,134 @@ struct Timespec {
     tv_nsec: i64,
 }
 
+/// `g_artefact` and `g_artefactDir` (`fileio.c:392`): the file a Ctrl-C should remove.
+///
+/// The handler runs asynchronously, so everything it touches is a plain static: the descriptor of
+/// the directory the run pinned and the destination's base name, both already in the form the
+/// syscall wants. Nothing here is a `String` or a `PathBuf`, since allocating inside a signal
+/// handler is not allowed.
+static ARTEFACT: AtomicPtr<core::ffi::c_char> = AtomicPtr::new(std::ptr::null_mut());
+static ARTEFACT_DIR: AtomicI32 = AtomicI32::new(-1);
+/// Whether a file is currently registered, so `clear_artefact` can restore the default disposition.
+static ARTEFACT_SET: AtomicBool = AtomicBool::new(false);
+
+/// `INThandler` (`fileio.c:395`): remove the artefact, then exit 2.
+///
+/// `exit(2)` is the reference's code and `sigint-parent-race.sh` asserts it. The removal goes
+/// through the directory descriptor for the reason the rest of the file-handling suite exists:
+/// the parent may already have been replaced, and the name would then reach a stranger.
+extern "C" fn int_handler(_signal: core::ffi::c_int) {
+    extern "C" {
+        fn unlinkat(
+            dirfd: core::ffi::c_int,
+            path: *const core::ffi::c_char,
+            flags: core::ffi::c_int,
+        ) -> core::ffi::c_int;
+        fn write(fd: core::ffi::c_int, buffer: *const core::ffi::c_void, count: usize) -> isize;
+        fn _exit(status: core::ffi::c_int) -> !;
+        fn signal(sig: core::ffi::c_int, handler: usize) -> usize;
+    }
+    const SIGINT: core::ffi::c_int = 2;
+    const SIG_IGN: usize = 1;
+
+    // `signal(sig, SIG_IGN)` first, as the reference does: a second Ctrl-C must not re-enter.
+    // SAFETY: `signal` takes a signal number and a handler; `SIG_IGN` is one of its constants.
+    unsafe {
+        signal(SIGINT, SIG_IGN);
+    }
+    let name = ARTEFACT.load(Ordering::SeqCst);
+    if !name.is_null() {
+        // `UTIL_removeInDir` with an unbound directory (`-1`) resolves the name against the working
+        // directory, which is `AT_FDCWD` to the syscall.
+        let dir = ARTEFACT_DIR.load(Ordering::SeqCst);
+        let dir = if dir < 0 { -100 } else { dir };
+        // SAFETY: the pointer came from a `CString` that is alive until the artefact is cleared, and
+        // `unlinkat` only reads it.
+        unsafe {
+            unlinkat(dir, name, 0);
+        }
+    }
+    // `DISPLAY("\n")`: the reference ends the half-written progress line before exiting.
+    // SAFETY: a one-byte write to stderr; the buffer is a literal with a `'static` lifetime.
+    unsafe {
+        write(2, b"\n".as_ptr().cast(), 1);
+        _exit(2);
+    }
+}
+
+extern "C" {
+    #[link_name = "signal"]
+    fn libc_signal(sig: core::ffi::c_int, handler: usize) -> usize;
+}
+
+/// `signal(2)`, reached through the dynamic linker.
+///
+/// The interposer in `tests/cli-tests/common/parent-race.c` replaces `signal`, and its whole
+/// `sigint` scenario hangs on seeing the CLI install a handler: it raises the signal from inside
+/// that call, after swapping the output's parent. A call bound at link time would never reach it.
+fn signal_handler(sig: core::ffi::c_int, handler: usize) -> usize {
+    extern "C" {
+        fn dlsym(
+            handle: *mut core::ffi::c_void,
+            name: *const core::ffi::c_char,
+        ) -> *mut core::ffi::c_void;
+    }
+    type SignalFn = extern "C" fn(core::ffi::c_int, usize) -> usize;
+
+    // SAFETY: a NUL-terminated symbol name and a null handle are `dlsym`'s contract; the result is
+    // checked before it is called and its signature is libc's `signal`.
+    let resolved = unsafe { dlsym(std::ptr::null_mut(), b"signal\0".as_ptr().cast()) };
+    match unsafe { std::mem::transmute::<*mut core::ffi::c_void, Option<SignalFn>>(resolved) } {
+        // SAFETY: `sig` and `handler` are passed through unchanged.
+        Some(entry) => entry(sig, handler),
+        None => unsafe { libc_signal(sig, handler) },
+    }
+}
+
+/// `addHandler` (`fileio.c:412`): register the output so a Ctrl-C removes it.
+///
+/// Only for a destination that was just created as a regular file - standard output has nothing to
+/// remove, and the reference makes the same exception. The pin's descriptor is passed rather than
+/// the path, so a parent swapped after this point cannot redirect the removal.
+fn add_artefact(dir: Option<i32>, name: &std::ffi::CString) {
+    // The descriptor is `-1` when the pin was handed back rather than held: `UTIL_removeInDir`
+    // still removes the file, resolved against the working directory instead of the descriptor.
+    ARTEFACT_DIR.store(dir.unwrap_or(-1), Ordering::SeqCst);
+    ARTEFACT.store(name.as_ptr().cast_mut(), Ordering::SeqCst);
+    ARTEFACT_SET.store(true, Ordering::SeqCst);
+    // SAFETY: `int_handler` has libc's `signal` signature, and `SIGINT` is 2 on every Linux target
+    // this builds for.
+    signal_handler(2, int_handler as *const () as usize);
+}
+
+/// `clearHandler` (`fileio.c:424`): the output is closed, so a Ctrl-C has nothing to remove.
+fn clear_artefact() {
+    if ARTEFACT_SET.swap(false, Ordering::SeqCst) {
+        // `SIG_DFL` is 0; restoring it means a later Ctrl-C terminates the process as usual.
+        signal_handler(2, 0);
+    }
+    ARTEFACT.store(std::ptr::null_mut(), Ordering::SeqCst);
+    ARTEFACT_DIR.store(-1, Ordering::SeqCst);
+}
+
 impl OutputFile {
     fn create(
-        path: &Path,
+        opened: &Path,
+        written: &Path,
         origin: Option<Origin>,
         dir: Option<i32>,
+        owned_dir: Option<i32>,
         name: Option<std::ffi::CString>,
     ) -> io::Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::io::IntoRawFd;
 
-        let file = File::create(path)?;
+        // `utimensat` needs the whole name when it has no descriptor to resolve against, and it has
+        // to be the name the user asked for: the `/proc/self/fd/N/...` form stops resolving the
+        // moment the pin behind it is released.
+        let full = std::ffi::CString::new(written.as_os_str().as_bytes()).ok();
+
+        let file = File::create(opened)?;
         // The descriptor is handed to C, so `File` must not close it on drop.
         let fd = file.into_raw_fd();
         // SAFETY: `fd` is a live descriptor and "wb\0" is a valid mode.
@@ -768,12 +900,31 @@ impl OutputFile {
             }
             return Err(error);
         }
-        Ok(Self {
+        // `addHandler`: the artefact is this file, reached through the directory that was pinned
+        // when there is one, and by the name the user gave otherwise. The name lives in the struct,
+        // because the handler reads it from a static long after this function returns.
+        let artefact = if name.is_some() {
+            if dir.is_some() {
+                name.clone()
+            } else {
+                full.clone()
+            }
+        } else {
+            None
+        };
+        let this = Self {
             stream,
             origin,
             dir,
             name,
-        })
+            path: full,
+            artefact,
+            owned_dir,
+        };
+        if let Some(name) = &this.artefact {
+            add_artefact(dir, name);
+        }
+        Ok(this)
     }
 
     /// `UTIL_setFDStat`: the source's owner and mode, applied to this descriptor.
@@ -851,6 +1002,10 @@ impl Write for OutputFile {
 
 impl Drop for OutputFile {
     fn drop(&mut self) {
+        // `clearHandler()` comes first in `FIO_compressFilename_dstFile`, and before the stat: from
+        // here on a Ctrl-C has nothing to take back, because the run is about to finish the file
+        // rather than abandon it.
+        clear_artefact();
         // `UTIL_setFDStat` before the close: mode and owner, on the descriptor the run opened. Then
         // `fflush` as part of `fclose`, then `UTIL_utimeInDir` after it - the order in
         // `FIO_compressFilename_dstFile`, and the reason the timestamp survives a swap that lands
@@ -864,12 +1019,25 @@ impl Drop for OutputFile {
         unsafe {
             fclose(self.stream);
         }
-        if let (Some(origin), Some(name)) = (&self.origin, &self.name) {
-            if let Err(error) = OutputFile::take_time_in(self.dir, name, origin) {
-                eprintln!(
-                    "zstd: cannot set the time of the output: {error} ({})",
-                    name.to_string_lossy()
-                );
+        if let Some(origin) = &self.origin {
+            let target = if self.dir.is_some() {
+                self.name.as_ref()
+            } else {
+                self.path.as_ref()
+            };
+            if let Some(target) = target {
+                if let Err(error) = OutputFile::take_time_in(self.dir, target, origin) {
+                    eprintln!(
+                        "zstd: cannot set the time of the output: {error} ({})",
+                        target.to_string_lossy()
+                    );
+                }
+            }
+        }
+        if let Some(fd) = self.owned_dir {
+            // SAFETY: the descriptor was duplicated for this file and is closed exactly once.
+            unsafe {
+                close(fd);
             }
         }
     }
@@ -982,6 +1150,23 @@ fn output_error(path: &Path, error: &io::Error) -> String {
 /// The order is the reference's and every step of it matters under a swapped parent: the directory
 /// is pinned first, then the name is asked about with `stat`, and only then is the file created
 /// through the descriptor. Pinning after the `stat` would pin the replacement.
+///
+/// `dup(2)`: a second descriptor for the same open file.
+///
+/// Used for a destination whose directory pin the caller takes back for its own use: the copy keeps
+/// the directory reachable for the timestamp and for the SIGINT artefact, which both run later.
+fn dup_fd(fd: i32) -> i32 {
+    // SAFETY: `fd` is an open descriptor owned by the pin.
+    let copy = unsafe { dup(fd) };
+    if copy < 0 {
+        // A pin that cannot be duplicated leaves the name-based path, which is what the reference
+        // does when no descriptor is available at all.
+        return -1;
+    }
+    copy
+}
+
+/// Create the destination, through the pinned directory when there is one.
 fn create_output(
     options: &Options,
     pinned: Option<&PinnedDir>,
@@ -1011,10 +1196,11 @@ fn create_output(
         _ => own_dir.as_ref(),
     };
     let child = holder.and_then(|dir| dir.child(path));
-    let descriptor = holder.map(PinnedDir::descriptor);
 
     // `UTIL_stat(dstFileName, ...)`, then `prefs->overwrite`: the refusal belongs here, where the
-    // reference has it, rather than at the point the name is chosen.
+    // reference has it, rather than at the point the name is chosen. It comes before the duplicate
+    // below, so a refused destination leaves no descriptor behind - the suite that runs 64 rejected
+    // inputs under `ulimit -n 32` measures exactly that.
     if stat_name(path) && !options.force {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -1022,9 +1208,23 @@ fn create_output(
         ));
     }
 
+    // The descriptor is only passed when the pin outlives the output. A destination in its own
+    // directory gets a pin the caller may drop, so the descriptor is duplicated: the copy lives as
+    // long as this file does, which is what the timestamp and the SIGINT artefact need.
+    let (descriptor, owned_dir) = match (holder, own_dir.is_none()) {
+        (Some(dir), true) => (Some(dir.descriptor()), None),
+        (Some(dir), false) => {
+            // The duplicate is the one this file owns: closing the pin's own descriptor would leave
+            // the caller holding a pin whose directory is gone.
+            let copy = dup_fd(dir.descriptor());
+            (Some(copy), if copy >= 0 { Some(copy) } else { None })
+        }
+        (None, _) => (None, None),
+    };
+
     let created = match child {
-        Some(child) => OutputFile::create(&child, origin, descriptor, name),
-        None => OutputFile::create(path, origin, descriptor, name),
+        Some(child) => OutputFile::create(&child, path, origin, descriptor, owned_dir, name),
+        None => OutputFile::create(path, path, origin, descriptor, owned_dir, name),
     };
     if created.is_ok() {
         if let Some(dir) = own_dir {
@@ -2353,14 +2553,52 @@ fn destination(
     };
     // `--output-dir-flat`: the reference keeps only the file name, dropping the input's own
     // directories, so `d1/x` and `d2/x` both want `out/x.zst` - a collision the caller refuses.
-    let path = match &options.output_dir {
-        Some(dir) => match named.file_name() {
+    // `--output-dir-mirror` keeps the path instead, so the two land in different directories.
+    let path = match (&options.output_dir, &options.output_dir_mirror) {
+        (_, Some(root)) => {
+            let dir = mirrored_dir(root, input)?;
+            std::fs::create_dir_all(&dir)
+                .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+            match named.file_name() {
+                Some(name) => dir.join(name),
+                None => dir.join(&named),
+            }
+        }
+        (Some(dir), None) => match named.file_name() {
             Some(name) => dir.join(name),
             None => named,
         },
-        None => named,
+        (None, None) => named,
     };
     Ok(Some(path))
+}
+
+/// `UTIL_createMirroredDestDirName`: the input's own directory, under `root`.
+///
+/// `trimPath` removes one leading `./` and then one leading `/`, which is what makes the absolute
+/// form land under `ROOT/tmp/...` rather than at the filesystem root - `directory-mirror.sh`
+/// exercises all three spellings (`src/x`, `./src/x`, `/abs/src/x`).
+///
+/// A name with a `..` component is refused rather than written somewhere outside the root: the
+/// reference's `isFileNameValidForMirroredOutput` refuses it, and `FIO_compressMultipleFilenames`
+/// prints `zstd: --output-dir-mirror cannot compress '%s' into '%s'` and marks the run failed.
+fn mirrored_dir(root: &Path, input: &Path) -> Result<PathBuf, String> {
+    let text = input.to_string_lossy();
+    if text.split('/').any(|part| part == "..") {
+        return Err(format!(
+            "zstd: --output-dir-mirror cannot compress '{}' into '{}'",
+            text,
+            root.display()
+        ));
+    }
+    let trimmed = text.strip_prefix("./").unwrap_or(&text);
+    let trimmed = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    let trimmed = Path::new(trimmed);
+    let parent = match trimmed.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    Ok(root.join(parent))
 }
 
 /// The input must never be the output, with or without `-f` - `FIO_openDstFile`'s identity check.

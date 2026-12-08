@@ -473,6 +473,9 @@ pub struct Options {
     pub fake_stderr_is_console: bool,
     /// `--output-dir-flat`: every output goes into this directory, without the input's own path.
     pub output_dir: Option<PathBuf>,
+    /// `--output-dir-mirror`: the input's own path is reproduced under this root, so `a/b/x`
+    /// becomes `ROOT/a/b/x.zst`.
+    pub output_dir_mirror: Option<PathBuf>,
     /// `--exclude-compressed`: skip an input that is already a zstd file.
     pub exclude_compressed: bool,
     /// `-M`, `--memory`, `--memlimit*`: the memory ceiling, in bytes, resolved from a 32-bit
@@ -523,6 +526,7 @@ impl Default for Options {
             file_count: 0,
             dictionary: None,
             output_dir: None,
+            output_dir_mirror: None,
             exclude_compressed: false,
             memory_limit: None,
             verbose: 0,
@@ -817,9 +821,9 @@ fn apply_long(
             }
             options.output_dir = Some(PathBuf::from(raw));
         }
-        // Only the refusal of an empty name is reproduced: mirroring the input tree is a separate
-        // behaviour, and a non-empty value stays recorded as unsupported rather than silently
-        // writing files flat.
+        // `--output-dir-mirror`: the input's own path is reproduced under this root, so `a/b/x`
+        // becomes `ROOT/a/b/x.zst`. The empty name is refused with the same sentence as
+        // `--output-dir-flat`, because both go through `FIO_setOutputDir`.
         "output-dir-mirror" => {
             let raw = match &value {
                 Some(raw) => raw.clone(),
@@ -831,7 +835,7 @@ fn apply_long(
                         .to_string(),
                 ));
             }
-            record(options, "--output-dir-mirror");
+            options.output_dir_mirror = Some(PathBuf::from(raw));
         }
         "exclude-compressed" => options.exclude_compressed = true,
         "memory" | "memlimit" | "memlimit-decompress" => {

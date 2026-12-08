@@ -152,13 +152,28 @@ fn main() -> ExitCode {
     // `FIO_setNbWorkers` and `FIO_setJobSize` in a build without `ZSTD_MULTITHREAD`: the thread
     // count is accepted but there are no threads, and a job size in single-thread mode does
     // nothing. Both sentences are the reference's, trailing space included, and both are gated on
-    // display level 2. The default worker count (1) does not print the first one here; only an
-    // explicit `-T`/`--threads` above zero does, which is the part platform.sh detects.
+    // display level 2.
+    //
+    // The first one is deliberately narrower than a build without `ZSTD_MULTITHREAD`. There
+    // `init_nbWorkers` returns 1 whatever the default argument is (`zstdcli.c:820-834`, the
+    // `#else` arm), so `zstdcli.c:1630` leaves `nbWorkers` at 1 unless `-T0`/`--single-thread`
+    // says otherwise, and `FIO_setNbWorkers` prints the note on *every* compressing run - measured:
+    // `-3 f -o out` and `-B512K -3 f -o out` print it, `-T0`, `--single-thread` and `-q` do not.
+    // This port prints it only when `-T`/`--threads` was spelled above zero, because the shipped
+    // reference is a multithreaded build: it prints the note never (`zstdcli.c:639` keeps it behind
+    // `#ifndef ZSTD_MULTITHREAD`), and the suite's recordings under `tests/cli-tests/**` are that
+    // build's output - not one `.exact` or `.glob` there contains the sentence. Taking the no-MT
+    // rule in full would add a line to every run and take the suite apart.
+    //
+    // What still needs the note is `common/platform.sh:36`, which greps it out of
+    // `echo hello | zstd -v -T2` to decide whether the suite runs without threads. That probe
+    // spells `-T2`, so it is answered and the suite takes its no-thread path.
     //
     // They are gated on `run_level`, not on `display_level`: `zstdcli.c:1596` lowers level 2 to 1
     // when the output is standard output, and that happens at line 1596, *before* the
-    // `FIO_setNbWorkers` call at 1631 that prints these two. Measured against a reference built
-    // with `make zstd-nomt`: `-T2 -c f` prints nothing, `-T2 -f f -o out` prints the note.
+    // `FIO_setNbWorkers` call at 1631 that prints these two. Measured against both builds:
+    // `-T2 -c f` prints nothing, `-T2 -f f -o out` prints the note in a no-MT build and nothing in
+    // the shipped one.
     if options.mode == Mode::Compress {
         if matches!(options.threads, Some(threads) if threads > 0) && run_level(&options) >= 2 {
             eprintln!("Note : multi-threading is disabled ");

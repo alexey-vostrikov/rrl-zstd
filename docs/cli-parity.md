@@ -60,6 +60,19 @@ is refused with the reference's `zstd: error 1 : Rsyncable mode is not compatibl
 mode`. Decompression with `-T` other than one keeps the reference's
 `Warning : decompression does not support multi-threading`, which is true here as well.
 
+One deliberate narrowing, measured rather than assumed. In a build without `ZSTD_MULTITHREAD`,
+`init_nbWorkers` returns 1 whatever the default argument is (`zstdcli.c:820-834`, the `#else` arm),
+so `nbWorkers` is 1 unless `-T0`/`--single-thread` says otherwise and the note prints on *every*
+compressing run - `-3 f -o out` and `-B512K -3 f -o out` both print it. This port prints it only when
+`-T`/`--threads` was spelled above zero. The reason is that the shipped reference is a
+multithreaded build, which never prints the note at all (`zstdcli.c:639` keeps it behind
+`#ifndef ZSTD_MULTITHREAD`), and the recordings this port is measured against under
+`tests/cli-tests/**` are that build's output: not one `.exact` or `.glob` there contains the
+sentence, so taking the no-MT rule in full would add a line to every run and take the suite apart.
+What does need the note is `common/platform.sh:36`, which greps it out of
+`echo hello | zstd -v -T2` to decide whether the suite runs without threads; that probe spells `-T2`,
+so it is answered and the suite takes its no-thread path.
+
 That is enough for the three multithreading scripts: `compression/mt-stream-size.sh` and
 `determinism/multithread.sh` see `multi-threading is disabled` from `common/platform.sh` and take
 their no-MT skip path, while `compression/multi-threaded.sh` exercises the flags, round-trips every

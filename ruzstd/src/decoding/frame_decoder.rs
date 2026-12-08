@@ -219,16 +219,26 @@ impl FrameDecoder {
                 state.using_dict = Some(dict_id);
             }
             None => {
-                // A raw-content dictionary has no id to name, so a frame written against one
-                // carries no dictionary-id field at all. The reference still decodes it with
-                // whatever dictionary the caller attached (`ZSTD_decompressBegin_usingDict`),
-                // and ignores the attachment only when the frame names a different one. Keying
-                // the lookup on the header alone made every such frame fail with
-                // `NotEnoughBytesInDictionary { got: 0 }` - the attachment was in `dicts`, but
-                // nothing ever asked for it.
-                if let Some(dict) = self.dicts.get(&0) {
-                    state.decoder_scratch.init_from_dict(dict);
-                    state.using_dict = Some(0);
+                // A frame with no dictionary-id field names no dictionary. The reference applies
+                // whatever the caller attached before reading the header
+                // (`ZSTD_decompressBegin_usingDict`) and checks the id only when the frame carries
+                // one, so the attachment is the answer here. A raw-content dictionary has id 0,
+                // which is why looking up `dicts.get(&0)` happened to work for it; a formatted
+                // dictionary lives under its non-zero id and stayed unused, which is what made
+                // such frames fail with `UninitializedHuffmanTable`: the treeless literals block
+                // takes its table from the dictionary.
+                //
+                // Several attachments make the choice genuinely ambiguous - this API, unlike the
+                // reference's context, can hold more than one - so that case is an error rather
+                // than the first entry.
+                match self.dicts.len() {
+                    0 => {}
+                    1 => {
+                        let dict = self.dicts.values().next().expect("length checked");
+                        state.decoder_scratch.init_from_dict(dict);
+                        state.using_dict = Some(dict.id);
+                    }
+                    attached => return Err(err::AmbiguousDict { attached }),
                 }
             }
         }

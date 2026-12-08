@@ -518,5 +518,9 @@ the reference, both given `-D`.
 
 A raw-content dictionary has no id, so frames written against one carry no dictionary-id field.
 `FrameDecoder::reset` used to look the dictionary up by that field alone and therefore never applied
-the attached one; it now falls back to the attached dictionary (id 0) when the frame names none, as
-`ZSTD_decompressBegin_usingDict` does.
+the attached one; it now falls back to the single attached dictionary when the frame names none, as
+`ZSTD_decompressBegin_usingDict` does. The fallback is not keyed on id zero - a formatted dictionary
+lives under its non-zero id, and a frame written against one with `--no-dictID` (now honoured: the
+id is withheld from the header, the dictionary is still searched) carries no field either. More than
+one attachment with no id in the frame is refused as ambiguous, since the reference's context holds
+exactly one dictionary and this API's map can hold several.

@@ -1959,9 +1959,18 @@ fn compress(
     compressor.set_row_match_finder(options.row_match_finder);
     // `-D` on compression: the dictionary's content becomes the window's prefix, so the first block
     // already finds matches inside it, and its id goes into the header when it has one.
+    //
+    // `--no-dictID` is `ZSTD_c_dictIDFlag = 0`: the id is withheld from the header, not from the
+    // compression. The frame then decodes only when the caller supplies the same dictionary, which
+    // is the reference's contract for the flag and why it is legal to write such a frame.
     if let Some(path) = &options.dictionary {
         let dictionary = load_dictionary(path)?;
-        compressor.set_dictionary(dictionary.content, dictionary.id);
+        let id = if options.no_dict_id {
+            None
+        } else {
+            dictionary.id
+        };
+        compressor.set_dictionary(dictionary.content, id);
     }
     let read_count = Rc::new(Cell::new(0u64));
     let written_count = Rc::new(Cell::new(0u64));

@@ -4106,4 +4106,125 @@ mod dictionary_is_searched {
             );
         }
     }
+
+    /// The dictionary is dropped at the block whose *end* passes `dictEnd + maxDistance`.
+    ///
+    /// The round trip above checks that a multi-block dictionary frame decodes; it does not pin the
+    /// moment of the cutoff, because its input is consumed by the first block's one long match and
+    /// nothing later in the frame needs the dictionary. This test puts the only possible use of the
+    /// dictionary where the cutoff decides the outcome: the source is filler followed by a copy of
+    /// the dictionary, and the copy sits far enough into the frame that the only candidate able to
+    /// match it is the dictionary itself, at a distance wider than the window.
+    ///
+    /// The rule is the reference's (`ZSTD_checkDictValidity`, and its decoder counterpart in
+    /// `ZSTD_checkContinuity`): the dictionary stays usable for a whole block while the block's end
+    /// is within `dictEnd + maxDistance`, and is dropped for the next block once the end passes it.
+    /// A frame that kept it reachable would carry that out-of-window offset and no decoder would
+    /// accept it. So decoding is the assertion, and the cutoff is what makes it true.
+    #[test]
+    fn a_dictionary_is_dropped_at_the_block_whose_end_passes_the_window() {
+        use crate::encoding::parameters::CompressionParameters;
+
+        // Window 512 KiB, blocks 128 KiB, dictionary 40 KiB at the very end of a 600 000-byte
+        // source. dictEnd + 512 KiB = 564 288, so the last block (524 288..600 000) is the first
+        // whose end passes it. The copy starts at 560 000, and the dictionary starts at -40 000
+        // in the frame's history: the match's offset would be 600 000, wider than the window.
+        const WINDOW_LOG: u32 = 19;
+        let dictionary = bytes(40_000, 0x9abc_def0);
+        let mut data = bytes(600_000 - dictionary.len(), 0x1234_5678);
+        data.extend_from_slice(&dictionary);
+
+        for level_number in [1, 9] {
+            // `window_blocks` is the matcher's window in 128 KiB slices; `with_window_log` only
+            // adjusts the row's hash/chain logs, so the count has to be set to match.
+            let mut parameters =
+                CompressionParameters::for_size(numeric(level_number), Some(data.len() as u64));
+            parameters.window_blocks = 1usize << (WINDOW_LOG - 17);
+            let parameters = parameters.with_window_log(WINDOW_LOG);
+            let mut compressor =
+                FrameCompressor::with_parameters(parameters, Some(data.len() as u64));
+            compressor.set_dictionary(dictionary.clone(), None);
+            let mut frame = Vec::new();
+            compressor.set_source(data.as_slice());
+            compressor.set_drain(&mut frame);
+            compressor.compress();
+
+            assert_eq!(
+                data,
+                decompress(&frame, Some(&dictionary)),
+                "уровень {level_number}: кадр с блоком, чей конец перешёл dictEnd + maxDistance, \
+                 обязан декодироваться - иначе словарь не был отсечён и в кадр попал offset шире окна"
+            );
+        }
+    }
+
+    /// An attached formatted dictionary is applied when the frame names no id.
+    ///
+    /// A formatted dictionary lives under its non-zero id, so the old fallback - look up the
+    /// attachment under id zero, the raw-content dictionary's key - never found it. The fixture
+    /// frame's literals are written treeless (the table comes from the dictionary), so a decoder
+    /// that ignores the attachment fails here with `UninitializedHuffmanTable`, which is exactly
+    /// the failure the CLI reproduction showed.
+    #[test]
+    fn a_formatted_dictionary_decodes_a_frame_that_names_no_id() {
+        extern crate std;
+        use crate::decoding::dictionary::Dictionary;
+        use crate::decoding::errors::FrameDecoderError;
+        use std::fs;
+
+        let dictionary_bytes = fs::read("./dict_tests/dictionary").expect("словарь из репозитория");
+        let dictionary = Dictionary::decode_dict(&dictionary_bytes).expect("словарь разбирается");
+        let dict_id = dictionary.id;
+        assert_ne!(0, dict_id, "у форматированного словаря ненулевой id");
+
+        let frame = fs::read("./dict_tests/files/auditd.service.zst").expect("кадр из репозитория");
+        // FHD 0x67: dictionary_id_flag = 3 (four bytes, at 5..9) and singleSegment = 1, so the
+        // window descriptor is absent and the four bytes after the descriptor are the id.
+        assert_eq!(0x67, frame[4], "у фикстуры ожидался descriptor 0x67");
+        let mut without_id = Vec::with_capacity(frame.len() - 4);
+        without_id.extend_from_slice(&frame[..4]);
+        without_id.push(frame[4] & 0xfc);
+        without_id.extend_from_slice(&frame[9..]);
+        let expected = fs::read("./dict_tests/files/auditd.service").expect("оригинал");
+
+        let mut decoder = FrameDecoder::new();
+        decoder
+            .add_dict(dictionary)
+            .expect("регистрация словаря не может падать");
+        let mut out = alloc::vec![0u8; expected.len() + 64];
+        let written = decoder
+            .decode_all(&without_id, &mut out)
+            .expect("кадр без поля id с приложенным форматированным словарём обязан читаться");
+        assert_eq!(expected, &out[..written], "содержимое обязано совпасть");
+
+        // The same frame names id 618557512. A dictionary registered under any other id is a
+        // mismatch and must stay one: this is `dictionaries/dictionary-mismatch.sh`'s gate, and
+        // the fallback above must not turn it into "use whatever is attached".
+        let mut wrong = Dictionary::decode_dict(&dictionary_bytes).expect("словарь разбирается");
+        wrong.id = dict_id.wrapping_add(1);
+        let mut decoder = FrameDecoder::new();
+        decoder.add_dict(wrong).expect("регистрация");
+        let err = decoder.decode_all(&frame, &mut out);
+        assert!(
+            matches!(err, Err(FrameDecoderError::DictNotProvided { dict_id: asked }) if asked == dict_id),
+            "чужой id обязан быть Dictionary mismatch, получено: {:?}",
+            err
+        );
+
+        // And with two attachments the no-id frame is genuinely ambiguous: refusing is the only
+        // honest answer this API can give, since the reference's context has room for one.
+        let mut second = Dictionary::decode_dict(&dictionary_bytes).expect("словарь разбирается");
+        second.id = dict_id.wrapping_add(1);
+        let mut decoder = FrameDecoder::new();
+        decoder
+            .add_dict(Dictionary::decode_dict(&dictionary_bytes).expect("словарь разбирается"))
+            .expect("регистрация первого");
+        decoder.add_dict(second).expect("регистрация второго");
+        let err = decoder.decode_all(&without_id, &mut out);
+        assert!(
+            matches!(err, Err(FrameDecoderError::AmbiguousDict { attached: 2 })),
+            "два словаря без id в кадре обязаны быть явной ошибкой, получено: {:?}",
+            err
+        );
+    }
 }

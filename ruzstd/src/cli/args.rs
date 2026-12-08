@@ -1720,6 +1720,112 @@ mod tests {
         }
     }
 
+    /// `--adapt[=min=#,max=#]` as the no-MT reference resolves it; every expected pair below was
+    /// measured with `-vvvv` against `/tmp/ref-nomt/zstd` 1.6.0. A bare flag keeps
+    /// `ZSTD_minCLevel()`/`ZSTD_maxCLevel()`, and each bound is clamped on its own before the
+    /// `min > max` comparison, so `min=200000` alone is 22, not a refusal.
+    #[test]
+    fn adapt_is_clamped_like_the_reference() {
+        for (text, expected) in [
+            ("--adapt", (-131_072, 22)),
+            ("--adapt=min=-200000", (-131_072, 22)),
+            ("--adapt=max=-200000", (-131_072, -131_072)),
+            ("--adapt=min=200000", (22, 22)),
+            ("--adapt=min=-200000,max=-200000", (-131_072, -131_072)),
+            ("--adapt=min=1,max=200000", (1, 22)),
+            ("--adapt=min=200000,max=200000", (22, 22)),
+            ("--adapt=min=9,max=9", (9, 9)),
+            // `readIntFromChar` carries `readU32FromCharChecked`'s suffixes: `1K` is 1024, which
+            // the clamp then reduces to 22; `K` alone is zero.
+            ("--adapt=min=K", (0, 22)),
+            ("--adapt=min=1K", (22, 22)),
+            ("--adapt=min=-1K", (-1024, 22)),
+            ("--adapt=min=1KiB,max=2MiB", (22, 22)),
+            ("--adapt=min=2,max=2MiB", (2, 22)),
+            ("--adapt=min=", (0, 22)),
+        ] {
+            let options = parsed(&[text, "f"]);
+            assert_eq!(Some(expected), options.adapt, "{text}");
+            assert!(
+                options.refusals().is_empty(),
+                "{text} must not be refused: {:?}",
+                options.refusals()
+            );
+        }
+        assert_eq!(None, parsed(&["f"]).adapt, "no flag, no range");
+    }
+
+    /// `zstdcli.c:1649-1650` pulls the level into the clamped range even in a build that never
+    /// adapts. Measured: `--adapt=min=1,max=5 -19` and `-5` produce the same 2 MB frame, and
+    /// `-19` alone does not.
+    #[test]
+    fn adapt_pulls_the_level_into_its_range() {
+        let mut inside = parsed(&["-3", "--adapt", "f"]);
+        resolve(&mut inside);
+        assert_eq!(Level::Numeric(3), inside.level, "the default range holds 3");
+
+        let mut narrowed = parsed(&["-19", "--adapt=min=1,max=5", "f"]);
+        resolve(&mut narrowed);
+        assert_eq!(Level::Numeric(5), narrowed.level);
+
+        let mut raised = parsed(&["-19", "--adapt=min=200000", "f"]);
+        resolve(&mut raised);
+        assert_eq!(Level::Numeric(22), raised.level);
+
+        let mut fast = parsed(&["--fast=5", "--adapt=min=1,max=2", "f"]);
+        resolve(&mut fast);
+        assert_eq!(
+            Level::Numeric(1),
+            fast.level,
+            "-5 is below the range, so it becomes 1"
+        );
+
+        // The reference would run the ceiling-only range at -131072; this encoder stops at -999.
+        let mut floored = parsed(&["--adapt=max=-200000", "f"]);
+        resolve(&mut floored);
+        assert_eq!(Level::Numeric(-999), floored.level);
+    }
+
+    /// The two failure shapes `parseAdaptParameters` has: a malformed or incoherent range is
+    /// `badUsage` - the whole argument and the usage block - while a number past `INT_MAX` exits
+    /// from `readIntFromChar` with its own sentence. Both measured against the no-MT reference.
+    #[test]
+    fn adapt_refuses_what_the_reference_refuses() {
+        for text in [
+            "--adapt=min=9,max=1",
+            "--adapt=",
+            "--adapt=min=1,max=",
+            "--adapt=min=1,maxx=2",
+            "--adapt=min=+5",
+            "--adapt=min=1,",
+            "--adapt=min=1,junk",
+            "--adapt=1",
+        ] {
+            let error = parse([text.into(), "f".into()]).unwrap_err();
+            assert_eq!(
+                format!("Incorrect parameter: {text} "),
+                error.message(),
+                "{text}"
+            );
+        }
+        // 3 000 000 000 fits a `u32` but not an `int`; 4G overflows the 32-bit accumulator's
+        // shift. Both are `readIntFromChar`'s sentence, trailing space included.
+        for text in [
+            "--adapt=max=3000000000",
+            "--adapt=min=3000000000",
+            "--adapt=min=4G",
+            "--adapt=min=99999999999999999999",
+            "--adapt=min=-3000000000",
+        ] {
+            let error = parse([text.into(), "f".into()]).unwrap_err();
+            assert_eq!(
+                "error: numeric value overflows 32-bit int ",
+                error.message(),
+                "{text}"
+            );
+        }
+    }
+
     /// `--format` takes five values in the reference's help. Whatever this build writes is parsed,
     /// and the rest have to be refused by the value's name rather than silently ignored - `xz` and
     /// `lzma` are refused by value in every configuration, `gzip` and `lz4` unless their feature is

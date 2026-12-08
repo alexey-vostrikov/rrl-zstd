@@ -412,3 +412,26 @@ which is the only thing this port counts as parity.
 
 Recorded rather than smoothed over: the fix is a window that is not a whole number of blocks, which
 is a change to the matcher's structuring and not a flag.
+
+## Dictionaries: indexed, not merely appended
+
+`ZSTD_loadDictionaryContent` does two things, and only the first was here until now: it appends the
+dictionary to the window **and** fills the search tables with every position of it
+(`ZSTD_fillHashTable`, `ZSTD_fillDoubleHashTable`, `ZSTD_insertAndFindFirstIndex`, per strategy).
+Appending alone leaves the dictionary reachable by offset but invisible to the search, so no match
+into it is ever found.
+
+Measured with a dictionary trained by the reference on 50 samples of 1 000 bytes, applied to a
+1 000-byte source:
+
+| | bytes |
+|---|---:|
+| reference `-D` | 315 |
+| this build, dictionary appended only | 555 |
+| this build, without a dictionary at all | 551 |
+| this build, dictionary indexed | 388 |
+
+The 300 000-byte case shows the remaining difference is not in this path: the reference writes
+92 355 with the dictionary, this build 91 344, and both write 92 167 without one. Using the
+dictionary more effectively than the reference is not parity, it is the same search difference
+documented above - which is why dictionary frames are not claimed as byte-identical.

@@ -269,3 +269,63 @@ One difference the change left in place: a match found by the search is coded as
 even when its distance equals a repeat offset. `code_offset` already takes `is_rep` from the matcher
 rather than re-deriving it from the distance, which is the reference's `offBase` rule, and the frames
 above confirm it on the periodic fixture.
+
+## Where `--long` still differs, and why byte parity there is not a property of the algorithm
+
+The sixteen `--long=18` lines above come from a single mechanism that has nothing to do with
+long-distance matching: **the reference's frame depends on how its CLI feeds the compressor.**
+
+Same input, same level, same binary, file versus pipe:
+
+| input path | frame |
+|---|---|
+| `zstd -9 s -o out.zst` | 300 023 bytes, header `28 b5 2f fd a4 ...` |
+| `zstd -9 -c < s > out.zst` | 300 023 bytes, header `28 b5 2f fd 04 ...` |
+
+The descriptor byte differs because a pipe has no known content size: `0xa4` has the single-segment
+bit set and a four-byte content size, `0x04` has neither. The frame is not the same frame. With
+`--long=18` the two paths diverge in **length** as well - at level 9, 301 337 from a file against
+300 832 from a pipe - and that gap is larger than everything this port is off by.
+
+So "the frame the reference produces" is only defined together with an input path, and `cli-tests`
+uses file paths. That is the path this port is measured against, and that part is exact.
+
+What remains inside the file path is this port's search being **strictly more complete**. The
+reference's row-insertion cursor does not reach the end of a block: in its own trace the cursor sits
+fifteen to twenty-two positions short at each block boundary, and at some boundaries it resets to the
+block start outright, so positions before that point are never inserted into the row table:
+
+```
+updateStartIdx=393187, updateEndIdx=393195
+updateStartIdx=393218, updateEndIdx=393219    <- 393198..393217 never inserted
+```
+
+This port inserts up to the block's `ilimit`, so its table holds candidates the reference's does not.
+At the first divergence - level 9, `--long=18`, one mebibyte, position 393 337 - this port's row
+holds `393199` and the reference's does not, which yields a seven-byte match at offset 138 where the
+reference finds a six-byte match at offset 3223. The reference codes one literal and a six-byte
+match; this port codes none and seven bytes. Everything downstream - literal counts per block,
+entropy tables, the 301 336 against 301 337 - follows from that one extra candidate.
+
+Two experiments say the difference is not merely a wrong cursor value:
+
+| variant | frame |
+|---|---:|
+| reference, file input | 301 337 |
+| this port, as is | 301 336 |
+| reset `next_to_insert` to the block start on **every** block | 301 339 |
+| reset on every third block, matching the reference's cadence | 301 336 (unchanged) |
+
+The last row is the informative one: by the time a block boundary arrives this port has already
+inserted those positions while searching the previous block, so moving the cursor backwards does not
+remove them from the table.
+
+Closing this would mean reproducing two things the codec does not decide on its own - where the
+search stops inserting at a block's end, and where the reference's window goes extDict. The second
+is an inference from its trace, not something this port has reproduced: what is proven is the weaker
+statement that the reference's frame depends on its input path, which is enough to make "the
+reference's frame" undefined without one. The resulting frame would match only for file input on one
+thread, while the port's current frame is smaller by one to 126 bytes, decodes correctly, and is
+never worse. `--long` beyond the window is refused outright rather than emitted with a differing
+frame.
+

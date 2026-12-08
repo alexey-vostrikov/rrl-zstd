@@ -108,7 +108,7 @@ whole directory failing.
 | `progress/{progress,no-progress}.sh` | the progress meter. |
 
 | `dict-builder/*` | none: `--train`, its sample-count refusals (exit 14) and its texts are implemented, and all three scripts pass. The trainer is this crate's own LMC raw-content builder rather than the reference's fastCover/COVER/legacy, so the *bytes* of a dictionary are not the reference's — stated at level 2 by the binary itself. |
-| `dictionaries/*` (2) | `-D` in the decoder. `setup_once` now succeeds, so the directory runs; both scripts then ask the decoder to read a dictionary-compressed frame (`zstd -t … -D dicts/0`, `zstd -D http-dict-missing-symbols`), and `-D` is refused for both directions because the *encoder* cannot attach one. The decoder does have `add_dict`, so the gap is the CLI wiring, not the codec. |
+| `dictionaries/*` (2) | `-D` on the **encoder**. `setup_once` succeeds, so the directory runs, and the decoder half works (`zstd -t … -D dicts/0` is implemented and reads both formatted and raw dictionaries). What these scripts also do is compress with a dictionary (`zstd files/0 -D dicts/0`), which needs matching against the dictionary content and its id in the frame header - ZSTD-4.14.1. |
 | `basic/bench-decompress-multiple.sh` | `-b` over several files. |
 | `cltools/{zstdgrep,zstdless}.sh` | the two wrapper scripts, which the suite installs next to the binary. |
 | `compression/golden.sh` | `--output-dir-mirror` refused (`would change which files are written`), beside `-rf` and `--target-compressed-block-size`. |

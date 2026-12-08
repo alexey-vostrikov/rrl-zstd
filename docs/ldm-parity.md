@@ -483,3 +483,40 @@ The 300 000-byte case shows the remaining difference is not in this path: the re
 92 355 with the dictionary, this build 91 344, and both write 92 167 without one. Using the
 dictionary more effectively than the reference is not parity, it is the same search difference
 documented above - which is why dictionary frames are not claimed as byte-identical.
+
+### The strategies the section above did not reach
+
+`fast`, `dfast` and the suffix store were filled at load. The row finder (levels 5..12), the hash
+chain (narrow windows) and the binary tree (levels 13 and up) were not: `load_dictionary_content`
+called `register_upto`, which is a suffix-store fill and returns immediately for those levels. Their
+lazy catch-up would have indexed the dictionary on the first search, except that the block path's
+"limited update after a very long match" (`ZSTD_buildSeqStore`) moves their cursors to `blockStart -
+192` before that search: of a 40 000-byte dictionary only its last 192 bytes were ever entered.
+
+The flat strategies had a second, independent bound: `window_low` was measured from the end of the
+block (`iend - window`), while `ZSTD_getLowestPrefixIndex` answers `window.dictLimit` whenever
+`loadedDictEnd != 0` - the whole dictionary is valid while its last byte is inside the window,
+whatever the distance. With a 40 000-byte source and a 65 536-byte window the bound landed at 14 464
+and cut the dictionary out.
+
+Measured with a raw-content dictionary equal to the input (`datagen -g40000`, the dictionary is the
+same 40 000 bytes, so each block is one long match at offset 40 000):
+
+| level | before | after | reference |
+|---:|---:|---:|---:|
+| 1 | 4 932 | 48 | 48 |
+| 2 | 4 824 | 47 | 36 |
+| 3 | 4 584 | 27 | 23 |
+| 4 | 4 695 | 27 | 23 |
+| 5 | 12 956 | 35 | 23 |
+| 9 | 12 630 | 28 | 23 |
+| 19 | 11 937 | 23 | 24 |
+
+Without a dictionary the same seven levels are unchanged (13 798 / 13 648 / 13 179 / 13 342 /
+13 044 / 12 732 / 12 006), and every frame above decodes to the original with this crate and with
+the reference, both given `-D`.
+
+A raw-content dictionary has no id, so frames written against one carry no dictionary-id field.
+`FrameDecoder::reset` used to look the dictionary up by that field alone and therefore never applied
+the attached one; it now falls back to the attached dictionary (id 0) when the frame names none, as
+`ZSTD_decompressBegin_usingDict` does.

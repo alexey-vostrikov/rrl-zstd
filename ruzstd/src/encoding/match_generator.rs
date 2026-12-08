@@ -822,6 +822,15 @@ struct RowFinder {
     tags: Vec<u8>,
     /// The reference's `ms->nextToUpdate` for this structure.
     next_to_insert: usize,
+    /// Absolute start of the frame's dictionary, or zero when the frame has none.
+    ///
+    /// `ZSTD_getLowestMatchIndex` answers `window.lowLimit` while a dictionary is loaded
+    /// (`zstd_lazy.c:1204..1207`), not `curr - maxDistance`, so the whole dictionary stays
+    /// searchable. Positions here carry the frame's reserved prefix, hence `WINDOW_START_INDEX`.
+    dict_low: usize,
+    /// Absolute end of that dictionary, or zero when the frame has none. Cleared once
+    /// `ZSTD_checkDictValidity` would have invalidated it.
+    dict_end: usize,
 }
 
 // Staged port: the structure and its hashes are complete and tested, the search path does not call
@@ -846,6 +855,8 @@ impl RowFinder {
             slots: Vec::new(),
             tags: Vec::new(),
             next_to_insert: 0,
+            dict_low: 0,
+            dict_end: 0,
         }
     }
 
@@ -939,6 +950,21 @@ impl RowFinder {
         self.next_to_insert = target;
     }
 
+    /// `ZSTD_row_update`: index every position up to `target`, with no skipping.
+    ///
+    /// The reference's dictionary load calls this with `useCache == 0`, and only the cached path
+    /// may drop the body of a long span (`zstd_lazy.c:927..939`). Reusing [`Self::update_internal`]
+    /// for a dictionary would register 96 positions at its start and 32 at its end and leave the
+    /// other ~39 900 unsearchable.
+    fn update_full(&mut self, data: &[u8], target: usize) {
+        let mut idx = self.next_to_insert.max(self.base);
+        while idx < target {
+            self.insert(data, idx);
+            idx += 1;
+        }
+        self.next_to_insert = target;
+    }
+
     /// `ZSTD_RowFindBestMatch` for `noDict`: best match at `pos`, then insert `pos`.
     ///
     /// The candidates are the slots whose tag equals the key's tag, newest first. The first one
@@ -959,12 +985,18 @@ impl RowFinder {
         let hash = salted_hash(data, local, self.mls, self.hash_bits(), ROW_HASH_SALT);
         let row = (hash >> ROW_HASH_TAG_BITS) << self.row_log;
         let tag = (hash & 0xFF) as u8;
-        let low = pos
-            .saturating_sub(self.window.saturating_sub(1))
-            .max(self.base)
-            // The reserved prefix is not data; zero is also the "empty" marker in `slots`, so a
-            // bound of zero would let it through as a candidate.
-            .max(WINDOW_START_INDEX);
+        // `ZSTD_RowFindBestMatch`: `lowLimit = isDictionary ? lowestValid : withinMaxDistance`.
+        // With a dictionary the whole of it stays reachable regardless of the window, until
+        // `dict_end` is cleared.
+        let low = if self.dict_end != 0 {
+            self.dict_low.max(self.base).max(WINDOW_START_INDEX)
+        } else {
+            pos.saturating_sub(self.window.saturating_sub(1))
+                .max(self.base)
+                // The reserved prefix is not data; zero is also the "empty" marker in `slots`, so
+                // a bound of zero would let it through as a candidate.
+                .max(WINDOW_START_INDEX)
+        };
 
         let cursor = self.tags[row] as usize & self.row_mask;
         let mut best: Option<(usize, usize)> = None;
@@ -1307,6 +1339,20 @@ struct FastWindow {
     /// the table ahead of every literal segment and leaves this cursor where the fill began. Only
     /// `ZSTD_ldm_limitTableUpdate` moves it.
     next_to_update: usize,
+    /// Absolute position of the frame's dictionary start, or zero when the frame has none.
+    ///
+    /// While a dictionary is loaded, `ZSTD_getLowestPrefixIndex` answers `window.dictLimit` rather
+    /// than `curr - maxDistance` (`zstd_compress_internal.h:1446`): the whole dictionary is valid
+    /// for as long as its last byte is inside the window. Without this branch the search bound was
+    /// measured from the end of the block, which on a 40 000-byte source put it at 14 464 and cut
+    /// the entire 40 000-byte dictionary out of the window.
+    dict_low: usize,
+    /// Absolute end of that dictionary, or zero when the frame has none.
+    ///
+    /// `ZSTD_checkDictValidity`: the dictionary is invalid for a whole block once the block's end
+    /// passes `dictEnd + maxDistance`. Keeping it reachable past that point would produce offsets
+    /// wider than the window the frame header declares, which a decoder rejects.
+    dict_end: usize,
 }
 
 impl FastWindow {
@@ -1348,6 +1394,8 @@ impl FastWindow {
             fixed_mls,
             cur_len: 0,
             next_to_update: 0,
+            dict_low: 0,
+            dict_end: 0,
         }
     }
 
@@ -1513,6 +1561,13 @@ struct DFastWindow {
     cur_len: usize,
     /// `ms->nextToUpdate`: where `ZSTD_ldm_fillFastTables` starts filling ahead of a segment.
     next_to_update: usize,
+    /// Absolute position of the frame's dictionary start, or zero when the frame has none.
+    ///
+    /// The same rule as [`FastWindow::dict_low`]: while a dictionary is loaded the reference's
+    /// window bound is `window.dictLimit`, not `curr - maxDistance`.
+    dict_low: usize,
+    /// Absolute end of that dictionary, or zero when the frame has none.
+    dict_end: usize,
 }
 
 impl DFastWindow {
@@ -1536,6 +1591,8 @@ impl DFastWindow {
             window: window_size,
             cur_len: 0,
             next_to_update: 0,
+            dict_low: 0,
+            dict_end: 0,
         }
     }
 
@@ -1679,6 +1736,18 @@ struct BtTree {
     window_log: u32,
     /// `nextToUpdate3`: first position not yet written into `hash3`.
     next_to_update3: usize,
+    /// Absolute start of the frame's dictionary, or zero when the frame has none.
+    ///
+    /// `ZSTD_getLowestMatchIndex` returns `window.lowLimit` for as long as `loadedDictEnd != 0`,
+    /// so the dictionary stays reachable however far back it sits. Without this the bound was the
+    /// window's, and a dictionary at or beyond the window distance was cut out of every descent.
+    dict_low: usize,
+    /// Absolute end of that dictionary, or zero when the frame has none.
+    ///
+    /// The reference invalidates the dictionary for a whole block once the block's end passes
+    /// `dictEnd + maxDistance` (`ZSTD_checkDictValidity`). Past that point an offset into it would
+    /// be wider than the window the header declares.
+    dict_end: usize,
 }
 
 // The reference marks an unsorted node by writing `ZSTD_DUBT_UNSORTED_MARK` (the value 1) into its
@@ -1712,6 +1781,8 @@ impl BtTree {
             hash_log3: 0,
             window_log,
             next_to_update3: WINDOW_START_INDEX,
+            dict_low: 0,
+            dict_end: 0,
         }
     }
 
@@ -1729,6 +1800,12 @@ impl BtTree {
     /// `matchIndex > windowLow` with no floor at all (`zstd_lazy.c:322`).
     fn lowest_match_index(&self, curr: usize) -> usize {
         let lowest_valid = self.base.max(self.dict_limit);
+        // `ZSTD_getLowestMatchIndex`: `isDictionary ? lowestValid : withinWindow`. A loaded
+        // dictionary is wholly valid while any of it is inside the window, so the distance bound
+        // does not apply to it.
+        if self.dict_end != 0 {
+            return lowest_valid.max(self.dict_low);
+        }
         if curr.saturating_sub(lowest_valid) > self.reach {
             curr - self.reach
         } else {
@@ -3048,14 +3125,84 @@ impl MatchGeneratorDriver {
             };
             if let Some(mut fast) = self.match_generator.fast.take() {
                 MatchGenerator::fast_fill_in(&mut fast, end_abs);
+                // The whole dictionary is reachable while it is valid: see
+                // [`FastWindow::dict_low`]. The cursor ends past the dictionary, exactly the
+                // reference's `ms->nextToUpdate = iend - base` after the load.
+                fast.dict_low = fast.dropped;
+                fast.dict_end = end_abs;
+                fast.next_to_update = end_abs;
                 self.match_generator.fast = Some(fast);
             } else if let Some(mut dfast) = self.match_generator.dfast.take() {
                 MatchGenerator::dfast_fill_in(&mut dfast, end_abs);
+                dfast.dict_low = dfast.dropped;
+                dfast.dict_end = end_abs;
+                dfast.next_to_update = end_abs;
                 self.match_generator.dfast = Some(dfast);
             }
             return;
         }
         self.match_generator.register_upto(len, false);
+        // The suffix store is not the only structure that has to see the dictionary. The reference
+        // calls the row finder's, the chain's or the tree's own fill (`ZSTD_loadDictionaryContent`,
+        // `zstd_compress.c:4963..5007`) and only then sets `nextToUpdate` past the dictionary. The
+        // structures insert lazily on their own, but only up to the current search, and the block
+        // path's "limited update after a very long match" (`ZSTD_buildSeqStore`) pulls their
+        // cursors over the dictionary body: it kept its last 192 bytes and dropped the rest.
+        // Measured with a 40 000-byte dictionary equal to the input: levels 5 and 9 stayed at the
+        // no-dictionary size (12 956 / 12 630 against 13 044 / 12 732), because the only positions
+        // indexed were those 192.
+        {
+            let generator = &mut self.match_generator;
+            // `ZSTD_updateTree` and `ZSTD_insertAndFindFirstIndex` fill to `iend - HASH_READ_SIZE`:
+            // a hash reads eight bytes, and the reference leaves those eight to the search.
+            let fill_end = |end: usize| end.saturating_sub(FAST_HASH_READ);
+            let mls = generator.min_match;
+            let nb_compares = 1u32 << generator.search_log;
+            let row_end = generator
+                .row
+                .as_ref()
+                .map(|finder| finder.base + generator.row_buf.len());
+            if let Some(end_abs) = row_end {
+                let finder = generator.row.as_mut().expect("just measured");
+                finder.update_full(&generator.row_buf, fill_end(end_abs));
+                finder.next_to_insert = end_abs;
+                finder.dict_low = finder.base + WINDOW_START_INDEX;
+                finder.dict_end = end_abs;
+            }
+            let tree_end = generator
+                .bt
+                .as_ref()
+                .map(|tree| tree.base + generator.bt_buf.len());
+            if let Some(end_abs) = tree_end {
+                let tree = generator.bt.as_mut().expect("just measured");
+                tree.update_tree(
+                    &generator.bt_buf,
+                    fill_end(end_abs),
+                    nb_compares,
+                    mls,
+                    end_abs,
+                );
+                tree.next_to_update = end_abs;
+                tree.dict_low = tree.base + WINDOW_START_INDEX;
+                tree.dict_end = end_abs;
+            }
+            let chain_end = generator
+                .hc
+                .as_ref()
+                .map(|_| generator.flat_dropped + generator.flat.len());
+            if let Some(end_abs) = chain_end {
+                let chain = generator.hc.as_mut().expect("just measured");
+                chain.insert_range(
+                    &generator.flat,
+                    generator.flat_dropped,
+                    fill_end(end_abs),
+                    mls.min(6),
+                );
+                chain.next_to_update = end_abs as u32;
+                chain.dict_low = generator.flat_dropped + WINDOW_START_INDEX;
+                chain.dict_end = end_abs;
+            }
+        }
         // After history, not before it: the search for the first block starts here, and every
         // offset it produces is measured back from this point - which is what makes a match into
         // the dictionary possible at all.
@@ -3176,6 +3323,11 @@ pub(crate) struct HashChain {
     hash_log: u32,
     chain_log: u32,
     next_to_update: u32,
+    /// Absolute start of the frame's dictionary, or zero when the frame has none.
+    dict_low: usize,
+    /// Absolute end of that dictionary, or zero when the frame has none. Cleared once the
+    /// dictionary would fall out of `ZSTD_checkDictValidity`'s reach.
+    dict_end: usize,
 }
 
 impl HashChain {
@@ -3186,6 +3338,8 @@ impl HashChain {
             hash_log,
             chain_log,
             next_to_update: WINDOW_START_INDEX as u32,
+            dict_low: 0,
+            dict_end: 0,
         }
     }
 
@@ -3209,6 +3363,23 @@ impl HashChain {
         if (self.next_to_update as usize) < dropped {
             self.next_to_update = dropped as u32;
         }
+    }
+
+    /// `ZSTD_insertAndFindFirstIndex` without the search: index every position below `target`.
+    ///
+    /// The reference calls this on a dictionary so that the whole of it can be found later
+    /// (`ZSTD_loadDictionaryContent`). The first search would otherwise catch up from the frame's
+    /// start, which works for a one-block frame but leaves the dictionary unindexed whenever the
+    /// block path has already moved the cursor past it.
+    fn insert_range(&mut self, data: &[u8], base: usize, target: usize, mls: usize) {
+        let mut idx = self.next_to_update as usize;
+        while idx < target {
+            let h = Self::hash_ptr(data, idx - base, self.hash_log, mls);
+            self.chain[idx & ((1u32 << self.chain_log) - 1) as usize] = self.hash[h];
+            self.hash[h] = idx as u32;
+            idx += 1;
+        }
+        self.next_to_update = target as u32;
     }
 
     /// `ZSTD_hashPtr` (`zstd_compress_internal.h:932`), for the three widths a row can ask for.
@@ -3297,12 +3468,17 @@ impl HashChain {
         search_log: u32,
         window_log: u32,
         lowest_valid: usize,
+        dictionary_loaded: bool,
         lazy_skipping: bool,
     ) -> Option<(usize, usize)> {
         let chain_size = 1u32 << self.chain_log;
         let chain_mask = chain_size - 1;
         let max_distance = 1usize << window_log;
-        let within = if curr.saturating_sub(lowest_valid) > max_distance {
+        // `ZSTD_HcFindBestMatch`: `lowLimit = isDictionary ? lowestValid : withinMaxDistance`.
+        // While a dictionary is loaded the whole of it stays reachable, however far back it sits.
+        let within = if dictionary_loaded {
+            lowest_valid
+        } else if curr.saturating_sub(lowest_valid) > max_distance {
             curr - max_distance
         } else {
             lowest_valid
@@ -4263,7 +4439,17 @@ impl MatchGenerator {
         // the start of a frame and only ever raises. The reserved prefix is not data, and the
         // finders' lower bound has to exclude it: position zero is the "empty" sentinel, so a bound
         // of zero would let the sentinel through as a candidate and compare against the two zeros.
-        let lowest_valid = self.flat_dropped.max(WINDOW_START_INDEX);
+        // `ZSTD_getLowestMatchIndex` returns the dictionary's start while one is loaded, and it
+        // stays there until `dict_end` is cleared.
+        let dictionary_loaded = self.hc.as_ref().is_some_and(|chain| chain.dict_end != 0);
+        let lowest_valid = if dictionary_loaded {
+            self.hc
+                .as_ref()
+                .map_or(self.flat_dropped, |chain| chain.dict_low)
+                .max(WINDOW_START_INDEX)
+        } else {
+            self.flat_dropped.max(WINDOW_START_INDEX)
+        };
         let search_log = self.search_log;
         let window_log = self.window_log;
         // `pos` is block-relative and every table here is absolute, which is the same conversion
@@ -4285,6 +4471,7 @@ impl MatchGenerator {
             search_log,
             window_log,
             lowest_valid,
+            dictionary_loaded,
             lazy_skipping,
         )
     }
@@ -5685,6 +5872,8 @@ impl MatchGenerator {
             fixed_mls,
             cur_len,
             next_to_update,
+            dict_low,
+            dict_end,
         } = core::mem::take(fast);
         let block_end = buf.len();
         let block_start = block_end - cur_len;
@@ -5700,7 +5889,15 @@ impl MatchGenerator {
             // accepts candidates up to one block further back than the reference does. Measured on
             // a 4 MB input at level 3: the first divergence was at 2 103 735, where this took a
             // candidate 2 024 739 bytes back that the reference had already dropped.
-            let window_low = iend.saturating_sub(window);
+            // `ZSTD_getLowestPrefixIndex(ms, endIndex, windowLog)`: with a dictionary loaded the
+            // reference answers `window.dictLimit`, so the whole dictionary stays reachable as
+            // long as [`FastWindow::dict_end`] has not been invalidated. The buffer's own start is
+            // the closest index once the dictionary's front has been trimmed away.
+            let window_low = if dict_end != 0 {
+                dict_low.saturating_sub(dropped)
+            } else {
+                iend.saturating_sub(window)
+            };
 
             // `ZSTD_compressBlock_fast_noDict_generic` (zstd 1.6.0) walks the block in *pairs*:
             // `ip0` and `ip1` are adjacent, `ip2 = ip0 + step`, `ip3 = ip2 + 1`, so the
@@ -6026,6 +6223,8 @@ impl MatchGenerator {
             fixed_mls,
             cur_len,
             next_to_update,
+            dict_low,
+            dict_end,
         };
         // The cursor the rest of the matcher reads is block-relative: a segment leaves it where the
         // segment ended, which is what `ZSTD_ldm_blockCompress` does with `ip += matchLength`.
@@ -6107,6 +6306,8 @@ impl MatchGenerator {
             window,
             cur_len,
             next_to_update,
+            dict_low,
+            dict_end,
         } = core::mem::take(dfast);
         let block_end = buf.len();
         let block_start = block_end - cur_len;
@@ -6146,7 +6347,15 @@ impl MatchGenerator {
             // sets `lowLimit = blockEnd - maxDist`. Measuring from the cursor instead lets the low
             // edge drift forward with `ip` and accept candidates up to one block further back than
             // the reference at the start of a block.
-            let window_low = iend.saturating_sub(window);
+            //
+            // A loaded dictionary overrides that bound: `ZSTD_getLowestPrefixIndex` returns
+            // `window.dictLimit` while one is valid, so the whole dictionary is reachable even
+            // though it sits further back than `maxDistance` from the end of the block.
+            let window_low = if dict_end != 0 {
+                dict_low.saturating_sub(dropped)
+            } else {
+                iend.saturating_sub(window)
+            };
 
             // `U32 const maxRep = current - windowLow` at the block's *first* position: a repeat
             // that reaches outside the prefix cannot be probed, so the reference zeroes it for the
@@ -6425,6 +6634,8 @@ impl MatchGenerator {
             window,
             cur_len,
             next_to_update,
+            dict_low,
+            dict_end,
         };
         iend - block_start
     }
@@ -6521,6 +6732,13 @@ impl MatchGenerator {
         if let Some(fast) = self.fast.as_mut() {
             fast.append(data, window);
             fast.cur_len = data.len();
+            // `ZSTD_checkDictValidity`: the dictionary is valid for this whole block only while
+            // the block's end stays within `dictEnd + maxDistance` of it. Past that the reference
+            // forgets it, and an offset into it would exceed the window the header declares.
+            let block_end = fast.dropped + fast.buf.len();
+            if fast.dict_end != 0 && block_end > fast.dict_end + window {
+                fast.dict_end = 0;
+            }
             // The same per-block cursor nudge `ZSTD_buildSeqStore` applies for every strategy, and
             // for the same reason: `fast` reads its cursor only when `--long` makes the LDM path
             // fill ahead of a segment. Without it the fill starts where the previous block left it,
@@ -6539,6 +6757,11 @@ impl MatchGenerator {
         if let Some(dfast) = self.dfast.as_mut() {
             dfast.append(data, window);
             dfast.cur_len = data.len();
+            // The same `ZSTD_checkDictValidity` rule as the `fast` branch above.
+            let block_end = dfast.dropped + dfast.buf.len();
+            if dfast.dict_end != 0 && block_end > dfast.dict_end + window {
+                dfast.dict_end = 0;
+            }
             // `ZSTD_buildSeqStore`'s "limited update after a very long match":
             // `if (curr > nextToUpdate + 384) nextToUpdate = curr - MIN(192, curr - nextToUpdate -
             // 384)`. dfast reads the cursor only when `--long` makes the LDM path fill ahead of a
@@ -6597,6 +6820,15 @@ impl MatchGenerator {
         // every trim moves the whole window. The mirror must lag the entries by nothing, so the
         // push below appends before any suffix store reads it.
         self.flat.extend_from_slice(&data);
+        // `ZSTD_checkDictValidity`: the dictionary is valid for this block only while the block's
+        // end stays within `dictEnd + maxDistance` of it. The chain's positions are counted in
+        // `flat`'s frame (the two reserved bytes included).
+        if let Some(chain) = self.hc.as_mut() {
+            let block_end = self.flat_dropped + self.flat.len();
+            if chain.dict_end != 0 && block_end > chain.dict_end + self.max_window_size {
+                chain.dict_end = 0;
+            }
+        }
         // Keep exactly `max_window_size` bytes of history *before this block*, and the block
         // itself. The reference computes `windowLow` once per block, from the block's first byte
         // (`ZSTD_getLowestPrefixIndex(ms, curr, windowLog)` in `ZSTD_compressBlock_lazy_generic`),
@@ -6639,6 +6871,11 @@ impl MatchGenerator {
                 self.row_buf.resize(WINDOW_START_INDEX, 0);
             }
             self.row_buf.extend_from_slice(&data);
+            // `ZSTD_checkDictValidity` for this block, in the row finder's frame.
+            let block_end = finder.base + self.row_buf.len();
+            if finder.dict_end != 0 && block_end > finder.dict_end + self.max_window_size {
+                finder.dict_end = 0;
+            }
             // The window is history *before* this block, so the block in progress sits on top of it
             // and cannot be counted against it. Trimming to `max_window_size` in total left
             // `max_window_size - block_len` bytes of history, and `RowFinder::search` measures its
@@ -6673,6 +6910,11 @@ impl MatchGenerator {
                 self.bt_buf.resize(WINDOW_START_INDEX, 0);
             }
             self.bt_buf.extend_from_slice(&data);
+            // `ZSTD_checkDictValidity` for this block, in the tree's frame.
+            let block_end = tree.base + self.bt_buf.len();
+            if tree.dict_end != 0 && block_end > tree.dict_end + self.max_window_size {
+                tree.dict_end = 0;
+            }
             // Trimmed lazily - two windows of slack, then cut back to one. The slack is two
             // windows rather than one block because the trim copies the survivors down; once per
             // window's worth of input that is a fraction of a percent of the work, once per block

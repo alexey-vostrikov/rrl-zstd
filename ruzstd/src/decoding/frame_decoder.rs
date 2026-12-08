@@ -209,13 +209,28 @@ impl FrameDecoder {
                 self.state.as_mut().unwrap()
             }
         };
-        if let Some(dict_id) = state.frame_header.dictionary_id() {
-            let dict = self
-                .dicts
-                .get(&dict_id)
-                .ok_or(err::DictNotProvided { dict_id })?;
-            state.decoder_scratch.init_from_dict(dict);
-            state.using_dict = Some(dict_id);
+        match state.frame_header.dictionary_id() {
+            Some(dict_id) => {
+                let dict = self
+                    .dicts
+                    .get(&dict_id)
+                    .ok_or(err::DictNotProvided { dict_id })?;
+                state.decoder_scratch.init_from_dict(dict);
+                state.using_dict = Some(dict_id);
+            }
+            None => {
+                // A raw-content dictionary has no id to name, so a frame written against one
+                // carries no dictionary-id field at all. The reference still decodes it with
+                // whatever dictionary the caller attached (`ZSTD_decompressBegin_usingDict`),
+                // and ignores the attachment only when the frame names a different one. Keying
+                // the lookup on the header alone made every such frame fail with
+                // `NotEnoughBytesInDictionary { got: 0 }` - the attachment was in `dicts`, but
+                // nothing ever asked for it.
+                if let Some(dict) = self.dicts.get(&0) {
+                    state.decoder_scratch.init_from_dict(dict);
+                    state.using_dict = Some(0);
+                }
+            }
         }
         Ok(())
     }

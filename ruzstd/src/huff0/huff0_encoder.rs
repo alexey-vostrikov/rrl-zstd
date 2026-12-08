@@ -121,7 +121,7 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
         weights
     }
 
-    fn write_table(&mut self) -> bool {
+    pub(crate) fn write_table(&mut self) -> bool {
         // Port of the reference's `HUF_writeCTable`: the weight stream goes through
         // FSE only when that beats the raw 4-bit packing (`hSize < maxSymbolValue/2`),
         // otherwise the weights are stored as plain nibbles. A table where a single

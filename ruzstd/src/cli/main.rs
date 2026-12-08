@@ -287,7 +287,13 @@ fn main() -> ExitCode {
                     }
                     exit_code = exit_code.max(11);
                 } else if options.quiet < 2 {
-                    eprintln!("zstd: {}: {error}", display_name(input));
+                    // `FIO_decompressSrcFile`'s shape has no `zstd: ` and no extra name: the name
+                    // is already inside it, in the reference's own layout.
+                    if error.contains(DECODING_ERROR) {
+                        eprintln!("{error}");
+                    } else {
+                        eprintln!("zstd: {}: {error}", display_name(input));
+                    }
                 }
                 failed = true;
             }
@@ -865,8 +871,19 @@ fn train(options: &Options, names: &[PathBuf]) -> ExitCode {
         collection.as_slice(),
         collection.len(),
         &mut dictionary,
-        training.max_dict_size,
+        training.max_dict_size.saturating_sub(256),
     );
+    // `ZDICT_finalizeDictionary`: the raw content becomes a *formatted* dictionary, with a magic
+    // and an id. Without the id a frame cannot name which dictionary it needs, which is what
+    // `dictionaries/dictionary-mismatch.sh` checks - the wrong dictionary has to be caught.
+    let dictionary =
+        ruzstd::dictionary::finalize_dictionary(&dictionary, &collection, training.dict_id);
+    // The header costs bytes, so the ceiling is the requested size and the content was cut above.
+    let dictionary = if dictionary.len() > training.max_dict_size {
+        dictionary[..training.max_dict_size].to_vec()
+    } else {
+        dictionary
+    };
 
     let name = options
         .output
@@ -935,6 +952,23 @@ fn load_dictionary_for_decoder(path: &Path) -> Result<ruzstd::decoding::Dictiona
             .map_err(|error| format!("{}: {}", path.display(), error));
     }
     Ok(Dictionary::from_raw_content(raw))
+}
+
+/// `FIO_decompressSrcFile`'s own error shape: `%-20s : Decoding error (%u) : %s `, printed
+/// without the `zstd: ` prefix the generic failures get.
+///
+/// A wrong dictionary is one of these - the reference answers
+/// `files/0.zst : Decoding error (36) : Dictionary mismatch `, and a script greps it - so the
+/// decoder's refusal has to be reworded rather than passed through with its internal text.
+const DECODING_ERROR: &str = " : Decoding error (";
+
+/// The dictionary id a frame asked for and the run did not supply.
+///
+/// `dictionary_wrong`, error code 36 in `zstd_errors.h`.
+const DICTIONARY_WRONG: u32 = 36;
+
+fn decoding_error(name: &str, code: u32, message: &str) -> String {
+    format!("{name}{DECODING_ERROR}{code}) : {message} ")
 }
 
 /// One input file, or standard input.
@@ -1482,6 +1516,15 @@ fn decompress(
                     return Err(format!(
                         "{} : Window size larger than maximum : {requested} > {max} ",
                         input.display()
+                    ));
+                }
+                Err(FrameDecoderError::DictNotProvided { .. }) => {
+                    // A dictionary this run did not supply. The reference says `Dictionary mismatch`
+                    // and gives it its own shape, which the `dictionaries/*` scripts grep.
+                    return Err(decoding_error(
+                        &input.display().to_string(),
+                        DICTIONARY_WRONG,
+                        "Dictionary mismatch",
                     ));
                 }
                 Err(error) => return Err(format!("not a zstd frame: {error}")),

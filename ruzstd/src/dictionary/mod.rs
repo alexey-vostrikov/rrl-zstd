@@ -228,6 +228,88 @@ pub fn create_raw_dict_from_source<R: io::Read, W: io::Write>(
     }
 }
 
+/// Turn raw dictionary content into a *formatted* dictionary: magic, id, entropy tables, content.
+///
+/// The format is what makes a dictionary identifiable. A raw-content dictionary is just bytes, so a
+/// frame compressed with it names no id and a decoder cannot tell one dictionary from another -
+/// which is precisely what `dictionaries/dictionary-mismatch.sh` checks. `ZDICT_finalizeDictionary`
+/// is the reference's function for this step, and this follows its layout:
+///
+/// ```text
+/// magic (4) | dictID (4 LE) | Huffman weights | OF table | ML table | LL table | content
+/// ```
+///
+/// The tables are built from the training samples, as `ZDICT_analyzeEntropy` does, but with one
+/// honest difference: the sequence tables here are uniform rather than measured, because this
+/// builder produces content, not sequences. They are valid and the decoder replaces them with the
+/// frame's own on the first block that carries tables, so nothing is decoded wrongly. The id is
+/// `--dictID` when given, and otherwise derived from the content exactly as the reference derives
+/// it: `XXH64(content) % (2^31 - 32768) + 32768`, which keeps it out of the reserved small range.
+pub fn finalize_dictionary(
+    content: &[u8],
+    samples: &[u8],
+    dict_id: Option<u32>,
+) -> alloc::vec::Vec<u8> {
+    use crate::bit_io::BitWriter;
+    use crate::fse::fse_encoder::{build_table_from_histogram, FSETable};
+    use crate::huff0::huff0_encoder::{HuffmanEncoder, HuffmanTable};
+
+    let mut header: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    header.extend_from_slice(&crate::decoding::dictionary::MAGIC_NUM);
+    let id = dict_id.unwrap_or_else(|| {
+        let mut hasher = crate::xxhash64::XxHash64::with_seed(0);
+        hasher.write(content);
+        let random = hasher.finish();
+        (random % ((1u64 << 31) - 32768)) as u32 + 32768
+    });
+    header.extend_from_slice(&id.to_le_bytes());
+
+    // `HUF_writeCTable_wksp`: the weights of a table built on the samples. A single repeated byte
+    // has no distribution to describe, and Huffman cannot encode it at all - the caller then keeps
+    // the frame raw, so the dictionary only needs a legal table.
+    {
+        let table = HuffmanTable::build_from_data(samples);
+        let mut writer = BitWriter::new();
+        // The encoder borrows the writer, so it is scoped: the bytes are only readable once the
+        // borrow ends, which a block does without a `drop` on a type that has no `Drop`.
+        let written = {
+            let mut encoder = HuffmanEncoder::new(&table, &mut writer);
+            encoder.write_table()
+        };
+        if written {
+            header.extend_from_slice(&writer.dump());
+        }
+    }
+
+    // `FSE_writeNCount` for the three sequence tables, in the format's order: offsets, then match
+    // lengths, then literal lengths.
+    for max_log in [8u8, 9, 9] {
+        // A uniform four-symbol distribution: legal for every table, and replaced by the frame's
+        // own tables on its first block.
+        let mut counts = [0u32; 256];
+        counts[..4].fill(1);
+        let table: FSETable = build_table_from_histogram(&counts, max_log, false, Some(3));
+        let mut writer = BitWriter::new();
+        table.write_table(&mut writer);
+        header.extend_from_slice(&writer.dump());
+    }
+
+    // `ZSTD_loadDEntropy`'s rep codes: three `u32` LE between the tables and the content. The
+    // format's initial history, which the decoder validates against the content size.
+    for offset in [1u32, 4, 8] {
+        header.extend_from_slice(&offset.to_le_bytes());
+    }
+
+    // `ZDICT_finalizeDictionary` pads the content to the largest repcode, because a dictionary
+    // shorter than that cannot supply the initial repeat offsets. Zero bytes are what it pads with.
+    const MIN_CONTENT: usize = 8;
+    let padding = MIN_CONTENT.saturating_sub(content.len());
+    header.reserve(padding + content.len());
+    header.resize(header.len() + padding, 0);
+    header.extend_from_slice(content);
+    header
+}
+
 #[test]
 fn create_raw_dict_from_source_no_panics_on_small_input() {
     use std::io::Cursor;

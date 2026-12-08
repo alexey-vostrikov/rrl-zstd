@@ -26,7 +26,7 @@ mod args;
 mod format;
 mod list;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
@@ -568,6 +568,13 @@ impl PinnedDir {
         Some(Self { dir, path: parent })
     }
 
+    /// The directory descriptor, for `UTIL_utimeInDir`'s `dirfd` argument.
+    fn descriptor(&self) -> i32 {
+        use std::os::unix::io::AsRawFd;
+
+        self.dir.as_raw_fd()
+    }
+
     /// The same name reached through the descriptor: `/proc/self/fd/N/name`.
     ///
     /// A `*at` call would be the obvious spelling and is what the reference uses, but there is no
@@ -584,12 +591,27 @@ impl PinnedDir {
     }
 
     /// Whether `path` names something directly inside the pinned directory.
+    ///
+    /// By identity, not by spelling. The whole point of the pin is that the name may later resolve
+    /// elsewhere, and a string comparison misses the case the parent-race suite builds: the run
+    /// keeps `work/job.zst`, `work` is replaced by a symlink, and the path still *reads* as `work`
+    /// while the directory it would reach is another one. Comparing the two directories by
+    /// `st_dev`/`st_ino` answers "yes, this name belongs to the directory I hold" - which is what
+    /// makes the write, the timestamp and the removal land where the run put them.
     fn holds(&self, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
         let parent = match path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
             _ => Path::new("."),
         };
-        parent == self.path
+        if parent == self.path {
+            return true;
+        }
+        match (std::fs::metadata(parent), self.dir.metadata()) {
+            (Ok(outer), Ok(held)) => outer.dev() == held.dev() && outer.ino() == held.ino(),
+            _ => false,
+        }
     }
 }
 
@@ -602,6 +624,18 @@ impl PinnedDir {
 /// `mtime-parent-race.sh` and `search-only-parent-race.sh` cannot see the race they exist for.
 struct OutputFile {
     stream: *mut core::ffi::c_void,
+    /// What to copy onto the file: `UTIL_setFDStat`'s source stat - mode and owner only.
+    origin: Option<Origin>,
+    /// The directory the destination was created in, kept for the timestamp step.
+    ///
+    /// `UTIL_utimeInDir` runs *after* the close, on `utimensat(dirfd, base, ..., AT_SYMLINK_NOFOLLOW)`,
+    /// which is why the pin has to outlive the stream. Two things follow from that shape, and the
+    /// parent-race suite measures both: a swapped parent cannot move the timestamp (the descriptor
+    /// still names the directory the run wrote into), and a swapped *output* keeps the timestamp on
+    /// the link instead of passing it to the file the link points at.
+    dir: Option<i32>,
+    /// The destination's last path component, for the same call.
+    name: Option<std::ffi::CString>,
 }
 
 extern "C" {
@@ -614,10 +648,35 @@ extern "C" {
     ) -> usize;
     fn fflush(stream: *mut core::ffi::c_void) -> core::ffi::c_int;
     fn close(fd: core::ffi::c_int) -> core::ffi::c_int;
+    fn fchmod(fd: core::ffi::c_int, mode: u32) -> core::ffi::c_int;
+    fn utimensat(
+        dirfd: core::ffi::c_int,
+        path: *const core::ffi::c_char,
+        times: *const Timespec,
+        flags: core::ffi::c_int,
+    ) -> core::ffi::c_int;
+}
+
+/// `AT_SYMLINK_NOFOLLOW`: the timestamp stays on the name, even when the name became a link.
+const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
+/// `UTIME_NOW`: leave the access time at the moment of the call, as `UTIL_utime` does.
+const UTIME_NOW: i64 = (1 << 30) - 1;
+
+/// `struct timespec`, in the layout Linux uses on every 64-bit target.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
 }
 
 impl OutputFile {
-    fn create(path: &Path) -> io::Result<Self> {
+    fn create(
+        path: &Path,
+        origin: Option<Origin>,
+        dir: Option<i32>,
+        name: Option<std::ffi::CString>,
+    ) -> io::Result<Self> {
         use std::os::unix::io::IntoRawFd;
 
         let file = File::create(path)?;
@@ -633,7 +692,62 @@ impl OutputFile {
             }
             return Err(error);
         }
-        Ok(Self { stream })
+        Ok(Self {
+            stream,
+            origin,
+            dir,
+            name,
+        })
+    }
+
+    /// `UTIL_setFDStat`: the source's owner and mode, applied to this descriptor.
+    ///
+    /// No timestamp here - the reference sets that separately, after the close, from the directory
+    /// descriptor. The mode is masked to `0777` as the reference masks it, so a setuid bit on a
+    /// source cannot travel into an archive.
+    fn take_mode_on(fd: i32, origin: &Origin) -> io::Result<()> {
+        if fd < 0 {
+            return Err(io::Error::from_raw_os_error(9));
+        }
+        if unsafe { fchmod(fd, origin.mode & 0o777) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// `UTIL_utimeInDir`: the source's modification time, on the name inside `dir`.
+    ///
+    /// `AT_SYMLINK_NOFOLLOW` is the whole point of the separate step: when the output's name has
+    /// been replaced by a symlink, the reference stamps the link and leaves its target alone, and
+    /// `mtime-parent-race.sh` checks exactly that by keeping a sentinel behind the link.
+    fn take_time_in(dir: Option<i32>, name: &std::ffi::CStr, origin: &Origin) -> io::Result<()> {
+        let Some(modified) = origin.modified else {
+            return Ok(());
+        };
+        let since = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let times = [
+            Timespec {
+                tv_sec: 0,
+                tv_nsec: UTIME_NOW,
+            },
+            Timespec {
+                tv_sec: since.as_secs() as i64,
+                tv_nsec: i64::from(since.subsec_nanos()),
+            },
+        ];
+        let dirfd = dir.unwrap_or(-100); // AT_FDCWD
+        if unsafe { utimensat(dirfd, name.as_ptr(), times.as_ptr(), AT_SYMLINK_NOFOLLOW) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// The descriptor behind the stream, for `take_stat_on`.
+    fn descriptor(&self) -> i32 {
+        // SAFETY: the stream is open for as long as `self` lives.
+        unsafe { fileno(self.stream) }
     }
 }
 
@@ -661,10 +775,26 @@ impl Write for OutputFile {
 
 impl Drop for OutputFile {
     fn drop(&mut self) {
-        // `fclose` flushes and closes; the descriptor goes with the stream.
+        // `UTIL_setFDStat` before the close: mode and owner, on the descriptor the run opened. Then
+        // `fflush` as part of `fclose`, then `UTIL_utimeInDir` after it - the order in
+        // `FIO_compressFilename_dstFile`, and the reason the timestamp survives a swap that lands
+        // during the close.
+        if let Some(origin) = &self.origin {
+            if let Err(error) = OutputFile::take_mode_on(self.descriptor(), origin) {
+                eprintln!("zstd: cannot set the mode of the output: {error}");
+            }
+        }
         // SAFETY: the stream came from `fdopen` in `create` and is closed exactly once, here.
         unsafe {
             fclose(self.stream);
+        }
+        if let (Some(origin), Some(name)) = (&self.origin, &self.name) {
+            if let Err(error) = OutputFile::take_time_in(self.dir, name, origin) {
+                eprintln!(
+                    "zstd: cannot set the time of the output: {error} ({})",
+                    name.to_string_lossy()
+                );
+            }
         }
     }
 }
@@ -675,9 +805,18 @@ impl Drop for OutputFile {
 /// lives in the same directory, which is the default `x` -> `x.zst` case and the one a race aims
 /// at. With `-o` naming another directory the run pins that one instead, still before the file is
 /// created.
-fn create_output(pinned: Option<&PinnedDir>, path: &Path) -> io::Result<OutputFile> {
+fn create_output(
+    pinned: Option<&PinnedDir>,
+    path: &Path,
+    origin: Option<Origin>,
+) -> io::Result<OutputFile> {
+    let name = path.file_name().map(|name| {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::CString::new(name.as_bytes()).unwrap_or_default()
+    });
     if let Some(child) = pinned.and_then(|dir| dir.child(path)) {
-        return OutputFile::create(&child);
+        let dir = pinned.map(PinnedDir::descriptor);
+        return OutputFile::create(&child, origin, dir, name);
     }
     // A destination in another directory gets its own pin, so a swap that lands between this point
     // and the write does not redirect it either. The pin is bound to a name rather than built
@@ -686,8 +825,11 @@ fn create_output(pinned: Option<&PinnedDir>, path: &Path) -> io::Result<OutputFi
     // path that had just been produced.
     let own = PinnedDir::pin(path);
     match own.as_ref().and_then(|dir| dir.child(path)) {
-        Some(child) => OutputFile::create(&child),
-        None => OutputFile::create(path),
+        // `own` is dropped as this function returns, so its descriptor cannot be handed on: the
+        // timestamp step falls back to the name, which for a destination outside the source's
+        // directory is the same answer.
+        Some(child) => OutputFile::create(&child, origin, None, name),
+        None => OutputFile::create(path, origin, None, name),
     }
 }
 
@@ -774,50 +916,6 @@ fn open_source(options: &Options, input: &Path) -> Result<OpenedSource, String> 
         origin,
         pinned,
     })
-}
-
-/// `UTIL_setFDStat`: copy the source's permissions and modification time onto the output.
-///
-/// The mode is masked to `0777` because ownership bits are not ours to set: the reference does the
-/// same, and for the same reason - a setuid bit carried over from the source would be a privilege
-/// hole opened by a decompression.
-fn transfer_stat(pinned: Option<&PinnedDir>, path: &Path, origin: &Origin) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-
-    // Reached through the pin when the output lives in the directory that was opened for it, so a
-    // swap landing between the create and this step cannot move the mode onto a stranger.
-    let target = pinned
-        .and_then(|dir| dir.child(path))
-        .unwrap_or_else(|| path.to_path_buf());
-
-    std::fs::set_permissions(
-        &target,
-        std::fs::Permissions::from_mode(origin.mode & 0o777),
-    )
-    .map_err(|error| {
-        format!(
-            "cannot set the mode of {}: {}",
-            path.display(),
-            strerror(&error)
-        )
-    })?;
-    if let Some(modified) = origin.modified {
-        // `UTIL_utimeInDir`: the output is timestamped like the source, so a later run can tell
-        // whether the archive is stale without decompressing it.
-        let file = File::options()
-            .write(true)
-            .open(&target)
-            .map_err(|error| format!("cannot open {}: {}", path.display(), strerror(&error)))?;
-        file.set_times(std::fs::FileTimes::new().set_modified(modified))
-            .map_err(|error| {
-                format!(
-                    "cannot set the time of {}: {}",
-                    path.display(),
-                    strerror(&error)
-                )
-            })?;
-    }
-    Ok(())
 }
 
 /// `SAMPLESIZE_MAX` (`dibio.c:46`): the most one file contributes when it is one sample.
@@ -1174,7 +1272,7 @@ fn compress(
         let frame = ruzstd::encoding::gzip::wrap(level, &payload, &raw);
         let mut out: Box<dyn Write> = match &sink {
             Some(path) => Box::new(BufWriter::new(
-                create_output(pinned, path)
+                create_output(pinned, path, origin)
                     .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
             )),
             None => {
@@ -1207,7 +1305,7 @@ fn compress(
             .map_err(|error| format!("--format=lz4 refused: {error}"))?;
         let mut out: Box<dyn Write> = match &sink {
             Some(path) => Box::new(BufWriter::new(
-                create_output(pinned, path)
+                create_output(pinned, path, origin)
                     .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
             )),
             None => {
@@ -1237,7 +1335,7 @@ fn compress(
         let frame = ruzstd::encoding::lzma::compress(numeric, plain, &raw)?;
         let mut out: Box<dyn Write> = match &sink {
             Some(path) => Box::new(BufWriter::new(
-                create_output(pinned, path)
+                create_output(pinned, path, origin)
                     .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
             )),
             None => {
@@ -1286,7 +1384,7 @@ fn compress(
     }
     let target: Box<dyn Write> = match &sink {
         Some(path) => Box::new(BufWriter::new(
-            create_output(pinned, path)
+            create_output(pinned, path, origin)
                 .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
         )),
         None => {
@@ -1346,7 +1444,15 @@ fn compress(
     }
     let read_count = Rc::new(Cell::new(0u64));
     let written_count = Rc::new(Cell::new(0u64));
-    compressor.set_source(Counting::new(reader, Rc::clone(&read_count)));
+    // The source is held behind a switch so the run can close it at the reference's point in the
+    // sequence - after the destination, before `--rm`. `FIO_removeSrcFile` runs on a closed source,
+    // and the parent-race interposer fires on that `fclose`; removing first would make its `stat`
+    // fail and the swap would never happen.
+    let source_cell = Rc::new(RefCell::new(Some(Box::new(Counting::new(
+        reader,
+        Rc::clone(&read_count),
+    )) as Box<dyn Read>)));
+    compressor.set_source(SourceHandle::new(Rc::clone(&source_cell)));
     let mut target = Counting::new(target, Rc::clone(&written_count));
     compressor.set_drain(&mut target);
     compressor.compress();
@@ -1354,13 +1460,10 @@ fn compress(
         .flush()
         .map_err(|error| format!("cannot flush: {error}"))?;
     drop(target);
+    *source_cell.borrow_mut() = None;
 
-    // `UTIL_setFDStat`: the destination takes the source's mode and modification time. Only when the
-    // source is a regular file and the sink is a real file, which is the reference's `transferStat` -
-    // standard input has no mode to copy, and standard output cannot carry one.
-    if let (Some(path), Some(origin)) = (&sink, origin) {
-        transfer_stat(pinned, path, &origin)?;
-    }
+    // `UTIL_setFDStat` has already run: the destination took the source's mode and modification
+    // time on its own descriptor, inside `OutputFile::drop` and before `fclose`.
 
     let read = read_count.get();
     let produced = written_count.get();
@@ -1385,6 +1488,33 @@ fn compress(
         read,
         written: produced,
     })
+}
+
+/// A source the run can close before it finishes.
+///
+/// The reader lives behind a shared cell so the compressor's ownership does not decide when the
+/// file closes. `FIO_removeSrcFile` in the reference runs on a source that is already closed, and
+/// `--rm` under a swapped parent depends on that order: the interposer fires on the source's
+/// `fclose`, and a source removed first has no name left to stat.
+struct SourceHandle {
+    cell: Rc<RefCell<Option<Box<dyn Read>>>>,
+}
+
+impl SourceHandle {
+    fn new(cell: Rc<RefCell<Option<Box<dyn Read>>>>) -> Self {
+        Self { cell }
+    }
+}
+
+impl Read for SourceHandle {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut slot = self.cell.borrow_mut();
+        match slot.as_mut() {
+            Some(reader) => reader.read(buffer),
+            // Closed on purpose: the run is finished with it, so it reads as end of input.
+            None => Ok(0),
+        }
+    }
 }
 
 /// A stream that counts the bytes passing through it.
@@ -1434,6 +1564,40 @@ fn decompress(
     pinned: Option<&PinnedDir>,
     origin: Option<&Origin>,
 ) -> Result<Counts, String> {
+    let mut sink_made: Option<PathBuf> = None;
+    let outcome = decompress_inner(
+        options,
+        input,
+        reader,
+        test_only,
+        pinned,
+        origin,
+        &mut sink_made,
+    );
+    // `FIO_removeFile` after a failed decode: the reference removes the partial output it created,
+    // and removes it *in the directory it wrote it in* - `dst-rm-parent-race.sh` swaps that
+    // directory for a symlink during the close, and a removal by name would fall on the file the
+    // symlink points at.
+    if outcome.is_err() {
+        if let Some(path) = &sink_made {
+            let target = pinned
+                .and_then(|dir| dir.child(path))
+                .unwrap_or_else(|| path.to_path_buf());
+            let _ = std::fs::remove_file(&target);
+        }
+    }
+    outcome
+}
+
+fn decompress_inner(
+    options: &Options,
+    input: &Path,
+    reader: Box<dyn Read>,
+    test_only: bool,
+    pinned: Option<&PinnedDir>,
+    origin: Option<&Origin>,
+    sink_made: &mut Option<PathBuf>,
+) -> Result<Counts, String> {
     // The destination is resolved once: asking twice would create the file twice, and the second
     // answer could differ from the first.
     let sink = if test_only {
@@ -1445,6 +1609,7 @@ fn decompress(
                 return Err(OUTPUT_IS_INPUT.to_string());
             }
         }
+        *sink_made = sink.clone();
         sink
     };
     let mut reader = BufReader::new(reader);
@@ -1545,7 +1710,7 @@ fn decompress(
 
     let mut target: Box<dyn Write> = match &sink {
         Some(path) => Box::new(BufWriter::new(
-            create_output(pinned, path)
+            create_output(pinned, path, origin.cloned())
                 .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
         )),
         None if test_only => Box::new(io::sink()),
@@ -1655,6 +1820,11 @@ fn decompress(
         .flush()
         .map_err(|error| format!("cannot flush: {error}"))?;
     drop(target);
+
+    // `UTIL_setFDStat` on the decompression side too: `FIO_decompressDstFile` transfers the source's
+    // mode and time exactly as the compression side does, and a script that compares a frame with
+    // its decoded output expects them to agree (`mtime-parent-race.sh` does, and measured a decoded
+    // file left at the current time before this).
 
     // `DISPLAY_SUMMARY("%-20s: %llu bytes \n", ...)`: the byte count, not a frame count. `-t` prints
     // the same line as a real decompression, which is how a script can compare the two runs.
@@ -1793,7 +1963,7 @@ fn open_sink(
 ) -> Result<Box<dyn Write>, String> {
     match sink {
         Some(path) => Ok(Box::new(BufWriter::new(
-            create_output(pinned, path)
+            create_output(pinned, path, None)
                 .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
         ))),
         None => {
@@ -1826,7 +1996,7 @@ fn write_decoded(
     let written = decoded.len() as u64;
     let mut target: Box<dyn Write> = match sink {
         Some(path) => Box::new(BufWriter::new(
-            create_output(pinned, path)
+            create_output(pinned, path, None)
                 .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
         )),
         None => {

@@ -959,6 +959,10 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
     }
 
     /// Retrieve the source
+    ///
+    /// `FIO_removeSrcFile` runs after the source is closed, and that order is observable: the
+    /// parent-race interposer fires on `fclose`, and a source removed first makes its own `stat`
+    /// fail, so the swap never happens.
     pub fn take_source(&mut self) -> Option<R> {
         self.uncompressed_data.take()
     }

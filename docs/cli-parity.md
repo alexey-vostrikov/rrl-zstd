@@ -229,3 +229,43 @@ Our own `block_types_are_chosen_per_block` test asserted the RLE first block, wh
 divergence survived a green test run: the test agreed with the encoder instead of with the
 reference. It now asserts the reference's behaviour, and the comment says where that behaviour comes
 from.
+
+## The position space starts two bytes in, as the reference's does
+
+`ZSTD_WINDOW_START_INDEX` is 2 in the reference: its first real position is index 2, and 0 and 1 are
+reserved so that zero can stay the "empty" marker in every table. This port had the constant and
+used it for the tree's `bt_buf`, but the contiguous mirror and the row finder started at zero, which
+made the frame's **first byte** unreachable as a match source - position zero meant "empty" to the
+chain, the row table and the tree alike.
+
+That single difference explained the whole band of levels that `determinism/basic` still failed on
+after the first-block RLE fix. Its two visible consequences:
+
+- the reference's first act in `ZSTD_compressBlock_lazy_generic` is `ip += (dictAndPrefixLength == 0)`,
+  so a block with nothing before it searches from its **second** byte. `maxRep` is computed from that
+  moved cursor, so it comes out 1 and the initial `rep[0] = 1` survives; greedy's pre-search test at
+  `ip + 1` then lands one byte further in. `ZSTD_generateSequences` on 10 000 identical bytes shows
+  the three shapes: greedy `litLength 2, matchLength 9998, rep 1`, lazy `litLength 1,
+  matchLength 9999`, btlazy2 `litLength 2, matchLength 9998`. Before, all levels produced the lazy
+  shape and levels 4 to 10 lost a byte each;
+- the backwards catch-up (`while ((start > anchor) & (start - offset > prefixLowest) && ...)`) has to
+  stop above the frame's first data byte. Without the guard the at-offset-1 match at level 5 extended
+  back over the leading literal and the frame came out one byte shorter than the reference's.
+
+With the mirror, `row_buf`, `bt_buf` and the LDM's `lowest_index` all floored at
+`WINDOW_START_INDEX`, and the search started one byte in on a frame's first block:
+
+| check | before | after |
+|---|---|---|
+| `datagen -g10000 -P75/-P90/-P100`, levels 1..19 (39 frames) | 21 differ | **0 differ** |
+| `aaaaabaaaaabaaaaabaaaaab` at levels 4, 5, 6, 9, 10 | 4 of 5 differ | **0 differ** |
+| `corpus/`, 15 files × 8 levels (120 frames) | 0 differ | 0 differ |
+| `determinism/basic.sh`, differing lines | 39 | **16** |
+
+The sixteen that remain are all `--long=18` lines - eight at level 1 and eight at level 19 - so
+what is left in this script is the long-distance matcher and nothing else.
+
+One difference the change left in place: a match found by the search is coded as a **full** offset
+even when its distance equals a repeat offset. `code_offset` already takes `is_rep` from the matcher
+rather than re-deriving it from the distance, which is the reference's `offBase` rule, and the frames
+above confirm it on the periodic fixture.

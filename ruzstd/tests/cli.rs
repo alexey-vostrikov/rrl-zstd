@@ -1050,6 +1050,124 @@ fn the_output_takes_the_source_permissions_and_time() {
     );
 }
 
+/// `--train`: the sample-count refusals, word for word, and a dictionary that is really built.
+///
+/// The three `dict-builder` scripts compare these bytes against files of their own, so the wording
+/// and the exit codes are the interface here too. `--train` alone is fastCover in the reference
+/// (`zstdcli.c:945`), and this port says at level 2 that its trainer is its own - a run at `-q`
+/// must therefore print nothing but the refusal.
+#[test]
+fn training_refuses_a_sample_set_it_cannot_use() {
+    let scratch = Scratch::new("train");
+
+    // No samples at all: three warnings at level 2, then `Error 14`.
+    let empty = run(&scratch, &["--train"]);
+    assert_eq!(Some(14), empty.status.code(), "{}", stderr(&empty));
+    assert_eq!(
+        "!  Warning : nb of samples too low for proper processing !\n\
+         !  Please provide _one file per sample_.\n\
+         !  Alternatively, split file(s) into fixed-size samples, with --split=#\n\
+         Error 14 : nb of samples too low\n",
+        stderr(&empty),
+        "текст отказа при пустом наборе"
+    );
+
+    // Under `-q` the warnings are gone and the refusal stays: that is what the reference does, and
+    // `no-inputs.sh` is run both ways.
+    let quiet = run(&scratch, &["-q", "--train"]);
+    assert_eq!(Some(14), quiet.status.code());
+    assert_eq!("Error 14 : nb of samples too low\n", stderr(&quiet));
+
+    // Four files are one sample short of the reference's floor of five.
+    for index in 0..4 {
+        scratch.input(&format!("s{index}"), 4096);
+    }
+    let few = run(
+        &scratch,
+        &["-q", "--train", "-o", "d.dict", "s0", "s1", "s2", "s3"],
+    );
+    assert_eq!(Some(14), few.status.code(), "{}", stderr(&few));
+    assert_eq!("Error 14 : nb of samples too low\n", stderr(&few));
+    assert!(!scratch.file("d.dict").exists(), "отказ не создаёт словарь");
+}
+
+/// `--train` on a usable set writes a dictionary the reference can compress with.
+///
+/// This is the acceptance that matters: the trainer is this crate's own (LMC raw content), so the
+/// bytes are not the reference's - but the artifact has to be a dictionary, not a stub. It is
+/// checked by size, by a non-empty result, and by `zstd -D` accepting it, which is the reference
+/// binary reading what this one wrote.
+#[test]
+fn training_writes_a_dictionary_the_reference_accepts() {
+    let reference = std::path::Path::new(&std::env::var("RRL_ZSTD_REF").unwrap_or_else(|_| {
+        format!(
+            "{}/.cache/rrl-zstd-ref/1.6.0/zstd",
+            std::env::var("HOME").unwrap_or_default()
+        )
+    }))
+    .to_path_buf();
+    if !reference.exists() {
+        // The oracle is a local artifact, not something a checkout can assume; skipping is honest,
+        // but silent skipping is not - the reason is printed.
+        eprintln!(
+            "эталон {} недоступен, проверка словаря пропущена",
+            reference.display()
+        );
+        return;
+    }
+
+    let scratch = Scratch::new("train-usable");
+    let mut samples = Vec::new();
+    for index in 0..20 {
+        let name = format!("rec{index}");
+        // Records that share long phrases, so a dictionary has something to capture.
+        let path = scratch.file(&name);
+        let mut body = Vec::new();
+        for line in 0..200 {
+            body.extend_from_slice(
+                format!("record-{index:03}-{line:03} alpha bravo charlie delta echo\n").as_bytes(),
+            );
+        }
+        fs::write(&path, body).expect("sample");
+        samples.push(name);
+    }
+    let mut args = vec!["-q", "--train", "-o", "trained.dict"];
+    args.extend(samples.iter().map(String::as_str));
+    let built = run(&scratch, &args);
+    assert_eq!(0, code(&built), "{}", stderr(&built));
+    let dictionary = fs::read(scratch.file("trained.dict")).expect("словарь записан");
+    assert!(!dictionary.is_empty(), "словарь обязан быть непустым");
+    assert!(
+        dictionary.len() <= 110 * 1024,
+        "словарь не должен превышать --maxdict по умолчанию: {}",
+        dictionary.len()
+    );
+
+    // The reference reads it: compress one sample with it, then decompress with it.
+    let with_dict = std::process::Command::new(&reference)
+        .args(["-q", "-f", "-D", "trained.dict", "rec0", "-o", "rec0.zst"])
+        .current_dir(&scratch.path)
+        .output()
+        .expect("эталон запускается");
+    assert_eq!(
+        0,
+        with_dict.status.code().unwrap_or(-1),
+        "эталон отказался сжимать с нашим словарём: {}",
+        String::from_utf8_lossy(&with_dict.stderr)
+    );
+    let restored = std::process::Command::new(&reference)
+        .args(["-dcq", "-D", "trained.dict", "rec0.zst"])
+        .current_dir(&scratch.path)
+        .output()
+        .expect("эталон запускается");
+    assert_eq!(0, restored.status.code().unwrap_or(-1));
+    assert_eq!(
+        fs::read(scratch.file("rec0")).unwrap(),
+        restored.stdout,
+        "эталон обязан вернуть исходные байты"
+    );
+}
+
 /// `-l` walks the whole chain of frames, skipping skippable ones by their declared length.
 ///
 /// The listing is a header walk, so its edge cases are all about boundaries: an empty file has no

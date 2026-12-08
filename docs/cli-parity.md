@@ -47,10 +47,10 @@ number was believed. They agree, so 20/55 is what the tree is.
 ## Why the script runs one directory at a time
 
 `run.py` runs a whole tree in one pass and aborts the pass when a `setup_once` exits nonzero.
-`dictionaries/setup_once` calls `--train`, which this build refuses, so a single-pass run stops
-there and everything after it is *unrun*, not *failed* — the tally comes out looking better than
-the tree is. Running each directory separately keeps that damage inside the directory that caused
-it. An earlier single-pass count of "48 of 64" was measured this way by accident and was wrong.
+`dictionaries/setup_once` used to call `--train`, which this build refused, so a single-pass run
+stopped there and everything after it was *unrun*, not *failed* — the tally came out looking better
+than the tree was. `--train` now builds a dictionary, but running each directory separately is
+still how the script counts, because the same abort applies to any future `setup_once` failure.
 
 The per-directory split has a trap of its own, which the script now closes. `run.py` creates
 `bin/symlinks/zstd` at every start and dies with `FileExistsError` if the link is already there, so
@@ -107,7 +107,8 @@ whole directory failing.
 | `compression/{verbose-wlog}.sh` | verbose output. Both scripts read `-vv` output and `-l -v` output, and the reference opens both with its banner line `*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***`, which this CLI does not print. Everything after the banner in `-l -v` does match, character for character, on a single-frame file. |
 | `progress/{progress,no-progress}.sh` | the progress meter. |
 
-| `dict-builder/*` (3), `dictionaries/*` (1) | `--train` is absent. In `dictionaries/` the failing `setup_once` aborts the whole directory, so that one entry stands for the directory, not for one script. |
+| `dict-builder/*` | none: `--train`, its sample-count refusals (exit 14) and its texts are implemented, and all three scripts pass. The trainer is this crate's own LMC raw-content builder rather than the reference's fastCover/COVER/legacy, so the *bytes* of a dictionary are not the reference's — stated at level 2 by the binary itself. |
+| `dictionaries/*` (2) | `-D` in the decoder. `setup_once` now succeeds, so the directory runs; both scripts then ask the decoder to read a dictionary-compressed frame (`zstd -t … -D dicts/0`, `zstd -D http-dict-missing-symbols`), and `-D` is refused for both directions because the *encoder* cannot attach one. The decoder does have `add_dict`, so the gap is the CLI wiring, not the codec. |
 | `basic/bench-decompress-multiple.sh` | `-b` over several files. |
 | `cltools/{zstdgrep,zstdless}.sh` | the two wrapper scripts, which the suite installs next to the binary. |
 | `compression/golden.sh` | `--output-dir-mirror` refused (`would change which files are written`), beside `-rf` and `--target-compressed-block-size`. |

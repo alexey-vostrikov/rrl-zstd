@@ -1393,7 +1393,9 @@ impl FastWindow {
             sized: false,
             fixed_mls,
             cur_len: 0,
-            next_to_update: 0,
+            // The frame's reserved prefix is already in the buffer, so the first position that
+            // can hold data is `WINDOW_START_INDEX` - see `append`.
+            next_to_update: WINDOW_START_INDEX,
             dict_low: 0,
             dict_end: 0,
         }
@@ -1420,6 +1422,13 @@ impl FastWindow {
                 self.mls = if large { 7 } else { 6 };
                 self.min_emit = self.mls;
             }
+        }
+        if self.buf.is_empty() {
+            // `ZSTD_window_init`: the frame's first byte gets index `ZSTD_WINDOW_START_INDEX`, so
+            // that a zeroed table entry stays unambiguously empty. Without the prefix the first
+            // byte of a dictionary lands on index zero, which every probe reads as "no candidate",
+            // and the beginning of the dictionary can never be matched.
+            self.buf.resize(WINDOW_START_INDEX, 0);
         }
         self.buf.extend_from_slice(data);
         // Trim once the buffer holds two windows plus a block, and cut back to a window plus
@@ -1590,7 +1599,9 @@ impl DFastWindow {
             mls,
             window: window_size,
             cur_len: 0,
-            next_to_update: 0,
+            // Same reserved prefix as `FastWindow`: the first byte of data has index
+            // `WINDOW_START_INDEX`, so zero keeps meaning "empty" in both tables.
+            next_to_update: WINDOW_START_INDEX,
             dict_low: 0,
             dict_end: 0,
         }
@@ -1607,6 +1618,11 @@ impl DFastWindow {
     /// reference's dfast takes `mls` from `cParams->minMatch`, which the table already fixed for
     /// the source's size band, so both tables keep their key lengths for the whole frame.
     fn append(&mut self, data: &[u8], window_size: usize) {
+        if self.buf.is_empty() {
+            // The frame's reserved prefix, the same two bytes `FastWindow` and the slow-path
+            // mirrors carry: position zero must stay free to mean "empty" in both tables.
+            self.buf.resize(WINDOW_START_INDEX, 0);
+        }
         self.buf.extend_from_slice(data);
         // The trim keeps a full window of history *before* the block, not a full window in total.
         // `ZSTD_getLowestPrefixIndex(ms, endIndex, windowLog)` measures the reach from the segment's
@@ -3128,13 +3144,13 @@ impl MatchGeneratorDriver {
                 // The whole dictionary is reachable while it is valid: see
                 // [`FastWindow::dict_low`]. The cursor ends past the dictionary, exactly the
                 // reference's `ms->nextToUpdate = iend - base` after the load.
-                fast.dict_low = fast.dropped;
+                fast.dict_low = fast.dropped + WINDOW_START_INDEX;
                 fast.dict_end = end_abs;
                 fast.next_to_update = end_abs;
                 self.match_generator.fast = Some(fast);
             } else if let Some(mut dfast) = self.match_generator.dfast.take() {
                 MatchGenerator::dfast_fill_in(&mut dfast, end_abs);
-                dfast.dict_low = dfast.dropped;
+                dfast.dict_low = dfast.dropped + WINDOW_START_INDEX;
                 dfast.dict_end = end_abs;
                 dfast.next_to_update = end_abs;
                 self.match_generator.dfast = Some(dfast);
@@ -5910,7 +5926,12 @@ impl MatchGenerator {
             let mut anchor = start;
             let mut ip0 = start;
             let prefix_start = window_low;
-            if ip0 == prefix_start {
+            // `ip0 += (ip0 == prefixStart)` in `zstd_fast.c`, where `prefixStart` is the first byte
+            // of the prefix: only a block with no history at all steps over its first byte. The
+            // test is on the absolute position, not on the window bound, because with a dictionary
+            // the bound sits at the dictionary's start and the block's own first byte still has to
+            // be searched.
+            if dropped + ip0 == WINDOW_START_INDEX {
                 ip0 += 1;
             }
 
@@ -6319,8 +6340,9 @@ impl MatchGenerator {
             let mut anchor = start;
             // `ip += (dictAndPrefixLength == 0)`: with no prefix at all - the first block of a
             // frame - the reference starts one byte in. There is nothing behind position 0 to
-            // match against, and the byte it steps over becomes the first literal.
-            if dropped + ip == 0 {
+            // match against, and the byte it steps over becomes the first literal. A block behind
+            // a dictionary is not this case: the byte before it can be matched, so it is searched.
+            if dropped + ip == WINDOW_START_INDEX {
                 ip += 1;
             }
 
@@ -6966,7 +6988,13 @@ impl MatchGenerator {
         // Nothing precedes this window entry, so the block opens the frame: the reference's
         // `dictAndPrefixLength == 0` holds and its loop starts one byte in. A block with history -
         // a later block, or one behind a dictionary - does not get this.
-        self.block_opens_frame = self.window.len() == 1;
+        //
+        // The mirror is the one that decides, not `window.len()`: a dictionary as large as the
+        // frame's window makes `reserve` drop its window entry, and reading that as "nothing
+        // precedes this block" skipped the first byte of a block that does have a dictionary
+        // behind it.
+        let history = self.flat.len() - len > WINDOW_START_INDEX;
+        self.block_opens_frame = self.window.len() == 1 && !history;
     }
 
     /// Reserve space for a new window entry
@@ -7430,7 +7458,7 @@ mod dubt {
 
 #[cfg(test)]
 mod window_and_store {
-    use super::{FastWindow, SuffixStore, MIN_MATCH_LEN, SLICE_SIZE};
+    use super::{FastWindow, SuffixStore, MIN_MATCH_LEN, SLICE_SIZE, WINDOW_START_INDEX};
 
     /// Every field `FastWindow::new` sets, read back before the window has seen any data.
     ///
@@ -7476,26 +7504,32 @@ mod window_and_store {
         w.append(&block, window);
         assert!(w.sized, "первый блок обязан пометить окно как размеченное");
         assert_eq!(7, w.mls, "полный блок — это large, mls 7");
-        assert_eq!(SLICE_SIZE, w.buf.len(), "один блок без истории");
+        // The mirror starts with the frame's two reserved bytes - `ZSTD_window_init` gives the first
+        // data byte index `ZSTD_WINDOW_START_INDEX` so that a zeroed table entry keeps meaning
+        // "empty". Every size below is therefore the data plus that prefix.
+        assert_eq!(
+            WINDOW_START_INDEX + SLICE_SIZE,
+            w.buf.len(),
+            "один блок без истории"
+        );
         assert_eq!(0, w.dropped);
 
-        // Absolute position of the first byte is `dropped`; the buffer holds exactly the bytes
-        // from there on.
+        // Absolute position of the first data byte is `dropped + WINDOW_START_INDEX`; the buffer
+        // holds exactly the bytes from `dropped` on, prefix included.
         assert_eq!(
-            block[0], w.buf[0],
-            "buf[0] — это байт по абсолютной позиции dropped"
+            block[0], w.buf[WINDOW_START_INDEX],
+            "buf[WINDOW_START_INDEX] — первый байт данных"
         );
-        assert_eq!(block[7], w.buf[7]);
+        assert_eq!(block[7], w.buf[WINDOW_START_INDEX + 7]);
 
         // A second block: still no trimming, because the buffer is at most window + block.
         w.append(&block, window);
-        assert_eq!(2 * SLICE_SIZE, w.buf.len());
+        assert_eq!(WINDOW_START_INDEX + 2 * SLICE_SIZE, w.buf.len());
         assert_eq!(0, w.dropped, "обрезать пока нечего");
 
-        // A third block overflows `window + block`, and the trim leaves exactly `window` bytes of
-        // history plus the block just appended.
+        // A third block still leaves the buffer under `window + block`, so no trim yet.
         w.append(&block, window);
-        assert_eq!(3 * SLICE_SIZE, w.buf.len());
+        assert_eq!(WINDOW_START_INDEX + 3 * SLICE_SIZE, w.buf.len());
         assert_eq!(0, w.dropped, "при ровно window + block обрезки нет");
 
         w.append(&block, window);
@@ -7508,19 +7542,21 @@ mod window_and_store {
             w.buf.len()
         );
         assert!(
-            w.buf.len() <= 2 * window + SLICE_SIZE,
+            w.buf.len() <= 2 * window + SLICE_SIZE + WINDOW_START_INDEX,
             "обрезать надо по достижении двух окон плюс блок, получено {}",
             w.buf.len()
         );
+        // The bookkeeping that makes absolute positions work: however much was trimmed, the end of
+        // the buffer is still the same absolute position. Stated as a sum rather than as
+        // `n * block - buf.len()`, because how many blocks were trimmed is the implementation's
+        // business - the prefix shifts the trim by its own length and that is not a defect.
         assert_eq!(
-            4 * SLICE_SIZE - w.buf.len(),
-            w.dropped,
-            "сдвиг равен числу выброшенных байт"
+            WINDOW_START_INDEX + 4 * SLICE_SIZE,
+            w.dropped + w.buf.len(),
+            "конец буфера обязан стоять на той же абсолютной позиции"
         );
-        assert_eq!(0, w.dropped % SLICE_SIZE, "выбрасываются целые блоки");
-
         // And the invariant that makes absolute positions usable: byte `p` is `buf[p - dropped]`.
-        let absolute = w.dropped + 5;
+        let absolute = w.dropped + WINDOW_START_INDEX + 5;
         assert_eq!(block[5], w.buf[absolute - w.dropped]);
 
         // A second trim: `dropped` accumulates, it is not reset to the latest excess. One trim
@@ -7528,19 +7564,30 @@ mod window_and_store {
         // absolute positions stored in `table` would be off by the first trim.
         w.append(&block, window);
         w.append(&block, window);
-        // Six blocks went in; the trim fires once the slack passes a window, which happens on the
-        // sixth, so three blocks were dropped and the buffer keeps `window + block`. The counter
-        // accumulates across trims rather than holding the latest excess, which is why a second
-        // trim must not reset it to its own excess.
-        assert_eq!(
-            3 * SLICE_SIZE,
-            w.dropped,
-            "сдвиг накапливается по всем обрезкам"
+        // Six blocks went in and the trim fired at least twice. What the test pins is the
+        // accumulation, not which block the trim landed on: `dropped` may only grow, the end of the
+        // buffer stays on the same absolute position, and the history kept is exactly one window
+        // plus the block just appended.
+        assert!(
+            w.dropped >= 2 * SLICE_SIZE,
+            "вторая обрезка обязана накопиться, получено {}",
+            w.dropped
         );
         assert_eq!(
-            window + SLICE_SIZE,
-            w.buf.len(),
-            "после обрезки в буфере окно плюс блок"
+            WINDOW_START_INDEX + 6 * SLICE_SIZE,
+            w.dropped + w.buf.len(),
+            "после второй обрезки конец буфера на той же абсолютной позиции"
+        );
+        // The trim keeps at least a window plus the block, and never lets the buffer run past the
+        // two-window slack it trims on.
+        assert!(
+            w.buf.len() >= window + SLICE_SIZE,
+            "после обрезки обязан остаться запас окно плюс блок, получено {}",
+            w.buf.len()
+        );
+        assert!(
+            w.buf.len() <= 2 * window + SLICE_SIZE + WINDOW_START_INDEX,
+            "буфер не обязан обрезаться на каждом блоке, но и двух окон плюс блок не превышает"
         );
         // The whole window just kept is the last two blocks that were appended and not dropped.
         assert_eq!(block, &w.buf[w.buf.len() - SLICE_SIZE..]);

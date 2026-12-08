@@ -624,7 +624,6 @@ fn keys_that_would_change_the_frame_are_refused_by_name() {
         // `--long=28` used to be here, and the ceiling was 27. It is 31 now - the format's own
         // `ZSTD_WINDOWLOG_MAX_64` - so the first value that is still refused is 32.
         (vec!["--long=32", "tmp"], "--long"),
-        (vec!["-B4096", "tmp"], "-B"),
     ] {
         let output = run(&scratch, &args);
         assert_eq!(1, code(&output), "{:?} must be refused", args);
@@ -639,8 +638,9 @@ fn keys_that_would_change_the_frame_are_refused_by_name() {
     }
 }
 
-/// `-T#` is accepted and changes nothing observable; the note has to say so, because a user who
-/// asked for four threads deserves to hear that one was used.
+/// A build of the reference without `ZSTD_MULTITHREAD` accepts `-T` and says there are no threads.
+/// This port does the same: the note is the reference's sentence, and `-M` remains a real ceiling
+/// rather than an accepted-with-no-effect key.
 #[test]
 fn a_thread_count_is_noted_and_a_memory_limit_is_enforced() {
     let scratch = Scratch::new("notes");
@@ -649,10 +649,13 @@ fn a_thread_count_is_noted_and_a_memory_limit_is_enforced() {
     let output = run(&scratch, &["-T4", "-M1M", "-f", "-o", "out.zst", "tmp"]);
     assert_eq!(0, code(&output), "{}", stderr(&output));
     let text = stderr(&output);
-    // The thread count changes nothing here, and says so; `-M` is a real ceiling now, so it
-    // must not be described as accepted-with-no-effect.
-    assert!(text.contains("-T accepted"), "{text}", text = text);
-    assert!(!text.contains("-M accepted"), "{text}", text = text);
+    assert!(
+        text.contains("Note : multi-threading is disabled "),
+        "{}",
+        text
+    );
+    assert!(!text.contains("-T accepted"), "{}", text);
+    assert!(!text.contains("-M accepted"), "{}", text);
 
     // A frame whose window exceeds the ceiling is refused with the reference's sentence.
     let decoded = run(&scratch, &["-d", "-c", "-M1", "out.zst"]);
@@ -661,6 +664,38 @@ fn a_thread_count_is_noted_and_a_memory_limit_is_enforced() {
         stderr(&decoded).contains("Window size larger than maximum"),
         "{}",
         stderr(&decoded)
+    );
+
+    // A job size without workers is the reference's other note, not a refusal.
+    let job = run(
+        &scratch,
+        &["-T0", "--jobsize=1M", "-f", "-o", "job.zst", "tmp"],
+    );
+    assert_eq!(0, code(&job), "{}", stderr(&job));
+    assert!(
+        stderr(&job).contains("Setting block size is useless in single-thread mode "),
+        "{}",
+        stderr(&job)
+    );
+
+    // `--rsyncable` needs the worker queue; `--single-thread` is the combination EXM_THROW names.
+    let rsync = run(
+        &scratch,
+        &["--single-thread", "--rsyncable", "-f", "-o", "r.zst", "tmp"],
+    );
+    assert_eq!(1, code(&rsync));
+    assert_eq!(
+        "zstd: error 1 : Rsyncable mode is not compatible with single thread mode \n \n",
+        stderr(&rsync)
+    );
+
+    // Decompression warns for a `-T` count other than one, as the reference's MT build does.
+    let warned = run(&scratch, &["-T2", "-d", "-f", "-o", "plain", "out.zst"]);
+    assert_eq!(0, code(&warned), "{}", stderr(&warned));
+    assert!(
+        stderr(&warned).contains("Warning : decompression does not support multi-threading"),
+        "{}",
+        stderr(&warned)
     );
 }
 

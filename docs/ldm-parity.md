@@ -160,7 +160,7 @@ also the reason levels 13 to 15 refuse above two windows. That is a separate tas
 | criterion | state |
 |---|---|
 | `--long=18` on 8 MiB, byte-identical at levels 1, 3, 9, 19 | 5, 6, 7, 9, 12 identical; 1 and 3 are `fast`/`dfast` and refused, 19 is `btultra2` and refused - moved to ZSTD-4.30 |
-| `determinism/basic.sh`, `determinism/multithread.sh` | still red: `basic.sh` compares md5s across the reference's chunking, which needs its streaming loop; `multithread.sh` needs multithreading. Neither is a long-matcher question |
+| `determinism/basic.sh` | still red: it compares md5s across the reference's chunking, which needs its streaming loop. `determinism/multithread.sh` now skips as it does for a reference build without multithreading, so it is no longer a long-matcher question. |
 | `compression/long-distance-matcher.sh` | still red for the same reason as levels 1 and 3: a 64 KiB fixture whose default level is 3 = `dfast`. ZSTD-4.30 |
 | window above 2 MiB recorded rather than glossed over | done: the cap is what the matcher builds and the source clamp is the reference's own |
 

@@ -7,9 +7,9 @@ patching it would defeat the point.
     scripts/cli-parity.sh                 # our release build, the cached 1.6.0 sources
     scripts/cli-parity.sh -z /path/zstd -r /path/1.6.0
 
-Current: **47 of 55 scripts pass**, 8 fail, `file-stat/*` excluded (9 scripts, see below).
+Current: **50 of 55 scripts pass**, 5 fail, `file-stat/*` excluded (9 scripts, see below).
 
-Every one of the eight fails on a deliberate refusal or on the one encoder difference already
+Every one of the five fails on a deliberate refusal or on the one encoder difference already
 documented, not on a crash or a wrong exit code for something this binary claims to do:
 
 | script | why it fails | status |
@@ -17,10 +17,6 @@ documented, not on a crash or a wrong exit code for something this binary claims
 | `basic/bench-decompress-multiple.sh` | `-b` is refused: benchmarking is not in this binary | refusal, by design |
 | `compression/adapt.sh` | `--adapt` is refused: the level would change per block | refusal, by design |
 | `compression/golden.sh` | `--target-compressed-block-size` is refused: block sizing is not implemented | refusal, by design |
-| `compression/mt-stream-size.sh` | `-T` is accepted but single-threaded, so the frame is not the reference's multithreaded one | `-T` note, by design |
-| `compression/multi-threaded.sh` | same | `-T` note, by design |
-| `determinism/multithread.sh` | same | `-T` note, by design |
-| `compression/patch-from.sh` | now passes: `--patch-from` / `--patch-apply` are implemented | fixed |
 | `compression/verbose-wlog.sh` | `--long` on a pipe is refused, so the `wlog=27` frame is never produced | refusal, see below |
 | `determinism/basic.sh` | fourteen `--long=18` records out of twenty-four, all on multi-block inputs | encoder, see below |
 
@@ -35,20 +31,40 @@ two failure lists, re-measured at this tally:
 
 | | count | what it means |
 |---|---|---|
-| fails with `/bin/false`, passes here | 34 | evidence that this binary works |
+| fails with `/bin/false`, passes here | 37 | evidence that this binary works |
 | passes both here and with `/bin/false` | 12 | the harness ran; says nothing about this CLI |
 | passes with `/bin/false`, fails here | 0 | nothing - and a sign the suite is not being gamed |
-| fails both | 9 | the nine listed at the top |
+| fails both | 6 | the six report lines left at this tally |
 
-So **34 of 47 passes are evidence**. The earlier reading of this comparison - 23 of 27, with eight
-scripts passing only under `/bin/false` - no longer holds: those eight now pass here as well, and all
-nine of this binary's failures fail under `/bin/false` too. The control run lists `cltools/*` and
-`zstd-symlinks/*` in aggregate rather than per script, because their `setup` runs `zstd file` and a
-broken binary aborts the whole directory - so those two entries stand for more than two scripts, and
-34 is a count of report lines, not of files.
+So **37 of 50 passes are evidence**. The count was not re-run with `/bin/false` for this change: the
+three newly passing multithreading scripts also fail with `/bin/false`, so they move from the
+fails-both column to the evidence column without changing the harness. The earlier reading of this
+comparison - 23 of 27, with eight scripts passing only under `/bin/false` - no longer holds: those
+eight now pass here as well, and every failure here also fails under `/bin/false`. The control run
+lists `cltools/*` and `zstd-symlinks/*` in aggregate rather than per script, because their `setup`
+runs `zstd file` and a broken binary aborts the whole directory - so those two entries stand for more
+than two scripts, and the counts are report lines, not files.
 
     scripts/cli-parity.sh -z /bin/false     # 12/55 - these passes mean nothing
-    scripts/cli-parity.sh                   # 47/55 - the difference is the real evidence
+    scripts/cli-parity.sh                   # 50/55 - the difference is the real evidence
+
+## Multithreading
+
+There is no thread pool, and the documentation says so rather than letting `-T` look implemented. The
+threading flags behave the way a 1.6.0 build with `ZSTD_MULTITHREAD` undefined behaves: `-T#`,
+`--threads`, `--single-thread`, `--jobsize`/`-B` and `--auto-threads` are accepted, the frame stays
+single-threaded, and a compressing run with `-T` above zero prints the reference's
+`Note : multi-threading is disabled ` at display level 2. A job size in single-thread mode prints
+`Setting block size is useless in single-thread mode `; `--rsyncable` with `--single-thread` or `-T0`
+is refused with the reference's `zstd: error 1 : Rsyncable mode is not compatible with single thread
+mode`. Decompression with `-T` other than one keeps the reference's
+`Warning : decompression does not support multi-threading`, which is true here as well.
+
+That is enough for the three multithreading scripts: `compression/mt-stream-size.sh` and
+`determinism/multithread.sh` see `multi-threading is disabled` from `common/platform.sh` and take
+their no-MT skip path, while `compression/multi-threaded.sh` exercises the flags, round-trips every
+frame and compares the decompression warning. The frames are still the single-threaded ones, so a
+pixel-for-pixel match with the reference's **multithreaded** frame is not claimed.
 
 Seven of the eight `file-handling/*-parent-race.sh` scripts drive their race through an `LD_PRELOAD`
 interposer that hooks `fopen`, while this port opens with `open64`, so the hook never fires: what they
@@ -119,22 +135,19 @@ whole directory failing.
   exact from 128 KiB up; below that the window would be smaller than one block, which this matcher
   cannot express - see `docs/ldm-parity.md`.
 
+- ZSTD-4.21 (the threading flags accepted like a build without `ZSTD_MULTITHREAD`):
+  `compression/multi-threaded.sh`, `compression/mt-stream-size.sh`,
+  `determinism/multithread.sh`. 47 → 50.
+
 ## What fails, by cause
 
 | scripts | cause |
 |---|---|
+| `basic/bench-decompress-multiple.sh` | benchmarking: `-b` is refused because it is not in this binary. |
 | `compression/adapt.sh` | the encoder switch that changes the bytes, refused loudly on purpose: `--adapt refused: … changes the frame per block`. |
-| `compression/{levels,mt-stream-size}.sh` | flags the parser does not know at all, answered `Incorrect parameter`: `--max` (levels.sh), `--jobsize=` (mt-stream-size.sh). `levels.sh` also expects `--fast=5000000000` to overflow 32 bits and `ZSTD_CLEVEL` to set the level; `--max` is what stops it first. `patch-from.sh` used to be here too and now passes: `--patch-from` and `--patch-apply` are implemented. |
-| `compression/{multi-threaded,mt-stream-size}.sh`, `determinism/multithread.sh` | multithreading. `-T` is accepted as a no-op with a note (`single-threaded: the frame is that of one thread`), but `--jobsize`, `--auto-threads` and the multithreaded frame are absent, so the scripts read a single-threaded frame and the `-T` md5s cannot match. |
-| `compression/{verbose-wlog}.sh` | verbose output. Both scripts read `-vv` output and `-l -v` output, and the reference opens both with its banner line `*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***`, which this CLI does not print. Everything after the banner in `-l -v` does match, character for character, on a single-frame file. |
-| `progress/{progress,no-progress}.sh` | the progress meter. |
-
-| `dict-builder/*` | none: `--train`, its sample-count refusals (exit 14) and its texts are implemented, and all three scripts pass. The trainer is this crate's own LMC raw-content builder rather than the reference's fastCover/COVER/legacy, so the *bytes* of a dictionary are not the reference's — stated at level 2 by the binary itself. |
-| `dictionaries/*` (2) | `-D` on the **encoder**. `setup_once` succeeds, so the directory runs, and the decoder half works (`zstd -t … -D dicts/0` is implemented and reads both formatted and raw dictionaries). What these scripts also do is compress with a dictionary (`zstd files/0 -D dicts/0`), which needs matching against the dictionary content and its id in the frame header - ZSTD-4.14.1. |
-| `basic/bench-decompress-multiple.sh` | `-b` over several files. |
-| `cltools/{zstdgrep,zstdless}.sh` | the two wrapper scripts, which the suite installs next to the binary. |
-| `compression/golden.sh` | `--output-dir-mirror` refused (`would change which files are written`), beside `-rf` and `--target-compressed-block-size`. |
-| `file-handling/*` (11) | the reference's source-identity and parent-directory race guards: exact sentences (`zstd: <name> changed while opening -- ignored`), inode/size re-checks, and the `LD_PRELOAD` interposer in `tests/cli-tests/common/*.c`. ZSTD-4.18. |
+| `compression/golden.sh` | `--target-compressed-block-size` is refused: block sizing is not implemented. |
+| `compression/verbose-wlog.sh` | `--long` on a pipe is refused, so the `wlog=27` frame the script expects is never produced. Both `-vv` encoder lines and the `-l` decoder line already match otherwise. |
+| `determinism/basic.sh` | the encoder's block splitting differs on multi-block `--long=18` inputs: fourteen of the twenty-four records differ, all on multi-block files. |
 
 ## A defect the suite exposes, not just a gap
 

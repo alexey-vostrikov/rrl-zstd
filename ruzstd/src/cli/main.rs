@@ -19,8 +19,11 @@
 //!   implement; level 15 is the deepest that runs.
 //! * **`--no-check` is refused.** The XXH64 checksum is compiled into the frame (`hash` feature),
 //!   so dropping it would produce different bytes.
-//! * **`-T#` is accepted and has no effect.** The frame written is a single-threaded one, which is
-//!   a legal reading of the key; the speed is not.
+//! * **There is no multithreading.** `-T#`, `--threads`, `--jobsize`/`-B`, `--auto-threads` and
+//!   `--rsyncable` are accepted exactly as a reference build without `ZSTD_MULTITHREAD` accepts
+//!   them: the frame stays single-threaded, `-T` above zero prints
+//!   `Note : multi-threading is disabled`, and `--rsyncable` with an explicitly single-threaded run
+//!   is refused with the reference's sentence. `docs/cli-parity.md` states the same.
 
 mod args;
 mod format;
@@ -137,6 +140,31 @@ fn main() -> ExitCode {
         eprintln!("Note: src files are not removed when output is stdout ");
     }
 
+    // `zstdcli.c:1366`: the reference warns whenever a `-T`/`--threads` count other than one was
+    // asked for on a decompressing run. Decompression here is single-threaded too, so the sentence
+    // is true as well as expected by `compression/multi-threaded.sh`. `--single-thread` does not
+    // set `setThreads_non1` in the reference and does not warn here either.
+    if options.mode == Mode::Decompress && options.threads_non1 && options.display_level() >= 2 {
+        eprintln!("Warning : decompression does not support multi-threading");
+    }
+
+    // `FIO_setNbWorkers` and `FIO_setJobSize` in a build without `ZSTD_MULTITHREAD`: the thread
+    // count is accepted but there are no threads, and a job size in single-thread mode does
+    // nothing. Both sentences are the reference's, trailing space included, and both are gated on
+    // display level 2. The default worker count (1) does not print the first one here; only an
+    // explicit `-T`/`--threads` above zero does, which is the part platform.sh detects.
+    if options.mode == Mode::Compress {
+        if matches!(options.threads, Some(threads) if threads > 0) && options.display_level() >= 2 {
+            eprintln!("Note : multi-threading is disabled ");
+        }
+        if options.block_size.is_some()
+            && options.effective_threads() == 0
+            && options.display_level() >= 2
+        {
+            eprintln!("Setting block size is useless in single-thread mode ");
+        }
+    }
+
     // Accepted keys with no effect on the output. Printed unless -q, because a user who asked for
     // eight threads deserves to hear that one was used.
     //
@@ -171,6 +199,19 @@ fn main() -> ExitCode {
                 Effect::None => "changes nothing",
             };
             eprintln!("zstd: {key} refused: {what}: {why}");
+        }
+        return ExitCode::from(1);
+    }
+
+    // `FIO_setRsyncable`: rsync-friendly boundaries need the job queue, so a run that explicitly
+    // asked for no worker (`--single-thread`, `-T0`) is refused before any file is opened. The
+    // reference prints this through EXM_THROW: `error 1`, the sentence with its trailing space, and
+    // a final ` \n` line of its own.
+    if options.mode == Mode::Compress && options.rsyncable_conflict() {
+        if options.display_level() >= 1 {
+            eprintln!(
+                "zstd: error 1 : Rsyncable mode is not compatible with single thread mode \n "
+            );
         }
         return ExitCode::from(1);
     }

@@ -207,27 +207,14 @@ pub const SUPPORT: &[Support] = &[
         Effect::Frame,
         "adaptive level changes the frame per block, and is not implemented",
     ),
-    no(
-        "-T",
-        Effect::None,
-        "single-threaded: the frame is that of one thread, which is a legal reading of -T, and the \
-         speed is not",
-    ),
-    no(
-        "-B",
-        Effect::Frame,
-        "job size changes block boundaries, and is not implemented",
-    ),
-    no(
-        "--single-thread",
-        Effect::None,
-        "already single-threaded",
-    ),
-    no(
-        "--rsyncable",
-        Effect::Frame,
-        "rsync-friendly block boundaries are not implemented",
-    ),
+    // The threading and job-size keys are accepted the way a reference build without
+    // `ZSTD_MULTITHREAD` accepts them: the frame is single-threaded, `-T` above zero says so at
+    // display level 2, and a job size in single-thread mode is ignored with the reference's own
+    // note. `--rsyncable` only conflicts with an explicitly single-threaded run.
+    ok("-T"),
+    ok("-B"),
+    ok("--single-thread"),
+    ok("--rsyncable"),
     no(
         "--exclude-compressed",
         Effect::Result,
@@ -475,8 +462,20 @@ pub struct Options {
     /// this in the frame parameters (`fParams.dictIDFlag`), which is why it is a separate field
     /// from `dict_id`, the training run's chosen id.
     pub no_dict_id: bool,
-    /// `-B`/`--block-size`: the chunk size for `--bench` and, in a training run, `--split`'s twin.
+    /// `-B`/`--jobsize`/`--block-size`: the reference's one `chunkSize` variable. It is the job
+    /// size on a compressing run (where a build without threads ignores it) and `--split`'s twin in
+    /// a training run.
     pub block_size: Option<u64>,
+    /// `-T#`/`--threads`: the requested worker count, or `None` when only the reference's default
+    /// applies. A build without `ZSTD_MULTITHREAD` still accepts the number; this port does the same.
+    pub threads: Option<u32>,
+    /// Whether `-T`/`--threads` last asked for a count other than one. `--single-thread` also stores
+    /// zero in [`Self::threads`] but does not set this: the reference's decompression warning keys
+    /// on `setThreads_non1`, which only the two thread-count spellings touch.
+    pub threads_non1: bool,
+    /// `--rsyncable`: accepted when workers were asked for, refused verbatim when the run is
+    /// explicitly single-threaded, exactly as `FIO_setRsyncable` does.
+    pub rsyncable: bool,
     /// `--row-match-finder` / `--no-row-match-finder`: `ZSTD_c_useRowMatchFinder`.
     ///
     /// `None` is the reference's `ZSTD_ps_auto`, which is what every level normally runs: the row
@@ -588,6 +587,9 @@ impl Default for Options {
             dict_id: None,
             no_dict_id: false,
             block_size: None,
+            threads: None,
+            threads_non1: false,
+            rsyncable: false,
             row_match_finder: None,
             to_stdout: false,
             output: None,
@@ -618,9 +620,21 @@ impl Default for Options {
 }
 
 impl Options {
+    /// The worker count the run behaves as if it had. The reference's build without
+    /// `ZSTD_MULTITHREAD` defaults `init_nbWorkers` to 1 and stores whatever `-T` asked for, so an
+    /// unset count is one worker and only an explicit 0 (`-T0`, `--single-thread`) means none.
+    pub fn effective_threads(&self) -> u32 {
+        self.threads.unwrap_or(1)
+    }
+
+    /// Whether `--rsyncable` names the one combination `FIO_setRsyncable` refuses.
+    pub fn rsyncable_conflict(&self) -> bool {
+        self.rsyncable && self.effective_threads() == 0
+    }
+
     /// The frame-changing refusals, which have to be raised before any file is touched.
     pub fn refusals(&self) -> Vec<(&'static str, Effect, &'static str)> {
-        let mut refusals: Vec<_> = self
+        let refusals: Vec<_> = self
             .unsupported
             .iter()
             .copied()
@@ -628,18 +642,6 @@ impl Options {
             .collect();
         // `-D FILE` is honoured on both directions now: the decoder reads dictionaries with `add_dict`,
         // and the encoder seeds its window with the content and names the id in the header.
-        // `-B#` is `--bench`'s chunk size everywhere except a training run, where it is `--split`.
-        // The two places cannot be told apart while reading the key, so the answer is decided here,
-        // once the whole command line is known.
-        if self.mode == Mode::Train {
-            refusals.retain(|(key, _, _)| *key != "-B");
-        } else if self.block_size.is_some() && !refusals.iter().any(|(key, _, _)| *key == "-B") {
-            refusals.push((
-                "-B",
-                Effect::Result,
-                "benchmarking is not in this binary; only `--train` reads a block size",
-            ));
-        }
         refusals
     }
 
@@ -1010,8 +1012,31 @@ fn apply_long(
         "no-content-size" => options.content_size = Some(false),
         "row-match-finder" => options.row_match_finder = Some(true),
         "no-row-match-finder" => options.row_match_finder = Some(false),
-        "single-thread" => record(options, "--single-thread"),
-        "rsyncable" => record(options, "--rsyncable"),
+        "single-thread" => options.threads = Some(0),
+        "rsyncable" => options.rsyncable = true,
+        "threads" => {
+            let raw = match &value {
+                Some(raw) => raw.clone(),
+                None => value_or_next(rest, "--threads")?,
+            };
+            let threads = read_u32("--threads", &raw)?;
+            options.threads = Some(threads);
+            options.threads_non1 = threads != 1;
+        }
+        "jobsize" => {
+            let raw = match &value {
+                Some(raw) => raw.clone(),
+                None => value_or_next(rest, "--jobsize")?,
+            };
+            options.block_size = Some(u64::from(read_size("--jobsize", &raw)?));
+        }
+        // The reference accepts any field here and only `logical` changes a choice; with
+        // multithreading compiled out that choice is never read, so the field is parsed and dropped.
+        "auto-threads" => {
+            if value.is_none() {
+                value_or_next(rest, "--auto-threads")?;
+            }
+        }
         "asyncio" => record(options, "--asyncio"),
         "no-asyncio" => record(options, "--no-asyncio"),
         "no-dictID" => options.no_dict_id = true,
@@ -1249,13 +1274,14 @@ fn apply_short(
             'D' => options.dictionary = Some(PathBuf::from(take_value(rest)?)),
             'T' => {
                 let threads = take_value(rest)?;
-                read_number("-T", &threads)?;
-                record(options, "-T");
+                let threads = read_u32("-T", &threads)?;
+                options.threads = Some(threads);
+                options.threads_non1 = threads != 1;
             }
             'B' => {
-                // `--bench`'s chunk size, or `--split`'s twin in a training run. Which of the two it
-                // is cannot be known here - `-B1 --train` and `--train -B1` are the same request -
-                // so the number is stored and the run decides.
+                // `-B` is the reference's hidden spelling of `--jobsize` (`zstdcli.c:1302`) and,
+                // in a training run, of `--split`: both are its one `chunkSize` variable, so the
+                // number is stored once and the run decides which meaning applies.
                 let size = take_value(rest)?;
                 options.block_size = Some(u64::from(read_size("-B", &size)?));
             }
@@ -1390,6 +1416,17 @@ fn read_size(flag: &str, raw: &str) -> Result<u32, ParseError> {
     }
     let _ = flag;
     Ok(value)
+}
+
+/// The reference's `readU32FromChar` for the thread count: a non-negative decimal, with the same
+/// `Incorrect parameter` answer as any other malformed key.
+fn read_u32(flag: &str, raw: &str) -> Result<u32, ParseError> {
+    raw.parse::<u32>().map_err(|error| match error.kind() {
+        std::num::IntErrorKind::PosOverflow => {
+            ParseError::Fatal("numeric value overflows 32-bit unsigned int ".to_string())
+        }
+        _ => ParseError::Incorrect(format!("{flag}{raw}")),
+    })
 }
 
 fn read_number(flag: &str, raw: &str) -> Result<i32, ParseError> {
@@ -1558,8 +1595,6 @@ mod tests {
         let mut cases: Vec<(Vec<&str>, &str)> = vec![
             (vec!["--long=32", "f"], "--long"),
             (vec!["--adapt", "f"], "--adapt"),
-            (vec!["-B1024", "f"], "-B"),
-            (vec!["--rsyncable", "f"], "--rsyncable"),
         ];
         // `--format=gzip` and `--format=lz4` are only refusable when their feature is compiled out;
         // with it, the format is written and the test below pins the value that is still refused.
@@ -1668,14 +1703,48 @@ mod tests {
         assert!(options.refusals().is_empty());
         // `-M` is enforced now rather than recorded: it resolves to a window ceiling.
         assert_eq!(Some(1 << 30), options.memory_limit);
-        let mut seen: Vec<&str> = options.unsupported.iter().map(|(key, _, _)| *key).collect();
-        seen.sort_unstable();
-        // Sorted by byte: `--` sorts before `-T` because its second byte is `-`.
-        assert_eq!(vec!["--sparse", "-T"], seen);
+        assert_eq!(Some(4), options.threads);
+        let seen: Vec<&str> = options.unsupported.iter().map(|(key, _, _)| *key).collect();
+        assert_eq!(vec!["--sparse"], seen);
         assert!(options
             .unsupported
             .iter()
             .all(|(_, effect, _)| *effect == Effect::None));
+    }
+
+    /// The threading keys behave as they do in a reference build without `ZSTD_MULTITHREAD`: the
+    /// numbers are accepted, the default is one worker, and only an explicit zero conflicts with
+    /// `--rsyncable`. `-B` is `--jobsize`, not a benchmark-only refusal.
+    #[test]
+    fn threading_keys_are_accepted_like_a_no_mt_reference() {
+        let default = parsed(&["f"]);
+        assert_eq!(None, default.threads);
+        assert_eq!(1, default.effective_threads());
+        assert!(!default.rsyncable_conflict());
+
+        let aliases = parsed(&["-T0", "--jobsize=1M", "--auto-threads=physical", "f"]);
+        assert_eq!(Some(0), aliases.threads);
+        assert_eq!(Some(1024 * 1024), aliases.block_size);
+        assert_eq!(0, aliases.effective_threads());
+
+        let single = parsed(&["--single-thread", "--rsyncable", "f"]);
+        assert_eq!(Some(0), single.threads);
+        assert!(!single.threads_non1, "--single-thread is not a -T spelling");
+        assert!(single.rsyncable_conflict());
+
+        assert!(parsed(&["-T0", "f"]).threads_non1);
+        assert!(!parsed(&["-T1", "f"]).threads_non1);
+        assert!(!parsed(&["-T2", "-T1", "f"]).threads_non1);
+        assert!(parsed(&["--threads=2", "f"]).threads_non1);
+
+        // A job size is accepted on its own; with the default worker it is not a conflict.
+        assert!(parsed(&["--rsyncable", "-B512K", "f"])
+            .refusals()
+            .is_empty());
+        assert!(!parsed(&["--rsyncable", "-B512K", "f"]).rsyncable_conflict());
+        assert!(parsed(&["--threads=2", "-B1048576", "f"])
+            .refusals()
+            .is_empty());
     }
 
     /// Every key the reference documents is classified. The list comes from the reference's own

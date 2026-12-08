@@ -287,9 +287,10 @@ fn main() -> ExitCode {
                     }
                     exit_code = exit_code.max(11);
                 } else if options.quiet < 2 {
-                    // `FIO_decompressSrcFile`'s shape has no `zstd: ` and no extra name: the name
-                    // is already inside it, in the reference's own layout.
-                    if error.contains(DECODING_ERROR) {
+                    // Two shapes carry their own `zstd: ` already, in the reference's layout: the
+                    // decoding errors (`%-20s : Decoding error (%u) : %s `) and the output-aliases-
+                    // input refusal. Both are grepped verbatim, so the printer adds nothing.
+                    if error.contains(DECODING_ERROR) || error.starts_with("zstd: ") {
                         eprintln!("{error}");
                     } else {
                         eprintln!("zstd: {}: {error}", display_name(input));
@@ -517,6 +518,12 @@ struct Origin {
     mode: u32,
     modified: Option<SystemTime>,
     size: u64,
+    /// `st_dev`/`st_ino` of the opened source: what `UTIL_isSameFileStat` compares.
+    ///
+    /// Carried rather than re-measured, because by the time the destination is checked the name may
+    /// belong to another file entirely - which is exactly the case the parent-race suite builds.
+    device: u64,
+    inode: u64,
 }
 
 /// A directory held open for the length of one file's run, and the names resolved through it.
@@ -586,15 +593,91 @@ impl PinnedDir {
     }
 }
 
+/// A file written through C's stream, opened the way `FIO_openDstFile` opens one: a descriptor
+/// from `open`, then `fdopen`, and closed with `fclose`.
+///
+/// Same reason as `SourceFile`: `parent-race.c` interposes on `fdopen` and `fclose`, and it is
+/// `fclose` that decides when the parent directory is swapped in the `WHEN=close` scenarios. A
+/// port that writes through `File` never calls either, so the interposer stays silent and
+/// `mtime-parent-race.sh` and `search-only-parent-race.sh` cannot see the race they exist for.
+struct OutputFile {
+    stream: *mut core::ffi::c_void,
+}
+
+extern "C" {
+    fn fdopen(fd: core::ffi::c_int, mode: *const core::ffi::c_char) -> *mut core::ffi::c_void;
+    fn fwrite(
+        buffer: *const core::ffi::c_void,
+        size: usize,
+        count: usize,
+        stream: *mut core::ffi::c_void,
+    ) -> usize;
+    fn fflush(stream: *mut core::ffi::c_void) -> core::ffi::c_int;
+    fn close(fd: core::ffi::c_int) -> core::ffi::c_int;
+}
+
+impl OutputFile {
+    fn create(path: &Path) -> io::Result<Self> {
+        use std::os::unix::io::IntoRawFd;
+
+        let file = File::create(path)?;
+        // The descriptor is handed to C, so `File` must not close it on drop.
+        let fd = file.into_raw_fd();
+        // SAFETY: `fd` is a live descriptor and "wb\0" is a valid mode.
+        let stream = unsafe { fdopen(fd, b"wb\0".as_ptr().cast()) };
+        if stream.is_null() {
+            let error = io::Error::last_os_error();
+            // SAFETY: `fd` was not adopted by a stream, so closing it here leaks nothing.
+            unsafe {
+                close(fd);
+            }
+            return Err(error);
+        }
+        Ok(Self { stream })
+    }
+}
+
+impl Write for OutputFile {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        // SAFETY: the source is `buffer.len()` live bytes and the stream is open.
+        let written = unsafe { fwrite(buffer.as_ptr().cast(), 1, buffer.len(), self.stream) };
+        if written == 0 && unsafe { ferror(self.stream) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // SAFETY: the stream is open; `fflush` reports failure through its return value.
+        if unsafe { fflush(self.stream) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OutputFile {
+    fn drop(&mut self) {
+        // `fclose` flushes and closes; the descriptor goes with the stream.
+        // SAFETY: the stream came from `fdopen` in `create` and is closed exactly once, here.
+        unsafe {
+            fclose(self.stream);
+        }
+    }
+}
+
 /// Create (or truncate) a destination, preferring the pinned directory.
 ///
 /// `FIO_openDstFile` takes the descriptor of the source's parent and reuses it when the destination
 /// lives in the same directory, which is the default `x` -> `x.zst` case and the one a race aims
 /// at. With `-o` naming another directory the run pins that one instead, still before the file is
 /// created.
-fn create_output(pinned: Option<&PinnedDir>, path: &Path) -> io::Result<File> {
+fn create_output(pinned: Option<&PinnedDir>, path: &Path) -> io::Result<OutputFile> {
     if let Some(child) = pinned.and_then(|dir| dir.child(path)) {
-        return File::create(child);
+        return OutputFile::create(&child);
     }
     // A destination in another directory gets its own pin, so a swap that lands between this point
     // and the write does not redirect it either. The pin is bound to a name rather than built
@@ -603,8 +686,8 @@ fn create_output(pinned: Option<&PinnedDir>, path: &Path) -> io::Result<File> {
     // path that had just been produced.
     let own = PinnedDir::pin(path);
     match own.as_ref().and_then(|dir| dir.child(path)) {
-        Some(child) => File::create(child),
-        None => File::create(path),
+        Some(child) => OutputFile::create(&child),
+        None => OutputFile::create(path),
     }
 }
 
@@ -683,6 +766,8 @@ fn open_source(options: &Options, input: &Path) -> Result<OpenedSource, String> 
         mode: after.mode(),
         modified: after.modified().ok(),
         size: after.len(),
+        device: after.dev(),
+        inode: after.ino(),
     });
     Ok(OpenedSource {
         reader: Box::new(file),
@@ -967,6 +1052,14 @@ const DECODING_ERROR: &str = " : Decoding error (";
 /// `dictionary_wrong`, error code 36 in `zstd_errors.h`.
 const DICTIONARY_WRONG: u32 = 36;
 
+/// `FIO_compressFilename_extRess`'s refusal when the output names the input:
+/// `zstd: Refusing to open an output file which will overwrite the input file ` - no file name, and
+/// a trailing space. `same-file-parent-race.sh` greps it verbatim, so it is carried complete,
+/// including the `zstd: ` prefix, and the printer leaves a message that already has that prefix
+/// alone.
+const OUTPUT_IS_INPUT: &str =
+    "zstd: Refusing to open an output file which will overwrite the input file ";
+
 fn decoding_error(name: &str, code: u32, message: &str) -> String {
     format!("{name}{DECODING_ERROR}{code}) : {message} ")
 }
@@ -1014,8 +1107,22 @@ fn run_one(
 
     match options.mode {
         Mode::Compress => compress(options, input, reader, source_size, origin, pinned, index),
-        Mode::Decompress => decompress(options, input, reader, false, pinned.as_ref()),
-        Mode::Test => decompress(options, input, reader, true, pinned.as_ref()),
+        Mode::Decompress => decompress(
+            options,
+            input,
+            reader,
+            false,
+            pinned.as_ref(),
+            origin.as_ref(),
+        ),
+        Mode::Test => decompress(
+            options,
+            input,
+            reader,
+            true,
+            pinned.as_ref(),
+            origin.as_ref(),
+        ),
         // Unreachable: `main` handles `-l` before it walks the inputs.
         Mode::List => Ok(Counts::default()),
         // Unreachable: `main` handles `--train` before it walks the inputs, because one dictionary
@@ -1039,8 +1146,8 @@ fn compress(
 
     let sink = destination(options, input, true)?;
     if let Some(path) = &sink {
-        if same_file(input, path) {
-            return Err("the output would be the input; refusing to truncate the source".into());
+        if output_is_the_source(pinned, origin.as_ref(), input, path) {
+            return Err(OUTPUT_IS_INPUT.to_string());
         }
     }
 
@@ -1325,6 +1432,7 @@ fn decompress(
     reader: Box<dyn Read>,
     test_only: bool,
     pinned: Option<&PinnedDir>,
+    origin: Option<&Origin>,
 ) -> Result<Counts, String> {
     // The destination is resolved once: asking twice would create the file twice, and the second
     // answer could differ from the first.
@@ -1333,10 +1441,8 @@ fn decompress(
     } else {
         let sink = destination(options, input, false)?;
         if let Some(path) = &sink {
-            if same_file(input, path) {
-                return Err(
-                    "the output would be the input; refusing to truncate the source".into(),
-                );
+            if output_is_the_source(pinned, origin, input, path) {
+                return Err(OUTPUT_IS_INPUT.to_string());
             }
         }
         sink
@@ -1827,34 +1933,69 @@ fn overwrite_check(options: &Options, path: &Path) -> Result<PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
-/// The input must never be the output, with or without `-f`.
+/// The input must never be the output, with or without `-f` - `FIO_openDstFile`'s identity check.
 ///
 /// `-fo tmp tmp` truncates the source before a byte is read, and the frame written is then the
 /// compression of nothing. The reference refuses it (`playTests.sh`: "zstd compression overwrote
 /// the input file"), and `-f` does not make it acceptable - it is not an overwrite question, it is
 /// the input disappearing.
+///
+/// The answer comes from `UTIL_isSameFileStat`: the source's `fstat` identity against
+/// `UTIL_statInDir(dir, dst)`, where `dir` is the directory opened before any name was resolved.
+/// Comparing paths instead is what the parent-race scripts exist to break: once `work` is replaced
+/// by a symlink, `work/job` and `work/alias` no longer name the files the run is working on, and a
+/// path comparison says "different" for one inode. Measured both ways.
+fn output_is_the_source(
+    pinned: Option<&PinnedDir>,
+    origin: Option<&Origin>,
+    input: &Path,
+    output: &Path,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    if let Some(origin) = origin {
+        // The destination's own name, or the same name through the pinned directory: whichever
+        // exists is the file that would be opened, so its identity is what decides.
+        let through_pin = pinned.and_then(|dir| dir.child(output));
+        for candidate in through_pin.iter().map(PathBuf::as_path).chain([output]) {
+            if let Ok(destination) = std::fs::metadata(candidate) {
+                return destination.dev() == origin.device && destination.ino() == origin.inode;
+            }
+        }
+    }
+    same_file(input, output)
+}
+
 fn same_file(input: &Path, output: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
     if input == Path::new("-") {
         return false;
     }
     if input == output {
         return true;
     }
-    match (std::fs::canonicalize(input), std::fs::canonicalize(output)) {
-        (Ok(input), Ok(output)) => input == output,
-        // The output usually does not exist yet; comparing the parent's canonical form plus the
-        // file name catches `./tmp` against `tmp`.
-        _ => match (input.parent(), output.parent(), output.file_name()) {
-            (Some(left), Some(right), Some(name)) => {
-                match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
-                    (Ok(left), Ok(right)) => {
-                        left.join(input.file_name().unwrap_or_default()) == right.join(name)
-                    }
-                    _ => false,
+    // `UTIL_isSameFileStat`: `st_dev` and `st_ino`, not the names. Comparing canonical paths was
+    // wrong twice: it missed a hard link (`job` and `alias` share an inode and no path), and for
+    // the same reason it could not see a symlink pointing back at the input. Measured:
+    // `zstd -f -o alias job` with `alias` hard-linked to `job` truncated the source and exited 0.
+    if let (Ok(input), Ok(output)) = (std::fs::metadata(input), std::fs::metadata(output)) {
+        if input.dev() == output.dev() && input.ino() == output.ino() {
+            return true;
+        }
+    }
+    // The output usually does not exist yet, and then no identity can be compared; the name is all
+    // there is. Resolving both parents catches `./tmp` against `tmp`.
+    match (input.parent(), output.parent(), output.file_name()) {
+        (Some(left), Some(right), Some(name)) => {
+            match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+                (Ok(left), Ok(right)) => {
+                    left.join(input.file_name().unwrap_or_default()) == right.join(name)
                 }
+                _ => false,
             }
-            _ => false,
-        },
+        }
+        _ => false,
     }
 }
 

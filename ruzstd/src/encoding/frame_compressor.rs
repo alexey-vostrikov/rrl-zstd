@@ -254,6 +254,20 @@ pub(crate) struct CompressState<M: Matcher> {
     /// The id written into the frame header so a decoder can pick the same dictionary. `None` is a
     /// frame that needs none, which is what a raw-content dictionary carries - it has no id.
     pub(crate) dictionary_id: Option<u32>,
+    /// How many blocks this frame has already written.
+    ///
+    /// Only one decision needs it: whether a block is the frame's first, because the reference
+    /// refuses to emit an RLE block there (`!zc->isFirstBlock` in `ZSTD_compressBlock_internal`,
+    /// `zstd_compress.c`: "we don't want to emit our first block as a RLE even if it qualifies,
+    /// because doing so will cause the decoder (cli only) to throw a 'should consume all input'
+    /// error"). A 200 000-byte run of one byte showed it: the reference writes a 9-byte compressed
+    /// first block and an RLE second block, while taking RLE on both sides of the 128 KiB border
+    /// gave a 21-byte frame that decodes to the same bytes and is not the reference's.
+    ///
+    /// Lives here rather than on `FrameRun` because `compress_fastest` receives the state and not
+    /// the frame, and instrumentation builds already have a `block_index` on the frame that must
+    /// stay a debug aid.
+    pub(crate) blocks_written: u32,
 }
 
 impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
@@ -284,6 +298,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
                 compressed_literals: true,
                 dictionary: None,
                 dictionary_id: None,
+                blocks_written: 0,
             },
             #[cfg(feature = "hash")]
             hasher: XxHash64::with_seed(0),
@@ -580,6 +595,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 compressed_literals: true,
                 dictionary: None,
                 dictionary_id: None,
+                blocks_written: 0,
             },
             compression_level,
             #[cfg(feature = "hash")]
@@ -717,6 +733,9 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         frame.carried.clear();
         frame.queued_from = 0;
         frame.savings = 0;
+        // A reused compressor starts a new frame with no blocks behind it, which is what the
+        // reference's `isFirstBlock` means.
+        self.state.blocks_written = 0;
         #[cfg(feature = "instrumentation")]
         {
             frame.block_index = 0;
@@ -886,6 +905,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 .write_all(&frame.output)
                 .map_err(crate::encoding::EncodingError::Destination)?;
             frame.output.clear();
+            self.state.blocks_written += 1;
             return Ok(true);
         }
 
@@ -930,6 +950,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             ..
         } = self;
         frame.savings += block_len as i64 - frame.output.len() as i64;
+        self.state.blocks_written += 1;
         compressed_data
             .as_mut()
             .expect("a drain must be set before compressing")

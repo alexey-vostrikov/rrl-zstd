@@ -30,8 +30,18 @@ pub fn compress_fastest<M: Matcher>(
     output: &mut Vec<u8>,
 ) {
     let block_size = uncompressed_data.len() as u32;
-    // First check to see if run length encoding can be used for the entire block
-    if uncompressed_data.iter().all(|x| uncompressed_data[0].eq(x)) {
+    // First check to see if run length encoding can be used for the entire block.
+    //
+    // Not for the frame's first block, whatever the content: the reference refuses there
+    // (`!zc->isFirstBlock` in `ZSTD_compressBlock_internal`) because a first-block RLE made
+    // decoders up to zstd 1.4.3 report "should consume all input". Both shapes of the difference
+    // showed up on `determinism/basic` fixtures, where every level produced the same two wrong
+    // frames: a 1-byte source became an RLE block instead of the reference's raw one, and 10 000
+    // zero bytes became one RLE block instead of a 9-byte compressed block. A 200 000-byte run
+    // shows both halves of the rule at once - the reference writes compressed for the first
+    // 128 KiB and RLE for the remaining 68 928 bytes.
+    let all_equal = uncompressed_data.iter().all(|x| uncompressed_data[0].eq(x));
+    if state.blocks_written > 0 && all_equal {
         let rle_byte = uncompressed_data[0];
         state.matcher.commit_space(uncompressed_data);
         state.matcher.skip_matching();

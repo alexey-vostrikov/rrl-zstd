@@ -2137,6 +2137,7 @@ mod section_direct {
             compressed_literals: true,
             dictionary: None,
             dictionary_id: None,
+            blocks_written: 0,
         }
     }
 

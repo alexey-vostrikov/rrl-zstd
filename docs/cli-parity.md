@@ -188,3 +188,44 @@ because this engine's LDM still differs from the reference's at the `btultra2` s
 `compression/levels.sh` is the script that exercises it, and it passes on the size ordering and the
 decode rather than on a byte comparison - which is why this note exists: the script does not measure
 the difference, and a reader could otherwise take it as full parity.
+
+## The frame's first block is never RLE
+
+`determinism/basic.sh` compares frames, not behaviour: it hashes the output of `zstd -1` … `-19` on
+fourteen generated files. It failed with 156 differing lines, and the mismatches collapsed into two
+distinct hashes — the same two frames repeated at every level, which meant the cause was content,
+not level.
+
+The two files were `files/g1` (one byte) and `files/g10000-P100` (the same byte 10 000 times). The
+reference writes a **raw** block for the first and a 9-byte **compressed** block for the second; this
+port wrote an RLE block for both. The reason is one guard in `ZSTD_compressBlock_internal`:
+
+    if (frame && !zc->isFirstBlock && cSize < rleMaxLength && ZSTD_isRLE(ip, srcSize))
+
+The comment above it explains why: a first block that is RLE makes decoders up to zstd 1.4.3 report
+"should consume all input". The port had the RLE branch first, before anything else, so the first
+block qualified whenever its bytes were equal.
+
+Fixed by tracking the frame's block count (`CompressState::blocks_written`, reset at the frame start)
+and taking the RLE branch only from the second block on. Measured against the reference binary
+afterwards:
+
+| source | levels | before | after |
+|---|---|---|---|
+| `files/g1`, 1 byte | 1, 3, 13, 19 | RLE block, 14 bytes, frame differs | raw block, 14 bytes, equal |
+| `files/g10000-P100`, 10 000 zero bytes | 1, 3, 13, 19 | RLE, 15 bytes | compressed, 22–23 bytes, equal |
+| 131 072 / 200 000 / 262 144 / 393 216 / 400 000 / 655 360 zero bytes | 1 and 19 | — | equal in 10 of 12 combinations |
+
+The two combinations that still differ do so by one byte in the first block's compressed payload
+(400 000 bytes at level 13, 262 144 at level 5) — the sequence-encoding residual, not the block type.
+
+`determinism/basic.sh` went from 156 differing lines to 39. The rest splits into three groups, all
+known: eighteen lines are `--long=18` frames (the long-distance matcher, `docs/ldm-parity.md`), two
+are the refusal this port prints for a source larger than the window, and twenty-one are
+`files/g10000-P*` at levels 4 to 10, where the compressed payload differs by a few bytes while the
+block types agree.
+
+Our own `block_types_are_chosen_per_block` test asserted the RLE first block, which is how the
+divergence survived a green test run: the test agreed with the encoder instead of with the
+reference. It now asserts the reference's behaviour, and the comment says where that behaviour comes
+from.

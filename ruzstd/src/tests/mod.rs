@@ -3987,3 +3987,123 @@ fn the_splitter_does_not_split_incompressible_data() {
         assert_eq!(decoded, input, "L{level}: круг через наш кодек разошёлся");
     }
 }
+
+/// A dictionary is searched, not merely appended.
+///
+/// `ZSTD_loadDictionaryContent` does two things: it puts the dictionary into the window as history,
+/// and it indexes every one of its positions in whichever table the strategy searches. Doing only the
+/// first leaves the dictionary reachable by offset but invisible to the search, and the frame comes
+/// out the size it would have had with no dictionary at all.
+///
+/// That is what happened here, and it survived a green suite because every other check compares this
+/// crate with itself. Measured with a raw-content dictionary equal to the source - the extreme case,
+/// where the whole input could be one match at the dictionary's distance:
+///
+/// | level | before | after | reference |
+/// |---:|---:|---:|---:|
+/// | 1 | 4 932 | 48 | 48 |
+/// | 5 | 12 956 | 35 | 23 |
+/// | 9 | 12 630 | 28 | 23 |
+/// | 19 | 11 937 | 23 | 24 |
+///
+/// The reference's exact bytes are not asserted: what is left is the matcher difference documented in
+/// `docs/ldm-parity.md`, not a dictionary one. What is asserted is the property that broke - a
+/// dictionary containing the source must collapse the frame, by two orders of magnitude.
+#[cfg(test)]
+mod dictionary_is_searched {
+    use crate::decoding::dictionary::Dictionary;
+    use crate::decoding::FrameDecoder;
+    use crate::encoding::{CompressionLevel, FrameCompressor, NumericLevel};
+    use alloc::vec::Vec;
+
+    /// Deterministic pseudo-random bytes: no fixture file, and no periodicity for a matcher to find
+    /// inside the source itself.
+    fn bytes(len: usize, seed: u32) -> Vec<u8> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state & 0xff) as u8
+            })
+            .collect()
+    }
+
+    fn numeric(level: i32) -> CompressionLevel {
+        CompressionLevel::Numeric(NumericLevel::new(level).expect("уровень в диапазоне"))
+    }
+
+    fn compress(data: &[u8], level: i32, dictionary: Option<&[u8]>) -> Vec<u8> {
+        let mut compressor = FrameCompressor::with_source_size(numeric(level), data.len() as u64);
+        if let Some(content) = dictionary {
+            compressor.set_dictionary(content.to_vec(), None);
+        }
+        let mut out = Vec::new();
+        compressor.set_source(data);
+        compressor.set_drain(&mut out);
+        compressor.compress();
+        out
+    }
+
+    fn decompress(frame: &[u8], dictionary: Option<&[u8]>) -> Vec<u8> {
+        let mut decoder = FrameDecoder::new();
+        if let Some(content) = dictionary {
+            decoder
+                .add_dict(Dictionary::from_raw_content(content.to_vec()))
+                .expect("регистрация словаря");
+        }
+        let mut out = alloc::vec![0u8; 1 << 20];
+        let written = decoder
+            .decode_all(frame, &mut out)
+            .expect("кадр декодируется");
+        out.truncate(written);
+        out
+    }
+
+    #[test]
+    fn a_dictionary_equal_to_the_source_collapses_the_frame() {
+        let data = bytes(40_000, 0x5eed_1234);
+
+        for level_number in [1, 3, 5, 9, 19] {
+            let plain = compress(&data, level_number, None);
+            let with_dict = compress(&data, level_number, Some(&data));
+
+            // Two orders of magnitude is the property, not a byte count: it fails if the dictionary
+            // stops being searched, and it does not pin the matcher's remaining difference from the
+            // reference.
+            assert!(
+                with_dict.len() * 20 < plain.len(),
+                "уровень {level_number}: со словарём {} байт против {} без - словарь не ищется",
+                with_dict.len(),
+                plain.len()
+            );
+            assert_eq!(
+                data,
+                decompress(&with_dict, Some(&data)),
+                "уровень {level_number}: наш декодер обязан прочитать кадр со словарём"
+            );
+        }
+    }
+
+    /// A dictionary stays usable across blocks, and stops being usable once the window passes it.
+    ///
+    /// `ZSTD_checkDictValidity` drops it for a whole block once the block's end is more than
+    /// `maxDistance` past its last byte. Keeping it reachable past that point yields offsets wider
+    /// than the window the header declares - a frame a decoder rejects - so the multi-block case is
+    /// where the search bound and the format's promise have to agree.
+    #[test]
+    fn a_dictionary_survives_a_multi_block_frame_and_stays_inside_the_window() {
+        let data = bytes(400_000, 0x1234_5eed);
+        let dictionary = &data[..40_000];
+
+        for level_number in [1, 5, 9, 19] {
+            let frame = compress(&data, level_number, Some(dictionary));
+            assert_eq!(
+                data,
+                decompress(&frame, Some(dictionary)),
+                "уровень {level_number}: многоблочный кадр со словарём не декодируется"
+            );
+        }
+    }
+}

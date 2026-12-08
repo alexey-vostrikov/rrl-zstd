@@ -689,13 +689,33 @@ fn a_thread_count_is_noted_and_a_memory_limit_is_enforced() {
         stderr(&rsync)
     );
 
-    // Decompression warns for a `-T` count other than one, as the reference's MT build does.
+    // The warning is kept because the reference's own suite records it: `multi-threaded.sh`'s
+    // `stderr.exact` carries it twice, for `-T0 -d` and `-T2 -d`. The sentence is about the
+    // reference's engine, and matching the interface is the point of this port.
     let warned = run(&scratch, &["-T2", "-d", "-f", "-o", "plain", "out.zst"]);
     assert_eq!(0, code(&warned), "{}", stderr(&warned));
     assert!(
         stderr(&warned).contains("Warning : decompression does not support multi-threading"),
         "{}",
         stderr(&warned)
+    );
+
+    // The two worker notes are gated on the run's level *after* `zstdcli.c:1596` lowers 2 to 1 for
+    // standard output, so the same command is silent to a stream and speaks to a file. Measured
+    // against a reference built with `make zstd-nomt`.
+    let to_stream = run(&scratch, &["-T2", "-c", "tmp"]);
+    assert_eq!(0, code(&to_stream), "{}", stderr(&to_stream));
+    assert!(
+        !stderr(&to_stream).contains("multi-threading is disabled"),
+        "{}",
+        stderr(&to_stream)
+    );
+    let to_file = run(&scratch, &["-T2", "-f", "-o", "noted.zst", "tmp"]);
+    assert_eq!(0, code(&to_file), "{}", stderr(&to_file));
+    assert!(
+        stderr(&to_file).contains("Note : multi-threading is disabled "),
+        "{}",
+        stderr(&to_file)
     );
 }
 

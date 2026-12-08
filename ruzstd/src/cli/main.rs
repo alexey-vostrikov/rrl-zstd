@@ -141,9 +141,10 @@ fn main() -> ExitCode {
     }
 
     // `zstdcli.c:1366`: the reference warns whenever a `-T`/`--threads` count other than one was
-    // asked for on a decompressing run. Decompression here is single-threaded too, so the sentence
-    // is true as well as expected by `compression/multi-threaded.sh`. `--single-thread` does not
-    // set `setThreads_non1` in the reference and does not warn here either.
+    // asked for on a decompressing run. `compression/multi-threaded.sh` records that sentence twice,
+    // for `-T0 -d` and `-T2 -d`, so it is part of the interface this port has to match - even though
+    // this port has no threads to switch off. `--single-thread` does not set `setThreads_non1` in
+    // the reference and does not warn here either.
     if options.mode == Mode::Decompress && options.threads_non1 && options.display_level() >= 2 {
         eprintln!("Warning : decompression does not support multi-threading");
     }
@@ -153,13 +154,18 @@ fn main() -> ExitCode {
     // nothing. Both sentences are the reference's, trailing space included, and both are gated on
     // display level 2. The default worker count (1) does not print the first one here; only an
     // explicit `-T`/`--threads` above zero does, which is the part platform.sh detects.
+    //
+    // They are gated on `run_level`, not on `display_level`: `zstdcli.c:1596` lowers level 2 to 1
+    // when the output is standard output, and that happens at line 1596, *before* the
+    // `FIO_setNbWorkers` call at 1631 that prints these two. Measured against a reference built
+    // with `make zstd-nomt`: `-T2 -c f` prints nothing, `-T2 -f f -o out` prints the note.
     if options.mode == Mode::Compress {
-        if matches!(options.threads, Some(threads) if threads > 0) && options.display_level() >= 2 {
+        if matches!(options.threads, Some(threads) if threads > 0) && run_level(&options) >= 2 {
             eprintln!("Note : multi-threading is disabled ");
         }
         if options.block_size.is_some()
             && options.effective_threads() == 0
-            && options.display_level() >= 2
+            && run_level(&options) >= 2
         {
             eprintln!("Setting block size is useless in single-thread mode ");
         }

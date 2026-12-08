@@ -1946,9 +1946,11 @@ fn frame_header_field_widths_and_window_exponent() {
     // header. The indices below are therefore offset by four: 0..4 magic, 4 descriptor,
     // 5 window descriptor.
 
-    // Window exponents: 1 KiB is the smallest legal window and lands on the `else` branch
-    // (`log <= 10` -> exponent 1), everything above shifts by ten.
-    for (window, exponent) in [(1024u64, 1u8), (2048, 1), (1 << 17, 7), (1 << 18, 8)] {
+    // Window exponents: the descriptor carries `windowLog - 10` in bits 7..3 and the reference
+    // never writes a mantissa, so 1 KiB is exponent **zero** - the `0x00` byte measured from
+    // `--size-hint=1024`. This table used to say 1 for 1024, on the reasoning that exponent zero
+    // would claim less than the format's minimum; zero claims exactly 1024.
+    for (window, exponent) in [(1024u64, 0u8), (2048, 1), (1 << 17, 7), (1 << 18, 8)] {
         let out = bytes(FrameHeader {
             frame_content_size: None,
             single_segment: false,

@@ -282,10 +282,17 @@ With the mirror, `row_buf`, `bt_buf` and the LDM's `lowest_index` all floored at
 | `datagen -g10000 -P75/-P90/-P100`, levels 1..19 (39 frames) | 21 differ | **0 differ** |
 | `aaaaabaaaaabaaaaabaaaaab` at levels 4, 5, 6, 9, 10 | 4 of 5 differ | **0 differ** |
 | `corpus/`, 15 files × 8 levels (120 frames) | 0 differ | 0 differ |
-| `determinism/basic.sh`, differing lines | 39 | **16** |
+| `determinism/basic.sh`, differing lines | 39 | **28** |
 
-The sixteen that remain are all `--long=18` lines - eight at level 1 and eight at level 19 - so
-what is left in this script is the long-distance matcher and nothing else.
+The fourteen that remain are all `--long=18` records, out of twenty-four such records (twelve files at
+level 1 and level 19). Twelve of the fourteen are byte differences and two are refusals: the one
+mebibyte fixture is larger than the 256 KiB window `--long=18` declares, so `--long` is refused there
+rather than emitted with a differing frame. The ten that match are `g10000-P100`, `g100000`, `g20000`,
+`g30000`, `g50000` at level 1 and `g10000-P100`, `g100000`, `g10000-P50`, `g200000`, `g50000` at level
+19. No record of any other level, and no `--fast=1` record, differs.
+
+Checked against the binary from before the window fix as well: both report the same 28 differing
+lines, record for record, so the narrow-window work did not move this number.
 
 One difference the change left in place: a match found by the search is coded as a **full** offset
 even when its distance equals a repeat offset. `code_offset` already takes `is_rep` from the matcher

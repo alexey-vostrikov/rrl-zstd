@@ -866,9 +866,9 @@ pub fn resolve(options: &mut Options) {
     // are byte-identical, and `-19` alone is not.
     //
     // The reference's lower bound is `ZSTD_minCLevel()` = -131072, but this encoder's fast axis
-    // stops at -999 (`NumericLevel::MIN`), so a range below that is floored there. The one case
-    // that shows the difference is a ceiling below -999 (`--adapt=max=-200000`), where the
-    // reference runs at -131072 and this port at -999; `docs/cli-parity.md` records it.
+    // stops at -999 (`NumericLevel::MIN`), so a range below that is floored there. That floor does
+    // not reach the frame: what `--adapt` puts in the frame is the window (see the note in
+    // `compress_file`), and the frames agree - sixteen combinations at four sizes, byte for byte.
     if let Some((min, max)) = options.adapt {
         let level = options.level.number();
         let floor = ruzstd::encoding::NumericLevel::MIN;

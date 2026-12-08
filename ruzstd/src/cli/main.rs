@@ -567,6 +567,11 @@ const SRC_SIZE_INCORRECT: &str = "Src size is incorrect";
 /// The reference prints it as EXM_THROW's `zstd: error 42 : ... ` and exits with 42.
 const PATCH_FROM_STDIN: &str = "Using --patch-from with stdin requires --stream-size";
 
+/// `programs/fileio.c:110`: the window an adaptive run takes when the caller named neither `--long`
+/// nor `--zstd=wlog=`. Eight megabytes, and it does reach the frame - see the note in
+/// `compress_file`.
+const ADAPT_WINDOWLOG_DEFAULT: u32 = 23;
+
 /// The name the reference gives an input in its own messages: standard input is `/*stdin*\`, not
 /// `-`, and a script that matches the message sees the same token either way.
 fn display_name(input: &Path) -> String {
@@ -2071,6 +2076,18 @@ fn compress(
     // `singleSegment` - the reference ties the two together.
     if let Some(content_size) = options.content_size {
         compressor.set_content_size(content_size);
+    }
+    // `fileio.c:1512`: an adaptive run without `--long` and without an explicit `--zstd=wlog=`
+    // forces the window to `ADAPT_WINDOWLOG_DEFAULT` (8 MiB, log 23). The flag does reach the
+    // frame - through the window, not through the level, which a no-MT build also pins.
+    //
+    // Measured on 2 MB at the level floor: `--adapt=max=-200000` writes a single-segment frame
+    // (8 MiB window covers the source, `fhd=0xa4`, 2 000 061 B), while `--fast=131072` alone writes
+    // a window descriptor (`fhd=0x84`, 2 000 062 B). Also reproduced by forcing the exponent on the
+    // reference: `--adapt=max=-200000 --zstd=wlog=21|22|23` gives the first shape, `wlog=19|20` the
+    // second, and the forced value is 23 - so the one-byte difference is the window's.
+    if options.adapt.is_some() && options.long.is_none() {
+        compressor.set_window_log(ADAPT_WINDOWLOG_DEFAULT);
     }
     // `--long=N`: the window and the long-distance matcher together. The reference applies the
     // window only when `--zstd` did not already set one, and this CLI has no `--zstd`.

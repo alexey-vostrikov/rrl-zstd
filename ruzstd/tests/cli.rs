@@ -161,6 +161,51 @@ fn the_checksum_can_be_turned_off_and_back_on() {
     assert_eq!(fs::read(scratch.file("tmp")).unwrap(), decoded.stdout);
 }
 
+/// `--adapt` puts the reference's window in the frame (`fileio.c:1512`: an adaptive run without
+/// `--long` and without `--zstd=wlog=` takes `ADAPT_WINDOWLOG_DEFAULT`, log 23 = 8 MiB). Over a 2 MB
+/// source that window covers everything, so the frame becomes single-segment: `fhd` bit 5 set and
+/// no window descriptor byte. Without the flag the same level picks a smaller window and writes the
+/// descriptor. Nothing else about the flag reaches the frame in a build without threads.
+#[test]
+fn adapt_gives_the_frame_the_reference_window() {
+    let scratch = Scratch::new("adapt-window");
+    scratch.input("tmp", 2 * 1024 * 1024);
+
+    let plain = run(&scratch, &["--fast=131072", "-q", "-c", "tmp"]);
+    assert_eq!(0, code(&plain), "{}", stderr(&plain));
+    let adapted = run(
+        &scratch,
+        &["--fast=131072", "--adapt=max=-200000", "-q", "-c", "tmp"],
+    );
+    assert_eq!(0, code(&adapted), "{}", stderr(&adapted));
+
+    const FHD: usize = 4;
+    const SINGLE_SEGMENT: u8 = 0x20;
+    assert_eq!(
+        0,
+        plain.stdout[FHD] & SINGLE_SEGMENT,
+        "a 512 KiB window leaves 2 MB uncovered, so the descriptor is written"
+    );
+    assert_ne!(
+        0,
+        adapted.stdout[FHD] & SINGLE_SEGMENT,
+        "an 8 MiB window covers the source, so the frame is single-segment"
+    );
+    assert_eq!(
+        plain.stdout.len(),
+        adapted.stdout.len() + 1,
+        "the descriptor is the one byte the two shapes differ by"
+    );
+
+    // Both shapes are frames this port reads back.
+    let expected = fs::read(scratch.file("tmp")).unwrap();
+    for frame in [&plain.stdout, &adapted.stdout] {
+        let decoded = run_in(&scratch.path, &["-d", "-c"], Some(frame));
+        assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+        assert_eq!(expected, decoded.stdout);
+    }
+}
+
 /// `zstd -99 -f tmp` (line 168) and `zstd -5000000000` (line 169): a level above the maximum is
 /// reduced with the reference's warning, and a number that does not fit is an error.
 #[test]

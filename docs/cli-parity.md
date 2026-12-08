@@ -113,10 +113,25 @@ all; the segment is appended to the `--zstd=` row instead, carrying the referenc
 `zstdcli.c:1649-1650` also pulls the level into the clamped range, and that is not adaptation, so it
 is implemented here too: `--adapt=min=1,max=5 -19` is byte-identical to `-5` in both binaries
 (591 271 B on `datagen -g2000000`; `-19` alone is 484 787 B), and `--adapt=min=200000 -19` is
-byte-identical to level 22. One divergence remains, and it is the floor of this encoder's fast axis:
-the reference can be pulled down to -131072, this port stops at -999 (`NumericLevel::MIN`), so
-`--adapt=max=-200000` runs at -999 here (2 000 062 B) where the reference runs at -131072
-(2 000 061 B). The reported bound is still the reference's -131072.
+byte-identical to level 22.
+
+The flag does reach the frame, and not through the level: `fileio.c:1512` gives an adaptive run
+`windowLog = ADAPT_WINDOWLOG_DEFAULT` (23, 8 MiB) when the caller named neither `--long` nor
+`--zstd=wlog=`. With an 8 MiB window over a 2 MB source the frame is single-segment, so
+`--adapt=max=-200000` is 2 000 061 B with no window descriptor (`fhd=0xa4`), while `--fast=131072`
+alone is 2 000 062 B with one (`fhd=0x84`). Pinning the exponent on the reference reproduces the
+split exactly - `--adapt=max=-200000 --zstd=wlog=19|20` gives the second shape, `21|22|23` the
+first, and the value the reference picks is 23. This port forces the same window, and sixteen
+combinations now match byte for byte: `--adapt`, `-3 --adapt`, `-19 --adapt=min=1,max=5` and
+`--adapt=max=-200000` at 10 KB, 100 KB, 1 MB and 2 MB, all against `/tmp/ref-nomt/zstd`.
+
+What is *not* equal is the floor of this encoder's fast axis. `NumericLevel::MIN` is -999 and the
+reference's is `ZSTD_minCLevel()` = -131072, so `--fast=N` for N >= 1000 is clamped here. On
+`datagen` content that invisible (everything is stored either way), but on compressible input it is
+not: 2 MB of a repeating pattern gives 1 108 735 B here and 2 097 214 B in the reference at
+`--fast=131072`, and the split starts exactly at 1000 - 100, 500 and 999 agree byte for byte, 1000,
+2000, 10 000 and 131 072 do not. That belongs to the fast axis, not to `--adapt`, and is tracked
+separately; `--adapt` only shows it through the level pull.
 
 `compression/adapt.sh` cannot pass in either build, for the same reason. Its first failing line is
 22, `zstd --adapt -vvvv -19 --zstd=wlog=10 file100M -o /dev/null 2>&1 | grep -q "faster speed ,

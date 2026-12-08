@@ -1018,6 +1018,38 @@ fn progress_is_printed_only_when_asked_for_or_on_a_console() {
     );
 }
 
+/// The output carries the source's permissions and modification time.
+///
+/// `FIO_compressFilename_dstFile` creates the destination unreadable to others and then calls
+/// `UTIL_setFDStat`, so the archive is as private as what it holds and can be compared against the
+/// source by timestamp. `source-identity.sh` leans on the mode half: its last case changes the
+/// source to `0600` inside the open, and the output has to follow, not the `0644` it was created
+/// with.
+#[test]
+fn the_output_takes_the_source_permissions_and_time() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new("transfer-stat");
+    let input = scratch.input("private.bin", 4000);
+    fs::set_permissions(&input, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let source = fs::metadata(&input).expect("stat source");
+
+    let output = run(&scratch, &["-q", "private.bin", "-o", "private.zst"]);
+    assert_eq!(0, code(&output), "{}", stderr(&output));
+
+    let produced = fs::metadata(scratch.file("private.zst")).expect("stat output");
+    assert_eq!(
+        0o600,
+        produced.permissions().mode() & 0o777,
+        "выход обязан унаследовать права источника"
+    );
+    assert_eq!(
+        source.modified().expect("mtime"),
+        produced.modified().expect("mtime"),
+        "и его время изменения"
+    );
+}
+
 /// `-l` walks the whole chain of frames, skipping skippable ones by their declared length.
 ///
 /// The listing is a header walk, so its edge cases are all about boundaries: an empty file has no

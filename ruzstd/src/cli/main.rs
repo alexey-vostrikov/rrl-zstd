@@ -27,11 +27,13 @@ mod format;
 mod list;
 
 use std::cell::Cell;
+use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::time::SystemTime;
 
 use crate::args::{OutputFormat, ProgressSetting};
 use ruzstd::decoding::errors::FrameDecoderError;
@@ -245,8 +247,8 @@ fn main() -> ExitCode {
         // The source is opened here rather than inside `run_one` because `FIO_openSrcFile`'s
         // sentences carry the name in their own grammar - `zstd: can't stat x : ... -- ignored ` -
         // and prefixing them with `x: ` would say it twice.
-        let reader = match open_source(&options, input) {
-            Ok(reader) => reader,
+        let (reader, origin) = match open_source(&options, input) {
+            Ok(source) => source,
             Err(message) => {
                 if options.quiet < 2 {
                     eprintln!("zstd: {message}");
@@ -255,7 +257,7 @@ fn main() -> ExitCode {
                 continue;
             }
         };
-        match run_one(&options, input, reader, index) {
+        match run_one(&options, input, reader, origin, index) {
             Ok(counts) => {
                 totals.read += counts.read;
                 totals.written += counts.written;
@@ -400,6 +402,103 @@ fn strerror(error: &io::Error) -> String {
     }
 }
 
+/// A file read through C's stream rather than the descriptor, because that is the interface the
+/// race tests interpose on.
+///
+/// `source-identity.c` replaces the file inside its `fopen` wrapper, and `parent-race.c` swaps the
+/// parent directory inside `fopen` and `fclose`. A port that opens with `File::open` never passes
+/// through either, so those scripts cannot tell a correct port from one that ignores the race -
+/// they would fail on the message alone. Going through `fopen`/`fread`/`fclose` is therefore not
+/// ceremony: it is the only way the same interception happens.
+struct SourceFile {
+    stream: *mut core::ffi::c_void,
+}
+
+// This crate has no `libc` dependency, so the four symbols are declared here.
+//
+// `fileio.c` opens sources with `fopen(…, "rb")`, reads with `fread` and closes with `fclose`;
+// declaring exactly those keeps the interception points identical.
+extern "C" {
+    fn fopen(
+        path: *const core::ffi::c_char,
+        mode: *const core::ffi::c_char,
+    ) -> *mut core::ffi::c_void;
+    fn fread(
+        buffer: *mut core::ffi::c_void,
+        size: usize,
+        count: usize,
+        stream: *mut core::ffi::c_void,
+    ) -> usize;
+    fn fclose(stream: *mut core::ffi::c_void) -> core::ffi::c_int;
+    fn ferror(stream: *mut core::ffi::c_void) -> core::ffi::c_int;
+    fn fileno(stream: *mut core::ffi::c_void) -> core::ffi::c_int;
+}
+
+impl SourceFile {
+    fn open(path: &Path) -> io::Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let name = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::from_raw_os_error(22))?;
+        // SAFETY: `name` is NUL-terminated and outlives the call, and "rb\0" is a valid mode.
+        let stream = unsafe { fopen(name.as_ptr(), b"rb\0".as_ptr().cast()) };
+        if stream.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { stream })
+    }
+
+    /// `fstat(fileno(f))`, spelled through `/proc` so that no `struct stat` has to be laid out here.
+    ///
+    /// The link is followed, which is what `fstat` reports: the file behind the descriptor.
+    fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        // SAFETY: the stream is one this type opened and has not closed.
+        let fd = unsafe { fileno(self.stream) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        std::fs::metadata(format!("/proc/self/fd/{fd}"))
+    }
+}
+
+impl Read for SourceFile {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        // SAFETY: the destination is `buffer.len()` live bytes, and the stream is open.
+        let read = unsafe { fread(buffer.as_mut_ptr().cast(), 1, buffer.len(), self.stream) };
+        // A short count means end of file or an error, and `fread` does not say which; the stream
+        // does. Without this an unreadable input would look like an empty one.
+        if read == 0 && unsafe { ferror(self.stream) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(read)
+    }
+}
+
+impl Drop for SourceFile {
+    fn drop(&mut self) {
+        // SAFETY: the stream came from `fopen` in `open` and is closed exactly once, here.
+        unsafe {
+            fclose(self.stream);
+        }
+    }
+}
+
+/// What the opened source says about itself.
+///
+/// `FIO_compressFilename_dstFile` copies it onto the output with `UTIL_setFDStat`, which is why the
+/// mode and the modification time are carried here rather than re-stat'ed later: a second stat
+/// would measure the path again, and the whole point of the identity check is that the path may no
+/// longer name the file that was read.
+#[derive(Clone, Copy)]
+struct Origin {
+    mode: u32,
+    modified: Option<SystemTime>,
+    size: u64,
+}
+
 /// `FIO_openSrcFile` (`fileio.c:833`): stat the name, refuse what is not a file, open it, and
 /// re-check that what was opened is what was stat'ed.
 ///
@@ -413,11 +512,11 @@ fn strerror(error: &io::Error) -> String {
 /// rather than a wrong answer: the reference compares `st_dev`/`st_ino` from `stat` with the ones
 /// from `fstat` on the opened descriptor. Without it a name that was replaced in that window is
 /// silently read as whatever it points at now.
-fn open_source(options: &Options, input: &Path) -> Result<Box<dyn Read>, String> {
+fn open_source(options: &Options, input: &Path) -> Result<(Box<dyn Read>, Option<Origin>), String> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
     if input == Path::new("-") {
-        return Ok(Box::new(io::stdin()));
+        return Ok((Box::new(io::stdin()), None));
     }
     let name = input.display().to_string();
     let before = match std::fs::metadata(input) {
@@ -437,7 +536,8 @@ fn open_source(options: &Options, input: &Path) -> Result<Box<dyn Read>, String>
     if !accepted {
         return Err(format!("{} is not a regular file -- ignored ", name));
     }
-    let file = File::open(input).map_err(|error| format!("{}: {} ", name, strerror(&error)))?;
+    let file =
+        SourceFile::open(input).map_err(|error| format!("{}: {} ", name, strerror(&error)))?;
     let after = file.metadata().map_err(|error| {
         format!(
             "can't stat open file {} : {} -- ignored ",
@@ -448,7 +548,50 @@ fn open_source(options: &Options, input: &Path) -> Result<Box<dyn Read>, String>
     if before.dev() != after.dev() || before.ino() != after.ino() {
         return Err(format!("{} changed while opening -- ignored", name));
     }
-    Ok(Box::new(file))
+    // The mode comes from the opened file, not from `before`: a `chmod` landing between the two
+    // stats must reach the output, which is what `source-identity.sh`'s last case asserts.
+    let origin = Some(Origin {
+        mode: after.mode(),
+        modified: after.modified().ok(),
+        size: after.len(),
+    });
+    Ok((Box::new(file), origin))
+}
+
+/// `UTIL_setFDStat`: copy the source's permissions and modification time onto the output.
+///
+/// The mode is masked to `0777` because ownership bits are not ours to set: the reference does the
+/// same, and for the same reason - a setuid bit carried over from the source would be a privilege
+/// hole opened by a decompression.
+fn transfer_stat(path: &Path, origin: &Origin) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(origin.mode & 0o777)).map_err(
+        |error| {
+            format!(
+                "cannot set the mode of {}: {}",
+                path.display(),
+                strerror(&error)
+            )
+        },
+    )?;
+    if let Some(modified) = origin.modified {
+        // `UTIL_utimeInDir`: the output is timestamped like the source, so a later run can tell
+        // whether the archive is stale without decompressing it.
+        let file = File::options()
+            .write(true)
+            .open(path)
+            .map_err(|error| format!("cannot open {}: {}", path.display(), strerror(&error)))?;
+        file.set_times(std::fs::FileTimes::new().set_modified(modified))
+            .map_err(|error| {
+                format!(
+                    "cannot set the time of {}: {}",
+                    path.display(),
+                    strerror(&error)
+                )
+            })?;
+    }
+    Ok(())
 }
 
 /// One input file, or standard input.
@@ -456,6 +599,7 @@ fn run_one(
     options: &Options,
     input: &Path,
     reader: Box<dyn Read>,
+    origin: Option<Origin>,
     index: usize,
 ) -> Result<Counts, String> {
     // `--stream-size=N`: the reference sets `pledgedSrcSize` from it only when the file's own size
@@ -484,11 +628,11 @@ fn run_one(
             None => (reader, None),
         }
     } else {
-        (reader, std::fs::metadata(input).ok().map(|meta| meta.len()))
+        (reader, origin.map(|origin| origin.size))
     };
 
     match options.mode {
-        Mode::Compress => compress(options, input, reader, source_size, index),
+        Mode::Compress => compress(options, input, reader, source_size, origin, index),
         Mode::Decompress => decompress(options, input, reader, false),
         Mode::Test => decompress(options, input, reader, true),
         // Unreachable: `main` handles `-l` before it walks the inputs.
@@ -502,6 +646,7 @@ fn compress(
     input: &Path,
     reader: Box<dyn Read>,
     source_size: Option<u64>,
+    origin: Option<Origin>,
     index: usize,
 ) -> Result<Counts, String> {
     let numeric = options.level.number();
@@ -713,6 +858,13 @@ fn compress(
         .flush()
         .map_err(|error| format!("cannot flush: {error}"))?;
     drop(target);
+
+    // `UTIL_setFDStat`: the destination takes the source's mode and modification time. Only when the
+    // source is a regular file and the sink is a real file, which is the reference's `transferStat` -
+    // standard input has no mode to copy, and standard output cannot carry one.
+    if let (Some(path), Some(origin)) = (&sink, origin) {
+        transfer_stat(path, &origin)?;
+    }
 
     let read = read_count.get();
     let produced = written_count.get();

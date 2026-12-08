@@ -5264,7 +5264,16 @@ impl MatchGenerator {
                     block_start + block_len,
                 );
                 self.ldm = Some(ldm);
-                Some(OptLdm::new(seqs))
+                // `ZSTD_opt_getNextMatchAndUpdateSeqStore`: the reference primes the store **before**
+                // the match loop, so the first candidate is already positioned when the loop asks.
+                // Without this the store sits at `start = end = U32_MAX` and `process` answers
+                // "before the start" for every position - the candidates were never offered at all,
+                // and `--long` above `btlazy2` produced exactly the frame it would have without the
+                // flag. Measured on a 512 KiB source at level 19 with `--long=18`: 1 941 736 bytes,
+                // the no-long size, against the reference's 2 113 964.
+                let mut opt = OptLdm::new(seqs);
+                opt.next_match(0, block_len as u32);
+                Some(opt)
             }
             None => None,
         };

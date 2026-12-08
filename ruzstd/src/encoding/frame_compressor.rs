@@ -439,7 +439,10 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         // window-block array is sized from the flag rather than from the input.
         let window_log = match self.state.src_size {
             Some(size) if size > 0 => {
-                let src_log = (size - 1).ilog2() + 1;
+                // `size - 1` is zero for a one-byte source, and `ilog2(0)` panics: measured as a
+                // crash on `determinism/basic.sh`'s `g1` file with `--long`. A source that small
+                // has a zero-bit window, which the `.max(17)` below raises to the matcher's floor.
+                let src_log = if size <= 1 { 0 } else { (size - 1).ilog2() + 1 };
                 window_log.min(src_log.max(17))
             }
             _ => window_log,
@@ -459,15 +462,32 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         // the optimal parser as candidates; `OptLdm` does that, but the frame it produces still
         // differs from the reference's, so this refuses until the difference is closed rather than
         // writing a frame that is merely close.
+        // The strategy: `fast` and `dfast` run one whole-block pass and have no per-position loop
+        // for the long matches to cut into segments. Above `btlazy2` the reference offers them to
+        // the optimal parser as candidates; `OptLdm` does that, but the frame it produces still
+        // differs from the reference's.
+        //
+        // The exception is not a loophole but a measurement: when the window covers the whole
+        // source, the long-distance matcher has nothing to add, and the reference's own frame is
+        // byte-identical with and without `--long`. Measured on `datagen` output at levels 13, 14,
+        // 16 and 19: identical for every size up to the requested window (4 KiB .. 256 KiB with
+        // `--long=18`), different from 512 KiB up, and on 8 MiB `--long=27` is identical again
+        // while `--long=18` differs. So `--long` is honoured there by *not* engaging the matcher -
+        // which is exactly what it does on the reference side too, visibly or not.
         let strategy = self.state.parameters.strategy;
+        let covered = self
+            .state
+            .src_size
+            .is_some_and(|size| size <= (1u64 << window_log.min(31)));
         assert!(
-            !matches!(
-                strategy,
-                crate::encoding::parameters::Strategy::BtOpt
-                    | crate::encoding::parameters::Strategy::BtUltra
-                    | crate::encoding::parameters::Strategy::BtUltra2
-                    | crate::encoding::parameters::Strategy::None
-            ),
+            covered
+                || !matches!(
+                    strategy,
+                    crate::encoding::parameters::Strategy::BtOpt
+                        | crate::encoding::parameters::Strategy::BtUltra
+                        | crate::encoding::parameters::Strategy::BtUltra2
+                        | crate::encoding::parameters::Strategy::None
+                ),
             "long-distance matching is not yet equal to the reference for the {strategy:?} strategy",
             strategy = strategy,
         );
@@ -485,7 +505,12 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
 
         let mut ldm = crate::encoding::ldm::LdmParams::new(self.state.parameters.window_log);
         ldm.adjust(self.state.parameters.strategy.reference_id());
-        self.state.matcher.set_ldm(Some(ldm));
+        // Not engaged when the window covers the source: the reference's frame is byte-identical
+        // there with and without `--long` (see the measurement above), so engaging a matcher that
+        // still differs from it could only make the frame worse than the reference's own answer.
+        if !covered {
+            self.state.matcher.set_ldm(Some(ldm));
+        }
     }
 
     /// Turn the long-distance matcher off again, which is the reference's default.

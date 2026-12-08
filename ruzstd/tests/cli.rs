@@ -441,17 +441,25 @@ fn a_corrupted_checksum_is_detected() {
 /// now runs before the sink exists, and this pins that: the refusal is the run, and the run leaves
 /// nothing behind.
 ///
-/// Level 13 on a small source is `btopt`, where this port does not implement long-distance
-/// matching, so the refusal is predictable; level 3 on the same source is `greedy`, which does, and
-/// it must still write its file.
+/// Level 13 on a source **larger than the window** is `btopt`, where this port does not implement
+/// long-distance matching, so the refusal is predictable; level 3 on the same source is `greedy`,
+/// which does, and it must still write its file.
+///
+/// The size is part of the precondition, not incidental: `--long` is honoured whenever the window
+/// covers the whole source, because the reference's own frame is byte-identical there (measured -
+/// see `set_long_distance_matching`). A 12-byte file therefore no longer refuses at level 13, which
+/// is what this test used to assume.
 #[test]
 fn a_refused_run_leaves_no_output_file() {
     let scratch = Scratch::new("refusal-leaves-no-output");
-    fs::write(scratch.path.join("small.bin"), b"abcabcabc\0\0\0").expect("write");
+    // 400 000 bytes is past `--long=18`'s 262 144-byte window, so the optimal parser really would
+    // have had long matches to carry and cannot be given them.
+    let big: Vec<u8> = (0..400_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(scratch.path.join("big.bin"), &big).expect("write");
 
     let refused = run(
         &scratch,
-        &["-f", "-13", "--long", "small.bin", "-o", "small.zst"],
+        &["-f", "-16", "--long=18", "big.bin", "-o", "big.zst"],
     );
     assert_eq!(Some(1), refused.status.code(), "refusal fails the run");
     assert!(
@@ -460,7 +468,7 @@ fn a_refused_run_leaves_no_output_file() {
         String::from_utf8_lossy(&refused.stderr)
     );
     assert!(
-        !scratch.path.join("small.zst").exists(),
+        !scratch.path.join("big.zst").exists(),
         "a refusal must not leave a truncated frame behind"
     );
 
@@ -468,13 +476,35 @@ fn a_refused_run_leaves_no_output_file() {
     // so the refusal is about this level and not about `--long` in general.
     let accepted = run(
         &scratch,
-        &["-f", "-3", "--long", "small.bin", "-o", "small3.zst"],
+        &["-f", "-3", "--long=18", "big.bin", "-o", "big3.zst"],
     );
     assert_eq!(Some(0), accepted.status.code(), "level 3 accepts --long");
     assert!(
         scratch
             .path
-            .join("small3.zst")
+            .join("big3.zst")
+            .metadata()
+            .is_ok_and(|m| m.len() > 0),
+        "an accepted run writes a non-empty frame"
+    );
+
+    // And a small source is honoured at level 16, because the window covers it: the flag is not
+    // refused for a level, it is refused for a frame that would differ.
+    fs::write(scratch.path.join("small.bin"), b"abcabcabc\0\0\0").expect("write");
+    let small = run(
+        &scratch,
+        &["-f", "-16", "--long", "small.bin", "-o", "small16.zst"],
+    );
+    assert_eq!(
+        Some(0),
+        small.status.code(),
+        "a source inside the window accepts --long: {}",
+        String::from_utf8_lossy(&small.stderr)
+    );
+    assert!(
+        scratch
+            .path
+            .join("small16.zst")
             .metadata()
             .is_ok_and(|m| m.len() > 0),
         "an accepted run writes a non-empty frame"

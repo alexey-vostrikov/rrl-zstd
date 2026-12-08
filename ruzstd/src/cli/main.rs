@@ -1874,27 +1874,35 @@ fn compress(
     //
     // The strategy a level runs depends on the source size, so the question can only be asked
     // where the size is known. `fast` and `dfast` run one whole-block pass and have no per-position
-    // loop for long matches to cut into segments. Above `btlazy2` the long matches go to the
-    // optimal parser as candidates, and `OptLdm` implements exactly that - but the frame still
-    // differs from the reference's by 16 bytes at level 19 and 331 at level 16 on 8 MiB, so the
-    // refusal stays until the difference is closed. A refusal is honest; a frame that is merely
-    // close is not, because the acceptance for this project is byte equality.
-    if options.long.is_some() {
+    // loop for long matches to cut into segments; they always get `--long`.
+    //
+    // Above `btlazy2` the long matches go to the optimal parser as candidates, `OptLdm` implements
+    // that, and the frame it produces still differs from the reference's when the matcher has
+    // anything to add. When the window covers the whole source it has nothing to add, and the
+    // reference's own frame is byte-identical with and without `--long` - measured across levels
+    // 13, 14, 16 and 19 and every size up to the requested window, with the first difference
+    // appearing exactly at window + 1 (512 KiB at `--long=18`) and an 8 MiB source identical again
+    // at `--long=27`. So the flag is honoured there and refused only where a frame would differ.
+    if let Some(window_log) = options.long {
         let strategy =
             CompressionParameters::for_size(CompressionLevel::numeric(numeric), source_size)
                 .strategy;
-        if !matches!(
+        let optimal_parser = matches!(
             strategy,
-            Strategy::Greedy
-                | Strategy::Lazy { .. }
-                | Strategy::BtLazy2
-                | Strategy::DFast
-                | Strategy::Fast
-        ) {
+            Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 | Strategy::None
+        );
+        let covered = source_size.is_some_and(|size| size <= (1u64 << window_log.min(31)));
+        if optimal_parser && !covered {
+            let window = 1u64 << window_log.min(31);
+            let size = match source_size {
+                Some(size) => format!("{size} bytes is larger than the {window}-byte window"),
+                None => "the source size is unknown, so the window cannot be shown to cover it"
+                    .to_string(),
+            };
             return Err(format!(
                 "--long refused: would change the compressed bytes: long-distance matching is not \
-                 yet equal to the reference for the {strategy:?} search this level uses at this \
-                 size; the candidate mechanism exists (`OptLdm`) and the frame still differs"
+                 yet equal to the reference for the {strategy:?} search this level uses, and {size}; \
+                 the candidate mechanism exists (`OptLdm`) and the frame still differs"
             ));
         }
     }

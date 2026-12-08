@@ -31,14 +31,14 @@ two failure lists, re-measured at this tally:
 
 | | count | what it means |
 |---|---|---|
-| fails with `/bin/false`, passes here | 37 | evidence that this binary works |
+| fails with `/bin/false`, passes here | 38 | evidence that this binary works |
 | passes both here and with `/bin/false` | 12 | the harness ran; says nothing about this CLI |
 | passes with `/bin/false`, fails here | 0 | nothing - and a sign the suite is not being gamed |
-| fails both | 6 | the six report lines left at this tally |
+| fails both | 5 | the five report lines left at this tally |
 
-So **37 of 50 passes are evidence**. The count was not re-run with `/bin/false` for this change: the
-three newly passing multithreading scripts also fail with `/bin/false`, so they move from the
-fails-both column to the evidence column without changing the harness. The earlier reading of this
+So **38 of 50 passes are evidence**. Re-measured after the multithreading change, not carried over:
+the control run gives 12 of 55, the two failure lists intersect in exactly the five names above, and
+nothing passes under `/bin/false` that fails here. The earlier reading of this
 comparison - 23 of 27, with eight scripts passing only under `/bin/false` - no longer holds: those
 eight now pass here as well, and every failure here also fails under `/bin/false`. The control run
 lists `cltools/*` and `zstd-symlinks/*` in aggregate rather than per script, because their `setup`

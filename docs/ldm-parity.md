@@ -410,6 +410,34 @@ window where the reference uses the smaller one, and every hint from 65 537 up i
 The frames are valid and round-trip - a larger window is legal - but they are not the reference's,
 which is the only thing this port counts as parity.
 
+**That table does not name its fixture, and the fixture matters.** Re-measured on a source this note
+does name - one mebibyte from `tests/datagen -g1048576`, fed from a pipe on both sides, level 13 -
+every hint from 1 024 to 131 072 differs, *including* 65 537, which the table above records as equal:
+
+| hint | ours | reference | |
+|---|---:|---:|---|
+| 1 024 | 336 263 | 484 890 | differs |
+| 4 096 | 304 070 | 346 539 | differs |
+| 16 384 | 291 335 | 299 437 | differs |
+| 32 768 | 296 552 | 298 304 | differs |
+| 65 536 | 295 129 | 294 680 | differs |
+| 65 537 | 294 246 | 294 258 | differs |
+| 131 072 | 294 246 | 294 258 | differs |
+
+So either the earlier reading used a source smaller than 64 KiB, where a hint above it changes
+nothing, or something else differs at 65 537 as well. The window descriptor is not the explanation
+there: at 65 537 both sides write `0x38` (exponent 7, 131 072) - measured. Until the earlier fixture
+is named, the safe statement is the descriptor one, which *is* reproduced exactly:
+
+| hint | this port's descriptor | reference's |
+|---|---|---|
+| 1 024 | `0x38` exponent 7 | `0x00` exponent 0 |
+| 2 048 | `0x38` | `0x08` |
+| 4 096 | `0x38` | `0x10` |
+| 16 384 | `0x38` | `0x20` |
+| 65 536 | `0x38` | `0x30` |
+| 65 537 | `0x38` | `0x38` |
+
 Recorded rather than smoothed over: the fix is a window that is not a whole number of blocks, which
 is a change to the matcher's structuring and not a flag.
 

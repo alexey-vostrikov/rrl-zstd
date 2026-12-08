@@ -1068,9 +1068,11 @@ fn compress(
     //
     // The strategy a level runs depends on the source size, so the question can only be asked
     // where the size is known. `fast` and `dfast` run one whole-block pass and have no per-position
-    // loop for long matches to cut into segments, and from `btopt` up the reference feeds them to
-    // the optimal parser as candidates instead of storing them. Neither path is implemented, and
-    // the assertion in `set_long_distance_matching` is the last line of defence behind this.
+    // loop for long matches to cut into segments. Above `btlazy2` the long matches go to the
+    // optimal parser as candidates, and `OptLdm` implements exactly that - but the frame still
+    // differs from the reference's by 16 bytes at level 19 and 331 at level 16 on 8 MiB, so the
+    // refusal stays until the difference is closed. A refusal is honest; a frame that is merely
+    // close is not, because the acceptance for this project is byte equality.
     if options.long.is_some() {
         let strategy =
             CompressionParameters::for_size(CompressionLevel::numeric(numeric), source_size)
@@ -1085,9 +1087,8 @@ fn compress(
         ) {
             return Err(format!(
                 "--long refused: would change the compressed bytes: long-distance matching is not \
-                 implemented for the {strategy:?} search this level uses at this size: fast runs \
-                 one whole-block pass that cannot be cut around a long match, and the optimal \
-                 parsers take long matches as candidates instead of storing them"
+                 yet equal to the reference for the {strategy:?} search this level uses at this \
+                 size; the candidate mechanism exists (`OptLdm`) and the frame still differs"
             ));
         }
     }

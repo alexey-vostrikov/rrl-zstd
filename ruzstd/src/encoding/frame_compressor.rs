@@ -443,8 +443,10 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             17 + crate::encoding::match_generator::MAX_WINDOW_BLOCKS.trailing_zeros(),
         );
         // The strategy: `fast` and `dfast` run one whole-block pass and have no per-position loop
-        // for the long matches to cut into segments, and from `btopt` up the reference feeds them
-        // to the optimal parser as candidates instead of storing them. Neither path is implemented.
+        // for the long matches to cut into segments. Above `btlazy2` the reference offers them to
+        // the optimal parser as candidates; `OptLdm` does that, but the frame it produces still
+        // differs from the reference's, so this refuses until the difference is closed rather than
+        // writing a frame that is merely close.
         let strategy = self.state.parameters.strategy;
         assert!(
             !matches!(
@@ -454,7 +456,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
                     | crate::encoding::parameters::Strategy::BtUltra2
                     | crate::encoding::parameters::Strategy::None
             ),
-            "long-distance matching is not implemented for the {strategy:?} strategy",
+            "long-distance matching is not yet equal to the reference for the {strategy:?} strategy",
             strategy = strategy,
         );
 

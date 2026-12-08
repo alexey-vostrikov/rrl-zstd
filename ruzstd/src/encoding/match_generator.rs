@@ -1031,10 +1031,162 @@ pub(crate) struct OptMatch {
     pub length: u32,
 }
 
-/// One position of the optimal parser's forward table: `ZSTD_optimal_t`.
+/// `ZSTD_OPT_NUM`: the longest stretch the forward pass tracks, and the bound on candidates.
+#[allow(dead_code)]
+pub(crate) const OPT_NUM: usize = 1 << 12;
+
+/// A sequence of long matches found for one block, handed to the optimal parser as *candidates*.
+/// `ZSTD_optLdm_t` (`zstd_opt.c:911`). Above `btlazy2` the reference does not store the LDM's long
+/// matches as sequences - it offers each one to the parser at the position where it starts, and the
+/// parser decides on price like any other candidate. That is the difference between `--long` at
+/// level 13 (`btlazy2`, whole matches) and at level 19 (`btultra2`, candidates), and it is why this
+/// port refused the upper levels instead of compressing a different frame.
+///
+/// The store is consumed as the parser walks forward: `pos` names the sequence, `pos_in_sequence`
+/// how far into it the current block position has reached. `start`/`end` are the candidate's bounds
+/// in block coordinates, and `u32::MAX` means "no candidate here", which is the reference's
+/// `UINT_MAX` sentinel.
+///
+/// Reachable the moment the CLI's refusal for `btopt` and above is lifted: the wiring in
+/// `opt_pass` and `opt_forward_pass` is complete and level 13 is byte-identical either way, but
+/// levels 16, 19 and 22 still differ by 16..331 bytes on measured inputs. Kept, marked, and pinned
+/// by this comment rather than deleted, because the next step is closing that gap, not finding the
+/// call sites again.
+#[allow(dead_code)]
+pub(crate) struct OptLdm {
+    seqs: alloc::vec::Vec<super::ldm::RawSeq>,
+    pos: usize,
+    pos_in_sequence: usize,
+    start: u32,
+    end: u32,
+    offset: u32,
+}
+
+impl OptLdm {
+    /// The reference's `kNullRawSeqStore`: an empty store never offers anything.
+    pub(crate) fn new(seqs: alloc::vec::Vec<super::ldm::RawSeq>) -> Self {
+        Self {
+            seqs,
+            pos: 0,
+            pos_in_sequence: 0,
+            start: u32::MAX,
+            end: u32::MAX,
+            offset: 0,
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        self.seqs.is_empty() || self.pos >= self.seqs.len()
+    }
+
+    /// `ZSTD_optLdm_skipRawSeqStoreBytes`: move forward by `nb` bytes, possibly across sequences.
+    fn skip_bytes(&mut self, nb: usize) {
+        let mut curr_pos = self.pos_in_sequence + nb;
+        while curr_pos != 0 && self.pos < self.seqs.len() {
+            let seq = self.seqs[self.pos];
+            let span = seq.lit_length as usize + seq.match_length as usize;
+            if curr_pos >= span {
+                curr_pos -= span;
+                self.pos += 1;
+            } else {
+                self.pos_in_sequence = curr_pos;
+                break;
+            }
+        }
+        if curr_pos == 0 || self.pos == self.seqs.len() {
+            self.pos_in_sequence = 0;
+        }
+    }
+
+    /// `ZSTD_opt_getNextMatchAndUpdateSeqStore`: the next candidate, in block coordinates.
+    fn next_match(&mut self, curr: u32, block_remaining: u32) {
+        if self.exhausted() {
+            self.start = u32::MAX;
+            self.end = u32::MAX;
+            return;
+        }
+        let seq = self.seqs[self.pos];
+        let block_end = curr + block_remaining;
+        let pos_in_sequence = self.pos_in_sequence as u32;
+        // How much of the sequence is still ahead: literals first, then the match.
+        let literals_remaining = if self.pos_in_sequence < seq.lit_length as usize {
+            seq.lit_length - pos_in_sequence
+        } else {
+            0
+        };
+        let match_remaining = if literals_remaining == 0 {
+            seq.match_length - (pos_in_sequence - seq.lit_length)
+        } else {
+            seq.match_length
+        };
+        // More literals than the block has bytes left: no candidate can fit here.
+        if literals_remaining >= block_remaining {
+            self.start = u32::MAX;
+            self.end = u32::MAX;
+            self.skip_bytes(block_remaining as usize);
+            return;
+        }
+        self.start = curr + literals_remaining;
+        self.end = self.start + match_remaining;
+        self.offset = seq.offset;
+        if self.end > block_end {
+            // The match runs past the block: keep what fits, and let the next block see the rest.
+            self.end = block_end;
+            self.skip_bytes((block_end - curr) as usize);
+        } else {
+            self.skip_bytes((literals_remaining + match_remaining) as usize);
+        }
+    }
+
+    /// `ZSTD_optLdm_processMatchCandidate`: advance the store, then offer the candidate for `curr`.
+    ///
+    /// Callers pass block-relative positions and how many bytes the block has left at that point.
+    /// The candidate is offered only when it is longer than the longest match already found at this
+    /// position, which is the reference's ordering rule - the parser reads `matches` as sorted by
+    /// length, and inserting a shorter one in the middle would break that.
+    pub(crate) fn process(
+        &mut self,
+        matches: &mut alloc::vec::Vec<OptMatch>,
+        curr: u32,
+        block_remaining: u32,
+        min_match: u32,
+    ) {
+        if self.exhausted() {
+            return;
+        }
+        if curr >= self.end {
+            // The parser does not necessarily stop at a candidate's end; correct for the overshoot
+            // before asking for the next one, or the store falls behind by that many bytes.
+            if curr > self.end {
+                self.skip_bytes((curr - self.end) as usize);
+            }
+            self.next_match(curr, block_remaining);
+        }
+        // `ZSTD_optLdm_maybeAddMatch`. A position before the start, beyond the end, or a candidate
+        // shorter than `minMatch` is not a candidate at all.
+        if curr < self.start || curr >= self.end {
+            return;
+        }
+        let length = self.end - curr;
+        if length < min_match {
+            return;
+        }
+        let longest = matches.last().map_or(0, |found| found.length);
+        if matches.is_empty() || (length > longest && matches.len() < OPT_NUM) {
+            matches.push(OptMatch {
+                // `OFFSET_TO_OFFBASE`: an ordinary offset is stored three above itself.
+                off_base: self.offset + 3,
+                offset: self.offset,
+                length,
+            });
+        }
+    }
+}
+
 /// Discards a sequence: the statistics-seeding pass contributes prices, not output.
 fn discard_sequence(_sequence: Sequence<'_>) {}
 
+/// One position of the optimal parser's forward table: `ZSTD_optimal_t`.
 #[derive(Clone, Copy)]
 struct OptNode {
     /// `price`: estimated bits to arrive here, from the start of the segment.
@@ -4778,6 +4930,7 @@ impl MatchGenerator {
         nb_compares: u32,
         absolute_base: usize,
         matches: &mut alloc::vec::Vec<OptMatch>,
+        mut opt_ldm: Option<&mut OptLdm>,
     ) -> Option<(usize, OptNode)> {
         let iend = block.len();
         let ilimit = iend.wrapping_sub(8);
@@ -4890,6 +5043,14 @@ impl MatchGenerator {
                 sufficient_len,
                 matches,
             );
+            if let Some(ldm) = opt_ldm.as_deref_mut() {
+                ldm.process(
+                    matches,
+                    (ip + cur) as u32,
+                    (iend - (ip + cur)) as u32,
+                    min_match,
+                );
+            }
             if count == 0 {
                 cur += 1;
                 continue;
@@ -5011,8 +5172,6 @@ impl MatchGenerator {
     }
 
     fn opt_pass(&mut self, handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>)) {
-        /// `ZSTD_OPT_NUM`: the longest stretch the forward pass tracks.
-        const OPT_NUM: usize = 1 << 12;
         /// `ZSTD_OPT_SIZE`: the table also holds the three positions a stored sequence needs.
         const OPT_SIZE: usize = OPT_NUM + 3;
 
@@ -5034,6 +5193,24 @@ impl MatchGenerator {
         // where the block starts inside it.
         let block_start = self.bt_buf.len().saturating_sub(block_len);
         let tree_base = self.bt.as_ref().map_or(0, |tree| tree.base);
+
+        // `--long` above `btlazy2`: this block's long matches are handed to the parser as
+        // candidates rather than stored as sequences, which is the reference's `ZSTD_optLdm_t`.
+        // The store is per block: `ms->ldmSeqStore` is refilled by `ZSTD_ldm_generateSequences`
+        // before `ZSTD_compressBlock_opt_generic` runs.
+        let mut opt_ldm = match self.ldm.take() {
+            Some(mut ldm) => {
+                let seqs = ldm.generate(
+                    &self.bt_buf,
+                    tree_base,
+                    block_start,
+                    block_start + block_len,
+                );
+                self.ldm = Some(ldm);
+                Some(OptLdm::new(seqs))
+            }
+            None => None,
+        };
 
         // `ZSTD_compressBlock_opt_generic` opens with `U32 nextToUpdate3 = ms->nextToUpdate;` - a
         // *local* snapshot, retaken at every block. Keeping it in the tree instead makes it advance
@@ -5102,6 +5279,12 @@ impl MatchGenerator {
             );
             let _ = count;
             let block = &bt_buf[block_start..block_start + block_len];
+
+            // The long match, if one starts here, is offered before the "no match" answer is taken:
+            // it may be the only candidate, which is exactly the case `--long` exists for.
+            if let Some(ldm) = opt_ldm.as_mut() {
+                ldm.process(&mut matches, ip as u32, (iend - ip) as u32, min_match);
+            }
 
             if matches.is_empty() {
                 ip += 1;
@@ -5178,6 +5361,7 @@ impl MatchGenerator {
                     nb_compares,
                     tree_base + block_start,
                     &mut matches,
+                    opt_ldm.as_mut(),
                 ) {
                     last_pos = consume;
                     last_stretch = stretch;

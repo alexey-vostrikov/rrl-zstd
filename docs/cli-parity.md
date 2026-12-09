@@ -7,7 +7,7 @@ patching it would defeat the point.
     scripts/cli-parity.sh                 # our release build, the cached 1.6.0 sources
     scripts/cli-parity.sh -z /path/zstd -r /path/1.6.0
 
-Current: **52 of 55 scripts pass**, 3 fail, `file-stat/*` excluded (9 scripts, see below).
+Current: **53 of 55 scripts pass**, 2 fail, `file-stat/*` excluded (9 scripts, see below).
 ZSTD-4.46 added `compression/golden.sh` by implementing `--zstd=` and
 `--target-compressed-block-size`; ZSTD-4.36 had added `compression/verbose-wlog.sh` by removing the
 `--long`-on-stdin refusal and correcting the `-vv` parameter line.
@@ -19,7 +19,12 @@ documented, not on a crash or a wrong exit code for something this binary claims
 |---|---|---|
 | `basic/bench-decompress-multiple.sh` | `-b` is refused: benchmarking is not in this binary | refusal, by design |
 | `compression/adapt.sh` | `--adapt` is accepted and clamps like the no-MT reference, but the script needs `faster speed , lighter compression`, which a no-MT build never prints | no-MT behaviour, cannot pass |
-| `determinism/basic.sh` | three `--long=18` records out of twenty-four, all level 19 on multi-block inputs | encoder, see below |
+
+`determinism/basic.sh` used to be the third name on this list. It passes now: the three records that
+differed were one sequence at the first byte of the first window-truncated block, and closing it took
+three separate mechanisms - the tree insertion bounded by its update target, the optimal parser's
+`ip += (ip==prefixStart)`, and the insertion cursor reset at a non-contiguous chunk. See
+`docs/ldm-parity.md` for the measurements behind each.
 
 Two of these were checked line by line rather than inferred from the name. In
 `basic/bench-decompress-multiple.sh` the decode-only line `zstd -qq -t` over the seven frames
@@ -48,7 +53,7 @@ runs `zstd file` and a broken binary aborts the whole directory - so those two e
 than two scripts, and the counts are report lines, not files.
 
     scripts/cli-parity.sh -z /bin/false     # 12/55 - these passes mean nothing
-    scripts/cli-parity.sh                   # 52/55 - the difference is the real evidence
+    scripts/cli-parity.sh                   # 53/55 - the difference is the real evidence
 
 ## `--zstd=` and `--target-compressed-block-size`
 
@@ -329,7 +334,6 @@ whole directory failing.
 |---|---|
 | `basic/bench-decompress-multiple.sh` | benchmarking: `-b` is refused because it is not in this binary. |
 | `compression/adapt.sh` | `--adapt` is implemented as a no-MT reference implements it: parsed, clamped, and never adapting, because the adaptation loop is in the worker's job handler. The script greps for `faster speed , lighter compression`, which the no-MT reference does not print either. |
-| `determinism/basic.sh` | three of the twenty-four `--long=18` records differ, all at level 19: `-P75` 10 KiB (inside the window) and the 500 000- and 1 000 000-byte files (window 18 is narrower than the source). See `docs/ldm-parity.md`. |
 
 ## A defect the suite exposes, not just a gap
 
@@ -523,23 +527,27 @@ ZSTD-4.36 then took that 28 to **3**. The twenty-five that closed were the `--lo
 window floor and the missing LDM path were responsible for: the effective window is now the
 reference's (`srcLog`, floored at 10, not at 17), every strategy takes the flag, and the flat-window
 LDM path was fixed at two points (see `docs/ldm-parity.md`). `compression/verbose-wlog.sh` passes as
-well: `--long` on a pipe is accepted and its frame is the reference's. The three that remain are all
-level 19 - one inside the window (`-P75` 10 KiB, the seeding pass's repeat pricing) and the two
-multi-block files whose source is larger than the 256 KiB window, where the reference's window turns
-`extDict`.
+well: `--long` on a pipe is accepted and its frame is the reference's.
+
+ZSTD-4.47 took those three to **0**. They were one sequence, at the first byte of the first block the
+window truncates; it took three mechanisms to place it correctly, and all three are the reference's,
+none is an invention - the tree insertion bounded by its update target rather than by the node's own
+position, the optimal parser's `ip += (ip==prefixStart)`, and the insertion cursor reset at a
+non-contiguous chunk. `datagen -g500000 -19 --long=18` is now 130 051 bytes on both sides, and the
+whole `determinism/basic.sh` is clean. `docs/ldm-parity.md` has the measurements for each.
 
 One difference the change left in place: a match found by the search is coded as a **full** offset
 even when its distance equals a repeat offset. `code_offset` already takes `is_rep` from the matcher
 rather than re-deriving it from the distance, which is the reference's `offBase` rule, and the frames
 above confirm it on the periodic fixture.
 
-## Where `--long` still differs, and why byte parity there is not a property of the algorithm
+## Where `--long` used to differ, and why byte parity there is not a property of the algorithm
 
-What is left of the `--long=18` records comes from a mechanism that has nothing to do with
-long-distance matching: **the reference's frame depends on how its CLI feeds the compressor.** The
-level-1 records this section was written for are closed - the reference's input buffer is
-`window + blockSize`, and the cursor reset its slides cause is reproduced (see
-`docs/ldm-parity.md`); level 13 matches at the same sizes. Only the level-19 records remain.
+The `--long=18` records that headed this section are all closed now - the reference's input buffer is
+`window + blockSize`, and the cursor reset and first-byte skip its slides cause are reproduced (see
+`docs/ldm-parity.md`). What follows records the measurements that led there, because the reasoning
+still governs anything built on top of them: the frame depends on how the CLI feeds the compressor,
+so "the reference's frame" is only defined together with an input path.
 
 Same input, same level, same binary, file versus pipe:
 
@@ -590,10 +598,15 @@ Closing this would mean reproducing two things the codec does not decide on its 
 search stops inserting at a block's end, and where the reference's window goes extDict. The second
 is an inference from its trace, not something this port has reproduced: what is proven is the weaker
 statement that the reference's frame depends on its input path, which is enough to make "the
-reference's frame" undefined without one. The resulting frame would match only for file input on one
-thread, while the port's current frame is smaller by one to 126 bytes, decodes correctly, and is
-never worse. `--long` beyond the window is now emitted rather than refused: every strategy takes the
-flag, the frames decode correctly, and the ones that still differ are listed in
-`docs/ldm-parity.md` - `fast` (level 1) and `btlazy2` (level 13) are byte-identical at 500 000 and
-1 000 000 bytes, the others are within 725 bytes.
+reference's frame" undefined without one. That reasoning is why the work was left open for several
+iterations - and the paragraph below says why it was wrong.
+
+**ZSTD-4.47 settled this, and this port was wrong.** The cursor shortfall above is real, but it is
+not the reference losing candidates - it is the reference resetting its insertion cursor to the new
+segment's first byte at every non-contiguous chunk, which the same trace shows
+(`ms->nextToUpdate = ms->window.dictLimit`, `zstd_compress.c:4789`). This port now does the same, and
+with the other two mechanisms of ZSTD-4.47 the level-19 frames became byte-identical rather than
+"within 725 bytes". The conclusion that ours was strictly more complete was a conclusion about a
+cursor that should never have been ahead; `--long` beyond the window now matches the reference on the
+file path at levels 1, 13 and 16-22.
 

@@ -268,8 +268,8 @@ impl Strategy {
 /// up with. They are `None` for every named level, which keeps those levels' behaviour byte for
 /// byte what it was, and `Some` for every numeric level, where they are read: `hash_log` sizes
 /// the fast strategies' tables, `chain_log` sizes dfast's short table, `search_log` is what
-/// `chain_depth` is derived from. `target_length` is carried and documented but not read; see
-/// its field.
+/// `chain_depth` is derived from, and `target_length` is the fast loop's initial step and the
+/// optimal parser's `sufficient_len`; see its field.
 ///
 /// Keeping them as `Option` rather than defaulting to a number is what lets a parameter search
 /// tell "not applicable to this strategy" from "zero", instead of reporting a configuration it
@@ -318,13 +318,16 @@ pub struct CompressionParameters {
     pub search_log: Option<u32>,
     /// The reference's `targetLength`, the match length at which the search stops early.
     ///
-    /// **Carried, not read.** Two places in the reference use it: the optimal parser
-    /// (`zstd_opt.c`), which this crate does not have, and `zstd_fast.c`'s step
-    /// `stepSize = targetLength + !targetLength + 1`, which our fast loop replaces with its own
-    /// measured step (`FAST_STEP_SHIFT`, 13 rather than the reference's 8). Wiring the number
-    /// into that step would imitate the reference's timing on a loop whose step was chosen for
-    /// different reasons, so it stays inert and is documented instead. Every row this crate
-    /// reaches has `targetLength` 0, 2, 4, 8 or 16; none of them change a byte today.
+    /// Read in two places. The fast loop takes its *initial* step from it through
+    /// [`super::match_generator::fast_step_size`], which is `zstd_fast.c`'s
+    /// `stepSize = targetLength + !targetLength + 1`: a row with 0 starts at two bytes, and a
+    /// negative level is exactly this field set to `-level`, so `--fast=5` starts at six. The
+    /// step still grows with the distance from the last match at the reference's
+    /// `kSearchStrength` (`FAST_STEP_SHIFT`), which is a separate knob. The optimal parser reads
+    /// it as `sufficient_len` (`zstd_opt.c`).
+    ///
+    /// Every row this crate reaches has `targetLength` 0, 2, 4, 8, 16 or 999; the negative levels
+    /// add 1 through 131072.
     pub target_length: Option<u32>,
     /// Whether the row-based match finder runs instead of the hash chain.
     ///

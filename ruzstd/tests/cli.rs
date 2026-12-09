@@ -71,18 +71,26 @@ fn run_in(dir: &Path, args: &[&str], stdin: Option<&[u8]>) -> Output {
     command.stdin(Stdio::piped());
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().expect("the binary must spawn");
-    if let Some(bytes) = stdin {
-        use std::io::Write;
-        child
-            .stdin
-            .as_mut()
-            .expect("piped stdin")
-            .write_all(bytes)
-            .expect("write stdin");
-    }
-    // Closed here rather than at drop: a `-d` with no input must see end-of-file, not wait.
-    drop(child.stdin.take());
-    child.wait_with_output().expect("the binary must finish")
+    let mut child_stdin = child.stdin.take().expect("piped stdin");
+    // The payload is written from its own thread while `wait_with_output` drains stdout and
+    // stderr. Writing it inline deadlocks as soon as both pipes fill: the child stops reading
+    // because its output cannot leave, and this thread stops writing because its input cannot
+    // enter. `adapt_gives_the_frame_the_reference_window` feeds a 2 MiB frame that way and hung
+    // the whole suite for minutes rather than failing.
+    let output = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            if let Some(bytes) = stdin {
+                use std::io::Write;
+                child_stdin.write_all(bytes).expect("write stdin");
+            }
+            // Closed here rather than at drop: a `-d` with no input must see end-of-file, not wait.
+            drop(child_stdin);
+        });
+        let output = child.wait_with_output().expect("the binary must finish");
+        writer.join().expect("the stdin writer must not panic");
+        output
+    });
+    output
 }
 
 fn run(scratch: &Scratch, args: &[&str]) -> Output {

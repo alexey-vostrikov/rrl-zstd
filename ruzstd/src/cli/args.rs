@@ -47,6 +47,9 @@ pub enum Mode {
     /// `--train`: build a dictionary from a sample set. Handled before the file loop, because it
     /// writes one output for many inputs rather than one output per input.
     Train,
+    /// `-b`: benchmark compression and/or decompression. Handled before the file loop, because
+    /// the reference loads every named file into one buffer and measures the whole set at once.
+    Bench,
     /// `-h`: the short usage block, the one an `Incorrect parameter` is followed by.
     Help,
     /// `-H`/`--help`: the full help text.
@@ -280,15 +283,12 @@ pub const SUPPORT: &[Support] = &[
     ok("--maxdict"),
     ok("--dictID"),
     ok("--split"),
-    // Benchmark
-    no(
-        "-b",
-        Effect::Result,
-        "benchmarking is not in this binary; `cargo run --example bench` measures levels",
-    ),
-    no("-e", Effect::Result, "benchmarking is not in this binary"),
-    no("-i", Effect::Result, "benchmarking is not in this binary"),
-    no("-S", Effect::Result, "benchmarking is not in this binary"),
+    // Benchmark. `-b` is the mode, `-e` its last level, `-i` the seconds per test and `-S` the
+    // "one file at a time" switch; `-B` above doubles as the chunk size in this mode.
+    ok("-b"),
+    ok("-e"),
+    ok("-i"),
+    ok("-S"),
     no(
         "--priority",
         Effect::None,
@@ -581,9 +581,20 @@ pub struct Options {
     /// from `dict_id`, the training run's chosen id.
     pub no_dict_id: bool,
     /// `-B`/`--jobsize`/`--block-size`: the reference's one `chunkSize` variable. It is the job
-    /// size on a compressing run (where a build without threads ignores it) and `--split`'s twin in
-    /// a training run.
+    /// size on a compressing run (where a build without threads ignores it), `--split`'s twin in
+    /// a training run, and the chunk size a `-b` run cuts its input into.
     pub block_size: Option<u64>,
+    /// `-i#`: seconds each benchmark is allowed to run. Zero means the reference's one-millisecond
+    /// budget, which in practice is a single pass over the input.
+    pub bench_seconds: u32,
+    /// `-e#`: the last level of a benchmark range. `None` is the reference's `MINCLEVEL - 1`
+    /// sentinel, which the run resolves to the first level.
+    pub bench_level_last: Option<u32>,
+    /// `-d` in a `-b` run: benchmark decompression only. The reference's `benchParams.mode` is
+    /// set by every `-d`, and only the `-b` operation reads it.
+    pub bench_decode_only: bool,
+    /// `-S`: benchmark each named file separately instead of as one set.
+    pub bench_separate: bool,
     /// `-T#`/`--threads`: the requested worker count, or `None` when only the reference's default
     /// applies. A build without `ZSTD_MULTITHREAD` still accepts the number; this port does the same.
     pub threads: Option<u32>,
@@ -714,6 +725,10 @@ impl Default for Options {
             dict_id: None,
             no_dict_id: false,
             block_size: None,
+            bench_seconds: 3,
+            bench_level_last: None,
+            bench_decode_only: false,
+            bench_separate: false,
             threads: None,
             threads_non1: false,
             rsyncable: false,
@@ -1439,7 +1454,14 @@ fn apply_short(
             }
         };
         match letter {
-            'd' => options.mode = Mode::Decompress,
+            'd' => {
+                // In a `-b` run `-d` only picks the decode-only benchmark; the operation stays
+                // the benchmark. The reference's `case 'd'` does exactly this.
+                options.bench_decode_only = true;
+                if options.mode != Mode::Bench {
+                    options.mode = Mode::Decompress;
+                }
+            }
             'z' => options.mode = Mode::Compress,
             'c' => options.to_stdout = true,
             // `-C` is the reference's short spelling of `--check`; `-c` above is stdout.
@@ -1486,14 +1508,31 @@ fn apply_short(
                 let limit = take_value(rest)?;
                 options.memory_limit = Some(read_size("-M", &limit)?);
             }
-            'b' | 'e' | 'i' => {
-                if chars.peek().is_some() {
-                    // `-b3` and alike: the number is part of the cluster.
-                    while chars.next().is_some() {}
+            'b' => options.mode = Mode::Bench,
+            // `-e#` and `-i#`: the reference's `readU32FromChar` takes the digits that follow the
+            // key and leaves the rest of the cluster alone. No digits is zero, not an error:
+            // `-e` alone asks for the starting level's row and `-i` for no waiting.
+            'e' | 'i' => {
+                let digits: String = body[index + letter.len_utf8()..]
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                let value = if digits.is_empty() {
+                    0
+                } else {
+                    read_u32(&format!("-{letter}"), &digits)?
+                };
+                if letter == 'e' {
+                    options.bench_level_last = Some(value);
+                } else {
+                    options.bench_seconds = value;
                 }
-                record(options, &format!("-{letter}"));
+                for _ in 0..digits.len() {
+                    chars.next();
+                }
             }
-            'S' => record(options, "-S"),
+            // `-S`: the hidden "benchmark files separately" switch.
+            'S' => options.bench_separate = true,
             'p' => record(options, "--priority"),
             other => return Err(ParseError::Incorrect(format!("-{other}"))),
         }

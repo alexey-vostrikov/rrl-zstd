@@ -138,13 +138,23 @@ first, and the value the reference picks is 23. This port forces the same window
 combinations now match byte for byte: `--adapt`, `-3 --adapt`, `-19 --adapt=min=1,max=5` and
 `--adapt=max=-200000` at 10 KB, 100 KB, 1 MB and 2 MB, all against `/tmp/ref-nomt/zstd`.
 
-What is *not* equal is the floor of this encoder's fast axis. `NumericLevel::MIN` is -999 and the
-reference's is `ZSTD_minCLevel()` = -131072, so `--fast=N` for N >= 1000 is clamped here. On
-`datagen` content that invisible (everything is stored either way), but on compressible input it is
-not: 2 MB of a repeating pattern gives 1 108 735 B here and 2 097 214 B in the reference at
-`--fast=131072`, and the split starts exactly at 1000 - 100, 500 and 999 agree byte for byte, 1000,
-2000, 10 000 and 131 072 do not. That belongs to the fast axis, not to `--adapt`, and is tracked
-separately; `--adapt` only shows it through the level pull.
+The floor of the fast axis used to be -999 here while the reference's is `ZSTD_minCLevel()` =
+-131072, so `--fast=N` for N >= 1000 was clamped. That is fixed: `NumericLevel::MIN` is
+`-ZSTD_TARGETLENGTH_MAX` = -131072, the same number the reference's `ZSTD_getCParams_internal`
+puts in `targetLength`, and the fast loop's step is `targetLength + 1`. On 2 MB of a repeating
+pattern the two binaries are now byte-identical at 999, 1000, 2000, 10 000 and 131 072 (1 108 735,
+714 289, 1 453 391, 1 764 461 and 2 097 214 B on both sides), and so are 100 KB and 8 MB of
+`datagen -P80` at the same values. The non-monotonic curve at `--fast=1024` (93 294 B) is the step
+aliasing against the input's period, and it is reproduced rather than flattened.
+
+Opening the axis also exposed a latent matcher bug that the 999 clamp had hidden: an attempted
+block that was stored raw left the matcher's repeat history ahead of the decoder's, so the next
+block's repeat codes named offsets the decoder never had. It first showed at `--fast=4000` on the
+2 MB pattern, where block 0 is raw and block 1 decoded every match as offset 1 (the frame failed
+its checksum). The matcher is now re-seeded from `state.rep_offsets` at the start of every block,
+and that history advances by the block's sequences only when the block is compressed - see the
+`set_rep_offsets` note in `Matcher`. With the fix the same input gives 1 005 069 B on both sides at
+4000, and every frame above decodes byte for byte.
 
 `compression/adapt.sh` cannot pass in either build, for the same reason. Its first failing line is
 22, `zstd --adapt -vvvv -19 --zstd=wlog=10 file100M -o /dev/null 2>&1 | grep -q "faster speed ,

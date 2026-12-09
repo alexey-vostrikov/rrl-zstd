@@ -446,6 +446,27 @@ because this engine's LDM still differs from the reference's at the `btultra2` s
 decode rather than on a byte comparison - which is why this note exists: the script does not measure
 the difference, and a reader could otherwise take it as full parity.
 
+## What `determinism/basic.sh` cannot see: a window slide below level 19
+
+The suite's largest generated file is `files/g1000000` - **one megabyte**. That ceiling is what makes
+"zero differing lines" a statement about blocks, not about window slides, and it is worth stating
+plainly because this port has twice taken the clean script for a parity proof it does not give.
+
+Windows, measured with `-vvvv`: level 1 is `wlog=19` (512 KiB), level 2 is `wlog=20` (1 MiB), levels
+3 to 8 are `wlog=21` (2 MiB), level 9 and above `wlog=22` or more. So at 1 MiB of input:
+
+- level 1 does slide once (512 KiB window) and is correct;
+- levels 2 and up never exceed their window, so **no slide is exercised at all**;
+- `--long=18` (256 KiB) does force slides, but the script only applies it to levels 1 and 19.
+
+The strategies that slide untested are therefore exactly `strat=2` (dfast), `3` (greedy), `5` (lazy2)
+and `6` (btlazy2). Measured on 8 MiB of `datagen -s7`, all four differ from the reference while
+levels 1, 7, 11, 13, 17 and 19 are byte-identical - and the suite stays at zero lines either way.
+ZSTD-4.36.1 is that gap; the table lives there.
+
+A gate that covers it needs inputs above the level's window at every level, not one fixed size: 4 MiB
+and 8 MiB against levels 1 to 19 is enough to see all four strategies fail today.
+
 ## The frame's first block is never RLE
 
 `determinism/basic.sh` compares frames, not behaviour: it hashes the output of `zstd -1` … `-19` on

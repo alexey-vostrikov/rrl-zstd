@@ -10344,7 +10344,8 @@ mod window_equals_block {
             .find(|sequence| sequence.match_start >= boundary && sequence.offset == 100);
         assert!(
             spurious.is_none(),
-            "the third block's first byte was searched and became a candidate: {spurious:?}"
+            "the third block's first byte was searched and became a candidate: {:?}",
+            spurious
         );
     }
 }

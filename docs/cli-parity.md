@@ -482,6 +482,47 @@ reference, as is 16 MiB at seed 7; levels 1, 7, 11, 13, 17 and 19 stay byte-iden
 all three seeds. `determinism/basic.sh` remains at zero differing lines, `cli-parity` at 54/55 (the
 one failure is `compression/adapt.sh` above) and `wd_regress` at 8/8.
 
+`scripts/window-slide-parity.sh` is that gate in a script: levels 1 to 19 against the reference at
+4 MiB and 8 MiB on seeds 1, 7 and 4242 - 114 frames, each sized to cross its level's window. It is
+worth having because the numbers above were, for a while, true only in a comment: nothing in the
+repo failed when the property broke. Proved both ways before being trusted - 32 of 114 frames differ
+at `166c488`, 114 of 114 match at `ff1c720`.
+
+## A window equal to one block is its own case
+
+`--long` accepts a window in powers of two, and one of them - 17, or 128 KiB - is exactly
+`blockSize`. That coincidence makes `windowSize > blockSize` false, and any code that reads
+"is the window larger than a block" as a proxy for "can this window slide" gets the opposite answer
+there. Measured on the level ladder at 500 000, 1 000 000 and 2 000 000 bytes:
+
+| window | frames differing (of 27: 3 sizes x 9 levels) |
+|---|---|
+| 17 | 18 |
+| 18, 19, 20, 21 | 0 |
+
+At window 17 the failures split by strategy and the split is clean:
+
+    strat 1 (fast)      differs
+    strat 3 (greedy)    differs
+    strat 5 (lazy2)     differs
+    strat 6 (btlazy2)   differs
+    strat 7 (btopt)     matches
+    strat 9 (btultra2)  matches
+
+The tree strategies matched because ZSTD-4.47 and ZSTD-4.36.1 had already given them the segment
+reset; the rest had none. `block_opens_segment` required `max_window_size > block_bytes` before it
+would reset the cursors, which is false at window 17 and true at every other window the ladder
+offers, so the reset never fired exactly where it was needed. ZSTD-4.49 removed that conjunct and
+took those 15 points to zero. `fast` does not walk that branch at all - its flat window has no
+search tables to reset - so level 1 is still open, in ZSTD-4.50.
+
+The boundary is worth recording because it says the failure is not "a slide" as such: inputs of
+131 072 and 262 144 bytes (one and two blocks) matched, and the divergence begins at the **third**
+block. At window 17 the slide falls exactly at 262 144 - the end of the second block - so a two-block
+input slides and then has no data left to compress with the wrong cursor. The third block is the
+first one that is compressed *after* a slide, and that is where an unreset cursor first has anything
+to get wrong.
+
 ## The frame's first block is never RLE
 
 `determinism/basic.sh` compares frames, not behaviour: it hashes the output of `zstd -1` … `-19` on

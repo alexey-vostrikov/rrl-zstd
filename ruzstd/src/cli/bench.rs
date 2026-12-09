@@ -257,8 +257,13 @@ fn bench_both(
     display_name: &str,
     level: i32,
 ) -> Result<(), BenchError> {
-    // Without chunking a file is one chunk. `-B#` is the next commit's subject.
-    let chunk_size = buffer.len().max(1);
+    // `chunkSizeMax`: `-B#` when it is at least 32 bytes, otherwise the whole input. The reference
+    // keeps the two meanings of `-B` on one variable, so a smaller value is not an error - it
+    // simply does not chunk.
+    let chunk_size = match options.block_size {
+        Some(size) if size >= 32 => size as usize,
+        _ => buffer.len().max(1),
+    };
     let chunks = split_chunks(buffer, file_sizes, chunk_size);
     let mut compressed: Vec<Vec<u8>> = chunks.iter().map(|_| Vec::new()).collect();
     let compression_level = CompressionLevel::numeric(level);

@@ -1295,11 +1295,8 @@ fn stat_name(path: &Path) -> Option<bool> {
         return Some(stat_mode(&buffer));
     }
     let resolved = unsafe { dlsym(std::ptr::null_mut(), b"__fxstatat\0".as_ptr().cast()) };
-    let Some(entry) =
-        (unsafe { std::mem::transmute::<*mut core::ffi::c_void, Option<XStatAtFn>>(resolved) })
-    else {
-        return None;
-    };
+    let entry =
+        (unsafe { std::mem::transmute::<*mut core::ffi::c_void, Option<XStatAtFn>>(resolved) })?;
     const AT_FDCWD_OLD: core::ffi::c_int = -100;
     // SAFETY: as above, with the `__fxstatat` argument list.
     if entry(STAT_VER, AT_FDCWD_OLD, name.as_ptr(), buffer_ptr, 0) != 0 {

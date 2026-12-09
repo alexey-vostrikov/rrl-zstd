@@ -89,7 +89,19 @@ pub(crate) struct FrameRun {
     remaining: Option<u64>,
     /// Bytes already read that belong to the *next* block, because the splitter cut the previous
     /// one before its end.
+    ///
+    /// Such a remainder is a block of its own, not a prefix to be padded back up to 128 KiB: the
+    /// reference's `ZSTD_compress_frameChunk` advances `ip` by the chosen `blockSize` and loops on
+    /// the rest of the *same* call, where `remaining < 128 KiB` makes `ZSTD_optimalBlockSize`
+    /// return it whole. Reading more source into it would put the cut 64 KiB into the wrong place
+    /// for every following block.
     carried: alloc::vec::Vec<u8>,
+    /// Whether the carried remainder is the frame's last block, decided when the cut was made.
+    ///
+    /// The read that produced the split block already knows whether the source ended there
+    /// (`last_block`), and the remainder inherits that answer; it must not be re-derived by
+    /// reading, because reading is exactly what this path does not do.
+    carried_last: bool,
     /// The reference's `savings`: source bytes consumed minus compressed bytes produced, over the
     /// whole frame. `ZSTD_optimalBlockSize` only splits once the frame has saved at least three
     /// bytes, which is why the first block of every frame stays whole.
@@ -128,6 +140,7 @@ impl Default for FrameRun {
             phase: FramePhase::Start,
             remaining: None,
             carried: alloc::vec::Vec::new(),
+            carried_last: false,
             stream_in: alloc::vec::Vec::new(),
             stream_mode: false,
             queued_from: 0,
@@ -887,6 +900,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         }
         frame.remaining = self.state.src_size;
         frame.carried.clear();
+        frame.carried_last = false;
         frame.queued_from = 0;
         frame.savings = 0;
         // A reused compressor starts a new frame with no blocks behind it, which is what the
@@ -897,16 +911,13 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             frame.block_index = 0;
         }
         // The splitter keeps two 4 KiB tables; built only for the strategies that use it, so a level
-        // that never splits does not pay to zero them on every frame. `PreSplit` also carries the
-        // `FromBorders` case, which is not ported: it stands for a strategy the reference does
-        // split, so pretending it never splits (a bare `None`) would hide the divergence.
+        // that never splits does not pay to zero them on every frame.
         let presplit_mode =
             crate::encoding::presplit::presplit_mode(self.state.parameters.strategy);
         frame.split_level = match presplit_mode {
             crate::encoding::presplit::PreSplit::ByChunks(level) => Some(level),
-            // `fromBorders` is `ZSTD_splitBlock(0)`; it is the cheap border comparison that levels
-            // 1 and 2 use, so leaving it unsplit keeps every `fast` block a whole 128 KiB where the
-            // reference cuts it at 32, 64 or 96 KiB.
+            // `fromBorders` is `ZSTD_splitBlock(0)`, the border comparison that every `fast` level
+            // uses. It cuts at 32, 64 or 96 KiB, so a `fast` block is not always 128 KiB.
             crate::encoding::presplit::PreSplit::FromBorders => Some(0),
             crate::encoding::presplit::PreSplit::Never => None,
         };
@@ -920,11 +931,11 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
 
     /// Step two: fill one block's worth of source and say whether it ends the frame.
     ///
-    /// This is the top of the old loop body, unchanged in order: size the buffer from the pledge,
-    /// put back the bytes a previous cut carried, read until the buffer is full or the source ends,
-    /// and let the pre-splitter cut where the reference cuts. The cut is what makes the parser's
-    /// block match the reference's - without it a match crossing that boundary is one sequence here
-    /// and two there.
+    /// This is the top of the old loop body, unchanged in order: return a split remainder if one
+    /// is waiting, otherwise size the buffer from the pledge, read until it is full or the source
+    /// ends, and let the pre-splitter cut where the reference cuts. The cut is what makes the
+    /// parser's block match the reference's - without it a match crossing that boundary is one
+    /// sequence here and two there.
     ///
     /// `end_input` says whether more source will arrive after what is already buffered. The
     /// blocking path always answers yes, because it reads its `Read` to end-of-file. The streaming
@@ -943,39 +954,37 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // because the decoder rejects that. For every production window this is 128 KiB and nothing
         // changes; it only narrows where `--size-hint` narrows the window.
         let block_size = matcher.block_size();
+        // A split remainder is a block, not a prefix. `ZSTD_compress_frameChunk` advances `ip` by
+        // the `blockSize` that `ZSTD_optimalBlockSize` chose and loops over the rest of the same
+        // call; with `remaining < 128 KiB` the next decision is `MIN(srcSize, blockSizeMax)`, so
+        // the rest goes out immediately as a shorter block. Padding it back up to 128 KiB from the
+        // next source chunk moves every later block boundary by the cut (measured on `real.c`,
+        // `--fast=100`: 10 blocks here against 12 in the reference, first differing at block 5,
+        // 97 507 against 52 408 bytes).
+        if !frame.carried.is_empty() {
+            let data = core::mem::take(&mut frame.carried);
+            return Ok(Some((data, frame.carried_last)));
+        }
         // Nothing to encode yet: a streamed frame only makes a block when a full one is available,
         // unless the caller said the input has ended. Returning here rather than filling a short
         // buffer is what avoids both a wrong block boundary and a 128 KiB allocation per call.
-        if frame.stream_mode
-            && !end_input
-            && frame.carried.len() + frame.stream_in.len() < block_size
-        {
+        if frame.stream_mode && !end_input && frame.stream_in.len() < block_size {
             return Ok(None);
         }
-        let carried_len = frame.carried.len();
-        // The reference's `blockSize = min(128 KB, remaining)`, where `remaining` counts from
-        // the current position - carry and unread source together. Sizing the buffer from the
-        // carry alone is wrong: after a cut the carry can be longer than what the pledge still
-        // leaves, and a buffer of `max(pledge_left, carry)` fills up to the carry without
-        // reading anything, so the block comes out short and the next one is never split.
+        // The reference's `blockSize = min(128 KB, remaining)`, where `remaining` counts the
+        // unread source from the current position.
         let mut uncompressed_data = match frame.remaining {
             Some(left) => {
-                let room = block_size.saturating_sub(carried_len);
-                let wanted = carried_len
-                    + if left < room as u64 {
-                        left as usize
-                    } else {
-                        room
-                    };
+                let wanted = if left < block_size as u64 {
+                    left as usize
+                } else {
+                    block_size
+                };
                 matcher.get_next_space_sized(wanted)
             }
             None => matcher.get_next_space_sized(block_size),
         };
-        if carried_len > 0 {
-            uncompressed_data[..carried_len].copy_from_slice(&frame.carried);
-            frame.carried.clear();
-        }
-        let mut read_bytes = carried_len;
+        let mut read_bytes = 0;
         let mut last_block = false;
         if frame.stream_mode {
             // The caller's bytes first, then nothing: in this mode the source is not read at all,
@@ -1008,7 +1017,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // close the frame here, or the loop would read one more (empty) block and the frame
         // would carry a block the reference does not emit.
         if let Some(left) = frame.remaining.as_mut() {
-            *left = left.saturating_sub((read_bytes - carried_len) as u64);
+            *left = left.saturating_sub(read_bytes as u64);
             if *left == 0 {
                 last_block = true;
             }
@@ -1027,6 +1036,9 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 if at < read_bytes {
                     frame.carried = uncompressed_data.split_off(at);
                     uncompressed_data.truncate(at);
+                    // The cut piece is never the last block, and the remainder inherits the
+                    // frame-ending answer the read just produced.
+                    frame.carried_last = last_block;
                     last_block = false;
                 }
             }

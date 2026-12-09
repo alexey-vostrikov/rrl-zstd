@@ -18,7 +18,7 @@ for something this binary claims to do:
 
 | script | why it fails | status |
 |---|---|---|
-| `compression/adapt.sh` | `--adapt` is accepted and clamps like the no-MT reference, but the script needs `faster speed , lighter compression`, which a no-MT build never prints | no-MT behaviour, cannot pass |
+| `compression/adapt.sh` | `--adapt` is accepted and clamps like the no-MT reference, but the script needs `faster speed , lighter compression`, which only a build compiled with `ZSTD_MULTITHREAD` prints | scope: this port has no threads |
 
 `determinism/basic.sh` used to be on this list. It passes now: the three records that differed were
 one sequence at the first byte of the first window-truncated block, and closing it took three
@@ -245,14 +245,20 @@ and that history advances by the block's sequences only when the block is compre
 `set_rep_offsets` note in `Matcher`. With the fix the same input gives 1 005 069 B on both sides at
 4000, and every frame above decodes byte for byte.
 
-`compression/adapt.sh` cannot pass in either build, for the same reason. Its first failing line is
-22, `zstd --adapt -vvvv -19 --zstd=wlog=10 file100M -o /dev/null 2>&1 | grep -q "faster speed ,
-lighter compression"`; the no-MT reference exits 1 there and never reaches line 25, which greps for
-the same sentence. This port fails on the same line and at no earlier one - its `--zstd=wlog=10` is
-refused on that line, `2>&1` feeds the refusal to the grep, and the grep still finds nothing. Before
-ZSTD-4.23 the script died at line 4, `zstd -f file --adapt -c | zstd -t`, where the flag itself was
-refused. So the red script is not a regression and not a debt of this task: it is what a no-MT build
-does.
+`compression/adapt.sh` needs a multithreaded build, and that is the whole of it. Its first line of
+work is 22, `zstd --adapt -vvvv -19 --zstd=wlog=10 file100M -o /dev/null 2>&1 | grep -q "faster
+speed , lighter compression"`. That sentence is emitted from inside `if (zfp.currentJobID >
+lastJobID)` (`fileio.c:1971`), and `currentJobID` - a field of `ZSTD_frameProgression` - is advanced
+only by the multithreaded compressor; a build without `ZSTD_MULTITHREAD` leaves it at zero and the
+branch is unreachable. Measured on 100 MB of `datagen`: the no-MT reference prints the sentence 0
+times and fails the script at line 22; the shipped MT reference prints it 2 to 3 times and **passes**
+the script. `-T1` on the MT build still prints it (4 times at 20 MB), so the gate is "compiled with
+ZSTD_MULTITHREAD", not "more than one worker".
+
+So the red script is a statement about scope, not a defect: this port is a single-threaded build, so
+it cannot print that sentence, exactly as `make zstd-nomt` cannot. Before ZSTD-4.23 the script died
+earlier still, at line 4 (`zstd -f file --adapt -c | zstd -t`), where the flag itself was refused;
+that part is closed.
 
 `--rsyncable` is the same shape and is unchanged: a no-MT reference accepts it and does not change
 the frame (599 117 B with and without, byte-identical), and this port behaves the same.
@@ -333,7 +339,7 @@ whole directory failing.
 
 | scripts | cause |
 |---|---|
-| `compression/adapt.sh` | `--adapt` is implemented as a no-MT reference implements it: parsed, clamped, and never adapting, because the adaptation loop is in the worker's job handler. The script greps for `faster speed , lighter compression`, which the no-MT reference does not print either. |
+| `compression/adapt.sh` | the script greps for `faster speed , lighter compression`, which only a build with `ZSTD_MULTITHREAD` can print: the line sits inside `if (zfp.currentJobID > lastJobID)` (`fileio.c:1971`) and `currentJobID` is advanced only by the MT compressor. Our port has no threads, and neither has the reference built with `make zstd-nomt`. |
 
 ## A defect the suite exposes, not just a gap
 

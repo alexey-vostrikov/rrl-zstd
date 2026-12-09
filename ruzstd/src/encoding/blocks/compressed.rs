@@ -1349,51 +1349,31 @@ fn compress_literals(
     // the Huffman depth instead of taking the FSE estimate. Levels 16 and 17 keep the estimate -
     // which is why they matched byte for byte while 18 did not.
     let optimal_depth = strategy.reference_index() >= 8;
-
-    // The `prefer_repeat` arm below returns `previous` without ever reading a new table, yet the
-    // build used to run before the match and waste a histogram, a weight sort and a table
-    // construction on every such block. Keep it behind an `Option`: the build happens only on the
-    // branches that price or emit a new table. The decision itself, and every comparison below,
-    // stays where it was, so the byte output is unchanged.
-    let new_encoder_table = if prefer_repeat && reusable.is_some() {
-        None
+    let new_encoder_table = if optimal_depth {
+        huff0_encoder::HuffmanTable::build_from_data_optimal(literals)
     } else {
-        Some(if optimal_depth {
-            huff0_encoder::HuffmanTable::build_from_data_optimal(literals)
-        } else {
-            huff0_encoder::HuffmanTable::build_from_data(literals)
-        })
+        huff0_encoder::HuffmanTable::build_from_data(literals)
     };
     let (encoder_table, new_table) = match reusable {
         Some(previous) if prefer_repeat => (previous, false),
-        Some(previous) => {
-            let candidate = new_encoder_table
-                .as_ref()
-                .expect("built unless the previous table is preferred");
-            match candidate.description_len() {
-                Some(description) => {
-                    let old_size = previous.estimated_compressed_size(&counts);
-                    let new_size = candidate.estimated_compressed_size(&counts);
-                    // `oldSize <= hSize + newSize`: the old table wins when reusing it costs no
-                    // more than describing a new one and paying for its payload. `hSize + 12 >=
-                    // srcSize` is the reference's second way out - a description that eats the run
-                    // is never worth writing.
-                    if old_size <= description + new_size || description + 12 >= literals.len() {
-                        (previous, false)
-                    } else {
-                        (candidate, true)
-                    }
+        Some(previous) => match new_encoder_table.description_len() {
+            Some(description) => {
+                let old_size = previous.estimated_compressed_size(&counts);
+                let new_size = new_encoder_table.estimated_compressed_size(&counts);
+                // `oldSize <= hSize + newSize`: the old table wins when reusing it costs no more
+                // than describing a new one and paying for its payload. `hSize + 12 >= srcSize` is
+                // the reference's second way out - a description that eats the run is never worth
+                // writing.
+                if old_size <= description + new_size || description + 12 >= literals.len() {
+                    (previous, false)
+                } else {
+                    (&new_encoder_table, true)
                 }
-                // No legal description: only the previous table can carry these literals.
-                None => (previous, false),
             }
-        }
-        None => (
-            new_encoder_table
-                .as_ref()
-                .expect("built when no previous table exists"),
-            true,
-        ),
+            // No legal description: only the previous table can carry these literals.
+            None => (previous, false),
+        },
+        None => (&new_encoder_table, true),
     };
 
     if new_table {
@@ -1451,8 +1431,7 @@ fn compress_literals(
         raw_literals(literals, writer);
         None
     } else if new_table {
-        // The branch that decided on a new table is exactly the one that built it.
-        new_encoder_table
+        Some(new_encoder_table)
     } else {
         None
     }

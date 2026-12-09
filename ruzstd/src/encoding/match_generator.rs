@@ -4770,6 +4770,31 @@ impl MatchGenerator {
         if offset == 0 {
             return None;
         }
+        // The reference tests four bytes before counting anything:
+        //
+        // ```c
+        // if ((offset_1 > 0) & (MEM_read32(ip) == MEM_read32(ip - offset_1))) {
+        //     matchLength = ZSTD_count(ip+4, ip+4-offset_1, iend) + 4;
+        // }
+        // ```
+        //
+        // A mismatch in that word means the count can only be shorter than the four bytes a
+        // candidate needs, so the answer is `None` either way. Testing it here rather than inside
+        // [`Self::count_match_back_at`] keeps the common miss out of a function call that has to
+        // resolve the window entry, the mirror indices and a variable-length pre-check: on the
+        // 4 068-byte ACL descriptor that call was 80 instructions per position, and almost every
+        // position misses.
+        let last = self.window.last()?;
+        if self.block_end().saturating_sub(pos) < MATCH_ACCEPT_LEN {
+            return None;
+        }
+        let cursor_idx = self.flat.len() - (last.data.len() - pos);
+        let source_idx = cursor_idx.checked_sub(offset)?;
+        let cursor_word = self.flat.get(cursor_idx..)?.first_chunk::<4>()?;
+        let source_word = self.flat.get(source_idx..)?.first_chunk::<4>()?;
+        if cursor_word != source_word {
+            return None;
+        }
         let len = self.count_match_back_at(pos, offset);
         counters::trace(pos, || alloc::format!("rep1 off={} len={}", offset, len));
         (len >= MATCH_ACCEPT_LEN).then_some((offset, len))

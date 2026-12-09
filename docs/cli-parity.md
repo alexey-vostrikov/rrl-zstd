@@ -7,18 +7,18 @@ patching it would defeat the point.
     scripts/cli-parity.sh                 # our release build, the cached 1.6.0 sources
     scripts/cli-parity.sh -z /path/zstd -r /path/1.6.0
 
-Current: **51 of 55 scripts pass**, 4 fail, `file-stat/*` excluded (9 scripts, see below). ZSTD-4.36
-added `compression/verbose-wlog.sh` to the passing set by removing the `--long`-on-stdin refusal and
-correcting the `-vv` parameter line.
+Current: **52 of 55 scripts pass**, 3 fail, `file-stat/*` excluded (9 scripts, see below).
+ZSTD-4.46 added `compression/golden.sh` by implementing `--zstd=` and
+`--target-compressed-block-size`; ZSTD-4.36 had added `compression/verbose-wlog.sh` by removing the
+`--long`-on-stdin refusal and correcting the `-vv` parameter line.
 
-Every one of the four fails on a deliberate refusal or on the one encoder difference already
+Every one of the three fails on a deliberate refusal or on the one encoder difference already
 documented, not on a crash or a wrong exit code for something this binary claims to do:
 
 | script | why it fails | status |
 |---|---|---|
 | `basic/bench-decompress-multiple.sh` | `-b` is refused: benchmarking is not in this binary | refusal, by design |
 | `compression/adapt.sh` | `--adapt` is accepted and clamps like the no-MT reference, but the script needs `faster speed , lighter compression`, which a no-MT build never prints | no-MT behaviour, cannot pass |
-| `compression/golden.sh` | `--target-compressed-block-size` is refused: block sizing is not implemented | refusal, by design |
 | `determinism/basic.sh` | three `--long=18` records out of twenty-four, all level 19 on multi-block inputs | encoder, see below |
 
 Two of these were checked line by line rather than inferred from the name. In
@@ -33,13 +33,13 @@ two failure lists, re-measured at this tally:
 
 | | count | what it means |
 |---|---|---|
-| fails with `/bin/false`, passes here | 39 | evidence that this binary works |
+| fails with `/bin/false`, passes here | 40 | evidence that this binary works |
 | passes both here and with `/bin/false` | 12 | the harness ran; says nothing about this CLI |
 | passes with `/bin/false`, fails here | 0 | nothing - and a sign the suite is not being gamed |
-| fails both | 4 | the four report lines left at this tally |
+| fails both | 3 | the three report lines left at this tally |
 
-So **39 of 51 passes are evidence**. Re-measured after the multithreading change, not carried over:
-the control run gives 12 of 55, the two failure lists intersect in exactly the five names above, and
+So **40 of 52 passes are evidence**. Re-measured after the multithreading change, not carried over:
+the control run gives 12 of 55, the two failure lists intersect in exactly the three names above, and
 nothing passes under `/bin/false` that fails here. The earlier reading of this
 comparison - 23 of 27, with eight scripts passing only under `/bin/false` - no longer holds: those
 eight now pass here as well, and every failure here also fails under `/bin/false`. The control run
@@ -48,7 +48,57 @@ runs `zstd file` and a broken binary aborts the whole directory - so those two e
 than two scripts, and the counts are report lines, not files.
 
     scripts/cli-parity.sh -z /bin/false     # 12/55 - these passes mean nothing
-    scripts/cli-parity.sh                   # 50/55 - the difference is the real evidence
+    scripts/cli-parity.sh                   # 52/55 - the difference is the real evidence
+
+## `--zstd=` and `--target-compressed-block-size`
+
+`--zstd=` is the reference's `parseCompressionParameters` (`zstdcli.c:650-676`): twelve keys, each
+with a long and a short spelling, comma-separated, with an optional `K`/`M`/`G` suffix on each
+value. A value of zero is the reference's "keep the level's row", not a request, and `--zstd=wlog=`
+is therefore accepted silently. A key it does not know, a missing `=`, a trailing comma or a
+character after the number is `Incorrect parameter: <argv> ` (exit 1) and the usage block. A value
+that is syntactically right but outside `ZSTD_cParam_getBounds` is not a parse error: the reference
+stores it and `FIO_createCResources` throws `zstd: error 11 : Parameter is out of bound ` (exit 11)
+when it hands it to the library, so a help or decompression run never sees it. This port reports it
+at the same point, with the same line and status. `overlapLog` is exempt because a build without
+`ZSTD_MULTITHREAD` never forwards it, which is what `--zstd=ovlog=99` returning 0 on the no-MT
+reference shows.
+
+The seven `ZSTD_compressionParameters` fields go through the reference's three steps: the level's row
+is resolved for the source size, a non-zero request replaces the field, and `ZSTD_adjustCParams_internal`
+runs again. The second adjust is load-bearing: on 100 000 bytes of `datagen`,
+`--zstd=wlog=23,clog=23,hlog=22,slog=6,mml=3,tlen=48,strat=6` resolves to `wlog` 17, `clog` 18 and
+`hlog` 18 before the encoder sees it. The frames match the no-MT reference byte for byte:
+
+| arguments | frame |
+|---|---:|
+| `-3` | 31 762 |
+| `-3 --zstd=mml=7` | 32 931 |
+| `-3 --zstd=wlog=18` | 31 762 |
+| `-3 --zstd=strat=6` | 30 526 |
+| `--zstd=wlog=23,clog=23,hlog=22,slog=6,mml=3,tlen=48,strat=6` | 30 252 |
+| `-19 --zstd=mml=7` | 28 482 |
+
+`minMatch` is clamped by the search that reads it, as the reference's match finders do: 3..=6 for
+the optimal parsers (`zstd_opt.c` has the `hashLog3` path for three-byte matches), 4..=6 for the
+lazy family, and 4..=7 for `fast`/`dfast`, where the number is the hash key length. `-vvvv` prints
+the reference's own line, with the *raw* request pasted over the source-adjusted row - so `wlog=23`
+appears even though the frame uses 17, exactly as `printActualCParams` does.
+
+The four LDM keys (`lhlog`, `lmml`, `lblog`, `lhrlog`) are stored and passed to `LdmParams` when
+`--long` turns the matcher on; without `--long` they are stored and never read, as in the reference.
+The LDM frames themselves still differ from the reference where `docs/ldm-parity.md` says they do;
+these four keys change the parameters of that matcher, not its port's remaining divergence.
+
+`--target-compressed-block-size=#` is `ZSTD_c_targetCBlockSize`. A non-zero value is clamped up to
+the library's floor of 1340 bytes (the CLI does this before the bound check, so 1024 means 1340) and
+above 131 072 is error 11. The splitter divides one match pass at sequence boundaries so that each
+partition's estimated compressed size is near the target: on 100 000 bytes at `-3` with 1024, the 24
+blocks come out 1166..1774 bytes, median 1347. The reference's super-block path shares the first
+sub-block's entropy tables; this port writes each partition with its own, so the block layout is a
+best effort at the same target and **not** byte-identical. It is a real implementation, not a
+swallowed flag: `compression/golden.sh` compresses with it and every output decodes, which is what
+took that script from red to green.
 
 ## Multithreading
 
@@ -188,6 +238,11 @@ by `cargo test`: an earlier reading of the level-parsing fix below was blocked o
 `release/zstd`, and the two runs that produced 20/55 had to be checked against each other before the
 number was believed. They agree, so 20/55 is what the tree is.
 
+- ZSTD-4.46 (`--zstd=` and `--target-compressed-block-size`): `compression/golden.sh`. 51 → 52.
+  The script's two failing lines were the flag's refusal and `Incorrect parameter: --zstd=mml=7 `;
+  both now parse, apply to the frame and decode. The six-row `--zstd=` measurement in the section
+  above matches the no-MT reference byte for byte.
+
 ## Why the script runs one directory at a time
 
 `run.py` runs a whole tree in one pass and aborts the pass when a `setup_once` exits nonzero.
@@ -251,7 +306,6 @@ whole directory failing.
 |---|---|
 | `basic/bench-decompress-multiple.sh` | benchmarking: `-b` is refused because it is not in this binary. |
 | `compression/adapt.sh` | `--adapt` is implemented as a no-MT reference implements it: parsed, clamped, and never adapting, because the adaptation loop is in the worker's job handler. The script greps for `faster speed , lighter compression`, which the no-MT reference does not print either. |
-| `compression/golden.sh` | `--target-compressed-block-size` is refused: block sizing is not implemented. |
 | `determinism/basic.sh` | three of the twenty-four `--long=18` records differ, all at level 19: `-P75` 10 KiB (inside the window) and the 500 000- and 1 000 000-byte files (window 18 is narrower than the source). See `docs/ldm-parity.md`. |
 
 ## A defect the suite exposes, not just a gap

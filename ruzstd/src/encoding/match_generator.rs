@@ -5935,6 +5935,46 @@ impl MatchGenerator {
         let block_start = block_end - cur_len;
         let mut rep = *rep_in;
 
+        // Whether the reference's window has an `extDict` while this block is compressed, and
+        // where its prefix begins (`zstd_fast.c`'s `ZSTD_compressBlock_fast_extDict_generic`).
+        //
+        // Streaming keeps an input buffer of `windowSize + blockSize` bytes and refills it when it
+        // is full (`ZSTD_compressStream_generic`: `inBuffTarget > inBuffSize` wraps to zero). The
+        // first refill is not contiguous with the data before it, so `ZSTD_window_update` moves the
+        // old bytes out of the prefix: `lowLimit` becomes the old `dictLimit` and the new one is
+        // the buffer's length in source indices. `ZSTD_window_hasExtDict` is then true until
+        // `ZSTD_window_enforceMaxDist` advances `lowLimit` to that `dictLimit`, which happens once
+        // the block end is a window past the refill. On `real.c` at `--fast=100` that is exactly
+        // blocks 6..9: the reference's own trace shows four `extDict` calls starting at 655 362,
+        // 786 434, 851 970 and 917 506, then `noDict` again from 1 048 578.
+        //
+        // The first segment never counts: its update is "non-contiguous" only against the dummy
+        // base that `ZSTD_window_init` installs, and `lowLimit == dictLimit` there.
+        let ed_prefix = {
+            let chunk = SLICE_SIZE.min(window);
+            let in_buff = window + chunk;
+            let abs_start = dropped + block_start;
+            let abs_end = dropped + block_end;
+            if abs_start >= WINDOW_START_INDEX + in_buff {
+                let segment = (abs_start - WINDOW_START_INDEX) / in_buff;
+                let prefix = segment * in_buff + WINDOW_START_INDEX;
+                (abs_end < prefix + window).then_some(prefix)
+            } else {
+                None
+            }
+        };
+
+        // `ZSTD_index_overlap_check(prefixStartIndex, repIndex)`: an extDict repeat may start
+        // before the prefix, but not inside its last three bytes, because the reference would
+        // then have to read across two separate allocations.
+        let overlap_ok = |src: usize| match ed_prefix {
+            Some(prefix) => {
+                let abs = dropped + src;
+                abs >= prefix || prefix - abs >= 4
+            }
+            None => true,
+        };
+
         // A segment too short to hold a key cannot match anything; it is all literals.
         if iend - start > FAST_HASH_READ {
             let ilimit = iend - FAST_HASH_READ;
@@ -6000,12 +6040,28 @@ impl MatchGenerator {
                 //
                 // `curr` counts from the frame's start, hence `dropped`: using the in-buffer index
                 // alone puts the bound a whole trimmed prefix short.
-                let max_rep = core::cmp::min(dropped + ip0, window);
-                if rep2 > max_rep {
+                let max_rep = match ed_prefix {
+                    // `U32 const maxRep = curr - dictStartIndex;` with `dictStartIndex =
+                    // ZSTD_getLowestMatchIndex(ms, endIndex, windowLog)`, i.e. from the end of the
+                    // block (or of the literal segment, under LDM), not its start.
+                    Some(_) => (ip0 + window).saturating_sub(iend),
+                    // `ZSTD_getLowestPrefixIndex(ms, curr, ...)` at the block's start.
+                    None => core::cmp::min(dropped + ip0, window),
+                };
+                // The extDict variant tests `>=`, the noDict one `>` (`zstd_fast.c:767-769`
+                // against `:244-245`).
+                let outside = |rep: usize| {
+                    if ed_prefix.is_some() {
+                        rep >= max_rep
+                    } else {
+                        rep > max_rep
+                    }
+                };
+                if outside(rep2) {
                     saved2 = rep2;
                     rep2 = 0;
                 }
-                if rep1 > max_rep {
+                if outside(rep1) {
                     saved1 = rep1;
                     rep1 = 0;
                 }
@@ -6059,7 +6115,10 @@ impl MatchGenerator {
                     // 2 621 442, so the reference's 43-byte repcode at 3 014 672 was dropped here.
                     if rep1 > 0 && ip2 >= rep1 {
                         let src2 = ip2 - rep1;
-                        if ip2 + 4 <= iend && read32(&buf, src2) == read32(&buf, ip2) {
+                        if overlap_ok(src2)
+                            && ip2 + 4 <= iend
+                            && read32(&buf, src2) == read32(&buf, ip2)
+                        {
                             // One byte of catch-up, not a loop: `mLength = ip0[-1] == match0[-1]`,
                             // then both pointers step back by that 0 or 1. The reference guards
                             // this with neither `anchor` nor `prefixStartIndex`:
@@ -6083,7 +6142,11 @@ impl MatchGenerator {
                             }
                             len += count_forward(&buf, 0, m0 + len, at + len, iend);
                             // Safe to write: `ip1` is before the `ip2` the search resumes from.
-                            table[hash1] = (dropped + ip1 + 1) as u32;
+                            // The extDict variant has no such write; it writes `hash1` once after
+                            // the match, guarded by `ip1 < ip0`.
+                            if ed_prefix.is_none() {
+                                table[hash1] = (dropped + ip1 + 1) as u32;
+                            }
                             hit = Some((1, at, at - m0, len));
                         }
                     }
@@ -6110,7 +6173,15 @@ impl MatchGenerator {
                             let mut len = 4;
                             // Backward catch-up: every absorbed byte is a literal that no longer
                             // has to be coded, and the offset does not move.
-                            while at > anchor && m0 > prefix_start && buf[at - 1] == buf[m0 - 1] {
+                            //
+                            // With an extDict the floor is the candidate's own segment: a prefix
+                            // candidate stops at `prefixStartIndex`, a dict candidate at
+                            // `dictStartIndex` (`lowMatchPtr` in `zstd_fast.c`).
+                            let floor = match ed_prefix {
+                                Some(prefix) if dropped + m0 >= prefix => prefix - dropped,
+                                _ => prefix_start,
+                            };
+                            while at > anchor && m0 > floor && buf[at - 1] == buf[m0 - 1] {
                                 at -= 1;
                                 m0 -= 1;
                                 len += 1;
@@ -6118,7 +6189,9 @@ impl MatchGenerator {
                             len += count_forward(&buf, 0, m0 + len, at + len, iend);
                             rep2 = rep1;
                             rep1 = at - m0;
-                            table[hash1] = (dropped + ip1 + 1) as u32;
+                            if ed_prefix.is_none() {
+                                table[hash1] = (dropped + ip1 + 1) as u32;
+                            }
                             hit = Some((rep1 as u32 + 3, at, rep1, len));
                         }
                     }
@@ -6153,7 +6226,11 @@ impl MatchGenerator {
                             let mut at = ip0;
                             let mut m0 = m0;
                             let mut len = 4;
-                            while at > anchor && m0 > prefix_start && buf[at - 1] == buf[m0 - 1] {
+                            let floor = match ed_prefix {
+                                Some(prefix) if dropped + m0 >= prefix => prefix - dropped,
+                                _ => prefix_start,
+                            };
+                            while at > anchor && m0 > floor && buf[at - 1] == buf[m0 - 1] {
                                 at -= 1;
                                 m0 -= 1;
                                 len += 1;
@@ -6163,7 +6240,7 @@ impl MatchGenerator {
                             rep1 = at - m0;
                             // Written only when the search resumes close enough behind, so the
                             // index does not land at or past where the next match will start.
-                            if step <= 4 {
+                            if step <= 4 && ed_prefix.is_none() {
                                 table[hash1] = (dropped + ip1 + 1) as u32;
                             }
                             hit = Some((rep1 as u32 + 3, at, rep1, len));
@@ -6200,6 +6277,13 @@ impl MatchGenerator {
                     store!(at, off_base, off, len);
                     ip0 = at + len;
                     anchor = ip0;
+
+                    // The extDict variant registers `hash1` once per match, after it knows where
+                    // the search resumes: `if (ip1 < ip0) hashTable[hash1] = ip1 - base;`. The
+                    // noDict one writes it earlier, in the branch that found the match.
+                    if ed_prefix.is_some() && dropped + ip1 < dropped + ip0 {
+                        table[hash1] = (dropped + ip1 + 1) as u32;
+                    }
 
                     // Fill the two positions the reference registers after a match, then chase
                     // the *second* repeat offset with no literals: each such match continues the
@@ -6238,10 +6322,12 @@ impl MatchGenerator {
                                 break;
                             }
                             let src = ip0 - rep2;
-                            if src < prefix_start
-                                || ip0 + 4 > iend
-                                || read32(&buf, src) != read32(&buf, ip0)
-                            {
+                            let outside = if ed_prefix.is_some() {
+                                !overlap_ok(src)
+                            } else {
+                                src < prefix_start
+                            };
+                            if outside || ip0 + 4 > iend || read32(&buf, src) != read32(&buf, ip0) {
                                 break;
                             }
                             let len = 4 + count_forward(&buf, 0, src + 4, ip0 + 4, iend);

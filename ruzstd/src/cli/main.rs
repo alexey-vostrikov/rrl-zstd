@@ -1158,7 +1158,33 @@ impl Drop for OutputFile {
     }
 }
 
-/// `UTIL_stat(name, &statbuf)`: does this name resolve to a file right now.
+/// `S_ISREG` on the `st_mode` a `stat` call left in `buffer`.
+///
+/// Only the field's offset differs between the layouts this builds for: x86_64 puts `st_dev`,
+/// `st_ino` and `st_nlink` before it, so the mode is at byte 24, while the 32-bit and aarch64
+/// layouts reach it after the first two words, at byte 16. The reference asks the same question
+/// with `UTIL_isRegularFileStat`, which is `S_ISREG(st_mode)`.
+fn stat_mode(buffer: &[u64; 40]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    const OFFSET: usize = 24;
+    #[cfg(not(target_arch = "x86_64"))]
+    const OFFSET: usize = 16;
+    // SAFETY: the buffer is live and `OFFSET + 4` is inside it.
+    let bytes = unsafe { core::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), 320) };
+    let mode = u32::from_ne_bytes([
+        bytes[OFFSET],
+        bytes[OFFSET + 1],
+        bytes[OFFSET + 2],
+        bytes[OFFSET + 3],
+    ]);
+    mode & 0o170000 == 0o100000
+}
+
+/// `UTIL_stat(name, &statbuf)`: what the name resolves to right now, if anything.
+///
+/// `None` when the call fails (the usual reason is that nothing is there), `Some(true)` when the
+/// `stat` succeeded and the mode says regular file, `Some(false)` for every other kind that exists:
+/// a character device, a FIFO, a directory, a socket.
 ///
 /// `stat(2)` and not `statx`, because that is the call the reference makes (`util.c`). The symbol is
 /// resolved through the dynamic linker rather than linked as an ordinary call: this build's linker
@@ -1166,7 +1192,7 @@ impl Drop for OutputFile {
 /// `stat` — which is how `tests/cli-tests/common/parent-race.c` swaps a parent directory right after
 /// the destination is stat'ed — would never see the call. The reference binary reaches the symbol
 /// through the dynamic table, so a faithful port has to ask the same way.
-fn stat_name(path: &Path) -> bool {
+fn stat_name(path: &Path) -> Option<bool> {
     extern "C" {
         fn dlsym(
             handle: *mut core::ffi::c_void,
@@ -1185,7 +1211,7 @@ fn stat_name(path: &Path) -> bool {
     ) -> core::ffi::c_int;
 
     let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return false;
+        return None;
     };
     // `struct stat` is 144 bytes on x86_64; 320 covers every Linux layout this builds for.
     let mut buffer = [0u64; 40];
@@ -1202,7 +1228,10 @@ fn stat_name(path: &Path) -> bool {
         unsafe { std::mem::transmute::<*mut core::ffi::c_void, Option<StatFn>>(resolved) }
     {
         // SAFETY: `name` is NUL-terminated and the buffer holds a `struct stat`.
-        return entry(name.as_ptr(), buffer_ptr) == 0;
+        if entry(name.as_ptr(), buffer_ptr) != 0 {
+            return None;
+        }
+        return Some(stat_mode(&buffer));
     }
     let resolved = unsafe { dlsym(std::ptr::null_mut(), b"fstatat\0".as_ptr().cast()) };
     if let Some(entry) =
@@ -1211,7 +1240,10 @@ fn stat_name(path: &Path) -> bool {
         // `AT_FDCWD`: the name is resolved against the working directory, as `stat` resolves it.
         const AT_FDCWD: core::ffi::c_int = -100;
         // SAFETY: as above, with the four arguments `fstatat` takes.
-        return entry(AT_FDCWD, name.as_ptr(), buffer_ptr, 0) == 0;
+        if entry(AT_FDCWD, name.as_ptr(), buffer_ptr, 0) != 0 {
+            return None;
+        }
+        return Some(stat_mode(&buffer));
     }
 
     // Before glibc 2.33 neither name existed: the headers spelled the same question as `__xstat`,
@@ -1235,17 +1267,23 @@ fn stat_name(path: &Path) -> bool {
         unsafe { std::mem::transmute::<*mut core::ffi::c_void, Option<XStatFn>>(resolved) }
     {
         // SAFETY: the version, a NUL-terminated name and a `struct stat` buffer.
-        return entry(STAT_VER, name.as_ptr(), buffer_ptr) == 0;
+        if entry(STAT_VER, name.as_ptr(), buffer_ptr) != 0 {
+            return None;
+        }
+        return Some(stat_mode(&buffer));
     }
     let resolved = unsafe { dlsym(std::ptr::null_mut(), b"__fxstatat\0".as_ptr().cast()) };
     let Some(entry) =
         (unsafe { std::mem::transmute::<*mut core::ffi::c_void, Option<XStatAtFn>>(resolved) })
     else {
-        return false;
+        return None;
     };
     const AT_FDCWD_OLD: core::ffi::c_int = -100;
     // SAFETY: as above, with the `__fxstatat` argument list.
-    entry(STAT_VER, AT_FDCWD_OLD, name.as_ptr(), buffer_ptr, 0) == 0
+    if entry(STAT_VER, AT_FDCWD_OLD, name.as_ptr(), buffer_ptr, 0) != 0 {
+        return None;
+    }
+    Some(stat_mode(&buffer))
 }
 
 /// `FIO_openDstFile`'s refusal, in its own shape when the destination already exists.
@@ -1337,7 +1375,12 @@ fn create_output(
     // reference has it, rather than at the point the name is chosen. It comes before the duplicate
     // below, so a refused destination leaves no descriptor behind - the suite that runs 64 rejected
     // inputs under `ulimit -n 32` measures exactly that.
-    if stat_name(path) && !options.force {
+    //
+    // Only a regular file is a destination whose loss needs consent. `FIO_openDstFile` spells the
+    // test `dstExists && UTIL_isRegularFileStat(&dstStat)`: a character device, a FIFO or a
+    // directory falls through to the open, which is why `zstd -3 f -o /dev/null` and a FIFO both
+    // run in the reference, while an existing regular file is still refused here.
+    if stat_name(path) == Some(true) && !options.force {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("{} exists; use -f to overwrite", path.display()),

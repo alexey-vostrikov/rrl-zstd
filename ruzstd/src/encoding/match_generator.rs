@@ -1081,11 +1081,11 @@ impl RowFinder {
             // This row is filled with repeats of the same keys - about twenty tag hits per search
             // on the 65 520-byte ACL descriptor - and every one of them used to be counted in full.
             //
-            // `best_len + 1 <= max_len` holds because `best_len` is a match length, and a match
+            // `best_len < max_len` holds because `best_len` is a match length, and a match
             // that reached `max_len` breaks the loop below. Only the first candidates in a segment
             // shorter than four bytes fail it, and there no candidate can be accepted anyway.
             let probe = best_len - 3;
-            if best_len + 1 <= max_len {
+            if best_len < max_len {
                 let cursor_local = pos - self.base;
                 let candidate_local = candidate - self.base;
                 if read32(data, cursor_local + probe) != read32(data, candidate_local + probe) {

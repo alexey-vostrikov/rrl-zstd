@@ -1534,9 +1534,9 @@ impl FlatWindow<'_> {
 }
 
 /// The reference's dfast strategy, ported: `ZSTD_compressBlock_doubleFast_generic` from zstd
-/// 1.4.8, with its `extDict` variant folded into the single flat buffer the fast window already
-/// uses (one buffer means the prefix and the current block are contiguous, which is exactly what
-/// the `noDict` path of the original assumes).
+/// 1.4.8. The flat buffer holds both segments contiguously, so the noDict pair loop can search
+/// across a slide, but the reference's extDict loop is a different loop rather than a different
+/// bound and [`MatchGenerator::dfast_range_in`] runs it as its own branch.
 ///
 /// Two tables, and they are not interchangeable:
 ///
@@ -6524,7 +6524,9 @@ impl MatchGenerator {
     }
 
     /// The reference's dfast strategy for one block, ported from
-    /// `ZSTD_compressBlock_doubleFast_generic` (zstd 1.4.8) with its `extDict` variant folded in.
+    /// `ZSTD_compressBlock_doubleFast_generic` (zstd 1.4.8): the noDict pair loop, and, once the
+    /// streaming input buffer has slid, `ZSTD_compressBlock_doubleFast_extDict_generic` as its own
+    /// loop. The two are separate because they probe differently, not because of a window bound.
     ///
     /// The order of the search is the algorithm, so it is kept:
     ///

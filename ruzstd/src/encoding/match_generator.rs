@@ -7147,6 +7147,20 @@ impl MatchGenerator {
             {
                 let finder = self.row.as_mut().unwrap();
                 let block_start = finder.base + (self.row_buf.len() - data.len());
+                // `ZSTD_compressContinue_internal`: `if (!ZSTD_window_update(...))
+                // ms->nextToUpdate = ms->window.dictLimit;` - a non-contiguous chunk makes the whole
+                // previous input buffer the `extDict` and resets the insertion cursor to the new
+                // segment's first byte. The CLI's input buffer is `window + blockSize` bytes, so this
+                // fires at the same block boundaries [`Self::slides_at`] names for the flat-window
+                // strategies. Not resetting it let the cursor lag into the previous segment and the
+                // next fill insert positions the reference never sees.
+                if Self::slides_at(
+                    block_start,
+                    self.max_window_size,
+                    SLICE_SIZE.min(self.max_window_size),
+                ) {
+                    finder.next_to_insert = block_start;
+                }
                 let behind = block_start.saturating_sub(finder.next_to_insert);
                 if behind > INSERT_SKIP_THRESHOLD {
                     finder.next_to_insert =
@@ -7197,6 +7211,19 @@ impl MatchGenerator {
             // 1 005 114 and stopped at 18 bytes through 129 231.
             {
                 let block_start = tree.base + (self.bt_buf.len() - data.len());
+                // `ZSTD_compressContinue_internal`'s cursor reset - see the row finder above. At a
+                // segment start `dictLimit` is the block's own first byte, and with `--long=18` on
+                // 1 000 000 bytes that is source 786 432: the reference's hash3 fill starts there
+                // and cannot see source 786 428, while this port's lagging cursor inserted it and
+                // the HC3 answer at 786 535 became 107 bytes back instead of 1 131 - a different
+                // 3-byte candidate, a different ladder, and a frame one byte short.
+                if Self::slides_at(
+                    block_start,
+                    self.max_window_size,
+                    SLICE_SIZE.min(self.max_window_size),
+                ) {
+                    tree.next_to_update = block_start;
+                }
                 let behind = block_start.saturating_sub(tree.next_to_update);
                 if behind > INSERT_SKIP_THRESHOLD {
                     tree.next_to_update =

@@ -479,8 +479,8 @@ ZSTD-4.36.1 closed that gap with four mechanisms, all selected by the reference'
 The gate those fixes answer is inputs above each level's window, not one fixed size: 4 MiB and 8 MiB
 across levels 3, 5, 9 and 15 on `datagen` seeds 1, 4242 and 7 are now byte-identical to the no-MT
 reference, as is 16 MiB at seed 7; levels 1, 7, 11, 13, 17 and 19 stay byte-identical at 8 MiB for
-all three seeds. `determinism/basic.sh` remains at zero differing lines, `cli-parity` at 54/55 (the
-one failure is `compression/adapt.sh` above) and `wd_regress` at 8/8.
+all three seeds. `determinism/basic.sh` remains at zero differing lines and `cli-parity` at 54/55 (the
+one failure is `compression/adapt.sh` above).
 
 `scripts/window-slide-parity.sh` is that gate in a script: levels 1 to 19 against the reference at
 4 MiB and 8 MiB on seeds 1, 7 and 4242 - 114 frames, each sized to cross its level's window. It is

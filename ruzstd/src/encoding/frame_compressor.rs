@@ -1225,6 +1225,43 @@ mod tests {
     /// Four sizes rather than `1..=MAX_WINDOW_BLOCKS`: each iteration allocates and compresses
     /// `blocks * 128 KiB`, so the full sweep is 136 blocks of work for four distinct header
     /// values. The set below still covers the endpoints of the guard.
+    /// `--long=N` is an explicit `windowLog` override followed by the same shrink-to-source pass as
+    /// any other row. The floor used to be one 128 KiB block, which made `hashLog` 18 instead of 15
+    /// on a 10 KiB source and switched the row finder and the block splitter on where the reference
+    /// leaves them off; level 19 then produced `f1240a66` where the reference's frame is
+    /// `6676c9b5` - the same bytes as its no-`--long` frame.
+    #[test]
+    fn the_long_window_is_the_one_the_reference_resolves() {
+        use crate::encoding::parameters::CompressionParameters;
+        use crate::encoding::CompressionLevel;
+        // (source size, level, `--long=N`, expected `windowLog`, expected `hashLog`)
+        let cases = [
+            (10_000u64, 1, 18u32, 14u32, Some(15u32)),
+            (10_000, 19, 18, 14, Some(15)),
+            (100_000, 1, 18, 17, Some(13)),
+            (100_000, 19, 18, 17, Some(17)),
+            (1_000_000, 1, 18, 18, Some(14)),
+            (1_000_000, 1, 21, 20, Some(14)),
+            // A source under `ZSTD_WINDOWLOG_ABSOLUTEMIN` still gets a 10-bit window, which the
+            // matcher serves from one block. The old floor of 17 reported 17 here.
+            (512, 1, 18, 10, Some(11)),
+        ];
+        for (size, level, long, window_log, hash_log) in cases {
+            let mut compressor: FrameCompressor<&[u8], Vec<u8>, _> =
+                FrameCompressor::with_source_size(CompressionLevel::numeric(level), size);
+            compressor.set_long_distance_matching(long);
+            let parameters: &CompressionParameters = compressor.parameters();
+            assert_eq!(
+                window_log, parameters.window_log,
+                "level {level}, {size} bytes, --long={long}: windowLog"
+            );
+            assert_eq!(
+                hash_log, parameters.hash_log,
+                "level {level}, {size} bytes, --long={long}: hashLog"
+            );
+        }
+    }
+
     #[test]
     fn window_blocks_change_the_declared_window() {
         let block = super::super::match_generator::SLICE_SIZE;

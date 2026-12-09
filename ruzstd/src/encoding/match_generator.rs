@@ -905,6 +905,11 @@ impl RowFinder {
     }
 
     /// Write one absolute position into its row.
+    ///
+    /// Inlined into the update loops: it has two callers and is the body of both loops, and the
+    /// reference's `ZSTD_row_update_internalImpl` keeps the table pointers and `mls` hoisted
+    /// across its iterations. As a call it reloaded every field and paid a frame per position.
+    #[inline(always)]
     fn insert(&mut self, data: &[u8], pos: usize) {
         let local = pos - self.base;
         if local + self.mls > data.len() {

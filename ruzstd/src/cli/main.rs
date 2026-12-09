@@ -1036,8 +1036,14 @@ impl OutputFile {
             artefact,
             owned_dir,
         };
+        // `addHandler` registers the destination only when the fstat of the descriptor just opened
+        // says regular. Registering a FIFO or a device would let Ctrl-C unlink the receiver itself,
+        // which the reference never does: `addHandler` gets `dstFileStat` and tests it with
+        // `UTIL_isRegularFileStat` (`fileio.c:412`).
         if let Some(name) = &this.artefact {
-            add_artefact(dir, name);
+            if Self::descriptor_is_regular(fd) {
+                add_artefact(dir, name);
+            }
         }
         Ok(this)
     }
@@ -2375,7 +2381,15 @@ fn decompress(
                 .or(pinned)
                 .and_then(|dir| dir.child(path))
                 .unwrap_or_else(|| path.to_path_buf());
-            let _ = std::fs::remove_file(&target);
+            // `FIO_removeFile` unlinks only a regular file: a FIFO or a device that received a
+            // partial frame is the receiver, not an artefact this run created, and the reference
+            // answers `Refusing to remove non-regular file` and leaves it alone.
+            if std::fs::metadata(&target)
+                .map(|meta| meta.file_type().is_file())
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_file(&target);
+            }
         }
     }
     outcome

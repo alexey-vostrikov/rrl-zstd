@@ -1722,3 +1722,37 @@ fn an_existing_fifo_is_written_not_refused() {
         "the frame written to the FIFO must decode to the input"
     );
 }
+
+/// `zstd -d -f junk -o out.fifo` (ZSTD-4.43): a failed decode must not take the receiver with it.
+/// `FIO_removeFile` unlinks only a regular file, and `addHandler` never registers a FIFO for the
+/// Ctrl-C path either, so the FIFO survives both.
+#[cfg(unix)]
+#[test]
+fn a_failed_decode_leaves_the_fifo_in_place() {
+    use std::os::unix::fs::FileTypeExt;
+
+    let scratch = Scratch::new("fifo-failure");
+    scratch.input("junk", 4096);
+    let fifo = scratch.path.join("sink.fifo");
+    let status = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo must run");
+    assert!(status.success(), "mkfifo must create the FIFO");
+
+    // `O_RDWR` keeps a reader and a writer on the FIFO from the start, so the child's open for
+    // writing cannot block, and the handle is not read here - the run is expected to fail.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .expect("the FIFO must open read-write");
+    let output = run(&scratch, &["-d", "-q", "-f", "junk", "-o", "sink.fifo"]);
+    drop(held);
+    assert_ne!(0, code(&output), "a non-frame must not decode");
+    let meta = fs::symlink_metadata(&fifo).expect("the FIFO must still exist");
+    assert!(
+        meta.file_type().is_fifo(),
+        "the failed run must not replace or remove the FIFO"
+    );
+}

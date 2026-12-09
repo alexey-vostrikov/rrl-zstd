@@ -1792,7 +1792,7 @@ fn a_failed_decode_leaves_the_fifo_in_place() {
 // The `--fast` axis (ZSTD-4.42): 1.6.0's floor is `ZSTD_minCLevel()` = -131072
 // ---------------------------------------------------------------------------------------------
 
-/// The reference's compression of `file` at `--fast=N`, or `None` when the oracle is absent.
+/// The reference's compression of `file` at `--fast=N`.
 fn reference_frame(reference: &Path, dir: &Path, file: &str, acceleration: i32) -> Vec<u8> {
     let output = Command::new(reference)
         .args([&format!("--fast={}", acceleration), "-q", "-c", file])

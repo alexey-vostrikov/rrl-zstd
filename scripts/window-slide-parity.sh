@@ -19,6 +19,10 @@ REF="${ZSTD_REF:-$HOME/.cache/rrl-zstd-ref/build-bullseye/programs/zstd}"
 SIZES="${SIZES:-4194304 8388608}"
 SEEDS="${SEEDS:-1 7 4242}"
 LEVELS="${LEVELS:-1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19}"
+# A `--long` window in log2. Empty means the level's own window, which is the SIZES above's job;
+# "17 18 19" exercises the forced windows, and 17 is the one that equals blockSize - the case
+# ZSTD-4.49 and ZSTD-4.50 are about. Space-separated, and several are tried in turn.
+WINDOWS="${WINDOWS:-}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -45,20 +49,31 @@ checked=0
 failed=0
 differs=""
 
-for size in $SIZES; do
-    for seed in $SEEDS; do
-        "$DATAGEN" -g"$size" -s"$seed" > "$WORK/input"
-        for level in $LEVELS; do
-            checked=$((checked + 1))
-            "$REF" -q -"$level" "$WORK/input" -o "$WORK/ref.zst" -f
-            "$OUR" -q -"$level" "$WORK/input" -o "$WORK/our.zst" -f
-            if ! cmp -s "$WORK/ref.zst" "$WORK/our.zst"; then
-                failed=$((failed + 1))
-                refsize=$(wc -c < "$WORK/ref.zst")
-                oursize=$(wc -c < "$WORK/our.zst")
-                echo "DIFFERS: ${size}B seed $seed level $level: reference $refsize, ours $oursize"
-                differs="$differs $level/$size/$seed"
-            fi
+# One pass per requested window; no window means the level's own, passed as an empty argument.
+for window in ${WINDOWS:-none}; do
+    if [ "$window" = "none" ]; then
+        long_arg=""
+        window_label="default"
+    else
+        long_arg="--long=$window"
+        window_label="$window"
+    fi
+    for size in $SIZES; do
+        for seed in $SEEDS; do
+            "$DATAGEN" -g"$size" -s"$seed" > "$WORK/input"
+            for level in $LEVELS; do
+                checked=$((checked + 1))
+                # The window flag is spelled out so an empty one is simply absent.
+                "$REF" -q -"$level" $long_arg "$WORK/input" -o "$WORK/ref.zst" -f
+                "$OUR" -q -"$level" $long_arg "$WORK/input" -o "$WORK/our.zst" -f
+                if ! cmp -s "$WORK/ref.zst" "$WORK/our.zst"; then
+                    failed=$((failed + 1))
+                    refsize=$(wc -c < "$WORK/ref.zst")
+                    oursize=$(wc -c < "$WORK/our.zst")
+                    echo "DIFFERS: ${size}B seed $seed level $level window $window_label: reference $refsize, ours $oursize"
+                    differs="$differs $level/$size/$seed/long=$window_label"
+                fi
+            done
         done
     done
 done
@@ -68,4 +83,4 @@ if [ "$failed" -ne 0 ]; then
     exit 1
 fi
 
-echo "window-slide-parity: $checked frames byte-identical (sizes $SIZES, seeds $SEEDS)"
+echo "window-slide-parity: $checked frames byte-identical (sizes $SIZES, seeds $SEEDS, windows ${WINDOWS:-default})"

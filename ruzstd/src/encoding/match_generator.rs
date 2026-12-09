@@ -2975,6 +2975,12 @@ impl Matcher for MatchGeneratorDriver {
         self.reset_with(&CompressionParameters::from_level(level));
     }
 
+    /// See [`Matcher::set_rep_offsets`]: the fast loop emits repeat codes, so its history has to
+    /// start each block where the decoder's ended.
+    fn set_rep_offsets(&mut self, rep: [u32; 3]) {
+        self.match_generator.set_rep_offsets(rep);
+    }
+
     fn reset_with_parameters(
         &mut self,
         parameters: &CompressionParameters,
@@ -3741,6 +3747,19 @@ pub(crate) struct MatchGenerator {
 }
 
 impl MatchGenerator {
+    /// Seed the matcher's repeat history from the sequence writer's.
+    ///
+    /// `ZSTD_buildSeqStore` copies `prevCBlock->rep` into `nextCBlock->rep` before every block and
+    /// hands that to the matcher. `prevCBlock` is the *decompression* history: a block stored raw
+    /// resets `dRep` to what it was before the block, and the next block's matcher starts from
+    /// there. Ours carried the matcher's own post-block history across a raw block instead, so a
+    /// repeat code in the next block could name an offset the decoder never had. Measured at
+    /// `--fast=4000` on 2 MB of a repeating pattern: block 0 was stored raw, block 1's matches
+    /// decoded as offset 1 (the last literal byte repeated) and the frame failed its checksum.
+    pub fn set_rep_offsets(&mut self, rep: [u32; 3]) {
+        self.rep = rep;
+    }
+
     /// max_size defines how many bytes will be used at most in the window used for matching
     fn new(max_size: usize) -> Self {
         Self {

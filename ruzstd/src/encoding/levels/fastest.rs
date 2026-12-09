@@ -64,6 +64,11 @@ pub fn compress_fastest<M: Matcher>(
             compress_block_split(state, last_block, output);
             return;
         }
+        // The decoder's repeat history advances with a compressed block and does not with a raw
+        // one (`ZSTD_compressSeqStore_singleBlock`: `*dRep = dRepOriginal` on the raw path). The
+        // next block's matcher is seeded from this history, so it has to be left exactly where the
+        // block's sequences left the decoder.
+        let rep_before = state.rep_offsets;
         compress_block(state, &mut compressed);
         let compressed_size = compressed.len();
         // If compression does not shrink the block, store it raw instead.
@@ -76,6 +81,7 @@ pub fn compress_fastest<M: Matcher>(
         let max_c_size = (block_size as usize)
             .saturating_sub(min_gain(block_size as usize, state.parameters.strategy));
         if compressed_size >= max_c_size || compressed_size > MAX_BLOCK_SIZE as usize {
+            state.rep_offsets = rep_before;
             let header = BlockHeader {
                 last_block,
                 block_type: crate::blocks::block::BlockType::Raw,
@@ -85,6 +91,8 @@ pub fn compress_fastest<M: Matcher>(
             header.serialize(output);
             output.extend_from_slice(state.matcher.get_last_space());
         } else {
+            state.rep_offsets =
+                crate::encoding::offset_history::rep_after(rep_before, &state.sequences);
             let header = BlockHeader {
                 last_block,
                 block_type: crate::blocks::block::BlockType::Compressed,

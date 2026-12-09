@@ -6181,7 +6181,15 @@ impl MatchGenerator {
                                 next_step += k_step_incr;
                             }
                             if ip3 >= ilimit {
-                                break;
+                                // `goto _cleanup` in the reference: the block compressor is
+                                // **done**, and the bytes after `anchor` are returned as the
+                                // segment's trailing literals. Breaking only the inner loop left
+                                // the output `_start` loop to restart at the same `ip0`, which
+                                // re-searched the positions the reference deliberately abandons at
+                                // `ilimit` with `step` reset to 2. Measured at level 1 with
+                                // `--long=18` on 100 KiB: a 10-byte match at 32 311 that the
+                                // reference never emits, found by the restart at 32 316.
+                                break 'start;
                             }
                             continue;
                         }
@@ -6201,7 +6209,16 @@ impl MatchGenerator {
                         // is stored at the absolute position - the reference writes
                         // `hashTable[hash(base + current0 + 2)] = current0 + 2`.
                         let cur_idx = current0 - dropped;
-                        if cur_idx + 2 + FAST_HASH_READ <= iend {
+                        // Bounded by the **buffer**, not by the segment: `current0 + 2` may sit
+                        // past `iend - 8` (the reference says so: "here because current+2 could
+                        // be > iend-8"), and it then hashes a few bytes of the block that follow
+                        // the segment. Those bytes are real source - the next long match's own
+                        // bytes - so the reference reads and stores the slot. Skipping the write
+                        // left an older entry in the table, and the next segment then took a match
+                        // the reference had already overwritten: measured at level 1 with
+                        // `--long=18` on 100 KiB, a 10-byte match at 32 311 against 13 446 that the
+                        // reference never emitted.
+                        if cur_idx + 2 + FAST_HASH_READ <= buf.len() {
                             let h = fast_hash(&buf, cur_idx + 2, mls, hlog);
                             table[h] = (dropped + cur_idx + 3) as u32;
                         }
@@ -6787,6 +6804,20 @@ impl MatchGenerator {
         }
     }
 
+    /// Whether the reference's streaming input buffer slides at this block boundary.
+    ///
+    /// The buffer is `window + blockSize` bytes (`ZSTD_estimateCStreamSize_usingCCtxParams`), and it
+    /// is refilled once its head has been consumed, which happens every `buffer / blockSize`
+    /// blocks. At such a boundary `ZSTD_window_update` reports the new block as non-contiguous and
+    /// the insertion cursor is reset to `dictLimit` - the block's own start. Only the LDM path can
+    /// observe this: without `--long` nothing reads the cursor the reset moves.
+    fn slides_at(block_start: usize, window: usize, block: usize) -> bool {
+        let offset =
+            block_start.saturating_sub(crate::encoding::match_generator::WINDOW_START_INDEX);
+        let period = window + block;
+        offset > 0 && period > 0 && offset.is_multiple_of(period)
+    }
+
     /// Hand a block to whichever flat-window strategy is running, which needs no window entry and
     /// no suffix store. Separate from [`Self::add_data`] so the slow path keeps its arguments.
     fn commit_flat_window(&mut self, data: &[u8]) {
@@ -6809,10 +6840,24 @@ impl MatchGenerator {
             // port's held 130 800.
             if self.ldm.is_some() {
                 let block_start = fast.dropped + fast.buf.len() - data.len();
-                let behind = block_start.saturating_sub(fast.next_to_update);
-                if behind > INSERT_SKIP_THRESHOLD {
-                    fast.next_to_update =
-                        block_start - BLOCK_CATCH_UP_CAP.min(behind - INSERT_SKIP_THRESHOLD);
+                if Self::slides_at(block_start, window, core::cmp::min(SLICE_SIZE, window)) {
+                    // `ZSTD_compressContinue_internal`: when the source is not contiguous with
+                    // the previous block, `ZSTD_window_update` returns 0 and the reference does
+                    // `ms->nextToUpdate = ms->window.dictLimit`. The CLI's input buffer is
+                    // `window + blockSize` (`lib/compress/zstd_compress.c:1864`), so with
+                    // `--long=18` it slides once every three 128 KiB blocks; `dictLimit` at that
+                    // point is the block's own start. The fill that the LDM path runs before the
+                    // block therefore has nothing to do, where the ordinary catch-up below would
+                    // have it rewrite sixty-four positions. Measured at level 1, `--long=18` on
+                    // 500 000 bytes: the reference's slot held 784 766 for a match this port took
+                    // at 787 600, and the frames were 2 bytes apart.
+                    fast.next_to_update = block_start;
+                } else {
+                    let behind = block_start.saturating_sub(fast.next_to_update);
+                    if behind > INSERT_SKIP_THRESHOLD {
+                        fast.next_to_update =
+                            block_start - BLOCK_CATCH_UP_CAP.min(behind - INSERT_SKIP_THRESHOLD);
+                    }
                 }
             }
         }
@@ -6831,10 +6876,16 @@ impl MatchGenerator {
             // performs on the 512 KiB fixture match this port's element for element.
             if self.ldm.is_some() {
                 let block_start = dfast.dropped + dfast.buf.len() - data.len();
-                let behind = block_start.saturating_sub(dfast.next_to_update);
-                if behind > INSERT_SKIP_THRESHOLD {
-                    dfast.next_to_update =
-                        block_start - BLOCK_CATCH_UP_CAP.min(behind - INSERT_SKIP_THRESHOLD);
+                if Self::slides_at(block_start, window, core::cmp::min(SLICE_SIZE, window)) {
+                    // The same `ms->nextToUpdate = ms->window.dictLimit` reset as the `fast`
+                    // branch above, for the same non-contiguous block.
+                    dfast.next_to_update = block_start;
+                } else {
+                    let behind = block_start.saturating_sub(dfast.next_to_update);
+                    if behind > INSERT_SKIP_THRESHOLD {
+                        dfast.next_to_update =
+                            block_start - BLOCK_CATCH_UP_CAP.min(behind - INSERT_SKIP_THRESHOLD);
+                    }
                 }
             }
         }

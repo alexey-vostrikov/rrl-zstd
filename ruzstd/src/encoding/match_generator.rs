@@ -3484,6 +3484,7 @@ impl HashChain {
     }
 
     /// `ZSTD_hashPtr` (`zstd_compress_internal.h:932`), for the three widths a row can ask for.
+    #[inline(always)]
     ///
     /// `mls` is `MAX(4, MIN(6, minMatch))` here, so only 4, 5 and 6 occur. The reference's
     /// `ZSTD_hashPtr` has no `case 3`: a row asking for three bytes is hashed with four.
@@ -3500,25 +3501,34 @@ impl HashChain {
         //
         // Reading eight bytes for the four-byte case is safe for the same reason: `word(4) as u32`
         // kept the low four anyway, and the short tail still takes what it took.
-        let word = |_n: usize| -> u64 {
-            match data.get(idx..).and_then(|tail| tail.first_chunk::<8>()) {
-                Some(chunk) => u64::from_le_bytes(*chunk),
-                None => {
-                    let mut buf = [0u8; 8];
-                    let take = 8.min(data.len().saturating_sub(idx));
-                    buf[..take].copy_from_slice(&data[idx..idx + take]);
-                    u64::from_le_bytes(buf)
-                }
-            }
+        let word = match data.get(idx..).and_then(|tail| tail.first_chunk::<8>()) {
+            Some(chunk) => u64::from_le_bytes(*chunk),
+            // Out of line and cold: every position the catch-up inserts has eight bytes ahead of
+            // it (the caller stops the scan at `block_end - 8`), so this arm is only reachable
+            // from a dictionary or a segment whose tail the mirror does not extend. Left inline,
+            // its `saturating_sub`/`min`/`copy_from_slice` arithmetic stayed in the instruction
+            // stream of the catch-up loop on every iteration - eight instructions per inserted
+            // byte for code that never runs.
+            None => Self::hash_tail_word(data, idx),
         };
         match mls {
             4 => {
-                let u = word(4) as u32;
+                let u = word as u32;
                 (u.wrapping_mul(PRIME4) >> (32 - hash_log)) as usize
             }
-            5 => (((word(5) << 24).wrapping_mul(PRIME5)) >> (64 - hash_log)) as usize,
-            _ => (((word(6) << 16).wrapping_mul(PRIME6)) >> (64 - hash_log)) as usize,
+            5 => (((word << 24).wrapping_mul(PRIME5)) >> (64 - hash_log)) as usize,
+            _ => (((word << 16).wrapping_mul(PRIME6)) >> (64 - hash_log)) as usize,
         }
+    }
+
+    /// The eight-byte word at `idx` when the slice has fewer than eight bytes left there.
+    #[cold]
+    #[inline(never)]
+    fn hash_tail_word(data: &[u8], idx: usize) -> u64 {
+        let mut buf = [0u8; 8];
+        let take = 8.min(data.len().saturating_sub(idx));
+        buf[..take].copy_from_slice(&data[idx..idx + take]);
+        u64::from_le_bytes(buf)
     }
 
     /// `ZSTD_insertAndFindFirstIndex_internal` (`zstd_lazy.c:630`): catch up the table to `target`
@@ -3526,6 +3536,7 @@ impl HashChain {
     ///
     /// `lazy_skipping` is the reference's own escape: once the loop has skipped more than
     /// `kLazySkippingStep` bytes without a match, only the searched positions are inserted.
+    #[inline(always)]
     fn insert_and_find_first(
         &mut self,
         data: &[u8],
@@ -3534,11 +3545,16 @@ impl HashChain {
         mls: usize,
         lazy_skipping: bool,
     ) -> Option<usize> {
-        let mask = (1u32 << self.chain_log) - 1;
+        // Both masks come from the slices' own lengths, so the compiler can see that every index
+        // below is in range and drop the bounds checks. They are the same masks the logs describe:
+        // the tables are allocated with exactly `1 << log` entries. Masking a hash that is already
+        // narrower than the table is a no-op.
+        let chain_mask = self.chain.len() - 1;
+        let hash_mask = self.hash.len() - 1;
         let mut idx = self.next_to_update as usize;
         while idx < target {
-            let h = Self::hash_ptr(data, idx - base, self.hash_log, mls);
-            self.chain[idx & mask as usize] = self.hash[h];
+            let h = Self::hash_ptr(data, idx - base, self.hash_log, mls) & hash_mask;
+            self.chain[idx & chain_mask] = self.hash[h];
             self.hash[h] = idx as u32;
             idx += 1;
             if lazy_skipping {
@@ -3546,7 +3562,7 @@ impl HashChain {
             }
         }
         self.next_to_update = target as u32;
-        let h = Self::hash_ptr(data, target - base, self.hash_log, mls);
+        let h = Self::hash_ptr(data, target - base, self.hash_log, mls) & hash_mask;
         match self.hash[h] {
             0 => None,
             encoded => Some(encoded as usize),
@@ -3572,7 +3588,9 @@ impl HashChain {
         dictionary_loaded: bool,
         lazy_skipping: bool,
     ) -> Option<(usize, usize)> {
-        let chain_size = 1u32 << self.chain_log;
+        // From the table, not the log: the same number, and the compiler can then prove the
+        // chain index below is in range.
+        let chain_size = self.chain.len() as u32;
         let chain_mask = chain_size - 1;
         let max_distance = 1usize << window_log;
         // `ZSTD_HcFindBestMatch`: `lowLimit = isDictionary ? lowestValid : withinMaxDistance`.
@@ -4764,6 +4782,7 @@ impl MatchGenerator {
     /// the loop abandon a five-byte tree match to take a four-byte match through the *third*
     /// repeat offset two bytes later, which the reference never considers: the two streams diverge
     /// there and 1 613 sequence lines apart thereafter.
+    #[inline(always)]
     fn first_repeat_candidate_at(&self, pos: usize, literals_len: usize) -> Option<(usize, usize)> {
         let offset = crate::encoding::offset_history::repeat_offsets(self.rep, literals_len as u32)
             [0] as usize;
@@ -5278,6 +5297,7 @@ impl MatchGenerator {
     /// `iend = src + srcSize`. Ours walks to the end of the entry, so when
     /// `ZSTD_ldm_blockCompress` compresses the literals between two long matches as a segment of
     /// their own, the end has to be told separately.
+    #[inline(always)]
     fn block_end(&self) -> usize {
         match self.segment_end {
             Some(end) => end,

@@ -1008,6 +1008,47 @@ impl RowFinder {
         };
 
         let cursor = self.tags[row] as usize & self.row_mask;
+        // The reference compares sixteen tags per instruction (`ZSTD_row_getMatchMask`); this
+        // compared one byte per slot. On the 65 520-byte ACL descriptor the rows are filled with
+        // repeats of the same keys - about twenty tag hits per 32-slot search - so the per-slot
+        // arithmetic, the `slot == 0` test and the bounds check ran 32 times to find those hits.
+        // Eight tags are compared per word: XOR against a word of the tag, then the exact
+        // zero-byte mask, which gives one bit per slot. Only the set bits are visited.
+        let entries = self.row_mask + 1;
+        let tag_word = u64::from(tag) * 0x0101_0101_0101_0101;
+        let mut matches = 0u64;
+        let mut word = 0usize;
+        while word < entries / 8 {
+            let x = read64(&self.tags, row + word * 8) ^ tag_word;
+            // `(x & 0x7f..) + 0x7f..` carries into each zero byte's high bit; OR-ing `x` keeps the
+            // high bit of every non-zero byte, so the complement marks exactly the zero bytes.
+            let t = (x & 0x7F7F_7F7F_7F7F_7F7F).wrapping_add(0x7F7F_7F7F_7F7F_7F7F) | x;
+            let zero = !t & 0x8080_8080_8080_8080;
+            // Gather the eight high bits into one bit per byte, low byte first: the portable
+            // form of `ZSTD_row_getSSEMask`'s `_mm_movemask_epi8`.
+            let high = zero & 0x8080_8080_8080_8080;
+            matches |= (high.wrapping_mul(0x0002_0408_1020_4081) >> 56) << (word * 8);
+            word += 1;
+        }
+        // Slot 0 holds the row's write cursor, not a tag; `next_index` never writes a position
+        // there. `ZSTD_row_getMatchMask` includes it and the reference drops the match whose
+        // `matchPos` lands on it.
+        matches &= !1u64;
+        // Newest first: the entry at `cursor` is the freshest and older ones follow at
+        // `cursor+1`, `cursor+2`, wrapping, so the scan is a rotation of the mask by `cursor`.
+        // The rotation has to stay inside `entries` bits - `u64::rotate_right` would move a low
+        // bit past a 16- or 32-slot row into a slot that does not exist.
+        let row_bits = if entries == 64 {
+            u64::MAX
+        } else {
+            (1u64 << entries) - 1
+        };
+        let matches = if cursor == 0 {
+            matches
+        } else {
+            (matches >> cursor) | (matches << (entries - cursor))
+        } & row_bits;
+
         let mut best: Option<(usize, usize)> = None;
         // `ml` in `ZSTD_RowFindBestMatch`: the longest match found so far, starting at `4 - 1`.
         // It prunes candidates with the reference's four-byte pre-check even before the first
@@ -1017,22 +1058,12 @@ impl RowFinder {
         // which is the reference's `if (ip+currentMl == iLimit) break`.
         let max_len = end.saturating_sub(pos);
         let mut budget = nb_attempts;
-        let mut step = 0usize;
-        while step <= self.row_mask && budget > 0 {
-            // Newest first, and the direction matters because `budget` is finite: `next_index`
-            // writes the slot *below* the cursor, so the entry at `cursor` is the freshest and
-            // older ones follow at `cursor+1`, `cursor+2`, wrapping. Walking the other way spends
-            // the whole budget on the oldest entries in the row - on the 400 KB log that turned a
-            // 23-byte match at offset 160 into a 27-byte one at 1 757 at level 6, because the far
-            // candidate was among the eight we looked at and none of the eight the reference did.
-            let slot = cursor.wrapping_add(step) & self.row_mask;
-            step += 1;
-            if slot == 0 {
-                continue;
-            }
-            if self.tags[row + slot] != tag {
-                continue;
-            }
+        let mut rest = matches;
+        while rest != 0 && budget > 0 {
+            // Bit `b` of the rotated mask is the slot at `cursor + b`, wrapping.
+            let bit = rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            let slot = cursor.wrapping_add(bit) & self.row_mask;
             let candidate = self.slots[row + slot] as usize;
             if candidate < low {
                 break;

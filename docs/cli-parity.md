@@ -293,6 +293,36 @@ rather than refused. The three short-input cases are three different sentences, 
 Two deliberate differences remain, both named in the code: xz/lzma is recognised but has no decoder
 here, and gzip/lz4 need their features enabled at build time.
 
+## Non-regular destinations: `/dev/null` and a FIFO
+
+The destination's kind decides two things in `FIO_openDstFile`, not just the flags it is opened
+with. An existing name is refused as `already exists` only when
+`dstExists && UTIL_isRegularFileStat(&dstStat)` holds (`fileio.c:935`); a character device, a FIFO
+or a directory falls through to the open, where the "special" branch (`fileio.c:982`) opens it as it
+is instead of unlinking and recreating it. Measured against `/tmp/ref-nomt/zstd` with
+`datagen -g100000`:
+
+| invocation | before | after |
+|---|---|---|
+| `-q -3 f -o /dev/null` | rc 1, `zstd: /dev/null already exists; not overwritten  ` | rc 0, empty stderr |
+| `-3 f -o /dev/null` | rc 1, the same sentence | rc 0 |
+| `-f -3 f -o /dev/null` | rc 0, plus two `cannot set the … of the output` lines | rc 0, empty stderr |
+| `-q -3 f -o <fifo>` | rc 1, `zstd: p2 already exists; not overwritten  `, 0 bytes written | rc 0, 31762 bytes, byte-identical to the reference's frame |
+
+The second half is the stat transfer. `UTIL_setFDStat` (`util.c:481`) begins with `fstat` and
+returns -1 unless that descriptor is a regular file; both of its call sites discard the result.
+`UTIL_utimeInDir` is *not* gated the same way - it is called for a device or a FIFO as well - but
+its result is discarded too. A non-regular destination is therefore silent by construction rather
+than by filtering a message: the mode and owner are not attempted, and a timestamp that `/dev/null`
+refuses with `EPERM` is never mentioned. The timestamp step is still attempted, which is why a
+FIFO's mtime is copied just as a regular file's is.
+
+A regular destination is unchanged. Without `-f` it still gets
+`zstd: <name> already exists; not overwritten  ` (two trailing spaces) and exit 1; under `-f` its
+mode and mtime are copied: a 640 source stamped `2020-01-02 03:04:05` comes out as `640` with
+mtime `1577934245` on both binaries. The FIFO frame is not merely decodable - it is byte for byte
+the frame the regular-file path writes, and both binaries' `-d` read it back to the input.
+
 ## Keys that are accepted with a narrower meaning than the reference's
 
 `--max` is the reference's extreme row (`zstdcli.c:1066`): `ultra = 1`, `ldmFlag = 1`, and

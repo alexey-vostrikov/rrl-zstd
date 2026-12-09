@@ -1255,9 +1255,14 @@ impl Default for OptNode {
 }
 
 /// Four bytes at `at` as a little-endian word.
+///
+/// One four-byte load, not four bounds-checked byte loads: the four-index form cost 44 458 Ir on
+/// `acl-foreign-domains-111.bin` at level 1, more than the whole hash function, because each index
+/// carries its own check. The slice form checks the range once and the compiler turns the
+/// `try_into` into a single unaligned read, the same shape `read64` already had.
 #[inline(always)]
 fn read32(buf: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
+    u32::from_le_bytes(<[u8; 4]>::try_from(&buf[at..at + 4]).expect("four bytes"))
 }
 
 /// Eight bytes at `at` as a little-endian word, the reference's `MEM_read64`.

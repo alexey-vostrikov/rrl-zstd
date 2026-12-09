@@ -3506,10 +3506,10 @@ impl HashChain {
     }
 
     /// `ZSTD_hashPtr` (`zstd_compress_internal.h:932`), for the three widths a row can ask for.
-    #[inline(always)]
     ///
     /// `mls` is `MAX(4, MIN(6, minMatch))` here, so only 4, 5 and 6 occur. The reference's
     /// `ZSTD_hashPtr` has no `case 3`: a row asking for three bytes is hashed with four.
+    #[inline(always)]
     fn hash_ptr(data: &[u8], idx: usize, hash_log: u32, mls: usize) -> usize {
         const PRIME4: u32 = 2_654_435_761;
         const PRIME5: u64 = 889_523_592_379;
@@ -3521,8 +3521,8 @@ impl HashChain {
         // single load; the buffer survives only for the last few bytes of a block, where four or
         // eight bytes are not there to read.
         //
-        // Reading eight bytes for the four-byte case is safe for the same reason: `word(4) as u32`
-        // kept the low four anyway, and the short tail still takes what it took.
+        // Reading eight bytes for the four-byte case is safe for the same reason: the hash uses
+        // only the low four.
         let word = match data.get(idx..).and_then(|tail| tail.first_chunk::<8>()) {
             Some(chunk) => u64::from_le_bytes(*chunk),
             // Out of line and cold: every position the catch-up inserts has eight bytes ahead of

@@ -1719,6 +1719,14 @@ struct BtTree {
     /// the descent reading `>= 2` and `>= 1` at the start of a frame. A tree fed synthetic data from
     /// position 0 sets this to 0.
     dict_limit: usize,
+    /// The reference's `window.dictLimit` at the current block: the first byte of the contiguous
+    /// segment the streaming input buffer opened. It matters when the tree sorts a node that sits
+    /// in the old segment (`curr < dictLimit`): the reference bounds that node's comparisons by
+    /// `dictBase + dictLimit` - its own segment's end - rather than by the current block's end
+    /// (`zstd_lazy.c:88-95`). The flat mirror makes the bytes on the other side of the boundary
+    /// readable, but the reference never reads them there, and the tree's links are a function of
+    /// where those comparisons stopped.
+    segment_start: usize,
     /// Absolute position of `bt_buf[0]`.
     ///
     /// Every stored position - in `hash`, in `nodes`, and `next_to_update` - is absolute, counted
@@ -1792,6 +1800,7 @@ impl BtTree {
             reach: window_bytes,
             next_to_update: WINDOW_START_INDEX,
             dict_limit: WINDOW_START_INDEX,
+            segment_start: WINDOW_START_INDEX,
             base: 0,
             hash3: Vec::new(),
             hash_log3: 0,
@@ -2192,6 +2201,15 @@ impl BtTree {
         // 2 498 319's child slot, which the reference leaves alone. The later search at 2 641 018
         // followed that link instead of the reference's chain on to 1 292 656, and took 18 bytes
         // through 129 231 where the reference takes 32 through 1 348 362.
+        // `ZSTD_insertDUBT1`: `iend = (curr >= dictLimit) ? inputEnd : dictBase + dictLimit`.
+        // A node in the old segment is sorted only against the old segment's bytes; reading on
+        // into the new one would compare data the reference never compares and link the node to a
+        // different suffix.
+        let end = if curr < self.segment_start {
+            self.segment_start
+        } else {
+            end
+        };
         self.descend(
             data,
             curr,
@@ -7238,6 +7256,9 @@ impl MatchGenerator {
                     SLICE_SIZE.min(self.max_window_size),
                 ) {
                     tree.next_to_update = block_start;
+                    // `ZSTD_window_update` sets `window.dictLimit` to the new segment's first
+                    // byte; `ZSTD_insertDUBT1` uses it as the old segment's end.
+                    tree.segment_start = block_start;
                 }
                 let behind = block_start.saturating_sub(tree.next_to_update);
                 if behind > INSERT_SKIP_THRESHOLD {

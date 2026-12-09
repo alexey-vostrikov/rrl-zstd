@@ -7596,10 +7596,22 @@ impl MatchGenerator {
         self.block_opens_frame = self.window.len() == 1 && !history;
         // `ZSTD_compressBlock_lazy_extDict_generic` starts at `prefixStart + 1`. That is the first
         // block of every contiguous segment the streaming buffer opens, which [`Self::slides_at`]
-        // names. The first block of the frame is the `noDict` case handled just above; requiring
-        // the block to stay inside the declared window keeps a window of one block from taking a
-        // skip the reference does not take there (with `window == block` the extDict is
-        // invalidated by `ZSTD_window_enforceMaxDist` and the noDict loop runs instead).
+        // names. The first block of the frame is the `noDict` case handled just above.
+        //
+        // A window of exactly one block is *not* an exception, even though it looks like one. At
+        // the segment start `ZSTD_window_update` sets `lowLimit` to the previous `dictLimit` and
+        // `dictLimit` to the new block's first byte. `ZSTD_window_enforceMaxDist` then compares
+        // `blockEndIdx > maxDistance`, and on the first block of such a segment the two are equal
+        // (`blockEndIdx == maxDistance`), so `lowLimit` is not raised and the extDict survives -
+        // one block of it. The reference therefore runs the extDict loop and skips `prefixStart`.
+        //
+        // Measured on `datagen -g500000`, levels 13..=15, `--long=17`: without this skip the port
+        // took a five-byte match at source 262 144 (offset 97 021) and jumped to 262 149, where
+        // the reference emitted three literals and the twenty-byte match at 262 147 (offset
+        // 77 345). L14 and L15 kept the reference's size but changed bytes; L13 lost two bytes.
+        // Requiring `window > block` here was the whole difference: the guard was added on the
+        // belief that `enforceMaxDist` invalidated the extDict whenever the window was one block,
+        // and that belief is wrong by the strict `>` in the comparison above.
         let block_start = self.flat_dropped + self.flat.len() - len;
         let block_bytes = SLICE_SIZE.min(self.max_window_size);
         let segment_opens = Self::slides_at(block_start, self.max_window_size, block_bytes);
@@ -7628,9 +7640,7 @@ impl MatchGenerator {
                 self.window_dict_limit = self.window_low_limit;
             }
         }
-        self.block_opens_segment = self.max_window_size > block_bytes
-            && segment_opens
-            && self.window_low_limit < self.window_dict_limit;
+        self.block_opens_segment = segment_opens && self.window_low_limit < self.window_dict_limit;
     }
 
     /// Reserve space for a new window entry
@@ -10138,6 +10148,138 @@ mod bt_tree {
         assert!(
             driver.match_generator.bt.is_none(),
             "выше 16 КиБ уровень 9 - lazy2"
+        );
+    }
+}
+
+#[cfg(test)]
+mod window_equals_block {
+    use super::*;
+
+    /// One emitted match, in source coordinates.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Emitted {
+        /// Absolute source position where the literals start.
+        start: usize,
+        /// Absolute source position where the match starts.
+        match_start: usize,
+        literals: usize,
+        offset: usize,
+        length: usize,
+    }
+
+    /// Level 14 with `--long=17`: a 131 072-byte window, i.e. one block, so the streaming
+    /// segment boundary falls on every second block.
+    fn l14_window_one_block(data: &[u8]) -> alloc::vec::Vec<Emitted> {
+        let mut parameters =
+            CompressionParameters::for_size(CompressionLevel::numeric(14), Some(data.len() as u64))
+                .with_window_log(17);
+        parameters.window_blocks = 1;
+        parameters.window_log = 17;
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+        driver.reset_with(&parameters);
+
+        let mut out = alloc::vec::Vec::new();
+        let mut block_start = 0usize;
+        for chunk in data.chunks(SLICE_SIZE) {
+            let mut space = driver.get_next_space_sized(chunk.len());
+            space.clear();
+            space.extend_from_slice(chunk);
+            driver.commit_space(space);
+
+            let mut cursor = block_start;
+            driver.start_matching(|sequence| match sequence {
+                Sequence::Literals { literals } => cursor += literals.len(),
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    ..
+                } => {
+                    let start = cursor;
+                    cursor += literals.len();
+                    out.push(Emitted {
+                        start,
+                        match_start: cursor,
+                        literals: literals.len(),
+                        offset,
+                        length: match_len,
+                    });
+                    cursor += match_len;
+                }
+            });
+            assert_eq!(
+                block_start + chunk.len(),
+                cursor,
+                "the block was fully covered"
+            );
+            block_start += chunk.len();
+        }
+        out
+    }
+
+    /// The first sequence of a one-block-window segment starts one byte in.
+    ///
+    /// This is `ZSTD_compressBlock_lazy_extDict_generic`'s `ip += (ip == prefixStart)`. The
+    /// tempting guard "only do it when the window is wider than a block, otherwise
+    /// `ZSTD_window_enforceMaxDist` has already invalidated the extDict" is false: at the segment
+    /// start `blockEndIdx == maxDistance`, the comparison is strict `>`, and the previous block
+    /// survives as the extDict. On `datagen -g500000`, level 14, `--long=17` the missing skip
+    /// turned the reference's `3 literals, offset 77 345, len 20` at source 262 144 into a
+    /// five-byte match at 262 144 (offset 97 021) followed by an eighteen-byte one at 262 149.
+    ///
+    /// The source here is synthetic but the shape is the same: at the third block's first byte a
+    /// five-byte key matches a nearby position and nothing more, while three bytes in a 32-byte
+    /// pattern matches the previous block. Skipping the first byte makes the parser see the long
+    /// pattern; not skipping it takes the short match and jumps over the pattern.
+    #[test]
+    fn the_first_byte_of_a_one_block_segment_is_a_literal() {
+        const B: usize = SLICE_SIZE;
+        let mut data = alloc::vec![0u8; 4 * B];
+        let mut state = 0x1234_5678u32;
+        for byte in data.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
+
+        // The 32-byte pattern the third block's fourth byte starts with, in the second block.
+        let pattern: alloc::vec::Vec<u8> = (0..32u8)
+            .map(|i| i.wrapping_mul(37).wrapping_add(11))
+            .collect();
+        let pattern_at = 200_000;
+        data[pattern_at..pattern_at + pattern.len()].copy_from_slice(&pattern);
+
+        // A five-byte key, and only five bytes: its fifth byte differs from the pattern's third,
+        // which is where the two alignments meet at the third block's start.
+        let tail_at = 250_000;
+        let tempting = [0x11u8, 0x22, 0x33];
+        data[tail_at..tail_at + 3].copy_from_slice(&tempting);
+        data[tail_at + 3] = pattern[0];
+        data[tail_at + 4] = pattern[1];
+        data[tail_at + 5] = pattern[2] ^ 0xff;
+
+        let boundary = 2 * B;
+        data[boundary..boundary + 3].copy_from_slice(&tempting);
+        data[boundary + 3..boundary + 3 + pattern.len()].copy_from_slice(&pattern);
+
+        let sequences = l14_window_one_block(&data);
+        let first = sequences
+            .iter()
+            .find(|sequence| sequence.match_start >= boundary)
+            .expect("the third block is not all literals");
+
+        assert_eq!(
+            Emitted {
+                start: boundary,
+                match_start: boundary + 3,
+                literals: 3,
+                offset: boundary + 3 - pattern_at,
+                length: pattern.len(),
+            },
+            *first,
+            "the segment must start with the reference's three literals and the long pattern at +3"
         );
     }
 }

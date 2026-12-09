@@ -2967,7 +2967,13 @@ impl MatchGeneratorDriver {
         self.match_generator.hc =
             if parameters.strategy.supports_row_finder() && !parameters.row_finder {
                 match (parameters.hash_log, parameters.chain_log) {
-                    (Some(hash_log), Some(chain_log)) => Some(HashChain::new(hash_log, chain_log)),
+                    (Some(hash_log), Some(chain_log)) => Some(HashChain::new(
+                        hash_log,
+                        chain_log,
+                        min_match.min(6),
+                        parameters.search_log.unwrap_or(0),
+                        parameters.window_log,
+                    )),
                     _ => None,
                 }
             } else {
@@ -3423,6 +3429,13 @@ pub(crate) struct HashChain {
     chain: alloc::vec::Vec<u32>,
     hash_log: u32,
     chain_log: u32,
+    /// `MAX(4, MIN(6, minMatch))`, the key width of every hash this chain takes. Fixed for the
+    /// life of the frame, so the hot paths read it from the struct instead of re-deriving it.
+    mls: usize,
+    /// `1 << windowLog`: how far back a candidate may sit.
+    max_distance: usize,
+    /// `1 << searchLog`: how many chain entries a search walks, the bucket head included.
+    attempts: u32,
     next_to_update: u32,
     /// Absolute start of the frame's dictionary, or zero when the frame has none.
     dict_low: usize,
@@ -3432,12 +3445,21 @@ pub(crate) struct HashChain {
 }
 
 impl HashChain {
-    pub(crate) fn new(hash_log: u32, chain_log: u32) -> Self {
+    pub(crate) fn new(
+        hash_log: u32,
+        chain_log: u32,
+        mls: usize,
+        search_log: u32,
+        window_log: u32,
+    ) -> Self {
         Self {
             hash: alloc::vec![0; 1usize << hash_log],
             chain: alloc::vec![0; 1usize << chain_log],
             hash_log,
             chain_log,
+            mls,
+            max_distance: 1usize << window_log,
+            attempts: 1u32 << search_log,
             next_to_update: WINDOW_START_INDEX as u32,
             dict_low: 0,
             dict_end: 0,
@@ -3542,7 +3564,6 @@ impl HashChain {
         data: &[u8],
         base: usize,
         target: usize,
-        mls: usize,
         lazy_skipping: bool,
     ) -> Option<usize> {
         // Both masks come from the slices' own lengths, so the compiler can see that every index
@@ -3553,7 +3574,7 @@ impl HashChain {
         let hash_mask = self.hash.len() - 1;
         let mut idx = self.next_to_update as usize;
         while idx < target {
-            let h = Self::hash_ptr(data, idx - base, self.hash_log, mls) & hash_mask;
+            let h = Self::hash_ptr(data, idx - base, self.hash_log, self.mls) & hash_mask;
             self.chain[idx & chain_mask] = self.hash[h];
             self.hash[h] = idx as u32;
             idx += 1;
@@ -3562,7 +3583,7 @@ impl HashChain {
             }
         }
         self.next_to_update = target as u32;
-        let h = Self::hash_ptr(data, target - base, self.hash_log, mls) & hash_mask;
+        let h = Self::hash_ptr(data, target - base, self.hash_log, self.mls) & hash_mask;
         match self.hash[h] {
             0 => None,
             encoded => Some(encoded as usize),
@@ -3581,9 +3602,6 @@ impl HashChain {
         data: &[u8],
         base: usize,
         curr: usize,
-        mls: usize,
-        search_log: u32,
-        window_log: u32,
         lowest_valid: usize,
         dictionary_loaded: bool,
         lazy_skipping: bool,
@@ -3592,7 +3610,7 @@ impl HashChain {
         // chain index below is in range.
         let chain_size = self.chain.len() as u32;
         let chain_mask = chain_size - 1;
-        let max_distance = 1usize << window_log;
+        let max_distance = self.max_distance;
         // `ZSTD_HcFindBestMatch`: `lowLimit = isDictionary ? lowestValid : withinMaxDistance`.
         // While a dictionary is loaded the whole of it stays reachable, however far back it sits.
         let within = if dictionary_loaded {
@@ -3605,13 +3623,13 @@ impl HashChain {
         let low_limit = within;
         // `U32 const minChain = curr > chainSize ? curr - chainSize : 0;`
         let min_chain = (curr as u32).saturating_sub(chain_size);
-        let mut attempts = 1u32 << search_log;
+        let mut attempts = self.attempts;
         // `size_t ml = 4 - 1;` - a candidate has to beat three bytes to become the incumbent.
         let mut ml = 3usize;
         let mut best: Option<(usize, usize)> = None;
         let iend = base + data.len();
         let ip = curr;
-        let mut match_index = self.insert_and_find_first(data, base, curr, mls, lazy_skipping)?;
+        let mut match_index = self.insert_and_find_first(data, base, curr, lazy_skipping)?;
         while match_index >= low_limit && attempts > 0 {
             let match_pos = match_index;
             let current_ml = if match_pos < curr {
@@ -3689,6 +3707,11 @@ pub(crate) struct MatchGenerator {
     /// mirror corresponds to source position `flat_dropped`.
     flat_dropped: usize,
     window_size: usize,
+    /// `window.last().data.len()`, kept here because the block loops ask for it once per
+    /// searched position and resolving the last `Vec` of a vector of structs is a multiply and
+    /// a bounds check each time. Only [`Self::reserve`] can remove entries, and it removes from
+    /// the front, so the last entry's length changes only when one is pushed.
+    last_entry_len: usize,
     #[cfg(debug_assertions)]
     concat_window: Vec<u8>,
     /// Index in the last slice that we already processed
@@ -3891,6 +3914,7 @@ impl MatchGenerator {
             flat: Vec::new(),
             flat_dropped: 0,
             window_size: 0,
+            last_entry_len: 0,
             #[cfg(debug_assertions)]
             concat_window: Vec::new(),
             suffix_idx: 0,
@@ -3934,6 +3958,7 @@ impl MatchGenerator {
 
     fn reset(&mut self, mut reuse_space: impl FnMut(Vec<u8>, SuffixStore)) {
         self.window_size = 0;
+        self.last_entry_len = 0;
         // The contiguous mirror is frame state: its positions are absolute frame positions, and
         // `window_low_limit`/`window_dict_limit` are computed from them. A reused compressor that
         // kept them would start the next frame with the previous frame's boundary offsets - the
@@ -4607,7 +4632,6 @@ impl MatchGenerator {
     /// The mirror rather than the block entry, because the reference compares inside one
     /// contiguous buffer and the chain's positions are frame-absolute.
     fn hc_candidate_at(&mut self, pos: usize) -> Option<(usize, usize)> {
-        let mls = self.min_match.min(6);
         let lazy_skipping = self.lazy_skipping;
         // `ms->window.lowLimit`, which the reference initialises to `ZSTD_WINDOW_START_INDEX` at
         // the start of a frame and only ever raises. The reserved prefix is not data, and the
@@ -4624,8 +4648,6 @@ impl MatchGenerator {
         } else {
             self.flat_dropped.max(WINDOW_START_INDEX)
         };
-        let search_log = self.search_log;
-        let window_log = self.window_log;
         // `pos` is block-relative and every table here is absolute, which is the same conversion
         // `count_match_back_at` does one way and `commit_flat_window` the other. Passing it
         // through unchanged was invisible while the window held one block - the two spaces
@@ -4635,15 +4657,12 @@ impl MatchGenerator {
         //
         // Measured with `--no-row-match-finder` at level 5, which is the only way to reach this
         // path above a 14-bit window: one block decodes, two do not.
-        let block_len = self.window.last().map_or(0, |entry| entry.data.len());
+        let block_len = self.last_entry_len;
         let cursor = self.flat_dropped + self.flat.len() - block_len + pos;
         self.hc.as_mut()?.find_best(
             &self.flat,
             self.flat_dropped,
             cursor,
-            mls,
-            search_log,
-            window_log,
             lowest_valid,
             dictionary_loaded,
             lazy_skipping,
@@ -5301,7 +5320,7 @@ impl MatchGenerator {
     fn block_end(&self) -> usize {
         match self.segment_end {
             Some(end) => end,
-            None => self.window.last().map_or(0, |entry| entry.data.len()),
+            None => self.last_entry_len,
         }
     }
 
@@ -7700,11 +7719,13 @@ impl MatchGenerator {
                 }
             }
         }
+        let entry_len = data.len();
         self.window.push(WindowEntry {
             data,
             suffixes,
             base_offset: 0,
         });
+        self.last_entry_len = entry_len;
         self.window_size += len;
         self.suffix_idx = 0;
         self.last_idx_in_sequence = 0;
@@ -7788,6 +7809,7 @@ impl MatchGenerator {
         assert!(self.max_window_size >= amount);
         while self.window_size + amount > self.max_window_size {
             let removed = self.window.remove(0);
+            self.last_entry_len = self.window.last().map_or(0, |entry| entry.data.len());
             self.window_size -= removed.data.len();
             #[cfg(debug_assertions)]
             self.concat_window.drain(0..removed.data.len());

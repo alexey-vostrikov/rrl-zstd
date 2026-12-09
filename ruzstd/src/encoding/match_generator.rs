@@ -5430,7 +5430,7 @@ impl MatchGenerator {
             let ll0 = opt[cur].litlen == 0;
             let base_price = opt[cur].price + price_model.lit_length_price(0, opt_level) as i32;
 
-            let count = tree.get_all_matches(
+            let _count = tree.get_all_matches(
                 data,
                 absolute_base + ip + cur,
                 nb_compares,
@@ -5449,7 +5449,15 @@ impl MatchGenerator {
                     min_match,
                 );
             }
-            if count == 0 {
+            // `if (!nbMatches) continue;` (`zstd_opt.c:1290`) tests the count *after*
+            // `ZSTD_optLdm_processMatchCandidate` has had its say: a long match the tree cannot see
+            // is a candidate on its own. Testing the tree's count instead skipped exactly the
+            // positions where the LDM is the only source of a match, so the parser ignored
+            // candidates the reference priced. Measured at level 19, `--long=18`, 10 KiB: the
+            // reference emitted 1 literal + a 20-byte match and then the LDM's 462-byte one at
+            // 4 439, while this port took a 232-byte tree match at 4 418 and never reached the
+            // candidate - 1 636 bytes against 1 640.
+            if matches.is_empty() {
                 cur += 1;
                 continue;
             }

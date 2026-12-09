@@ -1756,12 +1756,7 @@ fn derive_target_splits(
     }
     let budget = (target.saturating_mul(block_src_len) / total).max(1);
     let mut partition_start = 0usize;
-    for (index, &position) in src_offsets
-        .iter()
-        .enumerate()
-        .take(codes.len())
-        .skip(1)
-    {
+    for (index, &position) in src_offsets.iter().enumerate().take(codes.len()).skip(1) {
         if position - partition_start >= budget {
             splits.push(index as u32);
             partition_start = position;

@@ -199,13 +199,31 @@ pattern the two binaries are now byte-identical at 999, 1000, 2000, 10 000 and 1
 `datagen -P80` at the same values. The non-monotonic curve at `--fast=1024` (93 294 B) is the step
 aliasing against the input's period, and it is reproduced rather than flattened.
 
-That equality is a property of those inputs, not of the whole axis. On compressible
-*non-periodic* input the two still differ, and they did before this task as well - a build from
-`6f90a69` gives the same numbers as the current one, so the floor was never the cause. Measured on
-1.2 MB of the reference's own C sources (`--fast=N`, ours against `/tmp/ref-nomt/zstd`): 50 →
-837 547 against 837 950, 100 → 1 007 802 against 1 005 171, 200 → 1 130 278 against 1 126 317,
-500 → 1 206 197 against 1 204 550. So the axis reaches -131072 and the frames decode everywhere,
-but byte parity on real data is still open - ZSTD-4.45.
+That equality was a property of those inputs, not of the whole axis, and it is now closed. On
+1.2 MB of the reference's own C sources (`real.c`) the frames were 403 bytes smaller at `--fast=50`
+and 2 631 bytes larger at `--fast=100`; both binaries now produce the same bytes at every measured
+level, 50/100/200/300/500/999/1000/2000/10000/131072 (837 950, 1 005 171, 1 126 317, 1 174 781,
+1 204 550 and 1 218 935 B on both sides where those values repeat). The cause was not the search
+loop's arithmetic; it was three decisions around it:
+
+- `ZSTD_optimalBlockSize`'s `fromBorders` cut was treated as a prefix of the *next* 128 KiB block.
+  The reference compresses the remainder of the same input chunk immediately, so a 64 KiB remainder
+  is a 64 KiB block. Padding it back to 128 KiB from the following chunk moved every later
+  boundary: `--fast=100` produced 10 blocks against 12, the first difference at block 5 (97 507
+  against 52 408 B). The remainder is now returned as its own block.
+- Once the reference's streaming input buffer refills, `ZSTD_window_hasExtDict` is true and
+  `ZSTD_compressBlock_fast_extDict_generic` replaces the noDict loop for those blocks. Its hash
+  table discipline differs: it writes `hash1` once after each match when `ip1 < ip0`, where noDict
+  writes it in the branch that found the match. On `real.c` at `--fast=100` that missing write at
+  702 084 changed block 9 by one byte; at `--fast=50` it changed blocks 6-11 by 324 bytes. The
+  port now selects the same variant from the frame geometry (input buffer of
+  `windowSize + blockSize` bytes, refilled at that stride) and applies the variant's repeat bound,
+  prefix floor and overlap checks.
+- The block type was decided from `all_equal` alone. `ZSTD_compressBlock_internal` decides it
+  after compression (`cSize < rleMaxLength && ZSTD_isRLE`), so a 128 KiB run against earlier zeros
+  is a 109-byte compressed block at `--fast=100` and a four-byte RLE block at level 1. Short
+  all-equal blocks below seven bytes never reach the matcher and are raw. All three cases now
+  match, including the 1..6-byte tails after 128 KiB of random data that used to be RLE here.
 
 Opening the axis also exposed a latent matcher bug that the 999 clamp had hidden: an attempted
 block that was stored raw left the matcher's repeat history ahead of the decoder's, so the next

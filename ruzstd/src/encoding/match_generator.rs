@@ -1070,9 +1070,11 @@ impl RowFinder {
             }
             budget -= 1;
             counters::tree_node();
-            if candidate >= pos {
-                continue;
-            }
+            // `ZSTD_RowFindBestMatch` only asserts this (`assert(matchIndex < curr)`): every
+            // position in the table was inserted before the cursor reached it, and the search
+            // inserts the cursor itself after the loop. The test was a branch per candidate on a
+            // row that offers about twenty, so it stays as a debug assertion.
+            debug_assert!(candidate < pos);
             // The reference's cheap gate before its count: `MEM_read32(match + ml - 3) ==
             // MEM_read32(ip + ml - 3)`. A candidate that disagrees inside the last four bytes of
             // the best match cannot be longer than it, so the word-at-a-time count is skipped.

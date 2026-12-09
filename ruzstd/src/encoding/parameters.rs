@@ -1750,11 +1750,11 @@ mod tests {
 
     /// The number is either a level or an error; there is no third answer.
     ///
-    /// The axis is the reference's whole one now: -999 to 22. Level 0 is a real level there - row
-    /// 0, the base the negative levels are built on - and 10..=22 are the rows above `lazy2`.
+    /// The axis is the reference's whole one now: -131072 to 22. Level 0 is a real level there -
+    /// row 0, the base the negative levels are built on - and 10..=22 are the rows above `lazy2`.
     #[test]
     fn numeric_levels_outside_the_axis_are_refused() {
-        for level in [-1000i32, -999 - 1, 23, 24, 255] {
+        for level in [-131_073i32, 23, 24, 255] {
             assert_eq!(None, NumericLevel::new(level), "level {level} was accepted");
             assert_eq!(
                 Err(super::super::InvalidCompressionLevel(level)),
@@ -1762,6 +1762,10 @@ mod tests {
                 "level {level} must be reported, not rounded"
             );
         }
+        assert_eq!(
+            Some(-131_072),
+            NumericLevel::new(-131_072).map(NumericLevel::get)
+        );
         assert_eq!(Some(-999), NumericLevel::new(-999).map(NumericLevel::get));
         assert_eq!(Some(0), NumericLevel::new(0).map(NumericLevel::get));
         assert_eq!(Some(22), NumericLevel::new(22).map(NumericLevel::get));
@@ -1770,15 +1774,15 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "outside -999..=22")]
+    #[should_panic(expected = "outside -131072..=22")]
     fn numeric_level_above_the_axis_panics_instead_of_falling_back() {
         let _ = CompressionLevel::numeric(23);
     }
 
     #[test]
-    #[should_panic(expected = "outside -999..=22")]
+    #[should_panic(expected = "outside -131072..=22")]
     fn numeric_level_below_the_axis_panics_instead_of_falling_back() {
-        let _ = CompressionLevel::numeric(-1000);
+        let _ = CompressionLevel::numeric(-131_073);
     }
 
     /// Level 0 is the reference's row 0 unchanged, and a negative level is the same row with the
@@ -1803,6 +1807,15 @@ mod tests {
         assert_eq!(minus_one.strategy, minus_five.strategy);
         assert_eq!(minus_one.target_length, Some(1));
         assert_eq!(minus_five.target_length, Some(5));
+        // The axis's floor is `ZSTD_minCLevel()` = -131072, and its target length is the block
+        // size: the step saturates at `131072 + 1` rather than at the legacy format's 999.
+        let floor = CompressionParameters::for_size(
+            CompressionLevel::numeric(-131_072),
+            Some(8_600_000),
+        );
+        assert_eq!(floor.strategy, Strategy::Fast);
+        assert_eq!(floor.hash_log, minus_five.hash_log);
+        assert_eq!(floor.target_length, Some(131_072));
         // Row 0 keeps its own `targetLength` of 1, so `--fast=1` is the row unchanged.
         assert_eq!(minus_one.strategy, Strategy::Fast);
     }

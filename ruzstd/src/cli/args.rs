@@ -796,8 +796,9 @@ pub fn parse_named<I: IntoIterator<Item = std::ffi::OsString>>(
 /// `zstd` does not reject a level that is too high: it prints `Warning : compression level higher
 /// than max, reduced to 19` and carries on (`-99` works, `tests/playTests.sh` says so). It does
 /// reject a number that does not fit (`-5000000000`: `numeric value overflows 32-bit unsigned
-/// int`), and `--fast=200000` is accepted and clamped to 999. Reproducing the corrections keeps a
-/// script that asks for `-99` working; inventing refusals would not.
+/// int`), and `--fast=200000` is accepted and clamped to `(U32)-ZSTD_minCLevel()` = 131072
+/// (`zstdcli.c:1179-1183`). Reproducing the corrections keeps a script that asks for `-99`
+/// working; inventing refusals would not.
 impl Options {
     /// `passThrough = prefs->overwrite && !strcmp(dstFileName, stdoutmark)` when the flag was not
     /// given: the reference passes a non-frame through only when it would have written to standard
@@ -854,8 +855,11 @@ pub fn resolve(options: &mut Options) {
             ));
         }
         // The reference clamps the acceleration silently: `--fast=2000` prints nothing.
-        Level::Fast(acceleration) if acceleration > 999 => {
-            options.level = Level::Fast(999);
+        // `maxFast` is `(U32)-ZSTD_minCLevel()` (`zstdcli.c:1179`), and in 1.6.0 that is
+        // `ZSTD_TARGETLENGTH_MAX` = `ZSTD_BLOCKSIZE_MAX` = 131072 (`lib/zstd.h:1377`), not the
+        // legacy format's 999.
+        Level::Fast(acceleration) if acceleration > -ruzstd::encoding::NumericLevel::MIN => {
+            options.level = Level::Fast(-ruzstd::encoding::NumericLevel::MIN);
         }
         _ => {}
     }
@@ -865,10 +869,11 @@ pub fn resolve(options: &mut Options) {
     // adapts. Measured against the no-MT reference on 2 MB: `--adapt=min=1,max=5 -19` and `-5`
     // are byte-identical, and `-19` alone is not.
     //
-    // The reference's lower bound is `ZSTD_minCLevel()` = -131072, but this encoder's fast axis
-    // stops at -999 (`NumericLevel::MIN`), so a range below that is floored there. That floor does
-    // not reach the frame: what `--adapt` puts in the frame is the window (see the note in
-    // `compress_file`), and the frames agree - sixteen combinations at four sizes, byte for byte.
+    // The floor is `ZSTD_minCLevel()` = -131072, which is now the fast axis's floor too
+    // (`NumericLevel::MIN`), so a range below it is pulled to -131072 exactly as the reference's
+    // `if (adaptMax < cLevel) cLevel = adaptMax` does after `parseAdaptParameters` clamped both
+    // bounds. What `--adapt` puts in the frame is the window (see the note in `compress_file`);
+    // the level only decides the frame's contents.
     if let Some((min, max)) = options.adapt {
         let level = options.level.number();
         let floor = ruzstd::encoding::NumericLevel::MIN;
@@ -1668,8 +1673,22 @@ mod tests {
         // `-99` is reduced to 19 without `--ultra` and to 22 with it.
         assert_eq!(Level::Numeric(19), parsed(&["-99", "f"]).level);
         assert_eq!(Level::Numeric(22), parsed(&["-99", "--ultra", "f"]).level);
-        // `--fast=200000` is accepted and clamped to 999.
-        assert_eq!(Level::Fast(999), parsed(&["--fast=200000", "f"]).level);
+        // `--fast=200000` is accepted and clamped to `(U32)-ZSTD_minCLevel()` = 131072
+        // (`zstdcli.c:1179-1183`), not to the legacy format's 999.
+        assert_eq!(
+            Level::Fast(131_072),
+            parsed(&["--fast=200000", "f"]).level
+        );
+        assert_eq!(
+            Level::Fast(131_072),
+            parsed(&["--fast=131072", "f"]).level,
+            "the reference's floor is accepted unchanged"
+        );
+        assert_eq!(
+            Level::Fast(131_072),
+            parsed(&["--fast=131073", "f"]).level,
+            "one past the floor is clamped too"
+        );
         // A number that does not fit is an error with the reference's own sentence.
         let error = parse([std::ffi::OsString::from("-5000000000")]).unwrap_err();
         assert!(error.message().contains("overflows 32-bit"), "{}", error);
@@ -1780,10 +1799,11 @@ mod tests {
             "-5 is below the range, so it becomes 1"
         );
 
-        // The reference would run the ceiling-only range at -131072; this encoder stops at -999.
+        // The ceiling-only range runs at the reference's floor, -131072: the same number the
+        // fast axis now reaches.
         let mut floored = parsed(&["--adapt=max=-200000", "f"]);
         resolve(&mut floored);
-        assert_eq!(Level::Numeric(-999), floored.level);
+        assert_eq!(Level::Numeric(-131_072), floored.level);
     }
 
     /// The two failure shapes `parseAdaptParameters` has: a malformed or incoherent range is

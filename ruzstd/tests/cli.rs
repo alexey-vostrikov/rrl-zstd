@@ -1969,3 +1969,160 @@ fn fast_levels_above_999_match_the_reference_on_non_periodic_input() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// `--zstd=` and `--target-compressed-block-size` (ZSTD-4.46)
+// ---------------------------------------------------------------------------------------------
+
+/// `parseCompressionParameters` in the CLI's words: twelve keys, and the resolved row printed at
+/// `-vvvv` with the requested values pasted over it. The reference prints the raw request, not the
+/// post-adjust value, which is why `wlog=23` appears on a 100 000-byte source even though the
+/// frame uses 17.
+#[test]
+fn zstd_parameter_values_reach_the_frame_and_the_verbose_line() {
+    let scratch = Scratch::new("zstd-params");
+    scratch.input("data", 100_000);
+    let args = [
+        "-vvvv",
+        "--single-thread",
+        "-3",
+        "--zstd=wlog=23,clog=23,hlog=22,slog=6,mml=3,tlen=48,strat=6",
+        "-c",
+        "data",
+    ];
+    let ours = run(&scratch, &args);
+    assert_eq!(0, code(&ours), "{}", stderr(&ours));
+    let line = stderr(&ours)
+        .lines()
+        .find(|line| line.starts_with("--zstd="))
+        .expect("the parameter line")
+        .to_string();
+    assert_eq!(
+        "--zstd=wlog=23,clog=23,hlog=22,slog=6,mml=3,tlen=48,strat=6",
+        line
+    );
+
+    // The frame is the reference's, byte for byte, when the checkout has it.
+    if let Some(reference) = reference_binary() {
+        let theirs = Command::new(reference)
+            .args(args)
+            .current_dir(&scratch.path)
+            .output()
+            .expect("reference binary");
+        assert_eq!(0, code(&theirs), "{}", stderr(&theirs));
+        assert_eq!(theirs.stdout, ours.stdout, "the frame must match");
+        let their_line = stderr(&theirs)
+            .lines()
+            .find(|line| line.starts_with("--zstd="))
+            .expect("the reference's parameter line")
+            .to_string();
+        assert_eq!(their_line, line, "the parameter line must match");
+    }
+
+    // Our decoder reads it back.
+    let decoded = run_in(&scratch.path, &["-d", "-q", "-c"], Some(&ours.stdout));
+    assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+    assert_eq!(fs::read(scratch.file("data")).unwrap(), decoded.stdout);
+}
+
+/// A key the reference does not know is `badUsage` (exit 1, usage block); a value outside the
+/// library's bounds is `zstd: error 11 : Parameter is out of bound` and exit 11. The two are
+/// different interfaces and a script can tell them apart.
+#[test]
+fn zstd_parameter_errors_keep_the_reference_exit_codes() {
+    let scratch = Scratch::new("zstd-param-errors");
+    scratch.input("data", 4096);
+    for text in ["--zstd=foo", "--zstd=bogus=1", "--zstd=", "--zstd=wlog=18,"] {
+        let output = run(&scratch, &[text, "-c", "data"]);
+        assert_eq!(1, code(&output), "{text}: {}", stderr(&output));
+        assert!(
+            stderr(&output).starts_with(&format!("Incorrect parameter: {text} \n")),
+            "{text}: {}",
+            stderr(&output)
+        );
+    }
+    for text in ["--zstd=mml=1", "--zstd=strat=99", "--zstd=wlog=9"] {
+        let output = run(&scratch, &[text, "-c", "data"]);
+        assert_eq!(11, code(&output), "{text}: {}", stderr(&output));
+        assert_eq!(
+            "zstd: error 11 : Parameter is out of bound \n",
+            stderr(&output),
+            "{text}"
+        );
+    }
+    // An empty value is zero, which is "not set": the reference accepts it silently.
+    let output = run(&scratch, &["--zstd=wlog=", "-c", "data"]);
+    assert_eq!(0, code(&output), "{}", stderr(&output));
+    assert!(stderr(&output).is_empty());
+}
+
+/// `--target-compressed-block-size=1024` is clamped to the library's 1340-byte floor, splits one
+/// match pass into several blocks and stays decodable. The reference's own
+/// `compression/golden.sh` compresses with the flag and then tests every file, which is what this
+/// reproduces on one input.
+#[test]
+fn target_compressed_block_size_splits_and_decodes() {
+    let scratch = Scratch::new("target-block");
+    // Half zeros, half pseudo-random bytes: compressible enough that the row finds matches, and
+    // not so compressible that the whole 100 KB block fits under one 1340-byte target.
+    let mut state = 1_234_567_891u32;
+    let data: Vec<u8> = (0..100_000)
+        .map(|_| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            if (state >> 16) & 1 == 0 {
+                0
+            } else {
+                (state >> 8) as u8
+            }
+        })
+        .collect();
+    let input = scratch.file("data");
+    fs::write(&input, &data).expect("write input");
+    let original = data.clone();
+
+    let plain = run(&scratch, &["--single-thread", "-3", "-c", "data"]);
+    assert_eq!(0, code(&plain), "{}", stderr(&plain));
+    let targeted = run(
+        &scratch,
+        &[
+            "--single-thread",
+            "-3",
+            "--target-compressed-block-size=1024",
+            "-c",
+            "data",
+        ],
+    );
+    assert_eq!(0, code(&targeted), "{}", stderr(&targeted));
+    assert_ne!(
+        plain.stdout, targeted.stdout,
+        "the flag must change the block layout"
+    );
+
+    let decoded = run_in(&scratch.path, &["-d", "-q", "-c"], Some(&targeted.stdout));
+    assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+    assert_eq!(original, decoded.stdout);
+
+    // The reference decodes it too.
+    if let Some(reference) = reference_binary() {
+        let mut child = Command::new(reference)
+            .args(["-d", "-q", "-c"])
+            .current_dir(&scratch.path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("reference binary");
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&targeted.stdout)
+                .expect("write the frame");
+        }
+        let decoded = child.wait_with_output().expect("reference must finish");
+        assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+        assert_eq!(original, decoded.stdout);
+    }
+}

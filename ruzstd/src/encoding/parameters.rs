@@ -1365,6 +1365,92 @@ mod tests {
         assert_eq!(unchanged.chain_log, row.chain_log);
     }
 
+    /// `--zstd=` over a level's row, through the same three steps the reference takes: resolve the
+    /// row for the source, paste the non-zero requests over it, then adjust the result to the
+    /// source again.
+    ///
+    /// Every number here was measured against `/tmp/ref-nomt/zstd -vvvv` and the frames, not read
+    /// off the table by eye. The combined row is the one the task's table pins at 30 252 bytes on
+    /// 100 000 bytes of `datagen`:
+    /// `--zstd=wlog=23,clog=23,hlog=22,slog=6,mml=3,tlen=48,strat=6`.
+    #[test]
+    fn zstd_overrides_replace_the_row_then_adjust_to_the_source() {
+        let row = CompressionParameters::for_size(CompressionLevel::numeric(3), Some(100_000));
+        assert_eq!(row.window_log, 17);
+        assert_eq!(row.chain_log, Some(15));
+        assert_eq!(row.hash_log, Some(16));
+        assert_eq!(row.search_log, Some(2));
+        assert_eq!(row.min_match, 5);
+
+        let overrides = CompressionParameterOverrides {
+            window_log: Some(23),
+            chain_log: Some(23),
+            hash_log: Some(22),
+            search_log: Some(6),
+            min_match: Some(3),
+            target_length: Some(48),
+            strategy: Some(6),
+        };
+        let resolved = row.with_overrides(&overrides, Some(100_000));
+        // The window follows the 100 000-byte source down to 17 bits; `hashLog` is capped at 18,
+        // and `btlazy2`'s cycle makes the 23-bit chain fit the 17-bit window, leaving 18.
+        assert_eq!(resolved.window_log, 17);
+        assert_eq!(resolved.chain_log, Some(18));
+        assert_eq!(resolved.hash_log, Some(18));
+        assert_eq!(resolved.search_log, Some(6));
+        // `zstd_lazy.c` bounds the lazy family's `mls` to 4..=6, so a requested 3 is a 4.
+        assert_eq!(resolved.min_match, 4);
+        assert_eq!(resolved.target_length, Some(48));
+        assert_eq!(resolved.strategy, Strategy::BtLazy2);
+        assert_eq!(resolved.chain_depth, 63);
+        assert_eq!(resolved.window_blocks, 1);
+        assert!(!resolved.row_finder);
+        assert!(!resolved.block_splitter);
+
+        // `printActualCParams` prints the row with the raw requests over it, without the second
+        // adjust: 23/23/22 and the requested 3, exactly as `-vvvv` does.
+        assert_eq!(
+            row.display_line_with(&overrides),
+            "--zstd=wlog=23,clog=23,hlog=22,slog=6,mml=3,tlen=48,strat=6"
+        );
+    }
+
+    /// The optimal parsers bound `minMatch` to 3..=6 (`zstd_opt.c:850`), so `--zstd=mml=7` at
+    /// `-19` runs with 6. Measured on 100 000 bytes of `datagen`: the reference writes 28 482
+    /// bytes, and asking this port for a seven-byte key wrote 29 222 until the clamp was added.
+    #[test]
+    fn the_optimal_parser_clamps_min_match_to_six() {
+        let row = CompressionParameters::for_size(CompressionLevel::numeric(19), Some(100_000));
+        assert_eq!(row.strategy, Strategy::BtUltra2);
+        let overrides = CompressionParameterOverrides {
+            min_match: Some(7),
+            ..CompressionParameterOverrides::default()
+        };
+        assert_eq!(row.with_overrides(&overrides, Some(100_000)).min_match, 6);
+        let three = CompressionParameterOverrides {
+            min_match: Some(3),
+            ..CompressionParameterOverrides::default()
+        };
+        assert_eq!(row.with_overrides(&three, Some(100_000)).min_match, 3);
+    }
+
+    /// `fast` and `dfast` use `minMatch` as their hash key length and accept the whole 4..=7
+    /// range: `-3 --zstd=mml=7` is 32 931 bytes against 31 762 at the row's 5.
+    #[test]
+    fn dfast_keeps_a_seven_byte_key() {
+        let row = CompressionParameters::for_size(CompressionLevel::numeric(3), Some(100_000));
+        let overrides = CompressionParameterOverrides {
+            min_match: Some(7),
+            ..CompressionParameterOverrides::default()
+        };
+        assert_eq!(row.with_overrides(&overrides, Some(100_000)).min_match, 7);
+        let short = CompressionParameterOverrides {
+            min_match: Some(3),
+            ..CompressionParameterOverrides::default()
+        };
+        assert_eq!(row.with_overrides(&short, Some(100_000)).min_match, 4);
+    }
+
     /// The table, spelled out. `from_level` is a transcription of what the encoder did before this
     /// type existed, so the test asserts the transcription rather than deriving it from the same
     /// code it is checking.

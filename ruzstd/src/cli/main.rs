@@ -1047,14 +1047,32 @@ impl OutputFile {
     /// No timestamp here - the reference sets that separately, after the close, from the directory
     /// descriptor. The mode is masked to `0777` as the reference masks it, so a setuid bit on a
     /// source cannot travel into an archive.
+    ///
+    /// `UTIL_setFDStat` starts with `fstat` and returns -1 unless the descriptor is a regular file,
+    /// without printing anything, and its callers ignore the result. A device, a FIFO or a directory
+    /// therefore gets neither the mode nor a word about it.
     fn take_mode_on(fd: i32, origin: &Origin) -> io::Result<()> {
         if fd < 0 {
             return Err(io::Error::from_raw_os_error(9));
+        }
+        if !OutputFile::descriptor_is_regular(fd) {
+            return Ok(());
         }
         if unsafe { fchmod(fd, origin.mode & 0o777) } != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// `UTIL_isFdRegularFile`: does this descriptor refer to a regular file right now.
+    ///
+    /// `/proc` spells the `fstat` without laying out a `struct stat` here, as `SourceFile::metadata`
+    /// does. The link is followed, which is what `fstat` reports: the file behind the descriptor.
+    fn descriptor_is_regular(fd: i32) -> bool {
+        fd >= 0
+            && std::fs::metadata(format!("/proc/self/fd/{fd}"))
+                .map(|meta| meta.file_type().is_file())
+                .unwrap_or(false)
     }
 
     /// `UTIL_utimeInDir`: the source's modification time, on the name inside `dir`.
@@ -1126,9 +1144,9 @@ impl Drop for OutputFile {
         // `FIO_compressFilename_dstFile`, and the reason the timestamp survives a swap that lands
         // during the close.
         if let Some(origin) = &self.origin {
-            if let Err(error) = OutputFile::take_mode_on(self.descriptor(), origin) {
-                eprintln!("zstd: cannot set the mode of the output: {error}");
-            }
+            // The reference drops `UTIL_setFDStat`'s result on the floor - not even a regular file
+            // that refuses its mode gets a word - so this port does the same.
+            let _ = OutputFile::take_mode_on(self.descriptor(), origin);
         }
         // SAFETY: the stream came from `fdopen` in `create` and is closed exactly once, here.
         unsafe {
@@ -1141,12 +1159,10 @@ impl Drop for OutputFile {
                 self.path.as_ref()
             };
             if let Some(target) = target {
-                if let Err(error) = OutputFile::take_time_in(self.dir, target, origin) {
-                    eprintln!(
-                        "zstd: cannot set the time of the output: {error} ({})",
-                        target.to_string_lossy()
-                    );
-                }
+                // `UTIL_utimeInDir` is *not* gated on the regular-file test - only its callers'
+                // silence is: both discard the result. A stamp on `/dev/null` fails with EPERM and
+                // nothing is printed, which is what the reference does; a FIFO's stamp succeeds.
+                let _ = OutputFile::take_time_in(self.dir, target, origin);
             }
         }
         if let Some(fd) = self.owned_dir {
@@ -1378,7 +1394,7 @@ fn create_output(
     //
     // Only a regular file is a destination whose loss needs consent. `FIO_openDstFile` spells the
     // test `dstExists && UTIL_isRegularFileStat(&dstStat)`: a character device, a FIFO or a
-    // directory falls through to the open, which is why `zstd -3 f -o /dev/null` and a FIFO both
+    // directory falls through to the open, which is why `zstd -f f -o /dev/null` and a FIFO both
     // run in the reference, while an existing regular file is still refused here.
     if stat_name(path) == Some(true) && !options.force {
         return Err(io::Error::new(

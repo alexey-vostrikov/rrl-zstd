@@ -7,44 +7,45 @@ patching it would defeat the point.
     scripts/cli-parity.sh                 # our release build, the cached 1.6.0 sources
     scripts/cli-parity.sh -z /path/zstd -r /path/1.6.0
 
-Current: **53 of 55 scripts pass**, 2 fail, `file-stat/*` excluded (9 scripts, see below).
+Current: **54 of 55 scripts pass**, 1 fails, `file-stat/*` excluded (9 scripts, see below).
 ZSTD-4.46 added `compression/golden.sh` by implementing `--zstd=` and
 `--target-compressed-block-size`; ZSTD-4.36 had added `compression/verbose-wlog.sh` by removing the
-`--long`-on-stdin refusal and correcting the `-vv` parameter line.
+`--long`-on-stdin refusal and correcting the `-vv` parameter line; ZSTD-4.16 added
+`basic/bench-decompress-multiple.sh` by implementing `-b`.
 
-Every one of the three fails on a deliberate refusal or on the one encoder difference already
-documented, not on a crash or a wrong exit code for something this binary claims to do:
+The one failure is on the encoder difference already documented, not on a crash or a wrong exit code
+for something this binary claims to do:
 
 | script | why it fails | status |
 |---|---|---|
-| `basic/bench-decompress-multiple.sh` | `-b` is refused: benchmarking is not in this binary | refusal, by design |
 | `compression/adapt.sh` | `--adapt` is accepted and clamps like the no-MT reference, but the script needs `faster speed , lighter compression`, which a no-MT build never prints | no-MT behaviour, cannot pass |
 
-`determinism/basic.sh` used to be the third name on this list. It passes now: the three records that
-differed were one sequence at the first byte of the first window-truncated block, and closing it took
-three separate mechanisms - the tree insertion bounded by its update target, the optimal parser's
+`determinism/basic.sh` used to be on this list. It passes now: the three records that differed were
+one sequence at the first byte of the first window-truncated block, and closing it took three
+separate mechanisms - the tree insertion bounded by its update target, the optimal parser's
 `ip += (ip==prefixStart)`, and the insertion cursor reset at a non-contiguous chunk. See
 `docs/ldm-parity.md` for the measurements behind each.
 
-Two of these were checked line by line rather than inferred from the name. In
-`basic/bench-decompress-multiple.sh` the decode-only line `zstd -qq -t` over the seven frames
-**passes**; only the `-b` lines fail. In `compression/verbose-wlog.sh` both `-vv` in the encoder
-(`--zstd=wlog=23,...`) and `-l` in the decoder (`Window Size: 8388608 B`) already match the
-expected globs, and `--long` on standard input is no longer refused: the frame it produces is
-byte-identical to the reference's, window 27 included.
+`basic/bench-decompress-multiple.sh` also used to be here, because `-b` was refused. ZSTD-4.16
+implemented the benchmark mode and the script passes: the multi-file decode-only runs, the
+zero-capacity `Error 30` and the summing `Error 32` are described in `## Benchmark mode` below.
+`compression/verbose-wlog.sh` was checked line by line rather than inferred from the name: both `-vv`
+in the encoder (`--zstd=wlog=23,...`) and `-l` in the decoder (`Window Size: 8388608 B`) already
+match the expected globs, and `--long` on standard input is no longer refused: the frame it produces
+is byte-identical to the reference's, window 27 included.
 
 The control run - the same suite with `/bin/false` installed as `zstd` - passes 12 of 55. Comparing the
 two failure lists, re-measured at this tally:
 
 | | count | what it means |
 |---|---|---|
-| fails with `/bin/false`, passes here | 40 | evidence that this binary works |
+| fails with `/bin/false`, passes here | 42 | evidence that this binary works |
 | passes both here and with `/bin/false` | 12 | the harness ran; says nothing about this CLI |
 | passes with `/bin/false`, fails here | 0 | nothing - and a sign the suite is not being gamed |
-| fails both | 3 | the three report lines left at this tally |
+| fails both | 1 | the `compression/adapt.sh` report line left at this tally |
 
-So **40 of 52 passes are evidence**. Re-measured after the multithreading change, not carried over:
-the control run gives 12 of 55, the two failure lists intersect in exactly the three names above, and
+So **42 of 54 passes are evidence**. Re-measured after the benchmark work, not carried over: the
+control run gives 12 of 55, the two failure lists intersect in exactly the one name above, and
 nothing passes under `/bin/false` that fails here. The earlier reading of this
 comparison - 23 of 27, with eight scripts passing only under `/bin/false` - no longer holds: those
 eight now pass here as well, and every failure here also fails under `/bin/false`. The control run
@@ -53,7 +54,7 @@ runs `zstd file` and a broken binary aborts the whole directory - so those two e
 than two scripts, and the counts are report lines, not files.
 
     scripts/cli-parity.sh -z /bin/false     # 12/55 - these passes mean nothing
-    scripts/cli-parity.sh                   # 53/55 - the difference is the real evidence
+    scripts/cli-parity.sh                   # 54/55 - the difference is the real evidence
 
 ## `--zstd=` and `--target-compressed-block-size`
 
@@ -332,7 +333,6 @@ whole directory failing.
 
 | scripts | cause |
 |---|---|
-| `basic/bench-decompress-multiple.sh` | benchmarking: `-b` is refused because it is not in this binary. |
 | `compression/adapt.sh` | `--adapt` is implemented as a no-MT reference implements it: parsed, clamped, and never adapting, because the adaptation loop is in the worker's job handler. The script greps for `faster speed , lighter compression`, which the no-MT reference does not print either. |
 
 ## A defect the suite exposes, not just a gap
@@ -610,3 +610,33 @@ with the other two mechanisms of ZSTD-4.47 the level-19 frames became byte-ident
 cursor that should never have been ahead; `--long` beyond the window now matches the reference on the
 file path at levels 1, 13 and 16-22.
 
+
+## Benchmark mode
+
+`-b` is `programs/benchzstd.c`. The name list is loaded into one buffer and benchmarked as one set
+(`-S` benchmarks each name on its own), `-i#` is the seconds per test with `-i0` one pass, `-e#`
+ends a level range, and `-d -b` measures decompression only. Compression is measured per independent
+chunk: `-B#` at 32 bytes or more cuts every file at that boundary, and a smaller value leaves a file
+whole. In decode-only mode the chunk size is ignored, exactly as `BMK_benchMemAdvanced` ignores it,
+so a frame boundary inside a file does not become an independently decoded piece.
+
+The decode-only path is the one the cli-tests exercise, and its three outcomes are the reference's:
+
+| input | outcome |
+|---|---|
+| `padded.zst raw.zst`, `single.zst -B64` | exit 0; one destination per file, sized from the frame headers |
+| `skippables.zst expanding.zst empty.zst` | exit 1, `Error 30 : decompression error ` (a zero-capacity destination) |
+| `overflow1.zst overflow2.zst` | exit 1, `Error 32 : decompressed size is too large for local system `, checked before the addition |
+
+The decoded-size walk is `ZSTD_findDecompressedSize`: skippable frames contribute zero, every zstd
+frame contributes its declared content size, and a frame without that field is
+`Error 32 : Decompressed size cannot be determined: cannot benchmark`. The sum is checked against
+`size_t::MAX` before each add, which is why the two overflow fixtures are caught before anything is
+allocated.
+
+What is not exact: the *speed figures* and the level-2 progress drawing. The reference loops a timed
+function and picks its fastest run; this port does the same shape (`-i0` one pass, a positive `-i`
+until the budget is spent), but the compressor is a different implementation, so the MB/s values and
+the compressed sizes in `-q` output are this build's. The level-1 line (`-q`), its column layout and
+the header are the reference's. Scripts do not compare those columns - the suite runs `-qq`, which
+prints nothing - so this is the remaining cosmetic difference, not a behavioural one.

@@ -4,6 +4,9 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* CLI: implement the `-b` benchmark mode: `-e`/`-i`/`-S`/`-B`, compression and decompression
+  measurement, multi-file decode-only with `ZSTD_findDecompressedSize` and the reference's
+  `Error 30`/`Error 32` outcomes
 * CLI: accept `-T`, `--threads`, `--jobsize`/`-B`, `--auto-threads`, `--single-thread` and
   `--rsyncable` the way a zstd 1.6.0 build without `ZSTD_MULTITHREAD` does, with its messages and
   refusals; the frame remains single-threaded

@@ -205,6 +205,26 @@ fn adapt_gives_the_frame_the_reference_window() {
         "the descriptor is the one byte the two shapes differ by"
     );
 
+    // `-vvvv` reports the clamped adaptation range, and it is the reference's own floor now that
+    // `--fast` reaches it: `ZSTD_minCLevel()` = -131072, not the legacy format's -999.
+    let verbose = run(
+        &scratch,
+        &[
+            "--fast=131072",
+            "--adapt=max=-200000",
+            "-vvvv",
+            "-q",
+            "-c",
+            "tmp",
+        ],
+    );
+    let report = stderr(&verbose);
+    assert!(
+        report.contains("--adapt=min=-131072,max=-131072"),
+        "the adaptation range must be reported as the reference reports it:\n{}",
+        report
+    );
+
     // Both shapes are frames this port reads back.
     let expected = fs::read(scratch.file("tmp")).unwrap();
     for frame in [&plain.stdout, &adapted.stdout] {
@@ -1766,4 +1786,158 @@ fn a_failed_decode_leaves_the_fifo_in_place() {
         meta.file_type().is_fifo(),
         "the failed run must not replace or remove the FIFO"
     );
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// The `--fast` axis (ZSTD-4.42): 1.6.0's floor is `ZSTD_minCLevel()` = -131072
+// ---------------------------------------------------------------------------------------------
+
+/// The reference's compression of `file` at `--fast=N`, or `None` when the oracle is absent.
+fn reference_frame(reference: &Path, dir: &Path, file: &str, acceleration: i32) -> Vec<u8> {
+    let output = Command::new(reference)
+        .args([&format!("--fast={}", acceleration), "-q", "-c", file])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .output()
+        .expect("the reference must run");
+    assert!(
+        output.status.success(),
+        "the reference refused --fast={}: {}",
+        acceleration,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+/// Whether the oracle is the multithreaded build.
+///
+/// A multithreaded `zstd` splits a frame into jobs and writes different bytes from the
+/// single-threaded build this port is measured against, even with `-T1`; the note is printed by
+/// `-vvvv` before the first block. Where the checkout only has that binary, the parity half of the
+/// two tests below cannot say anything, so it says so instead of comparing against the wrong
+/// oracle - their clamp assertions still run.
+fn reference_is_multithreaded(reference: &Path, dir: &Path, file: &str) -> bool {
+    let output = Command::new(reference)
+        .args(["-vvvv", "-q", "-c", file])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .output()
+        .expect("the reference must run");
+    String::from_utf8_lossy(&output.stderr).contains("worker threads")
+}
+
+/// `--fast=N` for N above the legacy 999 must produce the reference's frame, on every size.
+///
+/// The pattern is `Scratch::input`'s - the same periodic stream the reference's `playTests.sh`
+/// fixtures use - so this also pins the *non-monotonic* part of the curve: `--fast=1024` aliases
+/// against the period and produces a much smaller frame than 1000, and both sides have to agree.
+/// Before ZSTD-4.42 every level above 999 was clamped to 999 here, so 1000 and up were byte-equal
+/// to 999 instead of to the reference.
+#[test]
+fn fast_levels_above_999_match_the_reference_on_periodic_input() {
+    let scratch = Scratch::new("fast-axis-periodic");
+    let oracle = reference_binary().filter(|reference| {
+        // The smallest input is enough to read the build's threading mode.
+        scratch.input("probe", 4096);
+        !reference_is_multithreaded(reference, &scratch.path, "probe")
+    });
+    if oracle.is_none() {
+        eprintln!(
+            "эталон недоступен или многопоточный, сверка --fast на периодическом входе пропущена"
+        );
+    }
+    for len in [100_000usize, 2 * 1024 * 1024, 8 * 1024 * 1024] {
+        let name = format!("p{}", len);
+        scratch.input(&name, len);
+        let mut sizes = Vec::new();
+        for acceleration in [999, 1000, 1024, 2000, 10_000, 131_072] {
+            let ours = run(&scratch, &[&format!("--fast={}", acceleration), "-q", "-c", &name]);
+            assert_eq!(
+                0,
+                code(&ours),
+                "--fast={} on {} bytes: {}",
+                acceleration,
+                len,
+                stderr(&ours)
+            );
+            if let Some(reference) = oracle.as_ref() {
+                let theirs = reference_frame(reference, &scratch.path, &name, acceleration);
+                assert_eq!(
+                    theirs, ours.stdout,
+                    "--fast={} differs from the reference on {} bytes of the periodic pattern",
+                    acceleration, len
+                );
+            }
+            sizes.push((acceleration, ours.stdout.len()));
+        }
+        // The clamp's signature: with the limit at 999 every value above it was the 999 frame.
+        let at_999 = sizes.iter().find(|(n, _)| *n == 999).unwrap().1;
+        let at_1000 = sizes.iter().find(|(n, _)| *n == 1000).unwrap().1;
+        assert_ne!(
+            at_999, at_1000,
+            "--fast=1000 must no longer be the 999 frame on {} bytes",
+            len
+        );
+    }
+}
+
+/// The same sweep on a non-periodic source: deterministic xorshift bytes, so there is no period
+/// for the step to alias against and the frames the reference stores raw stay raw.
+///
+/// At these accelerations the fast loop skips more than a kilobyte between probes and this input
+/// has no repetition for it to find, so what the test pins is that the wider axis reaches the
+/// encoder unchanged and that both binaries agree on the stored frames - a clamp at 999 cannot be
+/// seen here, which is why the periodic test above exists; a matcher change that picked up a
+/// spurious match would be.
+#[test]
+fn fast_levels_above_999_match_the_reference_on_non_periodic_input() {
+    let scratch = Scratch::new("fast-axis-noise");
+    let oracle = reference_binary().filter(|reference| {
+        scratch.input("probe", 4096);
+        !reference_is_multithreaded(reference, &scratch.path, "probe")
+    });
+    if oracle.is_none() {
+        eprintln!(
+            "эталон недоступен или многопоточный, сверка --fast на непериодическом входе пропущена"
+        );
+    }
+    for len in [100_000usize, 2 * 1024 * 1024, 8 * 1024 * 1024] {
+        let name = format!("n{}", len);
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let data: Vec<u8> = (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect();
+        fs::write(scratch.file(&name), &data).expect("write non-periodic input");
+
+        for acceleration in [999, 1000, 1024, 2000, 10_000, 131_072] {
+            let ours = run(&scratch, &[&format!("--fast={}", acceleration), "-q", "-c", &name]);
+            assert_eq!(
+                0,
+                code(&ours),
+                "--fast={} on {} bytes: {}",
+                acceleration,
+                len,
+                stderr(&ours)
+            );
+            if let Some(reference) = oracle.as_ref() {
+                let theirs = reference_frame(reference, &scratch.path, &name, acceleration);
+                assert_eq!(
+                    theirs, ours.stdout,
+                    "--fast={} differs from the reference on {} bytes of non-periodic input",
+                    acceleration, len
+                );
+            }
+
+            // The frame is still readable by our own decoder, whatever the step did.
+            let decoded = run_in(&scratch.path, &["-d", "-q", "-c"], Some(&ours.stdout));
+            assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+            assert_eq!(data, decoded.stdout);
+        }
+    }
 }

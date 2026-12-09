@@ -225,6 +225,11 @@ loop's arithmetic; it was three decisions around it:
   all-equal blocks below seven bytes never reach the matcher and are raw. All three cases now
   match, including the 1..6-byte tails after 128 KiB of random data that used to be RLE here.
 
+The split-remainder and block-type fixes are not specific to `fast`: they change the block
+structure and the entropy payload of every level that builds them. On the same 1.2 MB `real.c`,
+levels 1..19 went from two matching levels (3 and 4) to nineteen, all byte-identical to
+`/tmp/ref-nomt/zstd`. Levels 1/2 additionally needed the extDict variant above.
+
 Opening the axis also exposed a latent matcher bug that the 999 clamp had hidden: an attempted
 block that was stored raw left the matcher's repeat history ahead of the decoder's, so the next
 block's repeat codes named offsets the decoder never had. It first showed at `--fast=4000` on the

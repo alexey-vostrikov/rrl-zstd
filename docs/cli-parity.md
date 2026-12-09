@@ -460,12 +460,27 @@ Windows, measured with `-vvvv`: level 1 is `wlog=19` (512 KiB), level 2 is `wlog
 - `--long=18` (256 KiB) does force slides, but the script only applies it to levels 1 and 19.
 
 The strategies that slide untested are therefore exactly `strat=2` (dfast), `3` (greedy), `5` (lazy2)
-and `6` (btlazy2). Measured on 8 MiB of `datagen -s7`, all four differ from the reference while
-levels 1, 7, 11, 13, 17 and 19 are byte-identical - and the suite stays at zero lines either way.
-ZSTD-4.36.1 is that gap; the table lives there.
+and `6` (btlazy2). Before ZSTD-4.36.1, 8 MiB of `datagen -s7` had all four differ from the reference
+(level 3 by 14 793 bytes, level 5 by 2, levels 9 and 15 in bytes but not in size) while levels 1, 7,
+11, 13, 17 and 19 were byte-identical and the suite stayed at zero lines throughout.
 
-A gate that covers it needs inputs above the level's window at every level, not one fixed size: 4 MiB
-and 8 MiB against levels 1 to 19 is enough to see all four strategies fail today.
+ZSTD-4.36.1 closed that gap with four mechanisms, all selected by the reference's extDict branch:
+
+- the lazy family starts the first block of every slid segment one byte in
+  (`ip += (ip == prefixStart)`), as it does at the frame's first block;
+- `dfast` runs the real `ZSTD_compressBlock_doubleFast_extDict_generic` loop after a slide - one
+  cursor, both tables written at the top, `curr+1` re-inserted on a short-table hit - instead of
+  folding it into the noDict pair loop;
+- a tree node from the old segment is sorted only up to `dictBase + dictLimit`, never across the
+  seam;
+- the lazy catch-up stops at `prefixStart` for a prefix candidate and at `getLowestMatchIndex` for a
+  one in the old segment, rather than at the frame's first byte.
+
+The gate those fixes answer is inputs above each level's window, not one fixed size: 4 MiB and 8 MiB
+across levels 3, 5, 9 and 15 on `datagen` seeds 1, 4242 and 7 are now byte-identical to the no-MT
+reference, as is 16 MiB at seed 7; levels 1, 7, 11, 13, 17 and 19 stay byte-identical at 8 MiB for
+all three seeds. `determinism/basic.sh` remains at zero differing lines, `cli-parity` at 54/55 (the
+one failure is `compression/adapt.sh` above) and `wd_regress` at 8/8.
 
 ## The frame's first block is never RLE
 

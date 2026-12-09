@@ -5676,6 +5676,32 @@ impl MatchGenerator {
         let mut anchor = 0usize;
         let mut ip = 0usize;
 
+        // `ip += (ip==prefixStart);` (`zstd_opt.c:1124`) - the optimal parser starts one byte into
+        // the block when the block's first byte is also the start of the contiguous prefix
+        // (`prefixStart = window.base + window.dictLimit`). At the frame start that byte has no
+        // history to match, so skipping it is invisible; after a streaming input-buffer refill it
+        // is not. `ZSTD_window_update` hands the whole previous buffer to the `extDict` and sets
+        // `dictLimit` to the new segment's first byte, so at the first block of every segment
+        // `prefixStart == istart` and the reference emits that byte as a literal. The CLI's input
+        // buffer is `window + blockSize`, so with `--long=18` the refill lands at source 393 216
+        // (block 4 of the 500 000-byte fixture) - where this port kept a match starting at the
+        // block's first byte and the reference started with one literal: measured, the last
+        // compressed block was 4 bytes larger and `determinism/basic.sh` reported 7 differing
+        // lines.
+        //
+        // `slides_at` is the same test the flat-window strategies use for their `extDict` prefix:
+        // absolute block starts at `WINDOW_START_INDEX + k * (window + block)`. The frame's own
+        // first block is excluded by its `offset > 0`, which is right - position zero has nothing
+        // to match, so the skip changes no byte there.
+        let window_bytes = self.max_window_size;
+        let block_bytes = SLICE_SIZE.min(window_bytes);
+        let abs_block_start = tree_base + block_start;
+        if abs_block_start > WINDOW_START_INDEX
+            && (abs_block_start - WINDOW_START_INDEX).is_multiple_of(window_bytes + block_bytes)
+        {
+            ip = 1;
+        }
+
         while ip < ilimit {
             let litlen = (ip - anchor) as u32;
             let ll0 = litlen == 0;

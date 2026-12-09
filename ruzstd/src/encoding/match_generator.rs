@@ -6134,12 +6134,25 @@ impl MatchGenerator {
             let mut anchor = start;
             let mut ip0 = start;
             let prefix_start = window_low;
-            // `ip0 += (ip0 == prefixStart)` in `zstd_fast.c`, where `prefixStart` is the first byte
-            // of the prefix: only a block with no history at all steps over its first byte. The
-            // test is on the absolute position, not on the window bound, because with a dictionary
-            // the bound sits at the dictionary's start and the block's own first byte still has to
-            // be searched.
-            if dropped + ip0 == WINDOW_START_INDEX {
+            // `ip0 += (ip0 == prefixStart)` in `ZSTD_compressBlock_fast_noDict_generic`.
+            // `prefixStart` is `base + ZSTD_getLowestPrefixIndex(endIndex, windowLog)`, so the
+            // skip applies whenever the block begins at the lowest index its own end allows - not
+            // only on the frame's first block. With a window of one block that is every block
+            // after the first: `ZSTD_window_enforceMaxDist` measures from the block's start, so
+            // once more than a window precedes it, `endIndex - maxDistance` is the block's first
+            // byte. Leaving that byte searchable wrote one extra entry into the table, and on
+            // `datagen -g500000`, level 1, `--long=17` it changed the sequence chosen at source
+            // 262 325 - 181 bytes into the third block.
+            //
+            // The extDict variant has no such skip (`ZSTD_compressBlock_fast_extDict_generic`
+            // starts at `istart`), and with a dictionary the bound sits at the dictionary's
+            // start, so there the block's first byte still has to be searched. The frame-start
+            // arm covers a first block shorter than the window, where the end-derived bound is
+            // zero and cannot be compared with `ip0` directly.
+            if ed_prefix.is_none()
+                && (dropped + ip0 == WINDOW_START_INDEX
+                    || (prefix_start >= WINDOW_START_INDEX && ip0 == prefix_start))
+            {
                 ip0 += 1;
             }
 
@@ -10168,12 +10181,11 @@ mod window_equals_block {
         length: usize,
     }
 
-    /// Level 14 with `--long=17`: a 131 072-byte window, i.e. one block, so the streaming
+    /// A level with `--long=17`: a 131 072-byte window, i.e. one block, so the streaming
     /// segment boundary falls on every second block.
-    fn l14_window_one_block(data: &[u8]) -> alloc::vec::Vec<Emitted> {
+    fn window_one_block(level: CompressionLevel, data: &[u8]) -> alloc::vec::Vec<Emitted> {
         let mut parameters =
-            CompressionParameters::for_size(CompressionLevel::numeric(14), Some(data.len() as u64))
-                .with_window_log(17);
+            CompressionParameters::for_size(level, Some(data.len() as u64)).with_window_log(17);
         parameters.window_blocks = 1;
         parameters.window_log = 17;
         let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
@@ -10216,6 +10228,14 @@ mod window_equals_block {
             block_start += chunk.len();
         }
         out
+    }
+
+    fn l14_window_one_block(data: &[u8]) -> alloc::vec::Vec<Emitted> {
+        window_one_block(CompressionLevel::numeric(14), data)
+    }
+
+    fn l1_window_one_block(data: &[u8]) -> alloc::vec::Vec<Emitted> {
+        window_one_block(CompressionLevel::numeric(1), data)
     }
 
     /// The first sequence of a one-block-window segment starts one byte in.
@@ -10280,6 +10300,51 @@ mod window_equals_block {
             },
             *first,
             "the segment must start with the reference's three literals and the long pattern at +3"
+        );
+    }
+
+    /// The fast strategy must not search the first byte of a segment whose prefix starts there.
+    ///
+    /// `ZSTD_compressBlock_fast_noDict_generic` starts with `ip0 += (ip0 == prefixStart)`, and
+    /// with a window of one block `ZSTD_getLowestPrefixIndex(endIndex)` is the block's own first
+    /// byte, so every block after the first takes that skip and the byte never reaches the hash
+    /// table. This test plants a seven-byte key at the third block's first byte and 100 bytes
+    /// later - one of the positions the pair scan probes - with the bytes after the key made
+    /// different. Searching the first byte gives the later copy a candidate at offset 100 and a
+    /// seven-byte match; not searching it leaves the copy unmatched, because the shifted keys
+    /// (`key[1..]` and its copy) hash differently.
+    ///
+    /// On `datagen -g500000`, level 1, `--long=17` the same extra table entry moved the first
+    /// divergence to source 262 325, exactly 181 bytes into the third block: the reference emitted
+    /// 20 literals and a seven-byte match at 262 345, the port 26 literals and a match at 262 351.
+    #[test]
+    fn the_fast_strategy_does_not_search_a_segments_first_byte() {
+        const B: usize = SLICE_SIZE;
+        const KEY: &[u8; 7] = b"FASTBDX";
+        let mut data = alloc::vec![0u8; 3 * B];
+        let mut state = 0x1234_5678u32;
+        for byte in data.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
+        let boundary = 2 * B;
+        let copy = boundary + 100;
+        data[boundary..boundary + KEY.len()].copy_from_slice(KEY);
+        data[copy..copy + KEY.len()].copy_from_slice(KEY);
+        // The eighth byte differs, so the match is exactly seven bytes; the shifted keys
+        // (`key[1..]`, `key[2..]`, ...) also differ, so only the first byte can be the candidate.
+        data[boundary + KEY.len()] = 0x11;
+        data[copy + KEY.len()] = 0x22;
+
+        let sequences = l1_window_one_block(&data);
+        let spurious = sequences
+            .iter()
+            .find(|sequence| sequence.match_start >= boundary && sequence.offset == 100);
+        assert!(
+            spurious.is_none(),
+            "the third block's first byte was searched and became a candidate: {spurious:?}"
         );
     }
 }

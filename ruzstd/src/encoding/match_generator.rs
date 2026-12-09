@@ -847,7 +847,11 @@ impl RowFinder {
         Self {
             hash_log,
             row_log,
-            mls: mls.min(6),
+            // `BOUNDED(4, ms->cParams.minMatch, 6)` in `ZSTD_compressBlock_lazy_generic`: the row
+            // search starts its `ml` at `4 - 1` and never reports a shorter match, so a value
+            // below four has no meaning there. The parameter table already floors these
+            // strategies at four; the clamp makes the search's pre-check total on its own.
+            mls: mls.clamp(4, 6),
             row_mask: (1usize << row_log) - 1,
             group_width: 64 >> row_log,
             base: 0,
@@ -1000,6 +1004,13 @@ impl RowFinder {
 
         let cursor = self.tags[row] as usize & self.row_mask;
         let mut best: Option<(usize, usize)> = None;
+        // `ml` in `ZSTD_RowFindBestMatch`: the longest match found so far, starting at `4 - 1`.
+        // It prunes candidates with the reference's four-byte pre-check even before the first
+        // match reaches `mls`.
+        let mut best_len = 3usize;
+        // How far a match may run: `iLimit - ip`. A candidate that reaches it cannot be beaten,
+        // which is the reference's `if (ip+currentMl == iLimit) break`.
+        let max_len = end.saturating_sub(pos);
         let mut budget = nb_attempts;
         let mut step = 0usize;
         while step <= self.row_mask && budget > 0 {
@@ -1026,21 +1037,39 @@ impl RowFinder {
             if candidate >= pos {
                 continue;
             }
+            // The reference's cheap gate before its count: `MEM_read32(match + ml - 3) ==
+            // MEM_read32(ip + ml - 3)`. A candidate that disagrees inside the last four bytes of
+            // the best match cannot be longer than it, so the word-at-a-time count is skipped.
+            // This row is filled with repeats of the same keys - about twenty tag hits per search
+            // on the 65 520-byte ACL descriptor - and every one of them used to be counted in full.
+            //
+            // `best_len + 1 <= max_len` holds because `best_len` is a match length, and a match
+            // that reached `max_len` breaks the loop below. Only the first candidates in a segment
+            // shorter than four bytes fail it, and there no candidate can be accepted anyway.
+            let probe = best_len - 3;
+            if best_len + 1 <= max_len {
+                let cursor_local = pos - self.base;
+                let candidate_local = candidate - self.base;
+                if read32(data, cursor_local + probe) != read32(data, candidate_local + probe) {
+                    continue;
+                }
+            }
             // `ZSTD_RowFindBestMatch(ms, ip, iend, ...)`: the end is the caller's, not the buffer's.
             // Inside an LDM segment that is the sequence's `litLength`, and a match that ran past
             // it would swallow the literals of the long match that follows - on the 1 MiB text at
             // level 9 that turned a 43-byte match at 5183 into a 51-byte one.
             let length = count_forward(data, self.base, pos, candidate, end);
-            if length >= self.mls {
-                let offset = pos - candidate;
-                // Strictly longer, as the reference tests it (`if (currentMl > ml)` in
-                // `ZSTD_RowFindBestMatch`). Preferring the smaller offset on a tie - which is what
-                // this did - picks a different source than the reference whenever two candidates
-                // reach the same length, and the two are then coded with different offset codes:
-                // on the 8.6 MB log at level 7, block 2097152..2211840, a 265-byte match at
-                // 2 125 307 came through 83 035 in the reference and through 28 669 here.
-                if best.is_none_or(|(_, l)| length > l) {
-                    best = Some((offset, length));
+            // Strictly longer, as the reference tests it (`if (currentMl > ml)` in
+            // `ZSTD_RowFindBestMatch`). Preferring the smaller offset on a tie - which is what
+            // this did - picks a different source than the reference whenever two candidates
+            // reach the same length, and the two are then coded with different offset codes:
+            // on the 8.6 MB log at level 7, block 2097152..2211840, a 265-byte match at
+            // 2 125 307 came through 83 035 in the reference and through 28 669 here.
+            if length > best_len {
+                best_len = length;
+                best = Some((pos - candidate, length));
+                if best_len == max_len {
+                    break;
                 }
             }
         }
@@ -1048,7 +1077,9 @@ impl RowFinder {
         // twice. The bounds check `insert` performs is the one two lines up.
         self.insert_hashed(hash, pos);
         self.next_to_insert = pos + 1;
-        best
+        // The reference's caller applies `minMatch` to the returned length; `best` above tracks
+        // every improvement from four bytes so the pre-check can prune, so the filter is here.
+        best.filter(|(_, length)| *length >= self.mls)
     }
 }
 

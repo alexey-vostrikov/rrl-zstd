@@ -400,6 +400,110 @@ impl Default for Training {
     }
 }
 
+/// `--zstd=`: the parameters of `ZSTD_compressionParameters` plus the long-distance matcher's.
+///
+/// The reference stores these in one `ZSTD_compressionParameters` and five globals
+/// (`zstdcli.c:650-676`), and a zero field means "keep the level's value". [`Self`] keeps that
+/// spelling: `Some(0)` is what an empty value or a literal `0` produces, and every reader here
+/// treats it exactly as `None`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ZstdParameters {
+    pub window_log: Option<u32>,
+    pub chain_log: Option<u32>,
+    pub hash_log: Option<u32>,
+    pub search_log: Option<u32>,
+    pub min_match: Option<u32>,
+    pub target_length: Option<u32>,
+    pub strategy: Option<u32>,
+    pub overlap_log: Option<u32>,
+    pub ldm_hash_log: Option<u32>,
+    pub ldm_min_match: Option<u32>,
+    pub ldm_bucket_size_log: Option<u32>,
+    pub ldm_hash_rate_log: Option<u32>,
+}
+
+impl ZstdParameters {
+    /// The value if it was set to something other than zero.
+    const fn set(value: Option<u32>) -> Option<u32> {
+        match value {
+            Some(0) | None => None,
+            Some(value) => Some(value),
+        }
+    }
+
+    /// Whether a window was asked for. `--long` does not replace it.
+    pub fn window_log(&self) -> Option<u32> {
+        Self::set(self.window_log)
+    }
+
+    /// Whether any parameter would change the frame or its bounds.
+    pub fn is_set(&self) -> bool {
+        [
+            self.window_log,
+            self.chain_log,
+            self.hash_log,
+            self.search_log,
+            self.min_match,
+            self.target_length,
+            self.strategy,
+            self.overlap_log,
+            self.ldm_hash_log,
+            self.ldm_min_match,
+            self.ldm_bucket_size_log,
+            self.ldm_hash_rate_log,
+        ]
+        .iter()
+        .any(|value| Self::set(*value).is_some())
+    }
+
+    /// The seven compression fields as the encoder's override type.
+    pub fn compression_overrides(
+        &self,
+    ) -> ruzstd::encoding::parameters::CompressionParameterOverrides {
+        ruzstd::encoding::parameters::CompressionParameterOverrides {
+            window_log: self.window_log,
+            chain_log: self.chain_log,
+            hash_log: self.hash_log,
+            search_log: self.search_log,
+            min_match: self.min_match,
+            target_length: self.target_length,
+            strategy: self.strategy,
+        }
+    }
+
+    /// Whether one of the values is past the bound `ZSTD_CCtx_setParameter` enforces.
+    ///
+    /// The order is the reference's: `FIO_createCResources` sets the four LDM parameters first,
+    /// then the seven `ZSTD_compressionParameters`, and the first one out of bounds is the one its
+    /// `CHECK` reports. `overlapLog` is not checked: a build without `ZSTD_MULTITHREAD` never
+    /// forwards it to the library (`fileio.c:1550`), so any number is accepted there.
+    pub fn out_of_bounds(&self) -> bool {
+        let value = Self::set;
+        let ldm_hash_log = value(self.ldm_hash_log);
+        let ldm_min_match = value(self.ldm_min_match);
+        let ldm_bucket_size_log = value(self.ldm_bucket_size_log);
+        let ldm_hash_rate_log = value(self.ldm_hash_rate_log);
+        let window_log = value(self.window_log);
+        let chain_log = value(self.chain_log);
+        let hash_log = value(self.hash_log);
+        let search_log = value(self.search_log);
+        let min_match = value(self.min_match);
+        let target_length = value(self.target_length);
+        let strategy = value(self.strategy);
+        matches!(ldm_hash_log, Some(n) if !(6..=30).contains(&n))
+            || matches!(ldm_min_match, Some(n) if !(4..=4096).contains(&n))
+            || matches!(ldm_bucket_size_log, Some(n) if !(1..=8).contains(&n))
+            || matches!(ldm_hash_rate_log, Some(n) if n > 25)
+            || matches!(window_log, Some(n) if !(10..=31).contains(&n))
+            || matches!(chain_log, Some(n) if !(6..=30).contains(&n))
+            || matches!(hash_log, Some(n) if !(6..=30).contains(&n))
+            || matches!(search_log, Some(n) if !(1..=30).contains(&n))
+            || matches!(min_match, Some(n) if !(3..=7).contains(&n))
+            || matches!(target_length, Some(n) if n > 131_072)
+            || matches!(strategy, Some(n) if !(1..=9).contains(&n))
+    }
+}
+
 /// Everything the command line said, resolved.
 #[derive(Debug)]
 pub struct Options {
@@ -443,6 +547,15 @@ pub struct Options {
     /// `ZSTD_c_srcSizeHint`. It does not state the size in the frame: it only lets the parameter
     /// table pick the row it would for an input of that length.
     pub size_hint: Option<u64>,
+    /// `--zstd=`: the seven compression parameters and the five LDM ones, as written.
+    ///
+    /// The values are raw, in the reference's numbering, and a zero means "not set" there -
+    /// `ZSTD_overrideCParams` skips an override of zero. They are applied in
+    /// `compress_file`, after the level's row has been resolved for the source size, which is the
+    /// order `ZSTD_getCParamsFromCCtxParams` uses.
+    pub zstd: ZstdParameters,
+    /// `--target-compressed-block-size=#`: `ZSTD_c_targetCBlockSize`, zero meaning "not set".
+    pub target_c_block_size: Option<u32>,
     /// `--train` and everything that shapes it, when the run is a training run.
     ///
     /// Kept as separate fields rather than one struct because each key may appear before or after
@@ -587,6 +700,8 @@ impl Default for Options {
             literal_compression: None,
             stream_size: None,
             size_hint: None,
+            zstd: ZstdParameters::default(),
+            target_c_block_size: None,
             trainer: None,
             max_dict_size: None,
             split: None,
@@ -1096,11 +1211,24 @@ fn apply_long(
             };
             options.size_hint = Some(u64::from(read_size("--size-hint", &raw)?));
         }
+        // `ZSTD_c_targetCBlockSize`. The reference clamps a non-zero value up to
+        // `ZSTD_TARGETCBLOCKSIZE_MIN` (1340) and lets the library reject the upper bound at
+        // compression time; `0` is "not set". The splitter reads it as the budget for the blocks
+        // one match pass is divided into.
         "target-compressed-block-size" => {
-            if value.is_none() {
-                value_or_next(rest, whole)?;
-            }
-            record(options, &format!("--{name}"));
+            let raw = match value {
+                Some(raw) => raw,
+                None => value_or_next(rest, whole)?,
+            };
+            options.target_c_block_size = Some(read_size(&format!("--{name}"), &raw)?);
+        }
+        // `--zstd=`: the reference's `parseCompressionParameters` (`zstdcli.c:650-676`). Every
+        // value is optional and attached; there is no separate-argument spelling.
+        "zstd" => {
+            let Some(raw) = value else {
+                return Err(ParseError::Incorrect(whole.to_string()));
+            };
+            parse_zstd_parameters(&raw, whole, options)?;
         }
         // Both are training keys; outside `--train` the reference stores them and never reads them,
         // so accepting the number without a run is the reference's own behaviour, not a silent
@@ -1535,6 +1663,80 @@ fn read_size(flag: &str, raw: &str) -> Result<u32, ParseError> {
     }
     let _ = flag;
     Ok(value)
+}
+
+/// `readU32FromChar` as `parseCompressionParameters` uses it: digits, an optional `K`/`M`/`G`
+/// suffix in any of the three spellings (`K`, `KB`, `KiB`), and then nothing else.
+///
+/// Overflow keeps `errorOut`'s sentence; any other character after the number makes the whole
+/// argument an `Incorrect parameter`, which is how the reference reaches `badUsage`.
+fn read_zstd_value(whole: &str, raw: &str) -> Result<u32, ParseError> {
+    let digits_end = raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
+    let (digits, suffix) = raw.split_at(digits_end);
+    let mut value: u32 = if digits.is_empty() {
+        0
+    } else {
+        digits.parse().map_err(|_| {
+            ParseError::Fatal("numeric value overflows 32-bit unsigned int ".to_string())
+        })?
+    };
+    if suffix.is_empty() {
+        return Ok(value);
+    }
+    let (shift, rest) = match suffix.as_bytes()[0] {
+        b'K' => (10, &suffix[1..]),
+        b'M' => (20, &suffix[1..]),
+        b'G' => (30, &suffix[1..]),
+        _ => return Err(ParseError::Incorrect(whole.to_string())),
+    };
+    let rest = rest.strip_prefix('i').unwrap_or(rest);
+    let rest = rest.strip_prefix('B').unwrap_or(rest);
+    if !rest.is_empty() {
+        return Err(ParseError::Incorrect(whole.to_string()));
+    }
+    if value > (u32::MAX >> shift) {
+        return Err(ParseError::Fatal(
+            "numeric value overflows 32-bit unsigned int ".to_string(),
+        ));
+    }
+    value <<= shift;
+    Ok(value)
+}
+
+/// `parseCompressionParameters`: comma-separated `key=value`, twelve keys, each with a long and a
+/// short spelling. An unknown key, a missing `=`, an empty field or a trailing comma is the
+/// reference's `badUsage`, which this reports as the whole argument.
+fn parse_zstd_parameters(raw: &str, whole: &str, options: &mut Options) -> Result<(), ParseError> {
+    let incorrect = || ParseError::Incorrect(whole.to_string());
+    if raw.is_empty() {
+        return Err(incorrect());
+    }
+    for field in raw.split(',') {
+        if field.is_empty() {
+            return Err(incorrect());
+        }
+        let Some((key, value)) = field.split_once('=') else {
+            return Err(incorrect());
+        };
+        let value = read_zstd_value(whole, value)?;
+        let slot = match key {
+            "windowLog" | "wlog" => &mut options.zstd.window_log,
+            "chainLog" | "clog" => &mut options.zstd.chain_log,
+            "hashLog" | "hlog" => &mut options.zstd.hash_log,
+            "searchLog" | "slog" => &mut options.zstd.search_log,
+            "minMatch" | "mml" => &mut options.zstd.min_match,
+            "targetLength" | "tlen" => &mut options.zstd.target_length,
+            "strategy" | "strat" => &mut options.zstd.strategy,
+            "overlapLog" | "ovlog" => &mut options.zstd.overlap_log,
+            "ldmHashLog" | "lhlog" => &mut options.zstd.ldm_hash_log,
+            "ldmMinMatch" | "lmml" => &mut options.zstd.ldm_min_match,
+            "ldmBucketSizeLog" | "lblog" => &mut options.zstd.ldm_bucket_size_log,
+            "ldmHashRateLog" | "lhrlog" => &mut options.zstd.ldm_hash_rate_log,
+            _ => return Err(incorrect()),
+        };
+        *slot = Some(value);
+    }
+    Ok(())
 }
 
 /// The reference's `readU32FromChar` for the thread count: a non-negative decimal, with the same

@@ -113,6 +113,25 @@ impl Strategy {
         }
     }
 
+    /// The inverse of [`Self::reference_id`], for a `--zstd=strat=#` value.
+    ///
+    /// Zero is the reference's "keep the level's strategy" and answers `None`; so does any number
+    /// outside `1..=9`, which `ZSTD_CCtx_setParameter` would reject with `parameter_outOfBound`.
+    pub const fn from_reference_id(id: u32) -> Option<Self> {
+        match id {
+            1 => Some(Self::Fast),
+            2 => Some(Self::DFast),
+            3 => Some(Self::Greedy),
+            4 => Some(Self::Lazy { depth: 1 }),
+            5 => Some(Self::Lazy { depth: 2 }),
+            6 => Some(Self::BtLazy2),
+            7 => Some(Self::BtOpt),
+            8 => Some(Self::BtUltra),
+            9 => Some(Self::BtUltra2),
+            _ => None,
+        }
+    }
+
     /// Whether the matcher can run this strategy.
     ///
     /// Every strategy `ZSTD_defaultCParameters` names now runs, so this answers `true`
@@ -260,6 +279,23 @@ impl Strategy {
     pub const fn uses_dfast_window(self) -> bool {
         matches!(self, Strategy::DFast)
     }
+}
+
+/// The seven `ZSTD_compressionParameters` fields `--zstd=` can name, with the reference's
+/// "zero means keep the level's value" convention expressed as `None`.
+///
+/// Kept separate from [`CompressionParameters`] because the two answer different questions: this
+/// is what the user asked for, the other is what the engine resolved for a particular source.
+/// `-vvvv` prints this over the resolved row, exactly as `printActualCParams` does.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompressionParameterOverrides {
+    pub window_log: Option<u32>,
+    pub chain_log: Option<u32>,
+    pub hash_log: Option<u32>,
+    pub search_log: Option<u32>,
+    pub min_match: Option<u32>,
+    pub target_length: Option<u32>,
+    pub strategy: Option<u32>,
 }
 
 /// Everything that decides what the encoder emits, per level.
@@ -755,6 +791,176 @@ impl CompressionParameters {
         parameters
     }
 
+    /// Apply a `--zstd=` set over this (already source-adjusted) row, the way
+    /// `ZSTD_getCParamsFromCCtxParams` does.
+    ///
+    /// The order matters and is the reference's:
+    ///
+    /// 1. the row is resolved for `(level, srcSize)` by [`Self::for_size`];
+    /// 2. a non-zero override replaces the field (`ZSTD_overrideCParams`);
+    /// 3. `ZSTD_adjustCParams_internal` runs again, which shrinks the window to the source,
+    ///    `hashLog` to `windowLog + 1` and `chainLog` so the strategy's cycle fits the window.
+    ///
+    /// Step 3 is why `--zstd=clog=23` on a 100 KB source does not end up with a 23-bit chain:
+    /// the reference gets 18 there, and a port that skipped the second adjust would size a table
+    /// four times wider and find different matches.
+    ///
+    /// `minMatch` is clamped per strategy the way each match finder clamps it: 3..=6 for the
+    /// optimal parsers (which have the reference's `hashLog3` path for three-byte matches),
+    /// 4..=6 for the lazy family, and 4..=7 for `fast`/`dfast`, whose hash key is the number.
+    #[must_use]
+    pub fn with_overrides(
+        self,
+        overrides: &CompressionParameterOverrides,
+        src_size: Option<u64>,
+    ) -> Self {
+        let mut parameters = self;
+        let value = |field: Option<u32>| match field {
+            Some(0) | None => None,
+            Some(value) => Some(value),
+        };
+        if let Some(window_log) = value(overrides.window_log) {
+            parameters.window_log = window_log;
+        }
+        if let Some(chain_log) = value(overrides.chain_log) {
+            parameters.chain_log = Some(chain_log);
+        }
+        if let Some(hash_log) = value(overrides.hash_log) {
+            parameters.hash_log = Some(hash_log);
+        }
+        if let Some(search_log) = value(overrides.search_log) {
+            parameters.search_log = Some(search_log);
+        }
+        if let Some(min_match) = value(overrides.min_match) {
+            // The match finders clamp `minMatch` themselves, and the bounds differ by search:
+            // `zstd_fast.c` and `zstd_double_fast.c` hash exactly `minMatch` bytes (4..7),
+            // `zstd_lazy.c` uses `BOUNDED(4, minMatch, 6)`, and `zstd_opt.c` uses
+            // `BOUNDED(3, minMatch, 6)`. Without the clamp `--zstd=mml=7` at `-19` asked this
+            // port's tree for a seven-byte key where the reference uses six: 29 222 bytes against
+            // its 28 482 on 100 000 bytes of `datagen`.
+            let (floor, cap) = match parameters.strategy {
+                Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => (3, 6),
+                Strategy::Fast | Strategy::DFast => (4, 7),
+                _ => (4, 6),
+            };
+            parameters.min_match = min_match.clamp(floor, cap) as usize;
+        }
+        if let Some(target_length) = value(overrides.target_length) {
+            parameters.target_length = Some(target_length);
+        }
+        if let Some(strategy) = value(overrides.strategy) {
+            if let Some(strategy) = Strategy::from_reference_id(strategy) {
+                parameters.strategy = strategy;
+            }
+        }
+        parameters = parameters.adjusted_to_source(src_size);
+        // `nbAttempts = 1 << searchLog` is what the row's chain depth records, and a strategy
+        // override can move the row onto a search that reads it: level 3 is `dfast`, whose row
+        // answers 0 here, and `--zstd=strat=6` puts it on `btlazy2` with the same `searchLog`
+        // the row already named.
+        if parameters.search_log.is_some() {
+            let search_log = parameters.search_log.unwrap_or(0).min(8);
+            parameters.chain_depth = ((1u32 << search_log) - 1).min(255) as u8;
+        }
+        parameters.window_blocks = Self::window_blocks_for(parameters.window_log, src_size);
+        parameters.row_finder =
+            parameters.strategy.supports_row_finder() && parameters.window_log > 14;
+        parameters.block_splitter =
+            parameters.strategy.uses_opt_parser() && parameters.window_log >= 17;
+        parameters
+    }
+
+    /// `ZSTD_adjustCParams_internal`'s second half, with no dictionary: the window follows the
+    /// source, `hashLog` is capped at `windowLog + 1`, and `chainLog` is shrunk so the strategy's
+    /// `cycleLog` fits the window.
+    fn adjusted_to_source(mut self, src_size: Option<u64>) -> Self {
+        const HASH_LOG_MIN: u32 = 6;
+        const WINDOW_LOG_ABSOLUTEMIN: u32 = 10;
+        let Some(size) = src_size else {
+            return self;
+        };
+        let src_log = if size < (1u64 << HASH_LOG_MIN) {
+            HASH_LOG_MIN
+        } else {
+            (size - 1).ilog2() + 1
+        };
+        if self.window_log > src_log {
+            self.window_log = src_log;
+        }
+        if self.window_log < WINDOW_LOG_ABSOLUTEMIN {
+            self.window_log = WINDOW_LOG_ABSOLUTEMIN;
+        }
+        if let Some(hash_log) = self.hash_log {
+            if hash_log > self.window_log + 1 {
+                self.hash_log = Some(self.window_log + 1);
+            }
+        }
+        if let Some(chain_log) = self.chain_log {
+            let cycle_log = match self.strategy {
+                Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => {
+                    chain_log.saturating_sub(1)
+                }
+                _ => chain_log,
+            };
+            if cycle_log > self.window_log {
+                self.chain_log = Some(chain_log - (cycle_log - self.window_log));
+            }
+        }
+        self
+    }
+
+    /// How many whole 128 KiB blocks a window of `window_log` needs for a source of `src_size`.
+    ///
+    /// The count is what the matcher allocates; the exponent is what the frame advertises. Below
+    /// one block the exponent is what the matcher is given, so the count is one.
+    fn window_blocks_for(window_log: u32, src_size: Option<u64>) -> usize {
+        let cap_blocks = if window_log >= 17 {
+            1usize << (window_log - 17)
+        } else {
+            1
+        };
+        match src_size {
+            None => cap_blocks,
+            Some(size) => {
+                let block = super::match_generator::SLICE_SIZE as u64;
+                let mut needed = size.div_ceil(block);
+                if needed == 0 {
+                    needed = 1;
+                }
+                needed.min(cap_blocks as u64) as usize
+            }
+        }
+    }
+
+    /// `printActualCParams`'s line with `--zstd=` applied: the resolved row, with every non-zero
+    /// request printed as the user wrote it.
+    ///
+    /// This is deliberately *not* [`Self::display_line`] over the final parameters. The reference
+    /// prints `ZSTD_getCParams(level, fileSize, 0)` and then pastes the requested values over it
+    /// without re-running `ZSTD_adjustCParams_internal`; so `-3 --zstd=wlog=18` on a 100 KB file
+    /// prints `wlog=18` even though the frame uses 17, and the combined
+    /// `--zstd=wlog=23,clog=23,hlog=22,...` prints 23/23/22.
+    pub fn display_line_with(
+        &self,
+        overrides: &CompressionParameterOverrides,
+    ) -> alloc::string::String {
+        let value = |field: Option<u32>| match field {
+            Some(0) | None => None,
+            Some(value) => Some(value),
+        };
+        let wlog = value(overrides.window_log).unwrap_or(self.window_log);
+        let clog = value(overrides.chain_log).unwrap_or_else(|| self.chain_log.unwrap_or(wlog));
+        let hlog = value(overrides.hash_log).unwrap_or_else(|| self.hash_log.unwrap_or(wlog + 1));
+        let slog = value(overrides.search_log).unwrap_or(self.search_log.unwrap_or(0));
+        let mml = value(overrides.min_match).unwrap_or(self.min_match as u32);
+        let tlen = value(overrides.target_length).unwrap_or(self.target_length.unwrap_or(0));
+        let strategy =
+            value(overrides.strategy).unwrap_or_else(|| u32::from(self.strategy.reference_id()));
+        alloc::format!(
+            "--zstd=wlog={wlog},clog={clog},hlog={hlog},slog={slog},mml={mml},tlen={tlen},strat={strategy}"
+        )
+    }
+
     /// A numeric level's row, translated into this crate's parameters.
     ///
     /// The reference resolves `(level, srcSize)` in two steps and both are reproduced here:
@@ -771,18 +977,18 @@ impl CompressionParameters {
     ///    to `windowLog` - or `windowLog + 1` for the tree strategies, whose `cycleLog` is one
     ///    below their `chainLog`.
     ///
-    /// Two deliberate divergences, both visible in the fields:
+    /// One deliberate divergence, visible in the fields:
     ///
-    /// * `min_match` is floored at [`super::match_generator::MIN_MATCH_LEN`] (5). Eighteen of
-    ///   the 81 rows ask for 4 - levels 2 to 9 in the `<= 16 KB` band, 4 to 9 in `<= 128 KB`,
-    ///   and 3 and 7 to 9 in `<= 256 KB` - which this crate cannot emit: 5 is the shortest match
-    ///   the format's sequence codes allow here, and dfast/`fast` also use the number as a hash
-    ///   key length, so a 4 would change which bytes are hashed as well as the shortest
-    ///   sequence.
     /// * `window_blocks` cannot go below one 128 KiB block, so a source under 128 KiB declares
     ///   `windowLog` 17 where the reference declares what the source needs (10 for a 1 KiB
     ///   frame). Nothing about the compressed bytes changes - the input is one block either
     ///   way - but the header's promise is larger.
+    ///
+    /// `min_match` keeps the row's value down to the floor each search can use, which is the
+    /// reference's own: 3 for the optimal parsers (`zstd_opt.c`'s `hashLog3` path finds
+    /// three-byte matches), 4 for `fast`/`dfast`/`greedy`/`lazy`/`btlazy2` (their templates and
+    /// `BOUNDED` calls reject anything shorter). Only `fast` and `dfast` keep the top of the
+    /// range at 7; the others stop at 6.
     const fn for_numeric_level(level: NumericLevel, src_size: Option<u64>) -> Self {
         // `ZSTD_HASHLOG_MIN` and `ZSTD_WINDOWLOG_ABSOLUTEMIN` from the reference.
         const HASH_LOG_MIN: u32 = 6;

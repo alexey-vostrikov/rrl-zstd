@@ -269,6 +269,22 @@ pub(crate) struct CompressState<M: Matcher> {
     /// The id written into the frame header so a decoder can pick the same dictionary. `None` is a
     /// frame that needs none, which is what a raw-content dictionary carries - it has no id.
     pub(crate) dictionary_id: Option<u32>,
+    /// `ZSTD_c_targetCBlockSize`, zero when the parameter is not set.
+    ///
+    /// A non-zero value asks the block encoder to divide one match pass into blocks whose
+    /// compressed size is around this many bytes. The reference does that in its super-block
+    /// path; this port does it by choosing partition boundaries in
+    /// `blocks::compressed::compress_block_split`.
+    pub(crate) target_c_block_size: u32,
+    /// The four `ZSTD_c_ldm*` parameters as `--zstd=` named them, zero meaning "derive it".
+    ///
+    /// Stored rather than applied here because they only mean anything when LDM is on, and
+    /// `--long` is what turns it on. `LdmParams::adjust` then fills the zeros exactly as
+    /// `ZSTD_ldm_adjustParameters` does.
+    pub(crate) ldm_hash_log: u32,
+    pub(crate) ldm_min_match: u32,
+    pub(crate) ldm_bucket_size_log: u32,
+    pub(crate) ldm_hash_rate_log: u32,
     /// How many blocks this frame has already written.
     ///
     /// Only one decision needs it: whether a block is the frame's first, because the reference
@@ -314,6 +330,11 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
                 history: None,
                 dictionary_id: None,
                 blocks_written: 0,
+                target_c_block_size: 0,
+                ldm_hash_log: 0,
+                ldm_min_match: 0,
+                ldm_bucket_size_log: 0,
+                ldm_hash_rate_log: 0,
             },
             #[cfg(feature = "hash")]
             hasher: XxHash64::with_seed(0),
@@ -474,6 +495,49 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         self.content_size = enabled;
     }
 
+    /// Apply `--zstd=` to the matched parameters, then rebuild the match window from them.
+    ///
+    /// The row was already chosen for the source by the constructor, which is the reference's
+    /// first step; [`CompressionParameters::with_overrides`] does the remaining two, the override
+    /// and the second `ZSTD_adjustCParams_internal`. The matcher is rebuilt here rather than at
+    /// the next frame because `-vvvv` prints the result before any block is encoded.
+    pub fn set_compression_parameter_overrides(
+        &mut self,
+        overrides: &crate::encoding::parameters::CompressionParameterOverrides,
+    ) {
+        let parameters = self
+            .state
+            .parameters
+            .with_overrides(overrides, self.state.src_size);
+        Self::set_matcher_window(&mut self.state.matcher, &parameters);
+        self.state.parameters = parameters;
+    }
+
+    /// The four `ZSTD_c_ldm*` parameters `--zstd=` can name, zero meaning "derive it".
+    ///
+    /// They take effect when `--long` turns LDM on; setting them without it is what the reference
+    /// does too - the values are stored in the prefs and never reach a matcher that is off.
+    pub fn set_ldm_parameters(
+        &mut self,
+        hash_log: u32,
+        min_match: u32,
+        bucket_size_log: u32,
+        hash_rate_log: u32,
+    ) {
+        self.state.ldm_hash_log = hash_log;
+        self.state.ldm_min_match = min_match;
+        self.state.ldm_bucket_size_log = bucket_size_log;
+        self.state.ldm_hash_rate_log = hash_rate_log;
+    }
+
+    /// `ZSTD_c_targetCBlockSize`: aim for compressed blocks of about `target` bytes.
+    ///
+    /// Zero turns the behaviour off. The value is the user's; the reference's floor and ceiling
+    /// are checked by the CLI before this is called.
+    pub fn set_target_c_block_size(&mut self, target: u32) {
+        self.state.target_c_block_size = target;
+    }
+
     /// `--long=N`: turn the reference's long-distance matcher on with a window of `2^N` bytes.
     ///
     /// What the reference does for this flag is three things (`zstdcli.c:1155`): set
@@ -560,6 +624,10 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             .set_window_size(1usize << effective_window_log);
 
         let mut ldm = crate::encoding::ldm::LdmParams::new(effective_window_log);
+        ldm.hash_log = self.state.ldm_hash_log;
+        ldm.min_match_length = self.state.ldm_min_match;
+        ldm.bucket_size_log = self.state.ldm_bucket_size_log;
+        ldm.hash_rate_log = self.state.ldm_hash_rate_log;
         ldm.adjust(self.state.parameters.strategy.reference_id());
         self.state.matcher.set_ldm(Some(ldm));
     }
@@ -670,6 +738,11 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 history: None,
                 dictionary_id: None,
                 blocks_written: 0,
+                target_c_block_size: 0,
+                ldm_hash_log: 0,
+                ldm_min_match: 0,
+                ldm_bucket_size_log: 0,
+                ldm_hash_rate_log: 0,
             },
             compression_level,
             #[cfg(feature = "hash")]

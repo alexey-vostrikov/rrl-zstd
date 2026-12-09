@@ -81,7 +81,20 @@ fn run_in(dir: &Path, args: &[&str], stdin: Option<&[u8]>) -> Output {
         let writer = scope.spawn(move || {
             if let Some(bytes) = stdin {
                 use std::io::Write;
-                child_stdin.write_all(bytes).expect("write stdin");
+                // A refusal test feeds stdin to a binary that is supposed to reject its
+                // arguments and exit immediately (`--patch-from` with no `--stream-size` is
+                // code 42). Whether the write lands before that exit is a race: under a
+                // loaded test run the child wins, the pipe closes, and `write_all` returns
+                // BrokenPipe. That is the refusal happening, not a failure of this helper -
+                // the test asserts on the exit code and the message, which still arrive.
+                if let Err(error) = child_stdin.write_all(bytes) {
+                    assert_eq!(
+                        std::io::ErrorKind::BrokenPipe,
+                        error.kind(),
+                        "writing stdin failed: {}",
+                        error
+                    );
+                }
             }
             // Closed here rather than at drop: a `-d` with no input must see end-of-file, not wait.
             drop(child_stdin);

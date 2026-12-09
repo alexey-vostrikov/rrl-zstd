@@ -1,11 +1,12 @@
 # `--long`: what matches, and where it stops matching
 
 `--long[=N]` in the reference does three things (`zstdcli.c:1155`): it sets `windowLog`, it sets
-`ldmFlag`, and it raises the level ceiling as `--ultra` does. This crate implements the first two
-for the strategies whose block compressor can be cut around a long match - `greedy`, `lazy`,
-`lazy2`, `btlazy2` - and refuses the rest by name (`fast`, `dfast`, and the optimal parsers from
-`btopt` up). The refusals are recorded in `docs/cli-parity.md`; this note is about the part that
-does run.
+`ldmFlag`, and it raises the level ceiling as `--ultra` does. This crate now implements the first
+two for every strategy: the flag is accepted, the window resolves the way the reference resolves it
+(`ZSTD_adjustCParams_internal`), and every strategy takes the path `ZSTD_ldm_blockCompress` takes -
+the block cut at each long match for the strategies below `btopt`, the sequences offered to the
+optimal parser as candidates from `btopt` up. What still differs from the reference on some corners
+is listed at the end of this note; the parts that are byte-identical are measured below.
 
 ## The oracle has to be one-shot, and it has to have `--long` too
 

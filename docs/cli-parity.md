@@ -147,6 +147,14 @@ pattern the two binaries are now byte-identical at 999, 1000, 2000, 10 000 and 1
 `datagen -P80` at the same values. The non-monotonic curve at `--fast=1024` (93 294 B) is the step
 aliasing against the input's period, and it is reproduced rather than flattened.
 
+That equality is a property of those inputs, not of the whole axis. On compressible
+*non-periodic* input the two still differ, and they did before this task as well - a build from
+`6f90a69` gives the same numbers as the current one, so the floor was never the cause. Measured on
+1.2 MB of the reference's own C sources (`--fast=N`, ours against `/tmp/ref-nomt/zstd`): 50 →
+837 547 against 837 950, 100 → 1 007 802 against 1 005 171, 200 → 1 130 278 against 1 126 317,
+500 → 1 206 197 against 1 204 550. So the axis reaches -131072 and the frames decode everywhere,
+but byte parity on real data is still open - ZSTD-4.45.
+
 Opening the axis also exposed a latent matcher bug that the 999 clamp had hidden: an attempted
 block that was stored raw left the matcher's repeat history ahead of the decoder's, so the next
 block's repeat codes named offsets the decoder never had. It first showed at `--fast=4000` on the

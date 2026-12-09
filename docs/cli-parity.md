@@ -514,7 +514,11 @@ reset; the rest had none. `block_opens_segment` required `max_window_size > bloc
 would reset the cursors, which is false at window 17 and true at every other window the ladder
 offers, so the reset never fired exactly where it was needed. ZSTD-4.49 removed that conjunct and
 took those 15 points to zero. `fast` does not walk that branch at all - its flat window has no
-search tables to reset - so level 1 is still open, in ZSTD-4.50.
+search tables to reset - so level 1 is still open, in ZSTD-4.51. That one needed its own rule:
+`ZSTD_compressBlock_fast_noDict_generic` opens with `ip0 += (ip0 == prefixStart)`, and with the window
+equal to one block `ZSTD_window_enforceMaxDist` puts `prefixStart` at each block's first byte, so the
+skip is not a frame-opening special case at all. Twenty-one of thirty seed-and-size combinations close
+with that; nine remain.
 
 The boundary is worth recording because it says the failure is not "a slide" as such: inputs of
 131 072 and 262 144 bytes (one and two blocks) matched, and the divergence begins at the **third**
@@ -522,6 +526,15 @@ block. At window 17 the slide falls exactly at 262 144 - the end of the second b
 input slides and then has no data left to compress with the wrong cursor. The third block is the
 first one that is compressed *after* a slide, and that is where an unreset cursor first has anything
 to get wrong.
+
+`--size-hint` reaches the same corner from the other side: it is the flag that lets a caller ask for a
+window smaller than a block, and for a while this port quantised every window up to 128 KiB. That is
+closed, but checking it has a trap worth writing down. **The hint only acts when the source size is
+unknown.** Compressing a file by path, the reference ignores it - `-19 --size-hint=1024` and
+`--size-hint=2097152` both give 484 787 bytes on 2 MiB - and so does this port, so a comparison by
+path passes for the wrong reason. Through stdin it bites: 65 536 bytes at level 19 give 30 421 /
+22 102 / 19 394 / 19 039 / 18 972 for hints 1024 / 4096 / 16384 / 32768 / 65536, identical to the
+reference at each. Feed the flag a path and you have measured nothing.
 
 ## The frame's first block is never RLE
 

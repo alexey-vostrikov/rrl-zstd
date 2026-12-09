@@ -1325,10 +1325,13 @@ fn training_writes_a_dictionary_the_reference_accepts() {
 
     // Without the dictionary the frame cannot be decoded, and the run has to say so rather than
     // produce a short file: a frame whose header names a dictionary id is not decodable alone.
+    // The sentence is the reference's `dictionary_wrong` string (`error_private.c:46`), capital D
+    // included - a lowercase `dictionary` test passed only while this check was skipped for want
+    // of a reference, and the crates' own message is the interface.
     let without = run(&scratch, &["-dcq", "rec0.zst"]);
     assert_ne!(0, code(&without), "без словаря кадр обязан не читаться");
     assert!(
-        stderr(&without).contains("dictionary"),
+        stderr(&without).contains("Dictionary mismatch"),
         "отказ обязан назвать причину: {}",
         stderr(&without)
     );

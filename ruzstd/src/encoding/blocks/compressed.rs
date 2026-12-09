@@ -363,7 +363,25 @@ pub fn compress_block_split<M: Matcher>(
     // encoded block or one per partition - so an early `None` means no block, and the caller has
     // already committed the source. With no partitions the `splits.is_empty()` path below emits the
     // single block exactly as the reference does when its splitter is off.
-    let splits = if state.parameters.block_splitter {
+    let splits = if state.target_c_block_size != 0 {
+        // `ZSTD_c_targetCBlockSize`: the reference divides the sequence store into sub-blocks
+        // whose compressed size is around the target (`ZSTD_compressSubBlock_multi`). Its own
+        // budget is an entropy estimate over the sequences, and so is this one - the difference
+        // is that this port writes each partition as an independent block with its own tables
+        // instead of sharing the first sub-block's entropy. The blocks are therefore valid and
+        // close to the requested size, but not the reference's bytes.
+        derive_target_splits(
+            block_src.len(),
+            &literals,
+            &codes,
+            &state.fse_tables,
+            prev_table.as_ref(),
+            state.parameters.strategy,
+            &src_offsets,
+            state.compressed_literals,
+            state.target_c_block_size,
+        )
+    } else if state.parameters.block_splitter {
         derive_block_splits(
             &literals,
             &codes,
@@ -1699,6 +1717,59 @@ fn estimate_block_size(
     seq_size + lit_size_est + 3
 }
 
+/// Cut points that aim each partition's compressed size at `target` bytes.
+///
+/// One estimate for the whole block gives the block's compression ratio; the uncompressed bytes
+/// that should land near `target` are then `target / ratio`, and every sequence boundary past
+/// that budget starts a new partition. This is the same "best effort" contract
+/// `ZSTD_compressSubBlock_multi` states, with a simpler budget: the reference prices each
+/// sub-block from the sequence histograms, while this uses the block's own estimate.
+#[allow(clippy::too_many_arguments)]
+fn derive_target_splits(
+    block_src_len: usize,
+    literals: &[u8],
+    codes: &[SeqCode],
+    fse_tables: &crate::encoding::frame_compressor::FseTables,
+    last_huff_table: Option<&huff0_encoder::HuffmanTable>,
+    strategy: crate::encoding::parameters::Strategy,
+    src_offsets: &[usize],
+    compressed_literals: bool,
+    target: u32,
+) -> alloc::vec::Vec<u32> {
+    let mut splits = alloc::vec::Vec::new();
+    if codes.len() < 2 || block_src_len == 0 {
+        return splits;
+    }
+    let target = target as usize;
+    let total = estimate_block_size(
+        literals,
+        codes,
+        fse_tables,
+        last_huff_table,
+        strategy,
+        compressed_literals,
+    );
+    // The block already fits, or does not compress at all: the reference emits it as one block
+    // (`ZSTD_compressSuperBlock` returns 0, and its caller writes the source raw).
+    if total <= target || total >= block_src_len {
+        return splits;
+    }
+    let budget = (target.saturating_mul(block_src_len) / total).max(1);
+    let mut partition_start = 0usize;
+    for (index, &position) in src_offsets
+        .iter()
+        .enumerate()
+        .take(codes.len())
+        .skip(1)
+    {
+        if position - partition_start >= budget {
+            splits.push(index as u32);
+            partition_start = position;
+        }
+    }
+    splits
+}
+
 /// `ZSTD_deriveBlockSplitsHelper` (`zstd_compress.c:4172`): price the two halves against the whole
 /// and recurse while the halves are cheaper.
 ///
@@ -2169,6 +2240,11 @@ mod section_direct {
             history: None,
             dictionary_id: None,
             blocks_written: 0,
+            target_c_block_size: 0,
+            ldm_hash_log: 0,
+            ldm_min_match: 0,
+            ldm_bucket_size_log: 0,
+            ldm_hash_rate_log: 0,
         }
     }
 

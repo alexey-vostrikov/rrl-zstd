@@ -219,11 +219,11 @@ pub const SUPPORT: &[Support] = &[
         Effect::Result,
         "not implemented; every named file is compressed",
     ),
-    no(
-        "--target-compressed-block-size",
-        Effect::Frame,
-        "block sizing is not implemented",
-    ),
+    // `ZSTD_c_targetCBlockSize`: the splitter divides one match pass into blocks whose
+    // compressed size is around the request. The reference's super-block path shares the first
+    // sub-block's entropy tables; this one writes each partition with its own, so the layout is
+    // close to the target but not byte-identical. `docs/cli-parity.md` says which half is exact.
+    ok("--target-compressed-block-size"),
     // `ZSTD_c_dictIDFlag = 0`: the frame omits the field, the dictionary is still applied.
     ok("--no-dictID"),
     // With `zlib` the flag is honoured for `zstd` and `gzip`; the other values are refused by the

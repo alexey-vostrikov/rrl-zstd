@@ -60,7 +60,7 @@ pub fn compress_fastest<M: Matcher>(
         // Strategies with the post-block splitter own the whole block: one match pass, then either
         // one encoded block or one per partition. They must not fall through to `compress_block`,
         // which would run the matcher a second time.
-        if state.parameters.strategy.uses_block_splitter() {
+        if state.parameters.strategy.uses_block_splitter() || state.target_c_block_size != 0 {
             compress_block_split(state, last_block, output);
             return;
         }

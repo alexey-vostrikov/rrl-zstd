@@ -880,6 +880,10 @@ pub fn parse_named<I: IntoIterator<Item = std::ffi::OsString>>(
     // `--fast` on the command line overrides it, because those assign `options.level` later in the
     // loop.
     apply_environment_level(&mut options);
+    // `g_displayLevel` is a global in the reference and it is read by `badUsage` *while* the
+    // arguments are still being parsed, so the level a refused key sees is the one reached by the
+    // keys before it. `-q --bogus` prints one line, `--bogus -q` prints the usage block too.
+    display_level_at_parse_store(options.display_level());
     let mut args: Vec<std::ffi::OsString> = args.into_iter().collect();
     args.reverse();
     // A stack, so `-o` can take the next argument without an index to thread through.
@@ -940,6 +944,23 @@ impl Options {
     pub fn passes_through_to(&self, to_stdout: bool) -> bool {
         self.pass_through.unwrap_or(self.force && to_stdout)
     }
+}
+
+/// `g_displayLevel` as `badUsage` sees it: the level reached so far, not the final one.
+///
+/// The reference keeps this in a global that `zstdcli.c:326-327` reads while the arguments are
+/// still being read, so a refused key prints the usage block only when `-q` has not come before it.
+/// A process reads its own arguments once, so a single cell is enough; the parser resets it on
+/// entry so a second parse in one process starts from the same place.
+static DISPLAY_LEVEL_AT_PARSE: std::sync::atomic::AtomicI16 = std::sync::atomic::AtomicI16::new(2);
+
+fn display_level_at_parse_store(level: i16) {
+    DISPLAY_LEVEL_AT_PARSE.store(level, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The display level when the parser stopped, for the caller that has to print the refusal.
+pub fn display_level_at_parse() -> i16 {
+    DISPLAY_LEVEL_AT_PARSE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn resolve(options: &mut Options) {
@@ -1050,8 +1071,14 @@ fn apply_long(
         "compress" => options.mode = Mode::Compress,
         "force" => options.force = true,
         "keep" => (),
-        "quiet" => options.quiet = options.quiet.saturating_add(1),
-        "verbose" => options.verbose = options.verbose.saturating_add(1),
+        "quiet" => {
+            options.quiet = options.quiet.saturating_add(1);
+            display_level_at_parse_store(options.display_level());
+        }
+        "verbose" => {
+            options.verbose = options.verbose.saturating_add(1);
+            display_level_at_parse_store(options.display_level());
+        }
         "recursive" => options.recursive = true,
         "version" => options.mode = Mode::Version,
         "help" => options.mode = Mode::FullHelp,
@@ -1423,8 +1450,14 @@ fn apply_short(
             // knows the key (`zstdcli.c:1044`), and the reference ignores it - its gzip member
             // never carries FNAME, which the flag comparison in `gzip-compat.sh` checks.
             'n' if options.gzip_name => (),
-            'q' => options.quiet = options.quiet.saturating_add(1),
-            'v' => options.verbose = options.verbose.saturating_add(1),
+            'q' => {
+                options.quiet = options.quiet.saturating_add(1);
+                display_level_at_parse_store(options.display_level());
+            }
+            'v' => {
+                options.verbose = options.verbose.saturating_add(1);
+                display_level_at_parse_store(options.display_level());
+            }
             'r' => options.recursive = true,
             'l' => options.mode = Mode::List,
             't' => {

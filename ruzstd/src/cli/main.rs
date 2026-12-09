@@ -96,10 +96,18 @@ fn main() -> ExitCode {
         Ok(options) => options,
         Err(error) => {
             // The reference's two shapes: an unacceptable key is followed by the short usage block,
-            // a key missing its argument is not.
-            eprintln!("{error}");
-            if matches!(error, args::ParseError::Incorrect(_)) {
-                eprint!("{}", USAGE);
+            // a key missing its argument is not. And `badUsage` (`zstdcli.c:324-328`) prints that
+            // block only when the display level has reached 2 - so `-q --zstd=foo` prints the one
+            // line and nothing else, while `--zstd=foo -q` still prints the block because the level
+            // was 2 when the key was read. `-qq` silences even the line. The level is the one the
+            // parser had reached, which is why it comes from the parse-time counter rather than
+            // from an `Options` that does not exist yet.
+            let level = args::display_level_at_parse();
+            if level >= 1 {
+                eprintln!("{error}");
+            }
+            if level >= 2 && matches!(error, args::ParseError::Incorrect(_)) {
+                eprint!("{USAGE}");
             }
             return ExitCode::from(1);
         }

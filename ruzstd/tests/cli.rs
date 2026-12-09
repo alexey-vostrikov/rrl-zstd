@@ -234,6 +234,46 @@ fn adapt_gives_the_frame_the_reference_window() {
     }
 }
 
+/// `badUsage` prints the short usage block only when the display level has reached 2
+/// (`zstdcli.c:324-328`), and the level is the one the parser has reached, not the final one. So
+/// `-q --bogus` prints the one line, `--bogus -q` prints the block as well, and `-qq` prints
+/// nothing at all. All three shapes measured against `/tmp/ref-nomt/zstd`.
+#[test]
+fn a_refused_key_prints_the_usage_the_way_the_reference_does() {
+    let scratch = Scratch::new("bad-usage");
+    scratch.input("tmp", 1024);
+
+    let quiet_first = run(&scratch, &["-q", "--bogus-flag", "-c", "tmp"]);
+    assert_eq!(1, code(&quiet_first));
+    assert_eq!(
+        "Incorrect parameter: --bogus-flag \n",
+        stderr(&quiet_first),
+        "-q before the refused key leaves the one line and no usage block"
+    );
+
+    let quiet_after = run(&scratch, &["--bogus-flag", "-q", "-c", "tmp"]);
+    assert_eq!(1, code(&quiet_after));
+    assert!(
+        stderr(&quiet_after).lines().count() > 20,
+        "-q after the refused key does not take the block back: {}",
+        stderr(&quiet_after).lines().count()
+    );
+    assert!(
+        stderr(&quiet_after).starts_with("Incorrect parameter: --bogus-flag \n"),
+        "{}",
+        stderr(&quiet_after)
+    );
+
+    // `-qq` is level 0, and `DISPLAYLEVEL(1, ...)` prints nothing there - not the line either.
+    let twice = run(&scratch, &["-qq", "--bogus-flag", "-c", "tmp"]);
+    assert_eq!(1, code(&twice));
+    assert!(
+        stderr(&twice).is_empty(),
+        "-qq silences the refusal itself: {:?}",
+        stderr(&twice)
+    );
+}
+
 /// `zstd -99 -f tmp` (line 168) and `zstd -5000000000` (line 169): a level above the maximum is
 /// reduced with the reference's warning, and a number that does not fit is an error.
 #[test]

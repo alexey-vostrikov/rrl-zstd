@@ -3620,6 +3620,16 @@ pub(crate) struct MatchGenerator {
     /// The reference gets the same effect from `ip += (dictAndPrefixLength == 0)` at the top of
     /// `ZSTD_compressBlock_lazy_generic`. See the comment there for what it changes in the frames.
     block_opens_frame: bool,
+    /// Set on the first block of a contiguous segment after the reference's streaming input
+    /// buffer has slid (`ZSTD_compressBlock_lazy_generic`'s extDict variant:
+    /// `ip += (ip == prefixStart)`). The whole lazy family starts such a block one byte in,
+    /// exactly as it starts the frame's first block - and for a different reason: the byte at
+    /// `prefixStart` has no history *in the new segment*, while the old segment's bytes are
+    /// addressed through `dictBase`. Consumed by the first [`Self::next_sequence`] call.
+    ///
+    /// The optimal parsers do the same skip themselves in [`Self::opt_pass`], which is why this
+    /// flag is only read on the path that runs [`Self::next_sequence`].
+    block_opens_segment: bool,
     /// Gets updated when a new sequence is returned to point right behind that sequence
     last_idx_in_sequence: usize,
     /// The rest of a match longer than [`MAX_MATCH_LEN`]: (offset, remaining).
@@ -3798,6 +3808,7 @@ impl MatchGenerator {
             min_match: MIN_MATCH_LEN,
             insert_idx: 0,
             block_opens_frame: false,
+            block_opens_segment: false,
             lazy_skipping: false,
             price_model: super::opt::PriceModel::new(),
             compressed_literals: true,
@@ -3833,6 +3844,7 @@ impl MatchGenerator {
         self.lazy_skipping = false;
         self.pending_long = None;
         self.block_opens_frame = false;
+        self.block_opens_segment = false;
         self.rep = crate::encoding::offset_history::INITIAL_REP_OFFSETS;
         self.fast = None;
         self.dfast = None;
@@ -3865,8 +3877,9 @@ impl MatchGenerator {
         // `WINDOW_START_INDEX` bytes: with positions starting at zero the search at this position
         // could not see position zero, so the repeat candidate won by default and lazy shifted one
         // byte away from the reference instead of towards it.
-        if self.block_opens_frame {
+        if self.block_opens_frame || self.block_opens_segment {
             self.block_opens_frame = false;
+            self.block_opens_segment = false;
             // The reference's `ZSTD_insertAndFindFirstIndex(ms, ip)` runs from `nextToUpdate` up to
             // the search position, so position zero enters the chain before the search one byte
             // in - which is what lets a hash-chain level find it there.
@@ -6927,6 +6940,7 @@ impl MatchGenerator {
         // A block nobody searches does not open anything: the next block that does search has
         // history behind it and must not start one byte in.
         self.block_opens_frame = false;
+        self.block_opens_segment = false;
     }
 
     /// The current block of whichever flat-window strategy is running, if any.
@@ -7032,6 +7046,7 @@ impl MatchGenerator {
         self.insert_idx = 0;
         self.lazy_skipping = false;
         self.pending_long = None;
+        self.block_opens_segment = false;
     }
 
     /// Add a new window entry. Will panic if the last window entry hasn't been processed properly.
@@ -7251,6 +7266,16 @@ impl MatchGenerator {
         // behind it.
         let history = self.flat.len() - len > WINDOW_START_INDEX;
         self.block_opens_frame = self.window.len() == 1 && !history;
+        // `ZSTD_compressBlock_lazy_extDict_generic` starts at `prefixStart + 1`. That is the first
+        // block of every contiguous segment the streaming buffer opens, which [`Self::slides_at`]
+        // names. The first block of the frame is the `noDict` case handled just above; requiring
+        // the block to stay inside the declared window keeps a window of one block from taking a
+        // skip the reference does not take there (with `window == block` the extDict is
+        // invalidated by `ZSTD_window_enforceMaxDist` and the noDict loop runs instead).
+        let block_start = self.flat_dropped + self.flat.len() - len;
+        let block_bytes = SLICE_SIZE.min(self.max_window_size);
+        self.block_opens_segment = self.max_window_size > block_bytes
+            && Self::slides_at(block_start, self.max_window_size, block_bytes);
     }
 
     /// Reserve space for a new window entry

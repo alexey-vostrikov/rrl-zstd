@@ -390,6 +390,20 @@ pub trait Matcher {
     /// Called once, right after a reset and before the first block, so the first block can find
     /// matches inside the dictionary. A matcher with no search of its own has nothing to seed.
     fn seed_dictionary(&mut self, _content: &[u8]) {}
+
+    /// `ZSTD_CCtx_refPrefix`: bytes appended as a *non-contiguous* history.
+    ///
+    /// The reference loads a prefix into the window exactly as it loads a dictionary, but the
+    /// source arrives in a different buffer, so `ZSTD_window_update` makes the prefix the
+    /// extDict: `dictLimit` becomes the source's first byte and `lowLimit` stays at the prefix's
+    /// first byte. `ZSTD_compressBlock_lazy_generic` then sees `dictAndPrefixLength == 0` and
+    /// starts its search one byte into the first block. A matcher that does not distinguish the
+    /// two seeds treats the prefix as contiguous with the source and searches from byte zero.
+    ///
+    /// The default keeps a matcher with no search of its own unchanged.
+    fn seed_prefix(&mut self, content: &[u8]) {
+        self.seed_dictionary(content);
+    }
 }
 
 #[derive(PartialEq, Eq, Debug)]

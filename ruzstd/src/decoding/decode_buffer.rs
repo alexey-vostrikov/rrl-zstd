@@ -177,6 +177,11 @@ impl DecodeBuffer {
                 let high = low + match_length;
                 let dict_slice = &self.dict_content[low..high];
                 self.buffer.extend(dict_slice);
+                // The whole match came from the dictionary, so `repeat` above the branch is not
+                // reached. The frame offset has to advance anyway: without this the positional
+                // dump stopped at the first all-dictionary match, and every sequence after it
+                // carried the offset of a literal.
+                self.total_output_counter += match_length as u64;
             }
             Ok(())
         } else {

@@ -7,6 +7,9 @@ This document records the changes made between versions, starting with version 0
 * CLI: implement the `-b` benchmark mode: `-e`/`-i`/`-S`/`-B`, compression and decompression
   measurement, multi-file decode-only with `ZSTD_findDecompressedSize` and the reference's
   `Error 30`/`Error 32` outcomes
+* CLI: `--patch-from` frames are byte-identical to the reference's across levels 1, 5, 9, 13 and
+  19 at 20 KB to 1 MiB. The prefix is now indexed for long-distance matching and is treated as
+  the first source block's extDict, which starts the lazy and optimal searches one byte in
 * CLI: accept `-T`, `--threads`, `--jobsize`/`-B`, `--auto-threads`, `--single-thread` and
   `--rsyncable` the way a zstd 1.6.0 build without `ZSTD_MULTITHREAD` does, with its messages and
   refusals; the frame remains single-threaded

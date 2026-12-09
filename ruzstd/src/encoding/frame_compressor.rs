@@ -838,8 +838,9 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             // Both variants seed the same way today: this crate does not yet load a formatted
             // dictionary's entropy tables, so the *content* is all either one contributes. The
             // match is exhaustive so that adding that load later cannot be forgotten here.
-            let content = match history {
-                History::Dictionary(content) | History::Prefix(content) => content,
+            let (content, is_prefix) = match history {
+                History::Dictionary(content) => (content, false),
+                History::Prefix(content) => (content, true),
             };
             let window = self.state.matcher.window_size() as usize;
             let tail = if content.len() > window {
@@ -847,7 +848,14 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             } else {
                 content
             };
-            self.state.matcher.seed_dictionary(&tail);
+            // The two entry points put the bytes in the same place but do not leave the window in
+            // the same shape: a prefix arrives from a separate buffer, so the first source block is
+            // a non-contiguous segment and the prefix is its extDict. See `Matcher::seed_prefix`.
+            if is_prefix {
+                self.state.matcher.seed_prefix(&tail);
+            } else {
+                self.state.matcher.seed_dictionary(&tail);
+            }
         }
         self.state.last_huff_table = None;
         self.state.rep_offsets = super::offset_history::INITIAL_REP_OFFSETS;

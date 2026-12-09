@@ -3050,7 +3050,13 @@ impl Matcher for MatchGeneratorDriver {
     /// The dictionary is history, and `load_dictionary_content` is where that history is appended
     /// without being searched as a block.
     fn seed_dictionary(&mut self, content: &[u8]) {
-        self.load_dictionary_content(content);
+        self.load_dictionary_content(content, false);
+    }
+
+    /// See [`Matcher::seed_prefix`]: the same bytes, but the source that follows opens a new
+    /// segment and the prefix becomes its extDict.
+    fn seed_prefix(&mut self, content: &[u8]) {
+        self.load_dictionary_content(content, true);
     }
 
     fn get_next_space(&mut self) -> Vec<u8> {
@@ -3162,7 +3168,7 @@ impl MatchGeneratorDriver {
     /// block, with `suffix_idx` and `last_idx_in_sequence` reset to zero, and the first real block
     /// would then be searched from the wrong cursor. This appends the bytes and leaves the cursors
     /// past them, which is where a block boundary after history belongs.
-    pub(crate) fn load_dictionary_content(&mut self, content: &[u8]) {
+    pub(crate) fn load_dictionary_content(&mut self, content: &[u8], is_prefix: bool) {
         if content.is_empty() {
             return;
         }
@@ -3171,6 +3177,36 @@ impl MatchGeneratorDriver {
         space.extend_from_slice(content);
         let len = space.len();
         self.commit_space(space);
+        // `ZSTD_loadDictionaryContent` loads the whole dictionary into the LDM table as well
+        // (`if (loadLdmDict) { ZSTD_ldm_fillHashTable(ls, ip, iend, ...); }`), so a long match can
+        // reach into it from the first block. Without this the LDM table only holds positions of
+        // the source's own blocks, and on `--patch-from` at 1 MiB the prefix bought almost nothing:
+        // 19 813 bytes at level 1 against the reference's 135, where the difference is one long
+        // match from the prefix. The dictionary is already in the flat buffer/window here, so the
+        // fill uses the same coordinates as the search below.
+        if self.match_generator.ldm.is_some() {
+            let generator = &mut self.match_generator;
+            let mut ldm = generator.ldm.take().expect("checked just above");
+            if let Some(fast) = generator.fast.as_ref() {
+                let end = fast.buf.len();
+                ldm.fill_hash_table(&fast.buf, fast.dropped, end - len, end);
+            } else if let Some(dfast) = generator.dfast.as_ref() {
+                let end = dfast.buf.len();
+                ldm.fill_hash_table(&dfast.buf, dfast.dropped, end - len, end);
+            } else {
+                let end = generator.flat.len();
+                ldm.fill_hash_table(&generator.flat, generator.flat_dropped, end - len, end);
+            }
+            generator.ldm = Some(ldm);
+        }
+        // With a prefix the source is a separate buffer, so `ZSTD_window_update` makes the first
+        // source block non-contiguous: the prefix becomes its extDict. Record where the source
+        // will begin and let the next `add_data` open the segment there. Flat-window strategies
+        // have their own segment bookkeeping and return above.
+        if is_prefix && self.match_generator.own_window().is_none() {
+            self.match_generator.prefix_segment_start =
+                Some(self.match_generator.flat_dropped + self.match_generator.flat.len());
+        }
         // `ZSTD_fillHashTable` / `ZSTD_insertAndFindFirstIndex`: the reference does not merely
         // append the dictionary, it *indexes* every position of it, so the first block's search
         // finds what is already there. Skipping this left the dictionary buying nothing at all -
@@ -3655,6 +3691,14 @@ pub(crate) struct MatchGenerator {
     /// The optimal parsers do the same skip themselves in [`Self::opt_pass`], which is why this
     /// flag is only read on the path that runs [`Self::next_sequence`].
     block_opens_segment: bool,
+    /// Where the source's first block begins when a `--patch-from` prefix was seeded.
+    ///
+    /// `ZSTD_CCtx_refPrefix` hands the reference bytes from another buffer, so the first source
+    /// block is non-contiguous with the prefix: `ZSTD_window_update` moves `lowLimit` to the
+    /// prefix's first byte and `dictLimit` to the block's first byte. Consumed by the first
+    /// [`Self::add_data`] after the seed; a dictionary loaded with `ZSTD_CCtx_loadDictionary`
+    /// leaves it unset, because that path attaches the dictionary to the context instead.
+    prefix_segment_start: Option<usize>,
     /// The reference's `window.lowLimit` and `window.dictLimit` at the current block, in absolute
     /// frame positions. They are the two numbers `ZSTD_window_update` and
     /// `ZSTD_window_enforceMaxDist` maintain, and the lazy family reads them in two places beyond
@@ -3842,6 +3886,7 @@ impl MatchGenerator {
             insert_idx: 0,
             block_opens_frame: false,
             block_opens_segment: false,
+            prefix_segment_start: None,
             window_low_limit: WINDOW_START_INDEX,
             window_dict_limit: WINDOW_START_INDEX,
             lazy_skipping: false,
@@ -3887,6 +3932,7 @@ impl MatchGenerator {
         self.pending_long = None;
         self.block_opens_frame = false;
         self.block_opens_segment = false;
+        self.prefix_segment_start = None;
         self.window_low_limit = WINDOW_START_INDEX;
         self.window_dict_limit = WINDOW_START_INDEX;
         self.rep = crate::encoding::offset_history::INITIAL_REP_OFFSETS;
@@ -5780,11 +5826,21 @@ impl MatchGenerator {
         let window_bytes = self.max_window_size;
         let block_bytes = SLICE_SIZE.min(window_bytes);
         let abs_block_start = tree_base + block_start;
-        if abs_block_start > WINDOW_START_INDEX
-            && (abs_block_start - WINDOW_START_INDEX).is_multiple_of(window_bytes + block_bytes)
-        {
+        // A streaming refill is the reference's `prefixStart == istart`; it sets the same flag the
+        // lazy loop reads ([`Self::block_opens_segment`]). A `--patch-from` prefix opens one at the
+        // source's first block too, at an arbitrary offset: the prefix is its extDict, so
+        // `dictLimit` is this block's first byte and `lowLimit` is the prefix's. The slide test
+        // alone misses it, and level 13/19 frames stayed a byte short at 20 KB and 50 KB.
+        let opens_segment = self.block_opens_segment
+            || (abs_block_start > WINDOW_START_INDEX
+                && (abs_block_start - WINDOW_START_INDEX)
+                    .is_multiple_of(window_bytes + block_bytes));
+        if opens_segment && abs_block_start > WINDOW_START_INDEX {
             ip = 1;
         }
+        // Consumed here rather than in [`Self::next_sequence`]: the optimal parsers never take
+        // that path, and leaving it set would make the next block skip a byte it should search.
+        self.block_opens_segment = false;
 
         while ip < ilimit {
             let litlen = (ip - anchor) as u32;
@@ -7640,6 +7696,15 @@ impl MatchGenerator {
         let block_start = self.flat_dropped + self.flat.len() - len;
         let block_bytes = SLICE_SIZE.min(self.max_window_size);
         let segment_opens = Self::slides_at(block_start, self.max_window_size, block_bytes);
+        // A seeded `--patch-from` prefix makes the first source block non-contiguous with the
+        // history, whatever its absolute offset. The prefix is the extDict: `lowLimit` is its
+        // first byte and `dictLimit` this block's first byte. The lazy family reads
+        // `dictAndPrefixLength == 0` from that state and starts one byte in; the tree and optimal
+        // parsers see the same boundary through `window_dict_limit`.
+        let prefix_opens = self.prefix_segment_start == Some(block_start);
+        if prefix_opens {
+            self.prefix_segment_start = None;
+        }
         // `ZSTD_window_update` + `ZSTD_window_enforceMaxDist`, per block. A non-contiguous chunk
         // makes `dictLimit` the new segment's first byte and moves `lowLimit` to the old
         // `dictLimit` (then the overlap rule trims it to one window before the new segment); a
@@ -7649,6 +7714,9 @@ impl MatchGenerator {
         if block_start <= WINDOW_START_INDEX {
             self.window_low_limit = WINDOW_START_INDEX;
             self.window_dict_limit = WINDOW_START_INDEX;
+        } else if prefix_opens {
+            self.window_low_limit = WINDOW_START_INDEX;
+            self.window_dict_limit = block_start;
         } else if segment_opens {
             self.window_low_limit = block_start
                 .saturating_sub(self.max_window_size)
@@ -7665,7 +7733,8 @@ impl MatchGenerator {
                 self.window_dict_limit = self.window_low_limit;
             }
         }
-        self.block_opens_segment = segment_opens && self.window_low_limit < self.window_dict_limit;
+        self.block_opens_segment =
+            (segment_opens || prefix_opens) && self.window_low_limit < self.window_dict_limit;
     }
 
     /// Reserve space for a new window entry
@@ -10435,6 +10504,106 @@ mod window_equals_block {
                 .all(|&(at, offset, _)| at - offset >= segment_start),
             "a fast segment matched across the block's window bound: {:?}",
             matches
+        );
+    }
+
+    /// A `--patch-from` prefix is the source block's extDict, so the lazy loop starts one byte in.
+    ///
+    /// `ZSTD_CCtx_refPrefix` bytes arrive from a different buffer. On the first source block
+    /// `ZSTD_window_update` is therefore non-contiguous: `dictLimit` becomes the block's first
+    /// byte, `lowLimit` stays at the prefix's first byte, and `dictAndPrefixLength == 0` makes
+    /// `ZSTD_compressBlock_lazy_generic` move `ip` to the second byte. A matcher that treats the
+    /// prefix as contiguous searches byte zero instead: at level 5 on the 20 KB and 50 KB fixtures
+    /// that turned the reference's `1 literal, offset 498` into one match at offset 50 000 and a
+    /// frame 4 and 28 bytes too small.
+    ///
+    /// The fixture makes the two cursors take different matches. A five-byte key at the source's
+    /// first byte occurs once in the prefix (position 100), and its shifted copy - the key the
+    /// second byte would hash - occurs once at prefix position 200. The byte before that copy is
+    /// not the source's first byte, so the backwards extension cannot absorb the literal.
+    #[test]
+    fn a_prefix_seeded_before_the_source_makes_the_first_byte_a_literal() {
+        let mut prefix = alloc::vec![0u8; 4096];
+        let mut state = 0x1234_5678u32;
+        for byte in prefix.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
+        let key = [0xFFu8, 0x21, 0x43, 0x65, 0x87];
+        let at_first = 100;
+        let at_second = 200;
+        prefix[at_first..at_first + key.len()].copy_from_slice(&key);
+        prefix[at_first + key.len()] = 0xEE;
+        prefix[at_second - 1] = 0x00;
+        prefix[at_second..at_second + key.len() - 1].copy_from_slice(&key[1..]);
+        prefix[at_second + key.len() - 1] = 0xCC;
+
+        let mut source = alloc::vec![0u8; 64];
+        for byte in source.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
+        source[..key.len()].copy_from_slice(&key);
+        source[key.len()] = 0xDD;
+
+        let parameters =
+            CompressionParameters::for_size(CompressionLevel::numeric(5), Some(1 << 16));
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, parameters.window_blocks);
+        driver.reset_with(&parameters);
+        driver.seed_prefix(&prefix);
+        assert_eq!(
+            Some(prefix.len() + WINDOW_START_INDEX),
+            driver.match_generator.prefix_segment_start,
+            "seed marks where the source begins"
+        );
+
+        let mut space = driver.get_next_space_sized(source.len());
+        space.clear();
+        space.extend_from_slice(&source);
+        driver.commit_space(space);
+        assert!(
+            driver.match_generator.block_opens_segment,
+            "the first source block opens the prefix's extDict segment"
+        );
+
+        let mut cursor = 0usize;
+        let mut first = None;
+        driver.start_matching(|sequence| match sequence {
+            Sequence::Triple {
+                literals,
+                offset,
+                match_len,
+                ..
+            } => {
+                let start = cursor;
+                cursor += literals.len();
+                if first.is_none() {
+                    first = Some((start, literals.len(), offset, match_len));
+                }
+                cursor += match_len;
+            }
+            Sequence::Literals { literals } => cursor += literals.len(),
+        });
+        let (start, literals, offset, match_len) =
+            first.expect("the prefix key must produce a match");
+        assert_eq!(
+            0, start,
+            "the sequence's literals start at the source's first byte"
+        );
+        assert_eq!(1, literals, "the extDict block opens with one literal byte");
+        assert_eq!(
+            prefix.len() + 1 - at_second,
+            offset,
+            "the match after the literal must come from the shifted key"
+        );
+        assert_eq!(
+            key.len() - 1,
+            match_len,
+            "the shifted copy matches four bytes and differs after"
         );
     }
 }

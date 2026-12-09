@@ -21,7 +21,7 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
-use ruzstd::decoding::{decseqdump, StreamingDecoder};
+use ruzstd::decoding::{decseqdump, Dictionary, FrameDecoder, StreamingDecoder};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -34,8 +34,22 @@ fn main() {
 
     for path in &args {
         let frame = fs::read(path).unwrap_or_else(|e| panic!("cannot read {}: {}", path, e));
-        let mut decoder = StreamingDecoder::new(frame.as_slice())
-            .unwrap_or_else(|e| panic!("cannot start a decoder on {}: {}", path, e));
+        // `PATCH_FROM`: the frame was written with `--patch-from`, so its history is a raw
+        // prefix that the decoder has to be handed before the first frame is initialised.
+        let mut decoder = match std::env::var("PATCH_FROM") {
+            Ok(prefix_path) => {
+                let content = fs::read(&prefix_path)
+                    .unwrap_or_else(|e| panic!("cannot read {}: {}", prefix_path, e));
+                let mut frame_decoder = FrameDecoder::new();
+                frame_decoder
+                    .add_dict(Dictionary::from_raw_content(content))
+                    .unwrap_or_else(|e| panic!("cannot attach {}: {}", prefix_path, e));
+                StreamingDecoder::new_with_decoder(frame.as_slice(), frame_decoder)
+                    .unwrap_or_else(|e| panic!("cannot start a decoder on {}: {}", path, e))
+            }
+            Err(_) => StreamingDecoder::new(frame.as_slice())
+                .unwrap_or_else(|e| panic!("cannot start a decoder on {}: {}", path, e)),
+        };
         let mut decoded = Vec::new();
         // The dump is global to the process, so it is drained after every frame; a single drain at
         // the end would mix the sequences of neighbouring frames.

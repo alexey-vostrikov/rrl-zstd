@@ -1934,6 +1934,7 @@ impl BtTree {
     /// Links `curr` into the tree starting from `match_index`, and reports the best length found
     /// with how far that run reached. `insert_bt1` turns the second number into a skip for
     /// `ZSTD_updateTree_internal`; `insert_dubt1` wants only the links and ignores both.
+    #[allow(clippy::too_many_arguments)]
     fn descend(
         &mut self,
         data: &[u8],
@@ -1946,6 +1947,14 @@ impl BtTree {
         // (`zstd_lazy.c:303`). With a window narrower than the ring those two differ by exactly the
         // gap that left this port writing children the reference never writes.
         bt_low: usize,
+        // The position whose window bound gates the descent. `ZSTD_insertBt1` does **not** pass the
+        // node being inserted: it passes `target`, the position `ZSTD_updateTree_internal` is filling
+        // *toward*, and computes `windowLow = ZSTD_getLowestMatchIndex(ms, target, windowLog)`
+        // (`zstd_opt.c:463`). The two differ whenever the tree lags behind the search by fewer than
+        // `maxDist` bytes: the target's bound is the later one, so the reference drops candidates the
+        // node's own bound would still admit. `ZSTD_insertDUBT1` is the other way round and passes
+        // its own `curr` (`zstd_lazy.c:345`), so the parameter is explicit rather than derived here.
+        window_target: usize,
         // Where the comparison stops, absolute. The reference passes the caller's `iend` into both
         // `ZSTD_insertBt1` and `ZSTD_insertDUBT1`, and inside `ZSTD_ldm_blockCompress` that is the
         // *literal segment's* end. Using the end of the whole buffer instead let a descent count
@@ -1990,7 +1999,7 @@ impl BtTree {
         // writes this as `matchLow = windowLow ? windowLow : 1`.
         // `matchLow = windowLow ? windowLow : 1` and the loop is `matchIndex >= matchLow`
         // (`zstd_opt.c:626`, `:730`): inclusive, and floored because 0 is the tables' empty value.
-        let window_low = self.lowest_match_index(curr).max(1);
+        let window_low = self.lowest_match_index(window_target).max(1);
 
         // Bound once, after the last `&self` call: borrowing the ring for the descent is what made
         // the loop keep `self` on the stack.
@@ -2085,6 +2094,7 @@ impl BtTree {
         &mut self,
         data: &[u8],
         curr: usize,
+        target: usize,
         nb_compares: u32,
         mls: usize,
         end: usize,
@@ -2103,7 +2113,7 @@ impl BtTree {
         // `ZSTD_insertBt1`: the descent stops at the ring's own edge.
         let bt_low = curr.saturating_sub(self.mask);
         let (best_length, match_end_idx) =
-            self.descend(data, curr, match_index, nb_compares, bt_low, end);
+            self.descend(data, curr, match_index, nb_compares, bt_low, target, end);
 
         let positions = if best_length > 384 {
             192.min(best_length - 384)
@@ -2182,7 +2192,15 @@ impl BtTree {
         // 2 498 319's child slot, which the reference leaves alone. The later search at 2 641 018
         // followed that link instead of the reference's chain on to 1 292 656, and took 18 bytes
         // through 129 231 where the reference takes 32 through 1 348 362.
-        self.descend(data, curr, match_index, nb_compares, unsort_limit, end);
+        self.descend(
+            data,
+            curr,
+            match_index,
+            nb_compares,
+            unsort_limit,
+            curr,
+            end,
+        );
     }
 
     /// Whether a node still carries the unsorted mark. Read from the slot itself, as the reference
@@ -2214,7 +2232,7 @@ impl BtTree {
     ) {
         let mut idx = self.next_to_update;
         while idx < target {
-            let step = self.insert_bt1(data, idx, nb_compares, mls, end);
+            let step = self.insert_bt1(data, idx, target, nb_compares, mls, end);
             idx += step;
         }
         self.next_to_update = target;
@@ -9457,12 +9475,12 @@ mod bt_tree {
         // so the first two inserts find an empty tree and advance by one.
         assert_eq!(
             1,
-            tree.insert_bt1(&data, 0, 32, MIN_MATCH_LEN, data.len()),
+            tree.insert_bt1(&data, 0, 0, 32, MIN_MATCH_LEN, data.len()),
             "первая вставка"
         );
         assert_eq!(
             1,
-            tree.insert_bt1(&data, 1, 32, MIN_MATCH_LEN, data.len()),
+            tree.insert_bt1(&data, 1, 1, 32, MIN_MATCH_LEN, data.len()),
             "второй кандидат - позиция 0"
         );
 
@@ -9471,7 +9489,7 @@ mod bt_tree {
         // is the skip.
         assert_eq!(
             4085,
-            tree.insert_bt1(&data, 2, 32, MIN_MATCH_LEN, data.len()),
+            tree.insert_bt1(&data, 2, 2, 32, MIN_MATCH_LEN, data.len()),
             "пропуск по хвосту блока"
         );
     }
@@ -9581,8 +9599,8 @@ mod bt_tree {
         tree.dict_limit = 0;
 
         // Position 41 is the second copy of the unit, position 1 the first.
-        let (bounded, _) = tree.descend(&data, 41, 1, 8, 0, 60);
-        let (whole, _) = tree.descend(&data, 41, 1, 8, 0, data.len());
+        let (bounded, _) = tree.descend(&data, 41, 1, 8, 0, 41, 60);
+        let (whole, _) = tree.descend(&data, 41, 1, 8, 0, 41, data.len());
 
         assert_eq!(
             19, bounded,

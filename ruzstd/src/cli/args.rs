@@ -1675,10 +1675,7 @@ mod tests {
         assert_eq!(Level::Numeric(22), parsed(&["-99", "--ultra", "f"]).level);
         // `--fast=200000` is accepted and clamped to `(U32)-ZSTD_minCLevel()` = 131072
         // (`zstdcli.c:1179-1183`), not to the legacy format's 999.
-        assert_eq!(
-            Level::Fast(131_072),
-            parsed(&["--fast=200000", "f"]).level
-        );
+        assert_eq!(Level::Fast(131_072), parsed(&["--fast=200000", "f"]).level);
         assert_eq!(
             Level::Fast(131_072),
             parsed(&["--fast=131072", "f"]).level,

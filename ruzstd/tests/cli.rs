@@ -1788,7 +1788,6 @@ fn a_failed_decode_leaves_the_fifo_in_place() {
     );
 }
 
-
 // ---------------------------------------------------------------------------------------------
 // The `--fast` axis (ZSTD-4.42): 1.6.0's floor is `ZSTD_minCLevel()` = -131072
 // ---------------------------------------------------------------------------------------------
@@ -1852,7 +1851,10 @@ fn fast_levels_above_999_match_the_reference_on_periodic_input() {
         scratch.input(&name, len);
         let mut sizes = Vec::new();
         for acceleration in [999, 1000, 1024, 2000, 10_000, 131_072] {
-            let ours = run(&scratch, &[&format!("--fast={}", acceleration), "-q", "-c", &name]);
+            let ours = run(
+                &scratch,
+                &[&format!("--fast={}", acceleration), "-q", "-c", &name],
+            );
             assert_eq!(
                 0,
                 code(&ours),
@@ -1916,7 +1918,10 @@ fn fast_levels_above_999_match_the_reference_on_non_periodic_input() {
         fs::write(scratch.file(&name), &data).expect("write non-periodic input");
 
         for acceleration in [999, 1000, 1024, 2000, 10_000, 131_072] {
-            let ours = run(&scratch, &[&format!("--fast={}", acceleration), "-q", "-c", &name]);
+            let ours = run(
+                &scratch,
+                &[&format!("--fast={}", acceleration), "-q", "-c", &name],
+            );
             assert_eq!(
                 0,
                 code(&ours),

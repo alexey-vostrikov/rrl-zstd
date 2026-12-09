@@ -356,7 +356,6 @@ pub trait Matcher {
     /// default does nothing, for matchers that emit only full offsets.
     fn set_rep_offsets(&mut self, _rep: [u32; 3]) {}
 
-
     /// Reset for explicit parameters instead of a level.
     ///
     /// The default ignores the parameters and falls back to the level, which is what a matcher

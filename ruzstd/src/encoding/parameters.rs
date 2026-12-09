@@ -1809,10 +1809,8 @@ mod tests {
         assert_eq!(minus_five.target_length, Some(5));
         // The axis's floor is `ZSTD_minCLevel()` = -131072, and its target length is the block
         // size: the step saturates at `131072 + 1` rather than at the legacy format's 999.
-        let floor = CompressionParameters::for_size(
-            CompressionLevel::numeric(-131_072),
-            Some(8_600_000),
-        );
+        let floor =
+            CompressionParameters::for_size(CompressionLevel::numeric(-131_072), Some(8_600_000));
         assert_eq!(floor.strategy, Strategy::Fast);
         assert_eq!(floor.hash_log, minus_five.hash_log);
         assert_eq!(floor.target_length, Some(131_072));

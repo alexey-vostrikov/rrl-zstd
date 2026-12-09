@@ -524,3 +524,101 @@ lives under its non-zero id, and a frame written against one with `--no-dictID` 
 id is withheld from the header, the dictionary is still searched) carries no field either. More than
 one attachment with no id in the frame is refused as ambiguous, since the reference's context holds
 exactly one dictionary and this API's map can hold several.
+
+## Where `--long` reaches the stream: the flag on a covered window (ZSTD-4.36)
+
+The previous section ends by refusing `--long` beyond the window because the reference's frame
+depends on its input path. That is true, but the refusal was applied to a second case it did not
+cover: a window that **covers the source**. The reasoning was that the long-distance matcher has
+nothing to add there, so not engaging it must reproduce the reference. That holds for the optimal
+parsers on the `datagen -P25` 10 KiB fixture and nowhere else. On the same 10 KiB at level 1 the
+reference's frame changes with the flag (`c64b5f51` → `ff6cd15b`), and at level 19 it changes on
+`-P75` (`d3171f29` → `f0ea1993`). The reference runs `ZSTD_ldm_blockCompress` whenever `enableLdm`
+is set, and on the strategies below `btopt` that path cuts the block at every long match even when
+the window covers the source; the literal segmentation alone changes the frame.
+
+Three encoder defects sat behind the mismatch, all of them measured:
+
+1. **The window floor was 17 bits.** `--long=18` on a 10 KiB source resolves to `windowLog` 14 in
+   the reference (`ZSTD_adjustCParams_internal`: `srcLog = MAX(ZSTD_HASHLOG_MIN,
+   highbit32(srcSize-1)+1)`, then `WINDOWLOG_ABSOLUTEMIN`). This port clamped to `max(srcLog, 17)`
+   because the matcher's window was a count of 128 KiB blocks. That made `hashLog` 18 against the
+   reference's 15, switched the row finder on (`windowLog > 14`) where the reference leaves it off,
+   and switched the optimal parser's block splitter on (`windowLog >= 17`) where the reference
+   leaves that off too. Level 19 on 10 KiB: `f1240a66` before, `6676c9b5` after - the reference's
+   own frame, with and without the flag.
+
+2. **`OptLdm` generated its sequences twice per block.** `ZSTD_buildSeqStore` calls
+   `ZSTD_ldm_generateSequences` once and hands the same store to `ZSTD_compressBlock_btultra2`,
+   which runs the parser twice on its first block (statistics seeding, then the real pass); each
+   pass copies the store's cursor. Generating inside `opt_pass` ran the finder again for the second
+   pass, with the first pass's insertions already in its table. On 100 KiB at level 19 the second
+   run found nothing usable and the frame came out as the no-`--long` frame (`84fb11ae`) against
+   the reference's `b1443ec8`. Now generated once, before either pass.
+
+3. **Two bugs in the flat-window LDM path.** The post-match hash write is bounded by the segment
+   end in this port and by the buffer in the reference (`current0 + 2` may sit past `iend - 8`; the
+   reference says so in a comment). Skipping it left an older entry that the next segment then took
+   as a match - 10 bytes at 32 311 against 13 446 on 100 KiB at level 1. And the inner fast loop's
+   `ip3 >= ilimit` exit broke only the inner loop instead of the whole segment (`goto _cleanup` in
+   the reference), so `_start` restarted at the same `ip0` with `step` back to 2 and re-searched the
+   positions the reference abandons. Both are fixed; level 1 on 100 KiB went from `a0520705` to
+   `6accec6f`, the reference's frame.
+
+The CLI no longer refuses `--long` on standard input, either. A stream has no pledged size, so the
+reference keeps the requested window (`--long` alone is 27) and writes a non-single-segment frame
+with a 128 MiB window; this port now does the same. Measured on 200 000 bytes of `datagen -P25`
+through a pipe, levels 1, 3, 5, 9, 13, 16 and 19 are byte-identical to the reference
+(`85c3f04d`, `1fda0191`, `98bbb6ed`, `fb783001`, `f71a386e`, `ebe80b14`, `f3de4791`).
+
+The `-vv` parameter line moved after `--size-hint` and `--long` for the same reason: the reference
+prints `ZSTD_getCParamsFromCCtxParams` with the explicit override applied, so a `--long` stream
+prints `wlog=27` and not the row's 23. `compression/verbose-wlog.sh` passes with that and the frame
+it lists is byte-identical.
+
+### The input buffer is part of the frame
+
+One more difference is not a matcher bug at all. The reference's streaming input buffer is
+`window + blockSize` bytes (`ZSTD_estimateCStreamSize_usingCCtxParams`), and when it slides, the
+next block is non-contiguous: `ZSTD_window_update` returns 0 and `ZSTD_compressContinue_internal`
+does `ms->nextToUpdate = ms->window.dictLimit`. With `--long=18` that happens every third 128 KiB
+block, and the LDM path's fill then has nothing to do, where this port's ordinary catch-up would
+rewrite sixty-four positions the reference leaves alone. At level 1 on 500 000 bytes the two frames
+were 163 106 and 163 108 bytes; reproducing the reset at the same block boundaries makes them equal
+(`f035223d`). The rule implemented is `(blockStart - WINDOW_START_INDEX) % (window + block) == 0`,
+stated in `MatchGenerator::slides_at`. It is a property of the CLI's streaming path, not of the
+algorithm, which is why it applies only while the LDM path is engaged: nothing else reads the cursor
+the reset moves.
+
+### What still differs
+
+Measured with the final build, `--long=18`, `reference --single-thread` against this port:
+
+| source | level | reference | ours | note |
+|---|---:|---|---|---|
+| 10 KiB `-P75` | 19 | `f0ea1993` | `49c7d76d` | `btultra2`, covered window, in the seeding pass |
+| 500 000 | 3 | `68a3f33d` | `0cb7ad70` | window < source |
+| 500 000 | 5 | `873c01e2` | `cf817d91` | window < source |
+| 500 000 | 9 | `f31f72f6` | `3e6b4923` | window < source |
+| 500 000 | 16 | `da73d1f9` | `4688a001` | window < source |
+| 500 000 | 19 | `97093f71` | `4af79bea` | window < source |
+| 1 MiB | 3 | `a803d448` | `ffe906bc` | window < source |
+| 1 MiB | 5 | `0f1c7293` | `dcc85bf8` | window < source |
+| 1 MiB | 9 | `2a93a773` | `676a7f50` | window < source |
+| 1 MiB | 16 | `8fadf32d` | `c532b4b4` | window < source |
+| 1 MiB | 19 | `db54f06b` | `e3f5ef02` | window < source |
+
+Levels 1 and 13 match at both sizes. The `-P75` level-19 case is inside the window and is the one
+covered-window divergence left: the seeding pass codes one match at 2 130 with the full offset
+`1755` where the reference codes repeat 1, so the statistics it feeds differ by one literal
+(`litLengthSum` 103 against 102) and the real pass then diverges. Everything below `btultra2`
+matches on that fixture (level 16 included), so the difference is in how the seeding pass prices a
+tree match whose distance happens to equal a repeat offset, not in the LDM candidates themselves -
+those are identical.
+
+The rest of the table is the window-continuity corner the previous section describes: a source
+larger than the window makes the reference's window `extDict`, and the optimal parser's candidate
+bounds (`dictLimit` versus `lowLimit`) and the hash-chain/row fill are not reproduced there. The
+frames decode correctly and are within 725 bytes of the reference's at worst (level 3,
+1 000 000: 303 543 against 304 268; on 500 000 the same level is 226 bytes apart, 152 320
+against 152 546); they are not byte-identical.

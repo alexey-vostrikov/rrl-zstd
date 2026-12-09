@@ -7,9 +7,11 @@ patching it would defeat the point.
     scripts/cli-parity.sh                 # our release build, the cached 1.6.0 sources
     scripts/cli-parity.sh -z /path/zstd -r /path/1.6.0
 
-Current: **50 of 55 scripts pass**, 5 fail, `file-stat/*` excluded (9 scripts, see below).
+Current: **51 of 55 scripts pass**, 4 fail, `file-stat/*` excluded (9 scripts, see below). ZSTD-4.36
+added `compression/verbose-wlog.sh` to the passing set by removing the `--long`-on-stdin refusal and
+correcting the `-vv` parameter line.
 
-Every one of the five fails on a deliberate refusal or on the one encoder difference already
+Every one of the four fails on a deliberate refusal or on the one encoder difference already
 documented, not on a crash or a wrong exit code for something this binary claims to do:
 
 | script | why it fails | status |
@@ -17,26 +19,26 @@ documented, not on a crash or a wrong exit code for something this binary claims
 | `basic/bench-decompress-multiple.sh` | `-b` is refused: benchmarking is not in this binary | refusal, by design |
 | `compression/adapt.sh` | `--adapt` is accepted and clamps like the no-MT reference, but the script needs `faster speed , lighter compression`, which a no-MT build never prints | no-MT behaviour, cannot pass |
 | `compression/golden.sh` | `--target-compressed-block-size` is refused: block sizing is not implemented | refusal, by design |
-| `compression/verbose-wlog.sh` | `--long` on a pipe is refused, so the `wlog=27` frame is never produced | refusal, see below |
-| `determinism/basic.sh` | fourteen `--long=18` records out of twenty-four, all on multi-block inputs | encoder, see below |
+| `determinism/basic.sh` | three `--long=18` records out of twenty-four, all level 19 on multi-block inputs | encoder, see below |
 
 Two of these were checked line by line rather than inferred from the name. In
 `basic/bench-decompress-multiple.sh` the decode-only line `zstd -qq -t` over the seven frames
 **passes**; only the `-b` lines fail. In `compression/verbose-wlog.sh` both `-vv` in the encoder
 (`--zstd=wlog=23,...`) and `-l` in the decoder (`Window Size: 8388608 B`) already match the
-expected globs; the script dies where `--long` on stdin is refused.
+expected globs, and `--long` on standard input is no longer refused: the frame it produces is
+byte-identical to the reference's, window 27 included.
 
 The control run - the same suite with `/bin/false` installed as `zstd` - passes 12 of 55. Comparing the
 two failure lists, re-measured at this tally:
 
 | | count | what it means |
 |---|---|---|
-| fails with `/bin/false`, passes here | 38 | evidence that this binary works |
+| fails with `/bin/false`, passes here | 39 | evidence that this binary works |
 | passes both here and with `/bin/false` | 12 | the harness ran; says nothing about this CLI |
 | passes with `/bin/false`, fails here | 0 | nothing - and a sign the suite is not being gamed |
-| fails both | 5 | the five report lines left at this tally |
+| fails both | 4 | the four report lines left at this tally |
 
-So **38 of 50 passes are evidence**. Re-measured after the multithreading change, not carried over:
+So **39 of 51 passes are evidence**. Re-measured after the multithreading change, not carried over:
 the control run gives 12 of 55, the two failure lists intersect in exactly the five names above, and
 nothing passes under `/bin/false` that fails here. The earlier reading of this
 comparison - 23 of 27, with eight scripts passing only under `/bin/false` - no longer holds: those
@@ -250,8 +252,7 @@ whole directory failing.
 | `basic/bench-decompress-multiple.sh` | benchmarking: `-b` is refused because it is not in this binary. |
 | `compression/adapt.sh` | `--adapt` is implemented as a no-MT reference implements it: parsed, clamped, and never adapting, because the adaptation loop is in the worker's job handler. The script greps for `faster speed , lighter compression`, which the no-MT reference does not print either. |
 | `compression/golden.sh` | `--target-compressed-block-size` is refused: block sizing is not implemented. |
-| `compression/verbose-wlog.sh` | `--long` on a pipe is refused, so the `wlog=27` frame the script expects is never produced. Both `-vv` encoder lines and the `-l` decoder line already match otherwise. |
-| `determinism/basic.sh` | the encoder's block splitting differs on multi-block `--long=18` inputs: fourteen of the twenty-four records differ, all on multi-block files. |
+| `determinism/basic.sh` | three of the twenty-four `--long=18` records differ, all at level 19: `-P75` 10 KiB (inside the window) and the 500 000- and 1 000 000-byte files (window 18 is narrower than the source). See `docs/ldm-parity.md`. |
 
 ## A defect the suite exposes, not just a gap
 
@@ -441,6 +442,15 @@ rather than emitted with a differing frame. The ten that match are `g10000-P100`
 Checked against the binary from before the window fix as well: both report the same 28 differing
 lines, record for record, so the narrow-window work did not move this number.
 
+ZSTD-4.36 then took that 28 to **3**. The twenty-five that closed were the `--long=18` records the
+window floor and the missing LDM path were responsible for: the effective window is now the
+reference's (`srcLog`, floored at 10, not at 17), every strategy takes the flag, and the flat-window
+LDM path was fixed at two points (see `docs/ldm-parity.md`). `compression/verbose-wlog.sh` passes as
+well: `--long` on a pipe is accepted and its frame is the reference's. The three that remain are all
+level 19 - one inside the window (`-P75` 10 KiB, the seeding pass's repeat pricing) and the two
+multi-block files whose source is larger than the 256 KiB window, where the reference's window turns
+`extDict`.
+
 One difference the change left in place: a match found by the search is coded as a **full** offset
 even when its distance equals a repeat offset. `code_offset` already takes `is_rep` from the matcher
 rather than re-deriving it from the distance, which is the reference's `offBase` rule, and the frames
@@ -448,8 +458,11 @@ above confirm it on the periodic fixture.
 
 ## Where `--long` still differs, and why byte parity there is not a property of the algorithm
 
-The fourteen `--long=18` records above come from a single mechanism that has nothing to do with
-long-distance matching: **the reference's frame depends on how its CLI feeds the compressor.**
+What is left of the `--long=18` records comes from a mechanism that has nothing to do with
+long-distance matching: **the reference's frame depends on how its CLI feeds the compressor.** The
+level-1 records this section was written for are closed - the reference's input buffer is
+`window + blockSize`, and the cursor reset its slides cause is reproduced (see
+`docs/ldm-parity.md`); level 13 matches at the same sizes. Only the level-19 records remain.
 
 Same input, same level, same binary, file versus pipe:
 
@@ -502,6 +515,8 @@ is an inference from its trace, not something this port has reproduced: what is 
 statement that the reference's frame depends on its input path, which is enough to make "the
 reference's frame" undefined without one. The resulting frame would match only for file input on one
 thread, while the port's current frame is smaller by one to 126 bytes, decodes correctly, and is
-never worse. `--long` beyond the window is refused outright rather than emitted with a differing
-frame.
+never worse. `--long` beyond the window is now emitted rather than refused: every strategy takes the
+flag, the frames decode correctly, and the ones that still differ are listed in
+`docs/ldm-parity.md` - `fast` (level 1) and `btlazy2` (level 13) are byte-identical at 500 000 and
+1 000 000 bytes, the others are within 725 bytes.
 

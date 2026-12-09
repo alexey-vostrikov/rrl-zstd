@@ -1627,3 +1627,98 @@ fn patch_from_stdin_needs_a_pledged_size() {
     assert_eq!(0, code(&accepted), "{}", stderr(&accepted));
     assert!(accepted.stdout.len() <= 200, "{}", accepted.stdout.len());
 }
+
+/// `zstd -q -9 f -o /dev/null` (ZSTD-4.43): an existing character device is a destination to
+/// write, not one to refuse. `FIO_openDstFile` gates "already exists" on
+/// `UTIL_isRegularFileStat`, so `/dev/null` falls through to the open - and the stat steps stay
+/// silent, because `UTIL_setFDStat` returns -1 for a non-regular descriptor without a word.
+#[cfg(unix)]
+#[test]
+fn a_device_destination_is_written_not_refused() {
+    let scratch = Scratch::new("dev-null");
+    scratch.input("devnull-input", 4096);
+
+    for args in [
+        vec![RUNNABLE_LEVEL, "-q", "devnull-input", "-o", "/dev/null"],
+        vec![
+            RUNNABLE_LEVEL,
+            "-q",
+            "-f",
+            "devnull-input",
+            "-o",
+            "/dev/null",
+        ],
+    ] {
+        let output = run(&scratch, &args);
+        assert_eq!(0, code(&output), "{args:?}: {}", stderr(&output));
+        assert!(
+            stderr(&output).is_empty(),
+            "no mode or time complaint may reach stderr: {args:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+/// `zstd -q -9 f -o out.fifo` (ZSTD-4.43): a FIFO that already exists is "special" to
+/// `FIO_openDstFile` - opened as it is, never unlinked and never turned into a regular file - so
+/// the run writes the very frame the regular-file path writes.
+#[cfg(unix)]
+#[test]
+fn an_existing_fifo_is_written_not_refused() {
+    let scratch = Scratch::new("fifo-out");
+    scratch.input("fifo-input", 4096);
+    let fifo = scratch.path.join("out.fifo");
+    let status = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo must run");
+    assert!(status.success(), "mkfifo must create the FIFO");
+
+    // A reader in its own thread, opened before the child: the child's open for writing waits for
+    // a reader, and this read waits for the child to close. Bounded below rather than joined
+    // blindly, so a refusal before the open fails the test instead of hanging it.
+    let reader = {
+        let fifo = fifo.clone();
+        std::thread::spawn(move || fs::read(fifo))
+    };
+
+    let output = run(
+        &scratch,
+        &[RUNNABLE_LEVEL, "-q", "fifo-input", "-o", "out.fifo"],
+    );
+    assert_eq!(0, code(&output), "{}", stderr(&output));
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+
+    let mut result = None;
+    for _ in 0..100 {
+        if reader.is_finished() {
+            result = Some(reader.join().expect("the reader thread must not panic"));
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let written = result
+        .expect("the FIFO must reach end-of-file once the child closes it")
+        .expect("the FIFO must be readable");
+
+    // The same bytes through the ordinary path: a frame depends on the input and the level, not
+    // on the kind of receiver, so the two must be identical - not merely decodable.
+    assert_eq!(
+        0,
+        code(&run(&scratch, &[RUNNABLE_LEVEL, "-q", "-f", "fifo-input"]))
+    );
+    let regular = fs::read(scratch.path.join("fifo-input.zst")).expect("the regular frame");
+    assert_eq!(regular, written, "the FIFO must carry the same frame");
+
+    // And what came out of the FIFO decodes back to the input, read from a regular file because a
+    // FIFO with no writer would block the decoder.
+    let captured = scratch.path.join("captured.zst");
+    fs::write(&captured, &written).expect("the FIFO frame must be saved");
+    let decoded = run(&scratch, &["-d", "-q", "-c", "captured.zst"]);
+    assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+    assert_eq!(
+        fs::read(scratch.path.join("fifo-input")).expect("the input"),
+        decoded.stdout,
+        "the frame written to the FIFO must decode to the input"
+    );
+}

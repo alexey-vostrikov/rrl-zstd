@@ -1091,8 +1091,8 @@ pub(crate) const OPT_NUM: usize = 1 << 12;
 /// by this comment rather than deleted, because the next step is closing that gap, not finding the
 /// call sites again.
 #[allow(dead_code)]
-pub(crate) struct OptLdm {
-    seqs: alloc::vec::Vec<super::ldm::RawSeq>,
+pub(crate) struct OptLdm<'a> {
+    seqs: &'a [super::ldm::RawSeq],
     pos: usize,
     pos_in_sequence: usize,
     start: u32,
@@ -1100,9 +1100,9 @@ pub(crate) struct OptLdm {
     offset: u32,
 }
 
-impl OptLdm {
+impl<'a> OptLdm<'a> {
     /// The reference's `kNullRawSeqStore`: an empty store never offers anything.
-    pub(crate) fn new(seqs: alloc::vec::Vec<super::ldm::RawSeq>) -> Self {
+    pub(crate) fn new(seqs: &'a [super::ldm::RawSeq]) -> Self {
         Self {
             seqs,
             pos: 0,
@@ -5310,7 +5310,7 @@ impl MatchGenerator {
         nb_compares: u32,
         absolute_base: usize,
         matches: &mut alloc::vec::Vec<OptMatch>,
-        mut opt_ldm: Option<&mut OptLdm>,
+        mut opt_ldm: Option<&mut OptLdm<'_>>,
     ) -> Option<(usize, OptNode)> {
         let iend = block.len();
         let ilimit = iend.wrapping_sub(8);
@@ -5528,6 +5528,33 @@ impl MatchGenerator {
         // levels 19, 21 and 22 kept their old frames.
         let block_len = self.window.last().map_or(0, |entry| entry.data.len());
         let block_start = self.bt_buf.len().saturating_sub(block_len);
+
+        // `ZSTD_buildSeqStore` calls `ZSTD_ldm_generateSequences` **once** per block, before the
+        // block compressor runs, and `ZSTD_ldm_blockCompress` hands the same `RawSeqStore` to
+        // `ZSTD_compressBlock_btultra2`. That strategy runs the parser twice on its first block -
+        // once to seed the price statistics, once for real - and both passes read the same store;
+        // the store's cursor is copied into each pass (`ZSTD_optLdm_t optLdm; optLdm.seqStore =
+        // *ms->ldmSeqStore`), so the seeding pass does not consume it. Generating here, once, is
+        // what makes that true: generating inside `opt_pass` ran the finder twice over the same
+        // bytes, the second time with the first pass's insertions already in its table, and the
+        // candidates it then produced were not the reference's. Measured at level 19 on 100 KiB:
+        // the block's own frame came out with no long match applied at all (`84fb11ae`), the
+        // no-`--long` frame, against the reference's `b1443ec8`.
+        let ldm_seqs = match self.ldm.take() {
+            Some(mut ldm) => {
+                let tree_base = self.bt.as_ref().map_or(0, |tree| tree.base);
+                let seqs = ldm.generate(
+                    &self.bt_buf,
+                    tree_base,
+                    block_start,
+                    block_start + block_len,
+                );
+                self.ldm = Some(ldm);
+                Some(seqs)
+            }
+            None => None,
+        };
+
         if self.seed_stats
             && self.price_model.lit_length_sum() == 0
             && block_start == WINDOW_START_INDEX
@@ -5538,7 +5565,7 @@ impl MatchGenerator {
                 // `ZSTD_initStats_ultra` runs the real parser and keeps only what it fed into the
                 // statistics, so the sequences are dropped on the floor.
                 let mut discard = discard_sequence;
-                self.opt_pass(&mut discard);
+                self.opt_pass(&mut discard, ldm_seqs.as_deref());
             }
             // "invalidate first scan from history, only keep entropy stats": the pass loaded the
             // tree, the real one must start from the same empty tree a fresh frame has.
@@ -5548,10 +5575,14 @@ impl MatchGenerator {
             self.rep = rep_before;
         }
 
-        self.opt_pass(handle_sequence);
+        self.opt_pass(handle_sequence, ldm_seqs.as_deref());
     }
 
-    fn opt_pass(&mut self, handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>)) {
+    fn opt_pass(
+        &mut self,
+        handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>),
+        ldm_seqs: Option<&[super::ldm::RawSeq]>,
+    ) {
         /// `ZSTD_OPT_SIZE`: the table also holds the three positions a stored sequence needs.
         const OPT_SIZE: usize = OPT_NUM + 3;
 
@@ -5578,28 +5609,18 @@ impl MatchGenerator {
         // candidates rather than stored as sequences, which is the reference's `ZSTD_optLdm_t`.
         // The store is per block: `ms->ldmSeqStore` is refilled by `ZSTD_ldm_generateSequences`
         // before `ZSTD_compressBlock_opt_generic` runs.
-        let mut opt_ldm = match self.ldm.take() {
-            Some(mut ldm) => {
-                let seqs = ldm.generate(
-                    &self.bt_buf,
-                    tree_base,
-                    block_start,
-                    block_start + block_len,
-                );
-                self.ldm = Some(ldm);
-                // `ZSTD_opt_getNextMatchAndUpdateSeqStore`: the reference primes the store **before**
-                // the match loop, so the first candidate is already positioned when the loop asks.
-                // Without this the store sits at `start = end = U32_MAX` and `process` answers
-                // "before the start" for every position - the candidates were never offered at all,
-                // and `--long` above `btlazy2` produced exactly the frame it would have without the
-                // flag. Measured on a 512 KiB source at level 19 with `--long=18`: 1 941 736 bytes,
-                // the no-long size, against the reference's 2 113 964.
-                let mut opt = OptLdm::new(seqs);
-                opt.next_match(0, block_len as u32);
-                Some(opt)
-            }
-            None => None,
-        };
+        let mut opt_ldm = ldm_seqs.map(|seqs| {
+            // `ZSTD_opt_getNextMatchAndUpdateSeqStore`: the reference primes the store **before**
+            // the match loop, so the first candidate is already positioned when the loop asks.
+            // Without this the store sits at `start = end = U32_MAX` and `process` answers
+            // "before the start" for every position - the candidates were never offered at all,
+            // and `--long` above `btlazy2` produced exactly the frame it would have without the
+            // flag. Measured on a 512 KiB source at level 19 with `--long=18`: 1 941 736 bytes,
+            // the no-long size, against the reference's 2 113 964.
+            let mut opt = OptLdm::new(seqs);
+            opt.next_match(0, block_len as u32);
+            opt
+        });
 
         // `ZSTD_compressBlock_opt_generic` opens with `U32 nextToUpdate3 = ms->nextToUpdate;` - a
         // *local* snapshot, retaken at every block. Keeping it in the tree instead makes it advance

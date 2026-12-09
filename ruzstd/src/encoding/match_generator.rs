@@ -3655,6 +3655,14 @@ pub(crate) struct MatchGenerator {
     /// The optimal parsers do the same skip themselves in [`Self::opt_pass`], which is why this
     /// flag is only read on the path that runs [`Self::next_sequence`].
     block_opens_segment: bool,
+    /// The reference's `window.lowLimit` and `window.dictLimit` at the current block, in absolute
+    /// frame positions. They are the two numbers `ZSTD_window_update` and
+    /// `ZSTD_window_enforceMaxDist` maintain, and the lazy family reads them in two places beyond
+    /// the extDict first-byte skip: the catch-up may not walk a prefix match below `dictLimit` nor
+    /// a dict match below `getLowestMatchIndex` (the larger of `lowLimit` and the end-relative
+    /// window bound).
+    window_low_limit: usize,
+    window_dict_limit: usize,
     /// Gets updated when a new sequence is returned to point right behind that sequence
     last_idx_in_sequence: usize,
     /// The rest of a match longer than [`MAX_MATCH_LEN`]: (offset, remaining).
@@ -3834,6 +3842,8 @@ impl MatchGenerator {
             insert_idx: 0,
             block_opens_frame: false,
             block_opens_segment: false,
+            window_low_limit: WINDOW_START_INDEX,
+            window_dict_limit: WINDOW_START_INDEX,
             lazy_skipping: false,
             price_model: super::opt::PriceModel::new(),
             compressed_literals: true,
@@ -3861,6 +3871,13 @@ impl MatchGenerator {
 
     fn reset(&mut self, mut reuse_space: impl FnMut(Vec<u8>, SuffixStore)) {
         self.window_size = 0;
+        // The contiguous mirror is frame state: its positions are absolute frame positions, and
+        // `window_low_limit`/`window_dict_limit` are computed from them. A reused compressor that
+        // kept them would start the next frame with the previous frame's boundary offsets - the
+        // second frame of `the_steps_write_the_same_frame_as_the_blocking_call` diverged in its
+        // last block because of exactly that.
+        self.flat.clear();
+        self.flat_dropped = 0;
         #[cfg(debug_assertions)]
         self.concat_window.clear();
         self.suffix_idx = 0;
@@ -3870,6 +3887,8 @@ impl MatchGenerator {
         self.pending_long = None;
         self.block_opens_frame = false;
         self.block_opens_segment = false;
+        self.window_low_limit = WINDOW_START_INDEX;
+        self.window_dict_limit = WINDOW_START_INDEX;
         self.rep = crate::encoding::offset_history::INITIAL_REP_OFFSETS;
         self.fast = None;
         self.dfast = None;
@@ -4729,10 +4748,29 @@ impl MatchGenerator {
         // literal here - measured on 10 000 identical bytes at level 5, where the match at offset 1
         // starting one byte in extended back to position zero and the frame lost its single literal
         // (0 literals against the reference's 1, and a match of 10 000 against its 9 999).
-        let floor = self
-            .flat_dropped
-            .max(WINDOW_START_INDEX)
-            .saturating_sub(self.flat_dropped);
+        // The reference's catch-up floor is not the frame's first byte once the streaming input
+        // buffer has slid. Its `noDict` loop walks while `start - offset > prefixLowest` with
+        // `prefixLowest = dictLimit`; its `extDict` loop picks `mStart` from the candidate's own
+        // segment: `prefixStart` for a prefix match, `dictStart` (= `getLowestMatchIndex`) for one
+        // in the old segment. Absorbing across those lines is a difference the decoder cannot see
+        // (the flat mirror is contiguous either way) but the reference does not make it, and it
+        // changes the sequence: on `datagen -s1` 8 MiB level 9 at 4 440 773 the source sat exactly
+        // at `prefixStart`, and two extra absorbed bytes turned `(2 literals, 16)` into
+        // `(0 literals, 18)`.
+        let cursor_abs = self.flat_dropped + cursor_idx;
+        let source_start_abs = cursor_abs.saturating_sub(offset);
+        let dict_limit = self.window_dict_limit.max(WINDOW_START_INDEX);
+        let end_abs = self.flat_dropped + self.block_end();
+        let dict_start = end_abs
+            .saturating_sub(self.max_window_size)
+            .max(self.window_low_limit)
+            .max(WINDOW_START_INDEX);
+        let floor_abs = if source_start_abs >= dict_limit {
+            dict_limit
+        } else {
+            dict_start
+        };
+        let floor = floor_abs.saturating_sub(self.flat_dropped);
         let mut back = 0;
         while back < literals_len {
             let Some(source_idx) = cursor_idx.checked_sub(offset + 1 + back) else {
@@ -6612,9 +6650,8 @@ impl MatchGenerator {
 
             // `ZSTD_index_overlap_check(prefixStartIndex, repIndex)`: a repeat that starts in
             // the three bytes before the new segment cannot be read across the two allocations.
-            let overlap_ok = |rep_index: usize| {
-                rep_index >= prefix_start || prefix_start - rep_index >= 4
-            };
+            let overlap_ok =
+                |rep_index: usize| rep_index >= prefix_start || prefix_start - rep_index >= 4;
 
             while ip < ilimit {
                 let h_small = fast_hash(&buf, ip, mls, hbits_s);
@@ -6638,8 +6675,7 @@ impl MatchGenerator {
                         if rep_index >= dropped && overlap_ok(rep_index) {
                             let rep_rel = rep_index - dropped;
                             if read32(&buf, rep_rel) == read32(&buf, ip + 1) {
-                                let len =
-                                    4 + count_forward(&buf, 0, rep_rel + 4, ip + 5, iend);
+                                let len = 4 + count_forward(&buf, 0, rep_rel + 4, ip + 5, iend);
                                 // `ip++` before the store: the skipped byte is a literal.
                                 found = Some((ip + 1, offset_1, len, true));
                             }
@@ -7564,8 +7600,35 @@ impl MatchGenerator {
         // invalidated by `ZSTD_window_enforceMaxDist` and the noDict loop runs instead).
         let block_start = self.flat_dropped + self.flat.len() - len;
         let block_bytes = SLICE_SIZE.min(self.max_window_size);
+        let segment_opens = Self::slides_at(block_start, self.max_window_size, block_bytes);
+        // `ZSTD_window_update` + `ZSTD_window_enforceMaxDist`, per block. A non-contiguous chunk
+        // makes `dictLimit` the new segment's first byte and moves `lowLimit` to the old
+        // `dictLimit` (then the overlap rule trims it to one window before the new segment); a
+        // contiguous one only advances `lowLimit` to `block_start - window`. `enforceMaxDist`
+        // raises `dictLimit` to `lowLimit` once they meet, which is exactly when the extDict
+        // variant stops being selected.
+        if block_start <= WINDOW_START_INDEX {
+            self.window_low_limit = WINDOW_START_INDEX;
+            self.window_dict_limit = WINDOW_START_INDEX;
+        } else if segment_opens {
+            self.window_low_limit = block_start
+                .saturating_sub(self.max_window_size)
+                .max(WINDOW_START_INDEX);
+            self.window_dict_limit = block_start;
+        } else {
+            let new_low = block_start
+                .saturating_sub(self.max_window_size)
+                .max(WINDOW_START_INDEX);
+            if new_low > self.window_low_limit {
+                self.window_low_limit = new_low;
+            }
+            if self.window_dict_limit < self.window_low_limit {
+                self.window_dict_limit = self.window_low_limit;
+            }
+        }
         self.block_opens_segment = self.max_window_size > block_bytes
-            && Self::slides_at(block_start, self.max_window_size, block_bytes);
+            && segment_opens
+            && self.window_low_limit < self.window_dict_limit;
     }
 
     /// Reserve space for a new window entry

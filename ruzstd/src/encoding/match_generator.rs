@@ -566,7 +566,7 @@ const fn fast_step_size(target_length: Option<u32>) -> usize {
 }
 
 /// The reference's `kSearchStrength`, `8`: the dfast search step is
-/// `((ip - anchor) >> DFAST_STEP_SHIFT) + 1`.
+/// `((ip - anchor) >> DFAST_STEP_INCR.trailing_zeros()) + 1`.
 ///
 /// Kept at the reference's value rather than the 13 [`FAST_STEP_SHIFT`] uses. A port with a
 /// different step would scan different positions and stop being comparable with the original, and
@@ -1577,6 +1577,12 @@ struct DFastWindow {
     dict_low: usize,
     /// Absolute end of that dictionary, or zero when the frame has none.
     dict_end: usize,
+    /// `window.dictLimit` at the current block: the first byte of the contiguous segment the
+    /// streaming input buffer opened. `ZSTD_compressBlock_doubleFast_extDict_generic` compares a
+    /// candidate index against this to decide whether it is read from `dictBase` or from the
+    /// prefix, and `prefixStartIndex = max(dictLimit, dictStartIndex)` is what tells the extDict
+    /// variant apart from the noDict one.
+    segment_start: usize,
 }
 
 impl DFastWindow {
@@ -1604,6 +1610,7 @@ impl DFastWindow {
             next_to_update: WINDOW_START_INDEX,
             dict_low: 0,
             dict_end: 0,
+            segment_start: WINDOW_START_INDEX,
         }
     }
 
@@ -6555,12 +6562,264 @@ impl MatchGenerator {
             next_to_update,
             dict_low,
             dict_end,
+            segment_start,
         } = core::mem::take(dfast);
         let block_end = buf.len();
         let block_start = block_end - cur_len;
         let mut rep = *rep_in;
 
-        if iend - start > FAST_HASH_READ {
+        // `ZSTD_compressBlock_doubleFast_extDict_generic`: the extDict variant runs whenever
+        // `prefixStartIndex != dictStartIndex`, i.e. while the end of this range is still less
+        // than one window into the current segment. `ZSTD_getLowestMatchIndex(endIndex)` is the
+        // end-relative bound the noDict loop already uses; `dictLimit` is the segment's first
+        // byte, and `prefixStartIndex` is the larger of the two. When they are equal the reference
+        // calls the ordinary noDict compressor instead (`:636-637`).
+        //
+        // The two branches are not interchangeable: the extDict loop has no `step` pair, it
+        // probes one position at a time, it writes `curr` into both tables at the top, and its
+        // searches treat entries below `prefixStartIndex` as the previous segment's bytes. On
+        // `datagen -s7` at level 3 the first extDict block (source 2 228 224) diverges at byte
+        // 669 inside it; the noDict loop kept running there and chose a candidate 461 bytes back
+        // where the reference took 481 252.
+        let end_abs = dropped + iend;
+        let dict_start = end_abs.saturating_sub(window).max(WINDOW_START_INDEX);
+        let dict_limit = segment_start.max(WINDOW_START_INDEX);
+        let ext_dict = (dict_start < dict_limit).then_some((dict_start, dict_limit));
+
+        if let Some((dict_start, prefix_start)) = ext_dict {
+            let ilimit = iend - FAST_HASH_READ;
+            let mut ip = start;
+            let mut anchor = start;
+
+            macro_rules! emit_ext {
+                ($lit_end:expr, $off:expr, $len:expr, $is_rep:expr) => {{
+                    let lit_len = $lit_end - anchor;
+                    seq_trace(lit_len, $off, $len);
+                    let off_base = crate::encoding::offset_history::code_offset(
+                        &mut rep,
+                        $off as u32,
+                        lit_len as u32,
+                        $is_rep,
+                    );
+                    handle_sequence(Sequence::Triple {
+                        literals: &buf[anchor..$lit_end],
+                        offset: $off,
+                        match_len: $len,
+                        off_base: Some(off_base),
+                    });
+                }};
+            }
+
+            // `ZSTD_index_overlap_check(prefixStartIndex, repIndex)`: a repeat that starts in
+            // the three bytes before the new segment cannot be read across the two allocations.
+            let overlap_ok = |rep_index: usize| {
+                rep_index >= prefix_start || prefix_start - rep_index >= 4
+            };
+
+            while ip < ilimit {
+                let h_small = fast_hash(&buf, ip, mls, hbits_s);
+                let match_index = table_short[h_small] as usize;
+                let h_long = fast_hash(&buf, ip, 8, hbits_l);
+                let match_long_index = table_long[h_long] as usize;
+                let curr = dropped + ip;
+                // `hashSmall[hSmall] = hashLong[hLong] = curr` - both tables before any test.
+                table_short[h_small] = curr as u32;
+                table_long[h_long] = curr as u32;
+                ins_trace("curr", "L", curr);
+                ins_trace("curr", "S", curr);
+
+                // (match start, offset, length, is_rep)
+                let mut found: Option<(usize, usize, usize, bool)> = None;
+
+                // 1. The first repeat offset, tested at `ip + 1`.
+                let offset_1 = rep[0] as usize;
+                if offset_1 > 0 && offset_1 <= curr + 1 - dict_start {
+                    if let Some(rep_index) = (curr + 1).checked_sub(offset_1) {
+                        if rep_index >= dropped && overlap_ok(rep_index) {
+                            let rep_rel = rep_index - dropped;
+                            if read32(&buf, rep_rel) == read32(&buf, ip + 1) {
+                                let len =
+                                    4 + count_forward(&buf, 0, rep_rel + 4, ip + 5, iend);
+                                // `ip++` before the store: the skipped byte is a literal.
+                                found = Some((ip + 1, offset_1, len, true));
+                            }
+                        }
+                    }
+                }
+
+                // 2. The long table, read from the dict or the prefix depending on where the
+                // entry sits. The comparison itself runs in the flat mirror; the only thing the
+                // base choice changes is where the catch-up is allowed to stop.
+                if found.is_none() && match_long_index > dict_start {
+                    let at_rel = match_long_index.saturating_sub(dropped);
+                    if match_long_index >= dropped
+                        && at_rel + FAST_HASH_READ <= iend
+                        && read64(&buf, at_rel) == read64(&buf, ip)
+                    {
+                        let low = if match_long_index < prefix_start {
+                            dict_start
+                        } else {
+                            prefix_start
+                        };
+                        let mut at = match_long_index;
+                        let mut at_rel = at_rel;
+                        let mut match_start = ip;
+                        let mut len = 8 + count_forward(&buf, 0, at_rel + 8, ip + 8, iend);
+                        // `offset = curr - matchLongIndex` is taken before the catch-up moves
+                        // both pointers back; recomputing it afterwards adds the number of bytes
+                        // the catch-up absorbed.
+                        let offset = curr - at;
+                        while match_start > anchor
+                            && at > low
+                            && buf[match_start - 1] == buf[at_rel - 1]
+                        {
+                            match_start -= 1;
+                            at -= 1;
+                            at_rel -= 1;
+                            len += 1;
+                        }
+                        found = Some((match_start, offset, len, false));
+                    }
+                }
+
+                // 3. The short table; a hit first looks one byte on in the long table, exactly
+                // like the noDict loop and `ZSTD_compressBlock_doubleFast_extDict_generic:730`.
+                if found.is_none() && match_index > dict_start {
+                    let at_rel = match_index.saturating_sub(dropped);
+                    if match_index >= dropped
+                        && at_rel + 4 <= iend
+                        && read32(&buf, at_rel) == read32(&buf, ip)
+                    {
+                        let h3 = fast_hash(&buf, ip + 1, 8, hbits_l);
+                        let match_index3 = table_long[h3] as usize;
+                        table_long[h3] = (curr + 1) as u32;
+                        let m3_rel = match_index3.saturating_sub(dropped);
+                        let (match_start, offset, len) = if match_index3 > dict_start
+                            && match_index3 >= dropped
+                            && m3_rel + FAST_HASH_READ <= iend
+                            && read64(&buf, m3_rel) == read64(&buf, ip + 1)
+                        {
+                            let low = if match_index3 < prefix_start {
+                                dict_start
+                            } else {
+                                prefix_start
+                            };
+                            let mut m3 = match_index3;
+                            let mut m_rel = m3_rel;
+                            let mut match_start = ip + 1;
+                            let mut len = 8 + count_forward(&buf, 0, m_rel + 8, ip + 9, iend);
+                            let offset = curr + 1 - m3;
+                            while match_start > anchor
+                                && m3 > low
+                                && buf[match_start - 1] == buf[m_rel - 1]
+                            {
+                                match_start -= 1;
+                                m3 -= 1;
+                                m_rel -= 1;
+                                len += 1;
+                            }
+                            (match_start, offset, len)
+                        } else {
+                            let low = if match_index < prefix_start {
+                                dict_start
+                            } else {
+                                prefix_start
+                            };
+                            let mut at = match_index;
+                            let mut at_rel = at_rel;
+                            let mut match_start = ip;
+                            let mut len = 4 + count_forward(&buf, 0, at_rel + 4, ip + 4, iend);
+                            let offset = curr - at;
+                            while match_start > anchor
+                                && at > low
+                                && buf[match_start - 1] == buf[at_rel - 1]
+                            {
+                                match_start -= 1;
+                                at -= 1;
+                                at_rel -= 1;
+                                len += 1;
+                            }
+                            (match_start, offset, len)
+                        };
+                        found = Some((match_start, offset, len, false));
+                    }
+                }
+
+                counters::iteration();
+                let Some((match_start, offset, len, is_rep)) = found else {
+                    // `ip += ((ip-anchor) >> kSearchStrength) + 1` - no step pair, unlike the
+                    // noDict loop.
+                    let step = ((ip - anchor) >> DFAST_STEP_INCR.trailing_zeros()) + 1;
+                    counters::skipped(step - 1);
+                    ip += step;
+                    continue;
+                };
+
+                // `offset_2 = offset_1; offset_1 = offset` happens only for a searched match;
+                // a repeat leaves the history to `code_offset`, as in the reference.
+                emit_ext!(match_start, offset, len, is_rep);
+                ip = match_start + len;
+                anchor = ip;
+
+                if ip <= ilimit {
+                    // Complementary insertion, the reference's four writes in its order.
+                    let to_insert = curr - dropped + 2;
+                    if to_insert + FAST_HASH_READ <= iend {
+                        let h = fast_hash(&buf, to_insert, 8, hbits_l);
+                        table_long[h] = (dropped + to_insert) as u32;
+                        ins_trace("curr+2", "L", dropped + to_insert);
+                    }
+                    if ip >= 2 && ip - 2 + FAST_HASH_READ <= iend {
+                        let h = fast_hash(&buf, ip - 2, 8, hbits_l);
+                        table_long[h] = (dropped + ip - 2) as u32;
+                        ins_trace("ip-2", "L", dropped + ip - 2);
+                    }
+                    if to_insert + FAST_HASH_READ <= iend {
+                        let h = fast_hash(&buf, to_insert, mls, hbits_s);
+                        table_short[h] = (dropped + to_insert) as u32;
+                        ins_trace("curr+2", "S", dropped + to_insert);
+                    }
+                    let h = fast_hash(&buf, ip - 1, mls, hbits_s);
+                    table_short[h] = (dropped + ip - 1) as u32;
+                    ins_trace("ip-1", "S", dropped + ip - 1);
+
+                    // The immediate second-repeat chase. Its validity is checked against the
+                    // end-relative window low, which here is `dict_start`.
+                    while ip <= ilimit {
+                        let offset_2 = rep[1] as usize;
+                        if offset_2 == 0 || offset_2 > (dropped + ip) - dict_start {
+                            break;
+                        }
+                        let Some(rep_index) = (dropped + ip).checked_sub(offset_2) else {
+                            break;
+                        };
+                        if rep_index < dropped || !overlap_ok(rep_index) {
+                            break;
+                        }
+                        let rep_rel = rep_index - dropped;
+                        if read32(&buf, rep_rel) != read32(&buf, ip) {
+                            break;
+                        }
+                        let len = 4 + count_forward(&buf, 0, rep_rel + 4, ip + 4, iend);
+                        let h = fast_hash(&buf, ip, mls, hbits_s);
+                        table_short[h] = (dropped + ip) as u32;
+                        if ip + FAST_HASH_READ <= iend {
+                            let h = fast_hash(&buf, ip, 8, hbits_l);
+                            table_long[h] = (dropped + ip) as u32;
+                        }
+                        emit_ext!(ip, offset_2, len, true);
+                        ip += len;
+                        anchor = ip;
+                    }
+                }
+            }
+
+            if anchor < iend {
+                handle_sequence(Sequence::Literals {
+                    literals: &buf[anchor..iend],
+                });
+            }
+        } else if iend - start > FAST_HASH_READ {
             let ilimit = iend - FAST_HASH_READ;
             let mut ip = start;
             let mut anchor = start;
@@ -6884,6 +7143,7 @@ impl MatchGenerator {
             next_to_update,
             dict_low,
             dict_end,
+            segment_start,
         };
         iend - block_start
     }
@@ -7034,6 +7294,15 @@ impl MatchGenerator {
         if let Some(dfast) = self.dfast.as_mut() {
             dfast.append(data, window);
             dfast.cur_len = data.len();
+            // `ZSTD_window_update` on a non-contiguous chunk: `window.dictLimit` becomes the new
+            // segment's first byte. This is the value the extDict block compressor compares its
+            // candidates against, so it has to follow the same `window + blockSize` period the
+            // CLI's input buffer does.
+            let block_start = dfast.dropped + dfast.buf.len() - data.len();
+            let block_bytes = SLICE_SIZE.min(window);
+            if window > block_bytes && Self::slides_at(block_start, window, block_bytes) {
+                dfast.segment_start = block_start;
+            }
             // The same `ZSTD_checkDictValidity` rule as the `fast` branch above.
             let block_end = dfast.dropped + dfast.buf.len();
             if dfast.dict_end != 0 && block_end > dfast.dict_end + window {

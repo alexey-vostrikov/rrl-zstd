@@ -482,91 +482,86 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
     /// they must agree, or the matcher emits an offset the declared window cannot express - and
     /// derives the LDM parameters from the strategy the way `ZSTD_ldm_adjustParameters` does.
     ///
-    /// Two things are still refused rather than approximated, and both abort: a window above
-    /// [`crate::encoding::match_generator::MAX_WINDOW_BLOCKS`] blocks, and a strategy the matcher
-    /// cannot cut into segments - `fast`, `dfast` and the optimal parsers. See the assertions below
-    /// for why each is a refusal and not a fallback.
+    /// One thing is still refused rather than approximated: a window above
+    /// [`crate::encoding::match_generator::MAX_WINDOW_BLOCKS`] blocks, because the matcher cannot
+    /// build one and clamping it would advertise a window the search cannot fill. Every strategy
+    /// takes the flag: below `btlazy2` the long matches are cut into literal segments and stored
+    /// verbatim, and from `btopt` up they are offered to the optimal parser as candidates
+    /// (`OptLdm`), which is the reference's `ms->ldmSeqStore`.
     pub fn set_long_distance_matching(&mut self, window_log: u32) {
-        // The window is clamped to the source, as the reference clamps it: `ZSTD_adjustCParams_internal`
-        // does `if (cPar.windowLog > srcLog) cPar.windowLog = srcLog` for any source smaller than its
-        // `maxWindowResize`, so `--long` (27) on a 65 KiB file is a 17-bit window on both sides, not a
-        // 128 MiB one. Without this the frame header advertises a window the input cannot fill and the
-        // frame differs from the reference's before a single byte is compressed - and the matcher's
-        // window-block array is sized from the flag rather than from the input.
-        let window_log = match self.state.src_size {
+        // The window is clamped to the source, as the reference clamps it. `--long=N` is
+        // `ZSTD_c_windowLog = N` plus `ZSTD_c_enableLongDistanceMatching = 1`, and
+        // `ZSTD_getCParamsFromCCtxParams` raises the *default* to `ZSTD_LDM_DEFAULT_WINDOW_LOG`
+        // (27) only when the caller named no window; the explicit `N` wins. Then
+        // `ZSTD_adjustCParams_internal` does `if (cPar.windowLog > srcLog) cPar.windowLog = srcLog`
+        // with `srcLog = MAX(ZSTD_HASHLOG_MIN, highbit32(srcSize - 1) + 1)`, and finally raises it
+        // to `ZSTD_WINDOWLOG_ABSOLUTEMIN` (10). So `--long=18` on a 10 KiB file is a 14-bit
+        // window on both sides, and on a 65 KiB file a 17-bit one.
+        //
+        // The floor used to be 17 here, because the matcher's window was expressed as a whole
+        // number of 128 KiB blocks. That made three *other* parameters disagree with the
+        // reference on every source under 128 KiB: `hashLog` was capped at 18 instead of 15, the
+        // row finder was switched on (`windowLog > 14`) when the reference leaves it off, and the
+        // optimal parser's block splitter was switched on (`windowLog >= 17`) when the reference
+        // leaves that off too. Measured at level 19 on 10 KiB: the reference's frame with
+        // `--long=18` is `6676c9b5`, byte-identical to its frame without the flag, while this
+        // port's was `f1240a66` - the whole difference being the 17-bit window.
+        let effective_window_log = match self.state.src_size {
             Some(size) if size > 0 => {
+                const HASH_LOG_MIN: u32 = 6;
+                const WINDOW_LOG_ABSOLUTEMIN: u32 = 10;
                 // `size - 1` is zero for a one-byte source, and `ilog2(0)` panics: measured as a
-                // crash on `determinism/basic.sh`'s `g1` file with `--long`. A source that small
-                // has a zero-bit window, which the `.max(17)` below raises to the matcher's floor.
-                let src_log = if size <= 1 { 0 } else { (size - 1).ilog2() + 1 };
-                window_log.min(src_log.max(17))
+                // crash on `determinism/basic.sh`'s `g1` file with `--long`.
+                let src_log = if size < (1u64 << HASH_LOG_MIN) {
+                    HASH_LOG_MIN
+                } else {
+                    (size - 1).ilog2() + 1
+                };
+                window_log.min(src_log).max(WINDOW_LOG_ABSOLUTEMIN)
             }
             _ => window_log,
         };
         // Refused rather than silently weaker: the matcher cannot build a window above its block
         // array, and clamping that would advertise a window the search cannot fill.
-        let blocks = 1usize << window_log.saturating_sub(17);
+        let blocks = if effective_window_log >= 17 {
+            1usize << (effective_window_log - 17)
+        } else {
+            1
+        };
         assert!(
             blocks <= crate::encoding::match_generator::MAX_WINDOW_BLOCKS,
-            "--long={window_log} needs a {blocks}-block window, and the matcher builds at most {} \
+            "--long={effective_window_log} needs a {blocks}-block window, and the matcher builds at most {} \
              (window log {})",
             crate::encoding::match_generator::MAX_WINDOW_BLOCKS,
             17 + crate::encoding::match_generator::MAX_WINDOW_BLOCKS.trailing_zeros(),
         );
-        // The strategy: `fast` and `dfast` run one whole-block pass and have no per-position loop
-        // for the long matches to cut into segments. Above `btlazy2` the reference offers them to
-        // the optimal parser as candidates; `OptLdm` does that, but the frame it produces still
-        // differs from the reference's, so this refuses until the difference is closed rather than
-        // writing a frame that is merely close.
-        // The strategy: `fast` and `dfast` run one whole-block pass and have no per-position loop
-        // for the long matches to cut into segments. Above `btlazy2` the reference offers them to
-        // the optimal parser as candidates; `OptLdm` does that, but the frame it produces still
-        // differs from the reference's.
-        //
-        // The exception is not a loophole but a measurement: when the window covers the whole
-        // source, the long-distance matcher has nothing to add, and the reference's own frame is
-        // byte-identical with and without `--long`. Measured on `datagen` output at levels 13, 14,
-        // 16 and 19: identical for every size up to the requested window (4 KiB .. 256 KiB with
-        // `--long=18`), different from 512 KiB up, and on 8 MiB `--long=27` is identical again
-        // while `--long=18` differs. So `--long` is honoured there by *not* engaging the matcher -
-        // which is exactly what it does on the reference side too, visibly or not.
-        let strategy = self.state.parameters.strategy;
-        let covered = self
-            .state
-            .src_size
-            .is_some_and(|size| size <= (1u64 << window_log.min(31)));
-        assert!(
-            covered
-                || !matches!(
-                    strategy,
-                    crate::encoding::parameters::Strategy::BtOpt
-                        | crate::encoding::parameters::Strategy::BtUltra
-                        | crate::encoding::parameters::Strategy::BtUltra2
-                        | crate::encoding::parameters::Strategy::None
-                ),
-            "long-distance matching is not yet equal to the reference for the {strategy:?} strategy",
-            strategy = strategy,
-        );
+        // Every strategy takes the flag, as the reference does: `ZSTD_ldm_blockCompress` has one
+        // path below `btopt` (cut the block at each long match and store the match verbatim) and one
+        // from `btopt` up (set `ms->ldmSeqStore` and let the optimal parser price the candidates).
+        // The window is *not* required to be narrower than the source either; when it covers the
+        // source the matcher still runs, and on compressible input its frame still differs from the
+        // one without the flag - measured at level 1 on 10 KiB: `c64b5f51` without and `ff6cd15b`
+        // with. Only the strategies and the sizes that were measured against the reference are
+        // claimed here; the known corner is the optimal parser on a source larger than the window,
+        // where the reference's streaming window is non-contiguous and this port's is not (see
+        // `docs/ldm-parity.md`).
 
         self.state.parameters.window_blocks = blocks;
-        self.state.parameters.window_log = 17 + blocks.trailing_zeros();
         // The window is not the only parameter `--long` moves. The reference re-runs
         // `ZSTD_adjustCParams_internal` after the window is set by hand, and that pass shrinks
-        // `hashLog` to at most `windowLog + 1`; without it the row table stays sized for the window
-        // the level would have had, which is a real difference and not a memory one - see
+        // `hashLog` to at most `windowLog + 1` and `chainLog` to the window; without it the row
+        // table stays sized for the window the level would have had, which is a real difference
+        // and not a memory one - see
         // [`crate::encoding::parameters::CompressionParameters::with_window_log`].
-        let window_log = self.state.parameters.window_log;
-        self.state.parameters = self.state.parameters.with_window_log(window_log);
-        self.state.matcher.set_window_blocks(blocks);
+        self.state.parameters = self.state.parameters.with_window_log(effective_window_log);
+        self.state.parameters.window_log = effective_window_log;
+        self.state
+            .matcher
+            .set_window_size(1usize << effective_window_log);
 
-        let mut ldm = crate::encoding::ldm::LdmParams::new(self.state.parameters.window_log);
+        let mut ldm = crate::encoding::ldm::LdmParams::new(effective_window_log);
         ldm.adjust(self.state.parameters.strategy.reference_id());
-        // Not engaged when the window covers the source: the reference's frame is byte-identical
-        // there with and without `--long` (see the measurement above), so engaging a matcher that
-        // still differs from it could only make the frame worse than the reference's own answer.
-        if !covered {
-            self.state.matcher.set_ldm(Some(ldm));
-        }
+        self.state.matcher.set_ldm(Some(ldm));
     }
 
     /// Turn the long-distance matcher off again, which is the reference's default.

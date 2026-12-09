@@ -2064,29 +2064,6 @@ fn compress(
     // 13, 14, 16 and 19 and every size up to the requested window, with the first difference
     // appearing exactly at window + 1 (512 KiB at `--long=18`) and an 8 MiB source identical again
     // at `--long=27`. So the flag is honoured there and refused only where a frame would differ.
-    if let Some(window_log) = options.long {
-        let strategy =
-            CompressionParameters::for_size(CompressionLevel::numeric(numeric), source_size)
-                .strategy;
-        let optimal_parser = matches!(
-            strategy,
-            Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 | Strategy::None
-        );
-        let covered = source_size.is_some_and(|size| size <= (1u64 << window_log.min(31)));
-        if optimal_parser && !covered {
-            let window = 1u64 << window_log.min(31);
-            let size = match source_size {
-                Some(size) => format!("{size} bytes is larger than the {window}-byte window"),
-                None => "the source size is unknown, so the window cannot be shown to cover it"
-                    .to_string(),
-            };
-            return Err(format!(
-                "--long refused: would change the compressed bytes: long-distance matching is not \
-                 yet equal to the reference for the {strategy:?} search this level uses, and {size}; \
-                 the candidate mechanism exists (`OptLdm`) and the frame still differs"
-            ));
-        }
-    }
     let target = sink_for(options, sink.as_deref(), pinned, origin, shared.clone())?;
     // A pledged size of zero means "an empty file", not "unknown": `for_size(Some(0))` lands in the
     // <=16 KB band, where level 12 is `btopt` - so claiming zero for standard input would both pick
@@ -2126,19 +2103,6 @@ fn compress(
             None => FrameCompressor::new(level),
         },
     };
-    // `printActualCParams`, `DISPLAYLEVEL(4, ...)`: `-vv` prints the row the run resolved, in the
-    // reference's seven columns. It comes before compression, as it does there, and it is the row
-    // rather than the frame: a stream has no size to clamp it with.
-    if options.display_level() >= 4 {
-        let mut line = compressor.parameters().display_line();
-        // `FIO_displayCompressionParameters` prints the clamped range as `--adapt=min=%d,max=%d`
-        // (`fileio.c:2485`). Its own line is not emitted here, so the segment joins the parameter
-        // row; the values are the reference's, clamps included.
-        if let Some((min, max)) = options.adapt {
-            line.push_str(&format!(" --adapt=min={min},max={max}"));
-        }
-        eprintln!("{line}");
-    }
     // `--size-hint`: choose the row for this size while leaving the header's size unknown. Applied
     // before the checksum and window flags so a later `--long` still wins over the row's window.
     if let Some(hint) = options.size_hint {
@@ -2176,6 +2140,22 @@ fn compress(
     // `--long` is validated before the output is created - see the top of this function.
     if let Some(window_log) = options.long {
         compressor.set_long_distance_matching(window_log);
+    }
+    // `printActualCParams`, `DISPLAYLEVEL(4, ...)`: `-vv` prints the row the run resolved, in the
+    // reference's seven columns. It comes before compression, as it does there, and it reads the
+    // parameters *after* `--size-hint` and `--long`: the reference prints
+    // `ZSTD_getCParamsFromCCtxParams(requestedParams, pledged, 0)`, which has already taken the
+    // explicit `windowLog` override, so `--long` on a stream prints `wlog=27` and not the row's 23.
+    // It is still the row rather than the frame: a stream has no size to clamp it with.
+    if options.display_level() >= 4 {
+        let mut line = compressor.parameters().display_line();
+        // `FIO_displayCompressionParameters` prints the clamped range as `--adapt=min=%d,max=%d`
+        // (`fileio.c:2485`). Its own line is not emitted here, so the segment joins the parameter
+        // row; the values are the reference's, clamps included.
+        if let Some((min, max)) = options.adapt {
+            line.push_str(&format!(" --adapt=min={min},max={max}"));
+        }
+        eprintln!("{line}");
     }
     // `--no-compress-literals`: raw literals, and the price model told so.
     if let Some(literal_compression) = options.literal_compression {

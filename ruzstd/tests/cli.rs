@@ -509,34 +509,39 @@ fn a_corrupted_checksum_is_detected() {
 
 /// A refused run creates no output file.
 ///
-/// The `--long` check used to run after `File::create`, so a refusal left a zero-length `.zst`
-/// behind - a file that a caller ignoring the exit status reads as a valid empty frame. The check
-/// now runs before the sink exists, and this pins that: the refusal is the run, and the run leaves
-/// nothing behind.
+/// The check used to run after `File::create`, so a refusal left a zero-length `.zst` behind - a
+/// file that a caller ignoring the exit status reads as a valid empty frame. The refusal now runs
+/// before the sink exists, and this pins that: the refusal is the run, and the run leaves nothing
+/// behind.
 ///
-/// Level 13 on a source **larger than the window** is `btopt`, where this port does not implement
-/// long-distance matching, so the refusal is predictable; level 3 on the same source is `greedy`,
-/// which does, and it must still write its file.
-///
-/// The size is part of the precondition, not incidental: `--long` is honoured whenever the window
-/// covers the whole source, because the reference's own frame is byte-identical there (measured -
-/// see `set_long_distance_matching`). A 12-byte file therefore no longer refuses at level 13, which
-/// is what this test used to assume.
+/// The refusal exercised here is `--rsyncable` with an explicitly single-threaded run, which is the
+/// other frame-affecting refusal and, like `--long` used to be, is decided before any file work.
+/// `--long` on a source larger than the window is no longer refused: every strategy now takes the
+/// flag (`fast` and `dfast` through the literal-segment path, the optimal parsers through
+/// `OptLdm`), so the same 400 000-byte source at `-16` writes a frame rather than failing. The
+/// frame on that corner is not byte-identical to the reference's yet - see `docs/ldm-parity.md` -
+/// but producing it is what the reference does, and refusing it made the two CLI's behaviour
+/// diverge on the exit status as well.
 #[test]
 fn a_refused_run_leaves_no_output_file() {
     let scratch = Scratch::new("refusal-leaves-no-output");
-    // 400 000 bytes is past `--long=18`'s 262 144-byte window, so the optimal parser really would
-    // have had long matches to carry and cannot be given them.
     let big: Vec<u8> = (0..400_000u32).map(|i| (i % 251) as u8).collect();
     fs::write(scratch.path.join("big.bin"), &big).expect("write");
 
     let refused = run(
         &scratch,
-        &["-f", "-16", "--long=18", "big.bin", "-o", "big.zst"],
+        &[
+            "-f",
+            "--rsyncable",
+            "--single-thread",
+            "big.bin",
+            "-o",
+            "big.zst",
+        ],
     );
     assert_eq!(Some(1), refused.status.code(), "refusal fails the run");
     assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("--long refused"),
+        String::from_utf8_lossy(&refused.stderr).contains("Rsyncable mode is not compatible"),
         "the refusal must say why: {}",
         String::from_utf8_lossy(&refused.stderr)
     );
@@ -545,8 +550,8 @@ fn a_refused_run_leaves_no_output_file() {
         "a refusal must not leave a truncated frame behind"
     );
 
-    // The same source at a level whose strategy can carry long matches still writes its output,
-    // so the refusal is about this level and not about `--long` in general.
+    // `--long` is accepted for every strategy now, including the optimal parser on a source past
+    // the window. Both runs must write a non-empty frame.
     let accepted = run(
         &scratch,
         &["-f", "-3", "--long=18", "big.bin", "-o", "big3.zst"],
@@ -556,6 +561,24 @@ fn a_refused_run_leaves_no_output_file() {
         scratch
             .path
             .join("big3.zst")
+            .metadata()
+            .is_ok_and(|m| m.len() > 0),
+        "an accepted run writes a non-empty frame"
+    );
+    let optimal = run(
+        &scratch,
+        &["-f", "-16", "--long=18", "big.bin", "-o", "big16.zst"],
+    );
+    assert_eq!(
+        Some(0),
+        optimal.status.code(),
+        "level 16 accepts --long past the window: {}",
+        String::from_utf8_lossy(&optimal.stderr)
+    );
+    assert!(
+        scratch
+            .path
+            .join("big16.zst")
             .metadata()
             .is_ok_and(|m| m.len() > 0),
         "an accepted run writes a non-empty frame"

@@ -678,6 +678,46 @@ fn fast_hash(buf: &[u8], at: usize, mls: usize, hlog: u32) -> usize {
     (((value << (64 - shift)).wrapping_mul(prime)) >> (64 - hlog)) as usize
 }
 
+/// The constants of [`fast_hash`] for one key length, hoisted out of a hot loop.
+///
+/// `fast_hash` reads `mls` as an argument, so every call re-runs the `match` that picks the
+/// prime and the shift - measured at 6.3 M instructions on the 1 MiB datagen input, where the
+/// fast loop hashes two or three times per turn. The reference does not pay this: `ZSTD_hashPtr`
+/// is inlined into four `ZSTD_compressBlock_fast_noDict_*` instantiations with `mls` a compile-time
+/// constant. Hoisting the choice to one call per block is the safe-Rust equivalent; the table and
+/// the arithmetic stay identical, so frames do not move.
+#[derive(Clone, Copy)]
+struct FastHashParams {
+    prime: u64,
+    shift: u32,
+    hlog: u32,
+}
+
+impl FastHashParams {
+    #[inline(always)]
+    fn new(mls: usize, hlog: u32) -> Self {
+        let (prime, shift) = match mls {
+            0..=4 => (2_654_435_761u64, 32),
+            5 => (889_523_592_379, 40),
+            6 => (227_718_039_650_203, 48),
+            8 => (0xCF1B_BCDC_B7A5_6463, 64),
+            _ => (58_295_818_150_454_627, 56),
+        };
+        Self { prime, shift, hlog }
+    }
+
+    #[inline(always)]
+    fn of_word(self, value: u64) -> usize {
+        (((value << (64 - self.shift)).wrapping_mul(self.prime)) >> (64 - self.hlog)) as usize
+    }
+
+    /// Hash the key at `at`, where the caller guarantees eight readable bytes.
+    #[inline(always)]
+    fn at(self, buf: &[u8], at: usize) -> usize {
+        self.of_word(read64(buf, at))
+    }
+}
+
 /// `ZSTD_hash3`: the genuine three-byte hash, `((u << 8) * prime3bytes) >> (32 - h)`.
 ///
 /// Reachable **only** from the HC3 table (`ZSTD_insertAndFindFirstIndexHash3`) - never from the
@@ -6594,6 +6634,9 @@ impl MatchGenerator {
         let block_end = buf.len();
         let block_start = block_end - cur_len;
         let mut rep = *rep_in;
+        // The key length and the table width are fixed for the whole segment; only the bytes
+        // change. Hoist the hash constants so the loop does not re-select them per key.
+        let fh = FastHashParams::new(mls, hlog);
 
         // Whether the reference's window has an `extDict` while this block is compressed, and
         // where its prefix begins (`zstd_fast.c`'s `ZSTD_compressBlock_fast_extDict_generic`).
@@ -6787,8 +6830,8 @@ impl MatchGenerator {
                 if ip3 >= ilimit {
                     break;
                 }
-                let mut hash0 = fast_hash(&buf, ip0, mls, hlog);
-                let mut hash1 = fast_hash(&buf, ip1, mls, hlog);
+                let mut hash0 = fh.at(&buf, ip0);
+                let mut hash1 = fh.at(&buf, ip1);
                 let mut match_raw = table[hash0] as usize;
 
                 loop {
@@ -6898,7 +6941,7 @@ impl MatchGenerator {
                         // 3. Look up `ip1`, rotate the pair forward by one and probe again.
                         match_raw = table[hash1] as usize;
                         let rotated = hash1;
-                        hash1 = fast_hash(&buf, ip2, mls, hlog);
+                        hash1 = fh.at(&buf, ip2);
                         hash0 = rotated;
                         ip0 = ip1;
                         ip1 = ip2;
@@ -6945,7 +6988,7 @@ impl MatchGenerator {
                         } else {
                             match_raw = table[hash1] as usize;
                             let rotated = hash1;
-                            hash1 = fast_hash(&buf, ip2, mls, hlog);
+                            hash1 = fh.at(&buf, ip2);
                             hash0 = rotated;
                             ip0 = ip1;
                             ip1 = ip2;
@@ -7001,11 +7044,11 @@ impl MatchGenerator {
                         // `--long=18` on 100 KiB, a 10-byte match at 32 311 against 13 446 that the
                         // reference never emitted.
                         if cur_idx + 2 + FAST_HASH_READ <= buf.len() {
-                            let h = fast_hash(&buf, cur_idx + 2, mls, hlog);
+                            let h = fh.at(&buf, cur_idx + 2);
                             table[h] = (dropped + cur_idx + 3) as u32;
                         }
                         if ip0 >= 2 && ip0 - 2 + FAST_HASH_READ <= iend {
-                            let h = fast_hash(&buf, ip0 - 2, mls, hlog);
+                            let h = fh.at(&buf, ip0 - 2);
                             table[h] = (dropped + ip0 - 1) as u32;
                         }
                         // `ip0 <= ilimit`, not `<`: the reference's chase runs at `ZSTD_fast`'s
@@ -7030,7 +7073,7 @@ impl MatchGenerator {
                             }
                             let len = 4 + count_forward(&buf, 0, src + 4, ip0 + 4, iend);
                             std::mem::swap(&mut rep1, &mut rep2);
-                            let h = fast_hash(&buf, ip0, mls, hlog);
+                            let h = fh.at(&buf, ip0);
                             table[h] = (dropped + ip0 + 1) as u32;
                             store!(ip0, 1, rep1, len);
                             ip0 += len;

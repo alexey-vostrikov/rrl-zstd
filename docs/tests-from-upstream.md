@@ -292,21 +292,22 @@ ldd ~/.cache/rrl-zstd-ref/build-bullseye/programs/zstd | grep pthread          #
 ### Прогон с эталоном
 
 Контейнер запускается с `-e HOME=/tmp`, поэтому тесты по умолчанию ищут
-`/tmp/.cache/rrl-zstd-ref/1.6.0/zstd`. Монтировать надо каталог, в котором лежит `zstd`
-(симлинк на `programs/zstd`):
+`/tmp/.cache/rrl-zstd-ref/1.6.0/zstd` и `/tmp/.cache/rrl-zstd-ref/build-mt/zstd`.
+Монтировать надо каталоги, в которых лежит `zstd` (симлинк на `programs/zstd`):
 
 ```sh
 docker run --rm -v "$PWD:/w" -v rrl-cargo-bullseye:/cargo \
   -v ~/.cache/rrl/target-cli:/target -w /w -u 1000:1000 -e HOME=/tmp \
   -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
   -v "$HOME/.cache/rrl-zstd-ref/build-bullseye:/tmp/.cache/rrl-zstd-ref/1.6.0:ro" \
+  -v "$HOME/.cache/rrl-zstd-ref/build-mt:/tmp/.cache/rrl-zstd-ref/build-mt:ro" \
   rust:1.99.1-bullseye bash -c \
   'cargo test --features cli,lzma,lz4,zlib --no-fail-fast'
 ```
 
-Ожидаемый хвост: `test result: ok`, `сверок с эталоном: 6, пропущено 0` и
-`сверок по раскладкам: 6 single + 0 mt`. Для MT-раскладки нужен второй эталон,
-`build-mt`; без него `tests/mt_layout.rs` падает с путями, которые он искал.
+Ожидаемый хвост: `test result: ok`; `cli.rs` печатает `сверок с эталоном: 6, пропущено 0` и
+`сверок по раскладкам: 6 single + 0 mt`, `mt_layout.rs` — ещё `6` и `3 single + 3 mt`. Итого 12
+сверок: 9 single + 3 mt. Без `build-mt` `tests/mt_layout.rs` падает с путями, которые он искал.
 
 ### Гейт `scripts/tests.sh`
 

@@ -42,6 +42,45 @@ on `acl-foreign-domains-111`, then level 5 at 2.33x on `README.md` after ZSTD-1.
 For scale of what is *not* worth optimising: all of Huffman on a small frame is 1.72% of its
 run, and ZSTD-1.29.7 showed a correct change there cannot pay - the numbers are in that task.
 
+## The corpus is twelve files, and all of them fit in one block
+
+Every band in this document comes from `corpus/`: twelve files of at most 65 520 bytes. One block
+is 128 KiB, so the multi-block paths - the window slide, the segment reset, the catch-up insert, a
+job of the MT layout - never run under measurement. The bands therefore describe a single-block
+encoder and nothing else. `RRL_INPUTS` points the same gate at another set.
+
+Measured at level 1 on generated inputs (`.ir-large/`, git-ignored):
+
+| input | ours | reference | x |
+|---|---:|---:|---:|
+| corpus, worst cell | | | 2.37 |
+| datagen 1 MiB | 93 820 392 | 34 248 193 | 2.74 |
+| datagen 8 MiB | 759 558 667 | 273 182 029 | 2.78 |
+| periodic 1 MiB | 10 220 660 | 2 638 639 | 3.87 |
+| text 1 MiB (README x180) | 6 053 504 | 2 602 252 | 2.33 |
+| 1 MiB of `/dev/urandom` | 9 389 217 | 5 000 427 | 1.88 |
+
+So the corpus understated the gap rather than overstating it.
+
+The periodic axis is the sharp finding, because the sign reverses with size:
+
+| size | ours | reference | x |
+|---|---:|---:|---:|
+| 16 KiB | 70 595 | 174 148 | 0.41 |
+| 64 KiB | 277 559 | 172 745 | 1.61 |
+| 128 KiB | 485 359 | 298 889 | 1.62 |
+| 256 KiB | 1 875 448 | 661 914 | 2.83 |
+| 512 KiB | 4 657 079 | 1 320 804 | 3.53 |
+| 1 MiB | 10 220 660 | 2 638 639 | 3.87 |
+
+Ours grows 66x for 32x the input; the reference grows 7.6x. The step from 128 KiB to 256 KiB - the
+first block boundary - adds 1.75x on its own. `periodic-016k.bin` in the corpus reads 0.43x, and
+that number is true for 16 KiB only.
+
+High entropy is *not* the problem, which is worth stating because it is the natural expectation: an
+incompressible megabyte is 1.88x against 2.21x for a kilobyte of the same kind, and a megabyte of
+repeated README is 1.25x at level 5 against 2.31x for 5 953 bytes of it.
+
 ## Reading two `ir-parity` tables against each other
 
 `scripts/ir-parity.sh` subtracts a per-level baseline taken from the same binary on a

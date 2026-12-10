@@ -2584,6 +2584,10 @@ impl BtTree {
         let bt_low = curr.saturating_sub(self.mask);
 
         let mut budget = nb_compares;
+        // The two tails are slices of the buffer from the block's start; the descent's loop
+        // already knows `match_index + match_length < curr + match_length <= iend`, so neither
+        // needs `count_forward`'s bound computation or a second look at the block end.
+        let s: &[u8] = &data[..iend - self.base];
         while budget > 0 && match_index >= window_low {
             if match_index >= curr {
                 counters::tree_backwards();
@@ -2593,13 +2597,9 @@ impl BtTree {
             counters::tree_node();
             let node = match_index & self.mask;
             let mut match_length = common_smaller.min(common_larger);
-            let counted = count_forward(
-                data,
-                self.base,
-                curr + match_length,
-                match_index + match_length,
-                iend,
-            );
+            let a_rel = curr + match_length - self.base;
+            let b_rel = match_index + match_length - self.base;
+            let counted = MatchGenerator::common_prefix_len_from(s, a_rel, b_rel);
             counters::tree_compared(counted);
             match_length += counted;
 
@@ -2621,8 +2621,7 @@ impl BtTree {
             if match_length == iend - curr {
                 break;
             }
-            if data[match_index + match_length - self.base] < data[curr + match_length - self.base]
-            {
+            if s[match_index + match_length - self.base] < s[curr + match_length - self.base] {
                 if let Some(slot) = smaller_ptr {
                     self.set(slot, match_index as u32);
                 }

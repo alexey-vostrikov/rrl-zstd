@@ -81,12 +81,7 @@ const DEXT: [u8; 32] = [
 /// zlib distinguishes `-1` (invalid set) from `+1` (table space exhausted) but both become
 /// `invalid ... set` at the call site, so one error is enough here - with the distinction kept in
 /// the comment so nobody "improves" the sizes without checking `ENOUGH`.
-pub(super) fn build(
-    kind: Kind,
-    lens: &[u16],
-    requested_root: u32,
-    allow_incomplete: bool,
-) -> Result<Table, ()> {
+pub(super) fn build(kind: Kind, lens: &[u16], requested_root: u32) -> Result<Table, ()> {
     let codes = lens.len();
     let mut count = [0u16; MAXBITS + 1];
     for &len in lens {
@@ -131,11 +126,9 @@ pub(super) fn build(
             return Err(());
         }
     }
-    // `inftrees.c` refuses an incomplete set unless it is a single one-bit code - except that
-    // `fixedtables()` calls it for the 30 five-bit distance codes, which leave two of the 32 slots
-    // empty, and ignores the return value. So "incomplete" is a separate outcome from "invalid",
-    // and only the fixed tables are allowed to keep the result.
-    if left > 0 && (kind == Kind::Codes || (max != 1 && !allow_incomplete)) {
+    // `inftrees.c`: an incomplete set is refused unless it is a single one-bit code. The fixed
+    // distance table is complete (32 five-bit codes), so this loses nothing there.
+    if left > 0 && (kind == Kind::Codes || max != 1) {
         return Err(());
     }
 
@@ -159,7 +152,9 @@ pub(super) fn build(
         Kind::Dists => (&DBASE, &DEXT, 0),
     };
 
-    let mut entries = alloc::vec![Code::default(); 1usize << root];
+    // Unfilled slots are invalid codes, never the default `{op: 0, val: 0}`, which the decoder
+    // would read as a literal or a distance of zero.
+    let mut entries = alloc::vec![Code::INVALID; 1usize << root];
     let mut huff: u32 = 0;
     let mut symbol = 0usize;
     let mut len = min as u32;
@@ -209,7 +204,7 @@ pub(super) fn build(
             fill -= incr;
             let index = next + ((huff >> drop) + fill) as usize;
             if index >= entries.len() {
-                entries.resize(index + 1, Code::default());
+                entries.resize(index + 1, Code::INVALID);
             }
             entries[index] = entry;
             if fill == 0 {
@@ -278,7 +273,7 @@ pub(super) fn build(
     if huff != 0 {
         let index = next + huff as usize;
         if index >= entries.len() {
-            entries.resize(index + 1, Code::default());
+            entries.resize(index + 1, Code::INVALID);
         }
         entries[index] = Code {
             op: 64,
@@ -320,7 +315,7 @@ mod tests {
 
     #[test]
     fn the_fixed_tables_build_and_decode_known_symbols() {
-        let table = build(Kind::Lens, &fixed_lens(), 9, false).unwrap();
+        let table = build(Kind::Lens, &fixed_lens(), 9).unwrap();
         assert_eq!(9, table.bits);
         // Symbol 256 (end of block) has the 7-bit code 0000000, which at index 0 is the entry.
         let entry = table.entries[0];
@@ -331,20 +326,20 @@ mod tests {
     #[test]
     fn an_over_subscribed_set_is_refused() {
         // Three one-bit codes cannot all exist.
-        assert!(build(Kind::Codes, &[1, 1, 1], 7, false).is_err());
+        assert!(build(Kind::Codes, &[1, 1, 1], 7).is_err());
     }
 
     #[test]
     fn an_incomplete_set_is_refused_for_a_length_code() {
         // One code of length 2 leaves three of the four slots empty.
-        assert!(build(Kind::Lens, &[2, 0, 0], 9, false).is_err());
+        assert!(build(Kind::Lens, &[2, 0, 0], 9).is_err());
     }
 
     #[test]
     fn a_single_one_bit_code_is_allowed_for_distances() {
         // The degenerate distance code the format allows: one symbol, one bit, the other slot
         // marked invalid so a stream using it fails at decode time.
-        let table = build(Kind::Dists, &[1, 0], 6, false).unwrap();
+        let table = build(Kind::Dists, &[1, 0], 6).unwrap();
         assert_eq!(1, table.bits);
         assert_eq!(2, table.entries.len());
         assert_eq!(Code::INVALID.op, table.entries[1].op);
@@ -352,7 +347,7 @@ mod tests {
 
     #[test]
     fn no_symbols_builds_a_table_that_fails_every_decode() {
-        let table = build(Kind::Dists, &[0, 0], 6, false).unwrap();
+        let table = build(Kind::Dists, &[0, 0], 6).unwrap();
         assert_eq!(1, table.bits);
         assert_eq!(2, table.entries.len());
         assert!(table.entries.iter().all(|entry| entry.op == 64));

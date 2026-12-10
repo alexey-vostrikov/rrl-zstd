@@ -201,10 +201,12 @@ fn decompress_member(input: &[u8]) -> Result<(Vec<u8>, usize), Error> {
 
 /// `inflate`'s `HEAD`..`HCRC`: the gzip member header.
 fn read_header(bits: &mut Bits<'_>) -> Result<(), Error> {
+    // RFC 1952 and `inflate.c`'s `CRC2(state->check, hold)` both start the header checksum at the
+    // magic: it covers every header byte before the CRC16, not just the ones after the magic.
+    let start = bits.stream_pos();
     if bits.take(16)? != u32::from(u16::from_le_bytes(MAGIC)) {
         return Err(Error::IncorrectHeader);
     }
-    let start = bits.stream_pos();
     // `CM` in the low byte, `FLG` in the high one - the same packing `inflate.c` calls `flags`.
     let flags = bits.take(16)?;
     let method = (flags & 0xff) as u8;
@@ -301,13 +303,14 @@ fn fixed_tables() -> Result<(Table, Table), Error> {
     for length in lengths.iter_mut().take(280).skip(256) {
         *length = 7;
     }
-    let length_code =
-        tables::build(Kind::Lens, &lengths, 9, false).map_err(|()| Error::InvalidLengths)?;
-    // Thirty five-bit codes fill 30 of the 32 slots: the reference keeps the incomplete table
-    // (it ignores `inflate_table`'s answer here), so this does too rather than inventing codes.
-    let distances = vec![5u16; 30];
+    let length_code = tables::build(Kind::Lens, &lengths, 9).map_err(|()| Error::InvalidLengths)?;
+    // Thirty two five-bit codes fill the whole table; symbols 30 and 31 carry `DEXT`'s 64 marker,
+    // so they decode as invalid distances. That is what `inffixed.h` stores as its two `{64,5,0}`
+    // entries - building the table from 30 codes instead would leave two slots defaulted to a
+    // distance of zero, which is not an error at all.
+    let distances = vec![5u16; 32];
     let distance_code =
-        tables::build(Kind::Dists, &distances, 5, true).map_err(|()| Error::InvalidDistances)?;
+        tables::build(Kind::Dists, &distances, 5).map_err(|()| Error::InvalidDistances)?;
     Ok((length_code, distance_code))
 }
 
@@ -327,8 +330,8 @@ fn dynamic_tables(bits: &mut Bits<'_>) -> Result<(Table, Table), Error> {
     for &position in ORDER.iter().take(ncode) {
         lens[position] = bits.take(3)? as u16;
     }
-    let code_length_code = tables::build(Kind::Codes, &lens[..19], 7, false)
-        .map_err(|()| Error::InvalidCodeLengths)?;
+    let code_length_code =
+        tables::build(Kind::Codes, &lens[..19], 7).map_err(|()| Error::InvalidCodeLengths)?;
 
     let mut have = 0usize;
     let total = nlen + ndist;
@@ -364,9 +367,9 @@ fn dynamic_tables(bits: &mut Bits<'_>) -> Result<(Table, Table), Error> {
     }
 
     let length_code =
-        tables::build(Kind::Lens, &lens[..nlen], 9, false).map_err(|()| Error::InvalidLengths)?;
-    let distance_code = tables::build(Kind::Dists, &lens[nlen..total], 6, false)
-        .map_err(|()| Error::InvalidDistances)?;
+        tables::build(Kind::Lens, &lens[..nlen], 9).map_err(|()| Error::InvalidLengths)?;
+    let distance_code =
+        tables::build(Kind::Dists, &lens[nlen..total], 6).map_err(|()| Error::InvalidDistances)?;
     Ok((length_code, distance_code))
 }
 

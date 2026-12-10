@@ -2615,7 +2615,8 @@ impl BtTree {
             let mut match_length = common_smaller.min(common_larger);
             let a_rel = curr + match_length - self.base;
             let b_rel = match_index + match_length - self.base;
-            let counted = MatchGenerator::common_prefix_len_from(s, a_rel, b_rel);
+            let (counted, match_is_smaller) =
+                MatchGenerator::common_prefix_len_and_order(s, a_rel, b_rel);
             counters::tree_compared(counted);
             match_length += counted;
 
@@ -2638,7 +2639,7 @@ impl BtTree {
             if match_length == iend - curr {
                 break;
             }
-            if s[match_index + match_length - self.base] < s[curr + match_length - self.base] {
+            if match_is_smaller {
                 if let Some(slot) = smaller_ptr {
                     self.set(slot, match_index as u32);
                 }
@@ -5914,6 +5915,47 @@ impl MatchGenerator {
             Self::common_prefix_len_slow(s, a, b, 8)
         } else {
             Self::common_prefix_len_slow(s, a, b, 0)
+        }
+    }
+
+    /// [`Self::common_prefix_len_from`] and the ordering of the first differing byte, in one place.
+    ///
+    /// The optimal parser's search needs both numbers for every visited node: how far the two
+    /// suffixes agree, and which one is larger at the first disagreement, which decides the child
+    /// it follows. Computing them separately loads both bytes a second time, through two bounds
+    /// checks, after the word compare has already established where they differ. On `acl` at L22
+    /// the search visits 14 677 888 nodes and compares 6 444 654 bytes, so nearly every node stops
+    /// inside the first word: the mismatch is already in `x ^ y`.
+    ///
+    /// Returns `(count, match_is_smaller)`. The second value is the reference's
+    /// `match[matchLength] < ip[matchLength]` (`zstd_opt.c:759`), with `match = s[b]` and
+    /// `ip = s[a]`. When the count reaches the end of the buffer there is no such byte: the answer
+    /// is `false` and the caller's `match_length == iend - curr` check stops it before it reads.
+    /// Reading it here instead panicked the 64 MiB `large_dictionary` fixture at index 262 146 of
+    /// a 262 146-byte buffer.
+    #[inline(always)]
+    fn common_prefix_len_and_order(s: &[u8], a: usize, b: usize) -> (usize, bool) {
+        if s.len() - a >= 8 {
+            let x = read64(s, a);
+            let y = read64(s, b);
+            if x != y {
+                let counted = ((x ^ y).trailing_zeros() >> 3) as usize;
+                let shift = 8 * counted as u32;
+                let xb = ((x >> shift) & 0xff) as u8;
+                let yb = ((y >> shift) & 0xff) as u8;
+                return (counted, yb < xb);
+            }
+            let counted = Self::common_prefix_len_slow(s, a, b, 8);
+            if a + counted == s.len() {
+                return (counted, false);
+            }
+            (counted, s[b + counted] < s[a + counted])
+        } else {
+            let counted = Self::common_prefix_len_slow(s, a, b, 0);
+            if a + counted == s.len() {
+                return (counted, false);
+            }
+            (counted, s[b + counted] < s[a + counted])
         }
     }
 

@@ -2141,13 +2141,16 @@ impl BtTree {
             // 13, window log 18, on the 8 MiB fixture: the node at 3 989 787 is a leaf in the
             // reference and has child 3 989 267 here, and the search at 3 990 940 descends through
             // it to a 16-byte match the reference never sees.
-            let counted = count_forward(
-                data,
-                base,
-                curr + match_length,
-                match_index + match_length,
-                iend,
-            );
+            // The loop already knows `match_index < curr` and that `curr + match_length`
+            // is inside the block, so the comparison is exactly the two tails of `s`:
+            // `match_index + match_length - base` is strictly below
+            // `curr + match_length - base`, and `s` ends where `iend` does. Passing
+            // those two tails instead of the whole buffer leaves `count_forward` nothing
+            // to compute but their common prefix - no `saturating_sub`, no `max`, and no
+            // second look at the block bound on every visited node.
+            let a_rel = curr + match_length - base;
+            let b_rel = match_index + match_length - base;
+            let counted = MatchGenerator::common_prefix_len_words(&s[a_rel..], &s[b_rel..]);
             counters::tree_compared(counted);
             match_length += counted;
 

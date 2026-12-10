@@ -70,6 +70,38 @@ fn block_types_are_chosen_per_block() {
     assert_eq!(decoded, data, "the frame does not decode to its input");
 }
 
+/// The post-block splitter owns the whole optimal-parser block, and it must still apply the
+/// reference's RLE rule.
+///
+/// `ZSTD_compressBlock_splitBlock` goes through `ZSTD_compressSeqStore_singleBlock`, which turns an
+/// all-equal block whose entropy payload is under 25 bytes into a one-byte RLE block - after the
+/// first block of the frame. This port's split path used to return before the rule ran, so every
+/// zero block after the first stayed compressed. On the large-dictionary input that was 8 bytes
+/// per 128 KiB block against the reference's 4 (4 915 against 2 428 over 64 MiB, and 490 versus
+/// 240 at 1 MiB); at level 19 it shows up without any `--zstd=` overrides.
+#[test]
+fn the_block_splitter_still_chooses_rle_for_a_zero_run() {
+    let block = 128 * 1024;
+    // One byte past two blocks: the frame must not end on a block boundary here, or the empty
+    // trailing block would be the thing under test instead of the RLE decision.
+    let data = core::iter::repeat_n(0u8, 2 * block + 1).collect::<Vec<_>>();
+    let frame = compress_to_vec(data.as_slice(), CompressionLevel::numeric(19));
+    let kinds = block_types(&frame);
+
+    assert_eq!(
+        kinds,
+        [BlockKind::Compressed, BlockKind::Rle, BlockKind::Raw],
+        "the first block stays compressed, the zero run after it is RLE, and the one-byte tail is raw"
+    );
+
+    extern crate std;
+    use std::io::Read;
+    let mut decoded = Vec::new();
+    let mut decoder = crate::decoding::StreamingDecoder::new(frame.as_slice()).unwrap();
+    decoder.read_to_end(&mut decoded).unwrap();
+    assert_eq!(decoded, data, "the frame does not decode to its input");
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum BlockKind {
     Raw,

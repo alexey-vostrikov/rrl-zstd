@@ -22,7 +22,7 @@ use core::convert::TryFrom;
 /// largest single cost in the run: 1.39 M Ir per 128 KiB block at level 1, against a reference
 /// that pays a fraction of that for the same answer. The loop below reads eight bytes per
 /// comparison, which is the same test: equality to the first byte is endian-independent.
-pub(super) fn is_rle(block: &[u8]) -> bool {
+pub(crate) fn is_rle(block: &[u8]) -> bool {
     let Some(&first) = block.first() else {
         return true;
     };

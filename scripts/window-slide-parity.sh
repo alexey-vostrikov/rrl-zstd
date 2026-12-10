@@ -17,6 +17,9 @@ set -eu
 OUR="${ZSTD_BIN:-$PWD/target-zstd/release/zstd}"
 REF="${ZSTD_REF:-$HOME/.cache/rrl-zstd-ref/build-bullseye/programs/zstd}"
 SIZES="${SIZES:-4194304 8388608}"
+# Flags for our binary; empty means its default (the multithreaded layout). `--single-thread`
+# compares the old layout, which is the one the no-MT reference writes.
+OUR_FLAGS="${OUR_FLAGS:-}"
 SEEDS="${SEEDS:-1 7 4242}"
 LEVELS="${LEVELS:-1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19}"
 # A `--long` window in log2. Empty means the level's own window, which is the SIZES above's job;
@@ -65,7 +68,9 @@ for window in ${WINDOWS:-none}; do
                 checked=$((checked + 1))
                 # The window flag is spelled out so an empty one is simply absent.
                 "$REF" -q -"$level" $long_arg "$WORK/input" -o "$WORK/ref.zst" -f
-                "$OUR" -q -"$level" $long_arg "$WORK/input" -o "$WORK/our.zst" -f
+                # OUR_FLAGS selects which layout of our binary is compared: `--single-thread`
+                # against the no-MT reference, or nothing (the MT default) against the MT one.
+                "$OUR" -q $OUR_FLAGS -"$level" $long_arg "$WORK/input" -o "$WORK/our.zst" -f
                 if ! cmp -s "$WORK/ref.zst" "$WORK/our.zst"; then
                     failed=$((failed + 1))
                     refsize=$(wc -c < "$WORK/ref.zst")
@@ -83,4 +88,4 @@ if [ "$failed" -ne 0 ]; then
     exit 1
 fi
 
-echo "window-slide-parity: $checked frames byte-identical (sizes $SIZES, seeds $SEEDS, windows ${WINDOWS:-default})"
+echo "window-slide-parity: $checked frames byte-identical (sizes $SIZES, seeds $SEEDS, windows ${WINDOWS:-default}, ours ${OUR_FLAGS:-default})"

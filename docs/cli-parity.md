@@ -108,34 +108,21 @@ took that script from red to green.
 
 ## Multithreading
 
-There is no thread pool, and the documentation says so rather than letting `-T` look implemented. The
-threading flags behave the way a 1.6.0 build with `ZSTD_MULTITHREAD` undefined behaves: `-T#`,
-`--threads`, `--single-thread`, `--jobsize`/`-B` and `--auto-threads` are accepted, the frame stays
-single-threaded, and a compressing run with `-T` above zero prints the reference's
-`Note : multi-threading is disabled ` at display level 2. A job size in single-thread mode prints
-`Setting block size is useless in single-thread mode `; `--rsyncable` with `--single-thread` or `-T0`
-is refused with the reference's `zstd: error 1 : Rsyncable mode is not compatible with single thread
-mode`. Decompression with `-T` other than one keeps the reference's
-`Warning : decompression does not support multi-threading`, which is true here as well.
+The default frame is the reference's multithreaded layout, and `-T#` selects it without a thread
+pool: the source is cut into ZSTDMT jobs, each job is compressed with its own entropy state and the
+previous job's tail as prefix, and the blocks are spliced into one frame. `--single-thread` is the
+only spelling that keeps the old single-threaded layout; `-T0` is the reference's "auto", not zero
+workers, so it is the MT layout. `-B`/`--jobsize` sets the MT job size, and `--rsyncable` with an
+explicitly single-threaded run is refused with the reference's sentence. Decompression with `-T`
+other than one keeps `Warning : decompression does not support multi-threading`. The layout,
+the formulas and the measured table are in `docs/mt-layout.md`.
 
-One deliberate narrowing, measured rather than assumed. In a build without `ZSTD_MULTITHREAD`,
-`init_nbWorkers` returns 1 whatever the default argument is (`zstdcli.c:820-834`, the `#else` arm),
-so `nbWorkers` is 1 unless `-T0`/`--single-thread` says otherwise and the note prints on *every*
-compressing run - `-3 f -o out` and `-B512K -3 f -o out` both print it. This port prints it only when
-`-T`/`--threads` was spelled above zero. The reason is that the shipped reference is a
-multithreaded build, which never prints the note at all (`zstdcli.c:639` keeps it behind
-`#ifndef ZSTD_MULTITHREAD`), and the recordings this port is measured against under
-`tests/cli-tests/**` are that build's output: not one `.exact` or `.glob` there contains the
-sentence, so taking the no-MT rule in full would add a line to every run and take the suite apart.
-What does need the note is `common/platform.sh:36`, which greps it out of
-`echo hello | zstd -v -T2` to decide whether the suite runs without threads; that probe spells `-T2`,
-so it is answered and the suite takes its no-thread path.
-
-That is enough for the three multithreading scripts: `compression/mt-stream-size.sh` and
-`determinism/multithread.sh` see `multi-threading is disabled` from `common/platform.sh` and take
-their no-MT skip path, while `compression/multi-threaded.sh` exercises the flags, round-trips every
-frame and compares the decompression warning. The frames are still the single-threaded ones, so a
-pixel-for-pixel match with the reference's **multithreaded** frame is not claimed.
+The shipped reference is a `ZSTD_MULTITHREAD` build, so it never prints
+`Note : multi-threading is disabled`; neither does this port. `common/platform.sh:36` greps that
+sentence out of `zstd -v -T2` to decide whether the upstream suite runs without threads; because
+this port now writes real MT frames the probe sees an MT-capable build, which is the truth it is
+asking about. Frames are byte-identical to the MT reference on levels 1, 3, 5, 9 and 19 at 1-16 MiB,
+and `--single-thread` is byte-identical to the no-MT reference on the same table.
 
 Seven of the eight `file-handling/*-parent-race.sh` scripts drive their race through an `LD_PRELOAD`
 interposer that hooks `fopen`, while this port opens with `open64`, so the hook never fires: what they
@@ -145,13 +132,13 @@ the re-check that this port does perform.
 
 ### `--adapt` without threads
 
-`--adapt[=min=#,max=#]` is accepted and validated the way a build with `ZSTD_MULTITHREAD` undefined
-accepts it, and it adapts nothing. The adaptation is not a property of the flag: it lives in the
-worker's job handler (`programs/fileio.c:1935-2022`) behind `if (zfp.currentJobID > 1)`, with the
-comment "only possible if nbWorkers >= 1". A single-threaded run never has a second job, so the
-branch cannot be reached. Measured: the no-MT reference on 100 MB of `datagen` with
+`--adapt[=min=#,max=#]` is accepted and validated, and it adapts nothing. The adaptation lives in
+the reference's worker job handler (`programs/fileio.c:1935-2022`) behind
+`if (zfp.currentJobID > 1)`, and this port's MT layout runs its jobs sequentially without that
+handler. Measured: the no-MT reference on 100 MB of `datagen` with
 `--adapt -vvvv -19 --zstd=wlog=10` never prints `faster speed , lighter compression`, while the
-multithreaded reference does. This is the same reason there is no `-T`: see the section above.
+multithreaded reference does; this port behaves like the former, which is the documented limitation
+rather than a claim that the flag changes the frame.
 
 Parsing is `parseAdaptParameters` (`zstdcli.c:627-647`): `min=` and `max=` comma-separated and
 nothing else, values read by `readIntFromChar` (optional `-`, then `readU32FromCharChecked` with its

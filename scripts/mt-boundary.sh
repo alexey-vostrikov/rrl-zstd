@@ -16,14 +16,27 @@ set -eu
 LEVELS=${*:-1 3 5 9 19}
 REF=${RRL_MT_REF:-$HOME/.cache/rrl-zstd-ref/build-mt/zstd}
 DATAGEN=${RRL_DATAGEN:-$HOME/.cache/rrl-zstd-ref/1.6.0/tests/datagen}
+# Optional: our own binary. With it set, each row also compares our MT default against the
+# reference's `-T2` frame and our `--single-thread` against its `--single-thread` frame. Every row
+# is then expected to read РАВЕН in the last column; the reference's own single-vs-MT verdict is
+# kept in the column before it because that is the property this script was written to measure.
+OUR=${RRL_OUR:-}
 
 [ -x "$REF" ] || { echo "mt-boundary: no reference at $REF" >&2; exit 2; }
 [ -x "$DATAGEN" ] || { echo "mt-boundary: no datagen at $DATAGEN" >&2; exit 2; }
+if [ -n "$OUR" ] && [ ! -x "$OUR" ]; then
+    echo "mt-boundary: our binary is not executable: $OUR" >&2
+    exit 2
+fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-printf '%-4s %-9s %10s %10s %8s %s\n' lvl size single mt2 delta verdict
+if [ -n "$OUR" ]; then
+    printf '%-4s %-9s %10s %10s %8s %s %10s %10s %s\n' lvl size single mt2 delta ref our_mt our_st ours
+else
+    printf '%-4s %-9s %10s %10s %8s %s\n' lvl size single mt2 delta verdict
+fi
 for lvl in $LEVELS; do
     for size in 1M 2M 3M 4M 8M 9M 16M; do
         # No `2>/dev/null` on the generator: a datagen that cannot start (the host build needs a
@@ -42,6 +55,21 @@ for lvl in $LEVELS; do
         a=$(wc -c < "$work/one.zst")
         b=$(wc -c < "$work/two.zst")
         if cmp -s "$work/one.zst" "$work/two.zst"; then verdict=РАВЕН; else verdict=РАЗН; fi
-        printf '%-4s %-9s %10s %10s %8s %s\n' "$lvl" "$size" "$a" "$b" "$((b - a))" "$verdict"
+        if [ -n "$OUR" ]; then
+            "$OUR" -q -"$lvl" -T2 -c "$work/in.bin" > "$work/our-mt.zst"
+            "$OUR" -q -"$lvl" --single-thread -c "$work/in.bin" > "$work/our-st.zst"
+            c=$(wc -c < "$work/our-mt.zst")
+            d=$(wc -c < "$work/our-st.zst")
+            if cmp -s "$work/two.zst" "$work/our-mt.zst" \
+               && cmp -s "$work/one.zst" "$work/our-st.zst"; then
+                ours=РАВЕН
+            else
+                ours=РАЗН
+            fi
+            printf '%-4s %-9s %10s %10s %8s %s %10s %10s %s\n' \
+                "$lvl" "$size" "$a" "$b" "$((b - a))" "$verdict" "$c" "$d" "$ours"
+        else
+            printf '%-4s %-9s %10s %10s %8s %s\n' "$lvl" "$size" "$a" "$b" "$((b - a))" "$verdict"
+        fi
     done
 done

@@ -10,9 +10,13 @@ This document records the changes made between versions, starting with version 0
 * CLI: `--patch-from` frames are byte-identical to the reference's across levels 1, 5, 9, 13 and
   19 at 20 KB to 1 MiB. The prefix is now indexed for long-distance matching and is treated as
   the first source block's extDict, which starts the lazy and optimal searches one byte in
-* CLI: accept `-T`, `--threads`, `--jobsize`/`-B`, `--auto-threads`, `--single-thread` and
-  `--rsyncable` the way a zstd 1.6.0 build without `ZSTD_MULTITHREAD` does, with its messages and
-  refusals; the frame remains single-threaded
+* CLI: implement the reference's multithreaded frame layout. The default and every `-T#` above
+  zero slice the source into ZSTDMT jobs (job size and overlap from the window log and strategy,
+  a per-job entropy state, the previous job's tail as prefix) and splice them into one frame;
+  `--single-thread` and `-T0` keep the old single-threaded layout. Parity with the MT reference is
+  byte-for-byte on levels 1/3/5/9/19 at 1-16 MiB, and `-T1`/`-T2`/`-T4` produce the same frame.
+  `corpus-parity` stays 90/90; `-T`, `--threads`, `--jobsize`/`-B`, `--auto-threads` and
+  `--rsyncable` keep the reference's messages and refusals
 * Reject oversized compressed block bodies before growing the decoder buffer
 
 * Apply the per-block decoded size limit to a block's literals, including blocks with no sequences

@@ -1,5 +1,6 @@
 use alloc::vec::Vec;
 
+use super::fastest::is_rle;
 use crate::encoding::{compress_to_vec, CompressionLevel};
 
 #[test]
@@ -165,5 +166,22 @@ fn an_all_equal_block_below_seven_bytes_is_raw() {
             Some(&BlockKind::Rle),
             "a {tail}-byte equal tail must be RLE, got {kinds:?}"
         );
+    }
+}
+
+/// The word-at-a-time check must answer exactly what the byte loop did, at every length and
+/// every position of the first differing byte - word loads must not read past the block or
+/// mistake the tail for an eight-byte word.
+#[test]
+fn the_rle_check_agrees_with_bytewise_over_every_length_and_position() {
+    for len in 0..=40usize {
+        let equal = alloc::vec![7u8; len];
+        assert!(is_rle(&equal), "length {} of one byte is RLE", len);
+        for at in 0..len {
+            let mut broken = equal.clone();
+            broken[at] = broken[at].wrapping_add(1);
+            let bytewise = broken.iter().all(|&byte| byte == broken[0]);
+            assert_eq!(is_rle(&broken), bytewise, "length {}, byte {}", len, at);
+        }
     }
 }

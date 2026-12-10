@@ -3154,7 +3154,9 @@ fn a_fixed_input_compresses_to_fixed_sizes() {
         ("fastest", CompressionLevel::Fastest, 921usize),
         ("default", CompressionLevel::Default, 823),
         ("better", CompressionLevel::Better, 775),
-        ("best", CompressionLevel::Best, 775),
+        // `Best` is the numeric 19 row (`btultra2`), not a second `Better`. On the golden input
+        // it moves 775 -> 710; the frame still decodes, which the loop below checks.
+        ("best", CompressionLevel::Best, 710),
     ];
 
     for (name, level, expected) in cases {

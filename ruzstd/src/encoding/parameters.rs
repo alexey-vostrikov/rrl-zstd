@@ -301,11 +301,12 @@ pub struct CompressionParameterOverrides {
 /// Everything that decides what the encoder emits, per level.
 ///
 /// The four `Option` fields are the reference's table columns beyond the ones this crate grew
-/// up with. They are `None` for every named level, which keeps those levels' behaviour byte for
-/// byte what it was, and `Some` for every numeric level, where they are read: `hash_log` sizes
-/// the fast strategies' tables, `chain_log` sizes dfast's short table, `search_log` is what
-/// `chain_depth` is derived from, and `target_length` is the fast loop's initial step and the
-/// optimal parser's `sufficient_len`; see its field.
+/// up with. They are `None` for every measured named level, which keeps those levels' behaviour
+/// byte for byte what it was, and `Some` for every numeric level (and for `Best`, which is the
+/// numeric 19 row), where they are read: `hash_log` sizes the fast strategies' tables,
+/// `chain_log` sizes dfast's short table, `search_log` is what `chain_depth` is derived from,
+/// and `target_length` is the fast loop's initial step and the optimal parser's
+/// `sufficient_len`; see its field.
 ///
 /// Keeping them as `Option` rather than defaulting to a number is what lets a parameter search
 /// tell "not applicable to this strategy" from "zero", instead of reporting a configuration it
@@ -667,6 +668,19 @@ const DEFAULT_PARAMETERS: [[ReferenceRow; 23]; 4] = [
     ],
 ];
 
+/// The numeric level `Best` is defined to be: the reference's 19, `btultra2`.
+///
+/// `Best` is not a point on the numeric axis - the reference has no named levels - but the owner's
+/// decision is that its promise ("stronger than `Better`") is kept by the strongest tabulated row
+/// rather than by a second copy of `Better`'s lazy2 row. That row is resolved by
+/// [`CompressionParameters::for_numeric_level`], so the window follows the source exactly as it
+/// does for `CompressionLevel::numeric(19)`, instead of taking
+/// [`super::match_generator::DEFAULT_WINDOW_BLOCKS`].
+const BEST_NUMERIC: NumericLevel = match NumericLevel::new(19) {
+    Some(level) => level,
+    None => panic!("19 is a tabulated numeric level"),
+};
+
 /// `ZSTD_getCParams`'s answer, for `--show-default-cparams` only.
 ///
 /// The seven numbers are the reference's own, printed before any `--zstd=` value is pasted over
@@ -881,11 +895,13 @@ impl CompressionParameters {
     ///
     /// A numeric level ([`CompressionLevel::Numeric`]) takes its row from
     /// `ZSTD_defaultCParameters` for the size's band and is described in
-    /// [`Self::for_numeric_level`]. A named level keeps the measured table it always had, so
+    /// [`Self::for_numeric_level`]. A measured named level keeps the table it always had, so
     /// that adding the numeric axis cannot move a byte of what [`CompressionLevel::Fastest`],
     /// [`CompressionLevel::Default`] and the rest emit; see [`Self::for_named_level`].
+    /// [`CompressionLevel::Best`] is the exception by decision: it is the numeric 19 row and
+    /// goes through the numeric resolver, source-sized window included.
     ///
-    /// For a named level the level decides the search and the size decides how much of it is
+    /// For a measured named level the level decides the search and the size decides how much of it is
     /// worth spending. Only two knobs move with the size, because only two of ours correspond to
     /// the reference's row:
     ///
@@ -907,6 +923,12 @@ impl CompressionParameters {
     pub const fn for_size(level: CompressionLevel, src_size: Option<u64>) -> Self {
         match level {
             CompressionLevel::Numeric(numeric) => Self::for_numeric_level(numeric, src_size),
+            // `Best` is the numeric 19 row by decision, not a measured named row. It therefore
+            // has to go through the numeric resolver: that is the path that shrinks the window,
+            // the table widths and `min_match` to the source. Resolving it as a named level would
+            // keep the unknown-size window and turn the strongest level into a weaker one on
+            // every source smaller than its row.
+            CompressionLevel::Best => Self::for_numeric_level(BEST_NUMERIC, src_size),
             _ => Self::for_named_level(level, src_size),
         }
     }
@@ -1366,8 +1388,9 @@ impl CompressionParameters {
         }
     }
 
-    /// The named levels' parameters, value for value. Split out of [`Self::for_size`] so the
-    /// numeric path cannot change a byte of what the named levels emit.
+    /// The measured named levels' parameters, value for value. Split out of [`Self::for_size`]
+    /// so the numeric path cannot change a byte of what those levels emit. `Best` is not one of
+    /// them: it resolves through [`Self::for_numeric_level`] with the numeric 19 row.
     const fn for_named_level(level: CompressionLevel, src_size: Option<u64>) -> Self {
         let base = Self::from_level(level);
         let band = SizeBand::of(src_size);
@@ -1393,8 +1416,14 @@ impl CompressionParameters {
             // the 1.4.8 tree, not read off the table by eye.
             (CompressionLevel::Greedy, SizeBand::Large | SizeBand::Medium) => 5,
             (CompressionLevel::Greedy, _) => 4,
-            (CompressionLevel::Better | CompressionLevel::Best, SizeBand::Large) => 5,
-            (CompressionLevel::Better | CompressionLevel::Best, _) => 4,
+            (CompressionLevel::Better, SizeBand::Large) => 5,
+            (CompressionLevel::Better, _) => 4,
+            // Unreachable: `for_size` resolves `Best` through `for_numeric_level`, whose row owns
+            // `min_match` (3) and the window. Keeping an arm keeps the match exhaustive; making it
+            // panic is better than giving a second, silent answer if the dispatch above changes.
+            (CompressionLevel::Best, _) => {
+                panic!("Best is resolved through for_numeric_level, not for_named_level")
+            }
             // The reference's dfast rows drop `minMatch` to 4 below 256 KiB. That is not taken
             // here: this crate's floor is 5 (`match_generator::MIN_MATCH_LEN`, asserted by
             // `no_level_asks_for_a_match_shorter_than_the_format_allows`), and dfast uses the
@@ -1425,11 +1454,13 @@ impl CompressionParameters {
                 CompressionLevel::Default
                 | CompressionLevel::DoubleFast
                 | CompressionLevel::Greedy
-                | CompressionLevel::Better
-                | CompressionLevel::Best,
+                | CompressionLevel::Better,
                 true,
             ) => {
                 16 // windowLog 21
+            }
+            (CompressionLevel::Best, _) => {
+                panic!("Best is resolved through for_numeric_level, not for_named_level")
             }
             _ => base.window_blocks,
         };
@@ -1490,9 +1521,12 @@ impl CompressionParameters {
             CompressionLevel::Greedy => (5, 3, Strategy::Greedy),
             // 24 is where the 1.1 MB book clears the one-percent criterion with margin while the
             // 13.9 MB book still finishes under 700 ms; see the comment on the field.
-            CompressionLevel::Better | CompressionLevel::Best => {
-                (5, 24, Strategy::Lazy { depth: 2 })
-            }
+            CompressionLevel::Better => (5, 24, Strategy::Lazy { depth: 2 }),
+            // The named level with a numeric definition: `Best` is the reference's level 19,
+            // `btultra2`, resolved by the same function the numeric axis uses. An unknown size
+            // keeps that row's own window, exactly as `CompressionLevel::numeric(19)` does;
+            // `for_size` shrinks it to the source.
+            CompressionLevel::Best => return Self::for_numeric_level(BEST_NUMERIC, None),
             // The reference's `ZSTD_dfast`, which in zstd 1.6.0 is the strategy of levels 3 and 4
             // (`ZSTD_defaultCParameters`, row "any srcSize > 256 KB": `{21, 16, 17, 1, 5, 0,
             // ZSTD_dfast}` for level 3 and `{21, 18, 18, 1, 5, 0, ZSTD_dfast}` for level 4). Levels
@@ -1820,7 +1854,6 @@ mod tests {
             (CompressionLevel::Fastest, 6, 0, Strategy::Fast),
             (CompressionLevel::Default, 5, 4, Strategy::Lazy { depth: 2 }),
             (CompressionLevel::Better, 5, 24, Strategy::Lazy { depth: 2 }),
-            (CompressionLevel::Best, 5, 24, Strategy::Lazy { depth: 2 }),
             (CompressionLevel::Greedy, 5, 3, Strategy::Greedy),
         ];
         for (level, min_match, chain_depth, strategy) in cases {
@@ -1835,10 +1868,46 @@ mod tests {
         }
     }
 
+    /// `Best` is not a measured named row: it is the numeric 19 row by decision. It must resolve
+    /// through the numeric function for every source size, including the unknown-size row, and it
+    /// must carry that row's `btultra2` strategy and reference columns rather than `Better`'s lazy2
+    /// parameters with a different name.
+    ///
+    /// The equality with `numeric(19)` is the contract; the spelled-out values below catch a
+    /// future change that leaves both sides equal to something else.
+    #[test]
+    fn best_is_the_numeric_nineteen_row() {
+        for size in [None, Some(172), Some(1_508), Some(65_520), Some(1_000_000)] {
+            assert_eq!(
+                CompressionParameters::for_size(CompressionLevel::numeric(19), size),
+                CompressionParameters::for_size(CompressionLevel::Best, size),
+                "Best must be numeric 19 for size {size:?}"
+            );
+        }
+
+        let unknown = CompressionParameters::from_level(CompressionLevel::Best);
+        assert_eq!(Strategy::BtUltra2, unknown.strategy);
+        assert_eq!(
+            CompressionParameters::for_size(CompressionLevel::numeric(19), None),
+            unknown
+        );
+        assert_eq!(Some(7), unknown.search_log);
+        assert_eq!(Some(256), unknown.target_length);
+        assert!(
+            unknown.hash_log.is_some() && unknown.chain_log.is_some(),
+            "Best carries the numeric row's table widths"
+        );
+
+        let small = CompressionParameters::for_size(CompressionLevel::Best, Some(4_068));
+        assert_eq!(Strategy::BtUltra2, small.strategy);
+        assert_eq!(3, small.min_match, "the optimal parser's floor");
+        assert_eq!(1, small.window_blocks, "a 4 KB source needs one block");
+    }
+
     /// The named levels keep the reference's extra columns absent, per level, so a parameter
     /// search is told "does not apply" instead of reading a zero and reporting a configuration it
-    /// never ran. Numeric levels are the ones that fill them; see
-    /// `every_numeric_row_matches_the_reference_dump`.
+    /// never ran. Numeric levels are the ones that fill them; `Best` is numeric 19 and is covered
+    /// by `best_is_the_numeric_nineteen_row`.
     #[test]
     fn the_named_levels_report_the_reference_columns_absent() {
         for level in [
@@ -1848,7 +1917,6 @@ mod tests {
             CompressionLevel::Greedy,
             CompressionLevel::DoubleFast,
             CompressionLevel::Better,
-            CompressionLevel::Best,
         ] {
             let p = CompressionParameters::from_level(level);
             assert_eq!(None, p.hash_log, "{level:?}: hash_log");
@@ -2061,6 +2129,9 @@ mod tests {
 
     /// Everything the size does not move must stay exactly as the level had it, or this table
     /// becomes a second, silent source of parameter changes.
+    ///
+    /// `Best` is absent because it is the numeric 19 row, which resolves more than `min_match`
+    /// and the window by size - exactly like `numeric(19)`; see `best_is_the_numeric_nineteen_row`.
     #[test]
     fn only_the_minimum_match_and_the_window_depend_on_size() {
         for level in [
@@ -2070,7 +2141,6 @@ mod tests {
             CompressionLevel::Greedy,
             CompressionLevel::DoubleFast,
             CompressionLevel::Better,
-            CompressionLevel::Best,
         ] {
             let base = CompressionParameters::from_level(level);
             let sized = CompressionParameters::for_size(level, Some(1500));

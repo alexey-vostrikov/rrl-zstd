@@ -15,10 +15,12 @@
 // Prints one line per file: raw bytes, compressed bytes, mean microseconds over the eight runs
 // that survive the trim, and the round-trip status.
 //
-// `level` is the reference's own numbering: `0` stores literals, `1` to `9` are
+// `level` is the reference's own numbering: `0` stores literals, `1` to `22` are
 // `CompressionLevel::numeric`, resolved to the reference's parameter row for the input's size
-// band - so "our level 3" and "C's level 3" now mean the same row. Anything else, `19`
-// included, panics rather than falling back to a nearby level.
+// band - so "our level 3" and "C's level 3" now mean the same row. The named levels are also
+// accepted by name (`fastest`, `default`, `better`, `best`, `greedy`, `doublefast`), because the
+// names are what the CLI exposes and they are not points on the numeric axis. Anything else
+// panics rather than falling back to a nearby level.
 
 use std::env;
 use std::fs;
@@ -28,7 +30,13 @@ use ruzstd::encoding::{CompressionLevel, FrameCompressor};
 
 fn level_from_name(name: &str) -> CompressionLevel {
     match name {
-        "0" => CompressionLevel::Uncompressed,
+        "0" | "uncompressed" => CompressionLevel::Uncompressed,
+        "fastest" => CompressionLevel::Fastest,
+        "default" => CompressionLevel::Default,
+        "better" => CompressionLevel::Better,
+        "best" => CompressionLevel::Best,
+        "greedy" => CompressionLevel::Greedy,
+        "doublefast" => CompressionLevel::DoubleFast,
         other => {
             // Signed, because the reference's axis is: -1..=-131072 are the fast levels, 0 is
             // the default and 1..=22 are the table rows. Panics outside that range, which is the

@@ -4,6 +4,18 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Encoder: `Best` is no longer a second copy of `Better`. It is now the numeric 19 row
+  (`btultra2`, `windowLog` 23 with the table widths and `minMatch` 3), resolved through the
+  numeric path so the window follows the source instead of taking `DEFAULT_WINDOW_BLOCKS`. On the
+  13 non-degenerate inputs (11 ACL/logon/GPO files, `README.md` and the 3 859-byte golden fixture)
+  the total falls from `Better`'s 10 406 to 10 216 bytes (-190, -1.8 %) and the aggregate order is
+  `Fastest 10 812 > Greedy 10 573 > Default 10 462 > Better 10 406 > Best 10 216`; `Best` equals
+  `numeric(19)` byte for byte on every input. The one per-input exception is
+  `acl-single-domain-111`, where `btultra2` costs 1 byte (238 -> 239) and the reference's own `-19`
+  is also 239. `Greedy` keeps its measured greedy row: by total it sits between `Fastest` and
+  `Default`, with the per-input ties and crossings written down in `docs/named-level-strength.md`.
+  The parameter test now pins `Best == for_size(numeric(19), size)` for unknown and known sizes,
+  and `examples/bench` accepts the named levels as well as numbers.
 * Encoder: the frame checksum is our own XXH64, and its end-to-end worth is now measured against
   the code it replaced rather than against C. In one harness on the same 65 520-byte ACL input ours
   costs 47 248 Ir (0.721 per byte), `twox-hash` 49 296 (0.752) and the reference's

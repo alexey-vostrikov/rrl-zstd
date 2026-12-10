@@ -3110,12 +3110,13 @@ impl MatchGeneratorDriver {
         // window wider than 14 bits, which is every input this project measures. `chain_depth` is
         // left alone - it still records the walk the reference derives from `searchLog`, and
         // `register_upto` is what decides not to fill the suffix store for these levels.
-        // The named levels (`Fastest`/`Default`/`Better`/`Best`) carry no `hashLog`: they are this
-        // crate's own transcription, and the row finder has no default for it - a zero there
+        // The measured named levels (`Fastest`/`Default`/`Better`) carry no `hashLog`: they are
+        // this crate's own transcription, and the row finder has no default for it - a zero there
         // collapses `rowHashLog = hashLog - rowLog` to nothing and every key lands in one slot,
         // which is not a slow configuration but a wrong one (level `Default` produced 1965 bytes
         // where the chain path gives 824). Requiring it explicitly keeps that failure loud instead
-        // of silent; those levels stay on the chain path until they name a table.
+        // of silent; those levels stay on the chain path until they name a table. `Best` is the
+        // numeric 19 row and does carry the row's `hashLog`, like every other numeric level.
         self.match_generator.row = if parameters.row_finder {
             parameters.hash_log.map(|hash_log| {
                 RowFinder::new(

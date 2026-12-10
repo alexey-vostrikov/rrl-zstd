@@ -35,7 +35,7 @@ On the compression side:
   - [x] Fastest (roughly level 1)
   - [ ] Default (roughly level 3)
   - [ ] Better (roughly level 7)
-  - [ ] Best (roughly level 11)
+  - [ ] Best (numeric level 19, btultra2)
 - [x] Checksums
 - [ ] Dictionaries
 

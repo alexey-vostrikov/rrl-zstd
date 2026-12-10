@@ -1387,6 +1387,7 @@ fn read64(buf: &[u8], at: usize) -> u64 {
 /// Length of the common prefix of `buf[a..end]` and `buf[b..end]`, eight bytes at a
 /// time. `end` is the end of the current block: a match may not run into bytes that do
 /// not exist yet.
+#[inline(always)]
 fn count_forward(buf: &[u8], base: usize, a: usize, b: usize, end: usize) -> usize {
     let (a, b, end) = (a - base, b - base, end - base);
     // `saturating_sub`, not `-`: a tree descent can reach a position whose guaranteed common length
@@ -1397,6 +1398,18 @@ fn count_forward(buf: &[u8], base: usize, a: usize, b: usize, end: usize) -> usi
     let limit = end.saturating_sub(a.max(b));
     if limit == 0 {
         return 0;
+    }
+    // The first word inline: most matches found by the fast strategies stop inside it, and the
+    // generic path below builds two slices (with their bounds checks), takes two lengths and
+    // enters an iterator for what is one compare, one xor and a `tzcnt` here. Same split the tree
+    // descent already uses in `common_prefix_len_from`.
+    if limit >= 8 {
+        let x = read64(buf, a);
+        let y = read64(buf, b);
+        if x != y {
+            return ((x ^ y).trailing_zeros() as usize) >> 3;
+        }
+        return 8 + MatchGenerator::common_prefix_len(&buf[a + 8..a + limit], &buf[b + 8..b + limit]);
     }
     // Both ranges are sliced once and handed to the word-at-a-time counter, whose `chunks_exact`
     // loop the compiler turns into bare 8-byte loads with no check per iteration. Slicing at

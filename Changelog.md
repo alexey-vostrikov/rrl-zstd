@@ -4,6 +4,15 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Encoder: the frame checksum is our own XXH64, and its end-to-end worth is now measured against
+  the code it replaced rather than against C. In one harness on the same 65 520-byte ACL input ours
+  costs 47 248 Ir (0.721 per byte), `twox-hash` 49 296 (0.752) and the reference's
+  `ZSTD_XXH64_update` 63 513 (0.969), so the "a third cheaper" comparison was against C; twox was
+  only 4.2 % slower. The measured effect is 0.031 Ir/byte: 2 033 Ir at level 5 on that input
+  (0.12 % of the net run, hash share 2.9 %), 0.68 % in the best corpus cell (`periodic-016k`,
+  level 1, hash share 16 %), mean 0.047 % over 60 cells. The `hash` feature no longer depends on
+  `twox-hash`: the zstd path does not call it, `lz4` needs it for XXH32 and the tests use it as a
+  dev-dependency. `docs/checksum-cost.md` has both profiles and the write-path copy audit.
 * CLI: `--patch-from` with a source of 1, 4, 8, 16, 60 or 64 KiB and a 1 or 8 MiB patch is
   byte-identical to the reference in both layouts (60/60 cells, `cmp`). Two decisions were taken
   from a window the patch mode had already changed: the row finder was resolved before

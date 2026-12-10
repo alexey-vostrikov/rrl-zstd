@@ -1,15 +1,17 @@
 //! XXH64, the checksum zstd frames carry when the checksum flag is set.
 //!
-//! Why ours rather than `twox-hash`: on a 65 520-byte ACL input at level 1 this implementation costs
-//! 47 126 instructions for the whole run, 0.72 per byte, against the reference's
-//! `ZSTD_XXH64_update` at 63 513 for the same file. The point is not the ratio to the reference but
-//! that the checksum stops being a fixed cost we do not control.
+//! Why ours rather than `twox-hash`: measured in one binary over the same 65 520-byte ACL input,
+//! one pass costs 47 248 instructions here (0.721 per byte) against twox-hash 2.1's 49 296 (0.752)
+//! and the C reference's `ZSTD_XXH64_update` 63 513 (0.969). The 26 % gap to C is real but is not
+//! what the port replaced: twox was already only 4.2 % slower than this implementation, and that
+//! 4.2 % of a 2.9 % share is the whole end-to-end effect.
 //!
-//! The end-to-end effect is small and was measured, not assumed: the instruction ratio against
-//! 1.6.0 moved by 0.3 % on average across seven inputs and four levels, best cell 2.4 %
-//! (`periodic-016k` at level 1, where the frame is mostly checksum). An earlier estimate of 7 % was
-//! taken from profiles of different runs and did not survive the comparison, so it is not repeated
-//! here.
+//! That effect was measured, not assumed: 0.031 Ir per input byte, 2 033 Ir on the 65 520-byte
+//! input at level 5 (0.12 % of the net run), and 0.68 % in the best corpus cell (`periodic-016k`
+//! at level 1, where the hash is 16 % of the run). The earlier 0.3 % average / 2.4 % best-cell
+//! numbers do not reproduce against twox: with this method the same best cell is 0.68 %, and
+//! 0.3 % would need twox at about 0.90 Ir/byte rather than its measured 0.752. Both profiles, the
+//! isolated harness and the write-path copy audit are in `docs/checksum-cost.md`.
 //!
 //! The algorithm is `XXH64` with the primes below. Three details are easy to get wrong and are all
 //! pinned by tests against the reference's own `lib/common/xxhash.c`:

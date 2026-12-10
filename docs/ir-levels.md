@@ -188,13 +188,13 @@ Every frame is byte-identical on all four.
 
 Level 1 improves on all twelve corpus cells, because they all take the fast loop:
 
-| file | net before | net after | delta |
+| file | raw before | raw after | delta |
 |---|---:|---:|---:|
-| acl-single-domain-1818.bin | 1 575 496 | 1 417 207 | -158 289 |
-| README.md | 764 142 | 642 292 | -121 850 |
-| acl-foreign-domains-111.bin | 409 412 | 359 559 | -49 853 |
-| gpo-gpttmpl.inf | 308 556 | 273 207 | -35 349 |
-| random-016k.bin | 246 173 | 212 977 | -33 196 |
+| acl-single-domain-1818.bin | 2 037 802 | 1 881 592 | -156 210 |
+| README.md | 1 226 448 | 1 106 677 | -119 771 |
+| acl-foreign-domains-111.bin | 871 718 | 823 944 | -47 774 |
+| gpo-gpttmpl.inf | 770 862 | 737 592 | -33 270 |
+| random-016k.bin | 708 479 | 677 362 | -31 117 |
 
 Levels 3, 5 and 9 have no net movement at all: the only code they execute changed in the fast
 path, which they do not enter. Level 13 has five cells between +25 and +1 738 Ir, the largest on

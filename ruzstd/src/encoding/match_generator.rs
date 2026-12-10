@@ -3253,6 +3253,15 @@ impl MatchGeneratorDriver {
         self.match_generator.ldm = params.map(crate::encoding::ldm::LdmState::new);
     }
 
+    /// The LDM parameters this matcher was configured with, if LDM is on.
+    ///
+    /// A job encoder is built from the same configuration as the frame compressor; `LdmState`
+    /// itself is not cloneable (its tables are already allocated), but the parameters are a plain
+    /// value and are all `set_ldm` needs to rebuild them.
+    pub(crate) fn ldm_params(&self) -> Option<crate::encoding::ldm::LdmParams> {
+        self.match_generator.ldm.as_ref().map(|state| state.params)
+    }
+
     /// `ZSTD_loadDictionaryContent`: put the dictionary into the match state as history.
     ///
     /// Deliberately not `add_data`: that path ends by treating what it appended as the *current*

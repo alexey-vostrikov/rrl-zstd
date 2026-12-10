@@ -331,6 +331,74 @@ pub(crate) struct CompressState<M: Matcher> {
     pub(crate) blocks_written: u32,
 }
 
+/// Everything one ZSTDMT job encoder needs, copied out of a configured frame compressor.
+///
+/// The frame layout is a function of the input and the parameters, so the per-job encoders are
+/// identical except for their slice, their prefix, and whether they are first or last. This
+/// snapshot is `Send + Sync` (plain values, no source or drain), which is what lets one configured
+/// compressor hand jobs to a worker pool that borrows it without sharing the compressor itself.
+pub struct MtJobConfig {
+    parameters: crate::encoding::parameters::CompressionParameters,
+    compression_level: CompressionLevel,
+    src_size: Option<u64>,
+    content_checksum: bool,
+    content_size: bool,
+    mt_job_size: Option<u64>,
+    ldm_enabled: bool,
+    compressed_literals: bool,
+    target_c_block_size: u32,
+    ldm_hash_log: u32,
+    ldm_min_match: u32,
+    ldm_bucket_size_log: u32,
+    ldm_hash_rate_log: u32,
+    dictionary_id: Option<u32>,
+    window_size: usize,
+    ldm: Option<crate::encoding::ldm::LdmParams>,
+    history: Option<History>,
+}
+
+impl MtJobConfig {
+    /// Build a fresh job encoder. `carry_history` is true only for the frame's first job.
+    pub fn encoder(
+        &self,
+        carry_history: bool,
+    ) -> FrameCompressor<&'static [u8], alloc::vec::Vec<u8>, MatchGeneratorDriver> {
+        let mut job = FrameCompressor::with_parameters(self.parameters, self.src_size);
+        job.compression_level = self.compression_level;
+        job.content_checksum = self.content_checksum;
+        job.content_size = self.content_size;
+        job.mt_layout = true;
+        job.mt_job_size = self.mt_job_size;
+        job.ldm_enabled = self.ldm_enabled;
+        job.state.compressed_literals = self.compressed_literals;
+        job.state.target_c_block_size = self.target_c_block_size;
+        job.state.ldm_hash_log = self.ldm_hash_log;
+        job.state.ldm_min_match = self.ldm_min_match;
+        job.state.ldm_bucket_size_log = self.ldm_bucket_size_log;
+        job.state.ldm_hash_rate_log = self.ldm_hash_rate_log;
+        job.state.dictionary_id = self.dictionary_id;
+        // The parameters alone cannot express every window `set_window_log`/`--long` can set, so
+        // the bytes the matcher actually got are copied rather than recomputed. Do this before
+        // `set_ldm`: rebuilding the matcher drops the LDM table, which must be sized for this
+        // parameters set.
+        job.state.matcher.set_window_size(self.window_size);
+        if let Some(ldm) = self.ldm {
+            job.state.matcher.set_ldm(Some(ldm));
+        }
+        job.state
+            .matcher
+            .set_compressed_literals(self.compressed_literals);
+        if carry_history {
+            job.state.history = self.history.as_ref().map(|history| match history {
+                History::Dictionary(content) => History::Dictionary(content.clone()),
+                History::Prefix(content) => History::Prefix(content.clone()),
+            });
+        }
+        job.set_drain(alloc::vec::Vec::new());
+        job
+    }
+}
+
 impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
     /// Create a new `FrameCompressor`
     pub fn new(compression_level: CompressionLevel) -> Self {
@@ -456,6 +524,52 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         compressor.state.parameters = parameters;
         compressor.state.src_size = src_size;
         compressor
+    }
+
+    /// Snapshot of everything a ZSTDMT job needs from this compressor.
+    ///
+    /// A job encoder must not borrow the frame compressor: the CLI's compressor owns a non-`Sync`
+    /// source handle, while a snapshot is plain values and can be shared by worker threads.
+    pub fn mt_job_config(&self) -> MtJobConfig {
+        MtJobConfig {
+            parameters: self.state.parameters,
+            compression_level: self.compression_level,
+            src_size: self.state.src_size,
+            content_checksum: self.content_checksum,
+            content_size: self.content_size,
+            mt_job_size: self.mt_job_size,
+            ldm_enabled: self.ldm_enabled,
+            compressed_literals: self.state.compressed_literals,
+            target_c_block_size: self.state.target_c_block_size,
+            ldm_hash_log: self.state.ldm_hash_log,
+            ldm_min_match: self.state.ldm_min_match,
+            ldm_bucket_size_log: self.state.ldm_bucket_size_log,
+            ldm_hash_rate_log: self.state.ldm_hash_rate_log,
+            dictionary_id: self.state.dictionary_id,
+            window_size: self.state.matcher.window_size() as usize,
+            ldm: self.state.matcher.ldm_params(),
+            history: self.state.history.as_ref().map(|history| match history {
+                History::Dictionary(content) => History::Dictionary(content.clone()),
+                History::Prefix(content) => History::Prefix(content.clone()),
+            }),
+        }
+    }
+
+    /// A fresh encoder for one ZSTDMT job of the frame this compressor is configured for.
+    ///
+    /// The job encoder carries every setting that changes the frame - parameters, level, flags,
+    /// exact window, LDM, literal mode, target compressed block size - but none of the match
+    /// state: a job starts from the prefix its caller seeds, exactly as the reference's per-job
+    /// contexts do. `carry_history` copies the dictionary or prefix (`-D`, `--patch-from`) into
+    /// the job; only the frame's first job has any use for it, and the sequential layout applies
+    /// it there too.
+    ///
+    /// The drain is an empty `Vec<u8>`, so [`Self::take_drain`] returns the job's bytes.
+    pub fn mt_job_encoder(
+        &self,
+        carry_history: bool,
+    ) -> FrameCompressor<&'static [u8], alloc::vec::Vec<u8>, MatchGeneratorDriver> {
+        self.mt_job_config().encoder(carry_history)
     }
 
     /// Like [`Self::new`], but told how many bytes the source will produce.
@@ -824,6 +938,24 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         self.mt_job_size = if size == 0 { None } else { Some(size) };
     }
 
+    /// Whether this frame ends with the XXH64 content checksum.
+    ///
+    /// A caller that computes the checksum for a last job (see [`Self::try_compress_mt_job`]) can
+    /// ask first and skip the hash when the frame does not carry one.
+    pub fn content_checksum_enabled(&self) -> bool {
+        self.content_checksum
+    }
+
+    /// `ZSTDMT_computeTargetJobLog` + `ZSTDMT_computeOverlapSize` for this frame's parameters.
+    ///
+    /// The result is `(job_size, overlap)`, both in source bytes: the input is cut into jobs of
+    /// `job_size` and each later job is handed the previous job's last `overlap` bytes as history.
+    /// This is the layout of the frame, a function of the input and the parameters alone - not of
+    /// the worker count - which is why a caller that runs the jobs on its own threads can use it.
+    pub fn mt_job_plan(&self) -> (usize, usize) {
+        self.mt_plan()
+    }
+
     /// `ZSTDMT_computeTargetJobLog` + `ZSTDMT_computeOverlapSize` for this frame's parameters.
     fn mt_plan(&self) -> (usize, usize) {
         let params = &self.state.parameters;
@@ -934,6 +1066,65 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             first = false;
         }
         self.finish_frame()
+    }
+
+    /// Compress exactly one ZSTDMT job of this frame into the drain.
+    ///
+    /// This is [`Self::try_compress_mt`] with the loop over jobs lifted out: the caller decides
+    /// where the job boundaries are (they come from [`Self::mt_job_plan`]), runs the jobs in any
+    /// order and on any threads, and concatenates the results in job order. The layout makes that
+    /// safe - each job gets a fresh entropy context, the previous job's tail as `prefix`, and an
+    /// invalidated repeat history, while only the first job writes the frame header and only the
+    /// last one writes the last block and the frame checksum.
+    ///
+    /// `first` and `last` are the job's position in the frame. `frame_checksum` is the XXH64 low
+    /// word of the *whole* source, which only the last job needs; `None` makes the last job use
+    /// the bytes it saw itself, which is correct only when that job is the whole frame. The
+    /// checksum is ignored when the frame was configured without one.
+    ///
+    /// The drain must have been set by the caller (a `Vec<u8>` in the worker pool) and receives
+    /// this job's bytes only. A job that is not last ends after its final block; nothing closes
+    /// the frame and no checksum is written.
+    pub fn try_compress_mt_job(
+        &mut self,
+        input: &[u8],
+        prefix: Option<&[u8]>,
+        first: bool,
+        last: bool,
+        frame_checksum: Option<u32>,
+    ) -> Result<(), crate::encoding::EncodingError> {
+        // A job is by definition the contiguous ZSTDMT layout: the streaming-slide emulation of
+        // the single-threaded CLI is off, and only the *last* job's final block carries `last`.
+        self.mt_layout = true;
+        self.state.rep_start = if first {
+            super::offset_history::INITIAL_REP_OFFSETS
+        } else {
+            [0, 0, 0]
+        };
+        // `reset_hasher` is true for every job: a job encoder is built for one job, so its hasher
+        // starts empty, and the whole-frame checksum is passed in above rather than accumulated.
+        self.begin_job(first, prefix, true)?;
+        self.frame.stream_mode = true;
+        self.frame.job_is_last = last;
+        self.frame.remaining = Some(input.len() as u64);
+        if !input.is_empty() {
+            self.frame.stream_in.clear();
+            self.frame.stream_in.extend_from_slice(input);
+            while let Some((block, last_block)) = self.read_block(true)? {
+                if self.encode_block(block, last_block)? {
+                    break;
+                }
+            }
+        } else if last {
+            // `ZSTD_writeLastEmptyBlock`, the same case as the sequential loop: a frame whose
+            // source ended exactly on a job boundary still needs a last block.
+            self.encode_block(alloc::vec::Vec::new(), true)?;
+        }
+        if last {
+            self.finish_frame_with_checksum(frame_checksum)
+        } else {
+            Ok(())
+        }
     }
 
     /// Compress the uncompressed data from the provided source as one Zstd frame and write it to the provided drain
@@ -1351,15 +1542,28 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
     /// The checksum is over the source, and this encoder only ever saw the source through its
     /// buffer, so it has been accumulated as the blocks were read rather than recomputed here.
     pub(crate) fn finish_frame(&mut self) -> Result<(), crate::encoding::EncodingError> {
+        self.finish_frame_with_checksum(None)
+    }
+
+    /// Close the frame with `checksum` instead of the bytes this encoder saw, when one is given.
+    ///
+    /// A ZSTDMT job sees only its own slice of the source, so the last job cannot compute the
+    /// frame checksum from its own hasher; the caller that owns the whole source passes it in.
+    pub(crate) fn finish_frame_with_checksum(
+        &mut self,
+        checksum: Option<u32>,
+    ) -> Result<(), crate::encoding::EncodingError> {
         // With the checksum on, the header's flag is set and a 32-bit hash closes the frame;
         // `--no-check` writes neither.
+        #[cfg(not(feature = "hash"))]
+        let _ = checksum;
         #[cfg(feature = "hash")]
         if self.content_checksum {
-            let content_checksum = self.hasher.finish();
+            let content_checksum = checksum.unwrap_or_else(|| self.hasher.finish() as u32);
             self.compressed_data
                 .as_mut()
                 .expect("a drain must be set before compressing")
-                .write_all(&(content_checksum as u32).to_le_bytes())
+                .write_all(&content_checksum.to_le_bytes())
                 .map_err(crate::encoding::EncodingError::Destination)?;
         }
         self.frame.phase = FramePhase::Done;

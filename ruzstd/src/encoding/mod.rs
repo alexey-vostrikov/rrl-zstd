@@ -45,7 +45,7 @@ pub mod stream;
 #[cfg(feature = "instrumentation")]
 pub use blocks::compressed::seqdump;
 
-pub use frame_compressor::FrameCompressor;
+pub use frame_compressor::{FrameCompressor, MtJobConfig};
 pub use match_generator::MatchGeneratorDriver;
 
 /// The matcher's deterministic counters, for measuring what a change costs without timing it.
@@ -92,6 +92,18 @@ impl core::fmt::Display for EncodingError {
             }
         }
     }
+}
+
+/// The frame's content checksum: XXH64 of the source, low 32 bits.
+///
+/// A ZSTDMT job sees only its slice of the source, so the job that closes the frame cannot derive
+/// this from its own bytes. A caller running jobs on threads computes it once over the whole
+/// source and passes it to [`FrameCompressor::try_compress_mt_job`] on the last job.
+#[cfg(feature = "hash")]
+pub fn content_checksum(data: &[u8]) -> u32 {
+    let mut hasher = crate::xxhash64::XxHash64::with_seed(0);
+    hasher.write(data);
+    hasher.finish() as u32
 }
 
 /// Convenience function to compress some source into a target without reusing any resources of the compressor

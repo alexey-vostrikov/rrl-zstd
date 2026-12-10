@@ -70,3 +70,63 @@ account for 223 and 173 instructions per call respectively.
 Where eBPF would be the right tool and this codebase has nothing to show yet:
 off-CPU time, block IO, page faults, syscall latency. The encoder's hot path makes
 no syscalls at all, so there is nothing of that kind to find in it.
+
+## Splitting `memcpy` by caller
+
+Valgrind 3.16's `callgrind_annotate` has no `--separate-callers` option (it prints
+its usage and exits), even though the profile generator does. Pass the flag to
+valgrind and read the caller line above each `*` entry with `--tree=caller`:
+
+```bash
+valgrind --tool=callgrind --callgrind-out-file=/tmp/cg.out --separate-callers=4 \
+  /t/release/examples/framedump /tmp/o 1 corpus/acl-single-domain-1818.bin
+callgrind_annotate --threshold=100 --tree=caller /tmp/cg.out
+```
+
+On level 1 over `corpus/acl-single-domain-1818.bin` (65 520 bytes, baseline
+`PROGRAM TOTALS` 1 880 738 Ir), the 165 551 Ir in
+`__memcpy_avx_unaligned_erms` split as follows. Shares are of the whole run.
+
+| caller | Ir | share | removable? |
+|---|---:|---:|---|
+| `FrameCompressor::read_block_from` | 65 543 | 3.48 % | input into the block buffer; the `Read` path needs it |
+| `MatchGenerator::commit_flat_window` | 65 543 | 3.48 % | block into the matcher's contiguous mirror; architecture |
+| `start_matching` / `collect_sequences` literal runs | 28 103 | 1.49 % | yes, and removed below |
+| harness (`framedump`/`main`/stdio) | 2 087 | 0.11 % | not encoder code |
+| `write_payload` | 1 635 | 0.09 % | entropy section, not literal staging |
+| libc `getdelim` (reading the input) | 1 009 | 0.05 % | not encoder code |
+| `FrameCompressor::begin_job` | 948 | 0.05 % | frame setup |
+| FSE `build_table_from_probabilities` | 372 | 0.02 % | table build |
+| `BitWriter::append_bytes` | 279 | 0.01 % | bitstream flush |
+| allocator | 32 | 0.00 % | `realloc`/`malloc` internals |
+
+The literal runs are the only part that is a per-sequence cost rather than a
+per-block or per-frame one. On this input the matcher emitted 1 821 runs totalling
+1 887 literal bytes; 1 819 runs were shorter than eight bytes (1 834 bytes), and
+the other two were 18 and 35 bytes. An `extend_from_slice` of one byte became a
+call to `__memcpy_avx_unaligned_erms`: 27 313 Ir of library code for 1 821 calls,
+plus the call setup in the matcher.
+
+The fix is deliberately small. A `#[inline(never)]` helper copies the one-byte
+run with `Vec::push` when there is spare capacity and calls a `#[cold]` slow path
+otherwise; the block-closing `Literals` arm, once per block, is left alone. Inlined
+as `match len { 0..=7 => ... }`, the branch matrix made LLVM stop inlining the
+`collect_sequences` closure into `start_matching`: that attempt measured
+1 940 896 Ir (+60 158), with the closure outlined at 98 540 Ir. The out-of-line
+helper keeps the closure inlined.
+
+Result on the same input and binary layout build:
+
+| | baseline | after |
+|---|---:|---:|
+| `PROGRAM TOTALS` | 1 880 738 | 1 853 726 |
+| `memcpy` total | 165 551 (8.80 %) | 138 394 (7.47 %) |
+| `memcpy` under `start_matching` | 28 103 | 619 |
+
+That is −27 012 Ir (−1.44 %) overall and −27 157 Ir in `memcpy` (−16.4 % of its
+share); the residual 619 Ir is the 18- and 35-byte runs. A one-byte input is the
+control for code-layout drift: the two binaries measure 463 537 and 461 540 Ir
+there, so about 2 000 Ir of the level-1 difference is layout, not the removed
+calls. The remaining two top copies are not short-slice overhead: each moves one
+65 536-byte block (65 543 Ir at this size) and lives in the streaming read path and
+the matcher's window, respectively.

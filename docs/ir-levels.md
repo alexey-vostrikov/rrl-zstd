@@ -118,6 +118,115 @@ High entropy is *not* the problem, which is worth stating because it is the natu
 incompressible megabyte is 1.88x against 2.21x for a kilobyte of the same kind, and a megabyte of
 repeated README is 1.25x at level 5 against 2.31x for 5 953 bytes of it.
 
+## The datagen gap was per-key work in the fast loop
+
+`datagen` at level 1 was 2.74x the reference on 1 MiB and 2.78x on 8 MiB, with the cost per byte
+constant (89.5 and 90.5 Ir/byte). That ruled out the multi-block paths: a per-block cost would have
+shrunk relative to the input as it grew. It was not an algorithmic difference either. Both frames
+are byte-identical at both sizes (340 723 and 2 715 964 bytes), so both encoders take the same
+matches, at the same positions, and the matcher's work is the same. The counters agree with the
+frames and scale with the input, not with the block count:
+
+| input | fast probes | probes | fast probes / byte | probes / byte |
+|---|---:|---:|---:|---:|
+| 1 MiB | 169 800 | 267 509 | 0.162 | 0.255 |
+| 8 MiB | 1 338 717 | 2 096 996 | 0.160 | 0.250 |
+
+The same work at 2.7x the instructions means the *price of a step* was wrong. The profiles name
+the two places (self Ir, level 1, 1 MiB):
+
+| ours, before | Ir | share | reference | Ir | share |
+|---|---:|---:|---|---:|---:|
+| `start_matching` | 52 448 274 | 55.6% | `ZSTD_compressBlock_fast` | 17 460 729 | 50.7% |
+| `write_payload` | 17 771 187 | 18.9% | `ZSTD_encodeSequences_bmi2` | 10 703 282 | 31.1% |
+| `seq_codes_into` | 4 502 903 | 4.8% | `ZSTD_seqToCodes` | 1 900 729 | 5.5% |
+| `__memcpy` | 3 797 551 | 4.0% | `HIST_count_parallel_wksp` | 1 425 289 | 4.1% |
+| `count_forward` | 2 598 544 | 2.8% | `HUF_compress1X` | 1 124 232 | 3.3% |
+| `write_bits_64_cold` | 2 439 146 | 2.6% | `ZSTD_XXH64_update` | 1 015 852 | 2.9% |
+| `common_prefix_len_words` | 2 069 758 | 2.2% | | | |
+
+The matcher's block compressor was 3x the reference's. Two line-level costs explain most of it,
+and both are work the reference does not do per key:
+
+- `fast_hash` took `mls` as an argument and re-ran the `match` that selects the prime and the
+  shift on every call. On 1 MiB that was 4 539 776 Ir on the `0..=4` arm plus 1 772 272 on the
+  dispatch, and the eight-byte load recomputed `buf.len() - at` and branched to a padded tail
+  path on every key (1 902 301 + 1 232 712), whether or not the tail could be reached. The
+  reference inlines `ZSTD_hashPtr` into four `ZSTD_compressBlock_fast_noDict_*` bodies with `mls`
+  a compile-time constant.
+- `count_forward` built two slices, took both lengths and entered a `chunks_exact`/`zip` loop
+  before comparing a byte. The fast strategies emit short matches, so the first word already
+  differs: the function and its word loop cost 4.7 M Ir. The tree descent already had
+  `common_prefix_len_from` for exactly this case.
+
+`FastHashParams` now selects the constants once per segment; `fast_range_in` hashes through
+`read64`, whose bound every call site already proves (`ilimit` is `iend - 8`, and the two
+post-match fills check `+ 8 <= iend`). `count_forward_fast` compares the first word inline and
+falls back to the generic word loop only when it matches; `count_forward` itself is untouched, so
+the greedy, lazy and tree strategies keep the code they were measured with.
+
+Level 1, net Ir against the reference (`scripts/ir-parity.sh`):
+
+| input | before | after | ratio |
+|---|---:|---:|---:|
+| datagen-1M | 93 820 729 | 77 654 106 | 2.74x -> 2.27x |
+| datagen-8M | 759 558 667 | 631 011 396 | 2.78x -> 2.31x |
+
+That is 74.1 and 75.2 Ir/byte, against 89.5 and 90.5 before. Raw `PROGRAM TOTALS` of the two
+binaries on the same inputs:
+
+| input | before | after |
+|---|---:|---:|
+| datagen-1M | 94 282 810 | 78 118 609 |
+| datagen-8M | 760 020 748 | 631 475 566 |
+| acl-single-domain-1818 L1 | 2 037 798 | 1 881 761 |
+| corpus/README.md L1 | 1 226 444 | 1 106 729 |
+
+Every frame is byte-identical on all four.
+
+### The corpus
+
+Level 1 improves on all twelve corpus cells, because they all take the fast loop:
+
+| file | net before | net after | delta |
+|---|---:|---:|---:|
+| acl-single-domain-1818.bin | 1 575 496 | 1 417 207 | -158 289 |
+| README.md | 764 142 | 642 292 | -121 850 |
+| acl-foreign-domains-111.bin | 409 412 | 359 559 | -49 853 |
+| gpo-gpttmpl.inf | 308 556 | 273 207 | -35 349 |
+| random-016k.bin | 246 173 | 212 977 | -33 196 |
+
+Levels 3, 5 and 9 have no net movement at all: the only code they execute changed in the fast
+path, which they do not enter. Level 13 has five cells between +25 and +1 738 Ir, the largest on
+`acl-single-domain-1818` against 51 563 785 (0.0034%); the tree's code is unchanged and the
+difference is where LTO placed the inlined word compare, not work. Every cell's frame is
+identical. On the raw totals the new binary starts 2 071 Ir later at every level (2 079 at
+level 1) - that is process start-up, measured separately on the one-byte input - so the raw
+level-3/5/9/13 cells all read +1 985 and net to zero. This is the effect the section below warns
+about, and the reason the per-level one-byte baseline is printed here rather than assumed.
+
+The periodic axis is unchanged, since those blocks compress to a handful of bytes and the matcher
+barely runs: `per-256K` 1.82x, `per-512K` 1.95x, `periodic-1M` 2.02x.
+
+### What is left
+
+The matcher is still about 39 M Ir against the reference's 17.5 M, and most of the rest is
+bounds checks and slice indexing in the same loop (4.1 M in `slice/index` plus 1.8 M in `result`
+and part of `uint_macros`), and the two copies of the input (`__memcpy` 3.8 M, 4.9%). Neither can
+be removed without raw-pointer indexing or a borrowed window, which are owner decisions. The
+entropy path is 25 M against the reference's 15 M, mostly per-symbol FSE transitions and bit
+writes.
+
+The deferred inline copy of short literals was measured and rejected. On 1 MiB of `datagen` the
+matcher makes 42 020 literal copies through `memcpy`, costing 621 936 Ir (0.80% of the run); on
+`acl-single-domain-1818` at level 1 it is 1 821 copies for 27 313 Ir (1.45%). Each call is already
+about 15 Ir, so inlining it can save only part of that, and it adds a branch to every literal run
+in the loop that is now the whole target.
+
+The corpus profile at level 1 has the same top as the large input - matcher, `__memcpy`, the
+entropy writers, and the loader - there is no function that appears only above one block. What
+changes at 1 MiB is the share: eight blocks of matching and no process start-up to dilute it.
+
 ## Reading two `ir-parity` tables against each other
 
 `scripts/ir-parity.sh` subtracts a per-level baseline taken from the same binary on a

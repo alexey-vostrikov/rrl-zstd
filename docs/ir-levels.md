@@ -62,20 +62,57 @@ Measured at level 1 on generated inputs (`.ir-large/`, git-ignored):
 
 So the corpus understated the gap rather than overstating it.
 
-The periodic axis is the sharp finding, because the sign reverses with size:
+The periodic axis used to be the sharp finding, because the sign reversed with size. After the
+RLE check was fixed (next section) the same axis reads:
 
 | size | ours | reference | x |
 |---|---:|---:|---:|
 | 16 KiB | 70 595 | 174 148 | 0.41 |
 | 64 KiB | 277 559 | 172 745 | 1.61 |
 | 128 KiB | 485 359 | 298 889 | 1.62 |
-| 256 KiB | 1 875 448 | 661 914 | 2.83 |
-| 512 KiB | 4 657 079 | 1 320 804 | 3.53 |
-| 1 MiB | 10 220 660 | 2 638 639 | 3.87 |
+| 256 KiB | 1 204 231 | 661 914 | 1.82 |
+| 512 KiB | 2 576 854 | 1 320 804 | 1.95 |
+| 1 MiB | 5 322 391 | 2 638 639 | 2.02 |
 
-Ours grows 66x for 32x the input; the reference grows 7.6x. The step from 128 KiB to 256 KiB - the
-first block boundary - adds 1.75x on its own. `periodic-016k.bin` in the corpus reads 0.43x, and
-that number is true for 16 KiB only.
+The step from 128 KiB to 256 KiB - the first block boundary - was 1.75x and is now 1.12x; the
+per-byte cost no longer grows with the block count. `periodic-016k.bin` in the corpus reads 0.43x,
+and that number is true for 16 KiB only.
+
+### The RLE check was a byte loop
+
+`ZSTD_isRLE` runs after a block is encoded, but before it is written, and only when the compressed
+size is below `rleMaxLength` (25) - which includes the zero the reference returns for a block it
+will store raw. The frame's first block is exempt (`!zc->isFirstBlock`), so a periodic input pays
+the check on every block after the first, over the **whole** block.
+
+This port asked the question one byte at a time through an iterator. On strictly periodic data
+every such block compresses to fewer than 25 bytes, so the scan ran on every later block: 1.39 M Ir
+per 128 KiB block at level 1. That is exactly why 16 KiB, 64 KiB and 128 KiB (one block) looked
+fast and 256 KiB jumped: the second block was the first one to be scanned.
+
+`is_rle` now compares eight bytes per turn, the same test as the reference's four `size_t` words.
+Level 1, net Ir:
+
+| input | before | after | ratio before -> after |
+|---|---:|---:|---:|
+| per-256K | 1 875 135 | 1 204 231 | 2.83x -> 1.82x |
+| per-512K | 4 657 103 | 2 576 854 | 3.53x -> 1.95x |
+| periodic-1M | 10 220 656 | 5 322 391 | 3.87x -> 2.02x |
+
+Raw `PROGRAM TOTALS` of the two binaries on the same input:
+
+| input | before | after |
+|---|---:|---:|
+| per-256K | 2 337 466 | 1 666 249 |
+| per-512K | 5 119 097 | 3 038 872 |
+| periodic-1M | 10 682 487 | 5 784 246 |
+
+The answer and every frame are unchanged. `datagen-1M`, `datagen-8M`, `urandom-1M` and `text-1M`
+do not take the RLE branch on their blocks, and their raw totals are unchanged (+0) as well. On
+all 60 corpus cells (12 files at levels 1, 3, 5, 9, 13) the old and new binaries report identical
+raw totals, because a corpus file fits in one block and the first block is never RLE. Two rows of
+that A/B, both on the same input: `acl-single-domain-1818.bin` at level 1 is 2 037 472 against
+2 037 472, and `README.md` at level 13 is 8 150 473 against 8 150 473.
 
 High entropy is *not* the problem, which is worth stating because it is the natural expectation: an
 incompressible megabyte is 1.88x against 2.21x for a kilobyte of the same kind, and a megabyte of

@@ -22,7 +22,7 @@ script subtracts each side's own one-byte run.
 |---|---|---|---|
 | 1 | fast | 0.43x - 2.33x | `acl-foreign-domains-111` 2.33x |
 | 3 | dfast | 0.57x - 2.37x | `acl-foreign-domains-111` 2.37x |
-| 5 | greedy | 1.36x - 2.43x | `README.md` 2.43x |
+| 5 | greedy | 1.30x - 2.33x | `README.md` 2.33x |
 | 9 | lazy2 | 0.96x - 2.19x | `acl-single-domain-111` 2.19x |
 | 13 | btlazy2 | 0.83x - 2.11x | `random-016k` 2.11x |
 
@@ -35,8 +35,9 @@ ones the reference has the least to do on.
 Level 9 used to be dominated by one function. ZSTD-1.29.15 gave the row finder the
 reference's own gates and the picture moved: on `acl-single-domain-1818` a level 9 run went
 from 20 842 703 to 11 604 314 Ir (-44%), and the level 9 band closed from 2.58x to 2.19x.
-The row path is no longer the largest target; the widest remaining band is level 5 at 2.43x
-on `README.md` and level 3 at 2.37x on `acl-foreign-domains-111`.
+The row path is no longer the largest target; the widest remaining band is level 3 at 2.37x
+on `acl-foreign-domains-111`, then level 5 at 2.33x on `README.md` after ZSTD-1.29.16
+(`docs/hc-l5.md`).
 
 For scale of what is *not* worth optimising: all of Huffman on a small frame is 1.72% of its
 run, and ZSTD-1.29.7 showed a correct change there cannot pay - the numbers are in that task.

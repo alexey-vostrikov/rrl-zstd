@@ -3265,7 +3265,7 @@ impl Matcher for MatchGeneratorDriver {
         // `--long`: the reference's `ZSTD_ldm_blockCompress`. Routed before the per-strategy
         // dispatch because the long matches cut the block into segments, and every strategy has to
         // see those boundaries.
-        if self.match_generator.ldm_applies() {
+        if self.match_generator.ldm_applies() && !self.job_ldm_exhausted() {
             self.match_generator.start_matching_with_ldm(&mut checked);
             return;
         }
@@ -3325,6 +3325,14 @@ impl MatchGeneratorDriver {
     /// is unchanged here and keeps its per-block generation.
     pub(crate) fn job_ldm_applies(&self) -> bool {
         self.match_generator.ldm_applies()
+    }
+
+    /// Whether a precomputed job store exists and has already been fully consumed.
+    fn job_ldm_exhausted(&self) -> bool {
+        self.match_generator
+            .job_ldm
+            .as_ref()
+            .is_some_and(|store| store.is_exhausted())
     }
 
     pub(crate) fn precompute_job_ldm(&mut self, input: &[u8]) {

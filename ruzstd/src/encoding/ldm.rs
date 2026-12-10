@@ -452,6 +452,18 @@ impl RawSeqStore {
         Self { seqs, pos: 0 }
     }
 
+    /// Whether every sequence of the job has been handed to a block.
+    ///
+    /// `ZSTD_buildSeqStore` takes the LDM path only while `externSeqStore.pos < size`. Once the
+    /// store is drained the reference calls the ordinary block compressor, with no
+    /// `ZSTD_ldm_limitTableUpdate`/`ZSTD_ldm_fillFastTables` before it. Keeping the LDM fill on
+    /// the drained blocks writes table entries the reference never writes: on a 1 MiB prefix and a
+    /// 2 MiB source at level 1 the block after the last long match filled the slot with position
+    /// 1 048 498, and that changed the chosen offset from 1200 to 621.
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.pos >= self.seqs.len()
+    }
+
     /// `maybeSplitSequence` + `ZSTD_ldm_skipSequences`, for one block.
     ///
     /// Returns the sequences this block can take, in block-relative coordinates. A sequence that

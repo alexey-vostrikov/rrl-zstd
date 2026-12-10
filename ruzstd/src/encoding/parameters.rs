@@ -767,13 +767,40 @@ impl CompressionParameters {
     }
 
     pub const fn with_window_log(self, window_log: u32) -> Self {
+        self.with_window_log_and_dict(window_log, 0)
+    }
+
+    /// The same clamp, with the dictionary's size in `ZSTD_dictAndWindowLog`.
+    ///
+    /// The reference does not clamp `hashLog` and `chainLog` to the window when a dictionary is
+    /// present: it clamps them to the window that fits **both** (`ZSTD_adjustCParams_internal`,
+    /// `dictAndWindowLog = ZSTD_dictAndWindowLog(windowLog, srcSize, dictSize)`). That is what keeps
+    /// the tables indexed for a dictionary larger than the window while the dictionary is reachable
+    /// in full. Using the window alone there shrank level 9's tables from `hashLog` 21 / `chainLog`
+    /// 20 to 20 / 19 on a 256 KiB source with a 1 MiB patch - a different row bucket for the prefix's
+    /// first bytes, and a frame 21 bytes larger than the reference's.
+    pub const fn with_window_log_and_dict(self, window_log: u32, dict_size: usize) -> Self {
         let mut parameters = self;
         let mut hash_log = match self.hash_log {
             Some(hash_log) => hash_log,
             None => return parameters,
         };
-        if hash_log > window_log + 1 {
-            hash_log = window_log + 1;
+        // `ZSTD_dictAndWindowLog`: with no dictionary this is the window itself; otherwise it is
+        // the log of the window plus the dictionary, capped at the format's 31.
+        let dict_and_window_log = if dict_size == 0 {
+            window_log
+        } else {
+            const WINDOWLOG_MAX: u32 = 31;
+            let window_size = 1u64 << window_log;
+            let dict_and_window_size = (dict_size as u64).saturating_add(window_size);
+            if dict_and_window_size >= (1u64 << WINDOWLOG_MAX) {
+                WINDOWLOG_MAX
+            } else {
+                64 - (dict_and_window_size - 1).leading_zeros()
+            }
+        };
+        if hash_log > dict_and_window_log + 1 {
+            hash_log = dict_and_window_log + 1;
         }
         parameters.hash_log = Some(hash_log);
         if let Some(chain_log) = self.chain_log {
@@ -783,8 +810,8 @@ impl CompressionParameters {
                 }
                 _ => chain_log,
             };
-            if cycle_log > window_log {
-                parameters.chain_log = Some(chain_log - (cycle_log - window_log));
+            if cycle_log > dict_and_window_log {
+                parameters.chain_log = Some(chain_log - (cycle_log - dict_and_window_log));
             }
         }
         parameters.window_log = window_log;

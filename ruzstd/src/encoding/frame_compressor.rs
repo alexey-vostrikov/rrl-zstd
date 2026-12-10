@@ -732,12 +732,25 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         // leaves that off too. Measured at level 19 on 10 KiB: the reference's frame with
         // `--long=18` is `6676c9b5`, byte-identical to its frame without the flag, while this
         // port's was `f1240a66` - the whole difference being the 17-bit window.
+        let history = self
+            .state
+            .history
+            .as_ref()
+            .map_or(0u64, |history| match history {
+                History::Dictionary(content) | History::Prefix(content) => content.len() as u64,
+            });
         let effective_window_log = match self.state.src_size {
             Some(size) if size > 0 => {
                 const HASH_LOG_MIN: u32 = 6;
                 const WINDOW_LOG_ABSOLUTEMIN: u32 = 10;
+                // `ZSTD_adjustCParams_internal` measures the size it clamps against as
+                // `srcSize + dictSize`, not the source alone. A `--patch-from` dictionary larger
+                // than its source is exactly where the difference shows: a 1 MiB source against a
+                // 2 MiB prefix resolves a 21-bit window, and measuring the source alone shrank it
+                // to 20 bits and dropped half the prefix.
                 // `size - 1` is zero for a one-byte source, and `ilog2(0)` panics: measured as a
                 // crash on `determinism/basic.sh`'s `g1` file with `--long`.
+                let size = size.saturating_add(history);
                 let src_log = if size < (1u64 << HASH_LOG_MIN) {
                     HASH_LOG_MIN
                 } else {
@@ -779,20 +792,40 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         // table stays sized for the window the level would have had, which is a real difference
         // and not a memory one - see
         // [`crate::encoding::parameters::CompressionParameters::with_window_log`].
-        self.state.parameters = self.state.parameters.with_window_log(effective_window_log);
+        let dict_size = self
+            .state
+            .history
+            .as_ref()
+            .map_or(0, |history| match history {
+                History::Dictionary(content) | History::Prefix(content) => content.len(),
+            });
+        self.state.parameters = self
+            .state
+            .parameters
+            .with_window_log_and_dict(effective_window_log, dict_size);
         self.state.parameters.window_log = effective_window_log;
         self.state
             .matcher
             .set_window_size(1usize << effective_window_log);
 
-        let mut ldm = crate::encoding::ldm::LdmParams::new(effective_window_log);
+        self.install_ldm_params(effective_window_log);
+        self.ldm_enabled = true;
+    }
+
+    /// Derive the LDM parameters for `window_log` and hand them to the matcher.
+    ///
+    /// Re-run after a window change as well: `set_window_size` may rebuild the matcher, and a
+    /// rebuilt matcher has no LDM state. The reference re-derives them from the final window too
+    /// (`ZSTD_ldm_adjustParameters` reads `cParams.windowLog`), so this is the same rule in the
+    /// same place rather than a restore of stale numbers.
+    fn install_ldm_params(&mut self, window_log: u32) {
+        let mut ldm = crate::encoding::ldm::LdmParams::new(window_log);
         ldm.hash_log = self.state.ldm_hash_log;
         ldm.min_match_length = self.state.ldm_min_match;
         ldm.bucket_size_log = self.state.ldm_bucket_size_log;
         ldm.hash_rate_log = self.state.ldm_hash_rate_log;
         ldm.adjust(self.state.parameters.strategy.reference_id());
         self.state.matcher.set_ldm(Some(ldm));
-        self.ldm_enabled = true;
     }
 
     /// Turn the long-distance matcher off again, which is the reference's default.
@@ -841,7 +874,20 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
     pub fn set_window_log(&mut self, window_log: u32) {
         let window_log = window_log.clamp(10, 31);
         self.state.matcher.set_window_size(1usize << window_log);
-        self.state.parameters = self.state.parameters.with_window_log(window_log);
+        if self.ldm_enabled {
+            self.install_ldm_params(window_log);
+        }
+        let dict_size = self
+            .state
+            .history
+            .as_ref()
+            .map_or(0, |history| match history {
+                History::Dictionary(content) | History::Prefix(content) => content.len(),
+            });
+        self.state.parameters = self
+            .state
+            .parameters
+            .with_window_log_and_dict(window_log, dict_size);
         // `with_window_log` keeps a named level's row untouched when it carries no `hashLog`;
         // the exponent is still the caller's, and the frame header reads the matcher, so the
         // field has to say the same thing either way.
@@ -1230,7 +1276,14 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 History::Prefix(content) => (content, true),
             };
             let window = self.state.matcher.window_size() as usize;
-            let tail = if content.len() > window {
+            // A prefix is *not* cut to the window. `ZSTD_window_update` keeps every dictionary
+            // byte, and `ZSTD_getLowestPrefixIndex` answers `window.dictLimit` while the whole
+            // dictionary is within one window of the current chunk - so a dictionary larger than
+            // the window stays reachable in full and a match into its first half is legal even
+            // when its offset exceeds the window the frame declares. Measured: a 1 MiB patch, a
+            // 256 KiB source and a 19-bit window have the reference emitting a 130 948-byte match
+            // at offset 1 043 034.
+            let tail = if !is_prefix && content.len() > window {
                 content[content.len() - window..].to_vec()
             } else {
                 content

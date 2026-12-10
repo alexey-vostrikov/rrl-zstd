@@ -1163,6 +1163,18 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // `reset_hasher` is true for every job: a job encoder is built for one job, so its hasher
         // starts empty, and the whole-frame checksum is passed in above rather than accumulated.
         self.begin_job(first, prefix, true)?;
+        // The reference computes the job's LDM sequences on a serial thread before any of its
+        // blocks are compressed (`ZSTDMT_serialState_genSequences`). Only the first job is done
+        // here: later jobs reuse an encoder whose LDM table starts empty, while the reference's
+        // serial state carries across jobs - a gap this port still has.
+        // `ZSTD_compressStream2` clears `nbWorkers` when the pledged size is at most
+        // `ZSTDMT_JOBSIZE_MIN` (512 KiB, `zstdmt_compress.h:34`), so a job that small never reaches
+        // the reference's serial LDM thread - its finder runs per 128 KiB block. Keeping the
+        // per-block path for those jobs reproduces that frame.
+        const MT_JOBSIZE_MIN: usize = 512 * 1024;
+        if first && input.len() > MT_JOBSIZE_MIN && self.state.matcher.job_ldm_applies() {
+            self.state.matcher.precompute_job_ldm(input);
+        }
         // The caller's checksum covers this job's bytes too. The only job that needs the hasher is
         // one that closes a checked frame without a checksum from its caller; every other job
         // would hash its slice for an answer nobody reads.

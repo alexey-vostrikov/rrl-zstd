@@ -3147,6 +3147,14 @@ impl Matcher for MatchGeneratorDriver {
         self.match_generator.max_window_size as u64
     }
 
+    fn job_ldm_applies(&self) -> bool {
+        MatchGeneratorDriver::job_ldm_applies(self)
+    }
+
+    fn precompute_job_ldm(&mut self, input: &[u8]) {
+        MatchGeneratorDriver::precompute_job_ldm(self, input);
+    }
+
     /// `min(128 KiB, window)`, the reference's `blockSize`.
     ///
     /// A decoder sizes its window from the frame header and rejects a block larger than that window
@@ -3298,6 +3306,50 @@ impl MatchGeneratorDriver {
         self.match_generator.ldm.as_ref().map(|state| state.params)
     }
 
+    /// Generate the LDM sequences for a whole multithreaded job.
+    ///
+    /// The reference's serial LDM thread does this before any block of the job is compressed
+    /// (`ZSTDMT_serialState_genSequences`), then hands the same store to
+    /// `ZSTD_ldm_blockCompress` per block. Doing it per block instead is not the same finder: a
+    /// match can start in one block and run into the next, and the job's 1 MiB chunks reset the
+    /// rolling hash at different points. Measured on an 8 MiB patch and a 2 MiB source at level 5:
+    /// the reference finds the dictionary match in the first block through a split 212 027 bytes
+    /// into the job, ours only from the next block - 286 bytes against 39 043.
+    ///
+    /// The optimal parser keeps its per-block candidate path: it consumes the store differently
+    /// (`ZSTD_ldm_skipRawSeqStoreBytes`, candidates rather than stored sequences), and that path
+    /// is not what this call changes.
+    /// Whether the job-wide LDM store applies to the configured strategy.
+    ///
+    /// The optimal parser consumes the store as candidates and skips it by byte count; that path
+    /// is unchanged here and keeps its per-block generation.
+    pub(crate) fn job_ldm_applies(&self) -> bool {
+        self.match_generator.ldm_applies()
+    }
+
+    pub(crate) fn precompute_job_ldm(&mut self, input: &[u8]) {
+        let Some(mut ldm) = self.match_generator.ldm.take() else {
+            return;
+        };
+        let generator = &mut self.match_generator;
+        let (buffered, base, start) = if let Some(fast) = generator.fast.as_ref() {
+            (fast.buf.clone(), fast.dropped, fast.buf.len())
+        } else if let Some(dfast) = generator.dfast.as_ref() {
+            (dfast.buf.clone(), dfast.dropped, dfast.buf.len())
+        } else {
+            (
+                generator.flat.clone(),
+                generator.flat_dropped,
+                generator.flat.len(),
+            )
+        };
+        let mut window = buffered;
+        window.extend_from_slice(input);
+        let seqs = ldm.generate_job(&window, base, start, start + input.len());
+        generator.ldm = Some(ldm);
+        generator.job_ldm = Some(crate::encoding::ldm::RawSeqStore::new(seqs));
+    }
+
     /// `ZSTD_loadDictionaryContent`: put the dictionary into the match state as history.
     ///
     /// Deliberately not `add_data`: that path ends by treating what it appended as the *current*
@@ -3392,7 +3444,9 @@ impl MatchGeneratorDriver {
                 // The window still holds the whole dictionary, so a position in front of that
                 // suffix is reachable by offset but invisible to the search. Indexing the whole
                 // 2 MiB prefix at level 1 put entries in the table the reference never writes.
-                fast.next_to_update = end_abs.saturating_sub(self.match_generator.dict_table_cap);
+                fast.next_to_update = end_abs
+                    .saturating_sub(self.match_generator.dict_table_cap)
+                    .max(fast.dropped + WINDOW_START_INDEX);
                 MatchGenerator::fast_fill_in(&mut fast, end_abs);
                 // The whole dictionary is reachable while it is valid: see
                 // [`FastWindow::dict_low`]. The cursor ends past the dictionary, exactly the
@@ -3404,8 +3458,9 @@ impl MatchGeneratorDriver {
                 fast.next_to_update = end_abs;
                 self.match_generator.fast = Some(fast);
             } else if let Some(mut dfast) = self.match_generator.dfast.take() {
-                dfast.next_to_update =
-                    end_abs.saturating_sub(self.match_generator.dict_table_cap);
+                dfast.next_to_update = end_abs
+                    .saturating_sub(self.match_generator.dict_table_cap)
+                    .max(dfast.dropped + WINDOW_START_INDEX);
                 MatchGenerator::dfast_fill_in(&mut dfast, end_abs);
                 if as_dictionary {
                     dfast.dict_low = dfast.dropped + WINDOW_START_INDEX;
@@ -3449,8 +3504,9 @@ impl MatchGeneratorDriver {
                     finder.dict_low = finder.base + WINDOW_START_INDEX;
                     finder.dict_end = end_abs;
                     // Only the suffix the row's `hashLog`/`chainLog` can address is indexed.
-                    finder.next_to_insert =
-                        end_abs.saturating_sub(generator.dict_table_cap);
+                    finder.next_to_insert = end_abs
+                        .saturating_sub(generator.dict_table_cap)
+                        .max(WINDOW_START_INDEX);
                 }
                 finder.update_full(&generator.row_buf, fill_end(end_abs));
                 finder.next_to_insert = end_abs;
@@ -3465,8 +3521,9 @@ impl MatchGeneratorDriver {
                 if as_dictionary {
                     tree.dict_low = tree.base + WINDOW_START_INDEX;
                     tree.dict_end = end_abs;
-                    tree.next_to_update =
-                        end_abs.saturating_sub(generator.dict_table_cap);
+                    tree.next_to_update = end_abs
+                        .saturating_sub(generator.dict_table_cap)
+                        .max(WINDOW_START_INDEX);
                 }
                 tree.update_tree(
                     &generator.bt_buf,
@@ -3486,8 +3543,9 @@ impl MatchGeneratorDriver {
                 if as_dictionary {
                     chain.dict_low = generator.dictionary_start;
                     chain.dict_end = end_abs;
-                    chain.next_to_update =
-                        end_abs.saturating_sub(generator.dict_table_cap) as u32;
+                    chain.next_to_update = end_abs
+                        .saturating_sub(generator.dict_table_cap)
+                        .max(WINDOW_START_INDEX) as u32;
                 }
                 chain.insert_range(
                     &generator.flat,
@@ -4124,6 +4182,12 @@ pub(crate) struct MatchGenerator {
     dictionary_start: usize,
     /// Absolute end of that dictionary, or zero when none is loaded.
     dictionary_end: usize,
+    /// A job's LDM sequences, when the multithreaded layout generated them before its blocks.
+    ///
+    /// The reference runs a serial LDM pass over the whole job (`ZSTDMT_serialState_genSequences`)
+    /// and hands that store to every block. `None` is the single-threaded path, where each block
+    /// generates its own list.
+    job_ldm: Option<crate::encoding::ldm::RawSeqStore>,
     /// `ZSTD_loadDictionaryContent`'s `maxDictSize`: the dictionary suffix the ordinary match
     /// tables index, `1 << MIN(MAX(hashLog + 3, chainLog + 1), 31)`.
     ///
@@ -4207,6 +4271,7 @@ impl MatchGenerator {
             streaming_slides: true,
             dictionary_start: 0,
             dictionary_end: 0,
+            job_ldm: None,
             dict_table_cap: usize::MAX,
         }
     }
@@ -4235,6 +4300,7 @@ impl MatchGenerator {
         self.window_dict_limit = WINDOW_START_INDEX;
         self.dictionary_start = 0;
         self.dictionary_end = 0;
+        self.job_ldm = None;
         self.dict_table_cap = usize::MAX;
         self.rep = crate::encoding::offset_history::INITIAL_REP_OFFSETS;
         self.fast = None;
@@ -5409,9 +5475,14 @@ impl MatchGenerator {
         // The sequences come from the contiguous mirror, which carries the history the long
         // matches reach into. `base` keeps the table's positions absolute across a trim.
         let base = self.flat_dropped;
-        let mut ldm = self.ldm.take().expect("ldm_applies checked this");
-        let seqs = ldm.generate(&self.flat, base, flat_start, flat_start + block_len);
-        self.ldm = Some(ldm);
+        let seqs = if let Some(store) = self.job_ldm.as_mut() {
+            store.take_block(block_len, self.min_match)
+        } else {
+            let mut ldm = self.ldm.take().expect("ldm_applies checked this");
+            let issued = ldm.generate(&self.flat, base, flat_start, flat_start + block_len);
+            self.ldm = Some(ldm);
+            issued
+        };
 
         let mut ip = 0;
         for raw in seqs {
@@ -5483,11 +5554,15 @@ impl MatchGenerator {
         handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>),
     ) {
         let mut ldm = self.ldm.take().expect("ldm_applies checked this");
+        let mut job = self.job_ldm.take();
+        let min_match = self.min_match;
         let mut rep = self.rep;
         let cursor = if let Some(mut fast) = self.fast.take() {
             let cursor = Self::ldm_over_flat(
                 &mut FlatWindow::Fast(&mut fast),
                 &mut ldm,
+                &mut job,
+                min_match,
                 &mut rep,
                 handle_sequence,
             );
@@ -5497,6 +5572,8 @@ impl MatchGenerator {
             let cursor = Self::ldm_over_flat(
                 &mut FlatWindow::DFast(&mut dfast),
                 &mut ldm,
+                &mut job,
+                min_match,
                 &mut rep,
                 handle_sequence,
             );
@@ -5504,9 +5581,11 @@ impl MatchGenerator {
             cursor
         } else {
             self.ldm = Some(ldm);
+            self.job_ldm = job;
             return;
         };
         self.ldm = Some(ldm);
+        self.job_ldm = job;
         self.rep = rep;
         self.suffix_idx = cursor;
         self.last_idx_in_sequence = cursor;
@@ -5517,13 +5596,19 @@ impl MatchGenerator {
     fn ldm_over_flat(
         flat: &mut FlatWindow<'_>,
         ldm: &mut crate::encoding::ldm::LdmState,
+        job: &mut Option<crate::encoding::ldm::RawSeqStore>,
+        min_match: usize,
         rep: &mut [u32; 3],
         handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>),
     ) -> usize {
         let block_len = flat.cur_len();
         let block_start = flat.block_start();
         let base = flat.base();
-        let seqs = ldm.generate(flat.buf(), base, block_start, block_start + block_len);
+        let seqs = if let Some(store) = job.as_mut() {
+            store.take_block(block_len, min_match)
+        } else {
+            ldm.generate(flat.buf(), base, block_start, block_start + block_len)
+        };
 
         let mut ip = 0usize;
         for raw in seqs {

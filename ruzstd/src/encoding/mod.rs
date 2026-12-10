@@ -404,6 +404,16 @@ pub trait Matcher {
     /// Reset this matcher so it can be used for the next new frame
     fn reset(&mut self, level: CompressionLevel);
 
+    /// Whether this matcher's long-distance finder can be run over a whole multithreaded job
+    /// before its blocks (`ZSTDMT_serialState_genSequences`). False for matchers without one.
+    fn job_ldm_applies(&self) -> bool {
+        false
+    }
+
+    /// Generate the long-distance sequences for a whole job, in the matcher's own coordinates.
+    /// Called once per job, before its blocks, when [`Self::job_ldm_applies`] is true.
+    fn precompute_job_ldm(&mut self, _input: &[u8]) {}
+
     /// Seed the matcher's repeat-offset history before a block.
     ///
     /// `ZSTD_buildSeqStore` runs every block's matcher with `nextCBlock->rep`, copied from

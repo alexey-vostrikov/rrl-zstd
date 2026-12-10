@@ -616,7 +616,6 @@ const PARAMETER_OUT_OF_BOUND: &str = "Parameter is out of bound";
 /// no file size to derive the window from, so the caller has to pledge one with `--stream-size`.
 /// The reference prints it as EXM_THROW's `zstd: error 42 : ... ` and exits with 42.
 const PATCH_FROM_STDIN: &str = "Using --patch-from with stdin requires --stream-size";
-
 /// `programs/fileio.c:110`: the window an adaptive run takes when the caller named neither `--long`
 /// nor `--zstd=wlog=`. Eight megabytes, and it does reach the frame - see the note in
 /// `compress_file`.

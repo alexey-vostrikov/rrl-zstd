@@ -596,12 +596,13 @@ pub struct Options {
     /// `-S`: benchmark each named file separately instead of as one set.
     pub bench_separate: bool,
     /// `-T#`/`--threads`: the requested worker count, or `None` when only the reference's default
-    /// applies. The frame layout does not depend on the number; the field is kept for the
-    /// reference's messages and for the `-T0`/`--single-thread` distinction.
+    /// applies. The frame layout does not depend on the number - the layout is the same for every
+    /// count, and only the number of jobs in flight changes. The field also feeds the reference's
+    /// messages and the `-T0`/`--single-thread` distinction.
     pub threads: Option<u32>,
     /// `--single-thread`, as opposed to `-T0`. The reference treats them differently: `-T0` asks
-    /// for as many workers as the machine has, so it is the MT layout, while `--single-thread`
-    /// really means zero workers and the single-threaded frame.
+    /// for as many workers as the machine has, so it is the MT layout with real workers, while
+    /// `--single-thread` really means zero workers and the single-threaded frame.
     pub single_thread: bool,
     /// Whether `-T`/`--threads` last asked for a count other than one. `--single-thread` also stores
     /// zero in [`Self::threads`] but does not set this: the reference's decompression warning keys
@@ -780,6 +781,25 @@ impl Options {
             0
         } else {
             1
+        }
+    }
+
+    /// The number of worker threads this run asks for.
+    ///
+    /// The layout does not depend on it, but the time does: the reference's build starts at one
+    /// worker (`init_nbWorkers = 1`), `-T0` resolves to the machine's parallelism, and `-T#` is
+    /// the number itself. `--single-thread` is zero and selects the single-threaded frame, which
+    /// has no jobs to run.
+    pub fn worker_count(&self) -> u32 {
+        if self.single_thread {
+            return 0;
+        }
+        match self.threads {
+            None => 1,
+            Some(0) => std::thread::available_parallelism()
+                .map(|count| count.get() as u32)
+                .unwrap_or(1),
+            Some(count) => count,
         }
     }
 

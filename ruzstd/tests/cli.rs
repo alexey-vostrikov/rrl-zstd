@@ -1067,6 +1067,45 @@ fn a_thread_count_is_noted_and_a_memory_limit_is_enforced() {
     );
 }
 
+/// The worker count is a speed knob, not a layout knob: `-T1`, `-T2`, `-T4`, `-T8` and a count
+/// above the core count all write the same frame, byte for byte, on a source with several jobs.
+///
+/// This is the property the pool depends on: jobs may finish in any order, but they are written in
+/// job order, so the concatenation is the same frame the sequential layout produced. Writing by
+/// completion would still pass a single-threaded test and fail this one.
+#[test]
+fn the_frame_does_not_depend_on_the_worker_count() {
+    let scratch = Scratch::new("workers-frame");
+    // 17 MiB at level 3: the job size is 8 MiB, so there are three jobs (8 + 8 + 1 MiB) and the
+    // last one is short - the smallest arrangement that exercises the ordered writer.
+    scratch.input("tmp", 17 * 1024 * 1024 + 12_345);
+    let mut frame: Option<Vec<u8>> = None;
+    for threads in ["1", "2", "4", "8", "64"] {
+        let flag = format!("-T{threads}");
+        let name = format!("t{threads}.zst");
+        let output = run(&scratch, &["-3", &flag, "-f", "-q", "-o", &name, "tmp"]);
+        assert_eq!(0, code(&output), "{}", stderr(&output));
+        let bytes = fs::read(scratch.file(&name)).expect("read frame");
+        match &frame {
+            None => frame = Some(bytes),
+            Some(expected) => assert_eq!(
+                *expected, bytes,
+                "-T{threads} must write the same frame as -T1 (cmp, not size)"
+            ),
+        }
+    }
+    // Repeated runs of the pool are deterministic as well, not just equal across counts.
+    for repeat in 0..2 {
+        let name = format!("repeat{repeat}.zst");
+        let output = run(&scratch, &["-3", "-T4", "-f", "-q", "-o", &name, "tmp"]);
+        assert_eq!(0, code(&output), "{}", stderr(&output));
+        assert_eq!(
+            frame.as_ref().unwrap(),
+            &fs::read(scratch.file(&name)).expect("read repeat frame")
+        );
+    }
+}
+
 /// The reference reads `ZSTD_CLEVEL` and lets the command line override it (lines 178-190).
 ///
 /// This build does not read the variable, and says so by failing rather than by compressing at a

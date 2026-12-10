@@ -2,12 +2,14 @@
 
 The reference built with `ZSTD_MULTITHREAD` writes a different frame from the one built without
 it, and it does so by default: `init_nbWorkers` starts at 1, so `zstd -3 file` is the MT layout
-while `zstd --single-thread -3 file` is the old one. ZSTD-4.52 reproduces the MT layout, byte for
-byte, by running the reference's jobs sequentially - the layout is a deterministic function of the
-input and the parameters, and the worker count only changes how long it takes.
+while `zstd --single-thread -3 file` is the old one. The layout is a deterministic function of the
+input and the parameters, and the worker count only changes how long it takes. ZSTD-4.52
+reproduced it by running the reference's jobs sequentially; ZSTD-4.53 runs them on real workers
+(see [Real workers](#real-workers)), and the library's `FrameCompressor::try_compress` without a
+caller-supplied pool still walks the same jobs in order.
 
 Measured on the reference itself: 8 MiB and 16 MiB at levels 3, 5 and 9 give the same frame for
-`-T1`, `-T2`, `-T4` and `-T8`. Our CLI gives the same frame for `-T1`, `-T2` and `-T4` on the
+`-T1`, `-T2`, `-T4` and `-T8`. Our CLI gives the same frame for `-T1`, `-T2`, `-T4` and `-T8` on the
 boundary table below. `-T0` means the reference's "auto", which is the MT layout - at 8 MiB, level
 3, our default, our `-T0` and the reference's `-T0` are all 2 502 095 bytes and byte-identical,
 while `--single-thread` is 2 516 572 and also matches. `--single-thread` is the only flag that
@@ -52,6 +54,91 @@ job size, so it first differs at 3 MiB there too.
 the contiguous case. The prefix between jobs is seeded with `Matcher::seed_history`, which loads it
 as ordinary window-bounded history rather than as a dictionary whose whole body is valid.
 
+## Real workers
+
+The CLI now runs the jobs on `std::thread`s, one pool per input. The pool lives in
+`ruzstd/src/cli/mt_pool.rs`, outside the `no_std` encoder: the core crate gained only job-shaped
+entry points (`mt_job_plan`, `mt_job_config`, `try_compress_mt_job`), and it owns no threads and
+no `unsafe`. The `std` feature was already required by the CLI; no new feature gate was needed.
+
+* **One worker is the default.** The reference's `init_nbWorkers = 1` compresses the MT layout
+  with one worker, so a run without `-T` uses one. `-T#` is that many; `-T0` is
+  `std::thread::available_parallelism`; `--single-thread` is the other layout and has no jobs.
+* **Written in job order, not completion order.** Jobs are independent - each has its own entropy
+  context, a prefix from the previous job's tail and an invalidated repeat history, and only the
+  first writes the header while only the last writes the last block and the checksum - so
+  workers may finish in any order. The coordinator writes job `0`, then `1`, ... as they become
+  available and holds later results until their turn. Writing by completion would produce a
+  different byte stream while still passing any single-threaded test; the gate for this is
+  `the_frame_does_not_depend_on_the_worker_count` in `tests/cli.rs`, which compares frames with
+  `cmp`, not sizes.
+* **Bounded memory.** A worker may start job `i` only while fewer than `2 * workers` jobs are
+  still unwritten (the queue is a small constant multiple of the pool, as the reference's job
+  queue is). At most that many compressed jobs exist at once, whatever the input length; the
+  source itself is the one buffer the sequential path already read. The input is never kept as a
+  list of finished frames.
+* **Failures are values.** A count above the core count (or above the number of jobs) is clamped,
+  not refused; a count above the reference's `ZSTDMT_NBWORKERS_MAX` (256 on 64-bit) is clamped the
+  same way. If the operating system refuses a thread, the run stops before writing a frame and the
+  CLI returns an error code with the system's message. A panic inside one job's encoder is caught
+  in the worker and reported as an error too, so it cannot unwind through a half-written frame.
+
+### Measured throughput
+
+256 MiB of `datagen`, level 3, three runs per cell, median, file cache warmed with `cat > /dev/null`
+before the first run of each size. Milliseconds:
+
+| size | `-T1` | `-T2` | `-T4` | `-T8` |
+|---:|---:|---:|---:|---:|
+| 16 MiB | 199 | 184 | 124 | 139 |
+| 64 MiB | 766 | 494 | 461 | 455 |
+| 256 MiB | 2 897 | 1 888 | 1 540 | 1 453 |
+
+Every cell is byte-identical to every other cell's frame (`cmp`). At 16 MiB the job size is 8 MiB,
+so there are only two jobs: `-T4`/`-T8` cannot add workers there and the numbers are noise around
+two-job time. At 256 MiB the median `-T4`/`-T1` ratio is 1.88x on this host.
+
+That is below the 2.5x target, and the host is the reason rather than the pool: the reference
+build-mt itself, measured in the same session on the same input, scales 1.30 s (`-T1`) to 0.63 s
+(`-T4`), 2.07x; four independent single-thread runs of this binary take 1.62 s for 256 MiB against
+0.87 s for 64 MiB, the same ~2.1x; and a pure four-thread ALU spin on this machine gives 2.5-2.8x
+throughput at best. The CPU is an 18-thread hybrid (4 P-cores, 8 E-cores, 2 LP E-cores) under the
+`powersave` governor, and four heavy compression threads lose enough clock to cap the wall-clock
+ratio. The pool reaches the same scaling as four separate processes and as the reference; the
+absolute times are this port's (about 2.3x the reference's) and not a property of the pool.
+
+Determinism is checked separately: ten `-T4` runs over the same 256 MiB input produce one md5
+(`70b834b3fafb80c2d96db2b3d6810be4` at the time of writing; the gate compares the bytes, not the recorded value).
+
+### Race checks
+
+There is no `unsafe` in the pool and the compiler enforces the sharing rules: the only mutable
+state shared by threads is `Shared` (two integers and a stop flag) behind a `Mutex`, results move
+through an `mpsc` channel, and the input, the job list and the encoder snapshot are immutable
+borrows. Beyond that type-level argument, these checks were run:
+
+* **ThreadSanitizer was not available.** The pinned image is the stable 1.99.1 toolchain and the
+  registry has no nightly image, so `-Z sanitizer=thread` could not be built. This is a gap, not a
+  clean result.
+* **Helgrind could not be used as a verdict.** It runs (debug binary, 512 KiB jobs, three
+  workers) but reports 39 contexts, every one inside `std::thread`'s lifecycle refcounts or
+  `std::sync::mpsc`'s futex queues - structures Helgrind does not model - and none in
+  `mt_pool`'s own state. Its exit status is therefore not evidence either way.
+* **Release with checks.** A release build with `-C debug-assertions=on` compressed six
+  configurations (`-B512K` level 1 on 17 MiB; default jobs levels 3, 5, 9 and 19 on 17 MiB;
+  level 3 `-B1M` on 9 MiB) with `-T1` and `-T8`; every pair was byte-identical and every
+  internal assertion held. That build also exposed a pre-existing overflow in the optimal
+  parser's repeat-code guard (`match_generator.rs`, `curr - self.base` on `-B1M` level 19),
+  which fires identically on the single-threaded `-T1` path, so it is not a pool defect; in the
+  pool it is caught by the worker and reported as an error rather than a panic through the frame.
+* **Repeated and concurrent runs.** Ten sequential `-T4` runs produced one md5. Three rounds of
+  eight concurrent `-T8` processes over 1, 9 and 17 MiB inputs (with `-B1M`) reproduced the
+  `-T1` frames exactly, and two more rounds did the same with two extra four/eight-thread CPU
+  burners running.
+* **Thread-creation failure is a value.** With a 12-pid cgroup limit, `-T64` on 16 MiB prints
+  `cannot create a compression thread: Resource temporarily unavailable (os error 11)` and exits
+  1; no frame panic.
+
 ## Measured parity
 
 `RRL_OUR=target-cli/release/zstd scripts/mt-boundary.sh 1 3 5 9 19` on the reference build-mt:
@@ -80,3 +167,5 @@ every corpus file is at most 65 KiB, below the first boundary.
   `OUR_FLAGS=--single-thread`, and once with the MT reference and no flags.
 * The single-threaded scenario in `tests/cli.rs` passes `--single-thread` explicitly, because the
   no-MT oracle is the wrong oracle for the default layout.
+* `the_frame_does_not_depend_on_the_worker_count` compresses 17 MiB at level 3 (three jobs) with
+  `-T1`, `-T2`, `-T4`, `-T8` and `-T64` and requires one frame, then repeats `-T4` twice.

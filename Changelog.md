@@ -13,10 +13,16 @@ This document records the changes made between versions, starting with version 0
 * CLI: implement the reference's multithreaded frame layout. The default and every `-T#` above
   zero slice the source into ZSTDMT jobs (job size and overlap from the window log and strategy,
   a per-job entropy state, the previous job's tail as prefix) and splice them into one frame;
-  `--single-thread` and `-T0` keep the old single-threaded layout. Parity with the MT reference is
-  byte-for-byte on levels 1/3/5/9/19 at 1-16 MiB, and `-T1`/`-T2`/`-T4` produce the same frame.
-  `corpus-parity` stays 90/90; `-T`, `--threads`, `--jobsize`/`-B`, `--auto-threads` and
-  `--rsyncable` keep the reference's messages and refusals
+  `--single-thread` keeps the old single-threaded layout, while `-T0` is the reference's auto and
+  therefore the MT one. Parity with the MT reference is byte-for-byte on levels 1/3/5/9/19 at
+  1-16 MiB, and `-T1`/`-T2`/`-T4` produce the same frame. `corpus-parity` stays 90/90; `-T`,
+  `--threads`, `--jobsize`/`-B`, `--auto-threads` and `--rsyncable` keep the reference's messages
+  and refusals
+* CLI: the MT jobs now run on real workers. The default is one worker (the reference's
+  `init_nbWorkers = 1`), `-T#` is that many, `-T0` is the machine's parallelism; results are
+  written in job order, never completion order, so `-T1`/`-T2`/`-T4`/`-T8` stay byte-identical.
+  A fixed-size window of jobs in flight bounds memory by the worker count, independently of the
+  input; a thread that cannot be created is an error with a return code, not a panic
 * Reject oversized compressed block bodies before growing the decoder buffer
 
 * Apply the per-block decoded size limit to a block's literals, including blocks with no sequences

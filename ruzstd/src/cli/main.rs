@@ -19,16 +19,19 @@
 //!   implement; level 15 is the deepest that runs.
 //! * **`--no-check` is refused.** The XXH64 checksum is compiled into the frame (`hash` feature),
 //!   so dropping it would produce different bytes.
-//! * **The threading flags select a frame layout, not a thread pool.** The default and every `-T#`
+//! * **The threading flags are real workers over a fixed layout.** The default and every `-T#`
 //!   (including `-T0`, which asks the reference for auto) write the reference's multithreaded job
-//!   layout, sequentially; `--single-thread` writes the single-threaded layout. `-B`/`--jobsize`
-//!   sets the MT job size, and `--rsyncable` with an explicitly single-threaded run is refused
-//!   with the reference's sentence. See `docs/mt-layout.md`.
+//!   layout; `-T#` is how many jobs may run at once (unset is one, `-T0` is the machine's
+//!   parallelism), and `--single-thread` writes the single-threaded layout. The frame does not
+//!   depend on the worker count: jobs are written in job order, never in completion order.
+//!   `-B`/`--jobsize` sets the MT job size, and `--rsyncable` with an explicitly single-threaded
+//!   run is refused with the reference's sentence. See `docs/mt-layout.md`.
 
 mod args;
 mod bench;
 mod format;
 mod list;
+mod mt_pool;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::CString;
@@ -2305,10 +2308,39 @@ fn compress(
         reader,
         Rc::clone(&read_count),
     )) as Box<dyn Read>)));
-    compressor.set_source(SourceHandle::new(Rc::clone(&source_cell)));
     let mut target = Counting::new(target, Rc::clone(&written_count));
-    compressor.set_drain(&mut target);
-    compressor.compress();
+    if options.single_thread {
+        compressor.set_source(SourceHandle::new(Rc::clone(&source_cell)));
+        compressor.set_drain(&mut target);
+        compressor.compress();
+    } else {
+        // The MT layout is a function of the source and the parameters, so the workers only need
+        // the source and the job plan. The source is read whole first, exactly as the sequential
+        // MT path did; it is one buffer, not one compressed frame per job. `-T1` and the default
+        // run the same jobs inline, so the frame does not depend on the worker count.
+        let mut source = SourceHandle::new(Rc::clone(&source_cell));
+        let mut input = Vec::new();
+        source
+            .read_to_end(&mut input)
+            .map_err(|error| format!("cannot read the input: {error}"))?;
+        drop(source);
+        let checksum = if compressor.content_checksum_enabled() {
+            Some(ruzstd::encoding::content_checksum(&input))
+        } else {
+            None
+        };
+        let (job_size, overlap) = compressor.mt_job_plan();
+        let config = compressor.mt_job_config();
+        mt_pool::compress_mt(
+            &config,
+            &input,
+            job_size,
+            overlap,
+            options.worker_count() as usize,
+            checksum,
+            &mut target,
+        )?;
+    }
     target
         .flush()
         .map_err(|error| format!("cannot flush: {error}"))?;

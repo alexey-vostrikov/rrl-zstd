@@ -8,8 +8,10 @@ input and the parameters, and the worker count only changes how long it takes.
 
 Measured on the reference itself: 8 MiB and 16 MiB at levels 3, 5 and 9 give the same frame for
 `-T1`, `-T2`, `-T4` and `-T8`. Our CLI gives the same frame for `-T1`, `-T2` and `-T4` on the
-boundary table below. `-T0` and `--single-thread` are the single-threaded layout, and differ where
-the reference's do.
+boundary table below. `-T0` means the reference's "auto", which is the MT layout - at 8 MiB, level
+3, our default, our `-T0` and the reference's `-T0` are all 2 502 095 bytes and byte-identical,
+while `--single-thread` is 2 516 572 and also matches. `--single-thread` is the only flag that
+selects the single-threaded layout.
 
 ## What the reference does
 

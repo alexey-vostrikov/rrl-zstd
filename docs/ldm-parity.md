@@ -623,3 +623,95 @@ bounds (`dictLimit` versus `lowLimit`) and the hash-chain/row fill are not repro
 frames decode correctly and are within 725 bytes of the reference's at worst (level 3,
 1 000 000: 303 543 against 304 268; on 500 000 the same level is 226 bytes apart, 152 320
 against 152 546); they are not byte-identical.
+
+## ZSTD-4.55: a patch dictionary larger than its source
+
+The reported frame was 339 786 bytes at level 1 against the reference's 191, on a 2 MiB
+`datagen` dictionary and a 1 MiB `datagen -s9` source. Both frames decoded to the source, so the
+difference was matches not found, not a corrupt frame. Six separate causes sat under it, each one
+measured:
+
+1. **`set_long_distance_matching` clamped the window to the source alone.** The reference's
+   `ZSTD_adjustCParams_internal` measures `srcLog` against `srcSize + dictSize`; with a 1 MiB
+   source and a 2 MiB prefix the requested 21-bit window stays 21, while measuring the source
+   alone shrank it to 20 and dropped half the prefix. `CompressionParameters::
+   with_window_log_and_dict` now does the sum.
+2. **A prefix was cut to the window in `begin_job`.** The reference keeps a prefix whole in
+   external memory and `ZSTD_getLowestPrefixIndex` answers `window.dictLimit` while
+   `loadedDictEnd` is set, so a dictionary larger than the window is reachable in full. The
+   default 1 MiB/2 MiB cell emits a 130 948-byte match at offset 2 091 610 - the whole dictionary
+   is in the window. A 1 MiB patch with a 256 KiB source and a 19-bit window emits offset
+   1 043 034, larger than the declared window, and decodes only because the dictionary supplies
+   it. This port truncated the dictionary, so that match was never found.
+3. **The ordinary tables indexed the whole dictionary.** `ZSTD_loadDictionaryContent` indexes
+   only `1 << MIN(MAX(hashLog + 3, chainLog + 1), 31)` bytes of it; the LDM indexes all. With an
+   8 MiB dictionary and a 256 KiB source at level 5 the reference's row table sees the last
+   4 MiB, while indexing all eight found a long match it never takes: 424 bytes against 154 900.
+4. **The dictionary span was set after the structural fills.** `ZSTD_insertBt1` asks
+   `ZSTD_getLowestMatchIndex`, which answers the dictionary's first byte only while
+   `loadedDictEnd` is set. Setting it after the fill built a tree whose links stopped at the
+   window: with a 4 MiB patch and a 300-byte source at level 19 the reference matched the
+   dictionary's first bytes and this port found nothing. The span is now announced before the
+   fill.
+5. **The backward catch-up floor for a dictionary candidate was the window, not the dictionary.**
+   The reference's extDict loop takes `dictStart = getLowestMatchIndex`; using the window's low
+   limit kept a literal in front of every dictionary match that could absorb one. Eight MiB
+   patch, 256 KiB source, level 5: 10 bytes.
+6. **The dictionary fill could start at absolute zero.** When the dictionary was smaller than the
+   table cap, `end - cap` saturated to zero and the fill hashed the frame's two reserved bytes,
+   shifting every dictionary position by two. Small commensurate dictionaries then went from
+   byte-identical to one byte off.
+
+The first two together close the reported case:
+
+    2 MiB dictionary, 1 MiB source, --patch-from
+                     ours    reference
+    L1, default        191         191    byte-identical
+    L1, --single-thread 191        191    byte-identical
+    L9, default        123         123    byte-identical
+    L9, --single-thread 123        123    byte-identical
+
+## ZSTD-4.55: the multithreaded job's LDM is not per block
+
+While measuring the 64-cell matrix, the MT frames still differed at level 5 on an 8 MiB patch and
+a 2 MiB source (39 043 against 286). The reference's serial LDM thread calls
+`ZSTD_ldm_generateSequences` over the **whole job**, in 1 MiB chunks
+(`ZSTDMT_serialState_genSequences`), and hands that store to `ZSTD_ldm_blockCompress` for every
+block; `maybeSplitSequence` cuts a sequence at a block end and leaves the tail for the next block.
+Generating per block cannot see a match that starts 212 027 bytes into the job and reaches back
+211 903. `RawSeqStore` and `generate_job` implement the store and the 1 MiB chunking, and the
+first job of the MT layout precomputes it.
+
+A job of at most 512 KiB keeps the per-block path on purpose: `ZSTD_compressStream2` clears
+`nbWorkers` when the pledged size is at most `ZSTDMT_JOBSIZE_MIN` (512 KiB), so the reference never
+reaches the serial thread for one - measured at 512 KiB (28 per-block LDM calls) against 1 MiB
+(one job, two 1 MiB chunks). With that, the two 8 MiB/2 MiB cells became byte-identical
+(L5 286, L1 292).
+
+## ZSTD-4.55: where the 64-cell matrix stands
+
+Dictionary {1, 2, 4, 8} MiB x input {0.25, 0.5, 1, 2} MiB x level {1, 5, 9, 19}, `datagen`
+dictionaries and `datagen -s9` sources, `--patch-from`, default layout:
+
+| | equal |
+|---|---|
+| default (MT) | 62 / 64 |
+| `--single-thread` | 45 / 64 |
+| commensurate 4.22 matrix (dict = input, 20 KB..1 MB, levels 1/5/9/19), both layouts | 24 / 24 |
+
+The two default-layout cells that still differ are both `strategy=fast`, level 1, with a
+dictionary: dict 1 MiB/input 2 MiB (342 550 bytes both, different bytes) and dict 8 MiB/input
+1 MiB (339 587 against 339 597). The first divergence is an ordinary prefix match, not an LDM one:
+at 141 982 the reference takes offset 17 856 and this port 10 986. In the MT layout the reference
+converts `--patch-from` history into an attached CDict (`ZSTDMT_initCStream_internal`:
+"a loadPrefix becomes an internal CDict") and runs
+`ZSTD_compressBlock_fast_dictMatchState_generic`: a **separate**, tag-packed dictionary table,
+consulted only when the prefix table has no candidate, over a prefix table that starts empty. This
+port keeps one table that the dictionary prefills. Matching it needs that second loop, not a
+window-bound change; it is the same family as the known `-D` note above ("dictionary frames are
+not claimed byte-identical") and is left here with the measurement rather than guessed at.
+
+The `--single-thread` column is the per-block row/hash-chain boundary corner: every difference is
+one or two bytes, at a block boundary, with the same offset and the whole match. It is not
+introduced by the MT work - the reference's own MT and single-thread frames differ on those
+inputs - and the 4.22 commensurate matrix is equal in both layouts.

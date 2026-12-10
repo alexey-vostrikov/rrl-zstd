@@ -10,6 +10,19 @@ This document records the changes made between versions, starting with version 0
 * CLI: `--patch-from` frames are byte-identical to the reference's across levels 1, 5, 9, 13 and
   19 at 20 KB to 1 MiB. The prefix is now indexed for long-distance matching and is treated as
   the first source block's extDict, which starts the lazy and optimal searches one byte in
+* CLI: `--patch-from` with a dictionary larger than its window: the prefix is no longer cut to the
+  window, the window/table clamp is measured against `srcSize + dictSize`, the ordinary tables
+  index only the dictionary suffix the reference indexes while the LDM indexes all of it, and the
+  dictionary span is visible to the structural fills. 2 MiB dictionary/1 MiB source: L1 339 786 ->
+  191 bytes and L9 179 -> 123, byte-identical to the reference in both layouts. The 64-cell matrix
+  (dict 1/2/4/8 MiB x input 0.25/0.5/1/2 MiB x level 1/5/9/19) is 62/64 by default; the two
+  remaining cells are the MT attached-CDict `fast` loop, recorded in `docs/ldm-parity.md`. The
+  commensurate 4.22 matrix stays 24/24 in both layouts
+* CLI: the multithreaded layout runs the job's long-distance matcher over the whole job, as the
+  reference's serial LDM thread does, in 1 MiB chunks, and splits a sequence at a block boundary
+  with `maybeSplitSequence`. An 8 MiB patch with a 2 MiB source at level 5 goes from 39 043 to 286
+  bytes, byte-identical; level 1 from 215 178 to 292. Jobs of at most 512 KiB keep the per-block
+  path because the reference clears `nbWorkers` below `ZSTDMT_JOBSIZE_MIN`
 * CLI: implement the reference's multithreaded frame layout. The default and every `-T#` above
   zero slice the source into ZSTDMT jobs (job size and overlap from the window log and strategy,
   a per-job entropy state, the previous job's tail as prefix) and splice them into one frame;

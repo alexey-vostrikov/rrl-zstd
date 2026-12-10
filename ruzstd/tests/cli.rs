@@ -1946,6 +1946,55 @@ fn a_device_destination_is_written_not_refused() {
     }
 }
 
+/// A read end of `fifo` that cannot be parked by a child which refuses before the open.
+///
+/// `O_NONBLOCK` is the mechanism. A blocking `open` of a FIFO waits for a writer, so a reader
+/// thread that did that stayed in the system call when the child rejected its arguments before
+/// opening the destination. With `O_NONBLOCK` the open returns at once; no writer has ever opened
+/// the FIFO, so a read reaches end-of-file at once with zero bytes rather than parking.
+///
+/// The flag stays on for the drain. `run` has already reaped the child, so the frame is already in
+/// the pipe's buffer, and the only input here is 4 KiB - far below the buffer's capacity, so the
+/// child cannot have been waiting for this reader. A non-blocking read after the child exits needs
+/// no retry loop and, crucially, no clock.
+#[cfg(unix)]
+fn fifo_reader(fifo: &Path) -> fs::File {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(fifo)
+        .unwrap_or_else(|error| {
+            panic!(
+                "the FIFO {} must open for reading: {}",
+                fifo.display(),
+                error
+            )
+        })
+}
+
+/// Runs the child with `fifo` as its destination and returns the child's output and every byte the
+/// read end received. The reader exists before the child, so the child's `open` for writing never
+/// waits for this process; the drain happens after `run` has reaped the child, so EOF is the
+/// child's doing rather than a test-side timeout.
+#[cfg(unix)]
+fn run_into_fifo(scratch: &Scratch, fifo: &Path, args: &[&str]) -> (Output, Vec<u8>) {
+    use std::io::Read;
+
+    let mut reader = fifo_reader(fifo);
+    let output = run(scratch, args);
+    let mut written = Vec::new();
+    reader.read_to_end(&mut written).unwrap_or_else(|error| {
+        panic!(
+            "the FIFO {} must be readable after the child exits: {}",
+            fifo.display(),
+            error
+        )
+    });
+    (output, written)
+}
+
 /// `zstd -q -9 f -o out.fifo` (ZSTD-4.43): a FIFO that already exists is "special" to
 /// `FIO_openDstFile` - opened as it is, never unlinked and never turned into a regular file - so
 /// the run writes the very frame the regular-file path writes.
@@ -1961,32 +2010,23 @@ fn an_existing_fifo_is_written_not_refused() {
         .expect("mkfifo must run");
     assert!(status.success(), "mkfifo must create the FIFO");
 
-    // A reader in its own thread, opened before the child: the child's open for writing waits for
-    // a reader, and this read waits for the child to close. Bounded below rather than joined
-    // blindly, so a refusal before the open fails the test instead of hanging it.
-    let reader = {
-        let fifo = fifo.clone();
-        std::thread::spawn(move || fs::read(fifo))
-    };
-
-    let output = run(
+    // The read end is open before the child (non-blocking), so the child's open for writing has a
+    // receiver immediately. There is no timer and no reader thread: a refusal before the open is
+    // an immediate zero-byte EOF, and the exit status below says why.
+    let (output, written) = run_into_fifo(
         &scratch,
+        &fifo,
         &[RUNNABLE_LEVEL, "-q", "fifo-input", "-o", "out.fifo"],
     );
-    assert_eq!(0, code(&output), "{}", stderr(&output));
+    assert_eq!(
+        0,
+        code(&output),
+        "the CLI refused the FIFO destination after the reader received {} byte(s); stdout: {:?}; stderr: {:?}",
+        written.len(),
+        String::from_utf8_lossy(&output.stdout),
+        stderr(&output)
+    );
     assert!(stderr(&output).is_empty(), "{}", stderr(&output));
-
-    let mut result = None;
-    for _ in 0..100 {
-        if reader.is_finished() {
-            result = Some(reader.join().expect("the reader thread must not panic"));
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    let written = result
-        .expect("the FIFO must reach end-of-file once the child closes it")
-        .expect("the FIFO must be readable");
 
     // The same bytes through the ordinary path: a frame depends on the input and the level, not
     // on the kind of receiver, so the two must be identical - not merely decodable.
@@ -2007,6 +2047,62 @@ fn an_existing_fifo_is_written_not_refused() {
         fs::read(scratch.path.join("fifo-input")).expect("the input"),
         decoded.stdout,
         "the frame written to the FIFO must decode to the input"
+    );
+}
+
+/// The negative control for `an_existing_fifo_is_written_not_refused`: the same FIFO and the same
+/// helper, with an argument the parser rejects before it opens the destination.
+///
+/// A blocking reader would wait in `open` for a writer that never comes, and the failure would be
+/// a timeout with a message about end-of-file. Here the read is an immediate zero-byte EOF, the
+/// parser's own stderr says what is wrong, and the elapsed time is asserted rather than assumed.
+#[cfg(unix)]
+#[test]
+fn a_refused_fifo_run_is_reported_immediately() {
+    let scratch = Scratch::new("fifo-refusal");
+    scratch.input("fifo-input", 4096);
+    let fifo = scratch.path.join("out.fifo");
+    let status = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo must run");
+    assert!(status.success(), "mkfifo must create the FIFO");
+
+    let started = std::time::Instant::now();
+    let (output, written) = run_into_fifo(
+        &scratch,
+        &fifo,
+        &[
+            RUNNABLE_LEVEL,
+            "-q",
+            "--not-a-zstd-option",
+            "fifo-input",
+            "-o",
+            "out.fifo",
+        ],
+    );
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        1,
+        code(&output),
+        "the deliberately wrong argument must be refused; stderr: {:?}",
+        stderr(&output)
+    );
+    assert_eq!(
+        "Incorrect parameter: --not-a-zstd-option \n",
+        stderr(&output),
+        "the failure must name the bad argument, not a FIFO timeout"
+    );
+    assert!(
+        written.is_empty(),
+        "a refused run must not reach the FIFO, but {} byte(s) did",
+        written.len()
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "the refusal took {:?}: the reader waited for a writer that never opened the FIFO",
+        elapsed
     );
 }
 

@@ -15,11 +15,17 @@
 set -eu
 
 OUR="${ZSTD_BIN:-$PWD/target-zstd/release/zstd}"
-REF="${ZSTD_REF:-$HOME/.cache/rrl-zstd-ref/build-bullseye/programs/zstd}"
 SIZES="${SIZES:-4194304 8388608}"
 # Flags for our binary; empty means its default (the multithreaded layout). `--single-thread`
 # compares the old layout, which is the one the no-MT reference writes.
 OUR_FLAGS="${OUR_FLAGS:-}"
+# The matching reference is the MT build for the default layout and the no-MT build for
+# `--single-thread`; `ZSTD_REF` wins when it is set.
+case " $OUR_FLAGS " in
+    *" --single-thread "*) default_ref="$HOME/.cache/rrl-zstd-ref/build-bullseye/programs/zstd" ;;
+    *) default_ref="$HOME/.cache/rrl-zstd-ref/build-mt/zstd" ;;
+esac
+REF="${ZSTD_REF:-$default_ref}"
 SEEDS="${SEEDS:-1 7 4242}"
 LEVELS="${LEVELS:-1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19}"
 # A `--long` window in log2. Empty means the level's own window, which is the SIZES above's job;

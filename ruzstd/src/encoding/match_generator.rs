@@ -1387,7 +1387,6 @@ fn read64(buf: &[u8], at: usize) -> u64 {
 /// Length of the common prefix of `buf[a..end]` and `buf[b..end]`, eight bytes at a
 /// time. `end` is the end of the current block: a match may not run into bytes that do
 /// not exist yet.
-#[inline(always)]
 fn count_forward(buf: &[u8], base: usize, a: usize, b: usize, end: usize) -> usize {
     let (a, b, end) = (a - base, b - base, end - base);
     // `saturating_sub`, not `-`: a tree descent can reach a position whose guaranteed common length
@@ -1399,23 +1398,39 @@ fn count_forward(buf: &[u8], base: usize, a: usize, b: usize, end: usize) -> usi
     if limit == 0 {
         return 0;
     }
-    // The first word inline: most matches found by the fast strategies stop inside it, and the
-    // generic path below builds two slices (with their bounds checks), takes two lengths and
-    // enters an iterator for what is one compare, one xor and a `tzcnt` here. Same split the tree
-    // descent already uses in `common_prefix_len_from`.
+    // Both ranges are sliced once and handed to the word-at-a-time counter, whose `chunks_exact`
+    // loop the compiler turns into bare 8-byte loads with no check per iteration. Slicing at
+    // `a + matched` inside the loop instead, as this did, put a bounds check and a length check on
+    // every eight bytes compared - in the hottest loop there is: level 13 on `log.txt` compares 903
+    // million bytes here, and the tree is 86 % of that level's running time.
+    MatchGenerator::common_prefix_len(&buf[a..a + limit], &buf[b..b + limit])
+}
+
+/// [`count_forward`] for the fast loop, where the first word is normally all there is.
+///
+/// The fast strategies emit short matches: most stop inside the first eight bytes, and the
+/// generic path builds two slices, takes both lengths and enters a `chunks_exact` iterator to
+/// discover that. This compares the first word directly - two loads, one xor, one `tzcnt` - and
+/// only then pays for the word loop. Kept separate from [`count_forward`] so the greedy, lazy and
+/// tree strategies keep exactly the code they were measured with.
+#[inline(always)]
+fn count_forward_fast(buf: &[u8], base: usize, a: usize, b: usize, end: usize) -> usize {
+    let (a, b, end) = (a - base, b - base, end - base);
+    let limit = end.saturating_sub(a.max(b));
+    if limit == 0 {
+        return 0;
+    }
     if limit >= 8 {
         let x = read64(buf, a);
         let y = read64(buf, b);
         if x != y {
             return ((x ^ y).trailing_zeros() as usize) >> 3;
         }
-        return 8 + MatchGenerator::common_prefix_len(&buf[a + 8..a + limit], &buf[b + 8..b + limit]);
+        return 8 + MatchGenerator::common_prefix_len(
+            &buf[a + 8..a + limit],
+            &buf[b + 8..b + limit],
+        );
     }
-    // Both ranges are sliced once and handed to the word-at-a-time counter, whose `chunks_exact`
-    // loop the compiler turns into bare 8-byte loads with no check per iteration. Slicing at
-    // `a + matched` inside the loop instead, as this did, put a bounds check and a length check on
-    // every eight bytes compared - in the hottest loop there is: level 13 on `log.txt` compares 903
-    // million bytes here, and the tree is 86 % of that level's running time.
     MatchGenerator::common_prefix_len(&buf[a..a + limit], &buf[b..b + limit])
 }
 
@@ -6894,7 +6909,7 @@ impl MatchGenerator {
                                 m0 -= 1;
                                 len += 1;
                             }
-                            len += count_forward(&buf, 0, m0 + len, at + len, iend);
+                            len += count_forward_fast(&buf, 0, m0 + len, at + len, iend);
                             // Safe to write: `ip1` is before the `ip2` the search resumes from.
                             // The extDict variant has no such write; it writes `hash1` once after
                             // the match, guarded by `ip1 < ip0`.
@@ -6940,7 +6955,7 @@ impl MatchGenerator {
                                 m0 -= 1;
                                 len += 1;
                             }
-                            len += count_forward(&buf, 0, m0 + len, at + len, iend);
+                            len += count_forward_fast(&buf, 0, m0 + len, at + len, iend);
                             rep2 = rep1;
                             rep1 = at - m0;
                             if ed_prefix.is_none() {
@@ -6989,7 +7004,7 @@ impl MatchGenerator {
                                 m0 -= 1;
                                 len += 1;
                             }
-                            len += count_forward(&buf, 0, m0 + len, at + len, iend);
+                            len += count_forward_fast(&buf, 0, m0 + len, at + len, iend);
                             rep2 = rep1;
                             rep1 = at - m0;
                             // Written only when the search resumes close enough behind, so the
@@ -7084,7 +7099,7 @@ impl MatchGenerator {
                             if outside || ip0 + 4 > iend || read32(&buf, src) != read32(&buf, ip0) {
                                 break;
                             }
-                            let len = 4 + count_forward(&buf, 0, src + 4, ip0 + 4, iend);
+                            let len = 4 + count_forward_fast(&buf, 0, src + 4, ip0 + 4, iend);
                             std::mem::swap(&mut rep1, &mut rep2);
                             let h = fh.at(&buf, ip0);
                             table[h] = (dropped + ip0 + 1) as u32;

@@ -2227,6 +2227,7 @@ mod section_direct {
             last_huff_table: None,
             fse_tables: FseTables::new(),
             rep_offsets: crate::encoding::offset_history::INITIAL_REP_OFFSETS,
+            rep_start: crate::encoding::offset_history::INITIAL_REP_OFFSETS,
             literals: Vec::new(),
             sequences: Vec::new(),
             codes: Vec::new(),

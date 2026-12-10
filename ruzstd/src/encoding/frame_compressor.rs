@@ -52,6 +52,14 @@ pub struct FrameCompressor<R: Read, W: Write, M: Matcher> {
     /// `singleSegment = contentSizeFlag && (windowSize >= pledgedSrcSize)`, so a frame told not to
     /// state its size cannot claim to be a single segment either.
     content_size: bool,
+    /// Whether to lay the frame out as ZSTDMT jobs instead of one contiguous run.
+    mt_layout: bool,
+    /// `-B`/`--jobsize`, when the caller named one. Zero means the target size is derived from
+    /// the parameters' window log, as `ZSTDMT_computeTargetJobLog` does.
+    mt_job_size: Option<u64>,
+    /// Whether `--long` was enabled for this frame. ZSTDMT derives its job size and overlap from
+    /// the cycle log rather than the window when long-distance matching is on.
+    ldm_enabled: bool,
     /// What the frame being written has accumulated so far.
     ///
     /// Pulled out of `try_compress` so a frame can be stopped at a block boundary and resumed: the
@@ -106,6 +114,9 @@ pub(crate) struct FrameRun {
     /// whole frame. `ZSTD_optimalBlockSize` only splits once the frame has saved at least three
     /// bytes, which is why the first block of every frame stays whole.
     savings: i64,
+    /// Whether the job currently being encoded is the frame's last. ZSTDMT marks only the last
+    /// job's final block; a full job in the middle ends with a non-last block.
+    job_is_last: bool,
     /// Bytes the caller has supplied that no block has consumed yet, and whether this frame is
     /// being driven from slices instead of from a `Read`.
     ///
@@ -139,6 +150,7 @@ impl Default for FrameRun {
         Self {
             phase: FramePhase::Start,
             remaining: None,
+            job_is_last: false,
             carried: alloc::vec::Vec::new(),
             carried_last: false,
             stream_in: alloc::vec::Vec::new(),
@@ -246,6 +258,11 @@ pub(crate) struct CompressState<M: Matcher> {
     /// Repeat-offset history. Lives for the whole frame and is reset at its start:
     /// the decoder resets it at the frame boundary too.
     pub(crate) rep_offsets: [u32; 3],
+    /// What a new job starts its repeat history with. The frame's first job uses the format's
+    /// initial `[1, 4, 8]`; a later ZSTDMT job has no valid history (the reference calls
+    /// `ZSTD_invalidateRepCodes`), so it starts with zeros and emits full offsets until a match
+    /// establishes the first repeat.
+    pub(crate) rep_start: [u32; 3],
     /// Literals of the block being written, gathered so the literals section can see
     /// them as one run. Held across blocks: one allocation per frame instead of one per
     /// 128 KiB.
@@ -335,6 +352,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
                 last_huff_table: None,
                 fse_tables: FseTables::new(),
                 rep_offsets: super::offset_history::INITIAL_REP_OFFSETS,
+                rep_start: super::offset_history::INITIAL_REP_OFFSETS,
                 literals: alloc::vec::Vec::new(),
                 sequences: alloc::vec::Vec::new(),
                 codes: alloc::vec::Vec::new(),
@@ -353,6 +371,9 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             hasher: XxHash64::with_seed(0),
             content_checksum: cfg!(feature = "hash"),
             content_size: true,
+            mt_layout: false,
+            mt_job_size: None,
+            ldm_enabled: false,
             frame: FrameRun::default(),
         }
     }
@@ -643,10 +664,12 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         ldm.hash_rate_log = self.state.ldm_hash_rate_log;
         ldm.adjust(self.state.parameters.strategy.reference_id());
         self.state.matcher.set_ldm(Some(ldm));
+        self.ldm_enabled = true;
     }
 
     /// Turn the long-distance matcher off again, which is the reference's default.
     pub fn clear_long_distance_matching(&mut self) {
+        self.ldm_enabled = false;
         self.state.matcher.set_ldm(None);
     }
 
@@ -743,6 +766,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 last_huff_table: None,
                 fse_tables: FseTables::new(),
                 rep_offsets: super::offset_history::INITIAL_REP_OFFSETS,
+                rep_start: super::offset_history::INITIAL_REP_OFFSETS,
                 literals: alloc::vec::Vec::new(),
                 sequences: alloc::vec::Vec::new(),
                 codes: alloc::vec::Vec::new(),
@@ -762,6 +786,9 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             hasher: XxHash64::with_seed(0),
             content_checksum: cfg!(feature = "hash"),
             content_size: true,
+            mt_layout: false,
+            mt_job_size: None,
+            ldm_enabled: false,
             frame: FrameRun::default(),
         }
     }
@@ -778,6 +805,135 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
     /// As the compressor compresses data, the drain serves as a place for the output to be writte.
     pub fn set_drain(&mut self, compressed_data: W) -> Option<W> {
         self.compressed_data.replace(compressed_data)
+    }
+
+    /// Lay the frame out the way `ZSTDMT` does: slice the source into jobs, compress each with its
+    /// own entropy state and with the previous job's tail as a prefix, and splice the blocks into
+    /// one frame.
+    ///
+    /// Off by default, so a caller that says nothing keeps the single-frame layout this crate has
+    /// always written. The CLI turns it on for the reference's default and for every `-T#` above
+    /// zero, and leaves it off for `--single-thread`.
+    pub fn set_mt_layout(&mut self, enabled: bool) {
+        self.mt_layout = enabled;
+    }
+
+    /// `-B`/`--jobsize`: the target number of source bytes per job, before the reference's
+    /// `[512 KiB, 1 GiB]` clamp. Zero means "derive it" and is the same as not calling this.
+    pub fn set_job_size(&mut self, size: u64) {
+        self.mt_job_size = if size == 0 { None } else { Some(size) };
+    }
+
+    /// `ZSTDMT_computeTargetJobLog` + `ZSTDMT_computeOverlapSize` for this frame's parameters.
+    fn mt_plan(&self) -> (usize, usize) {
+        let params = &self.state.parameters;
+        let window_log = params.window_log;
+        let job_log = if self.ldm_enabled {
+            let chain_log = params.chain_log.unwrap_or(0);
+            let cycle_log = match params.strategy {
+                crate::encoding::parameters::Strategy::BtLazy2
+                | crate::encoding::parameters::Strategy::BtOpt
+                | crate::encoding::parameters::Strategy::BtUltra
+                | crate::encoding::parameters::Strategy::BtUltra2 => chain_log.saturating_sub(1),
+                _ => chain_log,
+            };
+            core::cmp::max(21, cycle_log + 3)
+        } else {
+            core::cmp::max(20, window_log + 2)
+        }
+        .min(30);
+        let mut job_size = self
+            .mt_job_size
+            .map_or(1usize << job_log, |size| size as usize)
+            .clamp(512 * 1024, 1024 * 1024 * 1024);
+        let overlap_log_default = match params.strategy {
+            crate::encoding::parameters::Strategy::BtUltra2 => 9,
+            crate::encoding::parameters::Strategy::BtOpt
+            | crate::encoding::parameters::Strategy::BtUltra => 8,
+            crate::encoding::parameters::Strategy::BtLazy2
+            | crate::encoding::parameters::Strategy::Lazy { .. } => 7,
+            _ => 6,
+        };
+        let overlap_r_log = 9 - overlap_log_default;
+        let overlap_log = if self.ldm_enabled {
+            core::cmp::min(window_log, job_log.saturating_sub(2)).saturating_sub(overlap_r_log)
+        } else if overlap_r_log >= 8 {
+            0
+        } else {
+            window_log.saturating_sub(overlap_r_log)
+        };
+        let overlap = if overlap_log == 0 {
+            0
+        } else {
+            1usize << overlap_log.min(30)
+        };
+        // `targetSectionSize < targetPrefixSize` is raised in the reference, not refused.
+        if job_size < overlap {
+            job_size = overlap;
+        }
+        (job_size, overlap)
+    }
+
+    /// The multithreaded frame, written sequentially.
+    ///
+    /// The reference creates a job every `targetSectionSize` source bytes, hands each a prefix of
+    /// the previous job's tail, compresses it with a fresh context, and concatenates the job
+    /// outputs: only the first job's frame header survives, and only the last job writes the last
+    /// block. None of that needs threads - the job boundaries are a function of the input and the
+    /// parameters - so this walks the jobs in order with the same state machine.
+    fn try_compress_mt(&mut self) -> Result<(), crate::encoding::EncodingError> {
+        let mut input = alloc::vec::Vec::new();
+        self.uncompressed_data
+            .as_mut()
+            .expect("a source must be set before compressing")
+            .read_to_end(&mut input)
+            .map_err(crate::encoding::EncodingError::Destination)?;
+        let total = input.len();
+        let (job_size, overlap) = self.mt_plan();
+        let mut offset = 0usize;
+        let mut first = true;
+        loop {
+            let left = total - offset;
+            let len = left.min(job_size);
+            let last_job = offset + len == total;
+            let prefix = if first || overlap == 0 {
+                None
+            } else {
+                Some(&input[offset - overlap..offset])
+            };
+            self.state.rep_start = if first {
+                super::offset_history::INITIAL_REP_OFFSETS
+            } else {
+                [0, 0, 0]
+            };
+            self.begin_job(first, prefix, first)?;
+            self.frame.stream_mode = true;
+            self.frame.job_is_last = last_job;
+            self.frame.remaining = Some(len as u64);
+            if len != 0 {
+                self.frame.stream_in.clear();
+                self.frame
+                    .stream_in
+                    .extend_from_slice(&input[offset..offset + len]);
+                while let Some((block, last_block)) = self.read_block(true)? {
+                    if self.encode_block(block, last_block)? {
+                        break;
+                    }
+                }
+            } else if last_job {
+                // The reference's `ZSTD_writeLastEmptyBlock`: a frame whose source ended exactly
+                // on a job boundary still needs a last block. The CLI never reaches this (it ends
+                // the job that consumes the final byte), but a caller asking for a job size that
+                // divides its input can, and the format requires the flag.
+                self.encode_block(alloc::vec::Vec::new(), true)?;
+            }
+            if last_job {
+                break;
+            }
+            offset += len;
+            first = false;
+        }
+        self.finish_frame()
     }
 
     /// Compress the uncompressed data from the provided source as one Zstd frame and write it to the provided drain
@@ -806,6 +962,9 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
     /// methods so the next task can stop between them; here they are called straight through, so
     /// the bytes are those of the function this replaced.
     pub fn try_compress(&mut self) -> Result<(), crate::encoding::EncodingError> {
+        if self.mt_layout {
+            return self.try_compress_mt();
+        }
         self.begin_frame()?;
         // `None` cannot happen on this path - the blocking call always ends its input - so the loop
         // simply stops, which keeps a future change from silently writing a short frame.
@@ -824,12 +983,28 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
     /// writes the header and the first block together: a separate `write_all` would put the same
     /// bytes on the wire in two calls.
     pub(crate) fn begin_frame(&mut self) -> Result<(), crate::encoding::EncodingError> {
+        self.begin_job(true, None, true)
+    }
+
+    /// Start one frame or one ZSTDMT job.
+    ///
+    /// `write_header` is false for every job after the first: the reference compresses those into
+    /// a scratch buffer whose frame header is overwritten by the first block. `prefix` is the
+    /// previous job's tail, seeded as contiguous history. `reset_hasher` is false after the first
+    /// job because the frame checksum covers the whole source.
+    fn begin_job(
+        &mut self,
+        write_header: bool,
+        prefix: Option<&[u8]>,
+        reset_hasher: bool,
+    ) -> Result<(), crate::encoding::EncodingError> {
         // Clearing buffers to allow re-using of the compressor
         // Not `reset(level)`: the parameters may have been chosen for a specific source size, and
         // going back to the level's row here would silently discard that choice.
         self.state
             .matcher
             .reset_with_parameters(&self.state.parameters, self.compression_level);
+        self.state.matcher.set_streaming_slides(!self.mt_layout);
         // `ZSTD_loadDictionaryContent`: the dictionary goes into the match state before the first
         // block, as history. Only its tail matters when it is longer than the window - an offset
         // can never reach past the window, so the bytes the search cannot address are dropped
@@ -857,13 +1032,22 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 self.state.matcher.seed_dictionary(&tail);
             }
         }
+        if let Some(prefix) = prefix {
+            let window = self.state.matcher.window_size() as usize;
+            let tail = if prefix.len() > window {
+                &prefix[prefix.len() - window..]
+            } else {
+                prefix
+            };
+            self.state.matcher.seed_history(tail);
+        }
         self.state.last_huff_table = None;
-        self.state.rep_offsets = super::offset_history::INITIAL_REP_OFFSETS;
+        self.state.rep_offsets = self.state.rep_start;
         // Repeat-table mode refers to a table from an earlier block of the same
         // frame, so a reused compressor must not carry one over into the next one.
         self.state.fse_tables = FseTables::new();
         #[cfg(feature = "hash")]
-        {
+        if reset_hasher {
             self.hasher.reset();
         }
         // The reference: `singleSegment = contentSizeFlag && (windowSize >= pledgedSrcSize)`, and
@@ -875,29 +1059,6 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // history it has to keep. For every window of 128 KiB and above this is unchanged; it is
         // only different where `--size-hint` narrows the window below one block, and there the old
         // code declared 128 KiB while the search was given 4 KiB.
-        let window_size = self.state.matcher.window_size();
-        let single_segment =
-            self.content_size && self.state.src_size.is_some_and(|size| size <= window_size);
-        let header = FrameHeader {
-            // The pledged size, when the caller gave one. Leaving it out was wrong twice over: a
-            // decoder cannot size its output buffer from the header, and the frame differed from
-            // the reference's in its very first field - the reference writes `0x84` (a four-byte
-            // content size) where this wrote `0x04`. Streaming callers still get no field, because
-            // they genuinely do not know the size.
-            frame_content_size: if self.content_size {
-                self.state.src_size
-            } else {
-                None
-            },
-            single_segment,
-            content_checksum: self.content_checksum,
-            dictionary_id: self.state.dictionary_id.map(u64::from),
-            window_size: if single_segment {
-                None
-            } else {
-                Some(window_size)
-            },
-        };
         // The frame's own state, reset here so a second frame on one compressor cannot inherit a
         // carried tail or a split level from the first.
         let frame = &mut self.frame;
@@ -911,6 +1072,10 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         frame.carried_last = false;
         frame.queued_from = 0;
         frame.savings = 0;
+        // `stream_mode` is the caller's choice (`stream_start` sets it) and survives a frame
+        // boundary; only the bytes of the previous chunk are dropped here.
+        frame.stream_in.clear();
+        frame.job_is_last = false;
         // A reused compressor starts a new frame with no blocks behind it, which is what the
         // reference's `isFirstBlock` means.
         self.state.blocks_written = 0;
@@ -932,7 +1097,32 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         frame.splitter = frame
             .split_level
             .map(|_| crate::encoding::presplit::PreSplitter::new());
-        header.serialize(&mut frame.output);
+        if write_header {
+            let window_size = self.state.matcher.window_size();
+            let single_segment =
+                self.content_size && self.state.src_size.is_some_and(|size| size <= window_size);
+            let header = FrameHeader {
+                // The pledged size, when the caller gave one. Leaving it out was wrong twice over: a
+                // decoder cannot size its output buffer from the header, and the frame differed from
+                // the reference's in its very first field - the reference writes `0x84` (a four-byte
+                // content size) where this wrote `0x04`. Streaming callers still get no field, because
+                // they genuinely do not know the size.
+                frame_content_size: if self.content_size {
+                    self.state.src_size
+                } else {
+                    None
+                },
+                single_segment,
+                content_checksum: self.content_checksum,
+                dictionary_id: self.state.dictionary_id.map(u64::from),
+                window_size: if single_segment {
+                    None
+                } else {
+                    Some(window_size)
+                },
+            };
+            header.serialize(&mut frame.output);
+        }
         frame.phase = FramePhase::Block;
         Ok(())
     }
@@ -957,6 +1147,12 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
     ) -> Result<Option<(alloc::vec::Vec<u8>, bool)>, crate::encoding::EncodingError> {
         let this = &mut *self;
         let frame = &mut this.frame;
+        // A ZSTDMT job that was an exact number of blocks ends when its bytes run out, not when a
+        // further read returns zero: the loop must not emit the empty trailing block a `Read`
+        // would produce.
+        if frame.stream_mode && frame.stream_in.is_empty() && frame.remaining == Some(0) {
+            return Ok(None);
+        }
         let matcher = &mut this.state.matcher;
         // `min(128 KiB, window)`: the block cannot be wider than the window the header will declare,
         // because the decoder rejects that. For every production window this is 128 KiB and nothing
@@ -994,6 +1190,9 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         };
         let mut read_bytes = 0;
         let mut last_block = false;
+        // Only the last ZSTDMT job marks its final block as last; a frame driven as one run (the
+        // blocking path, the streaming API) always does.
+        let end_marks_last = !this.mt_layout || frame.job_is_last;
         if frame.stream_mode {
             // The caller's bytes first, then nothing: in this mode the source is not read at all,
             // and `end_input` is what says the stream has ended.
@@ -1003,7 +1202,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 .copy_from_slice(&frame.stream_in[..take]);
             frame.stream_in.drain(..take);
             read_bytes += take;
-            last_block = end_input && read_bytes < uncompressed_data.len();
+            last_block = end_marks_last && read_bytes < uncompressed_data.len();
         } else {
             let source = this
                 .uncompressed_data
@@ -1027,7 +1226,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         if let Some(left) = frame.remaining.as_mut() {
             *left = left.saturating_sub(read_bytes as u64);
             if *left == 0 {
-                last_block = true;
+                last_block = end_marks_last;
             }
         }
         uncompressed_data.truncate(read_bytes);

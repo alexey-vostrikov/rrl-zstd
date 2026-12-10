@@ -596,8 +596,13 @@ pub struct Options {
     /// `-S`: benchmark each named file separately instead of as one set.
     pub bench_separate: bool,
     /// `-T#`/`--threads`: the requested worker count, or `None` when only the reference's default
-    /// applies. A build without `ZSTD_MULTITHREAD` still accepts the number; this port does the same.
+    /// applies. The frame layout does not depend on the number; the field is kept for the
+    /// reference's messages and for the `-T0`/`--single-thread` distinction.
     pub threads: Option<u32>,
+    /// `--single-thread`, as opposed to `-T0`. The reference treats them differently: `-T0` asks
+    /// for as many workers as the machine has, so it is the MT layout, while `--single-thread`
+    /// really means zero workers and the single-threaded frame.
+    pub single_thread: bool,
     /// Whether `-T`/`--threads` last asked for a count other than one. `--single-thread` also stores
     /// zero in [`Self::threads`] but does not set this: the reference's decompression warning keys
     /// on `setThreads_non1`, which only the two thread-count spellings touch.
@@ -730,6 +735,7 @@ impl Default for Options {
             bench_decode_only: false,
             bench_separate: false,
             threads: None,
+            single_thread: false,
             threads_non1: false,
             rsyncable: false,
             adapt: None,
@@ -767,7 +773,14 @@ impl Options {
     /// `ZSTD_MULTITHREAD` defaults `init_nbWorkers` to 1 and stores whatever `-T` asked for, so an
     /// unset count is one worker and only an explicit 0 (`-T0`, `--single-thread`) means none.
     pub fn effective_threads(&self) -> u32 {
-        self.threads.unwrap_or(1)
+        // `-T0` is "auto", not "none": the reference resolves it to the machine's core count, so
+        // any run that did not spell `--single-thread` has at least one worker. The number itself
+        // never reaches the frame; it only decides which of the two layouts is written.
+        if self.single_thread {
+            0
+        } else {
+            1
+        }
     }
 
     /// Whether `--rsyncable` names the one combination `FIO_setRsyncable` refuses.
@@ -1205,7 +1218,10 @@ fn apply_long(
         "no-content-size" => options.content_size = Some(false),
         "row-match-finder" => options.row_match_finder = Some(true),
         "no-row-match-finder" => options.row_match_finder = Some(false),
-        "single-thread" => options.threads = Some(0),
+        "single-thread" => {
+            options.single_thread = true;
+            options.threads = Some(0);
+        }
         "rsyncable" => options.rsyncable = true,
         "threads" => {
             let raw = match &value {
@@ -1213,6 +1229,7 @@ fn apply_long(
                 None => value_or_next(rest, "--threads")?,
             };
             let threads = read_u32("--threads", &raw)?;
+            options.single_thread = false;
             options.threads = Some(threads);
             options.threads_non1 = threads != 1;
         }
@@ -1494,6 +1511,7 @@ fn apply_short(
             'T' => {
                 let threads = take_value(rest)?;
                 let threads = read_u32("-T", &threads)?;
+                options.single_thread = false;
                 options.threads = Some(threads);
                 options.threads_non1 = threads != 1;
             }
@@ -2228,23 +2246,27 @@ mod tests {
             .all(|(_, effect, _)| *effect == Effect::None));
     }
 
-    /// The threading keys behave as they do in a reference build without `ZSTD_MULTITHREAD`: the
-    /// numbers are accepted, the default is one worker, and only an explicit zero conflicts with
-    /// `--rsyncable`. `-B` is `--jobsize`, not a benchmark-only refusal.
+    /// `-T0` is the reference's "auto" and therefore the MT layout, not zero workers;
+    /// `--single-thread` is the only explicitly single-threaded spelling. `-B` is `--jobsize`,
+    /// not a benchmark-only refusal.
     #[test]
-    fn threading_keys_are_accepted_like_a_no_mt_reference() {
+    fn threading_keys_distinguish_auto_from_single_thread() {
         let default = parsed(&["f"]);
         assert_eq!(None, default.threads);
+        assert!(!default.single_thread);
         assert_eq!(1, default.effective_threads());
         assert!(!default.rsyncable_conflict());
 
         let aliases = parsed(&["-T0", "--jobsize=1M", "--auto-threads=physical", "f"]);
         assert_eq!(Some(0), aliases.threads);
+        assert!(!aliases.single_thread, "-T0 is auto");
         assert_eq!(Some(1024 * 1024), aliases.block_size);
-        assert_eq!(0, aliases.effective_threads());
+        assert_eq!(1, aliases.effective_threads());
 
         let single = parsed(&["--single-thread", "--rsyncable", "f"]);
         assert_eq!(Some(0), single.threads);
+        assert!(single.single_thread);
+        assert_eq!(0, single.effective_threads());
         assert!(!single.threads_non1, "--single-thread is not a -T spelling");
         assert!(single.rsyncable_conflict());
 

@@ -979,9 +979,9 @@ fn keys_that_would_change_the_frame_are_refused_by_name() {
     }
 }
 
-/// A build of the reference without `ZSTD_MULTITHREAD` accepts `-T` and says there are no threads.
-/// This port does the same: the note is the reference's sentence, and `-M` remains a real ceiling
-/// rather than an accepted-with-no-effect key.
+/// `-T` chooses the multithreaded frame layout without a thread pool, `-T0` is auto rather than
+/// zero, and `--single-thread` is the only spelling that selects the single-threaded layout. `-M`
+/// remains a real ceiling rather than an accepted-with-no-effect key.
 #[test]
 fn a_thread_count_is_noted_and_a_memory_limit_is_enforced() {
     let scratch = Scratch::new("notes");
@@ -991,8 +991,8 @@ fn a_thread_count_is_noted_and_a_memory_limit_is_enforced() {
     assert_eq!(0, code(&output), "{}", stderr(&output));
     let text = stderr(&output);
     assert!(
-        text.contains("Note : multi-threading is disabled "),
-        "{}",
+        !text.contains("multi-threading is disabled"),
+        "the shipped reference is an MT build and prints no such note: {}",
         text
     );
     assert!(!text.contains("-T accepted"), "{}", text);
@@ -1007,10 +1007,17 @@ fn a_thread_count_is_noted_and_a_memory_limit_is_enforced() {
         stderr(&decoded)
     );
 
-    // A job size without workers is the reference's other note, not a refusal.
+    // `-T0` is auto, so a job size is used; the note belongs to `--single-thread` alone.
     let job = run(
         &scratch,
-        &["-T0", "--jobsize=1M", "-f", "-o", "job.zst", "tmp"],
+        &[
+            "--single-thread",
+            "--jobsize=1M",
+            "-f",
+            "-o",
+            "job.zst",
+            "tmp",
+        ],
     );
     assert_eq!(0, code(&job), "{}", stderr(&job));
     assert!(
@@ -1054,7 +1061,7 @@ fn a_thread_count_is_noted_and_a_memory_limit_is_enforced() {
     let to_file = run(&scratch, &["-T2", "-f", "-o", "noted.zst", "tmp"]);
     assert_eq!(0, code(&to_file), "{}", stderr(&to_file));
     assert!(
-        stderr(&to_file).contains("Note : multi-threading is disabled "),
+        !stderr(&to_file).contains("multi-threading is disabled"),
         "{}",
         stderr(&to_file)
     );
@@ -2147,7 +2154,13 @@ fn a_failed_decode_leaves_the_fifo_in_place() {
 /// The reference's compression of `file` at `--fast=N`.
 fn reference_frame(reference: &Path, dir: &Path, file: &str, acceleration: i32) -> Vec<u8> {
     let output = Command::new(reference)
-        .args([&format!("--fast={}", acceleration), "-q", "-c", file])
+        .args([
+            "--single-thread",
+            &format!("--fast={}", acceleration),
+            "-q",
+            "-c",
+            file,
+        ])
         .current_dir(dir)
         .stdin(Stdio::null())
         .output()
@@ -2181,7 +2194,13 @@ fn fast_levels_above_999_match_the_reference_on_periodic_input() {
         for acceleration in [999, 1000, 1024, 2000, 10_000, 131_072] {
             let ours = run(
                 &scratch,
-                &[&format!("--fast={}", acceleration), "-q", "-c", &name],
+                &[
+                    "--single-thread",
+                    &format!("--fast={}", acceleration),
+                    "-q",
+                    "-c",
+                    &name,
+                ],
             );
             assert_eq!(
                 0,
@@ -2240,7 +2259,13 @@ fn fast_levels_above_999_match_the_reference_on_non_periodic_input() {
         for acceleration in [999, 1000, 1024, 2000, 10_000, 131_072] {
             let ours = run(
                 &scratch,
-                &[&format!("--fast={}", acceleration), "-q", "-c", &name],
+                &[
+                    "--single-thread",
+                    &format!("--fast={}", acceleration),
+                    "-q",
+                    "-c",
+                    &name,
+                ],
             );
             assert_eq!(
                 0,

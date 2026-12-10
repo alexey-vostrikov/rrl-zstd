@@ -404,6 +404,24 @@ pub trait Matcher {
     fn seed_prefix(&mut self, content: &[u8]) {
         self.seed_dictionary(content);
     }
+
+    /// Bytes from the immediately preceding job, contiguous with the source that follows.
+    ///
+    /// ZSTDMT's worker gets the tail of the previous job as a prefix. Unlike `--patch-from` that
+    /// prefix is physically adjacent to the job's source in the round buffer, so the reference's
+    /// `ZSTD_window_update` sees a contiguous segment: the bytes are ordinary history, not a
+    /// dictionary whose whole body stays valid. The default is the dictionary seed, which is the
+    /// right shape for a matcher with no distinct history path.
+    fn seed_history(&mut self, content: &[u8]) {
+        self.seed_dictionary(content);
+    }
+
+    /// Whether the reference's CLI input buffer slides at `window + blockSize` boundaries.
+    ///
+    /// `true` is the historical behaviour and emulates the single-threaded CLI; `false` is a
+    /// contiguous range, which is what a ZSTDMT job (and a one-shot call) hands the encoder. A
+    /// matcher with no window bookkeeping has nothing to do.
+    fn set_streaming_slides(&mut self, _enabled: bool) {}
 }
 
 #[derive(PartialEq, Eq, Debug)]

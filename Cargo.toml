@@ -1,3 +1,11 @@
 [workspace]
 resolver = "3"
 members = ["ruzstd", "subcommands", "xtask", "paramgrill"]
+
+# Fat LTO is worth ~30 000 Ir on `corpus/README.md` at level 5 (2 300 948 ->
+# 2 270 482, same frame bytes): cross-crate inlining removes the remaining
+# library-boundary calls in the encoder. Release-only. `panic = "abort"` would
+# save another ~3 000 but makes `cargo test --release` unable to honour
+# `#[should_panic]`, so it is deliberately not set.
+[profile.release]
+lto = "fat"

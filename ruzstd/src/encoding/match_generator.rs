@@ -3646,11 +3646,18 @@ impl HashChain {
         // narrower than the table is a no-op.
         let chain_mask = self.chain.len() - 1;
         let hash_mask = self.hash.len() - 1;
+        let hash_log = self.hash_log;
+        let mls = self.mls;
+        // Split borrows: two `self.field` accesses inside the loop let the compiler reload the
+        // chain's base pointer after every store (registers were too tight to keep it), one
+        // instruction per inserted byte.
+        let chain = &mut self.chain;
+        let hash = &mut self.hash;
         let mut idx = self.next_to_update as usize;
         while idx < target {
-            let h = Self::hash_ptr(data, idx - base, self.hash_log, self.mls) & hash_mask;
-            self.chain[idx & chain_mask] = self.hash[h];
-            self.hash[h] = idx as u32;
+            let h = Self::hash_ptr(data, idx - base, hash_log, mls) & hash_mask;
+            chain[idx & chain_mask] = hash[h];
+            hash[h] = idx as u32;
             idx += 1;
             if lazy_skipping {
                 break;
@@ -3680,6 +3687,11 @@ impl HashChain {
         dictionary_loaded: bool,
         lazy_skipping: bool,
     ) -> Option<(usize, usize)> {
+        let ip = curr;
+        // The insert comes first, before anything the search needs after it is computed. Those
+        // values would otherwise stay live across the catch-up loop and force the compiler to
+        // spill the chain and hash base pointers, one reload per inserted position.
+        let mut match_index = self.insert_and_find_first(data, base, curr, lazy_skipping)?;
         // From the table, not the log: the same number, and the compiler can then prove the
         // chain index below is in range.
         let chain_size = self.chain.len() as u32;
@@ -3702,48 +3714,70 @@ impl HashChain {
         let mut ml = 3usize;
         let mut best: Option<(usize, usize)> = None;
         let iend = base + data.len();
-        let ip = curr;
-        let mut match_index = self.insert_and_find_first(data, base, curr, lazy_skipping)?;
-        while match_index >= low_limit && attempts > 0 {
+        let chain = &self.chain;
+        // The cursor's probe word depends on `ml`, not on the candidate, so it is read once and
+        // refreshed only when a candidate improves `ml`. The prefix ends four bytes past that
+        // word; every candidate sits below the cursor, so its word is inside the same prefix.
+        let mut ip_rel = ip - base + ml - 3;
+        let mut probe_prefix = data;
+        let mut ip_word = 0u32;
+        let mut probe_ok = false;
+        if ip_rel + 4 <= data.len() {
+            probe_prefix = &data[..ip_rel + 4];
+            ip_word = u32::from_le_bytes(data[ip_rel..ip_rel + 4].try_into().unwrap());
+            probe_ok = true;
+        }
+        loop {
+            if attempts == 0 || match_index < low_limit {
+                break;
+            }
+            attempts -= 1;
             let match_pos = match_index;
-            let current_ml = if match_pos < curr {
+            // Every entry in the chain sits below the cursor: the catch-up inserts only positions
+            // below `target`, and the bucket can hold nothing newer. Stating the (never false)
+            // condition here also tells the compiler that the candidate's word lies inside the
+            // prefix the cursor's word was read from, so its slice needs no second range check.
+            if match_pos >= curr {
+                break;
+            }
+            let current_ml = {
                 // `MEM_read32(match + ml - 3) == MEM_read32(ip + ml - 3)`: a four-byte window
                 // ending at `ml`, which is exactly the byte the candidate must improve on.
-                //
-                // Read as one `first_chunk`, not through a buffer: the previous form allocated a
-                // `[u8; 4]`, clamped with `saturating_sub`/`min` and copied into it, twice per
-                // chain step, in the hot loop of `lazy`/`lazy2` - 12.8% of a 4 068-byte level-5
-                // run was in `hc_candidate_at` and the read that follows it. `first_chunk` is one
-                // length check and one four-byte load.
-                let word = |at: usize| -> Option<[u8; 4]> {
-                    data.get(at - base..)
-                        .and_then(|s| s.first_chunk::<4>())
-                        .copied()
-                };
-                match (word(ip + ml - 3), word(match_pos + ml - 3)) {
-                    (Some(ip_word), Some(match_word)) if ip_word == match_word => {
+                let match_rel = match_pos - base + ml - 3;
+                if probe_ok {
+                    let match_word = u32::from_le_bytes(
+                        probe_prefix[match_rel..match_rel + 4].try_into().unwrap(),
+                    );
+                    if ip_word == match_word {
                         count_forward(data, base, ip, match_pos, iend)
+                    } else {
+                        0
                     }
-                    _ => 0,
+                } else {
+                    0
                 }
-            } else {
-                0
             };
             if current_ml > ml {
                 ml = current_ml;
+                ip_rel = ip - base + ml - 3;
+                probe_ok = false;
+                if ip_rel + 4 <= data.len() {
+                    probe_prefix = &data[..ip_rel + 4];
+                    ip_word = u32::from_le_bytes(data[ip_rel..ip_rel + 4].try_into().unwrap());
+                    probe_ok = true;
+                }
                 best = Some((curr - match_pos, current_ml));
                 if ip + current_ml == iend {
                     break;
                 }
             }
-            attempts -= 1;
             if match_index <= min_chain as usize {
                 break;
             }
-            match_index = self.chain[match_index & chain_mask as usize] as usize;
-            if match_index == 0 {
-                break;
-            }
+            // Position zero is the tables' empty sentinel, and `low_limit` is never below
+            // `WINDOW_START_INDEX` (2), so the loop condition above already rejects it. The
+            // reference has no separate zero test either.
+            match_index = chain[match_index & chain_mask as usize] as usize;
         }
         // The reference leaves `ml` at `MINMATCH - 1` when nothing beat three bytes, and its
         // caller tests `matchLength < 4` before using the result. Reporting only a real match is

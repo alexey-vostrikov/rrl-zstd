@@ -14,6 +14,8 @@ ruzstd/fuzz/corpus
 mutants.out/
 # scratch frames for section-level diffs
 .cmp/
+# generated large/entropic inputs for `RRL_INPUTS` measurements (13 MB, per machine)
+.ir-large/
 
 # cargo-fuzz: build products and crash artifacts are per-machine. The seed corpus under
 # `fuzz/corpus` *is* committed - a handful of real frames - because an empty corpus makes the

@@ -35,6 +35,7 @@ docker run --rm \
     -v rrl-cargo-bullseye:/cargo \
     -w /w -u "$(id -u):$(id -g)" \
     -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/ir \
+    -e "RRL_INPUTS=${RRL_INPUTS:-}" \
     "$IMAGE" sh -c '
 set -eu
 cd /w
@@ -55,7 +56,11 @@ printf "%-32s %3s %12s %12s %7s\n" file lvl our_net ref_net x
 for lvl in '"$LEVELS"'; do
     our_base=$(ir /ir/release/examples/framedump /tmp/base.zst "$lvl" /tmp/one-byte.bin)
     ref_base=$(ir /tmp/oneshot-c "$lvl" /tmp/one-byte.bin /tmp/base-ref.zst)
-    for f in corpus/*.bin corpus/*.inf corpus/*.md corpus/*.xml; do
+    # `RRL_INPUTS` lets a caller measure a different set - the corpus is twelve files of at most
+    # 65 520 bytes, so everything in it fits in ONE block and the multi-block paths (window slide,
+    # segment reset, catch-up, a job of a MT layout) never run. Numbers from the corpus alone cannot
+    # say anything about them. Default keeps the historical set.
+    for f in ${RRL_INPUTS:-corpus/*.bin corpus/*.inf corpus/*.md corpus/*.xml}; do
         [ -f "$f" ] || continue
         our=$(ir /ir/release/examples/framedump /tmp/ours.zst "$lvl" "$f")
         ref=$(ir /tmp/oneshot-c "$lvl" "$f" /tmp/ref.zst)

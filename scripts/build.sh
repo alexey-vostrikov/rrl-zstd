@@ -1,0 +1,91 @@
+#!/bin/sh
+# Build the port in a directory that is reused, because cargo is already incremental.
+#
+# WHAT WAS ACTUALLY SLOW. Not the compiler: a build with nothing changed in a warm target
+# directory takes 0.48 s, and a build after touching one crate takes 24.5 s. What took 306 s was
+# starting from an empty directory - and the habit in this port was to make a new one per task
+# (`target-449`, `target-12915`, `target-12916`, ...), so nearly every build was cold.
+#
+# WHY NOT `profile.release.incremental = true`. It builds, but it costs the thing the whole port
+# is measured by: with `lto = "fat"` in the profile, level 5 on `corpus/README.md` came out at
+# 2 355 033 Ir incremental against 2 270 482 without, +84 551 (+3.7 %), reproduced twice. rustc
+# keeps incremental units and stops inlining across them, so fat LTO has nothing left to do.
+# A slower build is cheaper than a metric that moves when the source does not.
+#
+# THE TWO DIRECTORIES ARE FIXED ON PURPOSE. `RUSTFLAGS` is part of cargo's fingerprint, so the
+# CLI build and the `target-cpu=x86-64` build for callgrind cannot share one directory - the first
+# would evict the second on every switch. Two directories, named once, reused for every task.
+#
+# USAGE
+#   scripts/build.sh cli      release CLI, target-cli          (~24 s warm, 5 min cold)
+#   scripts/build.sh ir       framedump for callgrind, zst-ir   (~24 s warm, 5 min cold)
+#   scripts/build.sh check    dev-profile type check, seconds    - the edit loop
+#   scripts/build.sh test     dev-profile tests
+#
+# Every mode prints the elapsed time and the md5 of the binary it produced: a warm rebuild that
+# reports the same number is a no-op, and a changed source that reports the same md5 did not
+# rebuild.
+
+set -eu
+
+MODE=${1:-cli}
+
+IMAGE=${RRL_IMAGE:-rust:1.99.1-bullseye}
+CACHE=${RRL_CACHE:-$HOME/.cache/rrl}
+CLI_DIR=${RRL_CLI_TARGET:-$CACHE/target-cli}
+IR_DIR=${RRL_IR_TARGET:-$CACHE/zst-ir}
+FEATURES="cli,lzma,lz4,zlib"
+
+cd "$(dirname "$0")/.."
+
+mkdir -p "$CLI_DIR" "$IR_DIR"
+
+# One docker invocation, so the clock measures the build and not the container start.
+run() {
+    target_dir=$1
+    shift
+    start=$(date +%s)
+    docker run --rm \
+        -v "$PWD:/w" \
+        -v rrl-cargo-bullseye:/cargo \
+        -v "$target_dir:/target" \
+        -w /w -u "$(id -u):$(id -g)" \
+        -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
+        "$@"
+    echo "build: $(($(date +%s) - start)) s in $target_dir"
+}
+
+report() {
+    bin=$1
+    if [ -x "$bin" ]; then
+        printf 'build: %s bytes, md5 %s\n' "$(wc -c < "$bin")" "$(md5sum "$bin" | cut -d' ' -f1)"
+    else
+        echo "build: no binary at $bin" >&2
+        exit 1
+    fi
+}
+
+case "$MODE" in
+cli)
+    run "$CLI_DIR" "$IMAGE" sh -c \
+        "cargo build --release --features $FEATURES"
+    report "$CLI_DIR/release/zstd"
+    ;;
+ir)
+    # `-C target-cpu=x86-64` is what makes the instruction counts comparable to the reference
+    # build in `scripts/ir-parity.sh`; it is in the fingerprint, hence the separate directory.
+    run "$IR_DIR" -e "RUSTFLAGS=-C target-cpu=x86-64" "$IMAGE" sh -c \
+        'cargo build --release -p ruzstd --example framedump'
+    report "$IR_DIR/release/examples/framedump"
+    ;;
+check)
+    run "$CLI_DIR" "$IMAGE" sh -c "cargo check --features $FEATURES"
+    ;;
+test)
+    run "$CLI_DIR" "$IMAGE" sh -c "cargo test --features $FEATURES --no-fail-fast"
+    ;;
+*)
+    echo "build: unknown mode '$MODE' (cli, ir, check, test)" >&2
+    exit 2
+    ;;
+esac

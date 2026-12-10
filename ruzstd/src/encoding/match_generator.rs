@@ -173,6 +173,8 @@ pub mod counters {
     pub static TREE_SEARCHES: AtomicU64 = AtomicU64::new(0);
     /// Bytes compared inside tree descents, which is what a repetitive input makes expensive.
     pub static TREE_COMPARED: AtomicU64 = AtomicU64::new(0);
+    /// `OptMatch` candidates handed to the optimal parser, across all searches.
+    pub static TREE_CANDIDATES: AtomicU64 = AtomicU64::new(0);
     /// Times the tree buffer was trimmed, each of which throws the whole tree away.
     pub static TREE_TRIMS: AtomicU64 = AtomicU64::new(0);
     /// Positions re-inserted after a trim, i.e. work that a stable buffer would not have done.
@@ -230,6 +232,7 @@ pub mod counters {
         pub tree_nodes: u64,
         pub tree_searches: u64,
         pub tree_compared: u64,
+        pub tree_candidates: u64,
         pub tree_trims: u64,
         pub tree_reinserts: u64,
         pub tree_skips: u64,
@@ -256,6 +259,7 @@ pub mod counters {
             tree_nodes: TREE_NODES.load(Ordering::Relaxed),
             tree_searches: TREE_SEARCHES.load(Ordering::Relaxed),
             tree_compared: TREE_COMPARED.load(Ordering::Relaxed),
+            tree_candidates: TREE_CANDIDATES.load(Ordering::Relaxed),
             tree_trims: TREE_TRIMS.load(Ordering::Relaxed),
             tree_reinserts: TREE_REINSERTS.load(Ordering::Relaxed),
             tree_skips: TREE_SKIPS.load(Ordering::Relaxed),
@@ -282,6 +286,7 @@ pub mod counters {
         TREE_NODES.store(0, Ordering::Relaxed);
         TREE_SEARCHES.store(0, Ordering::Relaxed);
         TREE_COMPARED.store(0, Ordering::Relaxed);
+        TREE_CANDIDATES.store(0, Ordering::Relaxed);
         TREE_TRIMS.store(0, Ordering::Relaxed);
         TREE_REINSERTS.store(0, Ordering::Relaxed);
         TREE_SKIPS.store(0, Ordering::Relaxed);
@@ -336,6 +341,11 @@ pub mod counters {
     #[inline(always)]
     pub fn tree_compared(n: usize) {
         TREE_COMPARED.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn tree_candidate() {
+        TREE_CANDIDATES.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline(always)]
@@ -437,6 +447,7 @@ pub mod counters {
         pub tree_nodes: u64,
         pub tree_searches: u64,
         pub tree_compared: u64,
+        pub tree_candidates: u64,
         pub tree_trims: u64,
         pub tree_reinserts: u64,
         pub tree_skips: u64,
@@ -475,6 +486,9 @@ pub mod counters {
 
     #[inline(always)]
     pub fn tree_compared(_n: usize) {}
+
+    #[inline(always)]
+    pub fn tree_candidate() {}
 
     #[inline(always)]
     pub fn tree_trim() {}
@@ -2515,6 +2529,7 @@ impl BtTree {
                     let rep_min = if mls == 3 { 3 } else { MATCH_ACCEPT_LEN };
                     if rep_len >= rep_min && rep_len > best_length {
                         best_length = rep_len;
+                        counters::tree_candidate();
                         out.push(OptMatch {
                             off_base: rep_code - u32::from(ll0) + 1,
                             offset: rep_offset as u32,
@@ -2550,6 +2565,7 @@ impl BtTree {
                     // takes 24 bytes at offset 301.
                     best_length = mlen;
                     let offset = (curr - match_index3) as u32;
+                    counters::tree_candidate();
                     out.push(OptMatch {
                         off_base: offset + 3,
                         offset,
@@ -2608,6 +2624,7 @@ impl BtTree {
                     match_end_idx = match_index + match_length;
                 }
                 best_length = match_length;
+                counters::tree_candidate();
                 out.push(OptMatch {
                     off_base: (curr - match_index + 3) as u32,
                     offset: (curr - match_index) as u32,

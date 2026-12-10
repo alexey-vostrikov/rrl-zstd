@@ -378,6 +378,13 @@ pub struct CompressionParameters {
     /// bytes are windowLog 11..14, and levels 4 to 8 diverged on all of them because the port ran
     /// the row finder where the reference runs the chain.
     pub row_finder: bool,
+    /// Whether [`Self::row_finder`] was set by the caller rather than resolved from the row.
+    ///
+    /// `--no-row-match-finder` must survive a later window change; the `auto` answer must not.
+    /// `ZSTD_CCtx_setParameter(ZSTD_c_useRowMatchFinder, ...)` and
+    /// `ZSTD_resolveRowMatchFinderMode` are two different stages in the reference, and only the
+    /// first one is sticky.
+    pub row_finder_locked: bool,
     /// Whether the post-block splitter runs: `ZSTD_resolveBlockSplitterMode`, `strategy >= btopt`
     /// **and** `windowLog >= 17`.
     ///
@@ -937,6 +944,7 @@ impl CompressionParameters {
         if let Some(enabled) = mode {
             if self.strategy.supports_row_finder() {
                 parameters.row_finder = enabled;
+                parameters.row_finder_locked = true;
             }
         }
         parameters
@@ -957,7 +965,16 @@ impl CompressionParameters {
     /// first bytes, and a frame 21 bytes larger than the reference's.
     pub const fn with_window_log_and_dict(self, window_log: u32, dict_size: usize) -> Self {
         let mut parameters = self;
-        let mut hash_log = match self.hash_log {
+        // The row finder and the splitter are resolved from the *final* window
+        // (`ZSTD_resolveRowMatchFinderMode`, `ZSTD_resolveBlockSplitterMode`), after every
+        // override, including the patch window `FIO_adjustParamsForPatchFromMode` sets. A forced
+        // row finder keeps the caller's answer. Done before the named-level return below, whose
+        // row still has a window even though it carries no table width.
+        if !parameters.row_finder_locked {
+            parameters.row_finder = parameters.strategy.supports_row_finder() && window_log > 14;
+        }
+        parameters.block_splitter = parameters.strategy.uses_opt_parser() && window_log >= 17;
+        let mut hash_log = match parameters.hash_log {
             Some(hash_log) => hash_log,
             None => return parameters,
         };
@@ -1343,6 +1360,7 @@ impl CompressionParameters {
             // `windowLog > 14`, the reference's lower bound. The window that matters here is the
             // one the row resolved to, after the shrink to the source in `ZSTD_adjustCParams`.
             row_finder: strategy.supports_row_finder() && window_log > 14,
+            row_finder_locked: false,
             block_splitter: strategy.uses_opt_parser() && window_log >= 17,
             window_log,
         }
@@ -1516,6 +1534,7 @@ impl CompressionParameters {
             // These levels carry no `hashLog`, so the driver cannot build a row finder for them
             // whatever this says; it stays false rather than claiming a mode nothing acts on.
             row_finder: false,
+            row_finder_locked: false,
             block_splitter: false,
             // `DEFAULT_WINDOW_BLOCKS` is two blocks of 128 KiB, i.e. `windowLog` 18.
             window_log: 17 + super::match_generator::DEFAULT_WINDOW_BLOCKS.trailing_zeros(),
@@ -1881,6 +1900,46 @@ mod tests {
                 level
             );
         }
+    }
+
+    /// A patch window is applied *after* the row is resolved, so the row finder and the splitter
+    /// must be re-resolved against the final window, as `ZSTD_resolveRowMatchFinderMode` and
+    /// `ZSTD_resolveBlockSplitterMode` are at init. The row finder's boundary is `windowLog > 14`:
+    /// a 4 KiB source gets a 13-bit window and must run the hash chain even though the row for the
+    /// source size would have run the row finder. Forcing it on stays forced, like the reference's
+    /// explicit `ZSTD_c_useRowMatchFinder`.
+    #[test]
+    fn a_patch_window_re_resolves_the_row_finder_and_splitter() {
+        let row = CompressionParameters::for_size(CompressionLevel::numeric(5), Some(65_536));
+        assert!(
+            row.row_finder,
+            "the row for this source runs the row finder"
+        );
+        let patch = row.with_window_log_and_dict(13, 8 << 20);
+        assert!(!patch.row_finder, "a 13-bit patch window runs the chain");
+        let forced = row
+            .with_row_match_finder(Some(true))
+            .with_window_log_and_dict(13, 8 << 20);
+        assert!(
+            forced.row_finder,
+            "an explicit row finder survives the window"
+        );
+        let forced_off =
+            CompressionParameters::for_size(CompressionLevel::numeric(5), Some(65_536))
+                .with_row_match_finder(Some(false))
+                .with_window_log_and_dict(20, 0);
+        assert!(!forced_off.row_finder, "an explicit chain stays the chain");
+
+        let best = CompressionParameters::for_size(CompressionLevel::numeric(19), Some(131_072));
+        assert!(best.block_splitter, "the row for this source splits blocks");
+        assert!(
+            !best.with_window_log_and_dict(16, 0).block_splitter,
+            "a 16-bit window leaves the splitter off"
+        );
+        assert!(
+            best.with_window_log_and_dict(17, 0).block_splitter,
+            "a 17-bit window turns the splitter on"
+        );
     }
 
     /// The match finder is chosen from the strategy **and** the window, as the reference does.

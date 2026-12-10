@@ -4,6 +4,17 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* CLI: `--patch-from` with a source of 1, 4, 8, 16, 60 or 64 KiB and a 1 or 8 MiB patch is
+  byte-identical to the reference in both layouts (60/60 cells, `cmp`). Two decisions were taken
+  from a window the patch mode had already changed: the row finder was resolved before
+  `FIO_adjustParamsForPatchFromMode` installed the source-sized window, so levels 5 and 9 ran the
+  row finder where the reference runs the hash chain, and dfast kept `segment_start` at the
+  reserved index whenever the patch window was at most one block. It therefore ran the noDict loop
+  over a whole-prefix bound instead of the reference's extDict loop, and its loaded-dictionary
+  bound was end-relative even though `ZSTD_getLowestMatchIndex` answers the dictionary's first
+  byte while it is valid. Largest cell: 8 MiB/64 KiB/level 3, 19 802 -> 19 920 bytes, now equal.
+  `scripts/patch-from-matrix.sh` now covers those inputs (2 patches x 8 inputs x 4 levels, 64
+  cells per layout) and prints `0 из 0` and fails on an empty run
 * CLI: `--zstd=mml=7,strategy=7` is byte-identical to the reference again. Two port artefacts
   read `minMatch` where the reference reads the strategy's own floor: the per-finder clamp was
   applied before the `strategy` override (level 3's `dfast` row kept a seven-byte key for

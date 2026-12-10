@@ -7274,7 +7274,17 @@ impl MatchGenerator {
         // 669 inside it; the noDict loop kept running there and chose a candidate 461 bytes back
         // where the reference took 481 252.
         let end_abs = dropped + iend;
-        let dict_start = end_abs.saturating_sub(window).max(WINDOW_START_INDEX);
+        // `ZSTD_getLowestMatchIndex`: while a dictionary is loaded and valid the reference
+        // answers `window.lowLimit`, i.e. the dictionary's first byte - the whole dictionary is
+        // reachable even when its far end is more than a window away. Without one it answers
+        // `endIndex - maxDistance`. Using the end-relative bound here rejected every candidate
+        // in the loaded suffix except its last 8 KiB, and the noDict loop then ran where the
+        // reference calls the extDict compressor: matched offsets differed above 64 KiB sources.
+        let dict_start = if dict_end != 0 {
+            dict_low.max(WINDOW_START_INDEX)
+        } else {
+            end_abs.saturating_sub(window).max(WINDOW_START_INDEX)
+        };
         let dict_limit = segment_start.max(WINDOW_START_INDEX);
         let ext_dict = (dict_start < dict_limit).then_some((dict_start, dict_limit));
 
@@ -8037,6 +8047,15 @@ impl MatchGenerator {
             // candidates against, so it has to follow the same `window + blockSize` period the
             // CLI's input buffer does.
             let block_start = dfast.dropped + dfast.buf.len() - data.len();
+            // The first source block after a seeded dictionary or prefix is non-contiguous with
+            // it, so `ZSTD_window_update` sets `window.dictLimit` to this block's first byte.
+            // The periodic-slide test below only fires for windows above one block; a patch
+            // window is at most the source's bit length, so without this assignment
+            // `segment_start` stayed at the reserved index and the extDict loop was never
+            // entered on `--patch-from`.
+            if dfast.dict_end != 0 && dfast.segment_start == WINDOW_START_INDEX {
+                dfast.segment_start = block_start;
+            }
             let block_bytes = SLICE_SIZE.min(window);
             if window > block_bytes
                 && Self::slides_at_now(
@@ -10816,6 +10835,7 @@ mod bt_tree {
             search_log: Some(5),
             target_length: Some(0),
             row_finder: false,
+            row_finder_locked: false,
             block_splitter: false,
             window_log: 18,
         };
@@ -11180,6 +11200,63 @@ mod window_equals_block {
             spurious.is_none(),
             "the third block's first byte was searched and became a candidate: {:?}",
             spurious
+        );
+    }
+
+    /// A prefix makes the first dfast source block a new segment, and the loaded dictionary is
+    /// reachable from its first byte.
+    ///
+    /// `ZSTD_window_update` on the non-contiguous source sets `window.dictLimit` to the source's
+    /// first byte and leaves `window.lowLimit` at the prefix's first byte. The extDict dfast loop
+    /// then admits every indexed prefix candidate, even one further back than the declared
+    /// window. This port left `segment_start` at the reserved index whenever the patch window was
+    /// at most one block, so it ran the noDict loop instead: the sequence stream differed from the
+    /// reference on every 8 MiB patch / 4..64 KiB source cell of ZSTD-10.1, and the frames were up
+    /// to 118 bytes smaller.
+    #[test]
+    fn a_prefix_gives_dfast_a_new_segment_and_the_whole_indexed_prefix() {
+        let mut prefix = alloc::vec![0u8; 1 << 20];
+        let mut state = 0x1234_5678u32;
+        for byte in prefix.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
+        let source = prefix[..4096].to_vec();
+        let source_start = prefix.len() + WINDOW_START_INDEX;
+
+        let parameters = CompressionParameters::for_size(
+            CompressionLevel::numeric(3),
+            Some(source.len() as u64),
+        );
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, parameters.window_blocks);
+        driver.set_window_size(1 << 13);
+        let parameters = parameters.with_window_log_and_dict(13, prefix.len());
+        driver.reset_with(&parameters);
+        driver.seed_prefix(&prefix);
+
+        let mut space = driver.get_next_space_sized(source.len());
+        space.clear();
+        space.extend_from_slice(&source);
+        driver.commit_space(space);
+
+        let dfast = driver
+            .match_generator
+            .dfast
+            .as_ref()
+            .expect("level 3 is dfast");
+        assert_eq!(
+            source_start, dfast.segment_start,
+            "the source opens a segment"
+        );
+        assert_eq!(
+            source_start, dfast.dict_end,
+            "the prefix ends where the source starts"
+        );
+        assert_eq!(
+            WINDOW_START_INDEX, dfast.dict_low,
+            "the prefix starts at its first byte"
         );
     }
 

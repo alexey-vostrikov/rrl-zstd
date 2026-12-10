@@ -362,6 +362,38 @@ What those scripts protect from the outside is covered elsewhere: the input is n
 path in `run_one`. The exclusion is applied to the tally, not to the run, and the script prints how
 many were dropped so the number is never quietly inflated.
 
+## Diagnostics: `--show-default-cparams` and the trace flags
+
+`--show-default-cparams` is implemented. It prints the reference's own seven columns from
+`ZSTD_getCParams(cLevel, fileSize, dictSize)` to standard error, before `--zstd=` is pasted over
+them and before the frame is written, and it continues to compress. The output was compared
+against `/ref/build-mt/zstd` on 66 file/level cells (sizes 0 to 4 MiB, levels 1/3/5/9/13/19),
+on standard input (unknown size) and on a recursive directory, all byte-identical; `-D` moves the
+window and the band exactly as the reference does (the parameters line matches; the compressed
+size in those cells still follows the dictionary parity recorded elsewhere), and
+`--show-default-cparams -d` exits 1 with the reference's sentence.
+
+The numbers cannot come from this crate's `CompressionParameters::window_log`: that field counts
+128 KiB window blocks and reports 17 for a source whose `ZSTD_getCParams` answer is 16. The
+diagnostic therefore has its own `default_parameters()` path, pinned by a unit test that copies the
+reference's output for 1 000 000 bytes, a 70 000-byte dictionary, unknown size and the 128 KB band.
+
+The remaining diagnostic keys of the reference are refused by name, with `Effect::Diagnostic`
+(`would omit the requested diagnostic`):
+
+* `--trace LOG` - the run-summary CSV (algorithm, level, sizes, duration, speed) is not written.
+  Its duration and speed fields are not reproducible even between two reference runs, so a
+  byte-for-byte comparison of the file is not the criterion here; the run is refused rather than
+  producing a file with invented timings.
+* `--trace-file-stat` - the excluded `file-stat/*` scripts above; it traces the reference's own
+  `UTIL_*` C functions, which this port does not have.
+* `--fake-stdin-is-console`, `--fake-stdout-is-console` - there is no stdin-is-a-console refusal
+  in this port to fake, and the stdout refusal has its own sentence rather than the reference's
+  `stdout is a console, aborting`.
+
+`--mmap-dict` and `--no-mmap-dict` are accepted: the dictionary is read into memory instead of
+mapped, which is a memory-source choice and changes neither the frame nor the result.
+
 ## What the suite already holds us to
 
 Worth naming, because it is stricter than a hand-written test would be: `-h`, `-H` and `-V` are

@@ -660,6 +660,182 @@ const DEFAULT_PARAMETERS: [[ReferenceRow; 23]; 4] = [
     ],
 ];
 
+/// `ZSTD_getCParams`'s answer, for `--show-default-cparams` only.
+///
+/// The seven numbers are the reference's own, printed before any `--zstd=` value is pasted over
+/// them. Kept out of [`CompressionParameters`] on purpose: this crate's window is counted in
+/// 128 KiB blocks and cannot go below one, so its `window_log` field reports 17 for a source that
+/// the reference answers with 16. That is harmless for encoding (the whole input is one block)
+/// but wrong for a diagnostic whose whole purpose is the reference's number.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DefaultParameters {
+    pub window_log: u32,
+    pub chain_log: u32,
+    pub hash_log: u32,
+    pub search_log: u32,
+    pub min_match: u32,
+    pub target_length: u32,
+    /// The reference's `ZSTD_strategy` number.
+    pub strategy: u8,
+}
+
+impl DefaultParameters {
+    /// `ZSTD_strategyMap`'s name, as `printDefaultCParams` prints it.
+    pub const fn strategy_name(self) -> &'static str {
+        match self.strategy {
+            1 => "ZSTD_fast",
+            2 => "ZSTD_dfast",
+            3 => "ZSTD_greedy",
+            4 => "ZSTD_lazy",
+            5 => "ZSTD_lazy2",
+            6 => "ZSTD_btlazy2",
+            7 => "ZSTD_btopt",
+            8 => "ZSTD_btultra",
+            9 => "ZSTD_btultra2",
+            _ => "",
+        }
+    }
+}
+
+/// `ZSTD_highbit32`: the index of the highest set bit, for a non-zero value.
+const fn highbit32(value: u32) -> u32 {
+    31 - value.leading_zeros()
+}
+
+/// `ZSTD_getCParams(level, src_size, dict_size)` with the same `srcSizeHint == 0` rule as the
+/// public entry point: zero means "unknown", not "an empty source".
+///
+/// `src_size` is `None` for standard input and for a source the run cannot stat, which is the
+/// reference's `ZSTD_CONTENTSIZE_UNKNOWN`. `dict_size` is zero when the run has no `-D`.
+#[must_use]
+pub fn default_parameters(
+    level: i32,
+    src_size: Option<u64>,
+    dict_size: usize,
+) -> DefaultParameters {
+    const KB: u64 = 1024;
+    const MAX_WINDOW_RESIZE: u64 = 1 << 30;
+    const CONTENT_SIZE_UNKNOWN: u64 = u64::MAX;
+
+    // `ZSTD_getCParams` maps a zero `srcSizeHint` to unknown.
+    let src_size = match src_size {
+        Some(0) => None,
+        other => other,
+    };
+    let unknown = src_size.is_none();
+    let src = src_size.unwrap_or(CONTENT_SIZE_UNKNOWN);
+    let dict = dict_size as u64;
+
+    // `ZSTD_getCParamRowSize`: unknown size with a dictionary adds the reference's 500-byte
+    // allowance (the addition wraps exactly as it does there, because `srcHint` is `UNKNOWN`).
+    let row_size = if unknown {
+        if dict == 0 {
+            CONTENT_SIZE_UNKNOWN
+        } else {
+            CONTENT_SIZE_UNKNOWN.wrapping_add(dict).wrapping_add(500)
+        }
+    } else {
+        src.wrapping_add(dict)
+    };
+    let table = usize::from(row_size <= 256 * KB)
+        + usize::from(row_size <= 128 * KB)
+        + usize::from(row_size <= 16 * KB);
+
+    const DEFAULT_LEVEL: i32 = 3;
+    let mut row = match level {
+        0 => DEFAULT_PARAMETERS[table][DEFAULT_LEVEL as usize],
+        negative if negative < 0 => DEFAULT_PARAMETERS[table][0],
+        positive => DEFAULT_PARAMETERS[table][positive.min(22) as usize],
+    };
+    let mut window_log = row.window_log;
+    let mut hash_log = row.hash_log;
+    let mut chain_log = row.chain_log;
+    if level < 0 {
+        // `ZSTD_minCLevel()` is the floor the reference clamps the acceleration to, so a request
+        // below it reports the floor's `targetLength`.
+        row.target_length = (-level.max(-131_072)) as u32;
+    }
+
+    // `ZSTD_adjustCParams_internal`, first half: the window follows source plus dictionary.
+    if !unknown && src <= MAX_WINDOW_RESIZE && dict <= MAX_WINDOW_RESIZE {
+        let total = src.wrapping_add(dict);
+        let src_log = if total < (1 << 6) {
+            6
+        } else {
+            highbit32((total - 1) as u32) + 1
+        };
+        if window_log > src_log {
+            window_log = src_log;
+        }
+    }
+    // Second half, only when the source size is known.
+    if !unknown {
+        let dict_and_window_log = if dict == 0 {
+            window_log
+        } else {
+            let window_size = 1u64 << window_log;
+            let dict_and_window_size = dict.wrapping_add(window_size);
+            if window_size >= dict.wrapping_add(src) {
+                window_log
+            } else if dict_and_window_size >= (1u64 << 31) {
+                31
+            } else {
+                highbit32((dict_and_window_size - 1) as u32) + 1
+            }
+        };
+        let bt = u32::from(matches!(
+            row.strategy,
+            ReferenceStrategy::BtLazy2
+                | ReferenceStrategy::BtOpt
+                | ReferenceStrategy::BtUltra
+                | ReferenceStrategy::BtUltra2
+        ));
+        let cycle_log = chain_log - bt;
+        if hash_log > dict_and_window_log + 1 {
+            hash_log = dict_and_window_log + 1;
+        }
+        if cycle_log > dict_and_window_log {
+            chain_log -= cycle_log - dict_and_window_log;
+        }
+    }
+    if window_log < 10 {
+        window_log = 10;
+    }
+    // The row finder's own cap: `ZSTD_adjustCParams_internal` assumes it is on unless disabled,
+    // and `auto` resolves to on for the supported strategies above a 14-bit window.
+    let row_finder_supported = matches!(
+        row.strategy,
+        ReferenceStrategy::Greedy | ReferenceStrategy::Lazy | ReferenceStrategy::Lazy2
+    );
+    if row_finder_supported && window_log > 14 {
+        let row_log = row.search_log.clamp(4, 6);
+        let max_hash_log = 32 - 8 + row_log;
+        if hash_log > max_hash_log {
+            hash_log = max_hash_log;
+        }
+    }
+
+    DefaultParameters {
+        window_log,
+        chain_log,
+        hash_log,
+        search_log: row.search_log,
+        min_match: row.min_match,
+        target_length: row.target_length,
+        strategy: match row.strategy {
+            ReferenceStrategy::Fast => 1,
+            ReferenceStrategy::DFast => 2,
+            ReferenceStrategy::Greedy => 3,
+            ReferenceStrategy::Lazy => 4,
+            ReferenceStrategy::Lazy2 => 5,
+            ReferenceStrategy::BtLazy2 => 6,
+            ReferenceStrategy::BtOpt => 7,
+            ReferenceStrategy::BtUltra => 8,
+            ReferenceStrategy::BtUltra2 => 9,
+        },
+    }
+}
+
 impl CompressionParameters {
     /// `printActualCParams`'s line (`zstdcli.c:770`): the reference's own seven columns.
     ///
@@ -858,6 +1034,15 @@ impl CompressionParameters {
         if let Some(search_log) = value(overrides.search_log) {
             parameters.search_log = Some(search_log);
         }
+        // The strategy is applied before `minMatch` because the clamp below is the *final*
+        // match finder's, and the row's strategy may not be the one the user asked for. The
+        // reference does not clamp at resolution at all - each finder clamps at use - so its
+        // order is irrelevant there; ours has to reproduce the final strategy's clamp.
+        if let Some(strategy) = value(overrides.strategy) {
+            if let Some(strategy) = Strategy::from_reference_id(strategy) {
+                parameters.strategy = strategy;
+            }
+        }
         if let Some(min_match) = value(overrides.min_match) {
             // The match finders clamp `minMatch` themselves, and the bounds differ by search:
             // `zstd_fast.c` and `zstd_double_fast.c` hash exactly `minMatch` bytes (4..7),
@@ -865,6 +1050,13 @@ impl CompressionParameters {
             // `BOUNDED(3, minMatch, 6)`. Without the clamp `--zstd=mml=7` at `-19` asked this
             // port's tree for a seven-byte key where the reference uses six: 29 222 bytes against
             // its 28 482 on 100 000 bytes of `datagen`.
+            //
+            // The clamp must read the *overridden* strategy: at level 3 the row is `dfast`, whose
+            // 4..=7 range kept a requested 7, and `--zstd=mml=7,strategy=7` then moved the row
+            // onto `btopt` with a seven-byte key the reference never uses. Measured on 1 MiB of
+            // `datagen -s3`: 312 733 bytes and a different frame against the reference's 314 783;
+            // our `mml=6` cell is the one that matches, and the reference's own `mml=6` and
+            // `mml=7` frames are byte-identical because `zstd_opt.c` clamps at use.
             let (floor, cap) = match parameters.strategy {
                 Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => (3, 6),
                 Strategy::Fast | Strategy::DFast => (4, 7),
@@ -874,11 +1066,6 @@ impl CompressionParameters {
         }
         if let Some(target_length) = value(overrides.target_length) {
             parameters.target_length = Some(target_length);
-        }
-        if let Some(strategy) = value(overrides.strategy) {
-            if let Some(strategy) = Strategy::from_reference_id(strategy) {
-                parameters.strategy = strategy;
-            }
         }
         parameters = parameters.adjusted_to_source(src_size);
         // `nbAttempts = 1 << searchLog` is what the row's chain depth records, and a strategy
@@ -1461,6 +1648,44 @@ mod tests {
         assert_eq!(row.with_overrides(&three, Some(100_000)).min_match, 3);
     }
 
+    /// The clamp follows the strategy the user asked for, not the one the level's row names.
+    ///
+    /// `ZSTD_getCParamsFromCCtxParams` pastes every override over the row and each match finder
+    /// clamps `minMatch` when it runs, so the effective bound always belongs to the final
+    /// strategy. Applying our clamp before the `strategy` override read level 3's `dfast` row
+    /// (4..=7) and let a requested 7 through to `btopt`, which hashes six bytes.
+    ///
+    /// Measured on 1 MiB of `datagen -s3` at the default level: the reference writes 314 783
+    /// bytes for both `--zstd=mml=7,strategy=7` and `--zstd=mml=6,strategy=7` (byte-identical
+    /// frames), while this port wrote 312 733 for the first before the reorder.
+    #[test]
+    fn min_match_is_clamped_by_the_overridden_strategy() {
+        let level_three =
+            CompressionParameters::for_size(CompressionLevel::numeric(3), Some(1 << 20));
+        assert_eq!(level_three.strategy, Strategy::DFast);
+        let opt = CompressionParameterOverrides {
+            min_match: Some(7),
+            strategy: Some(7),
+            ..CompressionParameterOverrides::default()
+        };
+        let resolved = level_three.with_overrides(&opt, Some(1 << 20));
+        assert_eq!(resolved.strategy, Strategy::BtOpt);
+        assert_eq!(resolved.min_match, 6);
+
+        // And the other direction: an optimal row moved onto `fast` keeps the 7 its finder reads.
+        let level_sixteen =
+            CompressionParameters::for_size(CompressionLevel::numeric(16), Some(1 << 20));
+        assert_eq!(level_sixteen.strategy, Strategy::BtOpt);
+        let fast = CompressionParameterOverrides {
+            min_match: Some(7),
+            strategy: Some(1),
+            ..CompressionParameterOverrides::default()
+        };
+        let resolved = level_sixteen.with_overrides(&fast, Some(1 << 20));
+        assert_eq!(resolved.strategy, Strategy::Fast);
+        assert_eq!(resolved.min_match, 7);
+    }
+
     /// `fast` and `dfast` use `minMatch` as their hash key length and accept the whole 4..=7
     /// range: `-3 --zstd=mml=7` is 32 931 bytes against 31 762 at the row's 5.
     #[test]
@@ -1476,6 +1701,84 @@ mod tests {
             ..CompressionParameterOverrides::default()
         };
         assert_eq!(row.with_overrides(&short, Some(100_000)).min_match, 4);
+    }
+
+    /// `--show-default-cparams`'s numbers, against the reference's own output.
+    ///
+    /// Captured with `/ref/build-mt/zstd --show-default-cparams` on `datagen -g1000000 -s3` (and
+    /// a 70 000-byte dictionary for the last case), which is the only oracle for this diagnostic:
+    /// the crate's `window_log` is counted in 128 KiB blocks and reports 17 for a source the
+    /// reference answers with 16, so reusing it here would print a different table.
+    #[test]
+    fn default_cparams_match_the_reference() {
+        let level_three = default_parameters(3, Some(1_000_000), 0);
+        assert_eq!(
+            level_three,
+            DefaultParameters {
+                window_log: 20,
+                chain_log: 16,
+                hash_log: 17,
+                search_log: 1,
+                min_match: 5,
+                target_length: 0,
+                strategy: 2,
+            }
+        );
+        let level_nineteen = default_parameters(19, Some(1_000_000), 0);
+        assert_eq!(
+            level_nineteen,
+            DefaultParameters {
+                window_log: 20,
+                chain_log: 21,
+                hash_log: 21,
+                search_log: 7,
+                min_match: 3,
+                target_length: 256,
+                strategy: 9,
+            }
+        );
+        // A dictionary moves the window to the log of source plus dictionary, but not the band:
+        // 1 070 000 bytes is still the "default" row, whose 21-bit window now just fits.
+        assert_eq!(
+            default_parameters(3, Some(1_000_000), 70_000),
+            DefaultParameters {
+                window_log: 21,
+                chain_log: 16,
+                hash_log: 17,
+                search_log: 1,
+                min_match: 5,
+                target_length: 0,
+                strategy: 2,
+            }
+        );
+        // Unknown size keeps the row's window and tables: `zstd --show-default-cparams -` prints
+        // 21/16/17/1/5/0/dfast.
+        assert_eq!(
+            default_parameters(3, None, 0),
+            DefaultParameters {
+                window_log: 21,
+                chain_log: 16,
+                hash_log: 17,
+                search_log: 1,
+                min_match: 5,
+                target_length: 0,
+                strategy: 2,
+            }
+        );
+        // A 70 000-byte file is the <=128 KB row, window 17 above the 16 the block count reports.
+        assert_eq!(
+            default_parameters(3, Some(70_000), 0),
+            DefaultParameters {
+                window_log: 17,
+                chain_log: 15,
+                hash_log: 16,
+                search_log: 2,
+                min_match: 5,
+                target_length: 0,
+                strategy: 2,
+            }
+        );
+        assert_eq!(level_three.strategy_name(), "ZSTD_dfast");
     }
 
     /// The table, spelled out. `from_level` is a transcription of what the encoder did before this

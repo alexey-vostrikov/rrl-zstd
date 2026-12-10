@@ -4,6 +4,19 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* CLI: `--zstd=mml=7,strategy=7` is byte-identical to the reference again. Two port artefacts
+  read `minMatch` where the reference reads the strategy's own floor: the per-finder clamp was
+  applied before the `strategy` override (level 3's `dfast` row kept a seven-byte key for
+  `btopt`, 312 733 bytes against 314 783 on 1 MiB of `datagen -s3`), and the repeat-offset count
+  rejected runs shorter than `minMatch` although the reference tests four bytes
+  (`MEM_read32` / `count_match_back_at`). The `largeDictionary.c` parameters are now equal at
+  1/16/64 MiB, and the 70-cell `mml` x `strategy` grid is 70/70 in both layouts
+* `scripts/param-grid.sh`: the `mml` x `strategy` x {default, -19} byte-parity gate, 70 cells per
+  layout, `cmp` only; an empty run prints `0 из 0` and exits 1
+* CLI: implement `--show-default-cparams`, the reference's seven-column `ZSTD_getCParams` table,
+  including dictionary size, unknown-size input, recursive input and the decompression refusal;
+  `--trace`, `--trace-file-stat` and the two `--fake-*-is-console` flags are refused by name, and
+  `--mmap-dict`/`--no-mmap-dict` are accepted (the dictionary is read into memory)
 * CLI: implement the `-b` benchmark mode: `-e`/`-i`/`-S`/`-B`, compression and decompression
   measurement, multi-file decode-only with `ZSTD_findDecompressedSize` and the reference's
   `Error 30`/`Error 32` outcomes

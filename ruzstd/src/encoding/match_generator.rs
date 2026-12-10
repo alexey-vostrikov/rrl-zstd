@@ -1155,9 +1155,14 @@ impl RowFinder {
         // twice. The bounds check `insert` performs is the one two lines up.
         self.insert_hashed(hash, pos);
         self.next_to_insert = pos + 1;
-        // The reference's caller applies `minMatch` to the returned length; `best` above tracks
-        // every improvement from four bytes so the pre-check can prune, so the filter is here.
-        best.filter(|(_, length)| *length >= self.mls)
+        // `ZSTD_RowFindBestMatch` returns anything longer than its `ml = 4 - 1`: `minMatch` is the
+        // *key* length, not the shortest match the finder may report. The lazy caller accepts
+        // `ml2` whenever it beats the incumbent and only tests `matchLength < 4` afterwards, so a
+        // six-byte key can still produce a four-byte match. Filtering here at `self.mls` dropped
+        // those: on 1 MiB of `datagen -s3` with `--zstd=mml=6,strategy=5` the reference emitted
+        // `1 6415 4` at 96 013 where this port skipped the position and found a seven-byte match
+        // later, 20 bytes smaller overall.
+        best.filter(|(_, length)| *length >= MATCH_ACCEPT_LEN)
     }
 }
 
@@ -5785,7 +5790,12 @@ impl MatchGenerator {
         }
         let last = self.window.last().unwrap();
         let limit = self.block_end().saturating_sub(pos);
-        if limit < self.min_match {
+        // Four, not `min_match`: `minMatch` is the hash-key length of the *search*, while the
+        // repeat test is `MEM_read32(repMatch) == MEM_read32(ip)` and accepts any run of four.
+        // This check used `min_match`, so at `mml=6` a four-byte repeat was rejected and the
+        // parser took a hashed match instead: on 1 MiB of `datagen -s3` the reference emits
+        // `1 6415 4` at 96 013 where this port chose a seven-byte match at offset 3 298.
+        if limit < MATCH_ACCEPT_LEN {
             return 0;
         }
         // Count in the contiguous mirror, not in the window entries. The entries are not
@@ -5800,7 +5810,7 @@ impl MatchGenerator {
         let Some(source_idx) = cursor_idx.checked_sub(offset) else {
             return 0;
         };
-        if self.flat.len() - source_idx < self.min_match {
+        if self.flat.len() - source_idx < MATCH_ACCEPT_LEN {
             return 0;
         }
         let cursor = &self.flat[cursor_idx..];
@@ -5811,7 +5821,7 @@ impl MatchGenerator {
         // pre-check of its own this function scanned far more than it matched: on
         // incompressible data the uncapped overlap scan cost the matcher a second
         // pass over every position (random-016k: 6.6 -> 12.7 ms debug).
-        let pre = offset.min(self.min_match - 1).min(limit);
+        let pre = offset.min(MATCH_ACCEPT_LEN).min(limit);
         if pre > 0 && !Self::short_eq(&cursor[..pre], &source[..pre]) {
             return 0;
         }

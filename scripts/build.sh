@@ -22,6 +22,11 @@
 #   scripts/build.sh check    dev-profile type check, seconds    - the edit loop
 #   scripts/build.sh test     dev-profile tests
 #
+# `RRL_REFERENCE_MOUNT` adds a read-only mount of a host directory at the path the tests default
+# to inside the container (`/tmp/.cache/rrl-zstd-ref/1.6.0`, because `HOME=/tmp` there). `none`
+# means no mount. `scripts/tests.sh` sets it from `RRL_REFERENCE_MOUNT` or auto-detects the
+# single-threaded reference build; see `docs/tests-from-upstream.md`.
+#
 # Every mode prints the elapsed time and the md5 of the binary it produced: a warm rebuild that
 # reports the same number is a no-op, and a changed source that reports the same md5 did not
 # rebuild.
@@ -35,6 +40,10 @@ CACHE=${RRL_CACHE:-$HOME/.cache/rrl}
 CLI_DIR=${RRL_CLI_TARGET:-$CACHE/target-cli}
 IR_DIR=${RRL_IR_TARGET:-$CACHE/zst-ir}
 FEATURES="cli,lzma,lz4,zlib"
+REFERENCE_MOUNT=${RRL_REFERENCE_MOUNT:-}
+if [ "$REFERENCE_MOUNT" = none ]; then
+    REFERENCE_MOUNT=
+fi
 
 cd "$(dirname "$0")/.."
 
@@ -45,13 +54,17 @@ run() {
     target_dir=$1
     shift
     start=$(date +%s)
-    docker run --rm \
-        -v "$PWD:/w" \
+    set -- -v "$PWD:/w" \
         -v rrl-cargo-bullseye:/cargo \
         -v "$target_dir:/target" \
         -w /w -u "$(id -u):$(id -g)" \
         -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
         "$@"
+    # Prepended so the reference is at the tests' default HOME path, not a checkout-relative one.
+    if [ -n "$REFERENCE_MOUNT" ]; then
+        set -- -v "$REFERENCE_MOUNT:/tmp/.cache/rrl-zstd-ref/1.6.0:ro" "$@"
+    fi
+    docker run --rm "$@"
     echo "build: $(($(date +%s) - start)) s in $target_dir"
 }
 

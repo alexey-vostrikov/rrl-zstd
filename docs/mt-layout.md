@@ -180,6 +180,18 @@ every corpus file is at most 65 KiB, below the first boundary.
 
 ## Gates
 
+* `ruzstd/tests/mt_layout.rs` runs inside `cargo test`. At 1, 4 and 8 MiB, level 3, it compares the
+  default frame with the `build-mt` reference and the `--single-thread` frame with the
+  `build-bullseye` reference (`cmp`, with both md5s printed). The 1 MiB control requires both
+  layouts to be the same frame; 4 and 8 MiB require both the frames and the references to differ.
+  It also requires `-T1 = -T2 = -T4` at levels 3, 5 and 9 on 8 MiB, and ten runs of one
+  `-T4 -B512K` command on 4 MiB (eight jobs) to produce one md5. A missing or empty reference is a
+  panic naming the path, not a skip.
+* `scripts/tests.sh` mounts both references, sums every test binary's tally, and prints the
+  breakdown, for example `сверок с эталоном: 12, пропущено 0 — 9 single + 3 mt`. It fails if the
+  breakdown line is missing, if any comparison was skipped, or if the MT column is zero, so the MT
+  half cannot silently disappear. `RRL_MT_REFERENCE_MOUNT=none` makes the MT test fail with the
+  paths it searched.
 * `scripts/mt-boundary.sh` prints the reference's single-vs-MT verdict as before; with `RRL_OUR`
   it adds our MT and single-thread sizes and a final column that reads РАВЕН only when both match
   the corresponding reference frame.

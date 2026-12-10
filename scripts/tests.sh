@@ -7,16 +7,18 @@
 # `--nocapture`. The command was retyped from chat messages each time, so a run without the mount
 # looked exactly like a run with it. This script is that command, with the tally checked.
 #
-# THE MOUNT. Tests look for `$HOME/.cache/rrl-zstd-ref/1.6.0/zstd`; in the container `HOME=/tmp`,
-# so the host directory is mounted there. By default this script mounts
-# `~/.cache/rrl-zstd-ref/build-bullseye` if it exists - the single-threaded build documented in
-# `docs/tests-from-upstream.md`. Set `RRL_REFERENCE_MOUNT` to another directory, or to `none` to
-# prove the no-reference path.
+# THE TWO MOUNTS. Tests look for `$HOME/.cache/rrl-zstd-ref/1.6.0/zstd` and
+# `$HOME/.cache/rrl-zstd-ref/build-mt/zstd`; in the container `HOME=/tmp`, so the host directories
+# are mounted there. By default this script mounts `~/.cache/rrl-zstd-ref/build-bullseye` - the
+# single-threaded build documented in `docs/tests-from-upstream.md` - and
+# `~/.cache/rrl-zstd-ref/build-mt`, the multithreaded build whose layout is the CLI's default.
+# Set `RRL_REFERENCE_MOUNT` or `RRL_MT_REFERENCE_MOUNT` to another directory, or to `none`.
 #
 # EXIT
-#   non-zero if the suite fails, if it printed no tally at all, or if `RRL_REQUIRE_REFERENCE=1`
-#   and `сверок с эталоном` is zero. An ordinary skip is green; a required-and-missing oracle is
-#   not.
+#   non-zero if the suite fails, if it printed no tally or no layout breakdown, if any comparison
+#   was skipped, if no MT-layout comparison was made, or if `RRL_REQUIRE_REFERENCE=1` and
+#   `сверок с эталоном` is zero. There is no green no-reference path any more: the MT layout is a
+#   required half of the gate, not an optional extra.
 set -u
 
 cd "$(dirname "$0")/.." || exit 1
@@ -47,6 +49,34 @@ case "$mount" in
         ;;
 esac
 
+# The MT reference is the second oracle: the default frame is compared with it, and the
+# single-threaded build is the wrong oracle for that layout. `scripts/build.sh` mounts it at the
+# tests' default path. `none` removes the mount on purpose; the MT test then fails with the path it
+# searched, which is the loud refusal this gate wants.
+if [ "${RRL_MT_REFERENCE_MOUNT+x}" = x ]; then
+    mt_mount=$RRL_MT_REFERENCE_MOUNT
+else
+    mt_mount="$HOME/.cache/rrl-zstd-ref/build-mt"
+    [ -d "$mt_mount" ] || mt_mount=
+fi
+case "$mt_mount" in
+    ""|none) mt_mount= ;;
+    *)
+        if [ ! -d "$mt_mount" ]; then
+            echo "tests: no MT reference directory at $mt_mount" >&2
+            exit 2
+        fi
+        mt_mount=$(cd "$mt_mount" && pwd) || exit 2
+        if [ ! -e "$mt_mount/zstd" ] && [ -e "$mt_mount/programs/zstd" ]; then
+            mt_mount=$mt_mount/programs
+        fi
+        if [ ! -e "$mt_mount/zstd" ]; then
+            echo "tests: MT reference directory $mt_mount has no zstd" >&2
+            exit 2
+        fi
+        ;;
+esac
+
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 
@@ -55,23 +85,65 @@ if [ -n "$mount" ]; then
 else
     echo "tests: reference not mounted"
 fi
+if [ -n "$mt_mount" ]; then
+    echo "tests: MT reference mounted from $mt_mount"
+else
+    echo "tests: MT reference not mounted; the MT-layout test must fail, not skip"
+fi
 
-RRL_REFERENCE_MOUNT=$mount sh scripts/build.sh test >"$log" 2>&1
+RRL_REFERENCE_MOUNT=$mount RRL_MT_REFERENCE_MOUNT=$mt_mount sh scripts/build.sh test >"$log" 2>&1
 status=$?
 cat "$log"
 
-tally=$(grep -E '^сверок с эталоном: [0-9]+, пропущено [0-9]+$' "$log" | tail -n 1)
-if [ -z "$tally" ]; then
+# Each test binary that compares against an oracle prints one total line. Sum them: more than one
+# binary contributes (the CLI suite and the MT-layout suite).
+tally_lines=$(grep -E '^сверок с эталоном: [0-9]+, пропущено [0-9]+$' "$log")
+if [ -z "$tally_lines" ]; then
     echo "tests: the run printed no reference tally; that is a failure, not zero" >&2
     exit 1
 fi
+compared=0
+skipped=0
+while IFS= read -r tally; do
+    compared=$((compared + $(printf '%s\n' "$tally" | sed -E 's/^сверок с эталоном: ([0-9]+), пропущено ([0-9]+)$/\1/')))
+    skipped=$((skipped + $(printf '%s\n' "$tally" | sed -E 's/^сверок с эталоном: ([0-9]+), пропущено ([0-9]+)$/\2/')))
+done <<EOF
+$tally_lines
+EOF
 
-compared=$(printf '%s\n' "$tally" | sed -E 's/^сверок с эталоном: ([0-9]+), пропущено ([0-9]+)$/\1/')
-skipped=$(printf '%s\n' "$tally" | sed -E 's/^сверок с эталоном: ([0-9]+), пропущено ([0-9]+)$/\2/')
-echo "tests: $tally (сверок=$compared, пропущено=$skipped)"
+# The breakdown is printed by the same binaries from counters, not recomputed from the total. A
+# missing line means a whole layout was not exercised, so it is a failure even when the total line
+# happens to exist.
+layout_lines=$(grep -E '^сверок по раскладкам: [0-9]+ single \+ [0-9]+ mt$' "$log")
+if [ -z "$layout_lines" ]; then
+    echo "tests: the run printed no layout breakdown; the MT layout was not exercised" >&2
+    exit 1
+fi
+single=0
+mt=0
+while IFS= read -r layout; do
+    single=$((single + $(printf '%s\n' "$layout" | sed -E 's/^сверок по раскладкам: ([0-9]+) single \+ ([0-9]+) mt$/\1/')))
+    mt=$((mt + $(printf '%s\n' "$layout" | sed -E 's/^сверок по раскладкам: ([0-9]+) single \+ ([0-9]+) mt$/\2/')))
+done <<EOF
+$layout_lines
+EOF
+
+echo "tests: сверок с эталоном: $compared, пропущено $skipped — $single single + $mt mt"
 
 if [ "$status" -ne 0 ]; then
     exit "$status"
+fi
+if [ "$skipped" -ne 0 ]; then
+    echo "tests: $skipped comparison(s) were skipped; this gate requires both references" >&2
+    exit 1
+fi
+if [ "$mt" -eq 0 ]; then
+    echo "tests: no MT-layout comparison was made; a green run must not skip the MT frame" >&2
+    exit 1
+fi
+if [ "$compared" -ne $((single + mt)) ]; then
+    echo "tests: $compared comparisons but only $((single + mt)) in the layout breakdown" >&2
+    exit 1
 fi
 if [ "${RRL_REQUIRE_REFERENCE:-0}" = 1 ] && [ "$compared" -eq 0 ]; then
     echo "tests: RRL_REQUIRE_REFERENCE=1 but no reference comparison was made" >&2

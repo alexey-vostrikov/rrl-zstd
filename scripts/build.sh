@@ -27,6 +27,10 @@
 # means no mount. `scripts/tests.sh` sets it from `RRL_REFERENCE_MOUNT` or auto-detects the
 # single-threaded reference build; see `docs/tests-from-upstream.md`.
 #
+# `RRL_MT_REFERENCE_MOUNT` does the same for the MT build at
+# `/tmp/.cache/rrl-zstd-ref/build-mt`. The MT-layout test compares the default frame with that
+# build, so `scripts/tests.sh` mounts it as well; without it the test fails instead of skipping.
+#
 # Every mode prints the elapsed time and the md5 of the binary it produced: a warm rebuild that
 # reports the same number is a no-op, and a changed source that reports the same md5 did not
 # rebuild.
@@ -44,6 +48,10 @@ REFERENCE_MOUNT=${RRL_REFERENCE_MOUNT:-}
 if [ "$REFERENCE_MOUNT" = none ]; then
     REFERENCE_MOUNT=
 fi
+MT_REFERENCE_MOUNT=${RRL_MT_REFERENCE_MOUNT:-}
+if [ "$MT_REFERENCE_MOUNT" = none ]; then
+    MT_REFERENCE_MOUNT=
+fi
 
 cd "$(dirname "$0")/.."
 
@@ -60,9 +68,22 @@ run() {
         -w /w -u "$(id -u):$(id -g)" \
         -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
         "$@"
-    # Prepended so the reference is at the tests' default HOME path, not a checkout-relative one.
+    # Prepended so the references are at the tests' default HOME paths, not checkout-relative ones.
     if [ -n "$REFERENCE_MOUNT" ]; then
         set -- -v "$REFERENCE_MOUNT:/tmp/.cache/rrl-zstd-ref/1.6.0:ro" "$@"
+    fi
+    if [ -n "$MT_REFERENCE_MOUNT" ]; then
+        set -- -v "$MT_REFERENCE_MOUNT:/tmp/.cache/rrl-zstd-ref/build-mt:ro" "$@"
+    fi
+    # Overrides name a path *inside* the container, so they have to survive the docker boundary.
+    if [ -n "${RRL_ZSTD_REF:-}" ]; then
+        set -- -e "RRL_ZSTD_REF=$RRL_ZSTD_REF" "$@"
+    fi
+    if [ -n "${RRL_ZSTD_REF_MT:-}" ]; then
+        set -- -e "RRL_ZSTD_REF_MT=$RRL_ZSTD_REF_MT" "$@"
+    fi
+    if [ -n "${RRL_ZSTD_OUR:-}" ]; then
+        set -- -e "RRL_ZSTD_OUR=$RRL_ZSTD_OUR" "$@"
     fi
     docker run --rm "$@"
     echo "build: $(($(date +%s) - start)) s in $target_dir"

@@ -94,6 +94,19 @@ This document records the changes made between versions, starting with version 0
 
 * Apply the per-block decoded size limit to a block's literals, including blocks with no sequences
 * Reject a sequences section header whose Symbol_Compression_Modes sets its reserved bits
+* Tests: the MT frame layout is now a `cargo test` gate instead of only two scripts.
+  `ruzstd/tests/mt_layout.rs` compares the default frame with `build-mt` and `--single-thread`
+  with `build-bullseye` at 1, 4 and 8 MiB, level 3 (`cmp`, both md5s printed): 6 comparisons,
+  3 single + 3 mt. It also requires `-T1 = -T2 = -T4` on 8 MiB at levels 3, 5 and 9, and ten
+  `-T4 -B512K` runs on a 4 MiB input with one expensive and seven cheap jobs to produce the `-T1`
+  frame (`30a423d0427acd0147bc0b0e2603b044`, 524 502 bytes). Release: 2.44 s for the new test,
+  5.86 s to build it. `scripts/tests.sh` mounts both oracles and prints the summed breakdown,
+  `сверок с эталоном: 12, пропущено 0 — 9 single + 3 mt`, failing on a missing breakdown, any
+  skip, or zero MT comparisons. Full run: 566 passed, 0 failed, 57 s. A missing or empty `build-mt`
+  panics with the path (`RRL_MT_REFERENCE_MOUNT=none` exits 101). Red proof: the binary from
+  `9cbebfb^` writes the single-thread frame for the default layout, 1 375 396 bytes, md5
+  `fc1cd1c6d1dd97c9d3d07a4e8f9d2748`, against the MT reference's 1 375 163 bytes, md5
+  `d2196eee98bdd4abc65afee1dd2f132f`, and the test reports both numbers and fails
 
 # After 0.9.0
 

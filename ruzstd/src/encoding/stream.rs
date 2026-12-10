@@ -99,6 +99,16 @@ fn would_block(message: &'static str) -> crate::io::Error {
 /// with the stream. See the module documentation for the shape of a call.
 pub struct CompressStream {
     inner: FrameCompressor<&'static [u8], Vec<u8>, MatchGeneratorDriver>,
+    /// Whether the frame is laid out the way the reference's multithreaded path lays it out.
+    ///
+    /// [`Self::new`] writes the single-threaded layout. A stream that fits one ZSTDMT job - which
+    /// is every source up to the job size the parameters derive - differs from it only in the
+    /// match finder's slide emulation and in which block may carry the last flag; once a source
+    /// spans more than one job the streaming caller would also have to cut job boundaries, and
+    /// this type does not. It is enough for comparing the two layouts on a source of one job, and
+    /// the field is a lie for a larger one, so the CLI's own MT path remains the only writer of
+    /// multi-job frames.
+    mt_layout: bool,
 }
 
 impl CompressStream {
@@ -109,12 +119,54 @@ impl CompressStream {
     pub fn new(level: CompressionLevel) -> Self {
         let mut inner = FrameCompressor::new(level);
         inner.stream_start();
-        Self { inner }
+        Self {
+            inner,
+            mt_layout: false,
+        }
+    }
+
+    /// An encoder for explicit parameters, with the frame's pledge left to `src_size`.
+    ///
+    /// `None` writes a frame that does not state its size, which is what a source arriving in
+    /// pieces genuinely has; `Some` writes the size and lets the decoder use a single segment when
+    /// the window covers it. The parameters are used as given - the caller resolves them for the
+    /// source, as [`super::CompressionParameters::for_size`] and `with_overrides` do - because a
+    /// stream's caller is the only one that knows whether it wants the row resolved for a size it
+    /// may not have.
+    pub fn with_parameters(
+        parameters: super::CompressionParameters,
+        src_size: Option<u64>,
+    ) -> Self {
+        let mut inner = FrameCompressor::with_parameters(parameters, src_size);
+        inner.stream_start();
+        Self {
+            inner,
+            mt_layout: false,
+        }
     }
 
     /// The parameters this encoder will use, for a caller that reports them.
     pub fn parameters(&self) -> &super::CompressionParameters {
         self.inner.parameters()
+    }
+
+    /// Apply a `--zstd=` set before the first chunk, rebuilding the window from the result.
+    pub fn set_compression_parameter_overrides(
+        &mut self,
+        overrides: &super::CompressionParameterOverrides,
+    ) {
+        self.inner.set_compression_parameter_overrides(overrides);
+    }
+
+    /// Write the frame in the default (ZSTDMT) rather than the single-threaded layout.
+    ///
+    /// Only meaningful before the first chunk, and only honest for a source that fits one job -
+    /// see the field's comment. The two layouts coincide on the 64 MiB source the large-dictionary
+    /// test uses, but the flag still has to reach the match finder: the slide emulation and the
+    /// last-block rule are layout properties, not caller-chunking properties.
+    pub fn set_mt_layout(&mut self, enabled: bool) {
+        self.mt_layout = enabled;
+        self.inner.set_mt_layout(enabled);
     }
 
     /// Compress as much of `input` as it can, write what it can into `output`, and report both.
@@ -141,6 +193,11 @@ impl CompressStream {
             // Writes the header into the encoder's own buffer; it leaves with the first block, or
             // with the drain below when no block is due yet.
             self.inner.begin_frame()?;
+            // `begin_frame` starts a run with `job_is_last` clear, which is right for the first
+            // of several ZSTDMT jobs and wrong for the one job this stream writes.
+            if self.mt_layout {
+                self.inner.stream_mark_job_last();
+            }
         }
         self.inner.stream_push(input);
         let read = input.len();

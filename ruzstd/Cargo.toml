@@ -119,3 +119,10 @@ required-features = ["cli"]
 name = "cli"
 path = "tests/cli.rs"
 required-features = ["cli"]
+
+# The scaled `tests/largeDictionary.c` port. It drives the streaming encoder and, for the parity
+# half, the CLI binary, so it lives behind the same feature as the CLI.
+[[test]]
+name = "large_dictionary"
+path = "tests/large_dictionary.rs"
+required-features = ["cli"]

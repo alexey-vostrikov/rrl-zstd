@@ -2314,32 +2314,27 @@ fn compress(
         compressor.set_drain(&mut target);
         compressor.compress();
     } else {
-        // The MT layout is a function of the source and the parameters, so the workers only need
-        // the source and the job plan. The source is read whole first, exactly as the sequential
-        // MT path did; it is one buffer, not one compressed frame per job. `-T1` and the default
-        // run the same jobs inline, so the frame does not depend on the worker count.
+        // The MT layout is a function of the source and the parameters, so the pool only needs
+        // the source and the job plan. It reads one job at a time - the next while the workers
+        // compress the previous ones - and hashes the checksum over the bytes as they arrive, so
+        // neither the whole input nor a second pass over it exists. `-T1` and the default run the
+        // same jobs, so the frame does not depend on the worker count.
         let mut source = SourceHandle::new(Rc::clone(&source_cell));
-        let mut input = Vec::new();
-        source
-            .read_to_end(&mut input)
-            .map_err(|error| format!("cannot read the input: {error}"))?;
-        drop(source);
-        let checksum = if compressor.content_checksum_enabled() {
-            Some(ruzstd::encoding::content_checksum(&input))
-        } else {
-            None
-        };
         let (job_size, overlap) = compressor.mt_job_plan();
         let config = compressor.mt_job_config();
         mt_pool::compress_mt(
             &config,
-            &input,
-            job_size,
-            overlap,
-            options.worker_count() as usize,
-            checksum,
+            &mut source,
+            mt_pool::MtOptions {
+                job_size,
+                overlap,
+                workers: options.worker_count() as usize,
+                frame_checksum: compressor.content_checksum_enabled(),
+                source_size,
+            },
             &mut target,
         )?;
+        drop(source);
     }
     target
         .flush()

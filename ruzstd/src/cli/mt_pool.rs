@@ -8,23 +8,27 @@
 //! frame. Writing by completion would put a later job's bytes before an earlier one's and break
 //! the parity with the reference while still passing a single-threaded test.
 //!
-//! Memory is bounded by the worker count rather than the input: a worker may start job `i` only
-//! when fewer than `2 * workers` jobs are still unwritten, so at most that many compressed jobs
-//! are alive at once (the reference's job queue has the same shape). The source itself is one
-//! buffer the caller already owns.
+//! The source is read as the frame is built, not before it: the coordinator reads job `i + 1`
+//! while the workers compress job `i`, and writes each result as soon as it is next in order. The
+//! XXH64 checksum is accumulated by the reader over the bytes it already has, so there is no
+//! second pass over the input. Memory is bounded by the worker count: a fixed pool of
+//! `workers + 2` job buffers is recycled from the writer back to the reader, and a job keeps its
+//! buffer until its bytes are written, so at most that many source jobs are alive at once. The
+//! buffer is handed to the worker by value and the worker encodes a slice of it directly; the job
+//! is never copied into a request.
 //!
 //! Failures are values, not panics: a thread that cannot be created is reported with the
 //! operating system's message, and a panic inside an encoder is caught and turned into an error
 //! rather than unwinding through a half-written frame.
 
-use std::collections::BTreeMap;
-use std::io::Write;
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc;
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread;
 
-use ruzstd::encoding::{FrameCompressor, MatchGeneratorDriver, MtJobConfig};
+use ruzstd::encoding::{ContentChecksum, FrameCompressor, MatchGeneratorDriver, MtJobConfig};
 
 /// The reference's 64-bit `ZSTDMT_NBWORKERS_MAX`. `-T` above this is not an error - it is clamped,
 /// as `ZSTDMT_compressStream_generic` clamps before creating the pool.
@@ -33,100 +37,146 @@ const MAX_WORKERS: usize = 256;
 /// A job encoder owned by one worker and reused across the jobs it runs.
 type JobEncoder = FrameCompressor<&'static [u8], Vec<u8>, MatchGeneratorDriver>;
 
+/// One job's compressed bytes, or the error that stopped it.
+type JobBytes = Result<Vec<u8>, String>;
+
+/// A finished job on its way back to the writer: its bytes and the source buffer to recycle.
+type CompletedJob = (JobBytes, Vec<u8>);
+
 /// One slice of the source, and where it sits in the frame.
+///
+/// `buffer` is owned by the job from the moment it is read until its compressed bytes are written:
+/// its first `prefix_len` bytes are the previous job's tail and the next `len` are this job's
+/// source. Handing the buffer over rather than copying its slices is what keeps the handoff free
+/// of a second 8 MiB copy per job.
 struct Job {
-    offset: usize,
-    len: usize,
+    index: usize,
+    first: bool,
     last: bool,
+    prefix_len: usize,
+    len: usize,
+    /// The whole source's checksum, present only on the last job (and only when the frame carries
+    /// one).
+    frame_checksum: Option<u32>,
+    buffer: Vec<u8>,
 }
 
-/// What the workers coordinate through: the next job to hand out, the next job the writer still
-/// needs, and whether to stop early.
+/// The work the coordinator hands to the workers.
 #[derive(Default)]
-struct Shared {
-    next_start: usize,
-    next_write: usize,
+struct WorkQueue {
+    jobs: VecDeque<Job>,
+    /// Set when the coordinator stops for any reason, so workers waiting on the condition do not
+    /// outlive a failed run and block the scope's join.
     stop: bool,
 }
 
 /// Set when the coordinator stops for any reason, so workers waiting on the condition do not
 /// outlive a failed run and block the scope's join.
 struct StopOnDrop<'a> {
-    shared: &'a Mutex<Shared>,
+    queue: &'a Mutex<WorkQueue>,
     wake: &'a Condvar,
 }
 
 impl Drop for StopOnDrop<'_> {
     fn drop(&mut self) {
-        let mut state = lock(self.shared);
+        let mut state = lock(self.queue);
         state.stop = true;
         drop(state);
         self.wake.notify_all();
     }
 }
 
-fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
-    // A worker cannot leave this mutex inconsistent - every critical section is a few integer
+fn lock(queue: &Mutex<WorkQueue>) -> MutexGuard<'_, WorkQueue> {
+    // A worker cannot leave this mutex inconsistent - every critical section is a few queue
     // updates - and turning a poisoned mutex into a panic here would be the one panic the pool is
     // not allowed to have.
-    shared
+    queue
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Compress `input` as one ZSTDMT frame, `workers` jobs at a time, writing the frame to `out` in
+/// The shape of one frame that the pool needs beyond the encoder configuration and the source.
+///
+/// A struct rather than five more parameters: they travel together from the job plan and the
+/// command line, and none of them means anything without the other four.
+pub struct MtOptions {
+    /// `mt_job_plan`'s first number, in source bytes.
+    pub job_size: usize,
+    /// `mt_job_plan`'s second number: the previous job's tail seeded as history.
+    pub overlap: usize,
+    /// How many jobs may run at once. Clamped to `[1, 256]` by the pool.
+    pub workers: usize,
+    /// Whether the frame ends with the XXH64 checksum.
+    pub frame_checksum: bool,
+    /// The source's size when the caller knows it, which lets a one-job source stay inline.
+    pub source_size: Option<u64>,
+}
+
+/// Compress `source` as one ZSTDMT frame, `workers` jobs at a time, writing the frame to `out` in
 /// job order.
 ///
 /// `job_size` and `overlap` come from [`ruzstd::encoding::FrameCompressor::mt_job_plan`];
-/// `frame_checksum` is the whole source's content checksum, needed only by the last job. A
-/// `workers` of one runs the jobs inline, without a thread: that is the reference's default
-/// (`init_nbWorkers = 1`) and needs no pool to be correct.
-pub fn compress_mt(
+/// `frame_checksum` says whether the frame ends with the XXH64 checksum, which this function
+/// computes while it reads rather than in a pass of its own. `source_size`, when known, lets a
+/// single-worker run of a one-job source take the inline path - the same frame, without a thread
+/// or a pool for a file smaller than a job.
+///
+/// `workers` of one still reads ahead: the reader fills the next job while the worker compresses
+/// the current one, which is the reference's own shape and the reason `-T1` is not a sequential
+/// read followed by a sequential compression.
+pub fn compress_mt<R: Read + ?Sized>(
     config: &MtJobConfig,
-    input: &[u8],
-    job_size: usize,
-    overlap: usize,
-    workers: usize,
-    frame_checksum: Option<u32>,
+    source: &mut R,
+    options: MtOptions,
     out: &mut dyn Write,
 ) -> Result<(), String> {
+    let MtOptions {
+        job_size,
+        overlap,
+        workers,
+        frame_checksum,
+        source_size,
+    } = options;
     debug_assert!(job_size > 0, "a job must make progress");
-    let jobs = split(input.len(), job_size);
-    let workers = workers.clamp(1, MAX_WORKERS).min(jobs.len());
+    let workers = workers.clamp(1, MAX_WORKERS);
+    // A known source cannot use more workers than it has jobs; asking for them would allocate
+    // buffers and threads for nothing. An unknown source keeps the requested count.
+    let workers = source_size.map_or(workers, |size| {
+        workers.min((size as usize).div_ceil(job_size).max(1))
+    });
 
-    if workers <= 1 {
-        let mut encoder = config.encoder(false);
-        for index in 0..jobs.len() {
-            let bytes = encode_job(
-                config,
-                input,
-                &jobs,
-                index,
-                overlap,
-                frame_checksum,
-                &mut encoder,
-            )?;
-            out.write_all(&bytes)
-                .map_err(|error| format!("cannot write the output: {error}"))?;
-        }
-        return Ok(());
+    // One job and one worker needs no pool: read, compress and write it in place, exactly as the
+    // job walk would. Small files are the common case for the CLI, and a thread would be pure
+    // overhead there. Any larger or unknown source goes through the pipelined path below.
+    if workers == 1 && source_size.is_some_and(|size| size <= job_size as u64) {
+        return compress_inline(config, source, job_size, overlap, frame_checksum, out);
     }
 
-    let shared = Mutex::new(Shared::default());
+    // One buffer is being read while the workers hold the rest; two beyond the workers keep the
+    // reader one job ahead even when every worker is busy. That is the whole memory bound: the
+    // input is never held whole, only this many jobs.
+    let capacity = workers + 2;
+    let queue = Mutex::new(WorkQueue::default());
     let wake = Condvar::new();
-    let (sender, receiver) = mpsc::channel::<(usize, Result<Vec<u8>, String>)>();
-    let limit = workers * 2;
+    let (sender, receiver) = mpsc::channel::<(usize, JobBytes, Vec<u8>)>();
+    let mut buffers: Vec<Vec<u8>> = (0..capacity)
+        .map(|_| vec![0u8; overlap + job_size])
+        .collect();
+    let mut checksum = frame_checksum.then(ContentChecksum::new);
+    let mut tail = vec![0u8; overlap];
+    let mut pending = None;
+    let mut index = 0usize;
+    let mut sent = 0usize;
+    let mut expected = 0usize;
+    let mut ready: BTreeMap<usize, CompletedJob> = BTreeMap::new();
 
     thread::scope(|scope| -> Result<(), String> {
         let _stop = StopOnDrop {
-            shared: &shared,
+            queue: &queue,
             wake: &wake,
         };
-        // References rather than the values: `move` captures each by value, and a `&Mutex` is
-        // `Copy`, so the coordinator below keeps its own handle to the same objects.
-        let shared_ref: &Mutex<Shared> = &shared;
+        let queue_ref: &Mutex<WorkQueue> = &queue;
         let wake_ref: &Condvar = &wake;
-        let jobs_ref: &[Job] = &jobs;
         for number in 0..workers {
             let sender = sender.clone();
             let worker = thread::Builder::new()
@@ -138,47 +188,32 @@ pub fn compress_mt(
                     // the previous one. A fresh encoder per job costs about as much as the
                     // compression on a small job.
                     let mut encoder = config.encoder(false);
-                    // The coordinator only stops a worker between jobs, so every job that started
-                    // is finished (or caught) before the worker looks at `stop` again.
                     loop {
-                        let index = {
-                            let mut state = lock(shared_ref);
+                        let job = {
+                            let mut state = lock(queue_ref);
                             loop {
-                                if state.stop || state.next_start >= jobs_ref.len() {
+                                if state.stop {
                                     return;
                                 }
-                                // Jobs started ahead of the writer, but never more than one
-                                // worker's worth: a slow job N does not let the whole input pile
-                                // up as compressed frames.
-                                if state.next_start < state.next_write + limit {
-                                    break;
+                                if let Some(job) = state.jobs.pop_front() {
+                                    break job;
                                 }
                                 state = wake_ref
                                     .wait(state)
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                             }
-                            let index = state.next_start;
-                            state.next_start += 1;
-                            index
                         };
+                        let index = job.index;
                         // A matcher assertion inside one job must not take the process down in
                         // the middle of a frame; the panic message still reaches stderr through
                         // the default hook, and the coordinator gets an error to report.
                         let result = catch_unwind(AssertUnwindSafe(|| {
-                            encode_job(
-                                config,
-                                input,
-                                jobs_ref,
-                                index,
-                                overlap,
-                                frame_checksum,
-                                &mut encoder,
-                            )
+                            encode_job(config, &job, &mut encoder)
                         }))
                         .unwrap_or_else(|_| {
                             Err(format!("compression worker failed on job {index}"))
                         });
-                        if sender.send((index, result)).is_err() {
+                        if sender.send((index, result, job.buffer)).is_err() {
                             return;
                         }
                     }
@@ -188,74 +223,213 @@ pub fn compress_mt(
             }
         }
         // The workers own the sending ends now. Dropping this one makes a lost worker visible to
-        // `recv` as an error instead of a wait that never ends when every sender is gone.
+        // `recv` as a channel error instead of a wait that never ends.
         drop(sender);
 
-        let mut pending: BTreeMap<usize, Result<Vec<u8>, String>> = BTreeMap::new();
-        let mut expected = 0usize;
-        while expected < jobs.len() {
-            let (index, result) = receiver.recv().map_err(|_| {
-                "a compression worker stopped without finishing its job".to_string()
-            })?;
-            pending.insert(index, result);
-            while let Some(result) = pending.remove(&expected) {
-                let bytes = result?;
-                out.write_all(&bytes)
-                    .map_err(|error| format!("cannot write the output: {error}"))?;
-                expected += 1;
-                {
-                    let mut state = lock(&shared);
-                    state.next_write = expected;
+        let mut done = false;
+        while !done {
+            match buffers.pop() {
+                Some(buffer) => {
+                    let mut job = read_next_job(
+                        source,
+                        buffer,
+                        index,
+                        job_size,
+                        overlap,
+                        &mut tail,
+                        &mut pending,
+                    )?;
+                    if let Some(checksum) = checksum.as_mut() {
+                        checksum.update(&job.buffer[job.prefix_len..job.prefix_len + job.len]);
+                    }
+                    if job.last {
+                        job.frame_checksum = checksum.as_ref().map(ContentChecksum::finish);
+                    }
+                    done = job.last;
+                    index += 1;
+                    sent += 1;
+                    lock(&queue).jobs.push_back(job);
+                    wake.notify_one();
                 }
-                wake.notify_all();
+                // Every buffer is alive - read, queued or compressed but not yet written. Waiting
+                // for one result is the only way forward, and it is progress: the oldest job's
+                // bytes are written and its buffer comes back.
+                None => {
+                    let result = receiver.recv().map_err(|_| {
+                        "a compression worker stopped without finishing its job".to_string()
+                    })?;
+                    accept(result, out, &mut buffers, &mut ready, &mut expected)?;
+                }
+            }
+            while let Ok(result) = receiver.try_recv() {
+                accept(result, out, &mut buffers, &mut ready, &mut expected)?;
             }
         }
+        while expected < sent {
+            let result = receiver.recv().map_err(|_| {
+                "a compression worker stopped without finishing its job".to_string()
+            })?;
+            accept(result, out, &mut buffers, &mut ready, &mut expected)?;
+        }
         Ok(())
-    })?;
+    })
+}
+
+/// Write every result that is next in frame order, and hold the later ones until their turn.
+///
+/// The buffer of a written job goes straight back to the reader; that is what keeps the pool
+/// bounded by `workers + 2` source buffers whatever the input length.
+fn accept(
+    result: (usize, JobBytes, Vec<u8>),
+    out: &mut dyn Write,
+    buffers: &mut Vec<Vec<u8>>,
+    ready: &mut BTreeMap<usize, CompletedJob>,
+    expected: &mut usize,
+) -> Result<(), String> {
+    let (index, result, buffer) = result;
+    ready.insert(index, (result, buffer));
+    while let Some((result, buffer)) = ready.remove(expected) {
+        let bytes = result?;
+        out.write_all(&bytes)
+            .map_err(|error| format!("cannot write the output: {error}"))?;
+        *expected += 1;
+        buffers.push(buffer);
+    }
     Ok(())
 }
 
-/// Cut the source into jobs exactly as the sequential layout does: `job_size` bytes each, and a
-/// final empty job when the source ends on a boundary, so the last job can still carry the last
-/// block and the checksum.
-fn split(total: usize, job_size: usize) -> Vec<Job> {
-    let mut jobs = Vec::new();
-    let mut offset = 0usize;
+/// The single-worker walk for a source that is known to fit in one job.
+fn compress_inline<R: Read + ?Sized>(
+    config: &MtJobConfig,
+    source: &mut R,
+    job_size: usize,
+    overlap: usize,
+    frame_checksum: bool,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let mut encoder = config.encoder(false);
+    let mut checksum = frame_checksum.then(ContentChecksum::new);
+    let mut tail = vec![0u8; overlap];
+    let mut pending = None;
+    let mut buffer = vec![0u8; overlap + job_size];
+    let mut index = 0usize;
     loop {
-        let len = (total - offset).min(job_size);
-        let last = offset + len == total;
-        jobs.push(Job { offset, len, last });
-        if last {
-            return jobs;
+        let mut job = read_next_job(
+            source,
+            buffer,
+            index,
+            job_size,
+            overlap,
+            &mut tail,
+            &mut pending,
+        )?;
+        if let Some(checksum) = checksum.as_mut() {
+            checksum.update(&job.buffer[job.prefix_len..job.prefix_len + job.len]);
         }
-        offset += len;
+        let last = job.last;
+        if last {
+            job.frame_checksum = checksum.as_ref().map(ContentChecksum::finish);
+        }
+        let bytes = encode_job(config, &job, &mut encoder)?;
+        out.write_all(&bytes)
+            .map_err(|error| format!("cannot write the output: {error}"))?;
+        buffer = job.buffer;
+        if last {
+            return Ok(());
+        }
+        index += 1;
     }
 }
 
-/// Compress job `index` on its own encoder. The prefix is the previous job's tail; the first job
-/// carries any dictionary or `--patch-from` history, as the sequential layout does.
-fn encode_job(
-    config: &MtJobConfig,
-    input: &[u8],
-    jobs: &[Job],
+/// Read job `index` into `buffer`: the previous job's tail first, then this job's source bytes.
+///
+/// The reader fills the job exactly. When the buffer comes back full, one more byte is read to
+/// learn whether a next job exists; it is kept in `pending` and becomes the first byte of that
+/// job, so it is neither lost nor counted in this job's checksum. The caller hashes the returned
+/// job's bytes, in source order, which is what makes the checksum one pass with the read.
+#[allow(clippy::too_many_arguments)]
+fn read_next_job<R: Read + ?Sized>(
+    source: &mut R,
+    mut buffer: Vec<u8>,
     index: usize,
+    job_size: usize,
     overlap: usize,
-    frame_checksum: Option<u32>,
-    reused: &mut JobEncoder,
-) -> Result<Vec<u8>, String> {
-    let job = &jobs[index];
+    tail: &mut [u8],
+    pending: &mut Option<u8>,
+) -> Result<Job, String> {
     let first = index == 0;
-    let prefix = if first || overlap == 0 {
+    let prefix_len = if first { 0 } else { overlap };
+    if prefix_len > 0 {
+        buffer[..prefix_len].copy_from_slice(tail);
+    }
+    let (len, last) = read_into(source, &mut buffer, prefix_len, job_size, pending)?;
+    if !last && overlap > 0 {
+        tail.copy_from_slice(&buffer[prefix_len + len - overlap..prefix_len + len]);
+    }
+    Ok(Job {
+        index,
+        first,
+        last,
+        prefix_len,
+        len,
+        frame_checksum: None,
+        buffer,
+    })
+}
+
+/// Fill `buffer[start..start + want]` from `source`, returning how many bytes were read and
+/// whether the source ended.
+///
+/// A short read is not end of file; only a zero-length read is. `pending` carries the lookahead
+/// byte that proved the previous full job was not the last one.
+fn read_into<R: Read + ?Sized>(
+    source: &mut R,
+    buffer: &mut [u8],
+    start: usize,
+    want: usize,
+    pending: &mut Option<u8>,
+) -> Result<(usize, bool), String> {
+    let mut filled = 0usize;
+    if let Some(byte) = pending.take() {
+        buffer[start] = byte;
+        filled = 1;
+    }
+    while filled < want {
+        match source.read(&mut buffer[start + filled..start + want]) {
+            Ok(0) => return Ok((filled, true)),
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(format!("cannot read the input: {error}")),
+        }
+    }
+    let mut one = [0u8; 1];
+    loop {
+        match source.read(&mut one) {
+            Ok(0) => return Ok((filled, true)),
+            Ok(_) => {
+                *pending = Some(one[0]);
+                return Ok((filled, false));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(format!("cannot read the input: {error}")),
+        }
+    }
+}
+
+/// Compress job `job` on its own encoder. The prefix is the previous job's tail; the first job
+/// carries any dictionary or `--patch-from` history, as the sequential layout does.
+fn encode_job(config: &MtJobConfig, job: &Job, reused: &mut JobEncoder) -> Result<Vec<u8>, String> {
+    let prefix = if job.first || job.prefix_len == 0 {
         None
     } else {
-        Some(&input[job.offset - overlap..job.offset])
+        Some(&job.buffer[..job.prefix_len])
     };
-    let bytes = &input[job.offset..job.offset + job.len];
+    let bytes = &job.buffer[job.prefix_len..job.prefix_len + job.len];
     // The frame's first job is the only one that loads the dictionary or `--patch-from` history,
     // and only one worker ever gets it. Building a separate encoder for it keeps the reuse
     // correct for the rest, at the cost of one encoder for the whole frame.
     let mut owned;
-    let encoder: &mut JobEncoder = if first {
+    let encoder: &mut JobEncoder = if job.first {
         owned = config.encoder(true);
         &mut owned
     } else {
@@ -263,7 +437,7 @@ fn encode_job(
     };
     encoder.set_drain(Vec::new());
     encoder
-        .try_compress_mt_job(bytes, prefix, first, job.last, frame_checksum)
+        .try_compress_mt_job(bytes, prefix, job.first, job.last, job.frame_checksum)
         .map_err(|error| error.to_string())?;
     encoder
         .take_drain()

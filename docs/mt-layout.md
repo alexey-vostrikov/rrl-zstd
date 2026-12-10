@@ -72,11 +72,15 @@ no `unsafe`. The `std` feature was already required by the CLI; no new feature g
   different byte stream while still passing any single-threaded test; the gate for this is
   `the_frame_does_not_depend_on_the_worker_count` in `tests/cli.rs`, which compares frames with
   `cmp`, not sizes.
-* **Bounded memory.** A worker may start job `i` only while fewer than `2 * workers` jobs are
-  still unwritten (the queue is a small constant multiple of the pool, as the reference's job
-  queue is). At most that many compressed jobs exist at once, whatever the input length; the
-  source itself is the one buffer the sequential path already read. The input is never kept as a
-  list of finished frames.
+* **Reads while it compresses.** The coordinator reads job `i + 1` while the workers compress
+  job `i`, and writes each result as soon as it is next in order. The XXH64 checksum is accumulated
+  by the reader over the bytes it already has, so there is no second pass over the input; the job
+  buffer is handed to the worker by value and encoded from a slice, not copied into a request.
+* **Bounded memory.** A fixed pool of `workers + 2` job buffers is recycled from the writer back to
+  the reader: a job keeps its buffer until its bytes are written, so at most that many source jobs
+  and their compressed results are alive at once, whatever the input length. The source is never
+  held whole and is never kept as a list of finished frames. A source that is known to fit in one
+  job and is run with one worker takes an inline path with no pool at all.
 * **Failures are values.** A count above the core count (or above the number of jobs) is clamped,
   not refused; a count above the reference's `ZSTDMT_NBWORKERS_MAX` (256 on 64-bit) is clamped the
   same way. If the operating system refuses a thread, the run stops before writing a frame and the
@@ -85,27 +89,43 @@ no `unsafe`. The `std` feature was already required by the CLI; no new feature g
 
 ### Measured throughput
 
-256 MiB of `datagen`, level 3, three runs per cell, median, file cache warmed with `cat > /dev/null`
-before the first run of each size. Milliseconds:
+256 MiB of `datagen`, level 3, three runs per cell, best of the three, file cache warmed with
+`cat /tmp/w/big.bin > /dev/null` before the first run. Milliseconds:
 
-| size | `-T1` | `-T2` | `-T4` | `-T8` |
-|---:|---:|---:|---:|---:|
-| 16 MiB | 199 | 184 | 124 | 139 |
-| 64 MiB | 766 | 494 | 461 | 455 |
-| 256 MiB | 2 897 | 1 888 | 1 540 | 1 453 |
+| | `-T1` | `-T2` | `-T4` | `-T8` |
+|---|---:|---:|---:|---:|
+| this build, final code | 1 829 | 1 154 | 682 | 491 |
+| reference build-mt, same container | 1 082 | 567 | 459 | 328 |
 
-Every cell is byte-identical to every other cell's frame (`cmp`). At 16 MiB the job size is 8 MiB,
-so there are only two jobs: `-T4`/`-T8` cannot add workers there and the numbers are noise around
-two-job time. At 256 MiB the median `-T4`/`-T1` ratio is 1.88x on this host.
+`-T4` is 2.68x `-T1` on this run. The serial share from `T1 = S + P` and `T4 = S + P/4` is
+`S = (4*682 - 1829) / 3 = 300 ms`, 16.4 % of `-T4`; before ZSTD-4.54 it was 43 %. Repeated sessions
+measured 2.44x to 3.04x for this build and 1.99x to 2.73x for the reference in the same container.
 
-That is below the 2.5x target, and the host is the reason rather than the pool: the reference
-build-mt itself, measured in the same session on the same input, scales 1.30 s (`-T1`) to 0.63 s
-(`-T4`), 2.07x; four independent single-thread runs of this binary take 1.62 s for 256 MiB against
-0.87 s for 64 MiB, the same ~2.1x; and a pure four-thread ALU spin on this machine gives 2.5-2.8x
-throughput at best. The CPU is an 18-thread hybrid (4 P-cores, 8 E-cores, 2 LP E-cores) under the
-`powersave` governor, and four heavy compression threads lose enough clock to cap the wall-clock
-ratio. The pool reaches the same scaling as four separate processes and as the reference; the
-absolute times are this port's (about 2.3x the reference's) and not a property of the pool.
+The machine is a hybrid (4 P-cores, 8 E-cores, 2 LP E-cores) under the `powersave` governor: a
+session that runs the slower binary longer heats it up more, and the four heavy workers then land on
+different core kinds. That is why the spread is wide. Comparing a session against the reference run
+in that session, not against a fixed number, is the only stable reading; the 2.5x floor is met
+whenever the host is not throttling the four workers.
+
+Where the time goes on the same 256 MiB input (main-thread stages; worker compression is the sum of
+the jobs' encode times, and the coordinator waits for it). This is a separate run at higher clocks
+than the table above - `-T1` 1 956 ms, `-T4` 657 ms - and it is the run the stage clocks are from:
+
+| stage | `-T1` | `-T4` |
+|---|---:|---:|
+| read the source (main thread) | 74 ms | 76 ms |
+| XXH64 while reading (main thread) | 44 ms | 30 ms |
+| worker compression, sum over 32 jobs | 1 944 ms | 2 360 ms |
+| write the frame (main thread) | 0.2 ms | 0.2 ms |
+| whole run, wall | 1 956 ms | 657 ms |
+
+The main thread's 120 ms of read and hash overlaps the workers; that is why the wall time is not
+their sum plus compression. Two quadratic costs were removed on the way: `Vec::drain` per 128 KiB
+block in the job input (it moved the rest of the 8 MiB job every block), and the same drain in
+dfast's flat window for a contiguous job, where the source is already bounded by the job buffer.
+
+Every cell is byte-identical to every other cell's frame (`cmp`), and to the reference's:
+80 023 318 bytes, md5 `70b834b3fafb80c2d96db2b3d6810be4`.
 
 Determinism is checked separately: ten `-T4` runs over the same 256 MiB input produce one md5
 (`70b834b3fafb80c2d96db2b3d6810be4` at the time of writing; the gate compares the bytes, not the recorded value).

@@ -23,6 +23,15 @@ This document records the changes made between versions, starting with version 0
   written in job order, never completion order, so `-T1`/`-T2`/`-T4`/`-T8` stay byte-identical.
   A fixed-size window of jobs in flight bounds memory by the worker count, independently of the
   input; a thread that cannot be created is an error with a return code, not a panic
+* CLI: the MT pool now reads the source job by job instead of reading it whole first: reading the
+  next job overlaps compression, and a finished job is written without waiting for the rest. The
+  XXH64 checksum is accumulated while reading, removing the separate pass over the input, and the
+  job buffer is handed to the worker by value rather than copied. A quadratic `Vec::drain` per
+  block in the job buffer and in dfast's contiguous window is gone, and a job no longer hashes its
+  own slice when the caller already supplied the frame checksum. 256 MiB at level 3: `-T1`
+  1 829 ms, `-T4` 682 ms (2.68x, serial share 16.4 %; before this change 2 456 ms, serial share
+  43 %), frame unchanged at 80 023 318 bytes, md5 `70b834b3fafb80c2d96db2b3d6810be4`. Across
+  sessions on this hybrid host the ratio measured 2.44x to 3.04x
 * Reject oversized compressed block bodies before growing the decoder buffer
 
 * Apply the per-block decoded size limit to a block's literals, including blocks with no sequences

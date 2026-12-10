@@ -44,7 +44,6 @@ pub fn compress_fastest<M: Matcher>(
     // long match, under 25, so RLE), 109 at `--fast=100` (literals are not compressed there, over
     // 25, so it stays compressed). Deciding from `all_equal` alone wrote a four-byte RLE block in
     // both cases.
-    let all_equal = uncompressed_data.iter().all(|x| uncompressed_data[0].eq(x));
     // `ZSTD_buildSeqStore` refuses a block shorter than `MIN_CBLOCK_SIZE + blockHeader + 2` before
     // any matcher runs:
     //
@@ -101,10 +100,18 @@ pub fn compress_fastest<M: Matcher>(
     // is turned into a four-byte RLE block. A size cut off by `ZSTD_minGain` has already become
     // zero (`ZSTD_entropyCompressSeqStore_wExtLitBuffer` returns 0 before this test), and zero is
     // also below 25, so the RLE decision covers both cases.
-    let rle = all_equal
-        && compression_attempted
+    // `ZSTD_isRLE` runs only after the compressed size is known to be a candidate, and it is a
+    // full pass over the block. Scanning every block up front cost one pass over the whole source
+    // for a decision almost no block takes; the bytes are still there - in the matcher's window
+    // for the suffix strategies, in the flat buffer for fast and dfast - after `commit_space`.
+    let rle_candidate = compression_attempted
         && !is_first_block
         && (compressed_size < 25 || compressed_size >= max_c_size);
+    let all_equal = rle_candidate && {
+        let block = state.matcher.get_last_space();
+        block.iter().all(|byte| block[0].eq(byte))
+    };
+    let rle = rle_candidate && all_equal;
     if rle {
         // An RLE block is one byte for the decoder, so `cSize == 1` and
         // `ZSTD_blockState_confirmRepcodesAndEntropyTables` is skipped: the repeat history does

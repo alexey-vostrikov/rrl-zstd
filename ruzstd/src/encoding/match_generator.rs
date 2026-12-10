@@ -1708,6 +1708,17 @@ impl DFastWindow {
             self.buf.resize(WINDOW_START_INDEX, 0);
         }
         self.buf.extend_from_slice(data);
+        // A contiguous source - a ZSTDMT job or the one-shot API - is already bounded by the
+        // caller, so there is nothing to trim for memory. Draining the front here would move the
+        // whole window every 128 KiB block (about 2 MiB at level 3), which measured as a large
+        // share of a job's time; positions are absolute and the search bounds them by the window,
+        // so keeping the extra bytes changes no decision when there is no dictionary to widen that
+        // bound. A loaded dictionary keeps `dictLimit` as the reach for as long as it is valid, and
+        // there the trimmed history is part of the comparison, so the first job of a `-D` or
+        // `--patch-from` frame keeps the original trim.
+        if self.contiguous && self.dict_low == 0 {
+            return;
+        }
         // The trim keeps a full window of history *before* the block, not a full window in total.
         // `ZSTD_getLowestPrefixIndex(ms, endIndex, windowLog)` measures the reach from the segment's
         // **end**, so at the end of a 128 KiB block the low bound is `end - 2^windowLog` - a block

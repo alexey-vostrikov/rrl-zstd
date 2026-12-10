@@ -97,13 +97,56 @@ impl core::fmt::Display for EncodingError {
 /// The frame's content checksum: XXH64 of the source, low 32 bits.
 ///
 /// A ZSTDMT job sees only its slice of the source, so the job that closes the frame cannot derive
-/// this from its own bytes. A caller running jobs on threads computes it once over the whole
-/// source and passes it to [`FrameCompressor::try_compress_mt_job`] on the last job.
+/// this from its own bytes. A caller running jobs on threads computes it over the whole source and
+/// passes it to [`FrameCompressor::try_compress_mt_job`] on the last job. A caller that reads the
+/// source in pieces uses [`ContentChecksum`] instead, so the hash is one pass with the read rather
+/// than a second pass over the data.
 #[cfg(feature = "hash")]
 pub fn content_checksum(data: &[u8]) -> u32 {
-    let mut hasher = crate::xxhash64::XxHash64::with_seed(0);
-    hasher.write(data);
-    hasher.finish() as u32
+    let mut checksum = ContentChecksum::new();
+    checksum.update(data);
+    checksum.finish()
+}
+
+/// [`content_checksum`] over a source that arrives in pieces.
+///
+/// XXH64 is incremental, and the source's pieces are hashed in the order they are read, so
+/// `new().update(a).update(b)` is the same digest as [`content_checksum`] of `a` followed by `b`.
+/// This is what lets a streaming caller avoid a separate pass over the whole input: the bytes are
+/// hashed once, while the reader already holds them.
+#[cfg(feature = "hash")]
+#[derive(Clone)]
+pub struct ContentChecksum {
+    hasher: crate::xxhash64::XxHash64,
+}
+
+#[cfg(feature = "hash")]
+impl ContentChecksum {
+    /// A checksum with the seed every zstd frame uses (`0`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            hasher: crate::xxhash64::XxHash64::with_seed(0),
+        }
+    }
+
+    /// Feed the next run of source bytes.
+    pub fn update(&mut self, data: &[u8]) {
+        self.hasher.write(data);
+    }
+
+    /// The digest of everything fed so far, as the frame stores it.
+    #[must_use]
+    pub fn finish(&self) -> u32 {
+        self.hasher.finish() as u32
+    }
+}
+
+#[cfg(feature = "hash")]
+impl Default for ContentChecksum {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Convenience function to compress some source into a target without reusing any resources of the compressor

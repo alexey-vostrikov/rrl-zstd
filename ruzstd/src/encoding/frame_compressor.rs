@@ -117,6 +117,10 @@ pub(crate) struct FrameRun {
     /// Whether the job currently being encoded is the frame's last. ZSTDMT marks only the last
     /// job's final block; a full job in the middle ends with a non-last block.
     job_is_last: bool,
+    /// Whether the running hasher's answer will be used. A ZSTDMT job whose frame checksum the
+    /// caller already computed would otherwise hash its whole slice for a digest nobody reads.
+    #[cfg(feature = "hash")]
+    skip_hasher: bool,
     /// Bytes the caller has supplied that no block has consumed yet, and whether this frame is
     /// being driven from slices instead of from a `Read`.
     ///
@@ -124,6 +128,13 @@ pub(crate) struct FrameRun {
     /// puts each chunk here and takes blocks out of it, so nothing larger than one block is ever
     /// held: that is what lets a caller compress a stream it cannot hold in memory.
     stream_in: alloc::vec::Vec<u8>,
+    /// How much of `stream_in` the block loop has already consumed.
+    ///
+    /// An offset rather than `Vec::drain` on every block: a ZSTDMT job buffers its whole 8 MiB
+    /// slice, and draining the front of it once per 128 KiB block memmoves the rest of the job
+    /// every time - quadratic in the job size, and measured as the largest single cost of a job.
+    /// The buffer is cleared and the offset reset once the last byte has been taken.
+    stream_pos: usize,
     stream_mode: bool,
     /// Bytes already handed to the caller, counted from the front of the drain vector.
     ///
@@ -151,9 +162,12 @@ impl Default for FrameRun {
             phase: FramePhase::Start,
             remaining: None,
             job_is_last: false,
+            #[cfg(feature = "hash")]
+            skip_hasher: false,
             carried: alloc::vec::Vec::new(),
             carried_last: false,
             stream_in: alloc::vec::Vec::new(),
+            stream_pos: 0,
             stream_mode: false,
             queued_from: 0,
             savings: 0,
@@ -1043,11 +1057,10 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             self.frame.job_is_last = last_job;
             self.frame.remaining = Some(len as u64);
             if len != 0 {
-                self.frame.stream_in.clear();
-                self.frame
-                    .stream_in
-                    .extend_from_slice(&input[offset..offset + len]);
-                while let Some((block, last_block)) = self.read_block(true)? {
+                let mut position = 0usize;
+                while let Some((block, last_block)) =
+                    self.read_block_from(true, Some(&input[offset..offset + len]), &mut position)?
+                {
                     if self.encode_block(block, last_block)? {
                         break;
                     }
@@ -1104,13 +1117,21 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // `reset_hasher` is true for every job: a job encoder is built for one job, so its hasher
         // starts empty, and the whole-frame checksum is passed in above rather than accumulated.
         self.begin_job(first, prefix, true)?;
+        // The caller's checksum covers this job's bytes too. The only job that needs the hasher is
+        // one that closes a checked frame without a checksum from its caller; every other job
+        // would hash its slice for an answer nobody reads.
+        #[cfg(feature = "hash")]
+        {
+            self.frame.skip_hasher = frame_checksum.is_some() || !self.content_checksum;
+        }
         self.frame.stream_mode = true;
         self.frame.job_is_last = last;
         self.frame.remaining = Some(input.len() as u64);
         if !input.is_empty() {
-            self.frame.stream_in.clear();
-            self.frame.stream_in.extend_from_slice(input);
-            while let Some((block, last_block)) = self.read_block(true)? {
+            let mut position = 0usize;
+            while let Some((block, last_block)) =
+                self.read_block_from(true, Some(input), &mut position)?
+            {
                 if self.encode_block(block, last_block)? {
                     break;
                 }
@@ -1266,7 +1287,12 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // `stream_mode` is the caller's choice (`stream_start` sets it) and survives a frame
         // boundary; only the bytes of the previous chunk are dropped here.
         frame.stream_in.clear();
+        frame.stream_pos = 0;
         frame.job_is_last = false;
+        #[cfg(feature = "hash")]
+        {
+            frame.skip_hasher = false;
+        }
         // A reused compressor starts a new frame with no blocks behind it, which is what the
         // reference's `isFirstBlock` means.
         self.state.blocks_written = 0;
@@ -1336,12 +1362,33 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         &mut self,
         end_input: bool,
     ) -> Result<Option<(alloc::vec::Vec<u8>, bool)>, crate::encoding::EncodingError> {
+        let mut position = 0usize;
+        self.read_block_from(end_input, None, &mut position)
+    }
+
+    /// [`Self::read_block`] with an optional source slice that is not copied into the frame first.
+    ///
+    /// A ZSTDMT job already owns its whole source in the job buffer; copying it into
+    /// `frame.stream_in` before taking blocks out of it would move every job's bytes a second
+    /// time. `borrowed` lets the block loop read straight from that buffer, and `position` is the
+    /// cursor into it. The stored `stream_in`/`stream_pos` pair is the streaming API's path and is
+    /// used when `borrowed` is `None`.
+    fn read_block_from(
+        &mut self,
+        end_input: bool,
+        borrowed: Option<&[u8]>,
+        position: &mut usize,
+    ) -> Result<Option<(alloc::vec::Vec<u8>, bool)>, crate::encoding::EncodingError> {
         let this = &mut *self;
         let frame = &mut this.frame;
+        let stream_left = match borrowed {
+            Some(input) => input.len().saturating_sub(*position),
+            None => frame.stream_in.len() - frame.stream_pos,
+        };
         // A ZSTDMT job that was an exact number of blocks ends when its bytes run out, not when a
         // further read returns zero: the loop must not emit the empty trailing block a `Read`
         // would produce.
-        if frame.stream_mode && frame.stream_in.is_empty() && frame.remaining == Some(0) {
+        if frame.stream_mode && stream_left == 0 && frame.remaining == Some(0) {
             return Ok(None);
         }
         let matcher = &mut this.state.matcher;
@@ -1363,7 +1410,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // Nothing to encode yet: a streamed frame only makes a block when a full one is available,
         // unless the caller said the input has ended. Returning here rather than filling a short
         // buffer is what avoids both a wrong block boundary and a 128 KiB allocation per call.
-        if frame.stream_mode && !end_input && frame.stream_in.len() < block_size {
+        if frame.stream_mode && !end_input && stream_left < block_size {
             return Ok(None);
         }
         // The reference's `blockSize = min(128 KB, remaining)`, where `remaining` counts the
@@ -1388,10 +1435,20 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             // The caller's bytes first, then nothing: in this mode the source is not read at all,
             // and `end_input` is what says the stream has ended.
             let room = uncompressed_data.len() - read_bytes;
-            let take = room.min(frame.stream_in.len());
-            uncompressed_data[read_bytes..read_bytes + take]
-                .copy_from_slice(&frame.stream_in[..take]);
-            frame.stream_in.drain(..take);
+            let take = room.min(stream_left);
+            if let Some(input) = borrowed {
+                uncompressed_data[read_bytes..read_bytes + take]
+                    .copy_from_slice(&input[*position..*position + take]);
+                *position += take;
+            } else {
+                uncompressed_data[read_bytes..read_bytes + take]
+                    .copy_from_slice(&frame.stream_in[frame.stream_pos..frame.stream_pos + take]);
+                frame.stream_pos += take;
+                if frame.stream_pos == frame.stream_in.len() {
+                    frame.stream_in.clear();
+                    frame.stream_pos = 0;
+                }
+            }
             read_bytes += take;
             last_block = end_marks_last && read_bytes < uncompressed_data.len();
         } else {
@@ -1455,9 +1512,11 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         last_block: bool,
     ) -> Result<bool, crate::encoding::EncodingError> {
         let block_len = uncompressed_data.len();
-        // As we read, hash that data too
+        // As we read, hash that data too, unless this job's checksum came from its caller.
         #[cfg(feature = "hash")]
-        self.hasher.write(&uncompressed_data);
+        if !self.frame.skip_hasher {
+            self.hasher.write(&uncompressed_data);
+        }
         // Special handling is needed for compression of a totally empty file (why you'd want to do that, I don't know)
         if uncompressed_data.is_empty() {
             let header = BlockHeader {
@@ -1642,6 +1701,7 @@ impl FrameCompressor<&'static [u8], alloc::vec::Vec<u8>, MatchGeneratorDriver> {
         self.compressed_data = Some(alloc::vec::Vec::new());
         self.frame.stream_mode = true;
         self.frame.stream_in.clear();
+        self.frame.stream_pos = 0;
         self.frame.carried.clear();
     }
 
@@ -1666,7 +1726,7 @@ impl FrameCompressor<&'static [u8], alloc::vec::Vec<u8>, MatchGeneratorDriver> {
             .compressed_data
             .as_ref()
             .map_or(0, |queued| queued.len() - self.frame.queued_from);
-        queued + self.frame.output.len() + self.frame.stream_in.len()
+        queued + self.frame.output.len() + self.frame.stream_in.len() - self.frame.stream_pos
     }
 
     /// Copy out what the encoder has produced, up to `output`'s room, and return how much moved.
@@ -1701,7 +1761,7 @@ impl FrameCompressor<&'static [u8], alloc::vec::Vec<u8>, MatchGeneratorDriver> {
     /// Source bytes buffered but not yet in a block: what a previous split carried over plus what
     /// the caller has handed in since.
     pub(crate) fn stream_buffered(&self) -> usize {
-        self.frame.carried.len() + self.frame.stream_in.len()
+        self.frame.carried.len() + self.frame.stream_in.len() - self.frame.stream_pos
     }
 }
 

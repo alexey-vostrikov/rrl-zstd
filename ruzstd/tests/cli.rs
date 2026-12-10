@@ -479,6 +479,88 @@ fn a_refused_key_prints_the_usage_the_way_the_reference_does() {
     );
 }
 
+/// `zstd --show-default-cparams -f tmp` (line 940): the reference's seven columns, and the run
+/// still compresses. The numbers are `ZSTD_getCParams(3, 70000, 0)`, captured from
+/// `/ref/build-mt/zstd --show-default-cparams`; the crate's own `window_log` would say 17 here by
+/// accident and 17 for a 64 KiB file where the reference says 16, which is why the diagnostic has
+/// its own path.
+#[test]
+fn show_default_cparams_prints_the_reference_table() {
+    let scratch = Scratch::new("show-default");
+    scratch.input("tmp", 70_000);
+
+    let output = run(&scratch, &["-q", "--show-default-cparams", "-f", "tmp"]);
+    assert_eq!(0, code(&output), "{}", stderr(&output));
+    assert_eq!(
+        "tmp (70000 bytes)\n \
+         - windowLog     : 17\n \
+         - chainLog      : 15\n \
+         - hashLog       : 16\n \
+         - searchLog     : 2\n \
+         - minMatch      : 5\n \
+         - targetLength  : 0\n \
+         - strategy      : ZSTD_dfast (2)\n",
+        stderr(&output)
+    );
+    assert!(scratch.file("tmp.zst").exists(), "the run still compresses");
+
+    // Standard input has no size: the reference prints the unadjusted default row.
+    let streamed = run_in(
+        &scratch.path,
+        &["-q", "--show-default-cparams", "-c"],
+        Some(b"abcabc"),
+    );
+    assert_eq!(0, code(&streamed), "{}", stderr(&streamed));
+    assert!(
+        stderr(&streamed).starts_with("/*stdin*\\ (src size unknown)\n"),
+        "{}",
+        stderr(&streamed)
+    );
+    assert!(
+        stderr(&streamed).contains(" - windowLog     : 21\n"),
+        "{}",
+        stderr(&streamed)
+    );
+
+    // The flag is a compression diagnostic (`zstdcli.c:1577`).
+    let refused = run(&scratch, &["--show-default-cparams", "-d", "tmp.zst"]);
+    assert_eq!(1, code(&refused));
+    assert_eq!(
+        "error : can't use --show-default-cparams in decompression mode \n",
+        stderr(&refused)
+    );
+}
+
+/// The remaining diagnostics this port does not produce are refused by name, not silently
+/// ignored, and the dictionary memory-source flags are accepted because they change no bytes.
+#[test]
+fn trace_diagnostics_are_refused_and_mmap_dict_is_honoured() {
+    let scratch = Scratch::new("diagnostics");
+    scratch.input("tmp", 4096);
+
+    for flag in ["--trace-file-stat", "--fake-stdin-is-console"] {
+        let output = run(&scratch, &[flag, "-f", "tmp"]);
+        assert_eq!(1, code(&output), "{flag} must be refused");
+        assert!(
+            stderr(&output).contains("would omit the requested diagnostic"),
+            "{flag}: {}",
+            stderr(&output)
+        );
+    }
+    let trace = run(&scratch, &["--trace", "trace.log", "-f", "tmp"]);
+    assert_eq!(1, code(&trace));
+    assert!(
+        stderr(&trace).contains("--trace refused"),
+        "{}",
+        stderr(&trace)
+    );
+
+    let mmap = run(&scratch, &["--mmap-dict", "-f", "-o", "out.zst", "tmp"]);
+    assert_eq!(0, code(&mmap), "{}", stderr(&mmap));
+    let decoded = run(&scratch, &["-d", "-c", "out.zst"]);
+    assert_eq!(fs::read(scratch.file("tmp")).unwrap(), decoded.stdout);
+}
+
 /// `zstd -99 -f tmp` (line 168) and `zstd -5000000000` (line 169): a level above the maximum is
 /// reduced with the reference's warning, and a number that does not fit is an error.
 #[test]

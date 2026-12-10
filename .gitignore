@@ -16,6 +16,8 @@ mutants.out/
 .cmp/
 # generated large/entropic inputs for `RRL_INPUTS` measurements (13 MB, per machine)
 .ir-large/
+# per-agent scratch: A/B scripts and their tables, never part of the port
+.work/
 
 # cargo-fuzz: build products and crash artifacts are per-machine. The seed corpus under
 # `fuzz/corpus` *is* committed - a handful of real frames - because an empty corpus makes the

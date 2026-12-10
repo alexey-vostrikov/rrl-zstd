@@ -2488,6 +2488,7 @@ impl BtTree {
             counters::tree_ahead(self.next_to_update - curr);
             return 0;
         }
+        counters::tree_search();
         // `ZSTD_updateTree_internal`, which `ZSTD_btGetAllMatches_internal` does next: the forward
         // pass skips positions when it steps over literals, and this fills them in.
         self.update_tree(data, curr, nb_compares, mls, iend);

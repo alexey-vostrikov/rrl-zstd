@@ -4,6 +4,29 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Encoder: a small frame no longer pays per-frame work that a frame boundary does not change.
+  `corpus/gpo-gpttmpl.inf` (2 497 B) at level 3, `bench 3 warm` min of 15 processes on core 12:
+  31–36 µs (3.03–3.57x) → **20 µs, 2.32x** against the reference's 8.63 µs. The pre-splitter's
+  two 4 KiB fingerprint tables are built on first use and kept (they are cleared by every
+  `split_block`), so a frame that is not a full block never builds them; the dfast window and
+  both hash tables are kept across frames of a reused compressor — positions are absolute and
+  only grow and the search's low bound is the frame's first byte, so the previous frame's entries
+  are rejected rather than cleared, which removes a 48 KiB per-frame allocation and zeroing;
+  FSE table construction uses stack buffers up to the format's `1 << 9` slots (heap above, for
+  the tests' `FSE_MAX_TABLELOG` cases) and walks only the symbols the spread names, the Huffman
+  sort array is on the stack, and the literal histogram computed for the table decision is the
+  one the table is built from; and the Huffman and three sequence tables of the previous frame
+  are reused, keyed by the exact histogram that produced them, when a reused compressor sees the
+  same statistics. The caches skip a re-derivation, never a description: the frame still writes
+  every table, so a first frame is unchanged and only repeats drop the ~5.5 µs of construction.
+  The acceptance frame stays byte-identical, and `tests/compressor_reuse.rs` pins a reused
+  compressor to the frames a fresh one writes, including a multi-block frame and an input built
+  from the previous frame's tail. All ten ZSTD-1.29 cells improved (2.12→1.18, 1.86→1.14,
+  2.50→1.56, 2.77→1.63, 2.86→1.92, 3.03–3.57→2.32, 2.54→1.64, 2.98→2.29, 1.98→1.56, 2.53→2.09).
+  Gates: corpus 90/90, `param-grid` 70/70 in both layouts, `window-slide-parity` 114/114 in both,
+  `patch-from-matrix` 64/64 in both, `large-dictionary` 2/2, tests 576 passed, clippy 0, fmt ok.
+  The phase breakdown is in `docs/small-frame-fixed-cost.md`.
+
 * Encoder: `Best` is no longer a second copy of `Better`. It is now the numeric 19 row
   (`btultra2`, `windowLog` 23 with the table widths and `minMatch` 3), resolved through the
   numeric path so the window follows the source instead of taking `DEFAULT_WINDOW_BLOCKS`. On the

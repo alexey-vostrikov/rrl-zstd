@@ -1880,13 +1880,23 @@ impl FrameCompressor<&'static [u8], alloc::vec::Vec<u8>, MatchGeneratorDriver> {
         self.frame.phase == FramePhase::Done
     }
 
-    /// Bytes the encoder holds: output it could not hand over yet, plus source no block has taken.
-    pub(crate) fn stream_pending(&self) -> usize {
-        let queued = self
-            .compressed_data
+    /// Block output the encoder has produced but not handed to the caller yet.
+    ///
+    /// This is the quantity `ZSTD_compressStream2` returns in single-threaded mode: its
+    /// `outBuffContentSize - outBuffFlushedSize`. Source that no block has taken is *not*
+    /// included, and neither is the frame header, which the reference keeps out of its output
+    /// buffer until the first block exists.
+    pub(crate) fn stream_output_pending(&self) -> usize {
+        self.compressed_data
             .as_ref()
-            .map_or(0, |queued| queued.len() - self.frame.queued_from);
-        queued + self.frame.output.len() + self.frame.stream_in.len() - self.frame.stream_pos
+            .map_or(0, |queued| queued.len() - self.frame.queued_from)
+    }
+
+    /// Everything the encoder holds: output still queued, the unattached frame header, and source
+    /// no block has taken.
+    pub(crate) fn stream_pending(&self) -> usize {
+        self.stream_output_pending() + self.frame.output.len() + self.frame.stream_in.len()
+            - self.frame.stream_pos
     }
 
     /// Copy out what the encoder has produced, up to `output`'s room, and return how much moved.
@@ -1902,10 +1912,21 @@ impl FrameCompressor<&'static [u8], alloc::vec::Vec<u8>, MatchGeneratorDriver> {
             self.frame.output.drain(..take);
             written += take;
         }
+        written + self.stream_drain_queued_into(&mut output[written..])
+    }
+
+    /// Copy out only block output, leaving the frame header in `frame.output`.
+    ///
+    /// The reference holds the frame header until the first block exists and flushes them
+    /// together; a short `Continue` or an empty `Flush` produces no bytes at all. [`Self::stream_drain_into`]
+    /// is the after-a-block drain, which copies the header first; this one is for an earlier call's
+    /// queued blocks, where the header has already gone with the first of them.
+    pub(crate) fn stream_drain_queued_into(&mut self, output: &mut [u8]) -> usize {
+        let mut written = 0;
         if let Some(queued) = self.compressed_data.as_mut() {
             let from = self.frame.queued_from;
-            let take = (queued.len() - from).min(output.len() - written);
-            output[written..written + take].copy_from_slice(&queued[from..from + take]);
+            let take = (queued.len() - from).min(output.len());
+            output[..take].copy_from_slice(&queued[from..from + take]);
             self.frame.queued_from += take;
             written += take;
             // Only when everything has been handed over is the buffer emptied; until then the

@@ -3854,6 +3854,7 @@ fn a_full_destination_is_reported_and_never_truncates() {
             );
         }
         Ok(()) => panic!("запись в заполненный приёмник не может удаться"),
+        Err(other) => panic!("неожиданный отказ: {}", other),
     }
 
     // And the published entry point still stops the compression instead of truncating silently.

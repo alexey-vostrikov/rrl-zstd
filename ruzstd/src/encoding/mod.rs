@@ -73,6 +73,12 @@ use core::convert::TryFrom;
 pub enum EncodingError {
     /// The drain rejected a write: the destination is full, closed, or otherwise unusable.
     Destination(crate::io::Error),
+    /// The caller asked for a directive the stream state does not allow.
+    ///
+    /// The reference leaves this as a caller contract in `zstd.h` rather than an error; see
+    /// [`crate::encoding::stream::CompressStream::compress_chunk`] for which state is refused and
+    /// why this port reports it instead of silently ignoring the input.
+    InvalidDirective(&'static str),
 }
 
 #[cfg(feature = "std")]
@@ -80,6 +86,7 @@ impl std::error::Error for EncodingError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             EncodingError::Destination(source) => Some(source),
+            EncodingError::InvalidDirective(_) => None,
         }
     }
 }
@@ -89,6 +96,9 @@ impl core::fmt::Display for EncodingError {
         match self {
             EncodingError::Destination(error) => {
                 write!(f, "приёмник отказал в записи: {error}")
+            }
+            EncodingError::InvalidDirective(message) => {
+                write!(f, "недопустимая директива: {message}")
             }
         }
     }

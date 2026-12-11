@@ -5,6 +5,52 @@
 //! drives the same encoder a block at a time and gives the caller the produced bytes as they appear
 //! instead of writing them to a `Write`.
 //!
+//! # The directive state machine
+//!
+//! ```text
+//!                 Continue, Flush                     End
+//!   NotStarted ------------------> Open -----------------------> Closing
+//!       ^                            ^                             |
+//!       |                            |                             | End/Flush
+//!       |                            |                             | remaining > 0
+//!       |                            |                             |
+//!       |                            |        End/Flush            |
+//!       |                            +--------- remaining == 0 <---+
+//!       |                                          |
+//!       |                                          | Closed: the next call starts a new frame
+//!       +------------------------------------------+
+//!
+//!   Closing --Continue--> InvalidDirective   (only End and Flush may finish the tail)
+//! ```
+//!
+//! `Open` holds at most one incomplete block of source; a full block leaves on its own. `Flush`
+//! turns whatever is buffered - even a partial block - into an ordinary (non-last) block and keeps
+//! the frame open. `End` emits the rest and the frame epilogue. Once the epilogue is completely out
+//! (`remaining == 0`) the session is closed, and the next `Continue`, `Flush` or `End` begins a new
+//! frame - which is exactly what `ZSTD_compressStream2` does after `ZSTD_e_end` returns 0.
+//!
+//! # `remaining`, progress, and termination
+//!
+//! `remaining` answers "how much still has to leave this encoder before the directive I just gave
+//! it is complete", and it is deliberately *not* the size of everything the encoder holds:
+//!
+//! * On `Continue`, source buffered while waiting for a full block is not owed yet. A 10 000-byte
+//!   `Continue` into a 128 KiB block therefore reports `remaining == 0`, just as the reference
+//!   returns 0 there. A caller that loops `while remaining != 0` must not expect buffered source
+//!   to show up; it makes progress by handing over more input. The signal that output is still
+//!   waiting is `written == output.len()` (a full slice may hide the rest).
+//! * On `End` and `Flush`, everything buffered is already committed to becoming output, so
+//!   `remaining` is non-zero until all of it has been written. While compressed output is still
+//!   queued, `remaining` is exactly that queued amount - the reference's return value. Once the
+//!   queue is empty but source still has to be encoded, it falls back to the buffered source size,
+//!   which can be larger than the compressed bytes that source will become.
+//!
+//! The documented loop below always terminates. Every `End`/`Flush` call either writes at least
+//! one byte, encodes at least one block, or finishes; every `Continue` call either takes its input,
+//! produces output, or has nothing to do and reports `remaining == 0`. An empty `Continue` with a
+//! non-empty but incomplete block is such a no-op: it is not an error, and it does not spin. An
+//! empty output slice is refused before any of this, so zero capacity cannot create a loop either.
+//!
 //! ```
 //! use ruzstd::encoding::stream::{CompressStream, EndDirective};
 //! use ruzstd::encoding::CompressionLevel;
@@ -17,12 +63,14 @@
 //! for chunk in [b"first piece, ".as_slice(), b"second piece.".as_slice()] {
 //!     let mut progress = encoder.compress_chunk(chunk, &mut out, EndDirective::Continue)?;
 //!     frame.extend_from_slice(&out[..progress.written]);
-//!     // A full output slice means there may be more to take; a partial one means there is not.
+//!     // Only a full output slice can hide output. `remaining` staying 0 is normal here:
+//!     // buffered source is not owed until a block fills or a Flush/End asks for it.
 //!     while progress.written == out.len() {
 //!         progress = encoder.compress_chunk(&[], &mut out, EndDirective::Continue)?;
 //!         frame.extend_from_slice(&out[..progress.written]);
 //!     }
 //! }
+//! // Close the frame. `remaining` is non-zero until the epilogue is completely out.
 //! loop {
 //!     let progress = encoder.compress_chunk(&[], &mut out, EndDirective::End)?;
 //!     frame.extend_from_slice(&out[..progress.written]);
@@ -65,15 +113,27 @@ pub enum EndDirective {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamProgress {
     /// Source bytes taken from the input slice.
+    ///
+    /// On a call that accepts input this is the whole slice, even when it is larger than a block.
+    /// The one exception is a call that only drains the tail of an already closed frame: that call
+    /// reports 0 and leaves its input untouched, as `ZSTD_compressStream2` does. Feed that input
+    /// again after `remaining` reaches 0.
     pub read: usize,
     /// Bytes written into the output slice.
     pub written: usize,
-    /// Bytes the encoder still holds: output that did not fit into the slice, plus source it has
-    /// not yet formed into a block.
+    /// How much still has to leave the encoder before the directive just issued is complete.
     ///
-    /// This is a report, not an instruction. Buffered source on `Continue` is normal and stays
-    /// buffered until a full block accumulates, so a caller must not loop on it - the signal to call
-    /// again is that the output slice came back full.
+    /// * `Continue`: only compressed output already produced that the slice could not take.
+    ///   Source buffered waiting for a full block is **not** included - the reference returns 0
+    ///   for a short `Continue` too. Do not wait for this to become non-zero on `Continue`; hand
+    ///   over more input instead.
+    /// * `Flush` / `End`: while compressed output is queued, exactly that queued byte count (the
+    ///   reference's return value); once the queue is empty but buffered source still has to be
+    ///   encoded, the buffered source length. Zero means the directive is complete: for `End`,
+    ///   the frame is closed and fully out.
+    ///
+    /// This is a report, not the only reason to call again. A full output slice can hide output,
+    /// so the documented loop also drains whenever `written == output.len()`.
     pub remaining: usize,
 }
 
@@ -171,13 +231,28 @@ impl CompressStream {
 
     /// Compress as much of `input` as it can, write what it can into `output`, and report both.
     ///
-    /// `input` and `output` may be any size, including one byte. A call makes progress in one of
-    /// three ways - it takes input, it writes output, or it closes the frame. If it can do none of
-    /// those it returns [`ErrorKind::WouldBlock`], which means "give me a bigger output slice"; it
-    /// never spins.
+    /// `input` and `output` may be any size, including one byte. An empty `output` is refused with
+    /// [`ErrorKind::WouldBlock`] before any state changes: a call with no room to write cannot make
+    /// progress, and refusing it is what keeps a caller's retry loop finite.
     ///
-    /// The whole input is always taken: the encoder buffers at most one block of source, so there is
-    /// nothing to defer. The output may not fit, which is what `remaining` reports.
+    /// Input is taken whole except on a call that only drains a closed frame's tail; that call
+    /// reports `read == 0` and must be given the input again once the tail is out. The output may
+    /// not fit; `remaining` says what the current directive still owes, and `written ==
+    /// output.len()` says the slice may be hiding more.
+    ///
+    /// # After `End`
+    ///
+    /// `End` becomes complete when it returns `remaining == 0`. Until then the frame's tail is
+    /// still buffered, and only `End` or `Flush` may be used to drain it. A `Continue` in that
+    /// state would silently discard the input it was given, so this port refuses it with
+    /// [`EncodingError::InvalidDirective`] instead. The reference documents the same restriction
+    /// in `zstd.h` ("only ZSTD_e_end or ZSTD_e_flush operations are allowed") but does not turn it
+    /// into an error; it ignores the new input and drains. Refusing is the safer contract for a
+    /// Rust API.
+    ///
+    /// Once `remaining == 0`, the frame is closed and the next call - with any directive - starts
+    /// a new frame. That includes `Continue` with data, which is how two frames are written back to
+    /// back.
     pub fn compress_chunk(
         &mut self,
         input: &[u8],
@@ -190,14 +265,20 @@ impl CompressStream {
             )));
         }
         if self.inner.stream_finished() && self.inner.stream_pending() > 0 {
-            // The frame is closed but its last bytes did not fit the caller's slice. Keep handing
-            // those out; starting the next frame before they leave would put its header in front
-            // of the previous frame's tail.
+            // The frame is closed but its last bytes did not fit the caller's slice. Only End and
+            // Flush may finish this tail; a Continue here would have to ignore the input, so it is
+            // refused instead. Starting the next frame before the tail leaves would also put its
+            // header in front of the previous frame's bytes.
+            if matches!(end, EndDirective::Continue) {
+                return Err(EncodingError::InvalidDirective(
+                    "Continue after End while the frame's tail is still buffered; call End or Flush until remaining == 0",
+                ));
+            }
             let written = self.inner.stream_drain_into(output);
             return Ok(StreamProgress {
                 read: 0,
                 written,
-                remaining: self.inner.stream_pending(),
+                remaining: self.inner.stream_output_pending(),
             });
         }
         if self.inner.stream_finished() {
@@ -211,8 +292,8 @@ impl CompressStream {
             };
             self.inner.stream_restart(src_size)?;
         } else if self.inner.stream_not_started() {
-            // Writes the header into the encoder's own buffer; it leaves with the first block, or
-            // with the drain below when no block is due yet.
+            // Writes the header into the encoder's own buffer. It leaves with the first block;
+            // a short Continue or an empty Flush writes nothing at all, as the reference does.
             self.inner.begin_frame()?;
             // `begin_frame` starts a run with `job_is_last` clear, which is right for the first
             // of several ZSTDMT jobs and wrong for the one job this stream writes.
@@ -223,9 +304,15 @@ impl CompressStream {
         self.inner.stream_push(input);
         let read = input.len();
 
+        // Drain block output a previous call could not hand over before making another block. The
+        // reference does the same: while its output buffer is not empty, a new call flushes it and
+        // stops when the caller's slice fills, without compressing the input it was just given.
+        // The frame header stays behind: the reference holds it until the first block exists, so a
+        // short Continue or an empty Flush writes no bytes.
+        let mut written = self.inner.stream_drain_queued_into(output);
+
         let end_input = !matches!(end, EndDirective::Continue);
-        let mut written = 0usize;
-        loop {
+        while written < output.len() {
             // A block exists when the encoder has one to make: a full block's worth for `Continue`,
             // any buffered bytes for `Flush`, and for `End` a block even when nothing is left - an
             // empty last block is what closes a frame whose source ended on a block boundary.
@@ -245,21 +332,48 @@ impl CompressStream {
                 break;
             };
             let finished = self.inner.encode_block(block, last_block)?;
-            // Push it out before making another, so a small output slice is never overrun.
-            written += self.inner.stream_drain_into(&mut output[written..]);
             if finished {
+                // The checksum is appended to the same queue, so close the frame before draining:
+                // otherwise a large slice would leave four checksum bytes for an extra call.
                 self.inner.finish_frame()?;
-                break;
             }
-            if written == output.len() {
-                // Full: hand control back. The rest stays in the drain.
+            // Push it out before making another, so a small output slice is never overrun. This
+            // drain copies the frame header first, then the block (and the checksum, when last).
+            written += self.inner.stream_drain_into(&mut output[written..]);
+            if finished || written == output.len() {
                 break;
             }
         }
 
-        // The header, when no block was due, and any block output the slice could not take.
-        written += self.inner.stream_drain_into(&mut output[written..]);
-        let remaining = self.inner.stream_pending();
+        // The reference's return value is its unflushed output buffer. Reproduce that whenever
+        // there is output to drain. Only when the queue is empty is the buffered source counted:
+        // that is what keeps `remaining` non-zero for `End`/`Flush` when the input was accepted but
+        // not yet encoded, so a loop on `remaining` cannot stop before the frame is complete.
+        let queued = self.inner.stream_output_pending();
+        let remaining = match end {
+            // Buffered source is not owed on Continue, and neither is the held frame header.
+            EndDirective::Continue => queued,
+            // Flush owes its buffered source; with no source and no output it is already done.
+            EndDirective::Flush => {
+                if queued > 0 {
+                    queued
+                } else {
+                    self.inner.stream_buffered()
+                }
+            }
+            // End always owes an ending: at least an empty last block and the checksum until the
+            // frame is marked done. The `max(1)` covers the case where the caller's slice filled
+            // exactly as the previous block drained and no source is buffered.
+            EndDirective::End => {
+                if queued > 0 {
+                    queued
+                } else if self.inner.stream_finished() {
+                    0
+                } else {
+                    self.inner.stream_buffered().max(1)
+                }
+            }
+        };
         Ok(StreamProgress {
             read,
             written,
@@ -410,23 +524,25 @@ mod tests {
         frame
     }
 
-    /// The oracle binary, if it can be found or built next to the reference library.
+    /// An oracle binary, built from its C source against the reference library.
     ///
-    /// `RRL_STREAMSEQ` names it directly. Otherwise a `streamseq` beside `RRL_ZSTD_REF` (or the
-    /// cached 1.6.0 `zstd`) is used; failing that the C file is compiled against the reference's
-    /// `libzstd.a`, which is the same command the header of `streamseq.c` documents. A checkout
-    /// without the reference skips the comparison, as the other oracle tests do; a reference that
-    /// is present but cannot build an oracle is a hard failure, so a gate cannot silently lose
-    /// the comparison.
-    fn streamseq_oracle() -> Option<PathBuf> {
-        if let Some(path) = std::env::var_os("RRL_STREAMSEQ") {
+    /// `override_env` names it directly when set (for example `RRL_STREAMSEQ`). Otherwise a
+    /// binary with `name` beside `RRL_ZSTD_REF` (or the cached 1.6.0 `zstd`) is used; failing
+    /// that, `source` is compiled against the reference's `libzstd.a`, the command the file's
+    /// header documents.
+    ///
+    /// A missing reference is a **hard failure**, not a skip. These tests exist to compare with
+    /// the reference, and a green run without it used to be indistinguishable from a run that
+    /// made no comparison at all. The message says which path was searched.
+    fn reference_oracle(name: &str, override_env: &str, source: &str) -> PathBuf {
+        if let Some(path) = std::env::var_os(override_env) {
             let path = PathBuf::from(path);
             assert!(
                 path.is_file(),
-                "RRL_STREAMSEQ={} не существует",
+                "{override_env}={} не существует",
                 path.display()
             );
-            return Some(path);
+            return path;
         }
 
         let reference = std::env::var_os("RRL_ZSTD_REF")
@@ -436,15 +552,15 @@ mod tests {
                     .join(".cache/rrl-zstd-ref/1.6.0/zstd")
             });
         if let Some(parent) = reference.parent() {
-            let sibling = parent.join("streamseq");
+            let sibling = parent.join(name);
             if sibling.is_file() {
-                return Some(sibling);
+                return sibling;
             }
         }
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("каталог репозитория")
-            .join("scripts/reference/streamseq.c");
+            .join(source);
         let mut libraries = alloc::vec::Vec::new();
         if let Some(parent) = reference.parent() {
             libraries.push(parent.join("lib"));
@@ -460,21 +576,14 @@ mod tests {
             .into_iter()
             .find(|dir| dir.join("libzstd.a").is_file() && dir.join("zstd.h").is_file())
         else {
-            if reference.is_file() {
-                panic!(
-                    "эталон {} есть, но libzstd.a для оракула не найден",
-                    reference.display()
-                );
-            }
-            eprintln!(
-                "stream: эталон {} недоступен, сверка с оракулом пропущена",
+            panic!(
+                "эталон {} нужен для {name}, но libzstd.a не найден;                  сверка с оракулом не пропускается",
                 reference.display()
             );
-            return None;
         };
 
         let binary = std::env::temp_dir().join(alloc::format!(
-            "ruzstd-streamseq-{}-{}",
+            "ruzstd-{name}-{}-{}",
             std::process::id(),
             PROFILE_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
@@ -490,11 +599,27 @@ mod tests {
             .unwrap_or_else(|error| panic!("не удалось запустить {:?}: {error}", compiler));
         assert!(
             result.status.success(),
-            "сборка streamseq провалилась: {}",
+            "сборка {name} провалилась: {}",
             String::from_utf8_lossy(&result.stderr)
         );
-        assert!(binary.is_file(), "streamseq не появился после сборки");
-        Some(binary)
+        assert!(binary.is_file(), "{} не появился после сборки", name);
+        binary
+    }
+
+    fn streamseq_oracle() -> PathBuf {
+        reference_oracle(
+            "streamseq",
+            "RRL_STREAMSEQ",
+            "scripts/reference/streamseq.c",
+        )
+    }
+
+    fn streamreturn_oracle() -> PathBuf {
+        reference_oracle(
+            "streamreturn",
+            "RRL_STREAMRETURN",
+            "scripts/reference/streamreturn.c",
+        )
     }
 
     static PROFILE_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -541,6 +666,126 @@ mod tests {
         let frame = std::fs::read(&output).expect("кадр оракула");
         let _ = std::fs::remove_dir_all(&dir);
         frame
+    }
+
+    /// One call from either side: the directive, what moved, and the number the call returned.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct CallTrace {
+        dir: char,
+        read: usize,
+        written: usize,
+        returned: usize,
+    }
+
+    /// Parse `<dir>:<n>` steps. The script is the caller: it is not adjusted to what succeeds.
+    fn script_steps(script: &str) -> Vec<(char, usize)> {
+        script
+            .split(';')
+            .map(|step| {
+                let (dir, n) = step.split_once(':').expect("шаг вида c:123");
+                let dir = dir.trim().chars().next().expect("директива");
+                let n: usize = n.trim().parse().expect("длина шага");
+                (dir, n)
+            })
+            .collect()
+    }
+
+    /// Run the script through the reference and keep every call's return value.
+    fn oracle_return_trace(
+        oracle: &Path,
+        level: i32,
+        data: &[u8],
+        outcap: usize,
+        script: &str,
+    ) -> Vec<CallTrace> {
+        let serial = PROFILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(alloc::format!(
+            "ruzstd-stream-return-{}-{}",
+            std::process::id(),
+            serial
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("рабочий каталог оракула");
+        let input = dir.join("input.bin");
+        let output = dir.join("frame.zst");
+        std::fs::write(&input, data).expect("запись входа оракула");
+        let result = Command::new(oracle)
+            .arg(alloc::format!("{level}"))
+            .arg(&input)
+            .arg(&output)
+            .arg(alloc::format!("{outcap}"))
+            .arg(script)
+            .output()
+            .expect("запуск streamreturn");
+        assert!(
+            result.status.success(),
+            "streamreturn {:?} завершился с {:?}: {}",
+            script,
+            result.status.code(),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let text = String::from_utf8(result.stdout).expect("вывод streamreturn");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut calls = Vec::new();
+        for line in text.lines() {
+            if !line.starts_with("call ") {
+                continue;
+            }
+            let f: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(f[2], "dir", "разбор строки {:?}", line);
+            let dir = f[3].chars().next().expect("директива");
+            let read: usize = f[7].parse().expect("in.pos");
+            let written: usize = f[11].parse().expect("out.pos");
+            let ret = f[13];
+            assert!(
+                !ret.starts_with("err:"),
+                "эталон отверг шаг {:?}; сценарий должен быть допустимым",
+                line
+            );
+            calls.push(CallTrace {
+                dir,
+                read,
+                written,
+                returned: ret.parse().expect("ret"),
+            });
+        }
+        calls
+    }
+
+    /// Run the same script through this encoder, one `compress_chunk` per step.
+    fn our_return_trace(
+        level: CompressionLevel,
+        data: &[u8],
+        outcap: usize,
+        script: &str,
+    ) -> Vec<CallTrace> {
+        let mut encoder = CompressStream::new(level);
+        let mut calls = Vec::new();
+        let mut src = 0usize;
+        for (dir, n) in script_steps(script) {
+            let input = &data[src..src + n];
+            let mut output = alloc::vec![0u8; outcap];
+            let end = match dir {
+                'c' => EndDirective::Continue,
+                'f' => EndDirective::Flush,
+                'e' => EndDirective::End,
+                other => panic!("неизвестная директива {}", other),
+            };
+            let progress = encoder
+                .compress_chunk(input, &mut output, end)
+                .unwrap_or_else(|error| panic!("шаг {dir}:{n} отвергнут: {}", error));
+            assert_eq!(progress.read, n, "шаг {dir}:{n} обязан принять весь вход");
+            src += n;
+            calls.push(CallTrace {
+                dir,
+                read: progress.read,
+                written: progress.written,
+                returned: progress.remaining,
+            });
+        }
+        assert_eq!(src, data.len(), "сценарий обязан израсходовать весь вход");
+        calls
     }
 
     /// The frame the blocking encoder writes, for comparison.
@@ -703,16 +948,15 @@ mod tests {
         // and starts another frame still yields a correct prefix. Compare the whole frame with
         // the reference: the flush must create one non-last block inside one frame, and every
         // later chunk must land in that same frame.
-        if let Some(oracle) = streamseq_oracle() {
-            let reference = oracle_frame(&oracle, 5, &data, 50_000, "flush", None);
-            assert_eq!(
-                reference,
-                frame,
-                "кадр с flush-блоками разошёлся с эталоном ({} против {})",
-                frame.len(),
-                reference.len()
-            );
-        }
+        let oracle = streamseq_oracle();
+        let reference = oracle_frame(&oracle, 5, &data, 50_000, "flush", None);
+        assert_eq!(
+            reference,
+            frame,
+            "кадр с flush-блоками разошёлся с эталоном ({} против {})",
+            frame.len(),
+            reference.len()
+        );
     }
 
     /// Every directive profile the stream API offers, compared with the reference byte for byte.
@@ -722,9 +966,7 @@ mod tests {
     /// for the last group, what it does after `End` has closed the frame.
     #[test]
     fn stream_directive_profiles_match_the_reference() {
-        let Some(oracle) = streamseq_oracle() else {
-            return;
-        };
+        let oracle = streamseq_oracle();
         let data = source(300_000);
         let profiles: [(&str, usize); 6] = [
             ("continue", 50_000),
@@ -770,6 +1012,298 @@ mod tests {
                 ours.len(),
                 reference.len()
             );
+        }
+    }
+
+    /// The return value is the reference's unflushed output, not the source the encoder holds.
+    ///
+    /// Five profiles cover the contract's corners: a short `Continue` whose input is entirely
+    /// buffered, an empty `Continue`, `End` with and without output pressure, a flush after
+    /// continues, and a `Continue` that has to consume a whole block out of a larger piece.
+    /// `read` is deliberately not compared: this port takes the whole input slice while the
+    /// reference stops at its internal buffer target, so only the return contract is asserted.
+    #[test]
+    fn stream_return_values_match_the_reference() {
+        let oracle = streamreturn_oracle();
+        let small = source(10_003);
+        let big = source(300_000);
+        let continues = "c:50000;c:50000;c:50000;c:50000;c:50000;c:50000;e:0";
+        let flushes = "f:50000;f:50000;f:50000;f:50000;f:50000;f:50000;e:0";
+        let profiles: [(&str, &[u8], usize, &str); 6] = [
+            (
+                "short continue, empty continue, end, new frame",
+                &small,
+                65_536,
+                "c:10000;c:0;e:0;c:3;e:0",
+            ),
+            ("six 50k continues", &big, 65_536, continues),
+            ("six 50k flushes", &big, 65_536, flushes),
+            (
+                "six 50k continues then a flush",
+                &big,
+                65_536,
+                "c:50000;c:50000;c:50000;c:50000;c:50000;c:50000;f:0;e:0",
+            ),
+            ("continues under 7-byte output pressure", &big, 7, continues),
+            (
+                "whole-block continues",
+                &big,
+                65_536,
+                "c:131072;c:131072;c:37856;e:0",
+            ),
+        ];
+
+        for (name, data, outcap, script) in profiles {
+            let reference = oracle_return_trace(&oracle, 1, data, outcap, script);
+            let ours = our_return_trace(CompressionLevel::numeric(1), data, outcap, script);
+            assert_eq!(
+                reference.len(),
+                ours.len(),
+                "{name}: число вызовов разошлось"
+            );
+            eprintln!(
+                "stream returns: {name} (вход {}, выход {outcap})",
+                data.len()
+            );
+            eprintln!("  шаг  дир  эталон  мы  (in.pos эталона / наш read)");
+            for (i, (r, o)) in reference.iter().zip(&ours).enumerate() {
+                eprintln!(
+                    "  {i:>3}  {}    {:>6}  {:>6}  ({:>6} / {:>6})",
+                    r.dir, r.returned, o.returned, r.read, o.read
+                );
+                assert_eq!(
+                    r.returned, o.returned,
+                    "{name}: шаг {i} ({}) — эталон вернул {}, мы {}",
+                    r.dir, r.returned, o.returned
+                );
+            }
+        }
+    }
+
+    /// `Continue` after `End` while the tail is still buffered is refused, with that reason.
+    #[test]
+    fn continue_after_end_with_a_buffered_tail_is_refused() {
+        let data = source(10_000);
+        let mut encoder = CompressStream::new(CompressionLevel::Default);
+        let mut out = [0u8; 1];
+
+        let progress = encoder
+            .compress_chunk(&data, &mut out, EndDirective::Continue)
+            .expect("короткий continue");
+        assert_eq!(progress.remaining, 0, "буферизованный вход ещё не должен");
+
+        let progress = encoder
+            .compress_chunk(&[], &mut out, EndDirective::End)
+            .expect("end при одном байте выхода");
+        assert_eq!(progress.written, 1);
+        assert!(
+            progress.remaining > 0,
+            "хвост кадра обязан остаться в буфере"
+        );
+
+        let error = encoder
+            .compress_chunk(b"XYZ", &mut out, EndDirective::Continue)
+            .expect_err("Continue при непустом хвосте обязан быть отвергнут");
+        let message = alloc::format!("{error}");
+        assert!(
+            message.contains(
+                "Continue after End while the frame's tail is still buffered; call End or Flush until remaining == 0"
+            ),
+            "сообщение обязано назвать правило: {}", message
+        );
+
+        // End may still drain the tail; the refused call must not have consumed the input.
+        let mut drained = 0usize;
+        loop {
+            let progress = encoder
+                .compress_chunk(&[], &mut out, EndDirective::End)
+                .expect("end по-прежнему разрешён");
+            drained += progress.written;
+            if progress.remaining == 0 {
+                break;
+            }
+            assert!(drained < 1024, "дренаж обязан завершиться");
+        }
+        assert!(drained > 0);
+    }
+
+    /// `Continue` after `End` once the tail is out starts a new frame, decodable by the reference.
+    #[test]
+    fn continue_after_a_complete_end_starts_a_new_frame() {
+        let data = source(10_000);
+        let mut encoder = CompressStream::new(CompressionLevel::Default);
+        let mut out = alloc::vec![0u8; 65_536];
+        let mut frame = Vec::new();
+
+        let mut progress = encoder
+            .compress_chunk(&data, &mut out, EndDirective::Continue)
+            .expect("continue");
+        frame.extend_from_slice(&out[..progress.written]);
+        assert_eq!(progress.remaining, 0);
+        loop {
+            progress = encoder
+                .compress_chunk(&[], &mut out, EndDirective::End)
+                .expect("end");
+            frame.extend_from_slice(&out[..progress.written]);
+            if progress.remaining == 0 {
+                break;
+            }
+        }
+
+        // Closed frame: the same encoder now writes a second one.
+        progress = encoder
+            .compress_chunk(b"XYZ", &mut out, EndDirective::Continue)
+            .expect("continue после закрытого кадра");
+        frame.extend_from_slice(&out[..progress.written]);
+        loop {
+            progress = encoder
+                .compress_chunk(&[], &mut out, EndDirective::End)
+                .expect("end второго кадра");
+            frame.extend_from_slice(&out[..progress.written]);
+            if progress.remaining == 0 {
+                break;
+            }
+        }
+
+        let reference = PathBuf::from(std::env::var("RRL_ZSTD_REF").unwrap_or_else(|_| {
+            alloc::format!(
+                "{}/.cache/rrl-zstd-ref/1.6.0/zstd",
+                std::env::var("HOME").unwrap_or_default()
+            )
+        }));
+        assert!(
+            reference.is_file(),
+            "эталонный zstd {} нужен для проверки двух кадров",
+            reference.display()
+        );
+        let dir = std::env::temp_dir().join(alloc::format!(
+            "ruzstd-two-frames-{}-{}",
+            std::process::id(),
+            PROFILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("каталог двух кадров");
+        let file = dir.join("two.zst");
+        std::fs::write(&file, &frame).expect("запись двух кадров");
+        let output = Command::new(&reference)
+            .arg("-d")
+            .arg("-c")
+            .arg(&file)
+            .output()
+            .expect("запуск эталонного zstd -d");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            output.status.success(),
+            "zstd -d отверг два кадра: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut expected = data;
+        expected.extend_from_slice(b"XYZ");
+        assert_eq!(
+            expected, output.stdout,
+            "два кадра подряд обязаны декодироваться в источник плюс XYZ"
+        );
+    }
+
+    /// The documented loop terminates for every combination of small/large input and output.
+    ///
+    /// The frame is compared with the reference's own `streamseq` run for the same source. The
+    /// call counter is a tripwire, not a timing assertion: a loop that stops making progress would
+    /// otherwise hang the suite instead of failing it.
+    #[test]
+    fn the_documented_loop_terminates_for_all_buffer_sizes() {
+        let oracle = streamseq_oracle();
+        for data_len in [10_000usize, 300_000] {
+            let data = source(data_len);
+            let reference = oracle_frame(&oracle, 3, &data, data.len(), "continue", None);
+            for out_size in [1usize, 65_536] {
+                let mut encoder = CompressStream::new(CompressionLevel::numeric(3));
+                let mut out = alloc::vec![0u8; out_size];
+                let mut frame = Vec::new();
+                let mut calls = 0usize;
+                let mut progress = encoder
+                    .compress_chunk(&data, &mut out, EndDirective::Continue)
+                    .expect("один continue всего источника");
+                calls += 1;
+                frame.extend_from_slice(&out[..progress.written]);
+                while progress.written == out.len() {
+                    progress = encoder
+                        .compress_chunk(&[], &mut out, EndDirective::Continue)
+                        .expect("дренаж continue");
+                    calls += 1;
+                    frame.extend_from_slice(&out[..progress.written]);
+                    assert!(calls < 100_000, "continue не завершился за 100 000 вызовов");
+                }
+                loop {
+                    progress = encoder
+                        .compress_chunk(&[], &mut out, EndDirective::End)
+                        .expect("end");
+                    calls += 1;
+                    frame.extend_from_slice(&out[..progress.written]);
+                    if progress.remaining == 0 {
+                        break;
+                    }
+                    assert!(calls < 100_000, "end не завершился за 100 000 вызовов");
+                }
+                assert!(
+                    calls < 100_000,
+                    "вход {}, выход {}: {} вызовов",
+                    data_len,
+                    out_size,
+                    calls
+                );
+                assert_eq!(
+                    reference,
+                    frame,
+                    "вход {data_len}, выход {out_size}: кадр разошёлся с эталоном ({} против {})",
+                    frame.len(),
+                    reference.len()
+                );
+            }
+        }
+    }
+
+    /// An empty input with zero output capacity returns at once instead of spinning.
+    ///
+    /// The call itself is synchronous, so a watchdog thread turns a hang into a test failure in
+    /// five seconds rather than into a stuck suite.
+    #[test]
+    fn empty_input_and_zero_output_do_not_hang() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut encoder = CompressStream::new(CompressionLevel::Default);
+            let mut out: [u8; 0] = [];
+            let empty_continue = encoder.compress_chunk(&[], &mut out, EndDirective::Continue);
+            sender.send(empty_continue.is_err()).expect("канал сторожа");
+        });
+        match receiver.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(true) => {}
+            Ok(false) => panic!("пустой выход обязан быть отвергнут"),
+            Err(error) => panic!("пустой вход при нулевом выходе завис: {}", error),
+        }
+        worker.join().expect("поток сторожа");
+
+        // With one byte of room an empty Continue is a no-op that reports nothing owed, and an
+        // empty End still finishes under a bounded number of calls.
+        let mut encoder = CompressStream::new(CompressionLevel::Default);
+        let mut out = [0u8; 1];
+        for _ in 0..4 {
+            let progress = encoder
+                .compress_chunk(&[], &mut out, EndDirective::Continue)
+                .expect("пустой continue");
+            assert_eq!(progress.read, 0);
+            assert_eq!(progress.remaining, 0);
+        }
+        let mut calls = 0usize;
+        loop {
+            let progress = encoder
+                .compress_chunk(&[], &mut out, EndDirective::End)
+                .expect("пустой end");
+            calls += 1;
+            if progress.remaining == 0 {
+                break;
+            }
+            assert!(calls < 1024, "пустой end не завершился за 1024 вызова");
         }
     }
 }

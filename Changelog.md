@@ -4,6 +4,32 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Encoder: the streaming API's `remaining` now means what it says. `StreamProgress::remaining`
+  used to count everything the encoder held, including source buffered while waiting for a full
+  block, so ten thousand bytes of `Continue` reported 10 000 even though another call would do
+  nothing; the reference's standard "call again while the return is non-zero" loop would spin.
+  The new contract is the reference's: on `Continue`, only compressed output already queued (the
+  reference returns 0 for a short piece); on `Flush`/`End`, the queued output exactly, falling back
+  to the accepted source once the queue empties and at least 1 for an unfinished `End` epilogue.
+  The frame header is now held until the first block exists, as `ZSTD_compressStream2` holds it, so
+  per-call counts match the reference even under output pressure. `scripts/reference/streamreturn.c`
+  prints every call's return and both `pos` fields; six profiles (a short continue / empty
+  continue / end / new-frame sequence, fifty-kilobyte continues, fifty-kilobyte flushes, a
+  continue-then-flush, whole-block pieces, and a seven-byte output slice) agree call for call. A `Continue` after `End` whose tail is still
+  buffered is refused with the new `EncodingError::InvalidDirective` and the literal message
+  `Continue after End while the frame's tail is still buffered; call End or Flush until remaining
+  == 0`; the reference silently ignores such input instead, which is recorded in
+  `docs/stream-return-contract.md` along with the input-consumption difference (this port always
+  takes the whole slice, the reference stops at its buffer target). After the tail is out,
+  `Continue` starts a new frame; the test decodes that two-frame stream with the reference `zstd
+  -d`. The documented loop is exercised for 10 000 and 300 000 source bytes against 1-byte and
+  64 KiB outputs with a 100 000-call tripwire and byte-equality against `streamseq`, and an
+  empty-input/zero-output call is guarded by a five-second watchdog. The oracle tests no longer
+  skip when the reference is absent: both `streamseq` and `streamreturn` panic with the searched
+  path. Gates: corpus 90/90, `window-slide-parity` 114/114 in both layouts, `param-grid` 70/70
+  in both, `patch-from-matrix` 64/64 in both, `large-dictionary` 2/2, tests 586 passed (dev) and
+  585 (release) with 0 comparisons skipped, clippy 0, fmt ok.
+
 * Decoder: the window limit is now part of the documented public contract. A frame may declare a
   window up to the format's 3.75 TB, and a single-segment frame takes its window from
   `Frame_Content_Size`, a full `u64` with no 32-bit bound; `FrameDecoder::init`/`reset` refuse a

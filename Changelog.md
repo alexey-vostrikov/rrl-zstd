@@ -4,6 +4,28 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Decoder: the streaming wrapper no longer stops silently after the first frame. `StreamingDecoder`
+  used to return `Ok` with four bytes of a twelve-byte three-frame stream, because the `Read` impl
+  treated the end of the first frame as end of input. It now walks concatenated frames and consumes
+  skippable frames (including a leading one and one cut by a read boundary) inside the decoder, so
+  no `SkipFrame` reaches the caller. If the source ends in the middle of a header, block, checksum,
+  or skippable payload, `read` returns the new `FrameDecoderError::TruncatedFrame` with the literal
+  message `Unexpected end of input in the middle of a zstd frame` instead of a short `Ok`; trailing
+  bytes that are not a frame are malformed input, not a clean end. `FrameDecoder::decompress_chunk`
+  adds the explicit-buffer counterpart of `ZSTD_decompressStream`: input may be one byte at a time
+  and output may be smaller than a block, `DecompressChunkResult` reports `read`, `written`,
+  buffered `remaining`, and the exact number of frame boundaries passed (`frame_finished` is the
+  boolean form), and incomplete input is a successful wait while only malformed data is an error.
+  `FrameDecoder::at_frame_boundary` is the clean-EOF test. The CLI's frame loop owns each frame's
+  checksum and the `unsupported format` decision, so it opts into the old stop-at-one-frame
+  behaviour with `StreamingDecoder::set_multi_frame(false)`; the library default is the whole
+  chain. The probe now gives 12 bytes for three frames plus a skippable frame, one-byte and
+  4096-byte chunking produce byte-identical output, and a deliberately broken frame transition
+  turns that test red with 58 bytes still buffered. Gates: corpus 90/90, `window-slide-parity`
+  114/114 in both layouts, `param-grid` 70/70 in both, `patch-from-matrix` 64/64 in both,
+  `large-dictionary` 2/2, tests 599 passed (dev) and 598 (release) with 12 reference comparisons
+  and 0 skipped, clippy 0, fmt ok.
+
 * Encoder: a pledged source size can no longer silently truncate the input. `FrameCompressor`'s
   blocking path used the pledge as the end of its `Read`, so `with_source_size(90)` on a 100-byte
   source returned `Ok` with a frame that decoded to 90 bytes, and a pledge of 0 dropped all ten

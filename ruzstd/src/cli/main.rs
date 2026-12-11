@@ -2757,6 +2757,9 @@ fn decompress_inner(
                 }
                 Err(error) => return Err(format!("not a zstd frame: {error}")),
             };
+            // This loop owns the frame boundary: it checks each frame's checksum and decides what
+            // follows it. The decoder must stop there rather than walking the whole chain itself.
+            stream.set_multi_frame(false);
             written += io::copy(&mut stream, &mut target)
                 .map_err(|error| format!("cannot write: {error}"))?;
         }

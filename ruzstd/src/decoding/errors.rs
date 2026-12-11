@@ -515,6 +515,12 @@ pub enum FrameDecoderError {
     FailedToInitialize(FrameHeaderError),
     FailedToDrainDecodebuffer(Error),
     FailedToSkipFrame,
+    /// The source ended in the middle of a frame: a header or a block body is incomplete.
+    ///
+    /// The chunk decoder reports incomplete *input* with a successful wait, because it cannot
+    /// know whether more bytes are coming. The `Read` wrapper does know when its source is at
+    /// EOF, so it turns that wait into this error instead of reporting a clean end of stream.
+    TruncatedFrame,
     TargetTooSmall,
     DictNotProvided {
         dict_id: u32,
@@ -586,6 +592,9 @@ impl core::fmt::Display for FrameDecoderError {
                     f,
                     "Failed to skip bytes for the length given in the frame header"
                 )
+            }
+            FrameDecoderError::TruncatedFrame => {
+                write!(f, "Unexpected end of input in the middle of a zstd frame")
             }
             FrameDecoderError::TargetTooSmall => {
                 write!(f, "Target must have at least as many bytes as the contentsize of the frame reports")

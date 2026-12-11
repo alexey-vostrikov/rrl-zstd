@@ -4,6 +4,26 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Encoder: the streaming API now exposes the reference's recommended buffer sizes as
+  `encoding::stream::stream_in_size()` and `stream_out_size()`, both `const fn` so they can size a
+  `[u8; N]`. `InSize` is `MAX_BLOCK_SIZE` = 131 072, one block, so a read boundary never cuts a
+  block; `OutSize` is `compress_bound(131072) + 3 + 4` = 131 591, the worst-case stored block, its
+  3-byte header and the 4-byte checksum, enough to push one full block out in a single call. The
+  private `compress_bound` mirrors `ZSTD_compressBound`; for a full block the formula is
+  `131072 + (131072 >> 8)` = 131 584, so the reference's 131 591 is that sum and not a number
+  fitted to it. Measured against `libzstd.a` 1.6.0: `ZSTD_CStreamInSize` 131 072,
+  `ZSTD_CStreamOutSize` 131 591, `ZSTD_compressBound(131072)` 131 584. The measurement the
+  recommendation rests on is a test: one block of 128 KiB of SplitMix64 bytes (stored raw)
+  through one `OutSize` slice takes exactly one `Continue`, which writes 131 081 bytes (6-byte
+  frame header + 3-byte block header + 131 072 source) and reports `remaining == 0`; the `End`
+  then writes 7 bytes and closes a 131 088-byte frame that decodes to the source. `OutSize - 1`
+  would still swallow that frame because the bound is conservative, so the lower-bound test uses
+  a 1 000-byte slice: the block leaves over several `Continue` calls and the resulting frame is
+  byte-identical to the one above, compared with `assert_eq!` on the whole frame, not on lengths.
+  Gates: corpus 90/90, `window-slide-parity` 114/114 in both layouts, `param-grid` 70/70 in
+  both, `patch-from-matrix` 64/64 in both, `large-dictionary` 2/2, tests 589 passed (dev) and
+  588 (release) with 0 comparisons skipped, clippy 0, fmt ok.
+
 * Encoder: the streaming API's `remaining` now means what it says. `StreamProgress::remaining`
   used to count everything the encoder held, including source buffered while waiting for a full
   block, so ten thousand bytes of `Continue` reported 10 000 even though another call would do

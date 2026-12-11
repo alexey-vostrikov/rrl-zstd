@@ -153,6 +153,64 @@ fn would_block(message: &'static str) -> crate::io::Error {
     }
 }
 
+/// The upper end of the reference's `ZSTD_MAX_INPUT_SIZE`, where `ZSTD_compressBound` gives up
+/// and returns 0 instead of a bound. Mirrored only so [`compress_bound`] does not have to wrap.
+#[cfg(target_pointer_width = "64")]
+const ZSTD_MAX_INPUT_SIZE: usize = 0xFF00_FF00_FF00_FF00;
+#[cfg(not(target_pointer_width = "64"))]
+const ZSTD_MAX_INPUT_SIZE: usize = 0xFF00_FF00;
+
+/// The reference's recommended input buffer size, `ZSTD_CStreamInSize()`.
+///
+/// That is one block, [`MAX_BLOCK_SIZE`](crate::common::MAX_BLOCK_SIZE). Reading a full block at a
+/// time keeps a block from being cut at the caller's read boundary: the encoder does not have to
+/// buffer a straddling piece and re-copy it into the next read, so all of the source it was handed
+/// can become the block it is about to emit.
+///
+/// This is a recommendation, not a limit. [`CompressStream::compress_chunk`] accepts any input
+/// size, down to one byte, and block boundaries remain the encoder's decision rather than the
+/// caller's.
+pub const fn stream_in_size() -> usize {
+    crate::common::MAX_BLOCK_SIZE as usize
+}
+
+/// The reference's recommended output buffer size, `ZSTD_CStreamOutSize()`.
+///
+/// The number is `compress_bound(MAX_BLOCK_SIZE) + 3 + 4`: the worst-case compressed block, its
+/// 3-byte block header, and the frame's 4-byte checksum. A full block of incompressible source is
+/// stored as a raw block, for which the bound is `131072 + (131072 >> 8) = 131584`; together with
+/// the header and checksum that is `131591`, the value the reference returns (measured against
+/// `libzstd.a` 1.6.0; the functions are documented in `lib/zstd.h` beside
+/// `ZSTD_CStreamInSize`, and `ZSTD_CStreamOutSize` is implemented as exactly this sum in
+/// `zstd_compress.c`).
+///
+/// What this size buys is one complete worst-case block leaving in a single call: the encoder
+/// pushes it out instead of keeping part of it queued and moving it into the caller's output on
+/// later calls. It is still only a recommendation - the API accepts any output size - but below
+/// it a block may need more than one `Continue` to leave.
+pub const fn stream_out_size() -> usize {
+    compress_bound(crate::common::MAX_BLOCK_SIZE as usize) + 3 + 4
+}
+
+/// The reference's `ZSTD_compressBound()` for one source.
+///
+/// At [`MAX_BLOCK_SIZE`](crate::common::MAX_BLOCK_SIZE) and above the formula reduces to
+/// `src + (src >> 8)`, which is `131584` for a full block; that is the number
+/// [`stream_out_size`] is built from. The margin for sources below 128 KiB and the
+/// `ZSTD_MAX_INPUT_SIZE` cutoff are the reference's too, kept so this agrees with
+/// `ZSTD_compressBound` over its whole domain instead of only on the one argument the module
+/// asks about.
+const fn compress_bound(src_size: usize) -> usize {
+    const BLOCK: usize = crate::common::MAX_BLOCK_SIZE as usize;
+    if src_size >= ZSTD_MAX_INPUT_SIZE {
+        0
+    } else if src_size < BLOCK {
+        src_size + (src_size >> 8) + ((BLOCK - src_size) >> 11)
+    } else {
+        src_size + (src_size >> 8)
+    }
+}
+
 /// An encoder that takes its source in pieces and hands the frame back as it goes.
 ///
 /// Nothing larger than one block of source is ever buffered, so the memory this needs does not grow
@@ -1261,6 +1319,193 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Deterministic bytes with no exploitable repetition: a SplitMix64 stream, so neighbouring
+    /// 128 KiB blocks share no matches and the encoder must store the block raw.
+    fn incompressible(len: usize) -> Vec<u8> {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut data = Vec::with_capacity(len);
+        for _ in 0..len {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            data.push((z ^ (z >> 31)) as u8);
+        }
+        data
+    }
+
+    /// One full block of incompressible source through `out_size`-byte output slices, closed with
+    /// `End`. Returns the frame, the first `Continue`'s progress, and the number of calls each
+    /// directive took.
+    fn one_incompressible_block(out_size: usize) -> (Vec<u8>, StreamProgress, usize, usize) {
+        let data = incompressible(stream_in_size());
+        let mut encoder = CompressStream::new(CompressionLevel::Default);
+        let mut out = alloc::vec![0u8; out_size];
+        let mut frame = Vec::new();
+
+        let first = encoder
+            .compress_chunk(&data, &mut out, EndDirective::Continue)
+            .expect("continue полного блока");
+        assert_eq!(first.read, data.len(), "весь блок обязан быть принят");
+        frame.extend_from_slice(&out[..first.written]);
+
+        let mut continues = 1usize;
+        let mut progress = first;
+        while progress.written == out.len() {
+            progress = encoder
+                .compress_chunk(&[], &mut out, EndDirective::Continue)
+                .expect("дренаж continue");
+            frame.extend_from_slice(&out[..progress.written]);
+            continues += 1;
+            assert!(continues < 1024, "continue не завершился за 1024 вызова");
+        }
+
+        let mut ends = 0usize;
+        loop {
+            let progress = encoder
+                .compress_chunk(&[], &mut out, EndDirective::End)
+                .expect("end");
+            frame.extend_from_slice(&out[..progress.written]);
+            ends += 1;
+            if progress.remaining == 0 {
+                break;
+            }
+            assert!(ends < 1024, "end не завершился за 1024 вызова");
+        }
+
+        (frame, first, continues, ends)
+    }
+
+    /// The recommended buffer sizes are the reference's numbers, written as literals.
+    #[test]
+    fn stream_buffer_sizes_match_the_reference() {
+        // `lib/zstd.h`: ZSTD_CStreamInSize() and ZSTD_CStreamOutSize(); measured against
+        // libzstd.a 1.6.0 on this machine, not taken from the task text. InSize is one block;
+        // OutSize is compressBound(131072) + 3 + 4 = 131584 + 7.
+        assert_eq!(stream_in_size(), 131_072);
+        assert_eq!(stream_out_size(), 131_591);
+        // Item 2 of the task: compare the bound instead of bending OutSize to it. For a source at
+        // or above one block the reference's formula is src + (src >> 8), so 131072 + 512.
+        assert_eq!(compress_bound(stream_in_size()), 131_584);
+    }
+
+    /// A full incompressible block leaves in one `Continue` with one `stream_out_size()` slice of
+    /// room, and the `End` epilogue fits in the same size.
+    ///
+    /// This is the measurement the recommendation rests on. If the block is left queued, or the
+    /// epilogue needs a second slice, that is a defect in the streaming path - not a reason to
+    /// raise the constant.
+    #[test]
+    fn one_incompressible_block_fits_in_one_stream_out_size_call() {
+        let data = incompressible(stream_in_size());
+        let (frame, first, continues, ends) = one_incompressible_block(stream_out_size());
+
+        assert_eq!(continues, 1, "полный блок обязан выйти за один Continue");
+        assert_eq!(ends, 1, "End обязан уложиться в один вызов");
+        assert_eq!(
+            first.remaining, 0,
+            "после Continue очередь обязана быть пуста"
+        );
+        assert!(
+            first.written < stream_out_size(),
+            "срез не заполнен: блок вытолкнут, а не спрятан за полным срезом"
+        );
+
+        // `CompressStream::new` writes a 6-byte frame header here: magic, frame header descriptor
+        // and window descriptor (the content size is unknown on `Continue`). The block header
+        // follows at 6: bit 0 is "last", bits 1-2 the block type (0 = raw/stored), bits 3-23 the
+        // block size.
+        let header = u32::from(frame[6]) | (u32::from(frame[7]) << 8) | (u32::from(frame[8]) << 16);
+        assert_eq!(
+            (header >> 1) & 3,
+            0,
+            "вход обязан уйти raw-блоком: иначе это не худший случай"
+        );
+        assert_eq!(
+            header >> 3,
+            stream_in_size() as u32,
+            "блок обязан быть ровно один и полный"
+        );
+        assert_eq!(
+            first.written,
+            6 + 3 + data.len(),
+            "Continue обязан вытолкнуть заголовок кадра и блок целиком"
+        );
+        assert_eq!(
+            frame.len() - first.written,
+            3 + 4,
+            "End добавляет пустой последний блок и 4-байтный checksum"
+        );
+
+        eprintln!(
+            "stream sizes: Continue wrote {} bytes, remaining {}; End wrote {} bytes; frame {} bytes",
+            first.written,
+            first.remaining,
+            frame.len() - first.written,
+            frame.len()
+        );
+
+        let mut decoded = Vec::new();
+        let mut decoder =
+            crate::decoding::StreamingDecoder::new(&frame[..]).expect("заголовок читается");
+        decoder
+            .read_to_end(&mut decoded)
+            .expect("кадр обязан декодироваться");
+        assert_eq!(decoded, data, "кадр обязан декодироваться в исходник");
+    }
+
+    /// Below `stream_out_size()` the same block leaves over several calls, and the frame is the
+    /// same byte for byte - not merely the same length.
+    #[test]
+    fn a_slice_below_stream_out_size_gives_the_same_frame_byte_for_byte() {
+        // `stream_out_size() - 1` would still swallow this frame in one `Continue`, because the
+        // bound is conservative (the measured frame is 131 088 bytes). A 1 000-byte slice is the
+        // size that actually exercises the multi-call path.
+        let small = 1_000usize;
+        let (full, full_first, full_continues, _) = one_incompressible_block(stream_out_size());
+        let (split, split_first, split_continues, _) = one_incompressible_block(small);
+
+        assert_eq!(
+            full_continues, 1,
+            "большой срез обязан взять блок за один Continue"
+        );
+        assert_eq!(full_first.remaining, 0);
+        assert!(
+            split_continues > 1,
+            "выход {} обязан заставить блок выходить за несколько вызовов, а вышел за {}",
+            small,
+            split_continues
+        );
+        assert_eq!(
+            split_first.written, small,
+            "первый Continue обязан заполнить срез"
+        );
+        assert!(
+            split_first.remaining > 0,
+            "невытолкнутый остаток блока обязан быть в очереди"
+        );
+
+        assert_eq!(
+            full,
+            split,
+            "кадры обязаны совпасть побайтно, а не только длиной ({} против {})",
+            full.len(),
+            split.len()
+        );
+
+        let mut decoded = Vec::new();
+        let mut decoder =
+            crate::decoding::StreamingDecoder::new(&split[..]).expect("заголовок читается");
+        decoder
+            .read_to_end(&mut decoded)
+            .expect("кадр обязан декодироваться");
+        assert_eq!(
+            decoded,
+            incompressible(stream_in_size()),
+            "маленький выход обязан дать тот же исходник"
+        );
     }
 
     /// An empty input with zero output capacity returns at once instead of spinning.

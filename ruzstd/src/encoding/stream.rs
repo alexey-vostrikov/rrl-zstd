@@ -2615,12 +2615,7 @@ mod tests {
         let error = encoder
             .reset(ResetDirective::Parameters)
             .expect_err("незакрытый хвост — всё ещё идущий кадр");
-        match &error {
-            EncodingError::InvalidDirective(message) => {
-                assert_eq!(RESET_PARAMETERS_ERROR, *message)
-            }
-            other => panic!("ожидалась InvalidDirective, получено {:?}", other),
-        }
+        assert_eq!(RESET_PARAMETERS_ERROR, alloc::format!("{error}"));
         encoder
             .reset(ResetDirective::SessionOnly)
             .expect("сессию можно сбросить и в этом состоянии");
@@ -2827,12 +2822,7 @@ mod tests {
         let error = encoder
             .reset(ResetDirective::Parameters)
             .expect_err("эталон отвергает этот сброс");
-        match &error {
-            EncodingError::InvalidDirective(message) => {
-                assert_eq!(RESET_PARAMETERS_ERROR, *message)
-            }
-            other => panic!("ожидалась InvalidDirective, получено {:?}", other),
-        }
+        assert_eq!(RESET_PARAMETERS_ERROR, alloc::format!("{error}"));
         feed_profile(
             &mut encoder,
             piece,

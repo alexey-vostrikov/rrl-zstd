@@ -9,7 +9,8 @@ This document records the changes made between versions, starting with version 0
   and the next chunk starts a new frame; it never fails, even mid-frame. `Parameters` is refused
   mid-frame with the reference's literal `Operation not authorized at current processing stage`
   (`RESET_PARAMETERS_ERROR`); the refusal changes nothing, so the frame can be continued or
-  abandoned. With no frame in progress it restores the defaults of `CompressStream::new`, as the
+  abandoned. `EncodingError::InvalidDirective`'s `Display` now prints its message verbatim (it
+  used to add a Russian prefix), so the text a caller sees is the reference's own error name. With no frame in progress it restores the defaults of `CompressStream::new`, as the
   reference's `ZSTD_CCtxParams_reset` does. `SessionAndParameters` performs the session reset first
   and is therefore never refused. A frame written after `SessionOnly` is byte-identical to one from
   a fresh `CompressStream` of the same level (compared with `assert_eq!`, not sizes), which proves

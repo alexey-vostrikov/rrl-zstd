@@ -6,7 +6,9 @@ This document records the changes made between versions, starting with version 0
 
 * Encoder: a small frame no longer pays per-frame work that a frame boundary does not change.
   `corpus/gpo-gpttmpl.inf` (2 497 B) at level 3, `bench 3 warm` min of 15 processes on core 12:
-  31–36 µs (3.03–3.57x) → **18 µs, 2.09x** against the reference's 8.63 µs. The pre-splitter's
+  31–36 µs (3.03–3.57x) → **20 µs, 2.32x** against the reference's 8.63 µs; repeated batches of
+  the same series read 18 µs (2.09x) and 23 µs (2.67x), the host's clock state moving between
+  them. The pre-splitter's
   two 4 KiB fingerprint tables are built on first use and kept (they are cleared by every
   `split_block`), so a frame that is not a full block never builds them; the dfast window and
   both hash tables are kept across frames of a reused compressor — positions are absolute and
@@ -26,8 +28,9 @@ This document records the changes made between versions, starting with version 0
   not depend on a cache hit. The acceptance frame stays byte-identical, and
   `tests/compressor_reuse.rs` pins a reused compressor to the frames a fresh one writes,
   including a multi-block frame and an input built from the previous frame's tail. All ten
-  ZSTD-1.29 cells improved (2.12→0.47, 1.86→0.46, 2.50→1.09, 2.77→1.34, 2.86→1.65,
-  3.03–3.57→2.09, 2.54→1.45, 2.98→2.07, 1.98→1.52, 2.53→2.03). Gates: corpus 90/90,
+  ZSTD-1.29 cells improved (2.12→0.47, 1.86→0.68, 2.50→1.40, 2.77→1.48, 2.86→1.65,
+  3.03–3.57→2.32, 2.54→1.74, 2.98→2.44, 1.98→1.50, 2.53→2.09; the first two cells are 0.47 and
+  0.68 because the warm caches skip the table build the reference repeats). Gates: corpus 90/90,
   `param-grid` 70/70 in both layouts, `window-slide-parity` 114/114 in both, `patch-from-matrix`
   64/64 in both, `large-dictionary` 2/2, tests 576 passed, clippy 0, fmt ok. The phase breakdown
   is in `docs/small-frame-fixed-cost.md`.

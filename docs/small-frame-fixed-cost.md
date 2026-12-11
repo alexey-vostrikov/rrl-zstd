@@ -4,7 +4,8 @@
 31–36 µs in the acceptance harness against the reference's 8.6 µs — 3.03–3.57x, the only cell of
 the ZSTD-1.29 acceptance outside the 3x threshold. This document is the decomposition of that
 number and the record of what was removed. The frames stay byte-identical; that is a gate, not a
-claim. The cell is now 18 µs, 2.09x, and every other acceptance cell improved with it.
+claim. The cell is now 20 µs, 2.32x in a complete ten-cell batch (18–23 µs, 2.09–2.67x across
+clock-state batches), and every other acceptance cell improved with it.
 
 ## Method
 
@@ -46,8 +47,8 @@ window's two tables (48 KiB at this size) were freed, allocated and re-zeroed pe
 those two accounted for 1.75 µs of the 2.07 µs reset.
 
 The fifth change below caches the Huffman description too. It removed a further 1.7 µs, measured
-as the harness difference 20 → 18 µs and the 172-byte cell 5 → 2 µs; the steady frame is ~16.3 µs
-at that point. (The phase table above was taken before it, so its literal-description row is the
+in one clock state as the harness difference 20 → 18 µs and the 172-byte cell 5 → 2 µs; the
+steady frame is ~16.3 µs at that point. (The phase table above was taken before it, so its literal-description row is the
 cost it removed.)
 
 The size curve says the same from the outside (steady state, minimum of 3 000 runs, final code):
@@ -107,31 +108,32 @@ sessions in the same quiet period. The acceptance cell:
 
 ```
 gpo-gpttmpl.inf (2 497 B) L3
-ours (15): 18 18 18 18 18 19 19 19 19 19 20 21 21 21 21
+ours (15): 20 20 21 21 21 21 22 22 22 22 22 23 24 25 25
 reference -i3 session: 8.63 µs (289.5 MB/s)
 reference, the task's twelve -b3 -i5 sessions (MB/s):
   281.0 281.8 281.9 288.1 290.6 290.7 291.0 291.0 291.3 291.7 292.0 292.8
   => 8.89 … 8.53 µs
-ratio: 2.09x (against 8.63) … 2.11x (against the fastest session)   threshold 3.00
+ratio: 2.32x (against 8.63) … 2.34x (against the fastest session)   threshold 3.00
 ```
 
-The host alternates between a fast and a slow clock state in bursts: another batch of the same
-15-process series read `23 23 24 24 24 24 24 24 24 24 24 24 25 25 28` (min 23, 2.67x) and the
-next one `18 18 18 18 18 19 19 19 19 19 19 19 21 22 22`. Both are under the threshold; the
-series is the thing to read, not one number.
+The host alternates between clock states in bursts: other batches of the same 15-process series
+read `18 18 18 18 18 19 19 19 19 19 20 21 21 21 21` (min 18, 2.09x) and
+`23 23 24 24 24 24 24 24 24 24 24 24 25 25 28` (min 23, 2.67x). All are under the threshold; the
+series is the thing to read, not one number. The series above and the ten-cell table below are
+one complete batch taken together, so the ratios are comparable across cells.
 
 | cell | was | ours µs (min/15) | ref µs | now | passes |
 | --- | ---: | ---: | ---: | ---: | :---: |
 | acl-default-gpo L1 (172 B) | 2.12 | 2 | 4.23 | 0.47 | yes |
-| acl-default-gpo L3 | 1.86 | 2 | 4.38 | 0.46 | yes |
-| acl-delegated-050 L1 (1 508 B) | 2.50 | 7 | 6.41 | 1.09 | yes |
-| acl-delegated-050 L3 | 2.77 | 9 | 6.74 | 1.34 | yes |
+| acl-default-gpo L3 | 1.86 | 3 | 4.38 | 0.68 | yes |
+| acl-delegated-050 L1 (1 508 B) | 2.50 | 9 | 6.41 | 1.40 | yes |
+| acl-delegated-050 L3 | 2.77 | 10 | 6.74 | 1.48 | yes |
 | gpo-gpttmpl L1 (2 497 B) | 2.86 | 12 | 7.28 | 1.65 | yes |
-| **gpo-gpttmpl L3** | **3.03–3.57** | **18** | **8.63** | **2.09** | **yes** |
-| acl-foreign-domains-111 L1 (4 068 B) | 2.54 | 15 | 10.37 | 1.45 | yes |
-| acl-foreign-domains-111 L3 | 2.98 | 28 | 13.55 | 2.07 | yes |
-| acl-single-domain-1818 L1 (65 520 B) | 1.98 | 74 | 48.69 | 1.52 | yes |
-| acl-single-domain-1818 L3 | 2.53 | 94 | 46.35 | 2.03 | yes |
+| **gpo-gpttmpl L3** | **3.03–3.57** | **20** | **8.63** | **2.32** | **yes** |
+| acl-foreign-domains-111 L1 (4 068 B) | 2.54 | 18 | 10.37 | 1.74 | yes |
+| acl-foreign-domains-111 L3 | 2.98 | 33 | 13.55 | 2.44 | yes |
+| acl-single-domain-1818 L1 (65 520 B) | 1.98 | 73 | 48.69 | 1.50 | yes |
+| acl-single-domain-1818 L3 | 2.53 | 97 | 46.35 | 2.09 | yes |
 
 The sub-1.0 ratios on the two 172-byte cells are the warm-compressor caches at work: the
 reference rebuilds both tables and the description on every iteration, and this measurement

@@ -3469,6 +3469,22 @@ impl Matcher for MatchGeneratorDriver {
         self.load_dictionary_content(content, false, true, attach);
     }
 
+    fn set_dictionary_entropy_tables(
+        &mut self,
+        huff: Option<&crate::huff0::huff0_encoder::HuffmanTable>,
+        ll: Option<&crate::fse::fse_encoder::FSETable>,
+        ml: Option<&crate::fse::fse_encoder::FSETable>,
+        of: Option<&crate::fse::fse_encoder::FSETable>,
+    ) {
+        let seed = match (huff, ll, ml, of) {
+            (Some(huff), Some(ll), Some(ml), Some(of)) => Some(
+                super::opt::DictionaryPriceSeed::from_entropy(huff, ll, ml, of),
+            ),
+            _ => None,
+        };
+        self.match_generator.price_model.set_dictionary_seed(seed);
+    }
+
     fn set_dictionary_table_hash_log(&mut self, hash_log: u32) {
         self.match_generator.dictionary_table_hash_log = hash_log;
     }
@@ -4819,6 +4835,7 @@ impl MatchGenerator {
         self.hc = None;
         self.greedy = false;
         self.seed_stats = false;
+        self.price_model.reset_frame();
         self.window.drain(..).for_each(|entry| {
             reuse_space(entry.data, entry.suffixes);
         });
@@ -7008,7 +7025,16 @@ impl MatchGenerator {
         // `dictLimit` is this block's first byte and `lowLimit` is the prefix's. The slide test
         // alone misses it, and level 13/19 frames stayed a byte short at 20 KB and 50 KB.
         let source_start = self.source_start;
+        // A loaded dictionary makes the frame's first block open a segment in the reference's
+        // sense: `ZSTD_window_update` puts `dictLimit` at the source's first byte, so
+        // `prefixStart == istart` and `ip += (ip == prefixStart)` skips that byte. Unlike the
+        // no-dictionary case the skipped byte *does* have history behind it - the dictionary -
+        // so failing to skip it changes the parse: at level 19 with the bigdict dictionary the
+        // first sequence came out `ll=0 off=19 len=11` where the reference has
+        // `ll=1 off=19 len=18`.
+        let dictionary_opens = self.dictionary_end != 0 && abs_block_start == source_start;
         let opens_segment = self.block_opens_segment
+            || dictionary_opens
             || (!self.stream_segments_exact
                 && self.streaming_slides
                 && abs_block_start > source_start

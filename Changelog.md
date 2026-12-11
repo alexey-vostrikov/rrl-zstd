@@ -4,6 +4,23 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Encoder: level 19 with a dictionary now matches the reference byte for byte in both dictionary
+  shapes. `btultra2` has no dictionary variant; the reference runs `btultra_dictMatchState`, and
+  two differences kept the parse apart. First, a loaded dictionary puts the reference's
+  `dictLimit` at the source's first byte, so `prefixStart == istart` and
+  `ip += (ip == prefixStart)` skips it - our optimal parser searched that byte and emitted
+  `ll=0 off=19 len=11` where the reference has `ll=1 off=19 len=18`. Second, on the first block
+  `ZSTD_rescaleFreqs` takes its `HUF_repeat_valid` branch for a formatted dictionary and derives
+  all four price tables from the dictionary's Huffman/FSE tables instead of the source histogram
+  and the fixed distributions; that is why the same content as a raw dictionary already parsed
+  identically. `PriceModel` now keeps that seed, and a frame reset forces the statistics back to
+  zero as `ZSTD_invalidateMatchState` does. Measured: `scripts/dict-parity.sh` 18 of 18
+  byte-identical (was 12 of 18, with 0 of 6 at level 19); a 480 930-byte multi-block source with
+  `-D` is 6 of 6 identical (both shapes, levels 1, 3, 19). Breaking either the skip or the seed
+  turns the gate red: 12 of 18 and 15 of 18 respectively. Gates: corpus 90/90; windows 114/114 in
+  both layouts; param-grid 70/70 in both; patch-from-matrix 64/64 in both; large-dictionary 2/2;
+  dict-parity 18/18; tests 616 dev / 615 release; clippy 0; fmt ok.
+
 * Decoder: `decode_stream_in_size()` and `decode_stream_out_size()` are the reference's
   `ZSTD_DStreamInSize()` and `ZSTD_DStreamOutSize()`: 131 075 and 131 072, both `const fn` and
   pinned to literals. The input is one 128 KiB block plus its three-byte header; the output is

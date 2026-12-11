@@ -764,6 +764,14 @@ impl HuffmanTable {
         table
     }
 
+    /// `HUF_getNbBitsFromCTable`: the code length of `symbol`, zero when the table does not
+    /// name it (the reference answers the same for a symbol past `maxSymbolValue`).
+    pub(crate) fn nb_bits(&self, symbol: usize) -> u32 {
+        self.codes
+            .get(symbol)
+            .map_or(0, |&(_, bits)| u32::from(bits))
+    }
+
     /// True when every byte in `data` has a code in this table.
     ///
     /// Comparing two tables cannot tell "this symbol does not occur" from "this

@@ -1875,6 +1875,17 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // through the ordinary block path; nothing special marks the second block, and a reused
         // compressor cannot carry them into its next frame because the reset above clears them.
         if let Some(dictionary) = dictionary_entropy {
+            // `ZSTD_rescaleFreqs`' `HUF_repeat_valid` branch: a dictionary whose weight table
+            // covers all 256 symbols seeds the optimal parser's statistics. The raw-content and
+            // `Check` cases leave the ordinary source/base seeding in place.
+            if dictionary.huf_repeat == HufRepeat::Valid {
+                self.state.matcher.set_dictionary_entropy_tables(
+                    Some(&dictionary.huff),
+                    Some(&dictionary.ll),
+                    Some(&dictionary.ml),
+                    Some(&dictionary.of),
+                );
+            }
             self.state.last_huff_table = Some(dictionary.huff);
             self.state.huf_repeat = dictionary.huf_repeat;
             self.state.rep_offsets = dictionary.rep_offsets;

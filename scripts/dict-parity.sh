@@ -10,17 +10,17 @@
 #
 # WHAT IT MEASURES. Nine cells per dictionary shape: three fixture sources x levels
 # 1, 3 and 19, each compressed by both binaries and compared with `cmp`. Level 19 is
-# expected to differ today (the `btultra_dictMatchState` parse is an incomplete port),
-# so the gate separates "must match" from "known remainder" instead of hiding both in
-# one number.
+# the `btultra_dictMatchState` parse, which also has to be byte-identical: it needs
+# both the first-block `ip += (ip == prefixStart)` skip and the formatted
+# dictionary's entropy-seeded price model, and this gate is what proves both.
 #
 # USAGE
 #   scripts/dict-parity.sh                reference vs the built CLI, both shapes
 #   RRL_DICT_OUR=/path/to/zstd scripts/dict-parity.sh
 #   RRL_DICT_REF=/path/to/zstd scripts/dict-parity.sh
 #
-# It exits non-zero when a "must match" cell differs or when nothing was measured:
-# an empty run printing `0 of 0` is a failure, not a pass.
+# It exits non-zero when a cell differs or when nothing was measured: an empty run
+# printing `0 of 0` is a failure, not a pass.
 set -eu
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -56,21 +56,14 @@ cp "$FORMATTED" formatted.dict
 # `tail -c +5` drops the magic and nothing else, which is exactly the raw-content view.
 tail -c +5 "$FORMATTED" > raw.dict
 
-# A remainder at level 19 is expected and named: the optimal parser for a dictionary
-# frame is `btultra_dictMatchState`, and that port is incomplete (ZSTD-5.14). Anything
-# that must match is listed here; a new divergence at L1/L3 fails the gate.
-MUST="1 3"
-KNOWN="19"
-
+LEVELS="1 3 19"
 checked=0
 failed=0
-known=0
-known_diff=0
 
 for shape in formatted raw; do
     for source in ModemManager.service NetworkManager.service systemd-journald.service; do
         cp "$FIXTURES/$source" source.bin
-        for level in $MUST $KNOWN; do
+        for level in $LEVELS; do
             "$REF" -q -"$level" -D "$shape.dict" -c source.bin > ref.zst
             "$OUR" -q -"$level" -D "$shape.dict" -c source.bin > our.zst
             if [ ! -s ref.zst ] || [ ! -s our.zst ]; then
@@ -79,26 +72,15 @@ for shape in formatted raw; do
             fi
             ref_size=$(wc -c <ref.zst)
             our_size=$(wc -c <our.zst)
-            case " $MUST " in
-                *" $level "*)
-                    checked=$((checked + 1))
-                    if cmp -s ref.zst our.zst; then
-                        printf '  %-9s %-24s L%-2s %6s = %-6s ok\n' \
-                            "$shape" "$source" "$level" "$ref_size" "$our_size"
-                    else
-                        failed=$((failed + 1))
-                        printf '  %-9s %-24s L%-2s %6s / %-6s DIFF\n' \
-                            "$shape" "$source" "$level" "$ref_size" "$our_size"
-                    fi
-                    ;;
-                *)
-                    known=$((known + 1))
-                    cmp -s ref.zst our.zst && known_diff=$((known_diff + 1)) || true
-                    printf '  %-9s %-24s L%-2s %6s %s %-6s known remainder\n' \
-                        "$shape" "$source" "$level" "$ref_size" \
-                        "$(cmp -s ref.zst our.zst && printf '=' || printf '/')" "$our_size"
-                    ;;
-            esac
+            checked=$((checked + 1))
+            if cmp -s ref.zst our.zst; then
+                printf '  %-9s %-24s L%-2s %6s = %-6s ok\n' \
+                    "$shape" "$source" "$level" "$ref_size" "$our_size"
+            else
+                failed=$((failed + 1))
+                printf '  %-9s %-24s L%-2s %6s / %-6s DIFF\n' \
+                    "$shape" "$source" "$level" "$ref_size" "$our_size"
+            fi
         done
     done
 done
@@ -108,13 +90,9 @@ if [ "$checked" -eq 0 ]; then
     echo "dict-parity: 0 of 0 checked - nothing was measured" >&2
     exit 1
 fi
-echo "dict-parity: $((checked - failed)) of $checked byte-identical (levels $MUST)"
-echo "dict-parity: $known known-remainder cells at level $KNOWN, $known_diff of them now equal"
+echo "dict-parity: $((checked - failed)) of $checked byte-identical (levels $LEVELS)"
 
 if [ "$failed" -ne 0 ]; then
-    echo "dict-parity: FAILED - $failed cell(s) that must match do not" >&2
+    echo "dict-parity: FAILED - $failed cell(s) differ" >&2
     exit 1
-fi
-if [ "$known_diff" -ne "$known" ]; then
-    echo "dict-parity: NOTE - $((known - known_diff)) L$KNOWN cell(s) still differ (ZSTD-5.14)"
 fi

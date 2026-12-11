@@ -130,6 +130,56 @@ enum PriceType {
     Predef,
 }
 
+/// The first-block statistics a formatted dictionary hands the optimal parser.
+///
+/// `ZSTD_rescaleFreqs` takes a different branch when `optPtr->symbolCosts->huf.repeatMode ==
+/// HUF_repeat_valid`: instead of the source histogram and the reference's fixed sequence
+/// distributions it derives all four tables from the dictionary's own Huffman and FSE tables.
+/// That is the whole difference between a formatted dictionary and the same bytes as raw
+/// content at level 19 - the candidates are identical, the prices are not.
+#[derive(Clone, Copy)]
+pub(crate) struct DictionaryPriceSeed {
+    lit_freq: [u32; 256],
+    lit_length_freq: [u32; MAX_LL + 1],
+    match_length_freq: [u32; MAX_ML + 1],
+    off_code_freq: [u32; MAX_OFF + 1],
+}
+
+impl DictionaryPriceSeed {
+    /// `ZSTD_rescaleFreqs`' dictionary branch, table by table.
+    ///
+    /// The literal table is scaled to 2K (`scaleLog` 11) and the three sequence tables to 1K
+    /// (`scaleLog` 10), both through `ZSTD_freqFromBitCost`. A symbol the table cannot describe
+    /// still receives the function's floor of one, which is what the reference does for FSE
+    /// symbols with the fake `tableLog + 1` cost.
+    pub(crate) fn from_entropy(
+        huff: &crate::huff0::huff0_encoder::HuffmanTable,
+        ll: &crate::fse::fse_encoder::FSETable,
+        ml: &crate::fse::fse_encoder::FSETable,
+        of: &crate::fse::fse_encoder::FSETable,
+    ) -> Self {
+        let mut seed = Self {
+            lit_freq: [0; 256],
+            lit_length_freq: [0; MAX_LL + 1],
+            match_length_freq: [0; MAX_ML + 1],
+            off_code_freq: [0; MAX_OFF + 1],
+        };
+        for (symbol, slot) in seed.lit_freq.iter_mut().enumerate() {
+            *slot = freq_from_bit_cost(huff.nb_bits(symbol), 11);
+        }
+        for (code, slot) in seed.lit_length_freq.iter_mut().enumerate() {
+            *slot = freq_from_bit_cost(ll.max_nb_bits(code as u8), 10);
+        }
+        for (code, slot) in seed.match_length_freq.iter_mut().enumerate() {
+            *slot = freq_from_bit_cost(ml.max_nb_bits(code as u8), 10);
+        }
+        for (code, slot) in seed.off_code_freq.iter_mut().enumerate() {
+            *slot = freq_from_bit_cost(of.max_nb_bits(code as u8), 10);
+        }
+        seed
+    }
+}
+
 /// `ZSTD_downscaleStats` with `base_1guaranteed` or `base_0possible`.
 fn downscale_stats(table: &mut [u32], shift: u32, base_guaranteed: bool) -> u32 {
     let mut sum = 0u32;
@@ -157,9 +207,8 @@ fn scale_stats(table: &mut [u32], log_target: u32) -> u32 {
     downscale_stats(table, highbit(factor), true)
 }
 
-/// `ZSTD_freqFromBitCost`, used when a dictionary supplies its Huffman/FSE tables. Kept for
-/// completeness of the model; the encoder here has no dictionary path yet.
-#[allow(dead_code)]
+/// `ZSTD_freqFromBitCost`: turn a table's padded bit cost into a frequency, which is how a
+/// formatted dictionary's entropy tables become first-block statistics.
 fn freq_from_bit_cost(bit_cost: u32, scale_log: u32) -> u32 {
     if bit_cost > 0 && bit_cost < scale_log {
         1u32 << (scale_log - bit_cost)
@@ -186,6 +235,9 @@ pub(crate) struct PriceModel {
     lit_length_sum_base_price: u32,
     match_length_sum_base_price: u32,
     off_code_sum_base_price: u32,
+    /// A formatted dictionary's entropy tables, to seed the first block the way
+    /// `ZSTD_rescaleFreqs` does when its Huffman table is `HUF_repeat_valid`.
+    dictionary_seed: Option<DictionaryPriceSeed>,
 }
 
 /// `baseLLfreqs` from `ZSTD_rescaleFreqs`, the starting distribution for literal-length codes.
@@ -222,7 +274,21 @@ impl PriceModel {
             lit_length_sum_base_price: 0,
             match_length_sum_base_price: 0,
             off_code_sum_base_price: 0,
+            dictionary_seed: None,
         }
+    }
+
+    /// Install (or clear) the entropy-derived first-block statistics of a formatted dictionary.
+    pub(crate) fn set_dictionary_seed(&mut self, seed: Option<DictionaryPriceSeed>) {
+        self.dictionary_seed = seed;
+    }
+
+    /// `ZSTD_invalidateMatchState`'s "force reset of btopt stats": at every frame boundary the
+    /// next block is a first block again, so `ZSTD_rescaleFreqs` re-seeds from zero rather than
+    /// scaling the previous frame's counters.
+    pub(crate) fn reset_frame(&mut self) {
+        self.lit_length_sum = 0;
+        self.dictionary_seed = None;
     }
 
     /// `ZSTD_c_literalCompressionMode == ZSTD_ps_disable`, taken once per frame.
@@ -247,26 +313,55 @@ impl PriceModel {
                 self.price_type = PriceType::Predef;
             }
 
-            // `HIST_count_simple` over the source, then downscale by 8 so the first block does not
-            // dominate a whole frame. `base_0possible`: a symbol absent from the source stays zero.
-            // `if (compressedLiterals)`: with raw literals there is no histogram to build, and the
-            // reference leaves both the frequencies and the sum at zero.
-            self.lit_freq = [0; 256];
-            if self.compressed_literals {
-                for &byte in src {
-                    self.lit_freq[byte as usize] = self.lit_freq[byte as usize].wrapping_add(1);
+            if let Some(seed) = self.dictionary_seed {
+                // `if (symbolCosts->huf.repeatMode == HUF_repeat_valid)`: the dictionary's tables
+                // price the first block. This branch overrides the predefined scheme of a tiny
+                // source, exactly as the reference's assignment does.
+                self.price_type = PriceType::Dynamic;
+                self.lit_freq = seed.lit_freq;
+                if self.compressed_literals {
+                    self.lit_sum = self
+                        .lit_freq
+                        .iter()
+                        .fold(0u32, |sum, &freq| sum.wrapping_add(freq));
                 }
-                self.lit_sum = downscale_stats(&mut self.lit_freq, 8, false);
+                self.lit_length_freq = seed.lit_length_freq;
+                self.lit_length_sum = self
+                    .lit_length_freq
+                    .iter()
+                    .fold(0u32, |sum, &freq| sum.wrapping_add(freq));
+                self.match_length_freq = seed.match_length_freq;
+                self.match_length_sum = self
+                    .match_length_freq
+                    .iter()
+                    .fold(0u32, |sum, &freq| sum.wrapping_add(freq));
+                self.off_code_freq = seed.off_code_freq;
+                self.off_code_sum = self
+                    .off_code_freq
+                    .iter()
+                    .fold(0u32, |sum, &freq| sum.wrapping_add(freq));
+            } else {
+                // `HIST_count_simple` over the source, then downscale by 8 so the first block does
+                // not dominate a whole frame. `base_0possible`: a symbol absent from the source
+                // stays zero. `if (compressedLiterals)`: with raw literals there is no histogram
+                // to build, and the reference leaves both the frequencies and the sum at zero.
+                self.lit_freq = [0; 256];
+                if self.compressed_literals {
+                    for &byte in src {
+                        self.lit_freq[byte as usize] = self.lit_freq[byte as usize].wrapping_add(1);
+                    }
+                    self.lit_sum = downscale_stats(&mut self.lit_freq, 8, false);
+                }
+
+                self.lit_length_freq = BASE_LL_FREQS;
+                self.lit_length_sum = BASE_LL_FREQS.iter().sum();
+
+                self.match_length_freq = [1; MAX_ML + 1];
+                self.match_length_sum = (MAX_ML as u32) + 1;
+
+                self.off_code_freq = BASE_OFF_FREQS;
+                self.off_code_sum = BASE_OFF_FREQS.iter().sum();
             }
-
-            self.lit_length_freq = BASE_LL_FREQS;
-            self.lit_length_sum = BASE_LL_FREQS.iter().sum();
-
-            self.match_length_freq = [1; MAX_ML + 1];
-            self.match_length_sum = (MAX_ML as u32) + 1;
-
-            self.off_code_freq = BASE_OFF_FREQS;
-            self.off_code_sum = BASE_OFF_FREQS.iter().sum();
         } else {
             // `if (compressedLiterals) optPtr->litSum = ZSTD_scaleStats(...)`: with raw literals the
             // literal statistics are never collected and never scaled.

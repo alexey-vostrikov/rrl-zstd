@@ -2,28 +2,70 @@ use crate::common::{MAGIC_NUM, MAX_WINDOW_SIZE, MIN_WINDOW_SIZE};
 use crate::decoding::errors::{FrameDescriptorError, FrameHeaderError, ReadFrameHeaderError};
 use crate::io::Read;
 
+/// Which zstd frame format a decoder expects.
+///
+/// This mirrors the reference's `ZSTD_format_e` / `ZSTD_DCtx_setFormat`:
+///
+/// * [`FrameFormat::Zstd1`] is the format in the specification, starting with the four-byte
+///   magic number `28 b5 2f fd`. This is the default, and what [`read_frame_header`] expects.
+/// * [`FrameFormat::Zstd1Magicless`] is the same frame without those four bytes. The decoder
+///   cannot recognise it by itself, so the caller has to say so before the first header. It is
+///   the reference's `ZSTD_f_zstd1_magicless`.
+///
+/// A magicless frame is otherwise identical to a normal one, which is why no second header parser
+/// is needed: only the first four bytes differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FrameFormat {
+    /// A normal zstd frame, beginning with the magic number.
+    #[default]
+    Zstd1,
+    /// A zstd frame without its four-byte magic number.
+    Zstd1Magicless,
+}
+
 /// Read a single serialized frame from the reader and return a tuple containing the parsed frame and the number of bytes read.
-pub fn read_frame_header(mut r: impl Read) -> Result<(FrameHeader, u8), ReadFrameHeaderError> {
+///
+/// Expects a normal zstd frame (with its magic number). Use [`read_frame_header_with_format`] for a
+/// magicless frame; [`FrameDecoder::set_format`](crate::decoding::FrameDecoder::set_format) selects
+/// the format on a decoder.
+pub fn read_frame_header(r: impl Read) -> Result<(FrameHeader, u8), ReadFrameHeaderError> {
+    read_frame_header_with_format(r, FrameFormat::Zstd1)
+}
+
+/// Read a frame header in the given format.
+///
+/// The only difference between the two formats is the four-byte magic number at the start. In
+/// [`FrameFormat::Zstd1Magicless`] the first byte read is the frame header descriptor, and the
+/// returned byte count starts at one rather than five: the magic number is not part of the frame.
+/// Skippable frames are only recognised by their magic number, so they cannot appear in a
+/// magicless stream - the reference's `ZSTD_getFrameHeader_advanced` makes the same choice.
+pub(crate) fn read_frame_header_with_format(
+    mut r: impl Read,
+    format: FrameFormat,
+) -> Result<(FrameHeader, u8), ReadFrameHeaderError> {
     use ReadFrameHeaderError as err;
     let mut buf = [0u8; 4];
+    let mut bytes_read = 0;
 
-    r.read_exact(&mut buf).map_err(err::MagicNumberReadError)?;
-    let mut bytes_read = 4;
-    let magic_num = u32::from_le_bytes(buf);
+    if format == FrameFormat::Zstd1 {
+        r.read_exact(&mut buf).map_err(err::MagicNumberReadError)?;
+        bytes_read = 4;
+        let magic_num = u32::from_le_bytes(buf);
 
-    // Skippable frames have a magic number in this interval
-    if (0x184D2A50..=0x184D2A5F).contains(&magic_num) {
-        r.read_exact(&mut buf)
-            .map_err(err::FrameDescriptorReadError)?;
-        let skip_size = u32::from_le_bytes(buf);
-        return Err(ReadFrameHeaderError::SkipFrame {
-            magic_number: magic_num,
-            length: skip_size,
-        });
-    }
+        // Skippable frames have a magic number in this interval
+        if (0x184D2A50..=0x184D2A5F).contains(&magic_num) {
+            r.read_exact(&mut buf)
+                .map_err(err::FrameDescriptorReadError)?;
+            let skip_size = u32::from_le_bytes(buf);
+            return Err(ReadFrameHeaderError::SkipFrame {
+                magic_number: magic_num,
+                length: skip_size,
+            });
+        }
 
-    if magic_num != MAGIC_NUM {
-        return Err(ReadFrameHeaderError::BadMagicNumber(magic_num));
+        if magic_num != MAGIC_NUM {
+            return Err(ReadFrameHeaderError::BadMagicNumber(magic_num));
+        }
     }
 
     r.read_exact(&mut buf[0..1])

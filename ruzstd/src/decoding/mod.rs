@@ -6,7 +6,8 @@ mod streaming_decoder;
 
 pub use dictionary::Dictionary;
 pub use frame_decoder::{
-    BlockDecodingStrategy, DecompressChunkResult, FrameDecoder, DEFAULT_MAX_WINDOW_SIZE,
+    decode_stream_in_size, decode_stream_out_size, BlockDecodingStrategy, DecompressChunkResult,
+    FrameDecoder, DEFAULT_MAX_WINDOW_SIZE,
 };
 pub use streaming_decoder::StreamingDecoder;
 
@@ -20,7 +21,7 @@ pub(crate) mod dictionary;
 pub(crate) mod frame;
 // `ZSTD_getFrameHeader`, re-exported for the CLI's `-l`: the listing parses headers without
 // decoding, and a second header parser here would be a second thing to keep in step.
-pub use frame::{read_frame_header, FrameDescriptor, FrameHeader};
+pub use frame::{read_frame_header, FrameDescriptor, FrameFormat, FrameHeader};
 /// Reading gzip, behind the same feature that writes it: zlib's `inflate`, ported.
 #[cfg(feature = "zlib")]
 pub mod inflate;

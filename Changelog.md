@@ -4,6 +4,30 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Decoder: `decode_stream_in_size()` and `decode_stream_out_size()` are the reference's
+  `ZSTD_DStreamInSize()` and `ZSTD_DStreamOutSize()`: 131 075 and 131 072, both `const fn` and
+  pinned to literals. The input is one 128 KiB block plus its three-byte header; the output is
+  exactly one block. They are not the encoder's numbers (input 131 072, output 131 591), which
+  measure a different quantity: the encoder writes its own headers and its output is a
+  `compressBound`. `FrameDecoder::set_format(FrameFormat::Zstd1Magicless)` decodes a frame that
+  starts at its header descriptor, with no four-byte magic number; `FrameFormat::Zstd1` remains
+  the default. The branch is the magic read in `read_frame_header_with_format`, and in magicless
+  mode the header byte count starts at one rather than five. Skippable frames stay a normal-format
+  feature, as they are in `ZSTD_getFrameHeader_advanced`. The reference CLI cannot write a
+  magicless frame (`--format` has no such value, `strings` finds none), so
+  `scripts/reference/magicless.c` - `oneshot.c` plus `ZSTD_c_format`, behind
+  `ZSTD_STATIC_LINKING_ONLY` - is the oracle and `scripts/ref-build.sh` builds it. A frame from it
+  decodes to the source byte for byte; with the format off it is refused with
+  `ReadFrameHeaderError::BadMagicNumber(0x65140A64)` (`Read wrong magic number: 0x65140A64`),
+  while the reference library says `Unknown frame descriptor` and the reference CLI - whose
+  pre-decoder magic check we match, with identical stderr and stdout on the same fixture - says
+  `unsupported format `. The divergence is recorded in `docs/magicless-format.md`, not silent.
+  Breaking the fork to read the magic in magicless mode turns the fixture test red with that same
+  `BadMagicNumber`. One `decompress_chunk` call with an output buffer of `decode_stream_out_size()`
+  hands back a whole 131 072-byte block. No unsafe added. Gates: corpus 90/90; windows 114/114 in
+  both layouts; param-grid 70/70 in both; patch-from-matrix 64/64 in both; large-dictionary 2/2;
+  tests 615 dev / 614 release; clippy 0; fmt ok.
+
 * Encoder: `CompressStream::reset` and `ResetDirective` add the reference's three reset modes.
   `SessionOnly` abandons the frame in progress - dropped source, queued output, header and pledge -
   and the next chunk starts a new frame; it never fails, even mid-frame. `Parameters` is refused

@@ -21,6 +21,8 @@
 #   cparams_dump          `ZSTD_getCParams(level, srcSize, 0)` for the sizes we tabulate
 #   seqlist               one sequence per line, from `ZSTD_generateSequences`
 #   oneshot               one `ZSTD_compress2` call for a whole file, the shape our port has
+#   magicless             the same one-shot call into a magicless frame; the CLI cannot write
+#                         one (`--format` has no magicless value), so this oracle is the only way
 #   ldmseq                the long-distance matcher's own sequences, block by block, for `--long`
 #   streamseq             `ZSTD_compressStream2` with explicit Continue/Flush/End directives
 #   streamreturn          the same call-by-call, printing what each call returned and moved
@@ -28,8 +30,8 @@
 #                         the frame it writes or the error it answers
 #   lib/libzstd.a         what the harnesses are built against
 #
-# `seqlist.c`, `cparams_dump.c`, `oneshot.c`, `ldmseq.c`, `streamseq.c`, `streamreturn.c` and
-# `pledge.c` are
+# `seqlist.c`, `cparams_dump.c`, `oneshot.c`, `magicless.c`, `ldmseq.c`, `streamseq.c`,
+# `streamreturn.c` and `pledge.c` are
 # OURS, not the reference's: they are small programs that call the reference's API and print what
 # it decided.
 # They live in this repository under `scripts/reference/` so that the harness is versioned with the
@@ -81,7 +83,7 @@ if [ ! -f "$dest/seqlist" ] || [ ! -f "$dest/oneshot" ] || [ ! -f "$dest/ldmseq"
     mkdir -p "$dest"
     echo "unpacking into $dest"
     tar -C "$dest" --strip-components=1 -xzf "$root/zstd-$VERSION.tar.gz"
-    cp "$here/reference/seqlist.c" "$here/reference/cparams_dump.c" "$here/reference/oneshot.c" "$here/reference/ldmseq.c" "$here/reference/streamseq.c" "$here/reference/streamreturn.c" "$here/reference/pledge.c" "$dest/tests/"
+    cp "$here/reference/seqlist.c" "$here/reference/cparams_dump.c" "$here/reference/oneshot.c" "$here/reference/magicless.c" "$here/reference/ldmseq.c" "$here/reference/streamseq.c" "$here/reference/streamreturn.c" "$here/reference/pledge.c" "$dest/tests/"
 
     echo "building the static library, then the CLI"
     # The library first and on its own: `make -j zstd` in the root drives the same `obj/` tree
@@ -97,6 +99,7 @@ if [ ! -f "$dest/seqlist" ] || [ ! -f "$dest/oneshot" ] || [ ! -f "$dest/ldmseq"
     run 'cd /work/1.6.0 && cc -O2 -Ilib tests/cparams_dump.c lib/libzstd.a -pthread -o cparams_dump \
          && cc -O2 -Ilib tests/seqlist.c lib/libzstd.a -pthread -o seqlist \
          && cc -O2 -Ilib tests/oneshot.c lib/libzstd.a -pthread -o oneshot \
+         && cc -O2 -Ilib tests/magicless.c lib/libzstd.a -pthread -o magicless \
          && cc -O2 -Ilib -Ilib/compress tests/ldmseq.c lib/libzstd.a -pthread -o ldmseq \
          && cc -O2 -Ilib tests/streamseq.c lib/libzstd.a -pthread -o streamseq \
          && cc -O2 -Ilib tests/streamreturn.c lib/libzstd.a -pthread -o streamreturn \
@@ -104,8 +107,14 @@ if [ ! -f "$dest/seqlist" ] || [ ! -f "$dest/oneshot" ] || [ ! -f "$dest/ldmseq"
         || { echo "harness build failed" >&2; exit 1; }
 fi
 
-# A cache built before `streamseq` existed still has the library and compiler; add the harness
-# without throwing the whole reference away.
+# A cache built before `streamseq` or `magicless` existed still has the library and compiler; add
+# the harness without throwing the whole reference away.
+if [ ! -f "$dest/magicless" ]; then
+    cp "$here/reference/magicless.c" "$dest/tests/"
+    run 'cd /work/1.6.0 && cc -O2 -Ilib tests/magicless.c lib/libzstd.a -pthread -o magicless' \
+        || { echo "magicless build failed" >&2; exit 1; }
+fi
+
 if [ ! -f "$dest/streamseq" ]; then
     cp "$here/reference/streamseq.c" "$dest/tests/"
     run 'cd /work/1.6.0 && cc -O2 -Ilib tests/streamseq.c lib/libzstd.a -pthread -o streamseq' \

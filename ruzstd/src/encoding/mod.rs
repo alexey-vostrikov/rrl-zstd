@@ -431,6 +431,17 @@ pub trait Matcher {
     /// default does nothing, for matchers that emit only full offsets.
     fn set_rep_offsets(&mut self, _rep: [u32; 3]) {}
 
+    /// Make segment boundaries follow a buffered stream's actual block lengths.
+    ///
+    /// The default is the historical fixed period, for matchers with no input-buffer state.
+    fn set_stream_segments_exact(&mut self, _enabled: bool) {}
+
+    /// Start a new frame's input-buffer accounting. A no-op unless the exact mode was enabled.
+    fn reset_stream_segment(&mut self) {}
+
+    /// Record one freshly loaded block for the exact segment accounting. A no-op by default.
+    fn note_loaded_block(&mut self, _len: usize) {}
+
     /// Reset for explicit parameters instead of a level.
     ///
     /// The default ignores the parameters and falls back to the level, which is what a matcher

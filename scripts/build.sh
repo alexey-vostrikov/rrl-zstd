@@ -61,6 +61,10 @@ MT_REFERENCE_MOUNT=${RRL_MT_REFERENCE_MOUNT:-}
 if [ "$MT_REFERENCE_MOUNT" = none ]; then
     MT_REFERENCE_MOUNT=
 fi
+# The C oracles link against `libzstd.a`, which the CLI mount does not always include (it may be
+# only `programs/`). Mount the full cached reference at the path `streamseq.c` documents, so the
+# stream parity test can build its oracle inside the same image as the test binary.
+REFERENCE_ROOT=${RRL_REFERENCE_ROOT:-$HOME/.cache/rrl-zstd-ref/1.6.0}
 
 cd "$(dirname "$0")/.."
 
@@ -83,6 +87,9 @@ run() {
     fi
     if [ -n "$MT_REFERENCE_MOUNT" ]; then
         set -- -v "$MT_REFERENCE_MOUNT:/tmp/.cache/rrl-zstd-ref/build-mt:ro" "$@"
+    fi
+    if [ -d "$REFERENCE_ROOT" ]; then
+        set -- -v "$REFERENCE_ROOT:/ref/1.6.0:ro" "$@"
     fi
     # Overrides name a path *inside* the container, so they have to survive the docker boundary.
     if [ -n "${RRL_ZSTD_REF:-}" ]; then

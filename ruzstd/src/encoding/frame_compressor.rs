@@ -1115,9 +1115,12 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             self.frame.remaining = Some(len as u64);
             if len != 0 {
                 let mut position = 0usize;
-                while let Some((block, last_block)) =
-                    self.read_block_from(true, Some(&input[offset..offset + len]), &mut position)?
-                {
+                while let Some((block, last_block)) = self.read_block_from(
+                    true,
+                    true,
+                    Some(&input[offset..offset + len]),
+                    &mut position,
+                )? {
                     if self.encode_block(block, last_block)? {
                         break;
                     }
@@ -1199,7 +1202,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         if !input.is_empty() {
             let mut position = 0usize;
             while let Some((block, last_block)) =
-                self.read_block_from(true, Some(input), &mut position)?
+                self.read_block_from(true, true, Some(input), &mut position)?
             {
                 if self.encode_block(block, last_block)? {
                     break;
@@ -1291,6 +1294,9 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             keep_flat_window,
         );
         self.state.matcher.set_streaming_slides(!self.mt_layout);
+        // A fresh frame starts a fresh input buffer. Only the streaming API enables the exact
+        // accounting in `stream_start`; every other caller keeps the historical fixed period.
+        self.state.matcher.reset_stream_segment();
         // `ZSTD_loadDictionaryContent`: the dictionary goes into the match state before the first
         // block, as history. Only its tail matters when it is longer than the window - an offset
         // can never reach past the window, so the bytes the search cannot address are dropped
@@ -1446,7 +1452,23 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         end_input: bool,
     ) -> Result<Option<(alloc::vec::Vec<u8>, bool)>, crate::encoding::EncodingError> {
         let mut position = 0usize;
-        self.read_block_from(end_input, None, &mut position)
+        self.read_block_from(end_input, end_input, None, &mut position)
+    }
+
+    /// [`Self::read_block`] for the streaming API, where "this input is short" and "this input is
+    /// the frame's end" are different questions.
+    ///
+    /// `Flush` hands over a short buffer that must be encoded but must *not* carry the last flag:
+    /// the reference computes `lastBlock` as `(flushMode == ZSTD_e_end) && (ip == iend)`, so a
+    /// flushed partial block stays an ordinary block and the frame remains open. Passing
+    /// `end_input = true, mark_last = false` is that directive; `End` passes both true.
+    pub(crate) fn read_block_stream(
+        &mut self,
+        end_input: bool,
+        mark_last: bool,
+    ) -> Result<Option<(alloc::vec::Vec<u8>, bool)>, crate::encoding::EncodingError> {
+        let mut position = 0usize;
+        self.read_block_from(end_input, mark_last, None, &mut position)
     }
 
     /// [`Self::read_block`] with an optional source slice that is not copied into the frame first.
@@ -1459,6 +1481,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
     fn read_block_from(
         &mut self,
         end_input: bool,
+        mark_last: bool,
         borrowed: Option<&[u8]>,
         position: &mut usize,
     ) -> Result<Option<(alloc::vec::Vec<u8>, bool)>, crate::encoding::EncodingError> {
@@ -1533,7 +1556,11 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 }
             }
             read_bytes += take;
-            last_block = end_marks_last && read_bytes < uncompressed_data.len();
+            // `Flush` may encode a short block (`end_input`) without ending the frame; only `End`
+            // sets `mark_last`. Conflating the two closed our frame on the first flush and turned
+            // every later chunk into a second frame - still decodable, which is why the old
+            // prefix-only test did not see it.
+            last_block = end_marks_last && mark_last && read_bytes < uncompressed_data.len();
         } else {
             let source = this
                 .uncompressed_data
@@ -1556,11 +1583,17 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // would carry a block the reference does not emit.
         if let Some(left) = frame.remaining.as_mut() {
             *left = left.saturating_sub(read_bytes as u64);
-            if *left == 0 {
+            // A pledged size says where the frame ends only on the call that is allowed to end it.
+            // A flush that happens to consume the last pledged byte still leaves the frame open,
+            // exactly as a flush on an unknown-size source does.
+            if *left == 0 && mark_last {
                 last_block = end_marks_last;
             }
         }
         uncompressed_data.truncate(read_bytes);
+        // One loaded block, whatever the splitter goes on to make of it. The streaming input
+        // buffer's wrap point is driven by this length, not by the encoded pieces.
+        this.state.matcher.note_loaded_block(read_bytes);
 
         // `ZSTD_optimalBlockSize`: only a full block is considered, and only once the frame has
         // saved something. The first block of every frame therefore stays whole. "Full" is 128 KiB
@@ -1784,6 +1817,27 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
 /// drain out of: [`crate::encoding::stream::CompressStream`] keeps the frame's output in a vector
 /// and hands it to the caller slice by slice, which a generic `Write` cannot do.
 impl FrameCompressor<&'static [u8], alloc::vec::Vec<u8>, MatchGeneratorDriver> {
+    /// Begin a new frame on a stream that already closed one.
+    ///
+    /// `ZSTD_compressStream2` resets its session when `End` completes, so the next call starts a
+    /// new frame. Its first directive decides the pledge: `End` on an empty input pledges zero
+    /// (a single-segment, content-size-zero header), any other first call leaves the size unknown.
+    /// `src_size` carries that decision into the frame header and the block loop.
+    pub(crate) fn stream_restart(
+        &mut self,
+        src_size: Option<u64>,
+    ) -> Result<(), crate::encoding::EncodingError> {
+        self.state.src_size = src_size;
+        self.begin_frame()?;
+        if src_size == Some(0) {
+            // The header says zero, but the frame still needs its closing empty block. Clearing
+            // `remaining` keeps the stream block loop from reading the pledge as "the source ran
+            // out exactly on a block, so there is nothing left to emit".
+            self.frame.remaining = None;
+        }
+        Ok(())
+    }
+
     /// Switch this encoder into stream mode and give it an empty source and drain.
     ///
     /// `read_block` then takes its bytes from `frame.stream_in` instead of calling `Read`, and the
@@ -1796,6 +1850,10 @@ impl FrameCompressor<&'static [u8], alloc::vec::Vec<u8>, MatchGeneratorDriver> {
         self.frame.stream_in.clear();
         self.frame.stream_pos = 0;
         self.frame.carried.clear();
+        // The buffered stream's input buffer holds `window + blockSizeMax` bytes and is refilled
+        // when a block ends past the window; the end moves with the *actual* block length a
+        // `Flush` chooses. Track that rather than assuming every block is 128 KiB.
+        self.state.matcher.set_stream_segments_exact(true);
     }
 
     /// Mark the job this stream is writing as the frame's last.

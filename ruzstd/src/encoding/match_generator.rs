@@ -3360,6 +3360,18 @@ impl Matcher for MatchGeneratorDriver {
         self.match_generator.streaming_slides = enabled;
     }
 
+    fn set_stream_segments_exact(&mut self, enabled: bool) {
+        MatchGeneratorDriver::set_stream_segments_exact(self, enabled);
+    }
+
+    fn reset_stream_segment(&mut self) {
+        MatchGeneratorDriver::reset_stream_segment(self);
+    }
+
+    fn note_loaded_block(&mut self, len: usize) {
+        MatchGeneratorDriver::note_loaded_block(self, len);
+    }
+
     fn get_next_space(&mut self) -> Vec<u8> {
         self.take_pooled(self.slice_size)
     }
@@ -3385,7 +3397,7 @@ impl Matcher for MatchGeneratorDriver {
             // The flat-window strategies copy the block into their own buffer, so the caller's
             // vector goes straight back to the pool - and it is not zeroed, because the
             // next reader overwrites it before looking at it.
-            self.match_generator.commit_flat_window(&space);
+            self.match_generator.commit_flat_window(&space, None);
             vec_pool.push(space);
             return;
         }
@@ -3463,6 +3475,28 @@ impl Matcher for MatchGeneratorDriver {
 }
 
 impl MatchGeneratorDriver {
+    /// Follow the buffered stream's real input-buffer boundaries, not a fixed period.
+    fn set_stream_segments_exact(&mut self, enabled: bool) {
+        self.match_generator.stream_segments_exact = enabled;
+        self.match_generator.stream_segment_pos = 0;
+        self.match_generator.stream_segment_pending_opens = false;
+    }
+
+    /// Start a new frame's input-buffer accounting.
+    fn reset_stream_segment(&mut self) {
+        self.match_generator.stream_segment_pos = 0;
+        self.match_generator.stream_segment_pending_opens = false;
+    }
+
+    /// Record one freshly loaded block, the reference's `inBuffPos` advance.
+    ///
+    /// This is called from `read_block_from` once per loaded block, before the block may be split
+    /// into several encoded pieces. Advancing per encoded piece would open segments inside a
+    /// block the reference treated as one input-buffer step.
+    pub(crate) fn note_loaded_block(&mut self, len: usize) {
+        self.match_generator.note_loaded_block(len);
+    }
+
     /// Turn the long-distance matcher on or off for the next frame.
     ///
     /// `None` is the reference's default (`ldmFlag = 0`); `--long=N` is what fills the parameters
@@ -4410,6 +4444,21 @@ pub(crate) struct MatchGenerator {
     /// emulates: `true` (the historical behaviour) for `--single-thread`, `false` for the
     /// multithreaded layout.
     streaming_slides: bool,
+    /// Whether segment boundaries follow the buffered stream's actual block lengths.
+    ///
+    /// The fixed `window + blockSize` period is right only when every block is the maximum size.
+    /// `ZSTD_compressStream2` advances its `inBuffPos` by the *actual* block length (a flush can
+    /// make it anything), and wraps the buffer only once `inBuffPos` passes the window. With
+    /// 50 000-byte flushes the reference therefore opens a new segment at 2 100 000, where the
+    /// fixed period would put it at 2 228 224. The row finder's insertion cursor and extDict
+    /// lifetime move with it, and one wrong candidate is enough to change a literal count.
+    stream_segments_exact: bool,
+    /// Bytes consumed in the current input buffer, the reference's `inBuffPos` at a block end.
+    stream_segment_pos: usize,
+    /// Whether the current loaded block starts a fresh input buffer, set when the previous loaded
+    /// block ended past the window. Consumed by the first `add_data` of that block, so the
+    /// carried pieces of a split block do not each consume it.
+    stream_segment_pending_opens: bool,
 }
 
 impl MatchGenerator {
@@ -4424,6 +4473,24 @@ impl MatchGenerator {
     /// decoded as offset 1 (the last literal byte repeated) and the frame failed its checksum.
     pub fn set_rep_offsets(&mut self, rep: [u32; 3]) {
         self.rep = rep;
+    }
+
+    /// Record one freshly loaded block in the reference's `inBuffPos`.
+    ///
+    /// The reference wraps when `inBuffPos + blockSizeMax > inBuffSize`, with
+    /// `inBuffSize = window + blockSizeMax`. Equivalently, after a block ends past the window the
+    /// *next* loaded block starts the fresh buffer. The flag is left for the first `add_data` of
+    /// that block; a block split into several encoded pieces still counts as one load.
+    fn note_loaded_block(&mut self, len: usize) {
+        if !self.stream_segments_exact {
+            return;
+        }
+        let opens = self.stream_segment_pos > self.max_window_size;
+        if opens {
+            self.stream_segment_pos = 0;
+        }
+        self.stream_segment_pending_opens = opens;
+        self.stream_segment_pos += len;
     }
 
     /// max_size defines how many bytes will be used at most in the window used for matching
@@ -4475,6 +4542,9 @@ impl MatchGenerator {
             search_log: 0,
             window_log: 21,
             streaming_slides: true,
+            stream_segments_exact: false,
+            stream_segment_pos: 0,
+            stream_segment_pending_opens: false,
             dictionary_start: 0,
             dictionary_end: 0,
             source_start: WINDOW_START_INDEX,
@@ -6546,7 +6616,8 @@ impl MatchGenerator {
         // alone misses it, and level 13/19 frames stayed a byte short at 20 KB and 50 KB.
         let source_start = self.source_start;
         let opens_segment = self.block_opens_segment
-            || (self.streaming_slides
+            || (!self.stream_segments_exact
+                && self.streaming_slides
                 && abs_block_start > source_start
                 && (abs_block_start - source_start).is_multiple_of(window_bytes + block_bytes));
         if opens_segment && abs_block_start > WINDOW_START_INDEX {
@@ -8157,7 +8228,7 @@ impl MatchGenerator {
 
     /// Hand a block to whichever flat-window strategy is running, which needs no window entry and
     /// no suffix store. Separate from [`Self::add_data`] so the slow path keeps its arguments.
-    fn commit_flat_window(&mut self, data: &[u8]) {
+    fn commit_flat_window(&mut self, data: &[u8], exact_segment_opens: Option<bool>) {
         let streaming_slides = self.streaming_slides;
         let window = self.max_window_size;
         let source_start = self.source_start;
@@ -8186,13 +8257,15 @@ impl MatchGenerator {
             // port's held 130 800.
             if self.ldm.is_some() {
                 let block_start = fast.dropped + fast.buf.len() - data.len();
-                if Self::slides_at_now(
-                    streaming_slides,
-                    block_start,
-                    source_start,
-                    window,
-                    core::cmp::min(SLICE_SIZE, window),
-                ) {
+                if exact_segment_opens.unwrap_or_else(|| {
+                    Self::slides_at_now(
+                        streaming_slides,
+                        block_start,
+                        source_start,
+                        window,
+                        core::cmp::min(SLICE_SIZE, window),
+                    )
+                }) {
                     // `ZSTD_compressContinue_internal`: when the source is not contiguous with
                     // the previous block, `ZSTD_window_update` returns 0 and the reference does
                     // `ms->nextToUpdate = ms->window.dictLimit`. The CLI's input buffer is
@@ -8238,13 +8311,15 @@ impl MatchGenerator {
             }
             let block_bytes = SLICE_SIZE.min(window);
             if window > block_bytes
-                && Self::slides_at_now(
-                    streaming_slides,
-                    block_start,
-                    source_start,
-                    window,
-                    block_bytes,
-                )
+                && exact_segment_opens.unwrap_or_else(|| {
+                    Self::slides_at_now(
+                        streaming_slides,
+                        block_start,
+                        source_start,
+                        window,
+                        block_bytes,
+                    )
+                })
             {
                 dfast.segment_start = block_start;
             }
@@ -8265,13 +8340,15 @@ impl MatchGenerator {
             // performs on the 512 KiB fixture match this port's element for element.
             if self.ldm.is_some() {
                 let block_start = dfast.dropped + dfast.buf.len() - data.len();
-                if Self::slides_at_now(
-                    streaming_slides,
-                    block_start,
-                    source_start,
-                    window,
-                    core::cmp::min(SLICE_SIZE, window),
-                ) {
+                if exact_segment_opens.unwrap_or_else(|| {
+                    Self::slides_at_now(
+                        streaming_slides,
+                        block_start,
+                        source_start,
+                        window,
+                        core::cmp::min(SLICE_SIZE, window),
+                    )
+                }) {
                     // The same `ms->nextToUpdate = ms->window.dictLimit` reset as the `fast`
                     // branch above, for the same non-contiguous block.
                     dfast.next_to_update = block_start;
@@ -8301,12 +8378,22 @@ impl MatchGenerator {
         reuse_space: impl FnMut(Vec<u8>, SuffixStore),
     ) {
         let streaming_slides = self.streaming_slides;
+        let len = data.len();
+        let exact_segment_opens = if self.stream_segments_exact {
+            // The first encoded piece consumes the loaded block's answer; the splitter's carried
+            // piece that follows is part of the same reference block and must not open again.
+            let opens = self.stream_segment_pending_opens;
+            self.stream_segment_pending_opens = false;
+            Some(opens)
+        } else {
+            None
+        };
         if self.own_window().is_some() {
             // The fast levels keep neither a window entry nor a suffix store: everything their
             // search needs lives in the flat window. Maintaining both meant copying every
             // block twice and zeroing a block-sized buffer per commit for data that
             // nothing would read.
-            self.commit_flat_window(&data);
+            self.commit_flat_window(&data, exact_segment_opens);
             return;
         }
         assert!(
@@ -8384,7 +8471,6 @@ impl MatchGenerator {
             }
         }
 
-        let len = data.len();
         // The tree spans the whole window, not this block: its positions index `bt_buf`, which holds
         // the blocks joined. Levels 13..=15 have a window of many blocks, and a tree rebuilt per
         // block searched only inside the block it was standing in - twice the frame size on
@@ -8426,8 +8512,10 @@ impl MatchGenerator {
             // `ZSTD_buildSeqStore`, "limited update after a very long match". Done after the trim so
             // that `base` and the buffer agree on what the block's first byte is.
             {
-                let finder = self.row.as_mut().unwrap();
-                let block_start = finder.base + (self.row_buf.len() - data.len());
+                let block_start = {
+                    let finder = self.row.as_ref().unwrap();
+                    finder.base + (self.row_buf.len() - data.len())
+                };
                 // `ZSTD_compressContinue_internal`: `if (!ZSTD_window_update(...))
                 // ms->nextToUpdate = ms->window.dictLimit;` - a non-contiguous chunk makes the whole
                 // previous input buffer the `extDict` and resets the insertion cursor to the new
@@ -8435,13 +8523,17 @@ impl MatchGenerator {
                 // fires at the same block boundaries [`Self::slides_at`] names for the flat-window
                 // strategies. Not resetting it let the cursor lag into the previous segment and the
                 // next fill insert positions the reference never sees.
-                if Self::slides_at_now(
-                    streaming_slides,
-                    block_start,
-                    self.source_start,
-                    self.max_window_size,
-                    SLICE_SIZE.min(self.max_window_size),
-                ) {
+                let opens = exact_segment_opens.unwrap_or_else(|| {
+                    Self::slides_at_now(
+                        streaming_slides,
+                        block_start,
+                        self.source_start,
+                        self.max_window_size,
+                        SLICE_SIZE.min(self.max_window_size),
+                    )
+                });
+                let finder = self.row.as_mut().unwrap();
+                if opens {
                     finder.next_to_insert = block_start;
                 }
                 let behind = block_start.saturating_sub(finder.next_to_insert);
@@ -8497,20 +8589,27 @@ impl MatchGenerator {
             // bytes) -> 1 292 656 (32 bytes) and took offset 1 348 362; ours left 2 498 319 for
             // 1 005 114 and stopped at 18 bytes through 129 231.
             {
-                let block_start = tree.base + (self.bt_buf.len() - data.len());
+                let block_start = {
+                    let tree = self.bt.as_ref().unwrap();
+                    tree.base + (self.bt_buf.len() - data.len())
+                };
                 // `ZSTD_compressContinue_internal`'s cursor reset - see the row finder above. At a
                 // segment start `dictLimit` is the block's own first byte, and with `--long=18` on
                 // 1 000 000 bytes that is source 786 432: the reference's hash3 fill starts there
                 // and cannot see source 786 428, while this port's lagging cursor inserted it and
                 // the HC3 answer at 786 535 became 107 bytes back instead of 1 131 - a different
                 // 3-byte candidate, a different ladder, and a frame one byte short.
-                if Self::slides_at_now(
-                    streaming_slides,
-                    block_start,
-                    self.source_start,
-                    self.max_window_size,
-                    SLICE_SIZE.min(self.max_window_size),
-                ) {
+                let opens = exact_segment_opens.unwrap_or_else(|| {
+                    Self::slides_at_now(
+                        streaming_slides,
+                        block_start,
+                        self.source_start,
+                        self.max_window_size,
+                        SLICE_SIZE.min(self.max_window_size),
+                    )
+                });
+                let tree = self.bt.as_mut().unwrap();
+                if opens {
                     tree.next_to_update = block_start;
                     // `ZSTD_window_update` sets `window.dictLimit` to the new segment's first
                     // byte; `ZSTD_insertDUBT1` uses it as the old segment's end.
@@ -8565,13 +8664,15 @@ impl MatchGenerator {
         // and that belief is wrong by the strict `>` in the comparison above.
         let block_start = self.flat_dropped + self.flat.len() - len;
         let block_bytes = SLICE_SIZE.min(self.max_window_size);
-        let segment_opens = Self::slides_at_now(
-            streaming_slides,
-            block_start,
-            self.source_start,
-            self.max_window_size,
-            block_bytes,
-        );
+        let segment_opens = exact_segment_opens.unwrap_or_else(|| {
+            Self::slides_at_now(
+                streaming_slides,
+                block_start,
+                self.source_start,
+                self.max_window_size,
+                block_bytes,
+            )
+        });
         // A seeded `--patch-from` prefix makes the first source block non-contiguous with the
         // history, whatever its absolute offset. The prefix is the extDict: `lowLimit` is its
         // first byte and `dictLimit` this block's first byte. The lazy family reads

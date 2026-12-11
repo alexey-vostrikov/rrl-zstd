@@ -27,20 +27,29 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
     ///
     /// Returns `false` when the requested table description has no legal
     /// representation; the caller is then expected to store the literals raw.
+    #[cfg(any(test, feature = "fuzz_exports"))]
     pub fn encode(&mut self, data: &[u8], with_table: bool) -> bool {
         if with_table && !self.write_table() {
             return false;
         }
-        Self::encode_stream(self.table, self.writer, data);
+        self.encode_payload(data);
         true
     }
 
-    /// Encodes the data using the provided table in 4 concatenated streams
-    /// Writes
-    /// * Table description
-    /// * Jumptable
-    /// * Encoded data in 4 streams, each padded to fill the last byte
-    pub fn encode4x(&mut self, data: &[u8], with_table: bool) -> bool {
+    /// The literal bit stream alone, for a caller that wrote the table description itself.
+    ///
+    /// The description is a pure function of the table, and a frame with the same literal
+    /// histogram as the previous one would rebuild and re-encode the same bytes; separating the
+    /// two lets that description be replayed from a cache while the stream is always encoded
+    /// from the actual literals.
+    pub(crate) fn encode_payload(&mut self, data: &[u8]) {
+        Self::encode_stream(self.table, self.writer, data);
+    }
+
+    /// Encodes the data as 4 concatenated streams: jump table, then the payload, each stream
+    /// padded to fill its last byte. The table description is the caller's, exactly as in
+    /// [`Self::encode_payload`].
+    pub(crate) fn encode_payload4x(&mut self, data: &[u8]) {
         assert!(data.len() >= 4);
 
         // Split data in 4 equally sized parts (the last one might be a bit smaller than the rest)
@@ -49,11 +58,6 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
         let src2 = &data[split_size..split_size * 2];
         let src3 = &data[split_size * 2..split_size * 3];
         let src4 = &data[split_size * 3..];
-
-        // Write table description
-        if with_table && !self.write_table() {
-            return false;
-        }
 
         // Reserve space for the jump table, will be changed later
         let size_idx = self.writer.index();
@@ -85,7 +89,6 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
         self.writer.change_bits(size_idx, size1 as u16, 16);
         self.writer.change_bits(size_idx + 16, size2 as u16, 16);
         self.writer.change_bits(size_idx + 32, size3 as u16, 16);
-        true
     }
 
     /// Encode one stream and pad it to fill the last byte
@@ -190,6 +193,19 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
         }
         true
     }
+}
+
+/// The weight-table description as whole bytes.
+///
+/// `HUF_writeCTable` pads its own bit stream to a byte boundary, so its output can be replayed
+/// at any bit offset in the frame's writer.
+pub(crate) fn table_description(table: &HuffmanTable) -> Option<Vec<u8>> {
+    let mut scratch = BitWriter::new();
+    let mut encoder = HuffmanEncoder::new(table, &mut scratch);
+    if !encoder.write_table() {
+        return None;
+    }
+    Some(scratch.dump())
 }
 
 #[derive(Default, Clone, Copy)]

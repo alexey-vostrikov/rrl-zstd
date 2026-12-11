@@ -727,6 +727,9 @@ pub(crate) struct HuffmanFrameCache {
     counts: [u32; 256],
     max_symbol: usize,
     table: huff0_encoder::HuffmanTable,
+    /// `table`'s weight description, whole bytes, once a frame has needed it. A pure function
+    /// of the table, so replaying it writes exactly the bits `write_table` would.
+    description: Option<Vec<u8>>,
 }
 
 /// The same idea for one of the three sequence tables: the counts, the stream's last symbol
@@ -1361,6 +1364,48 @@ fn largest_count(data: &[u8]) -> usize {
     counts.iter().copied().max().unwrap_or(0) as usize
 }
 
+/// The description bits of `table`, from a frame cache when they are already known.
+///
+/// A description is a pure function of the table: the count of weights, their FSE table and its
+/// header. Computing it means building an FSE table for the weights and encoding them, which on a
+/// small block is the largest fixed item left in the literal path; replaying the bytes costs a
+/// few `write_bits`.
+fn description_for(
+    table: &huff0_encoder::HuffmanTable,
+    frame_cache: &mut Option<HuffmanFrameCache>,
+    cacheable: bool,
+) -> Option<Vec<u8>> {
+    if cacheable {
+        if let Some(cached) = frame_cache
+            .as_ref()
+            .and_then(|cached| cached.description.as_ref())
+        {
+            return Some(cached.clone());
+        }
+    }
+    let description = huff0_encoder::table_description(table)?;
+    if cacheable {
+        if let Some(cached) = frame_cache.as_mut() {
+            cached.description = Some(description.clone());
+        }
+    }
+    Some(description)
+}
+
+/// Append a cached description, byte for byte, to a writer that may be at any bit offset.
+fn write_description(writer: &mut BitWriter<&mut Vec<u8>>, description: &[u8]) {
+    let mut chunks = description.chunks_exact(4);
+    for chunk in &mut chunks {
+        writer.write_bits(
+            u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+            32,
+        );
+    }
+    for &byte in chunks.remainder() {
+        writer.write_bits(byte, 8);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compress_literals(
     literals: &[u8],
@@ -1534,6 +1579,7 @@ fn compress_literals(
             counts,
             max_symbol,
             table: table.clone(),
+            description: None,
         });
         table
     };
@@ -1580,12 +1626,27 @@ fn compress_literals(
     let size_index = writer.index();
     writer.write_bits(0u32, size_bits);
     let index_before = writer.index();
-    let mut encoder = huff0_encoder::HuffmanEncoder::new(encoder_table, writer);
-    let table_written = if size_format == 0 {
-        encoder.encode(literals, new_table)
+    // The description is written here, from the cache when this frame's histogram repeats the
+    // previous one; the payload is always encoded from the actual literals.
+    let table_written = if new_table {
+        match description_for(encoder_table, frame_cache, !optimal_depth) {
+            Some(description) => {
+                write_description(writer, &description);
+                true
+            }
+            None => false,
+        }
     } else {
-        encoder.encode4x(literals, new_table)
+        true
     };
+    let mut encoder = huff0_encoder::HuffmanEncoder::new(encoder_table, writer);
+    if table_written {
+        if size_format == 0 {
+            encoder.encode_payload(literals);
+        } else {
+            encoder.encode_payload4x(literals);
+        }
+    }
     // The weight table may have no legal description at all (a degenerate FSE
     // table, see `HuffmanEncoder::write_table`); such literals are stored raw.
     if !table_written {

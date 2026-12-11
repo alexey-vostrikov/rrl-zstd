@@ -517,6 +517,18 @@ pub trait Matcher {
     /// ignores this.
     fn set_dictionary_table_hash_log(&mut self, _hash_log: u32) {}
 
+    /// The CDict's `chainLog`, for a two-table strategy (`dfast`).
+    ///
+    /// A matcher without a second dictionary table ignores this.
+    fn set_dictionary_table_chain_log(&mut self, _chain_log: u32) {}
+
+    /// The CDict's whole parameter row, when the strategy's dictionary search has its own tree.
+    fn set_dictionary_parameters(
+        &mut self,
+        _parameters: crate::encoding::parameters::CompressionParameters,
+    ) {
+    }
+
     /// `ZSTD_CCtx_refPrefix`: bytes appended as a *non-contiguous* history.
     ///
     /// The reference loads a prefix into the window exactly as it loads a dictionary, but the

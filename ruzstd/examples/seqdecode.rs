@@ -34,6 +34,12 @@ fn main() {
 
     for path in &args {
         let frame = fs::read(path).unwrap_or_else(|e| panic!("cannot read {}: {}", path, e));
+        // `DICT`: a frame written with `-D` names a dictionary id and needs the formatted file
+        // to decode. Read it through the same parser a decoder caller uses.
+        let dict = std::env::var("DICT").ok().map(|path| {
+            let raw = fs::read(&path).unwrap_or_else(|e| panic!("cannot read {}: {}", path, e));
+            Dictionary::decode_dict(&raw).unwrap_or_else(|e| panic!("cannot parse {}: {}", path, e))
+        });
         // `PATCH_FROM`: the frame was written with `--patch-from`, so its history is a raw
         // prefix that the decoder has to be handed before the first frame is initialised.
         let mut decoder = match std::env::var("PATCH_FROM") {
@@ -47,8 +53,16 @@ fn main() {
                 StreamingDecoder::new_with_decoder(frame.as_slice(), frame_decoder)
                     .unwrap_or_else(|e| panic!("cannot start a decoder on {}: {}", path, e))
             }
-            Err(_) => StreamingDecoder::new(frame.as_slice())
-                .unwrap_or_else(|e| panic!("cannot start a decoder on {}: {}", path, e)),
+            Err(_) => {
+                let mut frame_decoder = FrameDecoder::new();
+                if let Some(dict) = dict {
+                    frame_decoder
+                        .add_dict(dict)
+                        .unwrap_or_else(|e| panic!("cannot attach dictionary: {}", e));
+                }
+                StreamingDecoder::new_with_decoder(frame.as_slice(), frame_decoder)
+                    .unwrap_or_else(|e| panic!("cannot start a decoder on {}: {}", path, e))
+            }
         };
         let mut decoded = Vec::new();
         // The dump is global to the process, so it is drained after every frame; a single drain at

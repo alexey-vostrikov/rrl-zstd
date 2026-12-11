@@ -1757,6 +1757,15 @@ struct DFastWindow {
     dropped: usize,
     table_long: Vec<u32>,
     table_short: Vec<u32>,
+    /// The attached CDict's own two tables, in `ZSTD_dictMatchState` form.
+    ///
+    /// `dfast`'s source tables hold only the source's positions when the CDict is attached; the
+    /// dictionary's rows live here, with `ZSTD_SHORT_CACHE_TAG_BITS` extra bits, and are probed
+    /// only where the working-table candidate is out of range.
+    dict_table_long: Vec<u32>,
+    dict_table_short: Vec<u32>,
+    dict_hbits_l: u32,
+    dict_hbits_s: u32,
     hbits_l: u32,
     hbits_s: u32,
     /// Short-table key length: the reference's `mls`, i.e. `minMatch` for this strategy.
@@ -1815,6 +1824,10 @@ impl DFastWindow {
             dropped: 0,
             table_long: alloc::vec![0u32; 1 << hbits_l],
             table_short: alloc::vec![0u32; 1 << hbits_s],
+            dict_table_long: alloc::vec::Vec::new(),
+            dict_table_short: alloc::vec::Vec::new(),
+            dict_hbits_l: 0,
+            dict_hbits_s: 0,
             hbits_l,
             hbits_s,
             mls,
@@ -2519,6 +2532,73 @@ impl BtTree {
         self.next_to_update = target;
     }
 
+    /// The `dictMatchState` tail of `ZSTD_insertBtAndGetAllMatches`: walk the CDict's tree with
+    /// the source's key and append every candidate longer than `best_length`.
+    ///
+    /// Read-only: the reference never inserts a source position into the CDict's tree, and its
+    /// hash lookup uses the CDict's own `hashLog`. Positions are absolute in the joined buffer, so
+    /// `low`/`high` are the dictionary's first byte and end, and an offset is `curr - candidate`.
+    #[allow(clippy::too_many_arguments)]
+    fn get_dict_matches(
+        &self,
+        data: &[u8],
+        curr: usize,
+        iend: usize,
+        mut best_length: usize,
+        nb_compares: u32,
+        mls: usize,
+        low: usize,
+        high: usize,
+        out: &mut alloc::vec::Vec<OptMatch>,
+    ) {
+        let mut dict_index =
+            self.hash[fast_hash(data, curr - self.base, mls, self.hash_log)] as usize;
+        let bt_low = if self.mask < high.saturating_sub(low) {
+            high - self.mask
+        } else {
+            low
+        };
+        let mut common_smaller = 0usize;
+        let mut common_larger = 0usize;
+        let mut budget = nb_compares;
+        while budget > 0 && dict_index > low {
+            budget -= 1;
+            let node = dict_index & self.mask;
+            let mut match_length = common_smaller.min(common_larger);
+            match_length += count_forward(
+                data,
+                self.base,
+                curr + match_length,
+                dict_index + match_length,
+                iend,
+            );
+            if match_length > best_length {
+                best_length = match_length;
+                counters::tree_candidate();
+                out.push(OptMatch {
+                    off_base: (curr - dict_index + 3) as u32,
+                    offset: (curr - dict_index) as u32,
+                    length: match_length as u32,
+                });
+                if match_length > 4096 || curr + match_length == iend {
+                    break;
+                }
+            }
+            if dict_index <= bt_low {
+                break;
+            }
+            let m_rel = dict_index + match_length - self.base;
+            let c_rel = curr + match_length - self.base;
+            if data[m_rel] < data[c_rel] {
+                common_smaller = match_length;
+                dict_index = self.nodes[2 * node + 1] as usize;
+            } else {
+                common_larger = match_length;
+                dict_index = self.nodes[2 * node] as usize;
+            }
+        }
+    }
+
     /// `ZSTD_insertBtAndGetAllMatches` for the no-dictionary case.
     ///
     /// The difference from [`Self::best_match`] is the contract, not the tree: this returns *every*
@@ -3212,6 +3292,7 @@ impl MatchGeneratorDriver {
         // A new frame starts a new window: the tree's positions refer to `bt_buf`, and keeping
         // either across a `reset_with` would point at bytes from the previous frame.
         self.match_generator.bt_buf.clear();
+        self.match_generator.bt_dict = None;
         self.match_generator.row_buf.clear();
         // The row finder for the strategies the reference gives it to: greedy, lazy, lazy2 with a
         // window wider than 14 bits, which is every input this project measures. `chain_depth` is
@@ -3380,11 +3461,27 @@ impl Matcher for MatchGeneratorDriver {
     /// The dictionary is history, and `load_dictionary_content` is where that history is appended
     /// without being searched as a block.
     fn seed_dictionary(&mut self, content: &[u8]) {
-        self.load_dictionary_content(content, false, true, true);
+        // The `attach_cdict` argument is "the reference keeps the CDict's tables instead of
+        // copying them". That is exactly when a CDict table width was installed; a source larger
+        // than the strategy's cutoff copies the tables into the working context instead, and the
+        // working tables must be filled with the dictionary's positions.
+        let attach = self.match_generator.dictionary_table_hash_log != 0;
+        self.load_dictionary_content(content, false, true, attach);
     }
 
     fn set_dictionary_table_hash_log(&mut self, hash_log: u32) {
         self.match_generator.dictionary_table_hash_log = hash_log;
+    }
+
+    fn set_dictionary_table_chain_log(&mut self, chain_log: u32) {
+        self.match_generator.dictionary_table_chain_log = chain_log;
+    }
+
+    fn set_dictionary_parameters(
+        &mut self,
+        parameters: crate::encoding::parameters::CompressionParameters,
+    ) {
+        self.match_generator.dictionary_parameters = Some(parameters);
     }
 
     /// See [`Matcher::seed_prefix`]: the same bytes, but the source that follows opens a new
@@ -3746,10 +3843,29 @@ impl MatchGeneratorDriver {
                 fast.next_to_update = end_abs;
                 self.match_generator.fast = Some(fast);
             } else if let Some(mut dfast) = self.match_generator.dfast.take() {
-                dfast.next_to_update = end_abs
-                    .saturating_sub(self.match_generator.dict_table_cap)
-                    .max(dfast.dropped + WINDOW_START_INDEX);
-                MatchGenerator::dfast_fill_in(&mut dfast, end_abs);
+                if attach_cdict && as_dictionary {
+                    // The CDict's tables are used in place: the working tables keep only the
+                    // source's positions, and every dictionary candidate comes from these.
+                    let dict_start_abs = dfast.dropped + WINDOW_START_INDEX;
+                    let cdict_hbits_l = self.match_generator.dictionary_table_hash_log;
+                    let cdict_hbits_s = self.match_generator.dictionary_table_chain_log;
+                    MatchGenerator::dfast_fill_dict(
+                        &mut dfast,
+                        dict_start_abs,
+                        end_abs,
+                        cdict_hbits_l,
+                        cdict_hbits_s,
+                    );
+                } else {
+                    dfast.next_to_update = end_abs
+                        .saturating_sub(self.match_generator.dict_table_cap)
+                        .max(dfast.dropped + WINDOW_START_INDEX);
+                    if as_dictionary && !is_prefix {
+                        MatchGenerator::dfast_fill_copy(&mut dfast, end_abs);
+                    } else {
+                        MatchGenerator::dfast_fill_in(&mut dfast, end_abs);
+                    }
+                }
                 if as_dictionary {
                     dfast.dict_low = dfast.dropped + WINDOW_START_INDEX;
                     dfast.dict_end = end_abs;
@@ -3804,23 +3920,58 @@ impl MatchGeneratorDriver {
                 .as_ref()
                 .map(|tree| tree.base + generator.bt_buf.len());
             if let Some(end_abs) = tree_end {
-                let tree = generator.bt.as_mut().expect("just measured");
-                // Before the fill, for the reason given at the row finder above.
-                if as_dictionary {
-                    tree.dict_low = tree.base + WINDOW_START_INDEX;
-                    tree.dict_end = end_abs;
-                    tree.next_to_update = end_abs
-                        .saturating_sub(generator.dict_table_cap)
-                        .max(WINDOW_START_INDEX);
+                let attached_tree = attach_cdict
+                    && as_dictionary
+                    && generator.dictionary_parameters.is_some()
+                    && generator.bt.is_some();
+                if attached_tree {
+                    // `ZSTD_CCtx_loadDictionary` + attach on a tree strategy: the CDict owns the
+                    // dictionary's tree, built at the CDict's own widths, and the working tree
+                    // starts empty. The block compressor is `btultra`/`btopt` with
+                    // `dictMatchState`; `btultra2` has no dictionary variant.
+                    let parameters = generator.dictionary_parameters.expect("checked just above");
+                    let mut dict_tree = BtTree::new(
+                        parameters.hash_log.unwrap_or(0),
+                        parameters.chain_log.unwrap_or(0),
+                        1usize << parameters.window_log,
+                        parameters.window_log,
+                    );
+                    dict_tree.prepare();
+                    dict_tree.update_tree(
+                        &generator.bt_buf,
+                        fill_end(end_abs),
+                        1u32 << parameters.search_log.unwrap_or(0),
+                        parameters.min_match,
+                        end_abs,
+                    );
+                    dict_tree.dict_low = dict_tree.base + WINDOW_START_INDEX;
+                    dict_tree.dict_end = end_abs;
+                    generator.bt_dict = Some(dict_tree);
+                    if let Some(tree) = generator.bt.as_mut() {
+                        tree.prepare();
+                        tree.next_to_update = end_abs;
+                        tree.dict_low = 0;
+                        tree.dict_end = 0;
+                    }
+                } else {
+                    let tree = generator.bt.as_mut().expect("just measured");
+                    // Before the fill, for the reason given at the row finder above.
+                    if as_dictionary {
+                        tree.dict_low = tree.base + WINDOW_START_INDEX;
+                        tree.dict_end = end_abs;
+                        tree.next_to_update = end_abs
+                            .saturating_sub(generator.dict_table_cap)
+                            .max(WINDOW_START_INDEX);
+                    }
+                    tree.update_tree(
+                        &generator.bt_buf,
+                        fill_end(end_abs),
+                        nb_compares,
+                        mls,
+                        end_abs,
+                    );
+                    tree.next_to_update = end_abs;
                 }
-                tree.update_tree(
-                    &generator.bt_buf,
-                    fill_end(end_abs),
-                    nb_compares,
-                    mls,
-                    end_abs,
-                );
-                tree.next_to_update = end_abs;
             }
             let chain_end = generator
                 .hc
@@ -4504,6 +4655,13 @@ pub(crate) struct MatchGenerator {
     dict_table_cap: usize,
     /// `hashLog` of the CDict a formatted dictionary produced, zero when there is none.
     dictionary_table_hash_log: u32,
+    dictionary_table_chain_log: u32,
+    /// The CDict's row, when its search table is a binary tree.
+    dictionary_parameters: Option<crate::encoding::parameters::CompressionParameters>,
+    /// The CDict's binary tree, kept apart from the working tree. `btultra2` attaches a dictionary
+    /// as `btultra`/`dictMatchState`, so the working tree holds source positions only and the
+    /// dictionary's candidates come from this one.
+    bt_dict: Option<BtTree>,
     /// Whether the reference's streaming input buffer is allowed to slide.
     ///
     /// The CLI's single-threaded path feeds a `window + blockSize` buffer that is refilled, so a
@@ -4620,6 +4778,9 @@ impl MatchGenerator {
             job_ldm: None,
             dict_table_cap: usize::MAX,
             dictionary_table_hash_log: 0,
+            dictionary_table_chain_log: 0,
+            dictionary_parameters: None,
+            bt_dict: None,
         }
     }
 
@@ -5861,6 +6022,92 @@ impl MatchGenerator {
         }
     }
 
+    /// `ZSTD_fillDoubleHashTableForCDict`: the dictionary's two tagged tables.
+    ///
+    /// The short table gets one entry per step (position `ip` only); the long table gets the step
+    /// position always and the two positions between it when their slot is still empty. Both are
+    /// addressed at `cParams + ZSTD_SHORT_CACHE_TAG_BITS` bits, with the low eight bits as the tag.
+    fn dfast_fill_dict(
+        dfast: &mut DFastWindow,
+        start_abs: usize,
+        to_abs: usize,
+        cdict_hbits_l: u32,
+        cdict_hbits_s: u32,
+    ) {
+        const FILL_STEP: usize = 3;
+        const TAG_BITS: u32 = 8;
+        const TAG_MASK: u32 = (1 << TAG_BITS) - 1;
+        let hbits_l = if cdict_hbits_l != 0 {
+            cdict_hbits_l
+        } else {
+            dfast.hbits_l
+        } + TAG_BITS;
+        let hbits_s = if cdict_hbits_s != 0 {
+            cdict_hbits_s
+        } else {
+            dfast.hbits_s
+        } + TAG_BITS;
+        dfast.dict_hbits_l = hbits_l;
+        dfast.dict_hbits_s = hbits_s;
+        dfast.dict_table_long = alloc::vec![0u32; 1 << hbits_l];
+        dfast.dict_table_short = alloc::vec![0u32; 1 << hbits_s];
+        let end = to_abs.saturating_sub(FAST_HASH_READ);
+        let mut at = start_abs;
+        while at + FILL_STEP - 1 <= end {
+            let base_local = at - dfast.dropped;
+            if base_local + FILL_STEP + FAST_HASH_READ > dfast.buf.len() {
+                break;
+            }
+            for i in 0..FILL_STEP {
+                let local = base_local + i;
+                let sm_hash = fast_hash(&dfast.buf, local, dfast.mls, hbits_s) as u32;
+                let lg_hash = fast_hash(&dfast.buf, local, 8, hbits_l) as u32;
+                if i == 0 {
+                    dfast.dict_table_short[(sm_hash >> TAG_BITS) as usize] =
+                        (((at + i) as u32) << TAG_BITS) | (sm_hash & TAG_MASK);
+                }
+                let lg_slot = (lg_hash >> TAG_BITS) as usize;
+                if i == 0 || dfast.dict_table_long[lg_slot] == 0 {
+                    dfast.dict_table_long[lg_slot] =
+                        (((at + i) as u32) << TAG_BITS) | (lg_hash & TAG_MASK);
+                }
+            }
+            at += FILL_STEP;
+        }
+    }
+
+    /// `ZSTD_fillDoubleHashTableForCDict` without the tags: the table a copying CDict installs
+    /// in the working context.
+    ///
+    /// `ZSTD_resetCCtx_byCopyingCDict` copies the CDict's arrays and strips the tag bits in
+    /// `ZSTD_copyCDictTableIntoCCtx`, so the working table holds exactly the CDict's entries:
+    /// the short table only at the step positions, the long table at the step and, where still
+    /// empty, at the two positions between. `dfast_fill_in` is the CCtx shape and writes only the
+    /// step positions in both tables.
+    fn dfast_fill_copy(dfast: &mut DFastWindow, to_abs: usize) {
+        const FILL_STEP: usize = 3;
+        let end = to_abs.saturating_sub(FAST_HASH_READ);
+        let mut at = dfast.next_to_update.max(dfast.dropped);
+        while at + FILL_STEP - 1 <= end {
+            let base_local = at - dfast.dropped;
+            if base_local + FILL_STEP + FAST_HASH_READ > dfast.buf.len() {
+                break;
+            }
+            for i in 0..FILL_STEP {
+                let local = base_local + i;
+                let sm = fast_hash(&dfast.buf, local, dfast.mls, dfast.hbits_s);
+                let lg = fast_hash(&dfast.buf, local, 8, dfast.hbits_l);
+                if i == 0 {
+                    dfast.table_short[sm] = (at + i) as u32;
+                }
+                if i == 0 || dfast.table_long[lg] == 0 {
+                    dfast.table_long[lg] = (at + i) as u32;
+                }
+            }
+            at += FILL_STEP;
+        }
+    }
+
     /// Whether `--long` can be honoured for the configured strategy.
     ///
     /// The reference has two LDM paths. Below `btopt` it compresses the literals between two long
@@ -6363,6 +6610,7 @@ impl MatchGenerator {
         absolute_base: usize,
         matches: &mut alloc::vec::Vec<OptMatch>,
         mut opt_ldm: Option<&mut OptLdm<'_>>,
+        dict_tree: Option<&BtTree>,
     ) -> Option<(usize, OptNode)> {
         let iend = block.len();
         let ilimit = iend.wrapping_sub(8);
@@ -6475,6 +6723,22 @@ impl MatchGenerator {
                 sufficient_len,
                 matches,
             );
+            if let Some(dict_tree) = dict_tree {
+                let best = matches
+                    .last()
+                    .map_or(min_match.saturating_sub(1) as usize, |m| m.length as usize);
+                dict_tree.get_dict_matches(
+                    data,
+                    absolute_base + ip + cur,
+                    absolute_base + iend,
+                    best,
+                    nb_compares,
+                    mls,
+                    dict_tree.dict_low,
+                    dict_tree.dict_end,
+                    matches,
+                );
+            }
             if let Some(ldm) = opt_ldm.as_deref_mut() {
                 ldm.process(
                     matches,
@@ -6769,6 +7033,7 @@ impl MatchGenerator {
 
             let Self {
                 bt,
+                bt_dict,
                 bt_buf,
                 price_model,
                 ..
@@ -6786,6 +7051,24 @@ impl MatchGenerator {
                 &mut matches,
             );
             let _ = count;
+            if let Some(dict_tree) = bt_dict.as_ref() {
+                let best = matches
+                    .last()
+                    .map_or((length_to_beat as usize).saturating_sub(1), |m| {
+                        m.length as usize
+                    });
+                dict_tree.get_dict_matches(
+                    bt_buf,
+                    tree_base + block_start + ip,
+                    tree_base + block_start + block_len,
+                    best,
+                    nb_compares,
+                    mls,
+                    dict_tree.dict_low,
+                    dict_tree.dict_end,
+                    &mut matches,
+                );
+            }
             let block = &bt_buf[block_start..block_start + block_len];
 
             // The long match, if one starts here, is offered before the "no match" answer is taken:
@@ -6870,6 +7153,7 @@ impl MatchGenerator {
                     tree_base + block_start,
                     &mut matches,
                     opt_ldm.as_mut(),
+                    bt_dict.as_ref(),
                 ) {
                     last_pos = consume;
                     last_stretch = stretch;
@@ -7004,6 +7288,259 @@ impl MatchGenerator {
         self.fast = Some(fast);
     }
 
+    /// `ZSTD_compressBlock_fast_dictMatchState_generic`: the fast loop against an attached CDict.
+    ///
+    /// This is deliberately a different loop from the noDict pair loop. The reference's attached
+    /// variant walks one cursor with `ip1 = ip0 + stepSize`, where `stepSize` is
+    /// `targetLength + !targetLength` (1 for the level rows whose target length is zero), and its
+    /// step grows by one every `1 << kSearchStrength` bytes. The working table holds only the
+    /// source's positions; the dictionary's table is a separate tagged table, consulted only when
+    /// the working candidate cannot be used (`matchIndex <= prefixStartIndex`), as the reference
+    /// spells out: "to replicate extDict parse behavior, we only use dict matches when the normal
+    /// matchIndex is invalid".
+    fn fast_dict_range_in(
+        fast: &mut FastWindow,
+        rep_in: &mut [u32; 3],
+        start: usize,
+        iend: usize,
+        handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>),
+    ) -> usize {
+        let FastWindow {
+            buf,
+            dropped,
+            mut table,
+            dict_table,
+            dict_hlog,
+            hlog,
+            mls,
+            min_emit,
+            step_size,
+            window,
+            sized,
+            fixed_mls,
+            cur_len,
+            next_to_update,
+            dict_low,
+            dict_end,
+        } = core::mem::take(fast);
+        let block_end = buf.len();
+        let block_start = block_end - cur_len;
+        let mut rep = *rep_in;
+        let fh = FastHashParams::new(mls, hlog);
+        // `stepSize = targetLength + !(targetLength)`, one less than the noDict pair step.
+        let dict_step = step_size.saturating_sub(1).max(1);
+        let source_start_abs = dict_end;
+        let source_start = dict_end.saturating_sub(dropped);
+        let dict_start = dict_low.saturating_sub(dropped);
+        let ilimit = iend.saturating_sub(FAST_HASH_READ);
+        let mut offset1 = rep[0] as usize;
+        let mut offset2 = rep[1] as usize;
+        let mut anchor = start;
+        let mut ip0 = start;
+
+        if iend - start > FAST_HASH_READ {
+            const K_STEP_INCR: usize = 1 << 8;
+            'start: loop {
+                let mut step = dict_step;
+                let mut next_step = ip0 + K_STEP_INCR;
+                let mut ip1 = ip0 + dict_step;
+                if ip1 > ilimit {
+                    break;
+                }
+                loop {
+                    let curr = dropped + ip0;
+                    let hash0 = fh.at(&buf, ip0);
+                    // Read the candidate before writing this position's slot, exactly the order
+                    // the reference uses (`matchIndex = hashTable[hash0]` was prepared by the
+                    // previous turn; `hashTable[hash0] = curr` comes next).
+                    let match_raw = table[hash0] as usize;
+                    table[hash0] = (curr + 1) as u32;
+
+                    macro_rules! store {
+                        ($lit_end:expr, $off_base:expr, $off:expr, $len:expr) => {{
+                            handle_sequence(Sequence::Triple {
+                                literals: &buf[anchor..$lit_end],
+                                offset: $off,
+                                match_len: $len,
+                                off_base: Some($off_base),
+                            });
+                        }};
+                    }
+
+                    // 1. The repeat offset, probed one byte ahead of the cursor.
+                    let mut found: Option<(usize, usize, usize, bool)> = None; // at, off, len, is_rep
+                    let rep_abs = (curr + 1).checked_sub(offset1);
+                    if let Some(rep_abs) = rep_abs.filter(|&abs| abs >= dict_low) {
+                        let rep_idx = rep_abs - dropped;
+                        let overlap = rep_abs >= source_start_abs
+                            || source_start_abs.saturating_sub(rep_abs) >= 4;
+                        if overlap
+                            && ip0 + 1 + 4 <= iend
+                            && rep_idx + 4 <= buf.len()
+                            && read32(&buf, rep_idx) == read32(&buf, ip0 + 1)
+                        {
+                            let mut at = ip0 + 1;
+                            let mut m0 = rep_idx;
+                            let mut len = 4;
+                            if buf[at - 1] == buf[m0 - 1] {
+                                at -= 1;
+                                m0 -= 1;
+                                len += 1;
+                            }
+                            len += count_forward_fast(&buf, 0, m0 + len, at + len, iend);
+                            found = Some((at, offset1, len, true));
+                        }
+                    }
+
+                    // 2. The dictionary table's candidate, used only when the working-table
+                    //    candidate is out of range (`matchIndex <= prefixStartIndex`).
+                    if found.is_none() {
+                        let match_abs = match_raw.saturating_sub(1);
+                        if let Some(abs) =
+                            fast_dict_candidate(&buf, ip0, mls, dict_hlog, &dict_table)
+                        {
+                            let d = abs.saturating_sub(dropped);
+                            if match_abs <= source_start_abs
+                                && abs > dict_low
+                                && d + 4 <= iend
+                                && read32(&buf, d) == read32(&buf, ip0)
+                            {
+                                let mut at = ip0;
+                                let mut m0 = d;
+                                let mut len = 4;
+                                while at > anchor && m0 > dict_start && buf[at - 1] == buf[m0 - 1] {
+                                    at -= 1;
+                                    m0 -= 1;
+                                    len += 1;
+                                }
+                                len += count_forward_fast(&buf, 0, m0 + len, at + len, iend);
+                                found = Some((at, curr - abs, len, false));
+                            }
+                        }
+                    }
+
+                    // 3. The working table's own candidate.
+                    if found.is_none() {
+                        let abs = match_raw.saturating_sub(1);
+                        let at0 = abs.saturating_sub(dropped);
+                        if abs >= source_start_abs
+                            && at0 + 4 <= iend
+                            && read32(&buf, at0) == read32(&buf, ip0)
+                        {
+                            let mut at = ip0;
+                            let mut m0 = at0;
+                            let mut len = 4;
+                            while at > anchor && m0 > source_start && buf[at - 1] == buf[m0 - 1] {
+                                at -= 1;
+                                m0 -= 1;
+                                len += 1;
+                            }
+                            len += count_forward_fast(&buf, 0, m0 + len, at + len, iend);
+                            found = Some((at, curr - abs, len, false));
+                        }
+                    }
+
+                    if let Some((at, off, len, is_rep)) = found {
+                        if is_rep {
+                            // REPCODE1 with literals present: the history is untouched.
+                            store!(at, 1, off, len);
+                        } else {
+                            offset2 = offset1;
+                            offset1 = off;
+                            store!(at, off as u32 + 3, off, len);
+                        }
+                        let found_curr = curr;
+                        ip0 = at + len;
+                        anchor = ip0;
+
+                        // `curr+2` and `ip0-2` in the working table, then the immediate second
+                        // repeat. Both insertions read source bytes, never the dictionary.
+                        if ip0 <= ilimit {
+                            if found_curr + 2 + FAST_HASH_READ <= dropped + buf.len() {
+                                let local = found_curr + 2 - dropped;
+                                let h = fh.at(&buf, local);
+                                table[h] = (found_curr + 3) as u32;
+                            }
+                            if ip0 >= 2 && ip0 - 2 + FAST_HASH_READ <= iend {
+                                let h = fh.at(&buf, ip0 - 2);
+                                table[h] = (dropped + ip0 - 1) as u32;
+                            }
+                            while ip0 <= ilimit {
+                                let current2 = dropped + ip0;
+                                let Some(rep_abs) = current2.checked_sub(offset2) else {
+                                    break;
+                                };
+                                if rep_abs < dict_low {
+                                    break;
+                                }
+                                let rep_idx = rep_abs - dropped;
+                                let overlap = rep_abs >= source_start_abs
+                                    || source_start_abs.saturating_sub(rep_abs) >= 4;
+                                if !overlap
+                                    || ip0 + 4 > iend
+                                    || rep_idx + 4 > buf.len()
+                                    || read32(&buf, rep_idx) != read32(&buf, ip0)
+                                {
+                                    break;
+                                }
+                                let len =
+                                    4 + count_forward_fast(&buf, 0, rep_idx + 4, ip0 + 4, iend);
+                                core::mem::swap(&mut offset1, &mut offset2);
+                                let h = fh.at(&buf, ip0);
+                                table[h] = (current2 + 1) as u32;
+                                store!(ip0, 1, offset1, len);
+                                ip0 += len;
+                                anchor = ip0;
+                            }
+                        }
+                        continue 'start;
+                    }
+
+                    // Rotate the pair forward by one and probe `ip1`.
+                    if ip1 >= next_step {
+                        step += 1;
+                        next_step += K_STEP_INCR;
+                    }
+                    ip0 = ip1;
+                    ip1 += step;
+                    if ip1 > ilimit {
+                        break 'start;
+                    }
+                }
+            }
+        }
+
+        rep[0] = offset1 as u32;
+        rep[1] = offset2 as u32;
+        // Anything after the last match is one literal run.
+        if anchor < iend {
+            handle_sequence(Sequence::Literals {
+                literals: &buf[anchor..iend],
+            });
+        }
+
+        *rep_in = rep;
+        *fast = FastWindow {
+            buf,
+            dropped,
+            table,
+            dict_table,
+            dict_hlog,
+            hlog,
+            mls,
+            min_emit,
+            step_size,
+            window,
+            sized,
+            fixed_mls,
+            cur_len,
+            next_to_update,
+            dict_low,
+            dict_end,
+        };
+        iend - block_start
+    }
+
     /// The pass itself over a window the caller owns; returns the block-relative cursor it stopped
     /// at, which is what the caller's `suffix_idx` must become.
     fn fast_range_in(
@@ -7013,6 +7550,9 @@ impl MatchGenerator {
         iend: usize,
         handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>),
     ) -> usize {
+        if !fast.dict_table.is_empty() {
+            return Self::fast_dict_range_in(fast, rep_in, start, iend, handle_sequence);
+        }
         let FastWindow {
             buf,
             dropped,
@@ -7660,9 +8200,36 @@ impl MatchGenerator {
         self.dfast = Some(dfast);
     }
 
-    /// The pass itself over a window the caller owns; returns the block-relative cursor it stopped
-    /// at, which is what the caller's `suffix_idx` must become.
-    fn dfast_range_in(
+    /// A tagged lookup in a dfast CDict table: `hashBits` includes the eight tag bits.
+    fn dfast_dict_candidate(
+        buf: &[u8],
+        at: usize,
+        mls: usize,
+        hash_bits: u32,
+        table: &[u32],
+    ) -> Option<usize> {
+        const TAG_BITS: u32 = 8;
+        const TAG_MASK: u32 = (1 << TAG_BITS) - 1;
+        if table.is_empty() || at + FAST_HASH_READ > buf.len() {
+            return None;
+        }
+        let hash_and_tag = fast_hash(buf, at, mls, hash_bits) as u32;
+        let packed = table[(hash_and_tag >> TAG_BITS) as usize];
+        if packed == 0 || (packed & TAG_MASK) != (hash_and_tag & TAG_MASK) {
+            return None;
+        }
+        Some((packed >> TAG_BITS) as usize)
+    }
+
+    /// `ZSTD_compressBlock_doubleFast_dictMatchState_generic`: dfast against an attached CDict.
+    ///
+    /// The working tables hold the source's positions only. The two dictionary tables carry the
+    /// CDict's rows, tagged with eight bits, and are consulted where the corresponding working
+    /// index is out of the prefix: `matchIndexL < prefixLowestIndex` for the long table and
+    /// `matchIndexS <= prefixLowestIndex` for the short one (the short one is strict in the
+    /// reference). The search order is the algorithm: rep, long, short-then-long-at-+1, then the
+    /// chosen short match.
+    fn dfast_dict_range_in(
         dfast: &mut DFastWindow,
         rep_in: &mut [u32; 3],
         start: usize,
@@ -7674,6 +8241,406 @@ impl MatchGenerator {
             dropped,
             mut table_long,
             mut table_short,
+            dict_table_long,
+            dict_table_short,
+            dict_hbits_l,
+            dict_hbits_s,
+            hbits_l,
+            hbits_s,
+            mls,
+            window,
+            cur_len,
+            next_to_update,
+            dict_low,
+            dict_end,
+            segment_start: _,
+            contiguous,
+            frame_start,
+            frame_opens,
+        } = core::mem::take(dfast);
+        let block_end = buf.len();
+        let block_start = block_end - cur_len;
+        let mut rep = *rep_in;
+        let source_start_abs = dict_end;
+        let dict_start = dict_low.saturating_sub(dropped);
+        let ilimit = iend.saturating_sub(FAST_HASH_READ);
+        let block_end_abs = dropped + iend;
+        let prefix_lowest_abs = source_start_abs.max(
+            block_end_abs
+                .saturating_sub(window)
+                .max(frame_start)
+                .max(WINDOW_START_INDEX),
+        );
+        let prefix_lowest = prefix_lowest_abs.saturating_sub(dropped);
+        let mut offset1 = rep[0] as usize;
+        let mut offset2 = rep[1] as usize;
+        let mut ip = start;
+        let mut anchor = start;
+
+        macro_rules! store {
+            ($lit_end:expr, $off_base:expr, $off:expr, $len:expr) => {{
+                handle_sequence(Sequence::Triple {
+                    literals: &buf[anchor..$lit_end],
+                    offset: $off,
+                    match_len: $len,
+                    off_base: Some($off_base),
+                });
+            }};
+        }
+
+        while ip < ilimit {
+            let curr = dropped + ip;
+            let h_long = fast_hash(&buf, ip, 8, hbits_l);
+            let h_short = fast_hash(&buf, ip, mls, hbits_s);
+            let match_long_raw = table_long[h_long] as usize;
+            let match_short_raw = table_short[h_short] as usize;
+            table_long[h_long] = (curr + 1) as u32;
+            table_short[h_short] = (curr + 1) as u32;
+            let dict_long = Self::dfast_dict_candidate(&buf, ip, 8, dict_hbits_l, &dict_table_long);
+            let dict_short =
+                Self::dfast_dict_candidate(&buf, ip, mls, dict_hbits_s, &dict_table_short);
+
+            // 1. The first repeat offset, one byte ahead.
+            let rep_abs = (curr + 1).checked_sub(offset1);
+            if let Some(rep_abs) = rep_abs.filter(|&abs| abs >= dict_low) {
+                let rep_idx = rep_abs - dropped;
+                let overlap =
+                    rep_abs >= source_start_abs || source_start_abs.saturating_sub(rep_abs) >= 4;
+                if overlap
+                    && ip + 1 + 4 <= iend
+                    && rep_idx + 4 <= buf.len()
+                    && read32(&buf, rep_idx) == read32(&buf, ip + 1)
+                {
+                    let at = ip + 1;
+                    let len = 4 + count_forward_fast(&buf, 0, rep_idx + 4, at + 4, iend);
+                    store!(at, 1, offset1, len);
+                    ip = at + len;
+                    anchor = ip;
+                    // `_match_stored`
+                    if ip <= ilimit {
+                        Self::dfast_dict_insert(
+                            &mut table_long,
+                            &mut table_short,
+                            &buf,
+                            dropped,
+                            curr,
+                            ip,
+                            hbits_l,
+                            hbits_s,
+                            mls,
+                        );
+                        while ip <= ilimit {
+                            let current2 = dropped + ip;
+                            let Some(rep_abs) = current2.checked_sub(offset2) else {
+                                break;
+                            };
+                            if rep_abs < dict_low {
+                                break;
+                            }
+                            let rep_idx = rep_abs - dropped;
+                            let overlap = rep_abs >= source_start_abs
+                                || source_start_abs.saturating_sub(rep_abs) >= 4;
+                            if !overlap
+                                || ip + 4 > iend
+                                || rep_idx + 4 > buf.len()
+                                || read32(&buf, rep_idx) != read32(&buf, ip)
+                            {
+                                break;
+                            }
+                            let len = 4 + count_forward_fast(&buf, 0, rep_idx + 4, ip + 4, iend);
+                            core::mem::swap(&mut offset1, &mut offset2);
+                            let hs = fast_hash(&buf, ip, mls, hbits_s);
+                            let hl = fast_hash(&buf, ip, 8, hbits_l);
+                            table_short[hs] = (current2 + 1) as u32;
+                            table_long[hl] = (current2 + 1) as u32;
+                            store!(ip, 1, offset1, len);
+                            ip += len;
+                            anchor = ip;
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            // The match the reference reaches through `goto _match_found`: (at, offset, len).
+            let mut found: Option<(usize, usize, usize)> = None;
+
+            // 2. Long match from the working table.
+            let match_long_abs = match_long_raw.saturating_sub(1);
+            let source_long_matches = match_long_abs >= prefix_lowest_abs
+                && match_long_abs - dropped + 8 <= iend
+                && read64(&buf, match_long_abs - dropped) == read64(&buf, ip);
+            if source_long_matches {
+                found = Some((ip, curr - match_long_abs, 0));
+            } else if let Some(abs) = dict_long {
+                // The reference reaches the dictionary whenever the *source match* failed, not
+                // only when the source index was out of range: `if (source match) ... else if
+                // (dictTagsMatchL) ...`.
+                let m0 = abs - dropped;
+                if abs > dict_low && m0 + 8 <= buf.len() && read64(&buf, m0) == read64(&buf, ip) {
+                    found = Some((ip, curr - abs, 1));
+                }
+            }
+
+            if let Some((at, off, from_dict)) = found {
+                // The candidate's buffer index is the match position minus the distance.
+                let mut at = at;
+                let mut m = at.saturating_sub(off);
+                let mut len = 8;
+                while at > anchor
+                    && m > if from_dict == 1 {
+                        dict_start
+                    } else {
+                        prefix_lowest
+                    }
+                    && buf[at - 1] == buf[m - 1]
+                {
+                    at -= 1;
+                    m -= 1;
+                    len += 1;
+                }
+                len += count_forward_fast(&buf, 0, m + len, at + len, iend);
+                offset2 = offset1;
+                offset1 = off;
+                store!(at, off as u32 + 3, off, len);
+                ip = at + len;
+                anchor = ip;
+                if ip <= ilimit {
+                    Self::dfast_dict_insert(
+                        &mut table_long,
+                        &mut table_short,
+                        &buf,
+                        dropped,
+                        curr,
+                        ip,
+                        hbits_l,
+                        hbits_s,
+                        mls,
+                    );
+                    while ip <= ilimit {
+                        let current2 = dropped + ip;
+                        let Some(rep_abs) = current2.checked_sub(offset2) else {
+                            break;
+                        };
+                        if rep_abs < dict_low {
+                            break;
+                        }
+                        let rep_idx = rep_abs - dropped;
+                        let overlap = rep_abs >= source_start_abs
+                            || source_start_abs.saturating_sub(rep_abs) >= 4;
+                        if !overlap
+                            || ip + 4 > iend
+                            || rep_idx + 4 > buf.len()
+                            || read32(&buf, rep_idx) != read32(&buf, ip)
+                        {
+                            break;
+                        }
+                        let len = 4 + count_forward_fast(&buf, 0, rep_idx + 4, ip + 4, iend);
+                        core::mem::swap(&mut offset1, &mut offset2);
+                        let hs = fast_hash(&buf, ip, mls, hbits_s);
+                        let hl = fast_hash(&buf, ip, 8, hbits_l);
+                        table_short[hs] = (current2 + 1) as u32;
+                        table_long[hl] = (current2 + 1) as u32;
+                        store!(ip, 1, offset1, len);
+                        ip += len;
+                        anchor = ip;
+                    }
+                }
+                continue;
+            }
+
+            // 3. Short match: the working table first, the dictionary's when its candidate is not
+            //    a prefix position (`matchIndexS <= prefixLowestIndex`).
+            let match_short_abs = match_short_raw.saturating_sub(1);
+            let short_from_dict = match_short_abs <= prefix_lowest_abs;
+            let short_candidate = if short_from_dict {
+                dict_short.and_then(|abs| {
+                    let m0 = abs - dropped;
+                    (abs > dict_low && m0 + 4 <= buf.len() && read32(&buf, m0) == read32(&buf, ip))
+                        .then_some((m0, abs))
+                })
+            } else {
+                let m0 = match_short_abs.saturating_sub(dropped);
+                (match_short_abs > prefix_lowest_abs
+                    && m0 + 4 <= iend
+                    && read32(&buf, m0) == read32(&buf, ip))
+                .then_some((m0, match_short_abs))
+            };
+
+            if let Some((m0, cand_abs)) = short_candidate {
+                // `_search_next_long`: the long table at ip+1, source then dictionary.
+                let h_long3 = fast_hash(&buf, ip + 1, 8, hbits_l);
+                let match_long3_raw = table_long[h_long3] as usize;
+                table_long[h_long3] = (curr + 1) as u32;
+                let dict_long3 =
+                    Self::dfast_dict_candidate(&buf, ip + 1, 8, dict_hbits_l, &dict_table_long);
+
+                let long3_abs = match_long3_raw.saturating_sub(1);
+                let mut long3: Option<(usize, usize, usize, bool)> = None;
+                let source_long3_matches = long3_abs >= prefix_lowest_abs
+                    && long3_abs - dropped + 8 <= iend
+                    && read64(&buf, long3_abs - dropped) == read64(&buf, ip + 1);
+                if source_long3_matches {
+                    long3 = Some((long3_abs - dropped, curr + 1 - long3_abs, 8, false));
+                } else if let Some(abs) = dict_long3 {
+                    let m3 = abs - dropped;
+                    if abs > dict_low
+                        && m3 + 8 <= buf.len()
+                        && read64(&buf, m3) == read64(&buf, ip + 1)
+                    {
+                        long3 = Some((m3, curr + 1 - abs, 8, true));
+                    }
+                }
+
+                let (mut at, off, mut m, from_dict, mut len) = match long3 {
+                    Some((m3, off, len, from_dict)) => (ip + 1, off, m3, from_dict, len),
+                    None => {
+                        // The short match itself; the shared count below measures it.
+                        (ip, curr - cand_abs, m0, cand_abs < prefix_lowest_abs, 4)
+                    }
+                };
+                let floor = if from_dict { dict_start } else { prefix_lowest };
+                while at > anchor && m > floor && buf[at - 1] == buf[m - 1] {
+                    at -= 1;
+                    m -= 1;
+                    len += 1;
+                }
+                len += count_forward_fast(&buf, 0, m + len, at + len, iend);
+                offset2 = offset1;
+                offset1 = off;
+                store!(at, off as u32 + 3, off, len);
+                ip = at + len;
+                anchor = ip;
+                if ip <= ilimit {
+                    Self::dfast_dict_insert(
+                        &mut table_long,
+                        &mut table_short,
+                        &buf,
+                        dropped,
+                        curr,
+                        ip,
+                        hbits_l,
+                        hbits_s,
+                        mls,
+                    );
+                    while ip <= ilimit {
+                        let current2 = dropped + ip;
+                        let Some(rep_abs) = current2.checked_sub(offset2) else {
+                            break;
+                        };
+                        if rep_abs < dict_low {
+                            break;
+                        }
+                        let rep_idx = rep_abs - dropped;
+                        let overlap = rep_abs >= source_start_abs
+                            || source_start_abs.saturating_sub(rep_abs) >= 4;
+                        if !overlap
+                            || ip + 4 > iend
+                            || rep_idx + 4 > buf.len()
+                            || read32(&buf, rep_idx) != read32(&buf, ip)
+                        {
+                            break;
+                        }
+                        let len = 4 + count_forward_fast(&buf, 0, rep_idx + 4, ip + 4, iend);
+                        core::mem::swap(&mut offset1, &mut offset2);
+                        let hs = fast_hash(&buf, ip, mls, hbits_s);
+                        let hl = fast_hash(&buf, ip, 8, hbits_l);
+                        table_short[hs] = (current2 + 1) as u32;
+                        table_long[hl] = (current2 + 1) as u32;
+                        store!(ip, 1, offset1, len);
+                        ip += len;
+                        anchor = ip;
+                    }
+                }
+                continue;
+            }
+
+            ip += ((ip - anchor) >> 8) + 1;
+        }
+
+        rep[0] = offset1 as u32;
+        rep[1] = offset2 as u32;
+        if anchor < iend {
+            handle_sequence(Sequence::Literals {
+                literals: &buf[anchor..iend],
+            });
+        }
+
+        *rep_in = rep;
+        *dfast = DFastWindow {
+            buf,
+            dropped,
+            table_long,
+            table_short,
+            dict_table_long,
+            dict_table_short,
+            dict_hbits_l,
+            dict_hbits_s,
+            hbits_l,
+            hbits_s,
+            mls,
+            window,
+            cur_len,
+            next_to_update,
+            dict_low,
+            dict_end,
+            segment_start: WINDOW_START_INDEX,
+            contiguous,
+            frame_start,
+            frame_opens,
+        };
+        iend - block_start
+    }
+
+    /// The two insertions `dfast` performs after a stored match: `curr+2` in both tables and
+    /// `ip-2`/`ip-1` in the long/short table.
+    #[allow(clippy::too_many_arguments)]
+    fn dfast_dict_insert(
+        table_long: &mut [u32],
+        table_short: &mut [u32],
+        buf: &[u8],
+        dropped: usize,
+        curr: usize,
+        ip: usize,
+        hbits_l: u32,
+        hbits_s: u32,
+        mls: usize,
+    ) {
+        let insert = curr + 2;
+        if insert + FAST_HASH_READ <= dropped + buf.len() {
+            let local = insert - dropped;
+            table_long[fast_hash(buf, local, 8, hbits_l)] = (insert + 1) as u32;
+            table_short[fast_hash(buf, local, mls, hbits_s)] = (insert + 1) as u32;
+        }
+        if ip >= 2 + dropped && ip + FAST_HASH_READ <= dropped + buf.len() {
+            let local = ip - 2 - dropped;
+            table_long[fast_hash(buf, local, 8, hbits_l)] = (ip - 1) as u32;
+            let local = ip - 1 - dropped;
+            table_short[fast_hash(buf, local, mls, hbits_s)] = ip as u32;
+        }
+    }
+
+    /// The pass itself over a window the caller owns; returns the block-relative cursor it stopped
+    /// at, which is what the caller's `suffix_idx` must become.
+    fn dfast_range_in(
+        dfast: &mut DFastWindow,
+        rep_in: &mut [u32; 3],
+        start: usize,
+        iend: usize,
+        handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>),
+    ) -> usize {
+        if !dfast.dict_table_long.is_empty() {
+            return Self::dfast_dict_range_in(dfast, rep_in, start, iend, handle_sequence);
+        }
+        let DFastWindow {
+            buf,
+            dropped,
+            mut table_long,
+            mut table_short,
+            dict_table_long,
+            dict_table_short,
+            dict_hbits_l,
+            dict_hbits_s,
             hbits_l,
             hbits_s,
             mls,
@@ -8298,6 +9265,10 @@ impl MatchGenerator {
             dropped,
             table_long,
             table_short,
+            dict_table_long,
+            dict_table_short,
+            dict_hbits_l,
+            dict_hbits_s,
             hbits_l,
             hbits_s,
             mls,

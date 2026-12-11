@@ -256,7 +256,11 @@ fn sort_symbols(nodes: &mut [Node], counts: &[usize]) {
 
     // Place each symbol; `r = getIndex(c) + 1` makes `base[r]` the number of symbols in strictly
     // fuller buckets, so the array fills from the largest count downward.
-    let mut sorted = alloc::vec![SortElt { count: 0, byte: 0 }; counts.len()];
+    //
+    // On the stack: the alphabet is at most 256 symbols and this sort is a per-block fixed cost.
+    // A heap allocation here was one of the four per-block allocations left in the literal path.
+    let mut sorted_buf = [SortElt { count: 0, byte: 0 }; 256];
+    let sorted = &mut sorted_buf[..counts.len()];
     for (symbol, &c) in counts.iter().enumerate() {
         let r = get_index(c as u32) + 1;
         let pos = rank_position[r].1;
@@ -329,7 +333,7 @@ fn sort_symbols(nodes: &mut [Node], counts: &[usize]) {
         let bucket_start = *bucket_start;
         if bucket_size > 1 {
             simple_quick_sort(
-                &mut sorted,
+                sorted,
                 bucket_start as isize,
                 (bucket_start + bucket_size - 1) as isize,
             );
@@ -649,10 +653,8 @@ impl HuffmanTable {
         for (symbol, &nb) in nb_bits[..symbol_count].iter().enumerate() {
             weights[symbol] = if nb == 0 { 0 } else { max_nb_bits - nb + 1 };
         }
-        (
-            Self::build_from_weights(&weights[..symbol_count]),
-            max_nb_bits as u32,
-        )
+        let table = Self::build_from_weights(&weights[..symbol_count]);
+        (table, max_nb_bits as u32)
     }
 
     pub fn build_from_weights(weights: &[usize]) -> Self {

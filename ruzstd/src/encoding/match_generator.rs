@@ -1751,6 +1751,16 @@ struct DFastWindow {
     segment_start: usize,
     /// The input is one contiguous run (ZSTDMT job / one-shot), not the CLI's sliding buffer.
     contiguous: bool,
+    /// Absolute position of the current frame's first data byte.
+    ///
+    /// The reference starts every frame with an empty window, so its lowest addressable index is
+    /// the frame's first byte. A reused compressor keeps one buffer and one pair of tables across
+    /// frames, with absolute positions that only grow; this is the bound that keeps a candidate
+    /// or a repeat from reaching back into the previous frame, and it is also why the tables can
+    /// be left as they are instead of being zeroed per frame.
+    frame_start: usize,
+    /// Whether the next appended block opens a frame, in which case it sets [`Self::frame_start`].
+    frame_opens: bool,
 }
 
 impl DFastWindow {
@@ -1780,7 +1790,29 @@ impl DFastWindow {
             dict_end: 0,
             segment_start: WINDOW_START_INDEX,
             contiguous: false,
+            frame_start: 0,
+            frame_opens: true,
         }
+    }
+
+    /// Start a new frame in the same buffer and tables.
+    ///
+    /// Nothing is cleared: positions are absolute and only grow, so every entry written by an
+    /// earlier frame lies below the new frame's [`Self::frame_start`] and is rejected by the
+    /// search's low bound. Only the per-frame fields are reset here. When the absolute positions
+    /// would no longer fit the tables' `u32`, the window is rebuilt instead - a frame boundary is
+    /// the one place where throwing the history away costs nothing.
+    fn begin_frame(&mut self) {
+        if self.dropped + self.buf.len() + SLICE_SIZE >= u32::MAX as usize {
+            *self = Self::with_hash_logs(self.window, self.mls, self.hbits_l, self.hbits_s);
+            return;
+        }
+        self.cur_len = 0;
+        self.next_to_update = self.dropped + self.buf.len();
+        self.dict_low = 0;
+        self.dict_end = 0;
+        self.segment_start = WINDOW_START_INDEX;
+        self.frame_opens = true;
     }
 
     /// The block being compressed: what a raw block has to reproduce verbatim.
@@ -3024,6 +3056,39 @@ impl MatchGeneratorDriver {
     /// `reset` is a thin wrapper over this, so the level path and the explicit path cannot drift
     /// apart. This is the entry point a parameter search uses: it has no level to name.
     pub(crate) fn reset_with(&mut self, parameters: &CompressionParameters) {
+        self.reset_impl(parameters, None);
+    }
+
+    /// Reset for a new frame, keeping the dfast window across frames when nothing about it
+    /// changes.
+    ///
+    /// The tables are zeroed once, not once per frame. Positions are absolute and only grow, and
+    /// the search's low bound is the frame's first byte, so every entry an earlier frame wrote is
+    /// below that bound and is rejected - the clearing was only ever making the bound implicit.
+    /// A frame with a dictionary, or with long-distance matching, rebuilds the window: those paths
+    /// index history that a frame boundary must not keep as an ordinary candidate source.
+    pub(crate) fn reset_for_frame(
+        &mut self,
+        parameters: &CompressionParameters,
+        keep_flat_window: bool,
+    ) {
+        let keep = keep_flat_window
+            && parameters.strategy == super::parameters::Strategy::DFast
+            && self.match_generator.ldm.is_none()
+            && self.match_generator.dfast_parameters.as_ref() == Some(parameters)
+            && self.match_generator.dfast.is_some();
+        let kept = if keep {
+            self.match_generator.dfast.take().map(|mut window| {
+                window.begin_frame();
+                window
+            })
+        } else {
+            None
+        };
+        self.reset_impl(parameters, kept);
+    }
+
+    fn reset_impl(&mut self, parameters: &CompressionParameters, kept_dfast: Option<DFastWindow>) {
         // Fail before touching any state: a strategy this crate cannot run is a configuration
         // error, and the whole point of naming `btopt`, `btultra` and `btultra2` in `Strategy` is
         // that a level built from them says so instead of quietly running a weaker search under
@@ -3078,18 +3143,23 @@ impl MatchGeneratorDriver {
         // dfast's short table is keyed on the same `min_match` bytes the reference calls `mls`,
         // and the two table sizes are the row's `hashLog` (long) and `chainLog` (short).
         self.match_generator.dfast = if parameters.strategy.uses_dfast_window() {
-            Some(match (parameters.hash_log, parameters.chain_log) {
-                (None, None) => DFastWindow::new(window, min_match),
-                (hash_log, chain_log) => DFastWindow::with_hash_logs(
-                    window,
-                    min_match,
-                    hash_log.unwrap_or(DFAST_HASH_LOG),
-                    chain_log.unwrap_or(DFAST_CHAIN_LOG),
-                ),
+            Some(match kept_dfast {
+                Some(window) => window,
+                None => match (parameters.hash_log, parameters.chain_log) {
+                    (None, None) => DFastWindow::new(window, min_match),
+                    (hash_log, chain_log) => DFastWindow::with_hash_logs(
+                        window,
+                        min_match,
+                        hash_log.unwrap_or(DFAST_HASH_LOG),
+                        chain_log.unwrap_or(DFAST_CHAIN_LOG),
+                    ),
+                },
             })
         } else {
             None
         };
+        self.match_generator.dfast_parameters =
+            self.match_generator.dfast.as_ref().map(|_| *parameters);
         self.match_generator.search_log = parameters.search_log.unwrap_or(0);
         self.match_generator.window_log = parameters.window_log;
         // `ZSTD_loadDictionaryContent`'s `maxDictSize`. Named levels leave the tables' widths
@@ -3236,6 +3306,15 @@ impl Matcher for MatchGeneratorDriver {
         _level: CompressionLevel,
     ) {
         self.reset_with(parameters);
+    }
+
+    fn reset_for_frame(
+        &mut self,
+        parameters: &CompressionParameters,
+        _level: CompressionLevel,
+        keep_flat_window: bool,
+    ) {
+        MatchGeneratorDriver::reset_for_frame(self, parameters, keep_flat_window);
     }
 
     fn window_size(&self) -> u64 {
@@ -4210,6 +4289,12 @@ pub(crate) struct MatchGenerator {
     /// different key lengths and a different probe order, and folding the two loops together would
     /// make the fast level pay for branches it never takes.
     dfast: Option<DFastWindow>,
+    /// The parameters `dfast` was built for.
+    ///
+    /// A frame's window and both tables are rebuilt from these; when a reused compressor comes
+    /// back with the same row there is nothing to rebuild, and the window is kept instead. See
+    /// [`MatchGeneratorDriver::reset_impl`].
+    dfast_parameters: Option<CompressionParameters>,
     /// The reference's binary tree, present only when the level searches through one
     /// (`btlazy2`).
     ///
@@ -4379,6 +4464,7 @@ impl MatchGenerator {
             rep: crate::encoding::offset_history::INITIAL_REP_OFFSETS,
             fast: None,
             dfast: None,
+            dfast_parameters: None,
             bt: None,
             hc: None,
             // Conservative default for the paths that never call the setup below: filling the
@@ -4427,6 +4513,7 @@ impl MatchGenerator {
         self.rep = crate::encoding::offset_history::INITIAL_REP_OFFSETS;
         self.fast = None;
         self.dfast = None;
+        self.dfast_parameters = None;
         self.bt = None;
         self.hc = None;
         self.greedy = false;
@@ -7315,6 +7402,8 @@ impl MatchGenerator {
             dict_end,
             segment_start,
             contiguous,
+            frame_start,
+            frame_opens,
         } = core::mem::take(dfast);
         let block_end = buf.len();
         let block_start = block_end - cur_len;
@@ -7343,7 +7432,12 @@ impl MatchGenerator {
         let dict_start = if dict_end != 0 {
             dict_low.max(WINDOW_START_INDEX)
         } else {
-            end_abs.saturating_sub(window).max(WINDOW_START_INDEX)
+            // The frame's first byte is the lowest index a candidate may name; a reused
+            // compressor's buffer still holds the frames before it.
+            end_abs
+                .saturating_sub(window)
+                .max(frame_start)
+                .max(WINDOW_START_INDEX)
         };
         let dict_limit = segment_start.max(WINDOW_START_INDEX);
         let ext_dict = (dict_start < dict_limit).then_some((dict_start, dict_limit));
@@ -7618,10 +7712,14 @@ impl MatchGenerator {
             // A loaded dictionary overrides that bound: `ZSTD_getLowestPrefixIndex` returns
             // `window.dictLimit` while one is valid, so the whole dictionary is reachable even
             // though it sits further back than `maxDistance` from the end of the block.
+            // `ZSTD_getLowestPrefixIndex` measured from this block's end, with the frame's first
+            // byte as the floor: a frame is a fresh window in the reference, and reusing one
+            // buffer across frames must not let a candidate reach into the frame before it.
+            let frame_low = frame_start.saturating_sub(dropped);
             let window_low = if dict_end != 0 {
                 dict_low.saturating_sub(dropped)
             } else {
-                iend.saturating_sub(window)
+                iend.saturating_sub(window).max(frame_low)
             };
 
             // `U32 const maxRep = current - windowLow` at the block's *first* position: a repeat
@@ -7631,7 +7729,8 @@ impl MatchGenerator {
             let mut saved1 = 0usize;
             let mut saved2 = 0usize;
             {
-                let max_rep = core::cmp::min(dropped + ip, window);
+                // `current - windowLow` in the reference's frame-relative coordinates.
+                let max_rep = core::cmp::min((dropped + ip).saturating_sub(frame_start), window);
                 if rep[1] as usize > max_rep {
                     saved2 = rep[1] as usize;
                     rep[1] = 0;
@@ -7927,6 +8026,8 @@ impl MatchGenerator {
             dict_end,
             segment_start,
             contiguous,
+            frame_start,
+            frame_opens,
         };
         iend - block_start
     }
@@ -8102,6 +8203,12 @@ impl MatchGenerator {
         if let Some(dfast) = self.dfast.as_mut() {
             dfast.append(data, window);
             dfast.cur_len = data.len();
+            if dfast.frame_opens {
+                // `append` has put the block at the end of the buffer; its first byte is the
+                // frame's first byte, the lowest index any candidate or repeat may name.
+                dfast.frame_start = dfast.dropped + dfast.buf.len() - data.len();
+                dfast.frame_opens = false;
+            }
             // `ZSTD_window_update` on a non-contiguous chunk: `window.dictLimit` becomes the new
             // segment's first byte. This is the value the extDict block compressor compares its
             // candidates against, so it has to follow the same `window + blockSize` period the

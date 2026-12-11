@@ -268,6 +268,13 @@ pub(crate) struct CompressState<M: Matcher> {
     /// caller that chose parameters by source size keeps them across a reuse of the compressor.
     pub(crate) parameters: crate::encoding::parameters::CompressionParameters,
     pub(crate) last_huff_table: Option<crate::huff0::huff0_encoder::HuffmanTable>,
+    /// The Huffman table and the three sequence tables of the previous frame, with the
+    /// histograms that produced them. A reused compressor that compresses the same statistics
+    /// again skips the rebuild; the tables are still written into this frame's block, because a
+    /// frame may not refer to another frame's tables. See [`HuffmanFrameCache`] and
+    /// [`FseFrameCache`].
+    pub(crate) huff_cache: Option<crate::encoding::blocks::compressed::HuffmanFrameCache>,
+    pub(crate) fse_cache: [Option<crate::encoding::blocks::compressed::FseFrameCache>; 3],
     pub(crate) fse_tables: FseTables,
     /// Repeat-offset history. Lives for the whole frame and is reset at its start:
     /// the decoder resets it at the frame boundary too.
@@ -432,6 +439,8 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
                 ),
                 parameters,
                 last_huff_table: None,
+                huff_cache: None,
+                fse_cache: [None, None, None],
                 fse_tables: FseTables::new(),
                 rep_offsets: super::offset_history::INITIAL_REP_OFFSETS,
                 rep_start: super::offset_history::INITIAL_REP_OFFSETS,
@@ -938,6 +947,8 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                     compression_level,
                 ),
                 last_huff_table: None,
+                huff_cache: None,
+                fse_cache: [None, None, None],
                 fse_tables: FseTables::new(),
                 rep_offsets: super::offset_history::INITIAL_REP_OFFSETS,
                 rep_start: super::offset_history::INITIAL_REP_OFFSETS,
@@ -1271,9 +1282,14 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // Clearing buffers to allow re-using of the compressor
         // Not `reset(level)`: the parameters may have been chosen for a specific source size, and
         // going back to the level's row here would silently discard that choice.
-        self.state
-            .matcher
-            .reset_with_parameters(&self.state.parameters, self.compression_level);
+        // A frame that will seed a dictionary or a prefix cannot keep the flat window: those
+        // bytes have to be indexed afresh for the frame that uses them. Everything else can.
+        let keep_flat_window = self.state.history.is_none();
+        self.state.matcher.reset_for_frame(
+            &self.state.parameters,
+            self.compression_level,
+            keep_flat_window,
+        );
         self.state.matcher.set_streaming_slides(!self.mt_layout);
         // `ZSTD_loadDictionaryContent`: the dictionary goes into the match state before the first
         // block, as history. Only its tail matters when it is longer than the window - an offset
@@ -1376,9 +1392,11 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             crate::encoding::presplit::PreSplit::FromBorders => Some(0),
             crate::encoding::presplit::PreSplit::Never => None,
         };
-        frame.splitter = frame
-            .split_level
-            .map(|_| crate::encoding::presplit::PreSplitter::new());
+        // The splitter is built on first use, not per frame: it carries two 4 KiB
+        // fingerprint tables that are cleared by every `split_block`, so one instance can
+        // serve every frame of a reused compressor. A frame smaller than a full block never
+        // reaches it, and that is most small inputs - a 172-byte descriptor paid 8 KiB of
+        // zeroing per frame for a cut it could not have.
         if write_header {
             let window_size = self.state.matcher.window_size();
             let single_segment =
@@ -1550,6 +1568,16 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // outright when the block cap is below it: `if (srcSize < 128 KB || blockSizeMax < 128 KB)
         // return MIN(srcSize, blockSizeMax);`. A narrowed block therefore arrives here shorter than
         // `block_size`, never equal to it, but the guard says so rather than relying on that.
+        if frame.split_level.is_some()
+            && frame.splitter.is_none()
+            && read_bytes == block_size
+            && block_size == SLICE_SIZE
+            && frame.savings >= 3
+        {
+            // `ZSTD_optimalBlockSize` is only reachable with a full block and something already
+            // saved, so the two 4 KiB tables are built exactly when a cut is possible.
+            frame.splitter = Some(crate::encoding::presplit::PreSplitter::new());
+        }
         if let (Some(level), Some(splitter)) = (frame.split_level, frame.splitter.as_mut()) {
             if read_bytes == block_size && block_size == SLICE_SIZE && frame.savings >= 3 {
                 let at = splitter.split_block(&uncompressed_data, level);

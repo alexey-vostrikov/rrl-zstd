@@ -443,6 +443,20 @@ pub trait Matcher {
     ) {
         self.reset(level);
     }
+
+    /// Reset for a new frame, keeping whatever per-frame state the matcher can carry over.
+    ///
+    /// The default is an ordinary reset: a matcher that does not distinguish the two has nothing
+    /// to keep. `MatchGeneratorDriver` keeps its flat, table-indexed window for dfast, where the
+    /// tables' only "empty" marker is a position below the frame's first byte.
+    fn reset_for_frame(
+        &mut self,
+        parameters: &CompressionParameters,
+        level: CompressionLevel,
+        _keep_flat_window: bool,
+    ) {
+        self.reset_with_parameters(parameters, level);
+    }
     /// The size of the window the decoder will need to execute all sequences produced by this matcher
     ///
     /// May change after a call to reset with a different compression level

@@ -209,15 +209,17 @@ fn write_payload<M: Matcher>(
     // still rolls back to raw literals when the table does not pay for itself. Skipping the
     // attempt below that bound is not the same as skipping the rollback: it saves the histogram,
     // the sort and the table description, which the size test then throws away.
-    if let Some(table) = compress_literals(
+    let lit_result = compress_literals(
         literals,
         codes.len(),
         state.last_huff_table.as_ref(),
+        &mut state.huff_cache,
         state.parameters.strategy,
         state.parameters.target_length.unwrap_or(0),
         state.compressed_literals,
         &mut writer,
-    ) {
+    );
+    if let Some(table) = lit_result {
         state.last_huff_table.replace(table);
     }
 
@@ -278,6 +280,7 @@ fn write_payload<M: Matcher>(
             9,
             compare_costs,
             dynamic_mult,
+            &mut state.fse_cache[0],
         );
         let ml_mode = choose_table(
             state.fse_tables.ml_previous.as_ref(),
@@ -293,6 +296,7 @@ fn write_payload<M: Matcher>(
             9,
             compare_costs,
             dynamic_mult,
+            &mut state.fse_cache[1],
         );
         // The default offset table stops at code 28; a block with a larger code
         // cannot be expressed by it at all.
@@ -314,6 +318,7 @@ fn write_payload<M: Matcher>(
             8,
             compare_costs,
             dynamic_mult,
+            &mut state.fse_cache[2],
         );
 
         writer.write_bits(encode_fse_table_modes(&ll_mode, &ml_mode, &of_mode), 8);
@@ -712,6 +717,27 @@ fn seq_codes_into(sequences: &[crate::blocks::sequence_section::Sequence], out: 
     }
 }
 
+/// A Huffman table built for an earlier frame, with the histogram that produced it.
+///
+/// A table is a pure function of the counts; the exact-histogram key therefore makes reuse a
+/// re-derivation skipped, never a different answer. Only a compressor that is reused sees a hit -
+/// the table is still described in this frame's first block, because a frame cannot refer to the
+/// previous one's table.
+pub(crate) struct HuffmanFrameCache {
+    counts: [u32; 256],
+    max_symbol: usize,
+    table: huff0_encoder::HuffmanTable,
+}
+
+/// The same idea for one of the three sequence tables: the counts, the stream's last symbol
+/// (which the normalisation removes one occurrence of) and the table log decide the table.
+pub(crate) struct FseFrameCache {
+    counts: [u32; 256],
+    last: u8,
+    max_log: u8,
+    table: FSETable,
+}
+
 #[derive(Clone)]
 #[allow(clippy::large_enum_variant)]
 enum FseTableMode<'a> {
@@ -939,6 +965,7 @@ fn ncount_bits(table: &FSETable) -> usize {
     writer.index()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn choose_table<'a>(
     previous: Option<&'a FSETable>,
     default: Option<&'a FSETable>,
@@ -947,6 +974,7 @@ fn choose_table<'a>(
     max_log: u8,
     compare_costs: bool,
     dynamic_mult: usize,
+    cache: &mut Option<FseFrameCache>,
 ) -> FseTableMode<'a> {
     let nb_seq = stream.codes.len();
     let most_frequent = stream.most_frequent;
@@ -1017,7 +1045,9 @@ fn choose_table<'a>(
             let mut probs = [0i32; 256];
             let (len, acc_log) =
                 normalize_histogram(stream.counts, max_log, false, Some(stream.last), &mut probs);
-            return FseTableMode::Encoded(build_table_from_probabilities(&probs[..len], acc_log));
+            return FseTableMode::Encoded(cached_or_built(stream, max_log, cache, || {
+                build_table_from_probabilities(&probs[..len], acc_log)
+            }));
         }
 
         // `dynamicFse_nbSeq_min` = `((1 << defaultLog) * (10 - strategy)) >> 3`. The
@@ -1030,12 +1060,35 @@ fn choose_table<'a>(
         }
     }
 
-    FseTableMode::Encoded(build_table_from_histogram(
-        stream.counts,
+    FseTableMode::Encoded(cached_or_built(stream, max_log, cache, || {
+        build_table_from_histogram(stream.counts, max_log, false, Some(stream.last))
+    }))
+}
+
+/// The table a stream's histogram produces, reusing the previous frame's build when nothing that
+/// decides it has changed.
+///
+/// `build` is a pure function of the three fields of the key, so a hit writes the same bytes a
+/// miss would - including the description, which the caller still emits for this frame.
+fn cached_or_built(
+    stream: &Stream<'_>,
+    max_log: u8,
+    cache: &mut Option<FseFrameCache>,
+    build: impl FnOnce() -> FSETable,
+) -> FSETable {
+    if let Some(cached) = cache.as_ref().filter(|cached| {
+        cached.max_log == max_log && cached.last == stream.last && cached.counts == *stream.counts
+    }) {
+        return cached.table.clone();
+    }
+    let table = build();
+    *cache = Some(FseFrameCache {
+        counts: *stream.counts,
+        last: stream.last,
         max_log,
-        false,
-        Some(stream.last),
-    ))
+        table: table.clone(),
+    });
+    table
 }
 
 fn encode_table(mode: &FseTableMode<'_>, writer: &mut BitWriter<&mut Vec<u8>>) {
@@ -1308,10 +1361,12 @@ fn largest_count(data: &[u8]) -> usize {
     counts.iter().copied().max().unwrap_or(0) as usize
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compress_literals(
     literals: &[u8],
     num_sequences: usize,
     last_table: Option<&huff0_encoder::HuffmanTable>,
+    frame_cache: &mut Option<HuffmanFrameCache>,
     strategy: crate::encoding::parameters::Strategy,
     target_length: u32,
     compressed: bool,
@@ -1439,6 +1494,10 @@ fn compress_literals(
         counts[byte as usize] += 1;
     }
     let largest = counts.iter().copied().max().unwrap_or(0) as usize;
+    // The highest byte that occurs at all, which is how much of the alphabet the table needs.
+    // Taken with a second scan rather than a branch inside the counting loop: that branch is
+    // almost never taken and costs more than the 256-entry scan it saves.
+    let max_symbol = counts.iter().rposition(|&count| count != 0).unwrap_or(0);
 
     // `HUF_compress_internal` (`huf_compress.c:1387`), immediately after the histogram and before
     // any table work: "heuristic : probably not compressible enough". Uniform-looking data cannot
@@ -1461,8 +1520,22 @@ fn compress_literals(
     let optimal_depth = strategy.reference_index() >= 8;
     let new_encoder_table = if optimal_depth {
         huff0_encoder::HuffmanTable::build_from_data_optimal(literals)
+    } else if let Some(cached) = frame_cache.as_ref().filter(|cached| {
+        cached.max_symbol == max_symbol && cached.counts[..=max_symbol] == counts[..=max_symbol]
+    }) {
+        // Same histogram as the previous frame: the table is the same table.
+        cached.table.clone()
     } else {
-        huff0_encoder::HuffmanTable::build_from_data(literals)
+        // The histogram above is the one the table is built from; `build_from_data` would walk
+        // the literal run a second time to count the same bytes again.
+        let wide: [usize; 256] = core::array::from_fn(|symbol| counts[symbol] as usize);
+        let table = huff0_encoder::HuffmanTable::build_from_counts(&wide[..=max_symbol]);
+        *frame_cache = Some(HuffmanFrameCache {
+            counts,
+            max_symbol,
+            table: table.clone(),
+        });
+        table
     };
     let (encoder_table, new_table) = match reusable {
         Some(previous) if prefer_repeat => (previous, false),
@@ -1722,6 +1795,7 @@ fn estimate_sequences(
         9,
         compare_costs,
         dynamic_mult,
+        &mut None,
     );
     let ml_mode = choose_table(
         fse_tables.ml_previous.as_ref(),
@@ -1737,6 +1811,7 @@ fn estimate_sequences(
         9,
         compare_costs,
         dynamic_mult,
+        &mut None,
     );
     let of_mode = choose_table(
         fse_tables.of_previous.as_ref(),
@@ -1752,6 +1827,7 @@ fn estimate_sequences(
         8,
         compare_costs,
         dynamic_mult,
+        &mut None,
     );
 
     let mut total = header;
@@ -2157,6 +2233,7 @@ mod table_choice {
             max_log,
             compare_costs,
             dynamic_mult,
+            &mut None,
         )
     }
 
@@ -2335,6 +2412,8 @@ mod section_direct {
             matcher: MatchGeneratorDriver::new(SLICE_SIZE, parameters.window_blocks),
             parameters,
             last_huff_table: None,
+            huff_cache: None,
+            fse_cache: [None, None, None],
             fse_tables: FseTables::new(),
             rep_offsets: crate::encoding::offset_history::INITIAL_REP_OFFSETS,
             rep_start: crate::encoding::offset_history::INITIAL_REP_OFFSETS,

@@ -227,6 +227,13 @@ pub struct CompressStream {
     /// the field is a lie for a larger one, so the CLI's own MT path remains the only writer of
     /// multi-job frames.
     mt_layout: bool,
+    /// Source bytes accepted into the current frame.
+    ///
+    /// The reference counts `consumedSrcSize` and compares it with the pledge on every call: more
+    /// than the pledge is refused at once, and an `End` that arrives at any other total is the
+    /// `Src size is incorrect` error. A one-shot `End` is the exception - it replaces the pledge
+    /// with its own input size before this accounting starts.
+    consumed: u64,
 }
 
 impl CompressStream {
@@ -240,6 +247,24 @@ impl CompressStream {
         Self {
             inner,
             mt_layout: false,
+            consumed: 0,
+        }
+    }
+
+    /// An encoder for `level` that pledges the source size, `ZSTD_CCtx_setPledgedSrcSize`.
+    ///
+    /// The header then states the size and uses a single segment when the window covers it. The
+    /// promise is exact for a stream that starts with `Continue` or `Flush`: an `End` at a
+    /// different total is refused with `Src size is incorrect`. A first call that is already
+    /// `End` overrides the pledge with its own input size, exactly as `ZSTD_compressStream2` does,
+    /// so a one-shot use still succeeds when the real size differs.
+    pub fn with_pledged_size(level: CompressionLevel, src_size: u64) -> Self {
+        let mut inner = FrameCompressor::with_source_size(level, src_size);
+        inner.stream_start();
+        Self {
+            inner,
+            mt_layout: false,
+            consumed: 0,
         }
     }
 
@@ -260,6 +285,7 @@ impl CompressStream {
         Self {
             inner,
             mt_layout: false,
+            consumed: 0,
         }
     }
 
@@ -339,28 +365,56 @@ impl CompressStream {
                 remaining: self.inner.stream_output_pending(),
             });
         }
-        if self.inner.stream_finished() {
-            // `ZSTD_compressStream2` resets its session when `End` completes; the next call begins
-            // a new frame. `End` as that first call also pledges its input size, which is zero for
-            // the empty call and makes a single-segment content-size-zero header. A `Continue` or
-            // `Flush` leaves the size unknown, exactly as it does on a fresh encoder.
+        if self.inner.stream_finished() || self.inner.stream_not_started() {
+            // The first call of a frame decides the pledge, exactly as
+            // `ZSTD_CCtx_init_compressStream2` does:
+            //
+            // * `End` replaces whatever size was pledged with this call's input size. That is why
+            //   a one-shot `End` with a wrong pledge still succeeds, and why an empty `End` writes
+            //   a single-segment content-size-zero header. It applies after a completed frame too,
+            //   because `End` resets the session (`ZSTD_CCtx_reset(session_only)`).
+            // * `Continue`/`Flush` on a fresh encoder keep an explicit pledge; on a reset session
+            //   there is none left, so the size is unknown.
+            //
+            // The header goes into the encoder's own buffer and leaves with the first block; a
+            // short `Continue` or an empty `Flush` writes nothing at all.
             let src_size = match end {
                 EndDirective::End => Some(input.len() as u64),
-                EndDirective::Continue | EndDirective::Flush => None,
+                EndDirective::Continue | EndDirective::Flush => {
+                    if self.inner.stream_finished() {
+                        None
+                    } else {
+                        self.inner.pledged_size()
+                    }
+                }
             };
             self.inner.stream_restart(src_size)?;
-        } else if self.inner.stream_not_started() {
-            // Writes the header into the encoder's own buffer. It leaves with the first block;
-            // a short Continue or an empty Flush writes nothing at all, as the reference does.
-            self.inner.begin_frame()?;
-            // `begin_frame` starts a run with `job_is_last` clear, which is right for the first
+            // `stream_restart` starts a run with `job_is_last` clear, which is right for the first
             // of several ZSTDMT jobs and wrong for the one job this stream writes.
             if self.mt_layout {
                 self.inner.stream_mark_job_last();
             }
+            self.consumed = 0;
+        }
+        // The reference's pledge check, before the input is accepted: more than the pledge is
+        // refused immediately, and `End` must arrive at exactly the pledged total. A first `End`
+        // has just replaced the pledge with its own size, so it always passes this check.
+        if let Some(pledge) = self.inner.pledged_size() {
+            let total = self
+                .consumed
+                .checked_add(input.len() as u64)
+                .ok_or(EncodingError::SourceSize("Src size is incorrect"))?;
+            let wrong = match end {
+                EndDirective::End => total != pledge,
+                EndDirective::Continue | EndDirective::Flush => total > pledge,
+            };
+            if wrong {
+                return Err(EncodingError::SourceSize("Src size is incorrect"));
+            }
         }
         self.inner.stream_push(input);
         let read = input.len();
+        self.consumed += read as u64;
 
         // Drain block output a previous call could not hand over before making another block. The
         // reference does the same: while its output buffer is not empty, a new call flushes it and
@@ -1550,5 +1604,345 @@ mod tests {
             }
             assert!(calls < 1024, "пустой end не завершился за 1024 вызова");
         }
+    }
+
+    fn pledge_oracle() -> PathBuf {
+        reference_oracle("pledge", "RRL_PLEDGE", "scripts/reference/pledge.c")
+    }
+
+    /// Run `pledge.c` for one `(pledged, actual)` pair and return the frame it wrote and its
+    /// one-line report. The report carries fhd, frame size and the exact error name.
+    fn oracle_pledge(
+        oracle: &Path,
+        level: i32,
+        mode: &str,
+        pledged: Option<u64>,
+        data: &[u8],
+    ) -> (Vec<u8>, String) {
+        let serial = PROFILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(alloc::format!(
+            "ruzstd-pledge-{}-{}",
+            std::process::id(),
+            serial
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("рабочий каталог оракула pledge");
+        let input = dir.join("input.bin");
+        let output = dir.join("frame.zst");
+        std::fs::write(&input, data).expect("запись входа оракула pledge");
+        let pledged_text = match pledged {
+            Some(size) => alloc::format!("{size}"),
+            None => String::from("unknown"),
+        };
+        let result = Command::new(oracle)
+            .arg(alloc::format!("{level}"))
+            .arg(mode)
+            .arg(&pledged_text)
+            .arg(&input)
+            .arg(&output)
+            .output()
+            .expect("запуск pledge");
+        assert!(
+            result.status.success(),
+            "pledge {:?} завершился с {:?}: {}",
+            (mode, pledged, data.len()),
+            result.status.code(),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let text = String::from_utf8(result.stdout).expect("вывод pledge");
+        let line = String::from(text.lines().next().unwrap_or("").trim());
+        let frame = std::fs::read(&output).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        (frame, line)
+    }
+
+    fn pledged_payload(len: usize) -> Vec<u8> {
+        // Text-like enough that the frame has a real block, identical on both sides.
+        let mut data = Vec::with_capacity(len);
+        let seed = b"pledged source size, a repeating line for a real match.\n";
+        while data.len() < len {
+            data.extend_from_slice(seed);
+        }
+        data.truncate(len);
+        data
+    }
+
+    fn our_oneshot_pledged(
+        level: CompressionLevel,
+        pledged: u64,
+        data: &[u8],
+        mt: bool,
+    ) -> Result<Vec<u8>, EncodingError> {
+        let mut output = Vec::new();
+        let mut compressor = FrameCompressor::with_source_size(level, pledged);
+        compressor.set_mt_layout(mt);
+        compressor.set_source(data);
+        compressor.set_drain(&mut output);
+        compressor.try_compress()?;
+        Ok(output)
+    }
+
+    /// Drive one frame through the streaming API. `mode` is `end` (the whole input in one `End`)
+    /// or `continue-end` (all input in `Continue`, then an empty `End`).
+    fn feed_pledged_frame(
+        encoder: &mut CompressStream,
+        data: &[u8],
+        mode: &str,
+    ) -> Result<Vec<u8>, EncodingError> {
+        let mut output = alloc::vec![0u8; data.len() * 6 + (1 << 20)];
+        let mut frame = Vec::new();
+        let mut feed = |encoder: &mut CompressStream, input: &[u8], end| {
+            let mut progress = encoder.compress_chunk(input, &mut output, end)?;
+            frame.extend_from_slice(&output[..progress.written]);
+            if matches!(end, EndDirective::End) {
+                while progress.remaining != 0 {
+                    progress = encoder.compress_chunk(&[], &mut output, end)?;
+                    frame.extend_from_slice(&output[..progress.written]);
+                }
+            } else {
+                while progress.written == output.len() {
+                    progress = encoder.compress_chunk(&[], &mut output, end)?;
+                    frame.extend_from_slice(&output[..progress.written]);
+                }
+            }
+            Ok::<(), EncodingError>(())
+        };
+        if mode == "end" {
+            feed(encoder, data, EndDirective::End)?;
+        } else {
+            feed(encoder, data, EndDirective::Continue)?;
+            feed(encoder, &[], EndDirective::End)?;
+        }
+        Ok(frame)
+    }
+
+    fn our_stream_pledged(
+        level: CompressionLevel,
+        pledged: Option<u64>,
+        data: &[u8],
+        mt: bool,
+        mode: &str,
+    ) -> Result<Vec<u8>, EncodingError> {
+        let mut encoder = match pledged {
+            Some(size) => CompressStream::with_pledged_size(level, size),
+            None => CompressStream::new(level),
+        };
+        encoder.set_mt_layout(mt);
+        feed_pledged_frame(&mut encoder, data, mode)
+    }
+
+    fn decode_fully(frame: &[u8]) -> Vec<u8> {
+        let mut decoder =
+            crate::decoding::StreamingDecoder::new(frame).expect("кадр обязан читаться");
+        let mut decoded = Vec::new();
+        decoder
+            .read_to_end(&mut decoded)
+            .expect("кадр обязан декодироваться");
+        decoded
+    }
+
+    /// The defect this task is about: a pledge shorter than the source used to truncate it and
+    /// still return `Ok`. The frame must decode to every byte, and it must be the reference's.
+    #[test]
+    fn a_pledge_never_silently_truncates_the_source() {
+        let oracle = pledge_oracle();
+        let level = CompressionLevel::numeric(3);
+        for (pledged, actual) in [(90u64, 100usize), (0, 10), (100, 90), (0, 0)] {
+            let data = pledged_payload(actual);
+            for mt in [false, true] {
+                let ours = our_oneshot_pledged(level, pledged, &data, mt).unwrap_or_else(|error| {
+                    panic!("pledged={} actual={}: {}", pledged, actual, error)
+                });
+                assert_eq!(
+                    data,
+                    decode_fully(&ours),
+                    "pledged={} actual={} mt={}: кадр потерял вход",
+                    pledged,
+                    actual,
+                    mt
+                );
+                let (reference, report) = oracle_pledge(&oracle, 3, "end", Some(pledged), &data);
+                assert!(
+                    report.ends_with("error none"),
+                    "эталон неожиданно отказал: {}",
+                    report
+                );
+                assert_eq!(
+                    reference, ours,
+                    "pledged={} actual={} mt={}: кадр не равен эталону ({})",
+                    pledged, actual, mt, report
+                );
+            }
+        }
+    }
+
+    /// Byte-for-byte parity with `pledge.c` on a set of good and broken pledges, in both layouts.
+    ///
+    /// `end` is the one-shot shape and must always succeed, overriding the pledge. `continue-end`
+    /// keeps the pledge and must answer exactly `Src size is incorrect` when it is broken - that
+    /// error belongs to this shape alone.
+    #[test]
+    fn pledged_frames_match_the_reference_in_both_layouts() {
+        let oracle = pledge_oracle();
+        let level = CompressionLevel::numeric(3);
+        let pairs = [
+            (100u64, 90usize),
+            (90, 100),
+            (0, 0),
+            (0, 10),
+            (1000, 1000),
+            (1000, 999),
+            (1000, 1001),
+            (100, 100),
+        ];
+        let mut compared = 0usize;
+        for (pledged, actual) in pairs {
+            let data = pledged_payload(actual);
+            for mt in [false, true] {
+                // One `End`: the reference overwrites the pledge, so every pair writes a frame.
+                let ours = our_oneshot_pledged(level, pledged, &data, mt).unwrap_or_else(|error| {
+                    panic!("end {}/{} mt={}: {}", pledged, actual, mt, error)
+                });
+                let (reference, report) = oracle_pledge(&oracle, 3, "end", Some(pledged), &data);
+                assert!(
+                    report.ends_with("error none"),
+                    "один End обязан перетереть заявку: {}",
+                    report
+                );
+                assert_eq!(
+                    reference, ours,
+                    "end {}/{} mt={}: {}",
+                    pledged, actual, mt, report
+                );
+                compared += 1;
+
+                // The same one-shot through `CompressStream`, with the same pledge.
+                let streamed = our_stream_pledged(level, Some(pledged), &data, mt, "end")
+                    .unwrap_or_else(|error| panic!("stream end {}/{}: {}", pledged, actual, error));
+                assert_eq!(
+                    ours, streamed,
+                    "CompressStream с заявкой обязан дать тот же кадр, что one-shot, {}/{} mt={}",
+                    pledged, actual, mt
+                );
+
+                // `Continue` then an empty `End`: the pledge is kept.
+                let (reference, report) =
+                    oracle_pledge(&oracle, 3, "continue-end", Some(pledged), &data);
+                let ours = our_stream_pledged(level, Some(pledged), &data, mt, "continue-end");
+                if report.ends_with("error none") {
+                    let ours = ours.unwrap_or_else(|error| {
+                        panic!("continue-end {}/{} mt={}: {}", pledged, actual, mt, error)
+                    });
+                    assert_eq!(
+                        reference, ours,
+                        "continue-end {}/{} mt={}: {}",
+                        pledged, actual, mt, report
+                    );
+                    compared += 1;
+                } else {
+                    assert_eq!(
+                        "Src size is incorrect",
+                        report.rsplit("error ").next().expect("поле error"),
+                        "текст ошибки эталона: {}",
+                        report
+                    );
+                    match ours {
+                        Err(EncodingError::SourceSize(message)) => {
+                            assert_eq!("Src size is incorrect", message, "текст ошибки библиотеки")
+                        }
+                        other => panic!(
+                            "continue-end {}/{} mt={} обязан ошибиться, а дал {:?}",
+                            pledged, actual, mt, other
+                        ),
+                    }
+                }
+            }
+        }
+        assert!(
+            compared >= 12,
+            "сверок с эталоном по заявке слишком мало: {}",
+            compared
+        );
+    }
+
+    /// `pledged = 0` is a real size, not "unknown": an empty frame with a content-size-zero
+    /// header. `ZSTD_CONTENTSIZE_UNKNOWN` stays a frame without a size field.
+    #[test]
+    fn pledged_zero_and_unknown_are_different_frames() {
+        let oracle = pledge_oracle();
+        let level = CompressionLevel::numeric(3);
+        let data = pledged_payload(1000);
+
+        let empty = our_oneshot_pledged(level, 0, &[], false).expect("пустой кадр с заявкой 0");
+        let (reference, report) = oracle_pledge(&oracle, 3, "end", Some(0), &[]);
+        assert!(report.ends_with("error none"), "{}", report);
+        assert_eq!(reference, empty, "пустой кадр с заявкой 0: {}", report);
+        assert_eq!(0, decode_fully(&empty).len());
+        assert_eq!(
+            0x24, empty[4],
+            "заявка 0 обязана дать single-segment content-size-zero заголовок"
+        );
+
+        // Unknown is not zero: with `Continue` the header has no content size at all.
+        let unknown = our_stream_pledged(level, None, &data, false, "continue-end")
+            .expect("поток без заявки");
+        let (reference, report) = oracle_pledge(&oracle, 3, "continue-end", None, &data);
+        assert!(report.ends_with("error none"), "{}", report);
+        assert_eq!(reference, unknown, "неизвестный размер: {}", report);
+        assert_ne!(
+            empty[4], unknown[4],
+            "заявка 0 и неизвестный размер обязаны различаться в заголовке"
+        );
+        assert_eq!(data, decode_fully(&unknown));
+
+        // The default one-shot constructor is the other unknown path: it must not silently turn
+        // "unknown" into a content-size-zero frame either.
+        let mut default_frame = Vec::new();
+        let mut compressor = FrameCompressor::new(level);
+        compressor.set_source(&[][..]);
+        compressor.set_drain(&mut default_frame);
+        compressor.try_compress().expect("пустой кадр без заявки");
+        assert_eq!(
+            0,
+            default_frame[4] & 0x20,
+            "неизвестный размер не должен притворяться нулём"
+        );
+        assert_ne!(empty, default_frame, "0 и unknown — разные кадры");
+    }
+
+    /// `End` clears the session's pledge: the next frame must not inherit it.
+    #[test]
+    fn a_pledge_lives_for_one_frame_only() {
+        let level = CompressionLevel::numeric(3);
+        let first = pledged_payload(100);
+        let second = pledged_payload(37);
+
+        let mut encoder = CompressStream::with_pledged_size(level, first.len() as u64);
+        let first_frame =
+            feed_pledged_frame(&mut encoder, &first, "continue-end").expect("первый кадр");
+        assert_ne!(
+            0,
+            first_frame[4] & 0x20,
+            "первый кадр обязан заявить размер"
+        );
+
+        let second_frame =
+            feed_pledged_frame(&mut encoder, &second, "continue-end").expect("второй кадр");
+        // The first frame resolved the parameter row for 100 bytes; the reference keeps the
+        // requested parameters across a session reset, so the comparison uses the same row and
+        // changes only the pledge. The frame header must not inherit the 100.
+        let parameters = *encoder.parameters();
+        let mut fresh = CompressStream::with_parameters(parameters, None);
+        let fresh_frame =
+            feed_pledged_frame(&mut fresh, &second, "continue-end").expect("свежий кадр");
+        assert_eq!(
+            fresh_frame, second_frame,
+            "заявка первого кадра протекла во второй"
+        );
+        assert_eq!(
+            0,
+            second_frame[4] & 0x20,
+            "второй кадр не должен заявлять размер"
+        );
     }
 }

@@ -4,6 +4,31 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Encoder: a pledged source size can no longer silently truncate the input. `FrameCompressor`'s
+  blocking path used the pledge as the end of its `Read`, so `with_source_size(90)` on a 100-byte
+  source returned `Ok` with a frame that decoded to 90 bytes, and a pledge of 0 dropped all ten
+  bytes of a ten-byte source. The reference's rule is now the rule here: a one-shot `End`
+  replaces the pledge with the input size it was given (`ZSTD_CCtx_init_compressStream2`), while
+  a stream initialized by `Continue`/`Flush` keeps the pledge and refuses an `End` at any other
+  total. `try_compress` defers the header until the first block has been read; if that block ends
+  the source, or runs past a shorter pledge, the whole source is re-blocked with its real size
+  (measured on the probe: `(90,100)` and `(0,10)` now decode to 100 and 10 bytes, and their frames
+  are byte-identical to the reference's 21 and 23 bytes). A mismatch discovered only after a
+  header has left is `EncodingError::SourceSize("Src size is incorrect")`, never a short frame
+  reported as success. `CompressStream` gains `with_pledged_size(level, size)` and the same
+  accounting: too much input on `Continue`/`Flush` is refused at once, and `End` must arrive at
+  exactly the pledged total. A fresh stream's first `End` also overrides the pledge, matching the
+  reference, and the next frame after `End` starts with no pledge. The new oracle
+  `scripts/reference/pledge.c` drives `ZSTD_CCtx_setPledgedSrcSize` plus either one `End` or
+  `Continue` then an empty `End`, printing fhd, frame size and the exact error; the gate compares
+  eight `(pledged, actual)` pairs - `(100,90)`, `(90,100)`, `(0,0)`, `(0,10)`, `(1000,1000)`,
+  `(1000,999)`, `(1000,1001)`, `(100,100)` - in both layouts, plus an `UNKNOWN` stream, and checks
+  that the error text appears only in the `Continue`/`End` shape. `pledged = 0` writes the reference's
+  single-segment content-size-zero frame, while `UNKNOWN` writes no content size. Gates: corpus
+  90/90, `window-slide-parity` 114/114 in both layouts, `param-grid` 70/70 in both,
+  `patch-from-matrix` 64/64 in both, `large-dictionary` 2/2, tests 593 passed (dev) and 592
+  (release) with 12 reference comparisons and 0 skipped, clippy 0, fmt ok.
+
 * Encoder: the streaming API now exposes the reference's recommended buffer sizes as
   `encoding::stream::stream_in_size()` and `stream_out_size()`, both `const fn` so they can size a
   `[u8; N]`. `InSize` is `MAX_BLOCK_SIZE` = 131 072, one block, so a read boundary never cuts a

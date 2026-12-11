@@ -14,6 +14,13 @@
 # `~/.cache/rrl-zstd-ref/build-mt`, the multithreaded build whose layout is the CLI's default.
 # Set `RRL_REFERENCE_MOUNT` or `RRL_MT_REFERENCE_MOUNT` to another directory, or to `none`.
 #
+# PROFILE. The default is the dev profile, the one the gates have always run.
+# `RRL_TEST_PROFILE=release` runs the same suite, the same references and the same tallies
+# through `scripts/build.sh test-release`; it is several times faster and it still compiles the
+# matcher's window-consistency check, because that check is gated on
+# `cfg(any(debug_assertions, test))`. See `docs/release-tests.md` for the numbers. Anything else
+# than `dev` and `release` is refused rather than silently falling back to dev.
+#
 # EXIT
 #   non-zero if the suite fails, if it printed no tally or no layout breakdown, if any comparison
 #   was skipped, if no MT-layout comparison was made, or if `RRL_REQUIRE_REFERENCE=1` and
@@ -77,8 +84,20 @@ case "$mt_mount" in
         ;;
 esac
 
+profile=${RRL_TEST_PROFILE:-dev}
+case "$profile" in
+    dev) mode=test ;;
+    release) mode=test-release ;;
+    *)
+        echo "tests: unknown RRL_TEST_PROFILE '$profile' (dev, release)" >&2
+        exit 2
+        ;;
+esac
+
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
+
+echo "tests: profile $profile"
 
 if [ -n "$mount" ]; then
     echo "tests: reference mounted from $mount"
@@ -91,7 +110,7 @@ else
     echo "tests: MT reference not mounted; the MT-layout test must fail, not skip"
 fi
 
-RRL_REFERENCE_MOUNT=$mount RRL_MT_REFERENCE_MOUNT=$mt_mount sh scripts/build.sh test >"$log" 2>&1
+RRL_REFERENCE_MOUNT=$mount RRL_MT_REFERENCE_MOUNT=$mt_mount sh scripts/build.sh "$mode" >"$log" 2>&1
 status=$?
 cat "$log"
 

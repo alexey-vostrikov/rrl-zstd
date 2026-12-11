@@ -21,6 +21,15 @@
 #   scripts/build.sh ir       framedump for callgrind, zst-ir   (~24 s warm, 5 min cold)
 #   scripts/build.sh check    dev-profile type check, seconds    - the edit loop
 #   scripts/build.sh test     dev-profile tests
+#   scripts/build.sh test-release   release-profile tests
+#
+# `test-release` exists because the suite had never been built in release: a test called a
+# `#[cfg(debug_assertions)]` helper unconditionally, so `cargo test --release` stopped at seven
+# `E0599`s and nobody noticed, since `tests.sh` only ran the dev profile. The release run is the
+# faster one (8.3 s against 46.0 s of test time, 9 s against 50 s wall; see
+# `docs/release-tests.md`), and it compiles the matcher's window-consistency check under
+# `cfg(any(debug_assertions, test))`, so it is not a less-checked run. `scripts/tests.sh` keeps dev
+# as its default and takes `RRL_TEST_PROFILE=release` for this one.
 #
 # `RRL_REFERENCE_MOUNT` adds a read-only mount of a host directory at the path the tests default
 # to inside the container (`/tmp/.cache/rrl-zstd-ref/1.6.0`, because `HOME=/tmp` there). `none`
@@ -118,8 +127,13 @@ check)
 test)
     run "$CLI_DIR" "$IMAGE" sh -c "cargo test --features $FEATURES --no-fail-fast"
     ;;
+test-release)
+    # Same target directory as `test`: cargo keeps `debug/` and `release/` apart, so the two
+    # profiles do not evict each other and a switch costs no rebuild of the other one.
+    run "$CLI_DIR" "$IMAGE" sh -c "cargo test --release --features $FEATURES --no-fail-fast"
+    ;;
 *)
-    echo "build: unknown mode '$MODE' (cli, ir, check, test)" >&2
+    echo "build: unknown mode '$MODE' (cli, ir, check, test, test-release)" >&2
     exit 2
     ;;
 esac

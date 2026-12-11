@@ -4179,7 +4179,7 @@ pub(crate) struct MatchGenerator {
     /// a bounds check each time. Only [`Self::reserve`] can remove entries, and it removes from
     /// the front, so the last entry's length changes only when one is pushed.
     last_entry_len: usize,
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, test))]
     concat_window: Vec<u8>,
     /// Index in the last slice that we already processed
     suffix_idx: usize,
@@ -4435,7 +4435,7 @@ impl MatchGenerator {
             flat_dropped: 0,
             window_size: 0,
             last_entry_len: 0,
-            #[cfg(debug_assertions)]
+            #[cfg(any(debug_assertions, test))]
             concat_window: Vec::new(),
             suffix_idx: 0,
             last_idx_in_sequence: 0,
@@ -4493,7 +4493,7 @@ impl MatchGenerator {
         // last block because of exactly that.
         self.flat.clear();
         self.flat_dropped = 0;
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, test))]
         self.concat_window.clear();
         self.suffix_idx = 0;
         self.last_idx_in_sequence = 0;
@@ -4578,7 +4578,7 @@ impl MatchGenerator {
             // is how the reference splits matches past the length code's reach.
             if let Some((offset, remaining, off_base)) = self.pending_long.take() {
                 let chunk = remaining.min(MAX_MATCH_LEN);
-                #[cfg(debug_assertions)]
+                #[cfg(any(debug_assertions, test))]
                 self.debug_check_match(self.suffix_idx, offset, chunk);
                 self.suffix_idx += chunk;
                 self.last_idx_in_sequence = self.suffix_idx;
@@ -4824,7 +4824,7 @@ impl MatchGenerator {
                         start = self.suffix_idx;
                     }
                 }
-                #[cfg(debug_assertions)]
+                #[cfg(any(debug_assertions, test))]
                 self.debug_check_match(start, offset, match_len);
                 self.store_match(
                     handle_sequence,
@@ -5495,13 +5495,21 @@ impl MatchGenerator {
         Some((offset, match_len))
     }
 
-    /// Verify in debug builds that the chosen match really describes the data.
+    /// Verify that the chosen match really describes the data: in debug builds, and in the
+    /// lib's own test build, which is where `cargo test --release` runs.
     ///
     /// The offset arithmetic spans several window entries, so a mistake there would
     /// otherwise surface only as a block that decodes into garbage - possibly not
     /// even in our own tests, because the encoder and decoder would be wrong in
     /// matching ways only if they shared the bug.
-    #[cfg(debug_assertions)]
+    ///
+    /// `test` has to be in the condition, not only `debug_assertions`: without it the
+    /// function and its window mirror do not exist in a release test build, and the seven
+    /// call sites in the tests below do not compile - which is how the release test run
+    /// went unexercised. The gate is per crate: integration tests link the lib built
+    /// without `cfg(test)`, so they still run unchecked, exactly as a production release
+    /// binary does.
+    #[cfg(any(debug_assertions, test))]
     fn debug_check_match(&self, match_start: usize, offset: usize, match_len: usize) {
         let last = self.window.last().unwrap();
         let unprocessed = last.data.len() - match_start;
@@ -5510,7 +5518,12 @@ impl MatchGenerator {
             return;
         }
         let start = self.concat_window.len() - unprocessed - offset;
-        debug_assert_eq!(
+        // `assert_eq!`, not `debug_assert_eq!`: the latter compiles to nothing without
+        // `debug_assertions`, so in the release test build the check would return quietly and
+        // the three `should_panic` tests below would pass for the wrong reason. The function
+        // itself is only compiled under `cfg(any(debug_assertions, test))`, so this assertion
+        // is absent from every build that ships.
+        assert_eq!(
             &self.concat_window[start..start + match_len],
             &last.data[match_start..match_start + match_len],
             "match at offset {offset} does not describe the data"
@@ -8300,7 +8313,7 @@ impl MatchGenerator {
             self.window.is_empty() || self.suffix_idx == self.window.last().unwrap().data.len()
         );
         self.reserve(data.len(), reuse_space);
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, test))]
         self.concat_window.extend_from_slice(&data);
 
         // The frame's two reserved bytes, so position zero of the input gets index
@@ -8641,7 +8654,7 @@ impl MatchGenerator {
             let removed = self.window.remove(0);
             self.last_entry_len = self.window.last().map_or(0, |entry| entry.data.len());
             self.window_size -= removed.data.len();
-            #[cfg(debug_assertions)]
+            #[cfg(any(debug_assertions, test))]
             self.concat_window.drain(0..removed.data.len());
 
             let WindowEntry {
@@ -10778,8 +10791,8 @@ mod window_eviction {
         );
 
         // The debug mirror of the window is trimmed by the same amount, or the offset
-        // arithmetic in `debug_check_match` would point at the wrong bytes.
-        #[cfg(debug_assertions)]
+        // arithmetic in `debug_check_match` would point at the wrong bytes. It exists in the
+        // release test build too, so there is nothing left to gate here.
         assert_eq!(
             300,
             generator.concat_window.len(),

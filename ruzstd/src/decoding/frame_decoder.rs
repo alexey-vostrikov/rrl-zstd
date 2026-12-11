@@ -261,6 +261,9 @@ fn header_error(error: ReadFrameHeaderError) -> FrameDecoderError {
         ReadFrameHeaderError::UnsupportedLegacyVersion { version } => {
             FrameDecoderError::UnsupportedLegacyVersion { version }
         }
+        ReadFrameHeaderError::ReservedBitSet { descriptor } => {
+            FrameDecoderError::ReservedBitSet { descriptor }
+        }
         other => FrameDecoderError::ReadFrameHeaderError(other),
     }
 }

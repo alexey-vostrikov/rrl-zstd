@@ -204,3 +204,61 @@ fn random_content_is_not_zstd() {
         Err(FrameFormatError::TooShort { got: 3 })
     );
 }
+
+/// The reserved bit (`FHD & 0x08`) is rejected by the header parser, in both the normal and the
+/// magicless format. `zstd_decompress.c:526` requires it to be zero; without the check a byte such
+/// as `0xFD` would be accepted as a descriptor and decoded as garbage.
+#[test]
+fn a_reserved_descriptor_bit_is_a_named_error() {
+    // A real v1.x header with only the reserved bit added to its descriptor.
+    let mut broken = V08.to_vec();
+    let descriptor = broken[4] | 0x08;
+    broken[4] = descriptor;
+    match read_frame_header(Cursor::new(&broken)) {
+        Err(ReadFrameHeaderError::ReservedBitSet { descriptor: got }) => {
+            assert_eq!(got, descriptor)
+        }
+        other => panic!("expected ReservedBitSet, got {:?}", other.err()),
+    }
+    match FrameDecoder::new().reset(Cursor::new(&broken)) {
+        Err(FrameDecoderError::ReservedBitSet { descriptor: got }) => {
+            assert_eq!(got, descriptor)
+        }
+        other => panic!("expected top-level ReservedBitSet, got {:?}", other.err()),
+    }
+
+    // In magicless mode the first byte is the descriptor. v0.1's on-disk magic starts with 0xFD,
+    // whose bit 3 is set, so a v0.1 frame handed to a magicless decoder is refused here rather
+    // than parsed as a v1.x header.
+    assert_eq!(V01[0], 0xFD);
+    let mut decoder = FrameDecoder::new();
+    decoder.set_format(FrameFormat::Zstd1Magicless);
+    match decoder.reset(Cursor::new(V01)) {
+        Err(FrameDecoderError::ReservedBitSet { descriptor }) => assert_eq!(descriptor, 0xFD),
+        other => panic!("expected ReservedBitSet(0xFD), got {:?}", other.err()),
+    }
+}
+
+/// A legacy frame is not a magicless v1.x frame: feeding v0.2-v0.7 either whole or with the magic
+/// stripped must end in an error, never in decoded output.
+///
+/// The six legacy headers do not all start with `0xFD` once their little-endian magic is removed
+/// (`frame_v04.zst` starts its payload with `00 00 00 BB`), so the reserved-bit check cannot be the
+/// thing that refuses every one of them at the header. What must hold is the stronger property the
+/// owner asked for: the whole decode fails instead of returning bytes.
+#[test]
+fn magicless_mode_never_decodes_a_legacy_frame() {
+    for (frame, version) in [(V02, 2), (V03, 3), (V04, 4), (V05, 5), (V06, 6), (V07, 7)] {
+        for (which, bytes) in [("whole", frame), ("after the magic", &frame[4..])] {
+            let mut decoder = FrameDecoder::new();
+            decoder.set_format(FrameFormat::Zstd1Magicless);
+            let mut output = vec![0u8; 1024];
+            let result = decoder.decode_all(bytes, &mut output);
+            assert!(
+                result.is_err(),
+                "v0.{version} {which} decoded as magicless v1.x: {} bytes",
+                result.unwrap_or(0)
+            );
+        }
+    }
+}

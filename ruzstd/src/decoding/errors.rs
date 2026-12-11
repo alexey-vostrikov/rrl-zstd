@@ -153,6 +153,10 @@ pub enum ReadFrameHeaderError {
     UnsupportedLegacyVersion {
         version: u8,
     },
+    /// The frame header descriptor has its reserved bit set; the format requires zero.
+    ReservedBitSet {
+        descriptor: u8,
+    },
 }
 
 impl fmt::Display for ReadFrameHeaderError {
@@ -181,6 +185,10 @@ impl fmt::Display for ReadFrameHeaderError {
             Self::UnsupportedLegacyVersion { version } => write!(
                 f,
                 "Unsupported legacy zstd format version {version} (v0.{version}); this build does not decode it"
+            ),
+            Self::ReservedBitSet { descriptor } => write!(
+                f,
+                "Frame header descriptor 0x{descriptor:02X} has the reserved bit set; reserved bits must be zero"
             ),
         }
     }
@@ -589,6 +597,10 @@ pub enum FrameDecoderError {
     UnsupportedLegacyVersion {
         version: u8,
     },
+    /// The frame header descriptor has its reserved bit set; the format requires zero.
+    ReservedBitSet {
+        descriptor: u8,
+    },
 }
 
 #[cfg(feature = "std")]
@@ -667,6 +679,12 @@ impl core::fmt::Display for FrameDecoderError {
             }
             FrameDecoderError::UnsupportedLegacyVersion { version } => {
                 write!(f, "Unsupported legacy zstd format version {version} (v0.{version}); this build does not decode it")
+            }
+            FrameDecoderError::ReservedBitSet { descriptor } => {
+                write!(
+                    f,
+                    "Frame header descriptor 0x{descriptor:02X} has the reserved bit set; reserved bits must be zero"
+                )
             }
         }
     }

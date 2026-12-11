@@ -29,6 +29,15 @@ use crate::io::Read;
 /// [`UnsupportedLegacyVersion`](crate::decoding::errors::FrameFormatError::UnsupportedLegacyVersion)
 /// rather than the generic bad-magic error.
 ///
+/// **Magicless and legacy do not overlap.** Magicless is a v1.x-only option: every legacy decoder
+/// in the reference requires its magic (`zstd_v07.c` returns `prefix_unknown` otherwise), and there
+/// is no legacy spelling of the magicless format. The two are therefore reached by different
+/// decisions - [`detect_format`] reads a magic, while magicless is selected explicitly with
+/// [`FrameDecoder::set_format`](crate::decoding::FrameDecoder::set_format). Legacy bytes handed to a
+/// magicless decoder have no magic left to identify them; the reserved bit (bit 3) of the first
+/// byte is checked, so a `0xFD` descriptor - v0.1's big-endian magic starts with it - is refused
+/// immediately, and the other legacy payloads fail header or block validation instead of decoding.
+///
 /// A magicless frame is otherwise identical to a normal one, which is why no second header parser
 /// is needed: only the first four bytes differ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -225,6 +234,12 @@ pub(crate) fn read_frame_header_with_format(
     r.read_exact(&mut buf[0..1])
         .map_err(err::FrameDescriptorReadError)?;
     let desc = FrameDescriptor(buf[0]);
+    // `zstd_decompress.c:526`: `RETURN_ERROR_IF((fhdByte & 0x08) != 0, ...)`. In magicless mode the
+    // first byte is the descriptor, so a legacy magic (`FD 2F ...`) read there has bit 3 set and is
+    // rejected here instead of being decoded as a v1.x header.
+    if desc.reserved_flag() {
+        return Err(err::ReservedBitSet { descriptor: desc.0 });
+    }
 
     bytes_read += 1;
 
@@ -372,6 +387,9 @@ impl FrameDescriptor {
 
     /// This bit is reserved for some future feature, a compliant decoder **must ensure**
     /// that this value is set to zero.
+    ///
+    /// The header parser enforces it: a descriptor with this bit set is rejected with
+    /// [`ReservedBitSet`](crate::decoding::errors::ReadFrameHeaderError::ReservedBitSet).
     pub fn reserved_flag(&self) -> bool {
         ((self.0 >> 3) & 0x1) == 1
     }

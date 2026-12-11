@@ -2066,6 +2066,56 @@ impl FrameCompressor<&'static [u8], alloc::vec::Vec<u8>, MatchGeneratorDriver> {
         self.state.matcher.set_stream_segments_exact(true);
     }
 
+    /// Abandon the frame in progress and return the encoder to "before the header".
+    ///
+    /// `ZSTD_CCtx_reset(session_only)`: the reference drops its input buffer, its output buffer,
+    /// the pending output of an unfinished frame and the pledged size, and sets the stream stage
+    /// back to init. Parameters, level and flags are untouched. The next `stream_restart` then
+    /// begins a frame whose bytes are those of a fresh context with the same parameters - which is
+    /// exactly the property the reset tests compare with `cmp`.
+    ///
+    /// The matcher and the hasher are not reset here: [`Self::begin_job`] resets both at the start
+    /// of the next frame, and doing it twice would clear a kept flat window for nothing.
+    pub(crate) fn stream_reset_session(&mut self) {
+        if let Some(queued) = self.compressed_data.as_mut() {
+            queued.clear();
+        }
+        self.frame.output.clear();
+        self.frame.stream_in.clear();
+        self.frame.stream_pos = 0;
+        self.frame.carried.clear();
+        self.frame.carried_last = false;
+        self.frame.pending_header = None;
+        self.frame.defer_header = false;
+        self.frame.queued_from = 0;
+        self.frame.savings = 0;
+        self.frame.remaining = None;
+        self.frame.job_is_last = false;
+        self.frame.phase = FramePhase::Start;
+        // `ZSTD_CCtx_reset(session_only)` clears `pledgedSrcSizePlusOne`, so the next frame has no
+        // pledge and writes the frame a streaming caller genuinely has.
+        self.state.src_size = None;
+        self.state.blocks_written = 0;
+        #[cfg(feature = "instrumentation")]
+        {
+            self.frame.block_index = 0;
+        }
+    }
+
+    /// Whether a frame is in progress, in the reference's `streamStage != zcss_init` sense.
+    ///
+    /// A frame whose `End` has put every byte on the caller's side is *not* in progress: the
+    /// reference resets its session as the last byte leaves, so its stage is back at init. A frame
+    /// whose close is encoded but whose tail is still queued *is* in progress: it sits in the
+    /// reference's flush stage, and that is why `reset(parameters)` is refused there.
+    pub(crate) fn stream_mid_frame(&self) -> bool {
+        match self.frame.phase {
+            FramePhase::Start => false,
+            FramePhase::Block => true,
+            FramePhase::Done => self.stream_pending() > 0,
+        }
+    }
+
     /// Mark the job this stream is writing as the frame's last.
     ///
     /// The streaming encoder writes one job; a multi-job frame comes from [`Self::try_compress_mt`]

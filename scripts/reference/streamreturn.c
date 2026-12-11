@@ -17,6 +17,13 @@
  *   c:<n>   ZSTD_e_continue with the next <n> bytes (n may be 0)
  *   f:<n>   ZSTD_e_flush    with the next <n> bytes (n may be 0)
  *   e:<n>   ZSTD_e_end      with the next <n> bytes (n may be 0)
+ *   r:<m>   ZSTD_CCtx_reset with directive <m>; <m> is one of
+ *             s  ZSTD_reset_session_only
+ *             p  ZSTD_reset_parameters
+ *             a  ZSTD_reset_session_and_parameters
+ *           A reset moves no input and writes no output. It gets its own line:
+ *             call <i> reset <m> ret ok|err:<name>
+ *           so a rejected reset can be told apart from a rejected compression call.
  *
  * The output buffer has a fixed capacity `<outcap>` and its position starts at zero on every
  * call; whatever a call produced is appended to `<out>`. No step is repeated - the script is
@@ -26,6 +33,7 @@
  * One line per call, stable enough to compare with a Rust trace:
  *
  *   call <i> dir <c|f|e> in <size> in.pos <pos> out <cap> out.pos <pos> ret <value>
+ *   call <i> reset <s|p|a> ret ok|err:<name>
  *
  * `ret` is the return value for a successful call, `err:<name>` for a rejected one, and `-` when
  * the error is not a zstd error. The final line `frame <bytes>` is the accumulated output size.
@@ -54,7 +62,7 @@ static size_t write_frame(const void *data, size_t len) {
 int main(int argc, char **argv) {
     if (argc != 6) {
         fprintf(stderr, "usage: %s <level> <in> <out> <outcap> <script>\n"
-                        "  step: c:<n> | f:<n> | e:<n>  (semicolon-separated)\n",
+                        "  step: c:<n> | f:<n> | e:<n> | r:<s|p|a>  (semicolon-separated)\n",
                 argv[0]);
         return 2;
     }
@@ -94,8 +102,31 @@ int main(int argc, char **argv) {
         buf[len] = 0;
         char dir = 0;
         unsigned long long count = 0;
-        if (sscanf(buf, " %c:%llu", &dir, &count) != 2
-            || (dir != 'c' && dir != 'f' && dir != 'e')) {
+        if (sscanf(buf, " %c:", &dir) != 1
+            || (dir != 'c' && dir != 'f' && dir != 'e' && dir != 'r')) {
+            fprintf(stderr, "bad step '%s'\n", buf);
+            return 2;
+        }
+        if (dir == 'r') {
+            char mode = 0;
+            ZSTD_ResetDirective reset;
+            if (sscanf(buf, " r:%c", &mode) != 1) {
+                fprintf(stderr, "bad reset step '%s'\n", buf);
+                return 2;
+            }
+            if (mode == 's') reset = ZSTD_reset_session_only;
+            else if (mode == 'p') reset = ZSTD_reset_parameters;
+            else if (mode == 'a') reset = ZSTD_reset_session_and_parameters;
+            else { fprintf(stderr, "bad reset mode '%s'\n", buf); return 2; }
+            size_t const rr = ZSTD_CCtx_reset(cctx, reset);
+            printf("call %u reset %c ret ", call++, mode);
+            if (ZSTD_isError(rr)) printf("err:%s\n", ZSTD_getErrorName(rr));
+            else printf("ok\n");
+            if (!end) break;
+            step = end + 1;
+            continue;
+        }
+        if (sscanf(buf, " %c:%llu", &dir, &count) != 2) {
             fprintf(stderr, "bad step '%s'\n", buf);
             return 2;
         }

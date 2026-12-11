@@ -4,6 +4,25 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Encoder: `CompressStream::reset` and `ResetDirective` add the reference's three reset modes.
+  `SessionOnly` abandons the frame in progress - dropped source, queued output, header and pledge -
+  and the next chunk starts a new frame; it never fails, even mid-frame. `Parameters` is refused
+  mid-frame with the reference's literal `Operation not authorized at current processing stage`
+  (`RESET_PARAMETERS_ERROR`); the refusal changes nothing, so the frame can be continued or
+  abandoned. With no frame in progress it restores the defaults of `CompressStream::new`, as the
+  reference's `ZSTD_CCtxParams_reset` does. `SessionAndParameters` performs the session reset first
+  and is therefore never refused. A frame written after `SessionOnly` is byte-identical to one from
+  a fresh `CompressStream` of the same level (compared with `assert_eq!`, not sizes), which proves
+  no hash chain, repeat offset or entropy table survives. `scripts/reference/streamreturn.c` gained
+  the step `r:<s|p|a>` and a `call <i> reset <mode> ret ok|err:<name>` line, so the error text and
+  the frame after each reset are measured against `libzstd.a` 1.6.0 rather than assumed. Tests
+  cover: buffered input dropped without a junk frame; a partially written frame left truncated while
+  the next one decodes whole; the refused parameter reset continuing and then abandoning the frame;
+  a completed `End` followed by a parameter reset into the default context; and `SessionOnly`
+  recovering from both an empty-output `WouldBlock` and a `Src size is incorrect` pledge mismatch.
+  No unsafe added. Gates: corpus 90/90; windows 114/114 in both layouts; param-grid 70/70 in both;
+  patch-from-matrix 64/64; large-dictionary 2/2; tests 607 dev / 606 release; clippy 0; fmt ok.
+
 * Decoder: the streaming wrapper no longer stops silently after the first frame. `StreamingDecoder`
   used to return `Ok` with four bytes of a twelve-byte three-frame stream, because the `Read` impl
   treated the end of the first frame as end of input. It now walks concatenated frames and consumes

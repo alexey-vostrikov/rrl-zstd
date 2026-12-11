@@ -90,6 +90,51 @@ impl From<FrameDescriptorError> for FrameHeaderError {
     }
 }
 
+/// Why the first four bytes of an input are not a zstd frame this crate knows.
+///
+/// [`detect_format`](crate::decoding::detect_format) returns this. A skippable frame has its own
+/// variant because it is not a version at all: the caller discards its payload before asking about
+/// versions again. A legacy version that is recognised but has no parser yet is
+/// [`FrameFormatError::UnsupportedLegacyVersion`], never a generic bad magic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FrameFormatError {
+    /// Fewer than four bytes, so there is no magic number to read.
+    TooShort { got: usize },
+    /// Four bytes that are not a zstd magic, current or legacy.
+    NotZstd { magic_number: u32 },
+    /// A skippable frame (`0x184D2A50`..=`0x184D2A5F`): not a zstd format version.
+    SkippableFrame { magic_number: u32 },
+    /// A recognised legacy version this build cannot decode yet.
+    UnsupportedLegacyVersion { version: u8 },
+}
+
+impl fmt::Display for FrameFormatError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooShort { got } => write!(
+                f,
+                "Not enough bytes for a zstd magic number: got {got}, need 4"
+            ),
+            Self::NotZstd { magic_number } => write!(
+                f,
+                "Not a zstd frame: magic number 0x{magic_number:X} is neither zstd nor a known legacy version"
+            ),
+            Self::SkippableFrame { magic_number } => write!(
+                f,
+                "Skippable frame with magic number 0x{magic_number:X}; it has no zstd format version"
+            ),
+            Self::UnsupportedLegacyVersion { version } => write!(
+                f,
+                "Unsupported legacy zstd format version {version} (v0.{version}); this build does not decode it"
+            ),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl StdError for FrameFormatError {}
+
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ReadFrameHeaderError {
@@ -100,7 +145,14 @@ pub enum ReadFrameHeaderError {
     WindowDescriptorReadError(Error),
     DictionaryIdReadError(Error),
     FrameContentSizeReadError(Error),
-    SkipFrame { magic_number: u32, length: u32 },
+    SkipFrame {
+        magic_number: u32,
+        length: u32,
+    },
+    /// A recognised legacy version with no decoder yet, named explicitly.
+    UnsupportedLegacyVersion {
+        version: u8,
+    },
 }
 
 impl fmt::Display for ReadFrameHeaderError {
@@ -125,6 +177,10 @@ impl fmt::Display for ReadFrameHeaderError {
             } => write!(
                 f,
                 "SkippableFrame encountered with MagicNumber 0x{magic_number:X} and length {length} bytes"
+            ),
+            Self::UnsupportedLegacyVersion { version } => write!(
+                f,
+                "Unsupported legacy zstd format version {version} (v0.{version}); this build does not decode it"
             ),
         }
     }
@@ -529,6 +585,10 @@ pub enum FrameDecoderError {
     AmbiguousDict {
         attached: usize,
     },
+    /// The input is a recognised legacy version with no decoder yet, named explicitly.
+    UnsupportedLegacyVersion {
+        version: u8,
+    },
 }
 
 #[cfg(feature = "std")]
@@ -604,6 +664,9 @@ impl core::fmt::Display for FrameDecoderError {
             }
             FrameDecoderError::AmbiguousDict { attached } => {
                 write!(f, "Frame header carries no dictionary id and {attached} dictionaries are attached; which one to use is ambiguous")
+            }
+            FrameDecoderError::UnsupportedLegacyVersion { version } => {
+                write!(f, "Unsupported legacy zstd format version {version} (v0.{version}); this build does not decode it")
             }
         }
     }

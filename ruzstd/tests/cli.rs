@@ -1398,6 +1398,80 @@ fn a_file_that_is_not_a_frame_is_an_unsupported_format() {
     assert_eq!("zstd: plain: unsupported format \n", stderr(&output));
 }
 
+/// A legacy frame is recognised by its magic and refused by version number, not with the generic
+/// `unsupported format` of an input this build cannot identify.
+///
+/// The list covers v0.1-v0.7. ZSTD-6.3 starts decoding v0.2/v0.3, so this test will then move to
+/// the versions still unimplemented, ending at `frame_v01.zst`; that is expected, not a regression.
+#[test]
+fn legacy_frame_versions_are_refused_by_name() {
+    let scratch = Scratch::new("legacy-versions");
+    for (name, frame, version) in [
+        (
+            "v01",
+            &include_bytes!("fixtures/legacy/frame_v01.zst")[..],
+            1,
+        ),
+        (
+            "v02",
+            &include_bytes!("fixtures/legacy/frame_v02.zst")[..],
+            2,
+        ),
+        (
+            "v03",
+            &include_bytes!("fixtures/legacy/frame_v03.zst")[..],
+            3,
+        ),
+        (
+            "v04",
+            &include_bytes!("fixtures/legacy/frame_v04.zst")[..],
+            4,
+        ),
+        (
+            "v05",
+            &include_bytes!("fixtures/legacy/frame_v05.zst")[..],
+            5,
+        ),
+        (
+            "v06",
+            &include_bytes!("fixtures/legacy/frame_v06.zst")[..],
+            6,
+        ),
+        (
+            "v07",
+            &include_bytes!("fixtures/legacy/frame_v07.zst")[..],
+            7,
+        ),
+    ] {
+        fs::write(scratch.file(name), frame).unwrap();
+        let output = run(&scratch, &["-d", "-c", name]);
+        assert_eq!(1, code(&output), "{name}: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains(&format!(
+                "Unsupported legacy zstd format version {version} (v0.{version})"
+            )),
+            "{name}: expected the version in the message, got: {}",
+            stderr(&output)
+        );
+    }
+}
+
+/// v0.8 carries the v1.x magic and is decoded by the v1.x path: the fixture must still come out as
+/// the registered 239-byte text, U+2019 apostrophe included.
+#[test]
+fn v08_fixture_decodes_through_the_v1_path() {
+    let scratch = Scratch::new("v08-frame");
+    fs::write(
+        scratch.file("v08"),
+        include_bytes!("fixtures/legacy/frame_v08.zst"),
+    )
+    .unwrap();
+    let output = run(&scratch, &["-d", "-c", "v08"]);
+    assert_eq!(0, code(&output), "{}", stderr(&output));
+    assert_eq!(output.stdout.len(), 239);
+    assert_eq!(output.stdout, include_bytes!("fixtures/legacy/block.txt"));
+}
+
 /// Standard input is named `/*stdin*\` in the reference's messages, not `-`: a script that matches
 /// the message sees the same token whichever way the bytes arrived.
 #[test]

@@ -1,26 +1,159 @@
 use crate::common::{MAGIC_NUM, MAX_WINDOW_SIZE, MIN_WINDOW_SIZE};
-use crate::decoding::errors::{FrameDescriptorError, FrameHeaderError, ReadFrameHeaderError};
+use crate::decoding::errors::{
+    FrameDescriptorError, FrameFormatError, FrameHeaderError, ReadFrameHeaderError,
+};
 use crate::io::Read;
 
 /// Which zstd frame format a decoder expects.
 ///
-/// This mirrors the reference's `ZSTD_format_e` / `ZSTD_DCtx_setFormat`:
+/// This mirrors the reference's `ZSTD_format_e` / `ZSTD_DCtx_setFormat`, extended with the legacy
+/// versions that are recognised by magic:
 ///
-/// * [`FrameFormat::Zstd1`] is the format in the specification, starting with the four-byte
-///   magic number `28 b5 2f fd`. This is the default, and what [`read_frame_header`] expects.
-/// * [`FrameFormat::Zstd1Magicless`] is the same frame without those four bytes. The decoder
+/// * [`FrameFormat::V1`] is the format in the specification, starting with the four-byte magic
+///   number `0xFD2FB528`. This is the default, and what [`read_frame_header`] expects.
+/// * [`FrameFormat::V07`] through [`FrameFormat::V02`] are the six legacy formats recognised by
+///   this crate. Their magic numbers are `0xFD2FB527` down to `0xFD2FB522`, read little-endian
+///   exactly like the v1.x magic. A decoder dispatches them to the legacy parser; until that
+///   parser lands, opening one returns [`UnsupportedLegacyVersion`](crate::decoding::errors::FrameDecoderError::UnsupportedLegacyVersion).
+/// * [`FrameFormat::Zstd1Magicless`] is the same v1.x frame without those four bytes. The decoder
 ///   cannot recognise it by itself, so the caller has to say so before the first header. It is
 ///   the reference's `ZSTD_f_zstd1_magicless`.
+///
+/// **v0.8 shares the v1.x magic on purpose.** `0xFD2FB528` is both the current format and the
+/// last legacy one (v0.8); the two cannot be told apart by magic, and this crate deliberately
+/// classifies that number as [`FrameFormat::V1`]. The reference's v0.8 decoder is not needed: the
+/// v1.x path reads `frame_v08.zst` byte for byte.
+///
+/// **v0.1 is not a variant.** Its magic is stored big-endian (`FD 2F B5 1E`) and its frame layout
+/// differs; [`detect_format`] recognises it only to return an explicit
+/// [`UnsupportedLegacyVersion`](crate::decoding::errors::FrameFormatError::UnsupportedLegacyVersion)
+/// rather than the generic bad-magic error.
 ///
 /// A magicless frame is otherwise identical to a normal one, which is why no second header parser
 /// is needed: only the first four bytes differ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FrameFormat {
-    /// A normal zstd frame, beginning with the magic number.
+    /// A normal v1.x frame, beginning with the magic number `0xFD2FB528`.
     #[default]
-    Zstd1,
-    /// A zstd frame without its four-byte magic number.
+    V1,
+    /// The v0.7 legacy format, magic number `0xFD2FB527`.
+    V07,
+    /// The v0.6 legacy format, magic number `0xFD2FB526`.
+    V06,
+    /// The v0.5 legacy format, magic number `0xFD2FB525`.
+    V05,
+    /// The v0.4 legacy format, magic number `0xFD2FB524`.
+    V04,
+    /// The v0.3 legacy format, magic number `0xFD2FB523`.
+    V03,
+    /// The v0.2 legacy format, magic number `0xFD2FB522`.
+    V02,
+    /// A v1.x frame without its four-byte magic number.
     Zstd1Magicless,
+}
+
+#[allow(non_upper_case_globals)]
+impl FrameFormat {
+    /// The pre-legacy spelling of [`FrameFormat::V1`].
+    ///
+    /// Kept as an associated constant so existing callers that say `FrameFormat::Zstd1` keep
+    /// compiling; new code should use [`FrameFormat::V1`].
+    pub const Zstd1: Self = Self::V1;
+
+    /// The four-byte magic number of a framed format, as a little-endian `u32`.
+    ///
+    /// [`FrameFormat::Zstd1Magicless`] has no magic and returns `None`.
+    pub const fn magic_number(self) -> Option<u32> {
+        match self {
+            Self::V1 => Some(MAGIC_NUM),
+            Self::V07 => Some(0xFD2F_B527),
+            Self::V06 => Some(0xFD2F_B526),
+            Self::V05 => Some(0xFD2F_B525),
+            Self::V04 => Some(0xFD2F_B524),
+            Self::V03 => Some(0xFD2F_B523),
+            Self::V02 => Some(0xFD2F_B522),
+            Self::Zstd1Magicless => None,
+        }
+    }
+
+    /// The legacy version number (`2`..=`7`) of a legacy format, or `None` for v1.x and magicless.
+    ///
+    /// This is the number after `v0.` in the format's name, which is also what
+    /// [`UnsupportedLegacyVersion`](crate::decoding::errors::FrameFormatError::UnsupportedLegacyVersion)
+    /// reports.
+    pub const fn legacy_version(self) -> Option<u8> {
+        match self {
+            Self::V07 => Some(7),
+            Self::V06 => Some(6),
+            Self::V05 => Some(5),
+            Self::V04 => Some(4),
+            Self::V03 => Some(3),
+            Self::V02 => Some(2),
+            Self::V1 | Self::Zstd1Magicless => None,
+        }
+    }
+
+    /// Whether this format is one of the six legacy versions.
+    pub const fn is_legacy(self) -> bool {
+        self.legacy_version().is_some()
+    }
+
+    /// Whether the frame starts at its header descriptor, without a magic number.
+    pub const fn is_magicless(self) -> bool {
+        matches!(self, Self::Zstd1Magicless)
+    }
+}
+
+/// The first and last magic numbers of a skippable frame, inclusive (`ZSTD_getFrameHeader`).
+pub const SKIPPABLE_MAGIC_MIN: u32 = 0x184D_2A50;
+/// The last skippable magic number.
+pub const SKIPPABLE_MAGIC_MAX: u32 = 0x184D_2A5F;
+
+/// Identify the frame format from its first four bytes.
+///
+/// The six legacy magics and the v1.x magic are all little-endian, so one `u32::from_le_bytes`
+/// covers them without a special case. The decisions are ordered deliberately:
+///
+/// 1. A skippable frame is not a version at all; it is reported as
+///    [`FrameFormatError::SkippableFrame`] so the caller can discard its payload first.
+/// 2. v0.1 is recognised but refused: its on-disk magic is big-endian (`FD 2F B5 1E`), and its
+///    layout is outside this crate's scope. The little-endian spelling of the same constant is
+///    accepted too, so a caller holding the number rather than the bytes gets the same answer.
+/// 3. The seven framed magics map through a table: v0.7 through v0.2 and v1.x (which is also
+///    v0.8's magic by design - see [`FrameFormat`]).
+/// 4. Anything else is [`FrameFormatError::NotZstd`]: it is not a zstd frame and must not be
+///    handed to a legacy parser.
+///
+/// Fewer than four bytes cannot contain a magic and are reported as
+/// [`FrameFormatError::TooShort`].
+pub fn detect_format(src: &[u8]) -> Result<FrameFormat, FrameFormatError> {
+    if src.len() < 4 {
+        return Err(FrameFormatError::TooShort { got: src.len() });
+    }
+    let bytes = [src[0], src[1], src[2], src[3]];
+    let magic_number = u32::from_le_bytes(bytes);
+
+    // Skippable frames belong to no version and are cut off before the version table.
+    if (SKIPPABLE_MAGIC_MIN..=SKIPPABLE_MAGIC_MAX).contains(&magic_number) {
+        return Err(FrameFormatError::SkippableFrame { magic_number });
+    }
+
+    // v0.1 is big-endian on the wire. Check the actual bytes first, then the same value written
+    // little-endian, which is how the constant appears in the reference and in the task's table.
+    if bytes == [0xFD, 0x2F, 0xB5, 0x1E] || magic_number == 0xFD2F_B51E {
+        return Err(FrameFormatError::UnsupportedLegacyVersion { version: 1 });
+    }
+
+    match magic_number {
+        MAGIC_NUM => Ok(FrameFormat::V1),
+        0xFD2F_B527 => Ok(FrameFormat::V07),
+        0xFD2F_B526 => Ok(FrameFormat::V06),
+        0xFD2F_B525 => Ok(FrameFormat::V05),
+        0xFD2F_B524 => Ok(FrameFormat::V04),
+        0xFD2F_B523 => Ok(FrameFormat::V03),
+        0xFD2F_B522 => Ok(FrameFormat::V02),
+        _ => Err(FrameFormatError::NotZstd { magic_number }),
+    }
 }
 
 /// Read a single serialized frame from the reader and return a tuple containing the parsed frame and the number of bytes read.
@@ -29,7 +162,7 @@ pub enum FrameFormat {
 /// magicless frame; [`FrameDecoder::set_format`](crate::decoding::FrameDecoder::set_format) selects
 /// the format on a decoder.
 pub fn read_frame_header(r: impl Read) -> Result<(FrameHeader, u8), ReadFrameHeaderError> {
-    read_frame_header_with_format(r, FrameFormat::Zstd1)
+    read_frame_header_with_format(r, FrameFormat::V1)
 }
 
 /// Read a frame header in the given format.
@@ -47,24 +180,45 @@ pub(crate) fn read_frame_header_with_format(
     let mut buf = [0u8; 4];
     let mut bytes_read = 0;
 
-    if format == FrameFormat::Zstd1 {
-        r.read_exact(&mut buf).map_err(err::MagicNumberReadError)?;
-        bytes_read = 4;
-        let magic_num = u32::from_le_bytes(buf);
-
-        // Skippable frames have a magic number in this interval
-        if (0x184D2A50..=0x184D2A5F).contains(&magic_num) {
-            r.read_exact(&mut buf)
-                .map_err(err::FrameDescriptorReadError)?;
-            let skip_size = u32::from_le_bytes(buf);
-            return Err(ReadFrameHeaderError::SkipFrame {
-                magic_number: magic_num,
-                length: skip_size,
-            });
+    if !format.is_magicless() {
+        // A legacy format selected explicitly has no parser yet. Refuse by name, before consuming
+        // the magic, rather than letting the v1.x parser produce a misleading header error.
+        if let Some(version) = format.legacy_version() {
+            return Err(err::UnsupportedLegacyVersion { version });
         }
 
-        if magic_num != MAGIC_NUM {
-            return Err(ReadFrameHeaderError::BadMagicNumber(magic_num));
+        r.read_exact(&mut buf).map_err(err::MagicNumberReadError)?;
+        bytes_read = 4;
+
+        // The dispatcher: the magic decides which parser the frame goes to. Today only v1.x has
+        // one; the six legacy magics are recognised by `detect_format` and refused by name.
+        match detect_format(&buf) {
+            Ok(FrameFormat::V1) => {}
+            Ok(legacy) => {
+                let version = legacy
+                    .legacy_version()
+                    .expect("every non-V1 framed format is legacy");
+                return Err(err::UnsupportedLegacyVersion { version });
+            }
+            Err(FrameFormatError::SkippableFrame { magic_number }) => {
+                r.read_exact(&mut buf)
+                    .map_err(err::FrameDescriptorReadError)?;
+                let skip_size = u32::from_le_bytes(buf);
+                return Err(ReadFrameHeaderError::SkipFrame {
+                    magic_number,
+                    length: skip_size,
+                });
+            }
+            Err(FrameFormatError::UnsupportedLegacyVersion { version }) => {
+                return Err(err::UnsupportedLegacyVersion { version });
+            }
+            Err(FrameFormatError::NotZstd { magic_number }) => {
+                return Err(err::BadMagicNumber(magic_number));
+            }
+            Err(FrameFormatError::TooShort { .. }) => {
+                // `detect_format` was given the four bytes just read.
+                unreachable!("four magic bytes were read")
+            }
         }
     }
 

@@ -119,6 +119,47 @@ decoder.read_to_end(&mut result).unwrap();
 This might be a problem if you are accepting user provided data. Frames can be REALLY big when decoded. If this is the case you should either check how big the frame
 actually is or use the memory efficient approach described below.
 
+### Window size limit
+
+Every zstd frame declares the window it needs before any block is decoded. A decoder refuses a
+frame whose window is larger than its limit, and the default limit is **128 MiB**:
+`DEFAULT_MAX_WINDOW_SIZE` is 134 217 728 bytes, the same as the reference's default
+`ZSTD_d_windowLogMax = 27`. A frame that libzstd accepts by default is therefore accepted here.
+
+The limit is what bounds the decoder's window-sized allocations. `DecodeBuffer::reset` reserves
+the window, and `drain` / `drain_to_window_size` allocate the output they hand back, sized from
+the same window. The check runs after the frame header is parsed and before `DecoderScratch::new`
+or `DecoderScratch::reset` touches the buffer, so a hostile header cannot make the decoder
+reserve a window larger than the configured limit. This is the only useful guard against a frame
+that announces an enormous window: the format itself permits windows up to 3.75 TB, and a
+single-segment frame takes its window from `Frame_Content_Size`, which is a full `u64` with no
+32-bit bound.
+
+Change the limit with `FrameDecoder::set_max_window_size`, in bytes:
+
+```rust,no_run
+use ruzstd::decoding::FrameDecoder;
+
+let mut decoder = FrameDecoder::new();
+// Pick a bound your process can afford; a larger declared window is refused before allocation.
+decoder.set_max_window_size(16 * 1024 * 1024);
+```
+
+A window above the limit makes `init`/`reset` return
+`FrameDecoderError::WindowSizeTooBig { requested, max }`; it is an error, not a panic and not an
+allocation. Raising the limit is appropriate only for input you trust.
+
+**For untrusted input**, write this before the first `reset`, `init` or `decode_all`:
+
+```rust,no_run
+# use ruzstd::decoding::FrameDecoder;
+let mut decoder = FrameDecoder::new();
+decoder.set_max_window_size(16 * 1024 * 1024); // or any bound your process can afford
+```
+
+The streaming wrapper has the same control:
+`StreamingDecoder::new_with_max_window_size(reader, 16 * 1024 * 1024)`.
+
 ### Memory efficient
 
 If memory is a concern you can decode frames partially. There are two ways to do this:

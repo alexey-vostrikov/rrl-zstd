@@ -4,6 +4,20 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Decoder: the window limit is now part of the documented public contract. A frame may declare a
+  window up to the format's 3.75 TB, and a single-segment frame takes its window from
+  `Frame_Content_Size`, a full `u64` with no 32-bit bound; `FrameDecoder::init`/`reset` refuse a
+  window above `DEFAULT_MAX_WINDOW_SIZE` (128 MiB, matching libzstd's default
+  `ZSTD_d_windowLogMax = 27`) before `DecoderScratch` reserves anything. The `FrameDecoder` docs
+  and `ruzstd/Readme.md` now give the number, the three window-sized allocations it bounds
+  (`DecodeBuffer::reset`, `drain`, `drain_to_window_size`), the `WindowSizeTooBig` error, and the
+  `set_max_window_size` line for untrusted input. A new test builds single-segment headers with a
+  content size above 2^32 and above the format maximum, on both the `new` and `reset` paths: each
+  returns `WindowSizeTooBig` without allocating or panicking, and a failed later-frame reset
+  leaves the previous header in place. Gates: corpus 90/90, `param-grid` 70/70 in both layouts,
+  `window-slide-parity` 114/114 in both, `patch-from-matrix` 64/64 in both, `large-dictionary`
+  2/2, tests 580 passed (dev) and 579 (release), clippy 0, fmt ok.
+
 * Encoder: a small frame no longer pays per-frame work that a frame boundary does not change.
   `corpus/gpo-gpttmpl.inf` (2 497 B) at level 3, `bench 3 warm` min of 15 processes on core 12:
   31–36 µs (3.03–3.57x) → **20 µs, 2.32x** against the reference's 8.63 µs; repeated batches of

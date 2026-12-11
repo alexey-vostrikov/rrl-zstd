@@ -95,6 +95,23 @@ RRL_REFERENCE_MOUNT=$mount RRL_MT_REFERENCE_MOUNT=$mt_mount sh scripts/build.sh 
 status=$?
 cat "$log"
 
+# The suite's own count. The reference tally below says how many oracle comparisons were made; it
+# says nothing about how many tests ran, so a filter typo or a target that was not built could
+# still print a plausible tally. Sum the `test result:` lines and require the pool tests by name,
+# the same way the tally requires the MT layout.
+passed=$(sed -nE 's/^test result: (ok|FAILED)\. ([0-9]+) passed; ([0-9]+) failed.*/\2/p' "$log" | awk '{ total += $1 } END { print total + 0 }')
+failed=$(sed -nE 's/^test result: (ok|FAILED)\. ([0-9]+) passed; ([0-9]+) failed.*/\3/p' "$log" | awk '{ total += $1 } END { print total + 0 }')
+pool_tests=$(grep -cE '^test mt_pool::tests::.* \.\.\. ok$' "$log" || true)
+echo "tests: $passed passed, $failed failed ($pool_tests in mt_pool::tests)"
+if [ "$passed" -eq 0 ]; then
+    echo "tests: the run passed no tests; that is a failure, not zero" >&2
+    exit 1
+fi
+if [ "$pool_tests" -eq 0 ]; then
+    echo "tests: no mt_pool::tests test ran; the pool property gate was not exercised" >&2
+    exit 1
+fi
+
 # Each test binary that compares against an oracle prints one total line. Sum them: more than one
 # binary contributes (the CLI suite and the MT-layout suite).
 tally_lines=$(grep -E '^сверок с эталоном: [0-9]+, пропущено [0-9]+$' "$log")

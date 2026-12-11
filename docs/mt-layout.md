@@ -83,9 +83,23 @@ no `unsafe`. The `std` feature was already required by the CLI; no new feature g
   job and is run with one worker takes an inline path with no pool at all.
 * **Failures are values.** A count above the core count (or above the number of jobs) is clamped,
   not refused; a count above the reference's `ZSTDMT_NBWORKERS_MAX` (256 on 64-bit) is clamped the
-  same way. If the operating system refuses a thread, the run stops before writing a frame and the
-  CLI returns an error code with the system's message. A panic inside one job's encoder is caught
+  same way. Zero is not a clamp: `-T0` is resolved to the machine's parallelism before the pool is
+  called, so a zero reaching `compress_mt` is an error, as is a zero `job_size`. If the operating
+  system refuses a thread, the run stops before writing a frame and the CLI returns an error code
+  with the system's message. A panic inside one job's encoder is caught
   in the worker and reported as an error too, so it cannot unwind through a half-written frame.
+
+### No `POOL_resize`
+
+The reference's `POOL_ctx` is process-global and reused by several compression contexts, which ask
+for different `nbWorkers`; that is why it has `POOL_resize`. This port's pool is created inside
+`compress_mt` for one frame, its width is read once from `MtOptions.workers`, and the threads are
+joined before the call returns. There is no owner left to resize, and the width does not change the
+frame - only how long it takes - so a resize API would be machinery without a caller. The refusal,
+with its reason, is recorded in [mt-pool-tests.md](mt-pool-tests.md), together with the table that
+maps every property of the reference's `poolTests.c` to `compress_mt` or marks it as having no
+analogue. The width that remains observable is covered by
+`the_pool_has_exactly_the_requested_workers` in `ruzstd/src/cli/mt_pool/tests.rs`.
 
 ### Measured throughput
 

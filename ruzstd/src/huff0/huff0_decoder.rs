@@ -380,6 +380,34 @@ impl HuffmanTable {
 
         Ok(())
     }
+
+    /// The weight vector an encoder table needs, including the last weight the format infers.
+    ///
+    /// The decoder keeps only the weights that were written; the final symbol's weight is derived
+    /// from the sum (`build_table_from_weights` above), so a caller reconstructing the same
+    /// canonical codes has to put it back. `build_from_weights` on the encoder side then sees a
+    /// power-of-two sum and produces the identical code lengths. Only call this on a table that
+    /// `build_decoder` accepted: it relies on the left-over being a power of two and the sum being
+    /// non-zero, which that path has already checked.
+    pub(crate) fn encoder_weights(&self) -> alloc::vec::Vec<usize> {
+        let weight_sum: u32 = self
+            .weights
+            .iter()
+            .map(|&weight| if weight > 0 { 1u32 << (weight - 1) } else { 0 })
+            .sum();
+        assert!(weight_sum > 0, "a decoded Huffman table has weights");
+        let max_bits = highest_bit_set(weight_sum);
+        let left_over = (1u32 << max_bits) - weight_sum;
+        assert!(
+            left_over.is_power_of_two(),
+            "decoded weights leave a power of two"
+        );
+        let last_weight = highest_bit_set(left_over);
+        let mut weights: alloc::vec::Vec<usize> =
+            self.weights.iter().map(|&weight| weight as usize).collect();
+        weights.push(last_weight as usize);
+        weights
+    }
 }
 
 impl Default for HuffmanTable {

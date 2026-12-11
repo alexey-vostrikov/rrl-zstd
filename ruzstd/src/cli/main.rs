@@ -1812,7 +1812,10 @@ fn load_dictionary(path: &Path) -> Result<LoadedDictionary, String> {
             .map_err(|error| format!("{}: {}", path.display(), error))?;
         return Ok(LoadedDictionary {
             id: Some(dictionary.id),
-            content: dictionary.dict_content,
+            // Keep the tables: `set_dictionary` takes the same `ZSTD_dct_auto` branch and parses
+            // this content again for the encoder's Huffman and FSE tables. Stripping the header
+            // here made the formatted dictionary indistinguishable from raw content.
+            content: raw,
         });
     }
     Ok(LoadedDictionary {

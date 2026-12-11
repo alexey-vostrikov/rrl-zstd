@@ -933,6 +933,27 @@ impl CompressionParameters {
         }
     }
 
+    /// `ZSTD_adjustCParams_internal` for an attached dictionary: the source alone, with the
+    /// window's floor applied **after** the table caps.
+    ///
+    /// `ZSTD_cpm_attachDict` zeroes `dictSize`, so the row is chosen for the source; the window
+    /// shrinks to the source's bit length and `hashLog`/`chainLog` are capped against that
+    /// unf loored value, then the window is raised to the format's minimum for the header. The
+    /// ordinary [`Self::for_size`] floors first, which leaves `hashLog` and `chainLog` one bit
+    /// wider for sources below 1 KiB. Measured against the reference on a 409-byte source:
+    /// its attached match state is `wlog=10, clog=9, hlog=10`, while `for_size` answers
+    /// `10/10/11`. This method is the former.
+    pub fn for_size_attached_dictionary(level: CompressionLevel, src_size: u64) -> Self {
+        let mut parameters = Self::for_size(level, Some(src_size));
+        // Below `ZSTD_WINDOWLOG_ABSOLUTEMIN` the unfloored window is one bit narrower than the
+        // field, and both table widths were capped against it before the floor.
+        if src_size < (1u64 << 10) {
+            parameters.hash_log = parameters.hash_log.map(|log| log.saturating_sub(1));
+            parameters.chain_log = parameters.chain_log.map(|log| log.saturating_sub(1));
+        }
+        parameters
+    }
+
     /// The same row with `windowLog` replaced, the way `ZSTD_c_windowLog` does it.
     ///
     /// Setting the window by hand does not only change the window. The reference re-runs

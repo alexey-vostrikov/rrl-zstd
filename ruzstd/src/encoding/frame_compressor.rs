@@ -194,10 +194,38 @@ impl Default for FrameRun {
     }
 }
 
+/// The reference's `FSE_repeat`: what the next block may do with the table from the frame so far.
+///
+/// A formatted dictionary is the only thing that can make a table `Valid` before the first block
+/// (`ZSTD_dictNCountRepeat`); `Check` is the state a block's own table leaves behind. The two are
+/// not interchangeable: below `ZSTD_lazy` only a `Valid` table may be repeated, and above it a
+/// `Check` table still has to be priced against a fresh description.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FseRepeat {
+    None,
+    Check,
+    Valid,
+}
+
+/// The reference's `HUF_repeat`, with the same three meanings as [`FseRepeat`].
+///
+/// `Valid` comes from a formatted dictionary whose weight table covers all 255 symbols without a
+/// zero; it lets the first block reuse the table without a histogram (and lowers the attempt
+/// threshold from 64 to 6 bytes), while `Check` still has to prove it can encode the block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HufRepeat {
+    None,
+    Check,
+    Valid,
+}
+
 pub(crate) struct FseTables {
     pub(crate) ll_previous: Option<FSETable>,
     pub(crate) ml_previous: Option<FSETable>,
     pub(crate) of_previous: Option<FSETable>,
+    pub(crate) ll_repeat: FseRepeat,
+    pub(crate) ml_repeat: FseRepeat,
+    pub(crate) of_repeat: FseRepeat,
     /// The `Predefined` distributions from RFC 8878, built once per frame. They cost
     /// no description bytes, and the selection only reaches for them on blocks small
     /// enough that a custom description cannot pay for itself.
@@ -256,6 +284,9 @@ impl FseTables {
             ll_previous: None,
             ml_previous: None,
             of_previous: None,
+            ll_repeat: FseRepeat::None,
+            ml_repeat: FseRepeat::None,
+            of_repeat: FseRepeat::None,
             ll_default,
             ml_default,
             of_default,
@@ -269,11 +300,128 @@ impl FseTables {
 /// a formatted dictionary and take entropy tables and an id from it, while `ZSTD_CCtx_refPrefix`
 /// takes the bytes as they are and never names an id in the header. A `bool` would let a caller
 /// ask for one and get the other's header.
+// The formatted variant carries the encoder tables; boxing it would put an allocation on the one
+// call that installs them, and `History` is moved once per frame rather than per block.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum History {
-    /// `ZSTD_CCtx_loadDictionary`: a dictionary file's content.
+    /// `ZSTD_CCtx_loadDictionary` on a file without the dictionary magic: content only.
     Dictionary(alloc::vec::Vec<u8>),
+    /// `ZSTD_CCtx_loadDictionary` on a formatted dictionary: content *and* entropy tables.
+    FormattedDictionary(FormattedDictionary),
     /// `ZSTD_CCtx_refPrefix`: a patch file, verbatim.
     Prefix(alloc::vec::Vec<u8>),
+}
+
+/// A formatted dictionary's entropy state, built for the encoder at `-D` time.
+///
+/// The decoder parses the same file (`Dictionary::decode_dict`), so the table bytes are read by
+/// one implementation rather than two. What is held here is the encoder's shape of those tables:
+/// canonical Huffman codes built from the dictionary's weights, and three FSE state machines built
+/// from its normalised counts. A raw dictionary has no such struct, which is how the two paths
+/// stay apart in the type instead of in a flag.
+#[derive(Clone)]
+pub(crate) struct FormattedDictionary {
+    pub(crate) content: alloc::vec::Vec<u8>,
+    pub(crate) huff: crate::huff0::huff0_encoder::HuffmanTable,
+    pub(crate) huf_repeat: HufRepeat,
+    pub(crate) ll: FSETable,
+    pub(crate) ml: FSETable,
+    pub(crate) of: FSETable,
+    pub(crate) ll_repeat: FseRepeat,
+    pub(crate) ml_repeat: FseRepeat,
+    pub(crate) of_repeat: FseRepeat,
+    pub(crate) rep_offsets: [u32; 3],
+}
+
+impl FormattedDictionary {
+    /// Parse a file whose first four bytes are the dictionary magic.
+    ///
+    /// Returns `None` when the tables cannot be read. The CLI reports that as a broken dictionary
+    /// before it gets here, so a caller passing arbitrary bytes still gets the old raw-content
+    /// behaviour rather than a panic from inside a compressor.
+    fn parse(raw: &[u8]) -> Option<Self> {
+        use crate::blocks::sequence_section::{
+            MAX_LITERAL_LENGTH_CODE, MAX_MATCH_LENGTH_CODE, MAX_OFFSET_CODE,
+        };
+        use crate::decoding::dictionary::Dictionary;
+
+        let dictionary = Dictionary::decode_dict(raw).ok()?;
+
+        let weights = dictionary.huf.table.encoder_weights();
+        // `ZSTD_loadCEntropy`: the table is valid only when it describes all 255 symbols and none
+        // of the weights is zero. Anything less has to be validated against a block.
+        let huf_repeat = if weights.len() == 256 && weights.iter().all(|&weight| weight != 0) {
+            HufRepeat::Valid
+        } else {
+            HufRepeat::Check
+        };
+        let huff = crate::huff0::huff0_encoder::HuffmanTable::build_from_weights(&weights);
+
+        let ll = build_table_from_probabilities(
+            &dictionary.fse.literal_lengths.symbol_probabilities,
+            dictionary.fse.literal_lengths.accuracy_log,
+        );
+        let ml = build_table_from_probabilities(
+            &dictionary.fse.match_lengths.symbol_probabilities,
+            dictionary.fse.match_lengths.accuracy_log,
+        );
+        let of = build_table_from_probabilities(
+            &dictionary.fse.offsets.symbol_probabilities,
+            dictionary.fse.offsets.accuracy_log,
+        );
+
+        let ll_repeat = repeat_mode(
+            &dictionary.fse.literal_lengths.symbol_probabilities,
+            MAX_LITERAL_LENGTH_CODE,
+        );
+        let ml_repeat = repeat_mode(
+            &dictionary.fse.match_lengths.symbol_probabilities,
+            MAX_MATCH_LENGTH_CODE,
+        );
+        // `ZSTD_loadCEntropy` uses the largest offset the dictionary content can demand, not the
+        // format's maximum: `highbit32(dictContentSize + 128 KB)` (the 128 KB is a block), capped
+        // at `MaxOff`. A table that covers that code is `Valid` even if it stops short of 31.
+        let content_size = dictionary.dict_content.len() as u64;
+        let offcode_max = if content_size <= u32::MAX as u64 - 128 * 1024 {
+            let max_offset = (content_size as u32) + 128 * 1024;
+            31 - max_offset.leading_zeros()
+        } else {
+            u32::from(MAX_OFFSET_CODE)
+        };
+        let of_repeat = repeat_mode(
+            &dictionary.fse.offsets.symbol_probabilities,
+            (offcode_max as u8).min(MAX_OFFSET_CODE),
+        );
+
+        Some(Self {
+            content: dictionary.dict_content,
+            huff,
+            huf_repeat,
+            ll,
+            ml,
+            of,
+            ll_repeat,
+            ml_repeat,
+            of_repeat,
+            rep_offsets: dictionary.offset_hist,
+        })
+    }
+}
+
+/// `ZSTD_dictNCountRepeat`: the table is valid only when every symbol up to `max_symbol_value`
+/// has a non-zero normalised count.
+fn repeat_mode(probabilities: &[i32], max_symbol_value: u8) -> FseRepeat {
+    if probabilities.len() <= max_symbol_value as usize {
+        return FseRepeat::Check;
+    }
+    if probabilities[..=max_symbol_value as usize]
+        .iter()
+        .all(|&probability| probability != 0)
+    {
+        FseRepeat::Valid
+    } else {
+        FseRepeat::Check
+    }
 }
 
 pub(crate) struct CompressState<M: Matcher> {
@@ -282,6 +430,12 @@ pub(crate) struct CompressState<M: Matcher> {
     /// caller that chose parameters by source size keeps them across a reuse of the compressor.
     pub(crate) parameters: crate::encoding::parameters::CompressionParameters,
     pub(crate) last_huff_table: Option<crate::huff0::huff0_encoder::HuffmanTable>,
+    /// What the next block may do with `last_huff_table`, in the reference's three states.
+    ///
+    /// A formatted dictionary can make its table `Valid` before the first block; a table this
+    /// frame built is only `Check`. The distinction decides the literal-attempt threshold and
+    /// whether the first block may skip the histogram entirely.
+    pub(crate) huf_repeat: HufRepeat,
     /// The Huffman table and the three sequence tables of the previous frame, with the
     /// histograms that produced them. A reused compressor that compresses the same statistics
     /// again skips the rebuild; the tables are still written into this frame's block, because a
@@ -334,6 +488,13 @@ pub(crate) struct CompressState<M: Matcher> {
     /// The id written into the frame header so a decoder can pick the same dictionary. `None` is a
     /// frame that needs none, which is what a raw-content dictionary carries - it has no id.
     pub(crate) dictionary_id: Option<u32>,
+    /// The CDict's `hashLog`, when `-D` built one.
+    ///
+    /// An attached dictionary's table is wider than the source's (`hashLog + 8` bits for the
+    /// short-cache tag), and the two widths can differ: the source row is adjusted for the source
+    /// alone while the CDict's row was chosen for the dictionary. Kept here so the matcher can
+    /// build the dictionary table at the CDict's width even after `parameters` was narrowed.
+    pub(crate) dictionary_table_hash_log: Option<u32>,
     /// `ZSTD_c_targetCBlockSize`, zero when the parameter is not set.
     ///
     /// A non-zero value asks the block encoder to divide one match pass into blocks whose
@@ -387,6 +548,7 @@ pub struct MtJobConfig {
     ldm_bucket_size_log: u32,
     ldm_hash_rate_log: u32,
     dictionary_id: Option<u32>,
+    dictionary_table_hash_log: Option<u32>,
     window_size: usize,
     ldm: Option<crate::encoding::ldm::LdmParams>,
     history: Option<History>,
@@ -412,6 +574,7 @@ impl MtJobConfig {
         job.state.ldm_bucket_size_log = self.ldm_bucket_size_log;
         job.state.ldm_hash_rate_log = self.ldm_hash_rate_log;
         job.state.dictionary_id = self.dictionary_id;
+        job.state.dictionary_table_hash_log = self.dictionary_table_hash_log;
         // The parameters alone cannot express every window `set_window_log`/`--long` can set, so
         // the bytes the matcher actually got are copied rather than recomputed. Do this before
         // `set_ldm`: rebuilding the matcher drops the LDM table, which must be sized for this
@@ -426,6 +589,9 @@ impl MtJobConfig {
         if carry_history {
             job.state.history = self.history.as_ref().map(|history| match history {
                 History::Dictionary(content) => History::Dictionary(content.clone()),
+                History::FormattedDictionary(dictionary) => {
+                    History::FormattedDictionary(dictionary.clone())
+                }
                 History::Prefix(content) => History::Prefix(content.clone()),
             });
         }
@@ -453,6 +619,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
                 ),
                 parameters,
                 last_huff_table: None,
+                huf_repeat: HufRepeat::None,
                 huff_cache: None,
                 fse_cache: [None, None, None],
                 fse_tables: FseTables::new(),
@@ -465,6 +632,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
                 compressed_literals: true,
                 history: None,
                 dictionary_id: None,
+                dictionary_table_hash_log: None,
                 blocks_written: 0,
                 target_c_block_size: 0,
                 ldm_hash_log: 0,
@@ -583,10 +751,14 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             ldm_bucket_size_log: self.state.ldm_bucket_size_log,
             ldm_hash_rate_log: self.state.ldm_hash_rate_log,
             dictionary_id: self.state.dictionary_id,
+            dictionary_table_hash_log: self.state.dictionary_table_hash_log,
             window_size: self.state.matcher.window_size() as usize,
             ldm: self.state.matcher.ldm_params(),
             history: self.state.history.as_ref().map(|history| match history {
                 History::Dictionary(content) => History::Dictionary(content.clone()),
+                History::FormattedDictionary(dictionary) => {
+                    History::FormattedDictionary(dictionary.clone())
+                }
                 History::Prefix(content) => History::Prefix(content.clone()),
             }),
         }
@@ -765,6 +937,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             .as_ref()
             .map_or(0u64, |history| match history {
                 History::Dictionary(content) | History::Prefix(content) => content.len() as u64,
+                History::FormattedDictionary(dictionary) => dictionary.content.len() as u64,
             });
         let effective_window_log = match self.state.src_size {
             Some(size) if size > 0 => {
@@ -825,6 +998,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             .as_ref()
             .map_or(0, |history| match history {
                 History::Dictionary(content) | History::Prefix(content) => content.len(),
+                History::FormattedDictionary(dictionary) => dictionary.content.len(),
             });
         self.state.parameters = self
             .state
@@ -870,8 +1044,72 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
     /// passes the content here; the table load is the dictionary path's to grow, and until it
     /// exists a formatted dictionary contributes its content only - the same bytes as before.
     pub fn set_dictionary(&mut self, content: alloc::vec::Vec<u8>, id: Option<u32>) {
+        // `ZSTD_dct_auto`: the magic selects the full-dictionary path, where the file also carries
+        // entropy tables and repeat offsets. A file without it is raw content and keeps the old
+        // path exactly - no tables, the format's initial repeat offsets, and no id.
+        if content.starts_with(&crate::decoding::dictionary::MAGIC_NUM) {
+            let parsed = FormattedDictionary::parse(&content);
+            if let Some(dictionary) = parsed {
+                let dict_size = content.len();
+                self.state.history = Some(History::FormattedDictionary(dictionary));
+                self.state.dictionary_id = id;
+                self.recompute_parameters_for_dictionary(dict_size);
+                return;
+            }
+        }
+        let dict_size = content.len();
         self.state.history = Some(History::Dictionary(content));
         self.state.dictionary_id = id;
+        self.recompute_parameters_for_dictionary(dict_size);
+    }
+
+    /// Re-run `ZSTD_getCParamsFromCCtxParams` now that a dictionary is attached.
+    ///
+    /// The reference measures the row against `srcSize + dictSize` (`ZSTD_getCParamRowSize`) and
+    /// then clamps the window and tables against the dictionary's own size
+    /// (`ZSTD_adjustCParams_internal`). Building the compressor before `-D` is known had already
+    /// chosen the row for the source alone: a 409-byte file got `wlog=10`, while the reference's
+    /// 409 bytes plus a 51 KiB dictionary get `wlog=16` and a different table row. That is not a
+    /// memory-only difference - the search reaches a different part of the dictionary and the
+    /// frame differs from the first sequence.
+    fn recompute_parameters_for_dictionary(&mut self, dict_size: usize) {
+        let Some(src_size) = self.state.src_size else {
+            return;
+        };
+        let total = src_size.saturating_add(dict_size as u64);
+        let outer = crate::encoding::parameters::CompressionParameters::for_size(
+            self.compression_level,
+            Some(total),
+        );
+        // `ZSTD_shouldAttachDict`: below the strategy's cutoff the reference does not copy the
+        // CDict's tables; it points the working context at the CDict's match state and adjusts the
+        // source's own parameters for the source alone (`ZSTD_cpm_attachDict`). Above it, the
+        // tables are copied and the ordinary `srcSize + dictSize` row governs.
+        // Only `fast` has the attached-dictionary search here so far. The other strategies still
+        // take the copy-shaped path (dictionary in the working table, `srcSize + dictSize` row);
+        // narrowing their source parameters without a separate dictionary search made their
+        // frames worse, so the cutoff is not claimed for them.
+        let cutoff = 8 * 1024;
+        let attach =
+            outer.strategy == crate::encoding::parameters::Strategy::Fast && src_size <= cutoff;
+        let parameters = if attach {
+            let mut parameters =
+                crate::encoding::parameters::CompressionParameters::for_size_attached_dictionary(
+                    self.compression_level,
+                    src_size,
+                );
+            // `ZSTD_adjustCParams_internal` adjusts the window and table widths, not `minMatch`;
+            // that number comes from the CDict's row (the dictionary-size row), which is the
+            // outer one. On a 409-byte source the source-only row says 5 and the CDict says 6,
+            // and the reference searches with 6.
+            parameters.min_match = outer.min_match;
+            parameters
+        } else {
+            outer.with_window_log_and_dict(outer.window_log, dict_size)
+        };
+        self.state.dictionary_table_hash_log = attach.then_some(outer.hash_log.unwrap_or(0));
+        Self::set_matcher_window(&mut self.state.matcher, &parameters);
+        self.state.parameters = parameters;
     }
 
     /// `ZSTD_CCtx_refPrefix`: the bytes are history, verbatim.
@@ -885,6 +1123,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         self.state.history = Some(History::Prefix(content));
         // `ZSTD_CCtx_refPrefix` clears every dictionary the context had; the id is part of that.
         self.state.dictionary_id = None;
+        self.state.dictionary_table_hash_log = None;
     }
 
     /// The window a patch reader needs, in bytes, from the reference's `windowLog`.
@@ -910,6 +1149,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             .as_ref()
             .map_or(0, |history| match history {
                 History::Dictionary(content) | History::Prefix(content) => content.len(),
+                History::FormattedDictionary(dictionary) => dictionary.content.len(),
             });
         self.state.parameters = self
             .state
@@ -974,6 +1214,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                     compression_level,
                 ),
                 last_huff_table: None,
+                huf_repeat: HufRepeat::None,
                 huff_cache: None,
                 fse_cache: [None, None, None],
                 fse_tables: FseTables::new(),
@@ -986,6 +1227,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 compressed_literals: true,
                 history: None,
                 dictionary_id: None,
+                dictionary_table_hash_log: None,
                 blocks_written: 0,
                 target_c_block_size: 0,
                 ldm_hash_log: 0,
@@ -1502,19 +1744,34 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // A fresh frame starts a fresh input buffer. Only the streaming API enables the exact
         // accounting in `stream_start`; every other caller keeps the historical fixed period.
         self.state.matcher.reset_stream_segment();
+        // The attached CDict's table width is a property of the dictionary, not of the working
+        // parameters (which for an attached dictionary are adjusted for the source alone).
+        if let Some(hash_log) = self.state.dictionary_table_hash_log {
+            self.state.matcher.set_dictionary_table_hash_log(hash_log);
+        }
         // `ZSTD_loadDictionaryContent`: the dictionary goes into the match state before the first
         // block, as history. Only its tail matters when it is longer than the window - an offset
         // can never reach past the window, so the bytes the search cannot address are dropped
         // rather than kept and ignored.
+        // A formatted dictionary's tables are installed after the frame-scoped entropy reset
+        // below, so they are taken out here while the content is moved into the matcher.
+        let mut dictionary_entropy = None;
         if let Some(history) = self.state.history.take() {
-            // Both variants seed the same way today: this crate does not yet load a formatted
-            // dictionary's entropy tables, so the *content* is all either one contributes. The
-            // match is exhaustive so that adding that load later cannot be forgotten here.
             let (content, is_prefix) = match history {
                 History::Dictionary(content) => (content, false),
+                History::FormattedDictionary(mut dictionary) => {
+                    let content = core::mem::take(&mut dictionary.content);
+                    dictionary_entropy = Some(dictionary);
+                    (content, false)
+                }
                 History::Prefix(content) => (content, true),
             };
             let window = self.state.matcher.window_size() as usize;
+            // An attached CDict is not cut to the window either: the reference keeps it in its own
+            // match state, and the whole dictionary stays reachable by offset even when the
+            // working window is narrower (a 409-byte source attaches with wlog 10 against a 51 KiB
+            // dictionary). Cutting it here left the dictionary table addressing 1 KiB of content.
+            let attached_dictionary = self.state.dictionary_table_hash_log.is_some();
             // A prefix is *not* cut to the window. `ZSTD_window_update` keeps every dictionary
             // byte, and `ZSTD_getLowestPrefixIndex` answers `window.dictLimit` while the whole
             // dictionary is within one window of the current chunk - so a dictionary larger than
@@ -1522,7 +1779,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             // when its offset exceeds the window the frame declares. Measured: a 1 MiB patch, a
             // 256 KiB source and a 19-bit window have the reference emitting a 130 948-byte match
             // at offset 1 043 034.
-            let tail = if !is_prefix && content.len() > window {
+            let tail = if !is_prefix && !attached_dictionary && content.len() > window {
                 content[content.len() - window..].to_vec()
             } else {
                 content
@@ -1546,10 +1803,27 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             self.state.matcher.seed_history(tail);
         }
         self.state.last_huff_table = None;
+        self.state.huf_repeat = HufRepeat::None;
         self.state.rep_offsets = self.state.rep_start;
         // Repeat-table mode refers to a table from an earlier block of the same
         // frame, so a reused compressor must not carry one over into the next one.
         self.state.fse_tables = FseTables::new();
+        // `ZSTD_loadCEntropy`: a formatted dictionary's tables are the *previous* block's tables
+        // for the frame's first block. They stay there only until the first block overwrites them
+        // through the ordinary block path; nothing special marks the second block, and a reused
+        // compressor cannot carry them into its next frame because the reset above clears them.
+        if let Some(dictionary) = dictionary_entropy {
+            self.state.last_huff_table = Some(dictionary.huff);
+            self.state.huf_repeat = dictionary.huf_repeat;
+            self.state.rep_offsets = dictionary.rep_offsets;
+            let tables = &mut self.state.fse_tables;
+            tables.ll_previous = Some(dictionary.ll);
+            tables.ml_previous = Some(dictionary.ml);
+            tables.of_previous = Some(dictionary.of);
+            tables.ll_repeat = dictionary.ll_repeat;
+            tables.ml_repeat = dictionary.ml_repeat;
+            tables.of_repeat = dictionary.of_repeat;
+        }
         #[cfg(feature = "hash")]
         if reset_hasher {
             self.hasher.reset();

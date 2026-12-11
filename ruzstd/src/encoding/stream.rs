@@ -288,6 +288,16 @@ pub struct CompressStream {
 }
 
 impl CompressStream {
+    /// `-D` on a streaming run: a dictionary file's content, and the id the frame names.
+    ///
+    /// May be called after [`Self::new`] and before the first chunk; the reference requires the
+    /// same (`ZSTD_CCtx_loadDictionary` is only legal in the init stage). A formatted file keeps
+    /// its tables, a raw one is content only - [`FrameCompressor::set_dictionary`] makes that
+    /// decision from the magic, so both entry points share one rule.
+    pub fn set_dictionary(&mut self, content: alloc::vec::Vec<u8>, id: Option<u32>) {
+        self.inner.set_dictionary(content, id);
+    }
+
     /// An encoder for `level`, with the same defaults as [`FrameCompressor::new`]: the checksum on,
     /// the content size written when it is known.
     ///

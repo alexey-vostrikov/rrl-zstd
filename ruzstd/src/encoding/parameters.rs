@@ -857,6 +857,25 @@ pub fn default_parameters(
     }
 }
 
+/// `round(log2(n))` for a positive integer, without pulling `std`'s `f64` methods into `no_std`.
+///
+/// `window_blocks` is a count of 128 KiB blocks and is normally a power of two, where this equals
+/// `ilog2`. For the sizes in between, rounding happens at the geometric midpoint
+/// `sqrt(lower * upper)`, not the arithmetic one: `23` is closer to `32` than to `16` in log space,
+/// so it rounds to `5`. Squaring both sides avoids a square root and `f64`; the `u128`
+/// intermediate cannot overflow for a `usize` input.
+fn round_log2(n: usize) -> u32 {
+    let n = n.max(1) as u128;
+    let bits = 128 - n.leading_zeros();
+    let lower = 1u128 << (bits - 1);
+    let upper = 1u128 << bits;
+    if n * n >= lower * upper {
+        bits
+    } else {
+        bits - 1
+    }
+}
+
 impl CompressionParameters {
     /// `printActualCParams`'s line (`zstdcli.c:770`): the reference's own seven columns.
     ///
@@ -868,7 +887,7 @@ impl CompressionParameters {
     /// `wlog` is derived from this crate's window, which is kept in 128 KiB blocks; `strategy` is
     /// the reference's enum number, where `lazy` and `lazy2` are 4 and 5.
     pub fn display_line(&self) -> alloc::string::String {
-        let wlog = 17 + (self.window_blocks.max(1) as f64).log2().round() as u32;
+        let wlog = 17 + round_log2(self.window_blocks);
         let strategy = match self.strategy {
             Strategy::Fast => 1,
             Strategy::DFast => 2,
@@ -2641,5 +2660,35 @@ mod tests {
         // A strategy is always named, never substituted: 22 is `btultra2` everywhere.
         assert_eq!(large(22).strategy, Strategy::BtUltra2);
         assert_eq!(tiny(22).strategy, Strategy::BtUltra2);
+    }
+
+    /// `round_log2` has to agree with `f64::round(log2(n))` without using `std`; the geometric
+    /// midpoint is the part a naive arithmetic-midpoint version gets wrong (23 rounds to 5, not 4).
+    #[test]
+    fn round_log2_rounds_at_the_geometric_midpoint() {
+        use super::round_log2;
+        for (n, expected) in [
+            (1, 0),
+            (2, 1),
+            (3, 2),
+            (4, 2),
+            (5, 2),
+            (6, 3),
+            (7, 3),
+            (8, 3),
+            (15, 4),
+            (16, 4),
+            (22, 4),
+            (23, 5),
+            (24, 5),
+            (31, 5),
+            (32, 5),
+            (128, 7),
+            (181, 7),
+            (182, 8),
+            (256, 8),
+        ] {
+            assert_eq!(round_log2(n), expected, "n = {n}");
+        }
     }
 }

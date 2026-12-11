@@ -8103,7 +8103,7 @@ impl MatchGenerator {
                                 break;
                             }
                             let len = 4 + count_forward_fast(&buf, 0, src + 4, ip0 + 4, iend);
-                            std::mem::swap(&mut rep1, &mut rep2);
+                            core::mem::swap(&mut rep1, &mut rep2);
                             let h = fh.at(&buf, ip0);
                             table[h] = (dropped + ip0 + 1) as u32;
                             store!(ip0, 1, rep1, len);

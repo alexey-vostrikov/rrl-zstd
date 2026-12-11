@@ -374,7 +374,6 @@ fn formatted_dictionary_loads_its_entropy_tables() {
     use crate::encoding::stream::{CompressStream, EndDirective};
     use crate::encoding::{CompressionLevel, FrameCompressor};
     use alloc::vec::Vec;
-    use core::convert::TryInto;
     use std::fs;
 
     let dictionary =

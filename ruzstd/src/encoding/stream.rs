@@ -2383,7 +2383,10 @@ mod tests {
     #[test]
     fn session_reset_mid_frame_leaves_a_truncated_prefix_and_a_clean_next_frame() {
         let level = CompressionLevel::numeric(3);
-        let first = source(600_000);
+        // The decoder keeps one window of an open frame's history before it releases bytes, and
+        // this level's unknown-size window is 2 MiB. Three megabytes therefore leave about a
+        // megabyte of the truncated frame that it can hand back before it reports the missing end.
+        let first = source(3_000_000);
         let second = pledged_payload(50_000);
         let mut encoder = CompressStream::new(level);
         let mut out = alloc::vec![0u8; 1 << 20];
@@ -2430,6 +2433,10 @@ mod tests {
         let mut decoded = Vec::new();
         let read = decoder.read_to_end(&mut decoded);
         assert!(read.is_err(), "оборванный кадр обязан дать ошибку в конце");
+        assert!(
+            !decoded.is_empty(),
+            "оборванный кадр обязан отдать хотя бы начало первого куска"
+        );
         assert!(
             decoded.len() < first.len() && first.starts_with(&decoded),
             "оборванный кадр обязан отдать начало первого куска, получено {} байт",

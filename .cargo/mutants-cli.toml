@@ -24,11 +24,15 @@
 # `ruzstd/src/cli/`. The selection is printed in the shard output, and `--config` replaces the
 # default file rather than merging with it, so there is no chance of measuring under a mixture.
 #
+# The features are exactly `scripts/metrics.sh`'s shipped surface. `cli` is what makes the binary
+# and its 62 tests exist; `zlib`, `lz4` and `lzma` are what make the format dispatch in `main` real
+# rather than a compiled-out refusal, and without `lzma` one of the 62 tests is `cfg`-ed out. The
+# library config keeps the smaller set because those files do not call the other codecs.
+#
 # Everything not mentioned here is deliberately the same as the library config: `copy_target`
 # (private build dir per shard), debug info off at the harness level, and the build timeout
-# multiplier. The features repeat `dict_builder` and `fuzz_exports` so that the two reports still
-# describe one crate; `cli` already implies `std`.
-features = ["dict_builder", "fuzz_exports", "cli"]
+# multiplier.
+features = ["cli", "dict_builder", "zlib", "lz4", "lzma", "fuzz_exports"]
 additional_cargo_test_args = ["--test=cli"]
 copy_target = true
 build_timeout_multiplier = 4.0

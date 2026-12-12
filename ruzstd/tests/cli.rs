@@ -3566,3 +3566,149 @@ fn parser_suffix_boundaries_are_exact() {
         stderr(&syntax)
     );
 }
+
+/// Every name in `apply_name_presets` is a different preset: `unzstd`/`gunzip` decode, the
+/// `zstdcat` family decodes to stdout and passes a non-frame through, and the `lzma`/`xz`/`lz4`
+/// names select their container in both directions. A symlink is the only way to reach them.
+#[test]
+fn every_name_preset_selects_its_own_meaning() {
+    let scratch = Scratch::new("name-presets");
+    let original = fs::read(scratch.input("tmp", 12_000)).unwrap();
+
+    let frame = run(&scratch, &["-q", "-c", "tmp"]);
+    let gzip = run(&scratch, &["-q", "--format=gzip", "-c", "tmp"]);
+    let xz = run(&scratch, &["-q", "--format=xz", "-c", "tmp"]);
+    let lzma = run(&scratch, &["-q", "--format=lzma", "-c", "tmp"]);
+    let lz4 = run(&scratch, &["-1", "-q", "--format=lz4", "-c", "tmp"]);
+    for (name, output) in [
+        ("f.zst", &frame),
+        ("f.gz", &gzip),
+        ("f.xz", &xz),
+        ("f.lzma", &lzma),
+        ("f.lz4", &lz4),
+    ] {
+        assert_eq!(0, code(output), "{name}: {}", stderr(output));
+        fs::write(scratch.file(name), &output.stdout).unwrap();
+    }
+
+    for (program, file) in [
+        ("unzstd", "f.zst"),
+        ("gunzip", "f.gz"),
+        ("unxz", "f.xz"),
+        ("unlzma", "f.lzma"),
+        ("unlz4", "f.lz4"),
+    ] {
+        let link = link_as(&scratch, program);
+        let output = run_program(&link, &scratch.path, &["-q", "-c", file], None);
+        assert_eq!(0, code(&output), "{program}: {}", stderr(&output));
+        assert_eq!(original, output.stdout, "{program}");
+    }
+
+    // The cat family writes to stdout without `-c` and passes a non-frame through.
+    fs::write(scratch.file("plain"), b"not a frame\n").unwrap();
+    for program in ["zstdcat", "zcat", "gzcat"] {
+        let link = link_as(&scratch, program);
+        let output = run_program(&link, &scratch.path, &["-q", "f.zst"], None);
+        assert_eq!(0, code(&output), "{program}: {}", stderr(&output));
+        assert_eq!(original, output.stdout, "{program} decodes");
+
+        let copied = run_program(&link, &scratch.path, &["-q", "plain"], None);
+        assert_eq!(0, code(&copied), "{program}: {}", stderr(&copied));
+        assert_eq!(b"not a frame\n", copied.stdout.as_slice(), "{program} copies");
+    }
+
+    // The three container names select their format on compression, too.
+    for (program, magic) in [
+        ("xz", &[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00][..]),
+        ("lzma", &[0x5d, 0x00][..]),
+    ] {
+        let link = link_as(&scratch, program);
+        let output = run_program(&link, &scratch.path, &["-q", "-c", "tmp"], None);
+        assert_eq!(0, code(&output), "{program}: {}", stderr(&output));
+        assert_eq!(magic, &output.stdout[..magic.len()], "{program}");
+    }
+    let link = link_as(&scratch, "lz4");
+    let output = run_program(&link, &scratch.path, &["-1", "-q", "-c", "tmp"], None);
+    assert_eq!(0, code(&output), "lz4: {}", stderr(&output));
+    assert_eq!(&[0x04, 0x22, 0x4d, 0x18], &output.stdout[..4]);
+}
+
+/// `record` keeps one entry per key: the same no-effect/refused key twice is one line, not two.
+/// `note` is printed only at `-v`, and `--format=zstd` is the key that has a note to give.
+#[test]
+fn duplicate_refusals_are_recorded_once_and_notes_need_verbose() {
+    let scratch = Scratch::new("record-note");
+    scratch.input("tmp", 256);
+
+    let twice = run(&scratch, &["--trace=a", "--trace=b", "-c", "tmp"]);
+    assert_eq!(1, code(&twice));
+    assert_eq!(
+        1,
+        stderr(&twice).matches("--trace refused").count(),
+        "{}",
+        stderr(&twice)
+    );
+
+    let noted = run(&scratch, &["-v", "--format=zstd", "-c", "tmp"]);
+    assert_eq!(0, code(&noted), "{}", stderr(&noted));
+    assert!(
+        stderr(&noted).contains("zstd: note: --format=zstd: this is the default format"),
+        "{}",
+        stderr(&noted)
+    );
+    let quiet = run(&scratch, &["--format=zstd", "-c", "tmp"]);
+    assert_eq!(0, code(&quiet), "{}", stderr(&quiet));
+    assert!(
+        !stderr(&quiet).contains("--format=zstd:"),
+        "notes need -v: {}",
+        stderr(&quiet)
+    );
+}
+
+/// Two more reader edges: `INT_MAX` itself is not an i32 overflow, and a thread count past
+/// `UINT32_MAX` is the unsigned reader's sentence rather than the generic bad-key one.
+#[test]
+fn int_max_and_thread_overflow_are_not_crossed() {
+    let scratch = Scratch::new("reader-edges");
+    scratch.input("tmp", 256);
+
+    let adapt = run(&scratch, &["-q", "--adapt=min=2147483647", "-c", "tmp"]);
+    assert_eq!(0, code(&adapt), "{}", stderr(&adapt));
+    let just_past = run(&scratch, &["-q", "--adapt=min=2147483648", "-c", "tmp"]);
+    assert_eq!(1, code(&just_past));
+    assert_eq!("error: numeric value overflows 32-bit int \n", stderr(&just_past));
+
+    let threads = run(
+        &scratch,
+        &["-q", "--threads=99999999999999999999", "-c", "tmp"],
+    );
+    assert_eq!(1, code(&threads));
+    assert_eq!(
+        "error: numeric value overflows 32-bit unsigned int \n",
+        stderr(&threads)
+    );
+}
+
+/// The default `--maxdict` is 110 KiB, not zero: a training run without the flag still writes a
+/// dictionary with a real body. (`110 * 1024` and `110 / 1024` differ by the whole body.)
+#[test]
+fn the_default_dictionary_size_is_not_zero() {
+    let scratch = Scratch::new("default-maxdict");
+    let mut samples = Vec::new();
+    for index in 0..8 {
+        let name = format!("s{index}");
+        let body: Vec<u8> = (0..512).map(|i| (i % 251) as u8).collect();
+        fs::write(scratch.file(&name), body).unwrap();
+        samples.push(name);
+    }
+    let mut args = vec!["-q", "--train", "-o", "d.dict"];
+    args.extend(samples.iter().map(String::as_str));
+    let trained = run(&scratch, &args);
+    assert_eq!(0, code(&trained), "{}", stderr(&trained));
+    let len = fs::metadata(scratch.file("d.dict")).unwrap().len();
+    assert!(
+        len > 256,
+        "the default dictionary must have a body: {} bytes",
+        len
+    );
+}

@@ -103,6 +103,16 @@ SNAPSHOT=${SNAPSHOT:-HEAD}
 TIMEOUT=${TIMEOUT:-60}
 mkdir -p "$STATE/logs"
 
+# The LIST and PRE-FLIGHT containers mount this directory before any shard has made it. Docker
+# creates a missing bind-mount source on the HOST as root, and every later build in it then dies on
+# `/target/debug: Permission denied` - so it is created here, as us, and checked by name.
+LIST_CACHE="$HOME/.cache/rrl/mutcache-${SHARD_PREFIX}0/target"
+if [ -e "$LIST_CACHE" ] && [ "$(stat -c %u "$LIST_CACHE")" != "$(id -u)" ]; then
+  printf 'ERROR: %s belongs to uid %s, not %s\n' "$LIST_CACHE" "$(stat -c %u "$LIST_CACHE")" "$(id -u)" >&2
+  exit 2
+fi
+mkdir -p "$LIST_CACHE"
+
 # I/O and CPU share. The percentages are per RUN, split across shards below; see the header.
 DISK_WRITE_MB=${DISK_WRITE_MB:-3000}   # measured ceiling, MiB/s
 DISK_IOPS=${DISK_IOPS:-73700}          # measured ceiling, 4 KiB writes
@@ -205,7 +215,7 @@ run_xtask() {   # run_xtask <args for xtask mutants ...>
 #    into four contiguous chunks gives chunk 0 = A[0:182] and chunk 2 = A[364:546] = A[0:182], and
 #    `round-robin` gives every shard the same set twice whenever the half-length divides by the
 #    shard count (364 = 4 x 91). Both "defects" were this duplication, not the shard modes.
-LIST_RAW=$(run_in_container "mutlist-$$" "$REPO" "$HOME/.cache/rrl/mutcache-${SHARD_PREFIX}0/target" \
+LIST_RAW=$(run_in_container "mutlist-$$" "$REPO" "$LIST_CACHE" \
         "cd /w && cargo mutants $CONFIG_OPT --list --file $FILE" 2>&1)
 if ! grep -q '\.rs:[0-9]' <<<"$LIST_RAW"; then
   printf 'ERROR: could not list mutants for %s\n%s\n' "$FILE" "$LIST_RAW" >&2
@@ -240,7 +250,7 @@ PREFLIGHT=0
 for entry in "${SHARD_RES[@]}"; do
   i=${entry%%:*}; rx=${entry#*:}
   [ "$rx" = "-" ] && continue
-  n=$(run_in_container "mutcheck-$i-$$" "$REPO" "$HOME/.cache/rrl/mutcache-${SHARD_PREFIX}0/target" \
+  n=$(run_in_container "mutcheck-$i-$$" "$REPO" "$LIST_CACHE" \
         "cd /w && cargo mutants $CONFIG_OPT --list --file $FILE --re '\\.rs:$rx:' 2>/dev/null" 2>&1 \
         | grep '\.rs:[0-9]' | sed 's/[[:space:]]*$//' | sort -u | grep -c '\.rs:[0-9]')
   PREFLIGHT=$((PREFLIGHT + n))

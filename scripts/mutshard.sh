@@ -291,6 +291,18 @@ done
 
 for p in "${pids[@]}"; do wait "$p"; done
 
+# Collect each shard's result files BEFORE the report: `cargo-mutants` writes them inside the
+# worktree, while `xtask mutants report` reads `$STATE/out/$tag/shardN`. The copy lived here until
+# the Rust rewrite and was dropped with the old shell summary; the report then found no directory
+# and called every run an error even though the mutants had been measured.
+for i in "${idx[@]}"; do
+  wt="$HOME/.cache/rrl/wt-${SHARD_PREFIX}shard$i"
+  dst="$STATE/out/$tag/shard$i"
+  mkdir -p "$dst"
+  cp -f "$wt/mutants.out"/{caught,missed,timeout,unviable}.txt "$dst/" 2>/dev/null || true
+  cp -f "$wt/mutants.out/outcomes.json" "$dst/" 2>/dev/null || true
+done
+
 # The summary counts RUNS, not mutants, and for a module declared twice a run is doubled. The old
 # shell derived the unique numbers from the log; `xtask mutants report` derives them from the same
 # `mutants.out/` files this loop has just copied, category by category after deduplication. That

@@ -118,6 +118,22 @@ fi
 CPU_SHARES=${CPU_SHARES:-512}
 NICE_LEVEL=${NICE_LEVEL:-10}
 
+# Which measurement surface this path belongs to. `--config` REPLACES `.cargo/mutants.toml`
+# (cargo-mutants 27.1.0: "Read configuration from this file instead of ..."), so the choice is one
+# file or the other, never a merge. The CLI needs both a feature and a test target that the library
+# surface deliberately does not pay for; `.cargo/mutants-cli.toml` states the measured reason.
+case "$FILE" in
+  ruzstd/src/cli/*|ruzstd/src/cli.rs)
+    CONFIG_OPT="--config .cargo/mutants-cli.toml"
+    SURFACE="cli: features=dict_builder,fuzz_exports,cli, tests=--test=cli"
+    ;;
+  *)
+    CONFIG_OPT=""
+    SURFACE="lib: features=dict_builder,fuzz_exports, tests=--lib"
+    ;;
+esac
+printf 'surface: %s\n' "$SURFACE"
+
 tag=$(printf '%s' "$FILE" | tr '/' '_')
 # Outcomes from an earlier run of the same file must not be mixed into this one: the report reads
 # these directories, not the logs, and a stale category would move a count.
@@ -185,7 +201,7 @@ run_xtask() {   # run_xtask <args for xtask mutants ...>
 #    `round-robin` gives every shard the same set twice whenever the half-length divides by the
 #    shard count (364 = 4 x 91). Both "defects" were this duplication, not the shard modes.
 LIST_RAW=$(run_in_container "mutlist-$$" "$REPO" "$HOME/.cache/rrl/mutcache-0/target" \
-        "cd /w && cargo mutants --list --file $FILE" 2>&1)
+        "cd /w && cargo mutants $CONFIG_OPT --list --file $FILE" 2>&1)
 if ! grep -q '\.rs:[0-9]' <<<"$LIST_RAW"; then
   printf 'ERROR: could not list mutants for %s\n%s\n' "$FILE" "$LIST_RAW" >&2
   exit 2
@@ -220,7 +236,7 @@ for entry in "${SHARD_RES[@]}"; do
   i=${entry%%:*}; rx=${entry#*:}
   [ "$rx" = "-" ] && continue
   n=$(run_in_container "mutcheck-$i-$$" "$REPO" "$HOME/.cache/rrl/mutcache-0/target" \
-        "cd /w && cargo mutants --list --file $FILE --re '\\.rs:$rx:' 2>/dev/null" 2>&1 \
+        "cd /w && cargo mutants $CONFIG_OPT --list --file $FILE --re '\\.rs:$rx:' 2>/dev/null" 2>&1 \
         | grep '\.rs:[0-9]' | sed 's/[[:space:]]*$//' | sort -u | grep -c '\.rs:[0-9]')
   PREFLIGHT=$((PREFLIGHT + n))
 done
@@ -246,7 +262,7 @@ for entry in "${SHARD_RES[@]}"; do
   mkdir -p "$cache"
   log="$STATE/logs/shard${i}_$tag.log"
   run_in_container "mutshard-$i-$$" "$wt" "$cache" \
-    "cd /w && cargo mutants --file $FILE -j 1 --re '\\.rs:$rx:' --timeout $TIMEOUT" \
+    "cd /w && cargo mutants $CONFIG_OPT --file $FILE -j 1 --re '\\.rs:$rx:' --timeout $TIMEOUT" \
     > "$log" 2>&1 &
   pids+=($!); idx+=("$i")
 done

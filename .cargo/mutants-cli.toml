@@ -1,0 +1,34 @@
+# Mutation testing for the command line binary, kept next to `.cargo/mutants.toml`.
+#
+# WHY A SECOND FILE AND NOT ONE MORE FEATURE IN THE FIRST
+#
+# The library and the CLI are two different measurement surfaces, and one configuration cannot
+# describe both:
+#
+# - `cli` is a `required-features` of the `zstd` bin. Without it `src/cli/main.rs` and
+#   `src/cli/args.rs` are not built at all: a mutant in `args.rs` "builds" in 0 s and is reported
+#   MISSED because the file was never recompiled. That is not a weak test, it is a measurement
+#   that did not happen. Measured before this file existed:
+#
+#       --features dict_builder,fuzz_exports            build 0s   MISSED
+#       --features dict_builder,fuzz_exports,cli        build 1s   MISSED
+#
+# - The CLI's tests live in `ruzstd/tests/cli.rs`, an integration target. The library config pins
+#   `additional_cargo_test_args = ["--lib"]`, which does not run them; even with `cli` enabled the
+#   mutant stays MISSED with a 1 s build. `--test=cli` is the target that actually runs the 62
+#   checks (measured baseline: 9 s build + 59 s test).
+#
+# Putting `cli` and `--test=cli` into `.cargo/mutants.toml` would make every one of the other 58
+# library files pay for building the binary and running the CLI suite on every mutant. So the two
+# surfaces stay separate, and `scripts/mutshard.sh` selects this file for paths under
+# `ruzstd/src/cli/`. The selection is printed in the shard output, and `--config` replaces the
+# default file rather than merging with it, so there is no chance of measuring under a mixture.
+#
+# Everything not mentioned here is deliberately the same as the library config: `copy_target`
+# (private build dir per shard), debug info off at the harness level, and the build timeout
+# multiplier. The features repeat `dict_builder` and `fuzz_exports` so that the two reports still
+# describe one crate; `cli` already implies `std`.
+features = ["dict_builder", "fuzz_exports", "cli"]
+additional_cargo_test_args = ["--test=cli"]
+copy_target = true
+build_timeout_multiplier = 4.0

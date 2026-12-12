@@ -71,7 +71,9 @@ queue() {
     ruzstd/src/dictionary/reservoir.rs \
     ruzstd/src/blocks/literals_section.rs \
     ruzstd/src/blocks/sequence_section.rs \
-    ruzstd/src/decoding/literals_section_decoder.rs
+    ruzstd/src/decoding/literals_section_decoder.rs \
+    ruzstd/src/cli/args.rs \
+    ruzstd/src/cli/main.rs
   ( cd "$REPO" && find ruzstd/src -name '*.rs' | sort ) | grep -v -E "$LISTED"
 }
 
@@ -83,12 +85,17 @@ queue() {
 # minute, marking each one done, and exited 0. A measurement tool that silently skips its subject
 # is worse than one that stops: a failure to run `--list` now aborts the queue.
 site_count() {
-  local out
+  local out config_opt=""
+  # The CLI files are measured with `.cargo/mutants-cli.toml` (see its header): the listing itself
+  # finds their sites either way, but the queue must not pair a cli file with the library surface.
+  case "$1" in
+    ruzstd/src/cli/*|ruzstd/src/cli.rs) config_opt="--config .cargo/mutants-cli.toml" ;;
+  esac
   out=$(docker run --rm \
         -v "$REPO:/w" -v "$CARGO_VOLUME:/cargo" \
         -w /w -u 1000:1000 -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TERM_COLOR=never \
         -e PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-        "$IMAGE" sh -c "cd /w && cargo mutants --list --file $1; echo __EXIT=\$?" 2>&1)
+        "$IMAGE" sh -c "cd /w && cargo mutants $config_opt --list --file $1; echo __EXIT=\$?" 2>&1)
   case "$out" in
     *__EXIT=0*) ;;
     *)

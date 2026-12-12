@@ -1401,8 +1401,9 @@ fn a_file_that_is_not_a_frame_is_an_unsupported_format() {
 /// A legacy frame this build cannot decode is recognised by its magic and refused by version
 /// number, not with the generic `unsupported format` of an input it cannot identify.
 ///
-/// v0.2/v0.3 moved out of this list in ZSTD-6.3 and are decoded below; v0.4-v0.7 and v0.1 remain
-/// named refusals. v0.8 is the separate test after this one because it shares the v1.x magic.
+/// v0.2/v0.3 moved out of this list in ZSTD-6.3 and v0.4 in ZSTD-6.6; they are decoded below.
+/// v0.5-v0.7 and v0.1 remain named refusals. v0.8 is the separate test after this one because it
+/// shares the v1.x magic.
 #[test]
 fn unimplemented_legacy_frame_versions_are_refused_by_name() {
     let scratch = Scratch::new("legacy-versions");
@@ -1411,11 +1412,6 @@ fn unimplemented_legacy_frame_versions_are_refused_by_name() {
             "v01",
             &include_bytes!("fixtures/legacy/frame_v01.zst")[..],
             1,
-        ),
-        (
-            "v04",
-            &include_bytes!("fixtures/legacy/frame_v04.zst")[..],
-            4,
         ),
         (
             "v05",
@@ -1446,13 +1442,14 @@ fn unimplemented_legacy_frame_versions_are_refused_by_name() {
     }
 }
 
-/// The two legacy formats this build decodes come out of the CLI as `block.txt`, byte for byte.
+/// The three legacy formats this build decodes come out of the CLI as `block.txt`, byte for byte.
 #[test]
-fn v02_and_v03_fixtures_decode_through_the_cli() {
+fn v02_v03_and_v04_fixtures_decode_through_the_cli() {
     let scratch = Scratch::new("legacy-decode");
     for (name, frame) in [
         ("v02", &include_bytes!("fixtures/legacy/frame_v02.zst")[..]),
         ("v03", &include_bytes!("fixtures/legacy/frame_v03.zst")[..]),
+        ("v04", &include_bytes!("fixtures/legacy/frame_v04.zst")[..]),
     ] {
         fs::write(scratch.file(name), frame).unwrap();
         let output = run(&scratch, &["-d", "-c", name]);

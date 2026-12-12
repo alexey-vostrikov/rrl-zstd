@@ -89,11 +89,11 @@ fn v01_is_refused_by_name_from_both_spellings() {
 
 /// The legacy versions this build still has no parser for keep their named refusal.
 ///
-/// v0.2 and v0.3 are decoded now (see the tests below); v0.4-v0.7 are still recognised by magic
-/// and refused with their own number, never with a generic bad-magic error.
+/// v0.2, v0.3 and v0.4 are decoded now (see the tests below); v0.5-v0.7 are still recognised by
+/// magic and refused with their own number, never with a generic bad-magic error.
 #[test]
 fn unimplemented_legacy_fixtures_are_refused_with_their_version() {
-    for (frame, version) in [(V04, 4), (V05, 5), (V06, 6), (V07, 7)] {
+    for (frame, version) in [(V05, 5), (V06, 6), (V07, 7)] {
         let mut decoder = FrameDecoder::new();
         let error = decoder
             .reset(Cursor::new(frame))
@@ -123,10 +123,16 @@ fn decode_all(frame: &[u8]) -> Result<Vec<u8>, FrameDecoderError> {
     Ok(output)
 }
 
-/// Both fixtures decode to `block.txt` byte for byte, including the U+2019 apostrophe.
+/// All three supported fixtures decode to `block.txt` byte for byte, including U+2019.
 #[test]
-fn v02_and_v03_decode_the_fixture_byte_for_byte() {
-    for (frame, format) in [(V02, FrameFormat::V02), (V03, FrameFormat::V03)] {
+fn v02_v03_and_v04_decode_the_fixture_byte_for_byte() {
+    let mut decoded = 0;
+    for (frame, format) in [
+        (V02, FrameFormat::V02),
+        (V03, FrameFormat::V03),
+        (V04, FrameFormat::V04),
+    ] {
+        decoded += 1;
         let mut decoder = FrameDecoder::new();
         let mut output = vec![0u8; 1024];
         let written = decoder
@@ -147,6 +153,7 @@ fn v02_and_v03_decode_the_fixture_byte_for_byte() {
         assert!(!decoder.content_checksum_flag(), "legacy has no checksum");
         assert!(decoder.is_finished());
     }
+    assert_eq!(decoded, 3, "the report must cover all three versions");
 }
 
 /// The chunk API decodes the same fixtures when the input arrives in three-byte pieces.
@@ -154,8 +161,12 @@ fn v02_and_v03_decode_the_fixture_byte_for_byte() {
 /// This exercises the path `decompress_chunk` takes through the legacy decoder: incomplete input
 /// is a wait, the frame is opened when its last byte arrives, and output is drained across calls.
 #[test]
-fn v02_and_v03_decode_through_decompress_chunk() {
-    for (frame, format) in [(V02, FrameFormat::V02), (V03, FrameFormat::V03)] {
+fn v02_v03_and_v04_decode_through_decompress_chunk() {
+    for (frame, format) in [
+        (V02, FrameFormat::V02),
+        (V03, FrameFormat::V03),
+        (V04, FrameFormat::V04),
+    ] {
         let mut decoder = FrameDecoder::new();
         let mut collected = Vec::new();
         let mut offset = 0;
@@ -249,9 +260,13 @@ fn zero_offset_frame() -> Vec<u8> {
     frame
 }
 
-/// `reject_zero_offset` is the other real v0.2/v0.3 difference, and it is observable.
+/// `reject_zero_offset` and the initial `sequence.offset` are the v0.2/v0.3 difference.
+///
+/// v0.2 leaves `sequence.offset` at zero, so a first repeat code with literals computes offset 0
+/// and is rejected. v0.3 initialises it to 4, so the same sequence repeats four bytes back; the
+/// reference's v0.3 output is `ABCDEFGHwxyzwxyz`, checked against `ZSTDv03_decompress`.
 #[test]
-fn v02_rejects_a_zero_offset_and_v03_does_not() {
+fn v02_rejects_a_zero_offset_and_v03_repeats_its_initial_offset() {
     let frame = zero_offset_frame();
     match decode_all(&frame).expect_err("v0.2 rejects offset 0") {
         FrameDecoderError::LegacyDecodeError(LegacyDecodeError::Corrupt { reason, .. }) => {
@@ -260,12 +275,11 @@ fn v02_rejects_a_zero_offset_and_v03_does_not() {
         other => panic!("expected a named legacy corruption, got {:?}", other),
     }
 
-    // The same bytes with the v0.3 magic: offset 0 is accepted and reads from the output cursor.
+    // The same bytes with the v0.3 magic: `sequence.offset` starts at 4, so the repeat is 4.
     let mut v03 = frame;
     v03[0] = 0x23;
     let output = decode_all(&v03).expect("v0.3 has no zero-offset check");
-    assert_eq!(&output[..12], b"ABCDEFGHwxyz");
-    assert_eq!(&output[12..], &[0, 0, 0, 0]);
+    assert_eq!(output, b"ABCDEFGHwxyzwxyz");
 }
 
 /// A cut frame is a concrete, named truncation error that says which section and block ended.
@@ -306,6 +320,202 @@ fn an_explicit_legacy_format_is_refused_by_its_number() {
     match decoder.reset(Cursor::new(V08)).expect_err("no v0.7 parser") {
         FrameDecoderError::UnsupportedLegacyVersion { version } => assert_eq!(version, 7),
         other => panic!("expected UnsupportedLegacyVersion, got {:?}", other),
+    }
+}
+
+/// Pack bits in the order `BitReaderReversed` reads them: end marker, then `(nbits, value)`
+/// fields, each field most-significant bit first. The last byte is read from its most significant
+/// bit; earlier bytes follow. Leading zero padding puts the marker at a byte boundary.
+fn pack_reverse_bitstream(fields: &[(u8, u64)]) -> Vec<u8> {
+    let mut bits = Vec::new();
+    for &(nbits, value) in fields {
+        for shift in (0..nbits).rev() {
+            bits.push(((value >> shift) & 1) as u8);
+        }
+    }
+    let total = 1 + bits.len();
+    let mut read = vec![0u8; (8 - total % 8) % 8];
+    read.push(1);
+    read.extend_from_slice(&bits);
+    let mut output = vec![0u8; read.len() / 8];
+    let bytes = output.len();
+    for (index, bit) in read.into_iter().enumerate() {
+        output[bytes - 1 - index / 8] |= bit << (7 - index % 8);
+    }
+    output
+}
+
+/// Build the frame used to distinguish v0.4's conditional `prevOffset` update.
+///
+/// The raw block supplies 24 bytes of history. The compressed block has four sequences with
+/// literal lengths 1, 1, 1, 0 and offset codes 3 (offset 4), 4 (offset 8), 0 (repeat), 0
+/// (repeat). The third sequence repeats while it has a literal: v0.4 leaves `prevOffset` at 4,
+/// v0.3 has already replaced it with the second sequence's offset 8. The fourth sequence has no
+/// literals, so it reads that stale value directly.
+///
+/// `descriptor` is `Some(byte)` for a five-byte v0.4 header and `None` for a four-byte v0.3 header.
+fn conditional_prev_offset_frame(descriptor: Option<u8>) -> Vec<u8> {
+    let mut frame = match descriptor {
+        Some(byte) => vec![0x24, 0xB5, 0x2F, 0xFD, byte],
+        None => vec![0x23, 0xB5, 0x2F, 0xFD],
+    };
+    let raw = b"ABCDEFGHIJKLMNOPQRSTUVWX";
+    frame.extend_from_slice(&[0x40, 0x00, raw.len() as u8]);
+    frame.extend_from_slice(raw);
+
+    let bitstream = pack_reverse_bitstream(&[
+        // Initial LL (raw, 6 bits), offset (raw, 5 bits).
+        (6, 1),
+        (5, 3),
+        // Sequence 1: next LL state, next offset state, two offset bits.
+        (6, 1),
+        (5, 4),
+        (2, 0),
+        // Sequence 2: next LL state, next offset state, three offset bits.
+        (6, 1),
+        (5, 0),
+        (3, 0),
+        // Sequence 3: next LL state, next offset state.
+        (6, 0),
+        (5, 0),
+        // Sequence 4: next LL state, next offset state.
+        (6, 0),
+        (5, 0),
+    ]);
+
+    let literals = b"abc";
+    let mut body = vec![((literals.len() as u8) << 2) | 1, 0, 0];
+    body.extend_from_slice(literals);
+    // nbSeq=4, control 0x58 (LL raw, offset raw, ML RLE), no dumps, ML symbol 0 (length 4).
+    body.extend_from_slice(&[4, 0, 0x58, 0, 0]);
+    body.extend_from_slice(&bitstream);
+    frame.extend_from_slice(&[0x00, 0x00, body.len() as u8]);
+    frame.extend_from_slice(&body);
+    frame.extend_from_slice(&[0xC0, 0x00, 0x00]);
+    frame
+}
+
+/// v0.4's `if (offsetCode | !litLength)` update is observable, and v0.3's unconditional update
+/// produces different bytes from the same body. Both expectations were checked against the
+/// reference `ZSTDv04_decompress`/`ZSTDv03_decompress`.
+#[test]
+fn v04_prev_offset_update_is_conditional() {
+    let v04 = conditional_prev_offset_frame(Some(0));
+    assert_eq!(
+        decode_all(&v04).unwrap(),
+        b"ABCDEFGHIJKLMNOPQRSTUVWXaVWXabWXaVcXabWXabW"
+    );
+
+    let v03 = conditional_prev_offset_frame(None);
+    assert_eq!(
+        decode_all(&v03).unwrap(),
+        b"ABCDEFGHIJKLMNOPQRSTUVWXaVWXabWXaVcXabWXaVc"
+    );
+}
+
+/// The v0.4 fixture really has a zero window descriptor: `windowLog = 0 + 11`.
+#[test]
+fn v04_fixture_has_the_minimum_window_log() {
+    assert_eq!(V04[4], 0x00, "the fixture's fifth byte is the descriptor");
+    let mut decoder = FrameDecoder::new();
+    let mut output = vec![0u8; 1024];
+    decoder.decode_all(V04, &mut output).expect("v0.4 decodes");
+    assert_eq!(decoder.legacy_window_log(), Some(11));
+    assert_eq!(decoder.legacy_window_log(), Some((V04[4] & 15) + 11));
+}
+
+/// The low nibble is the window log offset: a different valid nibble still decodes the frame.
+#[test]
+fn v04_window_descriptor_low_nibble_is_parsed() {
+    let mut frame = V04.to_vec();
+    frame[4] = 0x05;
+    let mut decoder = FrameDecoder::new();
+    let mut output = vec![0u8; 1024];
+    let written = decoder
+        .decode_all(&frame, &mut output)
+        .expect("windowLog 16 is valid");
+    assert_eq!(&output[..written], BLOCK);
+    assert_eq!(decoder.legacy_window_log(), Some(16));
+}
+
+/// Bits 7-4 of the v0.4 window descriptor are reserved and must be zero, with a named error.
+#[test]
+fn v04_reserved_window_descriptor_bits_are_a_named_error() {
+    for descriptor in [0x10, 0x80, 0xF0] {
+        let mut frame = V04.to_vec();
+        frame[4] = descriptor;
+        match decode_all(&frame).expect_err("reserved descriptor nibble") {
+            FrameDecoderError::LegacyDecodeError(
+                LegacyDecodeError::ReservedWindowDescriptorBits { descriptor: got },
+            ) => assert_eq!(got, descriptor),
+            other => panic!("expected a named reserved-window error, got {:?}", other),
+        }
+        let error = decode_all(&frame).unwrap_err().to_string();
+        assert!(
+            error.contains("reserved") && error.contains("bits 7-4"),
+            "unexpected message: {}",
+            error
+        );
+    }
+}
+
+/// Turn a four-byte-magic legacy frame into a v0.4 frame by inserting the window descriptor.
+fn with_v04_header(frame: &[u8]) -> Vec<u8> {
+    let mut v04 = vec![0x24, 0xB5, 0x2F, 0xFD, 0x00];
+    v04.extend_from_slice(&frame[4..]);
+    v04
+}
+
+/// v0.4 keeps v0.3's two initial repeat values: `prevOffset = 4` and `sequence.offset = 4`.
+///
+/// The first synthetic frame's first sequence is LL=0/offset-code=0, so it reads `prevOffset`
+/// directly; the second has LL=4/offset-code=0, so it reads `sequence.offset`. Mutating either
+/// parameter to zero makes v0.4 produce different bytes.
+#[test]
+fn v04_initial_repeat_values_are_four() {
+    let repeat = with_v04_header(&repeat_offset_frame(0x23));
+    assert_eq!(decode_all(&repeat).unwrap(), b"ABCDEFGHEFGH");
+
+    let zero = with_v04_header(&zero_offset_frame());
+    assert_eq!(decode_all(&zero).unwrap(), b"ABCDEFGHwxyzwxyz");
+}
+
+/// A cut v0.4 frame names the section that ended, including the new window-descriptor header.
+#[test]
+fn a_truncated_v04_frame_names_the_missing_section() {
+    use ruzstd::decoding::errors::LegacyFrameSection;
+
+    match decode_all(&V04[..4]).expect_err("the descriptor is missing") {
+        FrameDecoderError::LegacyDecodeError(LegacyDecodeError::TruncatedFrame {
+            section: LegacyFrameSection::FrameHeader,
+            block_index: 0,
+            needed: 1,
+            available: 0,
+            ..
+        }) => {}
+        other => panic!("expected a frame-header truncation, got {:?}", other),
+    }
+
+    match decode_all(&V04[..100]).expect_err("the body is cut") {
+        FrameDecoderError::LegacyDecodeError(LegacyDecodeError::TruncatedFrame {
+            section: LegacyFrameSection::BlockBody,
+            block_index: 0,
+            needed: 187,
+            available: 92,
+            ..
+        }) => {}
+        other => panic!("expected a block-body truncation, got {:?}", other),
+    }
+
+    match decode_all(&V04[..197]).expect_err("the end header is cut") {
+        FrameDecoderError::LegacyDecodeError(LegacyDecodeError::TruncatedFrame {
+            section: LegacyFrameSection::BlockHeader,
+            block_index: 1,
+            needed: 3,
+            available: 2,
+            ..
+        }) => {}
+        other => panic!("expected a block-header truncation, got {:?}", other),
     }
 }
 

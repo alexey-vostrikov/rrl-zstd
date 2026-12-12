@@ -13,8 +13,8 @@ use crate::io::Read;
 ///   number `0xFD2FB528`. This is the default, and what [`read_frame_header`] expects.
 /// * [`FrameFormat::V07`] through [`FrameFormat::V02`] are the six legacy formats recognised by
 ///   this crate. Their magic numbers are `0xFD2FB527` down to `0xFD2FB522`, read little-endian
-///   exactly like the v1.x magic. A decoder dispatches them to the legacy parser: v0.2 and v0.3
-///   decode, and v0.4-v0.7 return
+///   exactly like the v1.x magic. A decoder dispatches them to the legacy parser: v0.2, v0.3 and
+///   v0.4 decode, and v0.5-v0.7 return
 ///   [`UnsupportedLegacyVersion`](crate::decoding::errors::FrameDecoderError::UnsupportedLegacyVersion).
 /// * [`FrameFormat::Zstd1Magicless`] is the same v1.x frame without those four bytes. The decoder
 ///   cannot recognise it by itself, so the caller has to say so before the first header. It is

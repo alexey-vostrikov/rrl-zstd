@@ -4,6 +4,44 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Decoder: v0.4 frames decode. `frame_v04.zst` (198 bytes) produces the registered 239-byte
+  `block.txt` byte for byte through `decode_all`, the CLI and `decompress_chunk`, so the three
+  supported legacy fixtures are 3 of 3. The fixture's fifth byte is `00`; `windowLog = (0 & 15) +
+  11 = 11` is asserted in `v04_fixture_has_the_minimum_window_log`, not assumed. The header path
+  reads the descriptor as `windowLog = (byte & 15) + 11`, refuses a non-zero high nibble with the
+  named `LegacyDecodeError::ReservedWindowDescriptorBits { descriptor }` (tested with `0x10`,
+  `0x80`, `0xF0`), and names a cut descriptor as `TruncatedFrame { section: FrameHeader }`.
+  `LegacyFormatParams` grew `window_descriptor`, `prev_offset_update` (`Always` for v0.2/v0.3,
+  `UnlessRepeatWithLiterals` for v0.4 - the `offsetCode | !litLength` repeat rule) and
+  `require_min_match_length`; `initial_prev_offset` already carried the v0.4 initial 4.
+
+  Correction to the premise: the reference v0.4 source still sets `sequence.offset = 4`
+  (`zstd_v04.c:2936`), merely as a separate statement from `seqState.prevOffset = 4`. "Stopped
+  touching `sequence.offset`" is therefore not a v0.3-to-v0.4 behaviour change. Modelling the
+  value as `initial_sequence_offset` exposed a real v0.3 bug instead: v0.3's first sequence with
+  LL>0 and offset code 0 reads `sequence.offset = 4`, not zero. `ZSTDv03_decompress` gives
+  `ABCDEFGHwxyzwxyz`; the old synthetic test expected zero fill and now asserts the reference
+  bytes.
+
+  The fixture cannot distinguish most of the parameters (its descriptor nibble is zero and no
+  sequence repeats with literals), so the red proofs use synthetic frames built by the tests.
+  `v04_prev_offset_update_is_conditional` uses a 57-byte frame whose third sequence repeats with
+  a literal and whose fourth reads the stale value: v0.4 ends `...abW`, v0.3 `...aVc`, both
+  checked against `ZSTDv04_decompress`/`ZSTDv03_decompress`. `v04_initial_repeat_values_are_four`
+  covers both initial values. Mutating `window_descriptor` to false, `prev_offset_update` to
+  `Always`, `initial_prev_offset` to 1, `initial_sequence_offset` to 0 or
+  `require_min_match_length` to false each turns its test red, and removing the reserved-nibble
+  check turns the named-error test red; logs are
+  `.work/zstd-6.6-red-{window_descriptor,prev_offset,initial_prev_offset,initial_sequence_offset,min_match,reserved_check}.txt`.
+  `op > oend_8` is a wild-copy guard tied to a fixed destination end and has no counterpart in a
+  `Vec`-buffered decoder; `matchLength < MINMATCH` cannot be produced by a decoded ML symbol
+  (which adds `MINMATCH`), so the v0.4 floor is a directly-called named guard, not a frame path.
+
+  Gates: corpus 90/90; windows 114/114 in both layouts; param-grid 70/70 in both; patch-from
+  64/64 in both; large-dictionary 2/2; dict-parity 18/18; legacy-fixtures 8/8; tests 645 dev /
+  644 release, 0 failed; clippy 0 with `-D warnings`; fmt clean;
+  `cargo check -p ruzstd --no-default-features` green; no `unsafe` added.
+
 * Decoder: v0.2 and v0.3 frames decode. `frame_v02.zst` and `frame_v03.zst` both produce the
   registered 239-byte `block.txt`, U+2019 apostrophe included, through `decode_all`, the CLI and
   `decompress_chunk` with input arriving in three-byte pieces. This is one legacy decoder, not two:
@@ -13,8 +51,8 @@ This document records the changes made between versions, starting with version 0
   the single version-selection point; the frame loop reads header, blocks, literals/sequences and
   output without a version branch. `NbSeqSchema` and `HuffmanTableScope` reserve the v0.5-v0.7
   sequence-count and v0.7 frame-context Huffman shapes, and `LegacyDecodeError` names truncation by
-  section, block and byte count instead of the reference's one `corruption_detected`. v0.4-v0.7 and
-  v0.1 stay `UnsupportedLegacyVersion`, never a panic.
+  section, block and byte count instead of the reference's one `corruption_detected`. At that point
+  v0.4-v0.7 and v0.1 stayed `UnsupportedLegacyVersion`, never a panic.
 
   The repository fixtures cannot redden a swap of `initial_prev_offset`: both first sequences have
   LL=11, so the reference reads `seq->offset` (0), not `seqState.prevOffset`. A synthetic 33-byte

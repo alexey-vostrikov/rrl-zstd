@@ -1,15 +1,28 @@
-//! The v0.2/v0.3 legacy decoders.
+//! The v0.2/v0.3/v0.4 legacy decoders.
 //!
 //! v0.2 and v0.3 are the same format. The normalised diff of the reference's `zstd_v02.c` and
 //! `zstd_v03.c` is 22 meaningful lines, and only two of them change decoding behaviour:
 //!
 //! * v0.2 rejects a zero sequence offset (`if (sequence.offset == 0) return ERROR(...)`); v0.3 has
 //!   no such check.
-//! * v0.2 starts `seqState.prevOffset` at 1; v0.3 starts it at 4 (`sequence.offset = 4` as well).
-//!   These are the first and second entries of the v1.x `INITIAL_REP_OFFSETS = [1, 4, 8]`.
+//! * v0.2 starts `seqState.prevOffset` at 1 and leaves `sequence.offset` at zero; v0.3 starts both
+//!   at 4 (`seqState.prevOffset = sequence.offset = 4`). These are the first and second entries of
+//!   the v1.x `INITIAL_REP_OFFSETS = [1, 4, 8]`.
+//!
+//! v0.4 is the first real break: the normalised diff against v0.3 is 59.17% similarity and 2 186
+//! changed lines. Four changes affect decoding:
+//!
+//! * The frame header grows from four bytes to five. Byte 4 is the window descriptor:
+//!   `windowLog = (byte & 15) + 11`, and bits 7-4 are reserved and must be zero.
+//! * `seqState.prevOffset` is updated only when `offsetCode | !litLength`: a repeat code with
+//!   literals does not move it.
+//! * `sequence.offset` is still initialised to 4, but as a separate statement from
+//!   `seqState.prevOffset`; v0.2's zero initial sequence offset cannot occur here.
+//! * `ZSTD_execSequence` adds the guard `op > oend_8 || matchLength < MINMATCH` in the
+//!   external-dictionary branch.
 //!
 //! Everything version-specific is therefore a field of [`LegacyFormatParams`], selected once by
-//! [`params_for`]. The frame loop below is one loop for both versions: header, then blocks, then
+//! [`params_for`]. The frame loop below is one loop for all versions: header, then blocks, then
 //! the literals and sequence sections of a compressed block, then output. There is no
 //! `if version == ...` anywhere in it.
 //!
@@ -59,6 +72,8 @@ const MAX_LITERAL_LENGTH: usize = 63;
 const MAX_MATCH_LENGTH: usize = 127;
 /// The reference's `MINMATCH`.
 const MIN_MATCH: usize = 4;
+/// `ZSTD_WINDOWLOG_ABSOLUTEMIN` in `zstd_v04.c`: the base of the window-descriptor nibble.
+const LEGACY_WINDOWLOG_ABSOLUTEMIN: u8 = 11;
 /// `MIN_CBLOCK_SIZE` in `zstd_v02.c`: `3 + (2 + 2 + 3 + 1)`.
 const MIN_COMPRESSED_BLOCK: usize = 11;
 /// `MaxOff` in `zstd_v02.c`.
@@ -105,6 +120,19 @@ pub(crate) enum HuffmanTableScope {
     FrameContext,
 }
 
+/// When a sequence moves `seqState.prevOffset`.
+///
+/// v0.2/v0.3 assign unconditionally (`seqState->prevOffset = seq->offset;`). v0.4 assigns only
+/// when `offsetCode | !litLength`: a repeat code (`offsetCode == 0`) with at least one literal
+/// keeps the previous value, the same repeat-offset rule v1.x uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrevOffsetUpdate {
+    /// Every sequence moves `prevOffset` to the previous sequence's offset.
+    Always,
+    /// A repeat code with literals leaves `prevOffset` where it was (v0.4).
+    UnlessRepeatWithLiterals,
+}
+
 /// Everything that differs between the legacy versions this decoder understands.
 ///
 /// The decoder takes this structure, never a version number: adding a version means adding a row
@@ -114,12 +142,31 @@ pub(crate) enum HuffmanTableScope {
 pub(crate) struct LegacyFormatParams {
     /// `seqState.prevOffset` before the first sequence of a compressed block.
     ///
-    /// v0.2: 1 (`INITIAL_REP_OFFSETS[0]`); v0.3: 4 (`INITIAL_REP_OFFSETS[1]`).
+    /// v0.2: 1 (`INITIAL_REP_OFFSETS[0]`); v0.3/v0.4: 4 (`INITIAL_REP_OFFSETS[1]`).
     pub initial_prev_offset: usize,
+    /// The `seq->offset` visible to the first sequence, before it has decoded one.
+    ///
+    /// v0.2 leaves this at zero (`memset` only); v0.3 and v0.4 set it to 4. It is what a first
+    /// sequence with a non-zero literal length reads when its offset code is zero.
+    pub initial_sequence_offset: usize,
     /// Whether a sequence whose computed offset is zero is an error.
     ///
-    /// v0.2: true. v0.3: false (the reference simply copies from the output cursor).
+    /// v0.2: true. v0.3/v0.4: false (the reference simply copies from the output cursor).
     pub reject_zero_offset: bool,
+    /// Whether the frame header carries the one-byte window descriptor introduced by v0.4.
+    ///
+    /// v0.2/v0.3: false, the header is exactly the magic. v0.4: true, the header is five bytes.
+    pub window_descriptor: bool,
+    /// When a sequence moves `seqState.prevOffset`.
+    pub prev_offset_update: PrevOffsetUpdate,
+    /// Whether a match shorter than [`MIN_MATCH`] is rejected.
+    ///
+    /// v0.4's `ZSTD_execSequence` has `op > oend_8 || matchLength < MINMATCH`. The first half is
+    /// a wild-copy guard tied to a fixed destination end; this decoder buffers into a `Vec` and
+    /// does not wild-copy, so only the match-length floor is representable. A decoded ML symbol
+    /// already adds [`MIN_MATCH`], so only a direct call can reach the guard; it is a named
+    /// defence in depth, not a path a frame can take.
+    pub require_min_match_length: bool,
     /// The sequence-count spelling this version uses.
     pub nb_seq_schema: NbSeqSchema,
     /// The lifetime of the Huffman table this version uses.
@@ -129,7 +176,11 @@ pub(crate) struct LegacyFormatParams {
 /// Parameters of v0.2 `0xFD2FB522`.
 pub(crate) const V02_PARAMS: LegacyFormatParams = LegacyFormatParams {
     initial_prev_offset: 1,
+    initial_sequence_offset: 0,
     reject_zero_offset: true,
+    window_descriptor: false,
+    prev_offset_update: PrevOffsetUpdate::Always,
+    require_min_match_length: false,
     nb_seq_schema: NbSeqSchema::U16Le,
     huffman_table_scope: HuffmanTableScope::PerBlock,
 };
@@ -137,7 +188,23 @@ pub(crate) const V02_PARAMS: LegacyFormatParams = LegacyFormatParams {
 /// Parameters of v0.3 `0xFD2FB523`.
 pub(crate) const V03_PARAMS: LegacyFormatParams = LegacyFormatParams {
     initial_prev_offset: 4,
+    initial_sequence_offset: 4,
     reject_zero_offset: false,
+    window_descriptor: false,
+    prev_offset_update: PrevOffsetUpdate::Always,
+    require_min_match_length: false,
+    nb_seq_schema: NbSeqSchema::U16Le,
+    huffman_table_scope: HuffmanTableScope::PerBlock,
+};
+
+/// Parameters of v0.4 `0xFD2FB524`.
+pub(crate) const V04_PARAMS: LegacyFormatParams = LegacyFormatParams {
+    initial_prev_offset: 4,
+    initial_sequence_offset: 4,
+    reject_zero_offset: false,
+    window_descriptor: true,
+    prev_offset_update: PrevOffsetUpdate::UnlessRepeatWithLiterals,
+    require_min_match_length: true,
     nb_seq_schema: NbSeqSchema::U16Le,
     huffman_table_scope: HuffmanTableScope::PerBlock,
 };
@@ -151,29 +218,33 @@ pub(crate) fn params_for(format: FrameFormat) -> Option<&'static LegacyFormatPar
     Some(match format {
         FrameFormat::V02 => &V02_PARAMS,
         FrameFormat::V03 => &V03_PARAMS,
+        FrameFormat::V04 => &V04_PARAMS,
         _ => return None,
     })
 }
 
 /// A decoded legacy frame, held whole.
 ///
-/// Legacy frames have no content size and no window descriptor, and a match may refer to any byte
-/// decoded earlier in the frame. Keeping the frame's output is therefore the simplest faithful
-/// history; the chunk API below serves it out in pieces. v0.2/v0.3 frames are small (the format
-/// predates long-distance matching), and this is a skeleton for the later legacy versions rather
-/// than a claim that every future one should be buffered this way.
+/// Legacy frames have no content size, and only v0.4 and later declare a window. A match may refer
+/// to any byte decoded earlier in the frame, so keeping the frame's output is the simplest faithful
+/// history; the chunk API below serves it out in pieces. v0.2/v0.3/v0.4 frames are small (the
+/// format predates long-distance matching), and this is a skeleton for the later legacy versions
+/// rather than a claim that every future one should be buffered this way.
 pub(crate) struct DecodedLegacyFrame {
     pub output: Vec<u8>,
     pub bytes_read: u64,
     pub blocks: usize,
+    /// `windowLog` from the v0.4+ window descriptor, or `None` when the header has no descriptor.
+    pub window_log: Option<u8>,
 }
 
-/// Decode one v0.2/v0.3 frame.
+/// Decode one v0.2/v0.3/v0.4 frame.
 ///
-/// `magic` is the four bytes already read by the caller's version dispatch; `source` starts at the
-/// first block header. The header stage validates that the magic is the one belonging to `format`,
-/// then the single loop reads block headers, block bodies, and for compressed bodies the literals
-/// and sequence sections. The version-specific parts come from `params`.
+/// `magic` is the four bytes already read by the caller's version dispatch; `source` starts after
+/// it. The header stage validates that the magic is the one belonging to `format`, reads the
+/// window descriptor when the version has one, then the single loop reads block headers, block
+/// bodies, and for compressed bodies the literals and sequence sections. The version-specific
+/// parts come from `params`.
 pub(crate) fn decode_frame(
     magic: [u8; 4],
     mut source: impl Read,
@@ -194,6 +265,21 @@ pub(crate) fn decode_frame(
 
     let mut output = Vec::new();
     let mut bytes_read = 4u64;
+    let mut window_log = None;
+
+    if params.window_descriptor {
+        let mut descriptor = [0u8; 1];
+        read_exact(
+            &mut source,
+            &mut descriptor,
+            Section::FrameHeader,
+            0,
+            bytes_read,
+        )?;
+        bytes_read += 1;
+        window_log = Some(decode_window_descriptor(descriptor[0])?);
+    }
+
     let mut block_index = 0usize;
 
     loop {
@@ -280,7 +366,20 @@ pub(crate) fn decode_frame(
         output,
         bytes_read,
         blocks: block_index,
+        window_log,
     })
+}
+
+/// Decode the v0.4 window descriptor byte into `windowLog`.
+///
+/// `windowLog = (byte & 15) + ZSTD_WINDOWLOG_ABSOLUTEMIN` (11), and bits 7-4 are reserved. The
+/// reference checks the reserved nibble before it returns the parameters, so a frame with garbage
+/// there is refused rather than decoded with a smaller or larger window.
+fn decode_window_descriptor(descriptor: u8) -> Result<u8, Error> {
+    if descriptor >> 4 != 0 {
+        return Err(Error::ReservedWindowDescriptorBits { descriptor });
+    }
+    Ok((descriptor & 0x0F) + LEGACY_WINDOWLOG_ABSOLUTEMIN)
 }
 
 /// Read exactly `buf.len()` bytes, turning a short source into a section-specific error.
@@ -833,7 +932,7 @@ fn decode_sequences(
     let mut literal_position = 0usize;
     let mut dump_position = 0usize;
     let mut state_prev_offset = params.initial_prev_offset;
-    let mut sequence_offset = 0usize;
+    let mut sequence_offset = params.initial_sequence_offset;
 
     for _ in 0..nb_sequences {
         let mut literal_length = ll_table.decode(&mut ll_state, &mut bits) as usize;
@@ -844,8 +943,6 @@ fn decode_sequences(
         } else {
             state_prev_offset
         };
-        // `seqState->prevOffset = seq->offset;` before the new offset is stored.
-        state_prev_offset = sequence_offset;
 
         if literal_length == MAX_LITERAL_LENGTH {
             literal_length = extend_length(
@@ -862,6 +959,14 @@ fn decode_sequences(
         let mut offset = OFFSET_PREFIX[offset_code as usize] + bits.get_bits(offset_bits) as usize;
         if offset_code == 0 {
             offset = previous_offset;
+        }
+        // v0.4: `if (offsetCode | !litLength) seqState->prevOffset = seq->offset;`, before
+        // `seq->offset` becomes the offset just decoded. v0.2/v0.3 assign unconditionally.
+        if params.prev_offset_update == PrevOffsetUpdate::Always
+            || offset_code != 0
+            || literal_length == 0
+        {
+            state_prev_offset = sequence_offset;
         }
 
         let mut match_length = ml_table.decode(&mut ml_state, &mut bits) as usize;
@@ -891,6 +996,7 @@ fn decode_sequences(
             literal_length,
             match_length,
             offset,
+            params,
             block_index,
             section_offset,
         )?;
@@ -971,9 +1077,17 @@ fn execute_sequence(
     literal_length: usize,
     match_length: usize,
     offset: usize,
+    params: &LegacyFormatParams,
     block_index: usize,
     section_offset: u64,
 ) -> Result<(), Error> {
+    if params.require_min_match_length && match_length < MIN_MATCH {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: section_offset,
+            reason: "match length is shorter than MINMATCH",
+        });
+    }
     if literal_length > literals.len() - *literal_position {
         return Err(Error::Corrupt {
             block_index,
@@ -1057,6 +1171,73 @@ fn read_symbol_table(
             }
             *position += used;
             Ok(SymbolTable::Fse(table))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_descriptor_is_low_nibble_plus_absolute_minimum() {
+        for (descriptor, window_log) in [(0x00, 11), (0x01, 12), (0x05, 16), (0x0F, 26)] {
+            assert_eq!(
+                decode_window_descriptor(descriptor).expect("valid descriptor"),
+                window_log
+            );
+        }
+    }
+
+    #[test]
+    fn window_descriptor_reserved_nibble_is_named() {
+        for descriptor in [0x10, 0x80, 0xF0] {
+            match decode_window_descriptor(descriptor) {
+                Err(Error::ReservedWindowDescriptorBits { descriptor: got }) => {
+                    assert_eq!(got, descriptor);
+                }
+                other => panic!("expected ReservedWindowDescriptorBits, got {:?}", other),
+            }
+        }
+    }
+
+    /// The decoded ML symbol already adds `MINMATCH`, so a frame cannot reach the v0.4 guard.
+    /// This calls the executor directly: v0.4 rejects a three-byte match by name, v0.3 copies it.
+    #[test]
+    fn v04_rejects_a_match_shorter_than_minmatch() {
+        let mut output = b"ABCD".to_vec();
+        let mut literal_position = 0usize;
+        execute_sequence(
+            &mut output,
+            b"",
+            &mut literal_position,
+            0,
+            MIN_MATCH - 1,
+            1,
+            &V03_PARAMS,
+            0,
+            0,
+        )
+        .expect("v0.3 has no match-length floor");
+        assert_eq!(output, b"ABCDDDD");
+
+        let mut output = b"ABCD".to_vec();
+        let mut literal_position = 0usize;
+        match execute_sequence(
+            &mut output,
+            b"",
+            &mut literal_position,
+            0,
+            MIN_MATCH - 1,
+            1,
+            &V04_PARAMS,
+            0,
+            0,
+        ) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert!(reason.contains("MINMATCH"), "unexpected reason: {}", reason);
+            }
+            other => panic!("expected a named short-match error, got {:?}", other),
         }
     }
 }

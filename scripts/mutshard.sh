@@ -130,7 +130,7 @@ NICE_LEVEL=${NICE_LEVEL:-10}
 case "$FILE" in
   ruzstd/src/cli/*|ruzstd/src/cli.rs)
     CONFIG_OPT="--config .cargo/mutants-cli.toml"
-    SURFACE="cli: features=dict_builder,fuzz_exports,cli, tests=--test=cli"
+    SURFACE="cli: features=cli,dict_builder,zlib,lz4,lzma,fuzz_exports, tests=--test=cli"
     ;;
   *)
     CONFIG_OPT=""

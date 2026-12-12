@@ -65,8 +65,31 @@ fn zstd() -> &'static str {
 
 /// The binary, run with `args` in `dir`, with `stdin` fed in when given.
 fn run_in(dir: &Path, args: &[&str], stdin: Option<&[u8]>) -> Output {
-    let mut command = Command::new(zstd());
-    command.args(args).current_dir(dir);
+    run_program(Path::new(zstd()), dir, args, stdin)
+}
+
+/// The same, for a path other than `CARGO_BIN_EXE_zstd` - a symlink named `gzip`, `unzstd`, and so
+/// on. `argv[0]` is part of the interface (`args::apply_name_presets`), so the tests have to be
+/// able to change it without a second build.
+fn run_program(program: &Path, dir: &Path, args: &[&str], stdin: Option<&[u8]>) -> Output {
+    run_program_env(program, dir, args, stdin, &[])
+}
+
+/// The same, with `ZSTD_CLEVEL` explicitly removed and the given environment applied. The removal
+/// is not cosmetic: a developer with the variable exported would otherwise change every frame the
+/// suite writes.
+fn run_program_env(
+    program: &Path,
+    dir: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    environment: &[(&str, &str)],
+) -> Output {
+    let mut command = Command::new(program);
+    command.args(args).current_dir(dir).env_remove("ZSTD_CLEVEL");
+    for (name, value) in environment {
+        command.env(name, value);
+    }
     // Always piped, and closed below when there is no payload: a `-d` with no input must see
     // end-of-file rather than inherit the test runner's terminal.
     command.stdin(Stdio::piped());
@@ -2717,4 +2740,765 @@ fn target_compressed_block_size_splits_and_decodes() {
         assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
         assert_eq!(original, decoded.stdout);
     }
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// `argv[0]` presets and `--format`: the two places where the same bytes go into different containers
+// ---------------------------------------------------------------------------------------------
+
+/// A symlink to this binary under `name`, in the scratch directory.
+fn link_as(scratch: &Scratch, name: &str) -> PathBuf {
+    let path = scratch.file(name);
+    if !path.exists() {
+        std::os::unix::fs::symlink(zstd(), &path).expect("symlink to the binary");
+    }
+    path
+}
+
+/// `gzip` is `gzip`: the name selects the member, level 6 and `remove_source`, and the gzip-only
+/// keys are accepted only there. The two guards on `options.gzip_name` in `apply_long` and the one
+/// in `apply_short` are what this test exists for: with the guard forced either way, `--best`,
+/// `--no-name` or `-n` changes meaning under one of the two names.
+#[test]
+fn the_gzip_name_selects_the_member_and_its_own_keys() {
+    let scratch = Scratch::new("gzip-name");
+    let original = fs::read(scratch.input("tmp", 200_000)).unwrap();
+    let gzip = link_as(&scratch, "gzip");
+
+    let plain = run_program(&gzip, &scratch.path, &["-q", "-c", "tmp"], None);
+    assert_eq!(0, code(&plain), "gzip -c: {}", stderr(&plain));
+    assert_eq!(&[0x1f, 0x8b], &plain.stdout[..2], "gzip magic");
+    let back = run_in(&scratch.path, &["-d", "-c"], Some(&plain.stdout));
+    assert_eq!(0, code(&back), "{}", stderr(&back));
+    assert_eq!(original, back.stdout, "the member round-trips");
+
+    // `--best` is gzip's `-9` (`zstdcli.c:1044`), and it is not a zstd key.
+    let best = run_program(&gzip, &scratch.path, &["-q", "--best", "-c", "tmp"], None);
+    assert_eq!(0, code(&best), "{}", stderr(&best));
+    let nine = run_program(&gzip, &scratch.path, &["-q", "-9", "-c", "tmp"], None);
+    assert_eq!(0, code(&nine), "{}", stderr(&nine));
+    assert_eq!(nine.stdout, best.stdout, "gzip --best is gzip -9");
+    let zstd_best = run(&scratch, &["-q", "--best", "-c", "tmp"]);
+    assert_eq!(1, code(&zstd_best), "zstd has no --best");
+    assert!(
+        stderr(&zstd_best).contains("Incorrect parameter: --best"),
+        "{}",
+        stderr(&zstd_best)
+    );
+
+    // `--no-name` and `-n` are the gzip-name spellings; under `zstd` they are unknown keys.
+    for long in ["--no-name", "-n"] {
+        let accepted = run_program(&gzip, &scratch.path, &["-q", long, "-c", "tmp"], None);
+        assert_eq!(0, code(&accepted), "gzip {long}: {}", stderr(&accepted));
+        assert_eq!(plain.stdout, accepted.stdout, "gzip {long} changes no byte");
+        let refused = run(&scratch, &["-q", long, "-c", "tmp"]);
+        assert_eq!(1, code(&refused), "zstd {long} must be refused");
+        assert!(
+            stderr(&refused).contains("Incorrect parameter"),
+            "zstd {long}: {}",
+            stderr(&refused)
+        );
+    }
+}
+
+/// `--format` dispatches to the container named, and an empty or unknown value is refused by name.
+/// Every arm of the `match format.as_str()` in `apply_long` is reached here, including `zstd`
+/// itself, whose only observable effect is the note at `-v`.
+#[test]
+fn the_format_values_dispatch_to_their_containers() {
+    let scratch = Scratch::new("formats");
+    let original = fs::read(scratch.input("tmp", 12_000)).unwrap();
+
+    for (format, magic, level) in [
+        ("zstd", &[0x28u8, 0xb5, 0x2f, 0xfd][..], "-3"),
+        ("gzip", &[0x1f, 0x8b][..], "-3"),
+        // lz4 1.10 switches to the optimal parser from level 2 up, and that parser is not ported
+        // here; level 1 is the fast path both builds write.
+        ("lz4", &[0x04, 0x22, 0x4d, 0x18][..], "-1"),
+        ("xz", &[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00][..], "-3"),
+        ("lzma", &[0x5d, 0x00][..], "-3"),
+    ] {
+        let packed = run(
+            &scratch,
+            &["-q", level, &format!("--format={format}"), "-c", "tmp"],
+        );
+        assert_eq!(0, code(&packed), "{format}: {}", stderr(&packed));
+        assert_eq!(magic, &packed.stdout[..magic.len()], "{format} magic");
+
+        let back = run_in(&scratch.path, &["-d", "-c"], Some(&packed.stdout));
+        assert_eq!(0, code(&back), "{format} decode: {}", stderr(&back));
+        assert_eq!(original, back.stdout, "{format} round-trips");
+    }
+
+    // The one lz4 level this build cannot write is named, not approximated.
+    let hc = run(&scratch, &["-q", "-3", "--format=lz4", "-c", "tmp"]);
+    assert_eq!(1, code(&hc));
+    assert!(
+        stderr(&hc).contains("optimal parser, which is not ported yet"),
+        "{}",
+        stderr(&hc)
+    );
+
+    // `zstd` is the default but not a silent arm: at `-v` the reference says so.
+    let explicit = run(&scratch, &["-v", "-q", "--format=zstd", "-c", "tmp"]);
+    assert_eq!(0, code(&explicit), "{}", stderr(&explicit));
+
+    let empty = run(&scratch, &["-q", "--format=", "-c", "tmp"]);
+    assert_eq!(1, code(&empty));
+    assert!(
+        stderr(&empty).contains("--format needs a value"),
+        "{}",
+        stderr(&empty)
+    );
+
+    let typo = run(&scratch, &["-q", "--format=brotli", "-c", "tmp"]);
+    assert_eq!(1, code(&typo));
+    assert!(
+        stderr(&typo).contains("unknown value"),
+        "{}",
+        stderr(&typo)
+    );
+}
+
+/// `--output-dir-flat` keeps only the file name and `--output-dir-mirror` keeps the path; two
+/// inputs with the same name collide in the first and are separated by the second.
+#[test]
+fn the_output_directory_flags_place_the_frames() {
+    let scratch = Scratch::new("output-dirs");
+    fs::create_dir_all(scratch.file("d1")).unwrap();
+    fs::create_dir_all(scratch.file("d2")).unwrap();
+    fs::create_dir_all(scratch.file("out")).unwrap();
+    fs::create_dir_all(scratch.file("mirror")).unwrap();
+    scratch.input("d1/x", 512);
+    scratch.input("d2/x", 512);
+
+    let flat = run(&scratch, &["-q", "--output-dir-flat=out", "-f", "d1/x"]);
+    assert_eq!(0, code(&flat), "{}", stderr(&flat));
+    assert!(scratch.file("out/x.zst").exists(), "flat drops d1");
+
+    // Two inputs now want out/x.zst. The run refuses both rather than writing one and failing.
+    let collision = run(
+        &scratch,
+        &["-q", "--output-dir-flat=out", "-f", "d1/x", "d2/x"],
+    );
+    assert_eq!(1, code(&collision));
+    assert!(
+        stderr(&collision).contains("multiple input files map to the same output file name"),
+        "{}",
+        stderr(&collision)
+    );
+
+    let mirror = run(&scratch, &["-q", "--output-dir-mirror=mirror", "-f", "d1/x", "d2/x"]);
+    assert_eq!(0, code(&mirror), "{}", stderr(&mirror));
+    assert!(scratch.file("mirror/d1/x.zst").exists(), "mirror keeps d1");
+    assert!(scratch.file("mirror/d2/x.zst").exists(), "mirror keeps d2");
+
+    // An empty name is the reference's own sentence, before any file is touched.
+    let empty = run(&scratch, &["--output-dir-flat=", "-f", "d1/x"]);
+    assert_eq!(1, code(&empty));
+    assert!(
+        stderr(&empty)
+            .contains("output dir cannot be empty string (did you mean to pass '.' instead?)"),
+        "{}",
+        stderr(&empty)
+    );
+
+    // `..` would escape the root, and the reference refuses it by name.
+    fs::create_dir_all(scratch.file("up")).unwrap();
+    let escape = run(
+        &scratch,
+        &["-q", "--output-dir-mirror=mirror", "-f", "up/../d1/x"],
+    );
+    assert_eq!(1, code(&escape), "{}", stderr(&escape));
+    assert!(
+        stderr(&escape).contains("--output-dir-mirror cannot compress"),
+        "{}",
+        stderr(&escape)
+    );
+}
+
+/// `-h`, `-H`, `-V` return a document on stdout and exit 0 - they are modes, not parse failures.
+/// Without this, deleting any of the three `match` arms in `main` still looks fine to the suite
+/// because the run reaches the file loop with an empty input list instead.
+#[test]
+fn help_and_version_are_outputs_not_failures() {
+    let scratch = Scratch::new("help-version");
+    for (argument, marker) in [
+        ("-h", "Usage: zstd"),
+        ("-H", "Usage: zstd"),
+        ("--help", "Usage: zstd"),
+        ("-V", "*** Zstandard CLI"),
+        ("--version", "*** Zstandard CLI"),
+    ] {
+        let output = run(&scratch, &[argument]);
+        assert_eq!(0, code(&output), "{argument}: {}", stderr(&output));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(marker),
+            "{argument} must print {marker:?}, got {} bytes",
+            output.stdout.len()
+        );
+    }
+}
+
+/// `--rm` with output on stdout does not remove the source, and says so only at level 3
+/// (`zstdcli.c:1603`). The guard has two halves and both are checked: at the default level there
+/// is no note, at `-v` there is one, and the file is still there either way.
+#[test]
+fn removing_a_source_is_cancelled_by_stdout_with_a_note_at_level_three() {
+    let scratch = Scratch::new("rm-stdout");
+    scratch.input("tmp", 4096);
+
+    let plain = run(&scratch, &["--rm", "-c", "tmp"]);
+    assert_eq!(0, code(&plain), "{}", stderr(&plain));
+    assert!(scratch.file("tmp").exists(), "--rm -c keeps the source");
+    assert!(
+        !stderr(&plain).contains("Note: src files are not removed"),
+        "the note belongs to level 3: {}",
+        stderr(&plain)
+    );
+
+    let noted = run(&scratch, &["-v", "--rm", "-c", "tmp"]);
+    assert_eq!(0, code(&noted), "{}", stderr(&noted));
+    assert!(scratch.file("tmp").exists(), "-v --rm -c keeps the source");
+    assert!(
+        stderr(&noted).contains("Note: src files are not removed when output is stdout"),
+        "{}",
+        stderr(&noted)
+    );
+
+    // A file destination still removes the source at the default level.
+    let removed = run(&scratch, &["--rm", "-f", "-o", "out.zst", "tmp"]);
+    assert_eq!(0, code(&removed), "{}", stderr(&removed));
+    assert!(!scratch.file("tmp").exists(), "--rm with a file removes it");
+}
+
+/// The training run's warnings have three separate guards: the sample-size warning at level 2,
+/// the trainer note at level 2, and the save line at level 2. `-q` must suppress all three, and
+/// `--train-cover` / `--train-legacy` are names for the same local builder. A malformed cover
+/// parameter is the reference's `Incorrect parameter`, not a silently ignored field.
+#[test]
+fn training_reports_the_size_cap_and_the_trainer_at_the_right_levels() {
+    let scratch = Scratch::new("train-levels");
+    let mut samples = Vec::new();
+    for index in 0..5 {
+        let name = format!("s{index}");
+        fs::write(
+            scratch.file(&name),
+            b"alpha bravo charlie delta echo foxtrot golf hotel india\n",
+        )
+        .unwrap();
+        samples.push(name);
+    }
+
+    // total = 5 x 50 = 250 bytes; `--maxdict=100` makes 250 < 100*8 true, while the `+` and `/`
+    // mutants of that product make it false. The warning is therefore the assertion.
+    let mut args = vec![
+        "--train-cover=k=50,d=8,steps=4",
+        "--maxdict=100",
+        "--dictID=777",
+        "-o",
+        "trained.dict",
+    ];
+    args.extend(samples.iter().map(String::as_str));
+    let verbose = run(&scratch, &args);
+    assert_eq!(0, code(&verbose), "{}", stderr(&verbose));
+    let text = stderr(&verbose);
+    for expected in [
+        "data size of samples too small for target dictionary size",
+        "the trainer is this crate's own (LMC raw content)",
+        "--dictID=777 is not written into it",
+        "Save dictionary of size",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in: {}", text);
+    }
+    assert!(scratch.file("trained.dict").exists());
+
+    // At `-q` the same run speaks only if it fails: the level guards, not the work, change.
+    let mut quiet_args = vec!["-q"];
+    quiet_args.extend(args.iter().copied());
+    let quiet = run(&scratch, &quiet_args);
+    assert_eq!(0, code(&quiet), "{}", stderr(&quiet));
+    assert!(
+        stderr(&quiet).is_empty(),
+        "-q must say nothing on success: {}",
+        stderr(&quiet)
+    );
+
+    // The legacy trainer name is accepted by the same path.
+    let mut legacy = vec!["-q", "--train-legacy", "--maxdict=100", "-o", "legacy.dict"];
+    legacy.extend(samples.iter().map(String::as_str));
+    let legacy = run(&scratch, &legacy);
+    assert_eq!(0, code(&legacy), "{}", stderr(&legacy));
+    assert!(scratch.file("legacy.dict").exists());
+
+    // A key the reference's cover parser does not know is the whole argument, not a field.
+    let mut bad = vec!["--train-cover=k=50,tempo=3", "-o", "bad.dict"];
+    bad.extend(samples.iter().map(String::as_str));
+    let bad = run(&scratch, &bad);
+    assert_eq!(1, code(&bad), "{}", stderr(&bad));
+    assert!(
+        stderr(&bad).contains("Incorrect parameter: --train-cover=k=50,tempo=3"),
+        "{}",
+        stderr(&bad)
+    );
+    assert!(!scratch.file("bad.dict").exists());
+}
+
+/// The long spellings of the short keys are the same keys: `--decompress`/`--compress` select the
+/// mode, `--threads` feeds the same count as `-T` (with the same non-1 warning), `--memory` is
+/// `-M`, `--quiet`/`--verbose` are the `-q`/`-v` counters, and `--pass-through` is explicit.
+/// `--content-size` is the frame's FCS flag, and its negation has to clear both that flag and the
+/// single-segment bit the reference ties to it.
+#[test]
+fn the_long_spellings_keep_the_short_meanings() {
+    let scratch = Scratch::new("long-spellings");
+    let original = fs::read(scratch.input("tmp", 4096)).unwrap();
+    let packed = run(&scratch, &["-3", "-q", "-f", "-o", "out.zst", "tmp"]);
+    assert_eq!(0, code(&packed), "{}", stderr(&packed));
+
+    let decoded = run(&scratch, &["--decompress", "-c", "out.zst"]);
+    assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+    assert_eq!(original, decoded.stdout, "--decompress is -d");
+
+    let compressed = run(&scratch, &["--compress", "-q", "-f", "-o", "c.zst", "tmp"]);
+    assert_eq!(0, code(&compressed), "{}", stderr(&compressed));
+    assert!(scratch.file("c.zst").exists(), "--compress is -z");
+
+    // `--threads=N` and `--threads N` both set `threads_non1`, and only the second spelling takes
+    // the next argument. The warning on a decompressing run is the reference's.
+    for args in [
+        vec!["--threads=2", "-d", "-f", "-o", "p1", "out.zst"],
+        vec!["--threads", "2", "-d", "-f", "-o", "p2", "out.zst"],
+    ] {
+        let warned = run(&scratch, &args);
+        assert_eq!(0, code(&warned), "{args:?}: {}", stderr(&warned));
+        assert!(
+            stderr(&warned).contains("Warning : decompression does not support multi-threading"),
+            "{args:?}: {}",
+            stderr(&warned)
+        );
+    }
+    let single = run(
+        &scratch,
+        &["--threads=1", "-d", "-f", "-o", "p3", "out.zst"],
+    );
+    assert_eq!(0, code(&single), "{}", stderr(&single));
+    assert!(
+        !stderr(&single).contains("decompression does not support multi-threading"),
+        "--threads=1 is not a non-1 count: {}",
+        stderr(&single)
+    );
+
+    // `--memory=1` is `-M1`: the frame's window is larger, so decoding refuses it.
+    let limited = run(&scratch, &["--memory=1", "-d", "-c", "out.zst"]);
+    assert_eq!(1, code(&limited));
+    assert!(
+        stderr(&limited).contains("Window size larger than maximum"),
+        "{}",
+        stderr(&limited)
+    );
+
+    let loud = run(&scratch, &["--verbose", "-c", "tmp"]);
+    assert_eq!(0, code(&loud), "{}", stderr(&loud));
+    assert!(stderr(&loud).contains("Zstandard CLI"), "{}", stderr(&loud));
+    let quiet = run(&scratch, &["--quiet", "-c", "tmp"]);
+    assert_eq!(0, code(&quiet), "{}", stderr(&quiet));
+    assert!(!stderr(&quiet).contains("Zstandard CLI"), "{}", stderr(&quiet));
+
+    let copied = run_in(&scratch.path, &["-d", "-f", "--pass-through"], Some(b"copied\n"));
+    assert_eq!(0, code(&copied), "{}", stderr(&copied));
+    assert_eq!(b"copied\n", copied.stdout.as_slice());
+
+    // The frame flags, not the bytes: FHD bit 5 is `singleSegment`, and the reference clears it
+    // when the content size is not written.
+    let sized = run(&scratch, &["-3", "-q", "--content-size", "-c", "tmp"]);
+    assert_eq!(0, code(&sized), "{}", stderr(&sized));
+    let no_size = run(&scratch, &["-3", "-q", "--no-content-size", "-c", "tmp"]);
+    assert_eq!(0, code(&no_size), "{}", stderr(&no_size));
+    assert_ne!(0, sized.stdout[4] & 0x20, "--content-size keeps single-segment");
+    assert_eq!(0, no_size.stdout[4] & 0x20, "--no-content-size clears it");
+    let back = run_in(&scratch.path, &["-d", "-c"], Some(&no_size.stdout));
+    assert_eq!(0, code(&back), "{}", stderr(&back));
+    assert_eq!(original, back.stdout, "a frame without FCS still decodes");
+}
+
+
+/// `ZSTD_CLEVEL` is the reference's own environment level: a sign selects the family, the digits
+/// are read as a `u32`, an invalid value is ignored with a sentence at level 2, and the command
+/// line still wins. Every branch of `apply_environment_level` is reached here.
+#[test]
+fn the_clevel_environment_is_read_like_the_reference() {
+    let scratch = Scratch::new("clevel-env");
+    scratch.input("tmp", 120_000);
+    let binary = Path::new(zstd());
+
+    let default = run(&scratch, &["-c", "tmp"]);
+    assert_eq!(0, code(&default), "{}", stderr(&default));
+
+    let nine = run(&scratch, &["-9", "-c", "tmp"]);
+    let from_env = run_program_env(
+        binary,
+        &scratch.path,
+        &["-c", "tmp"],
+        None,
+        &[("ZSTD_CLEVEL", "9")],
+    );
+    assert_eq!(0, code(&from_env), "{}", stderr(&from_env));
+    assert_eq!(nine.stdout, from_env.stdout, "ZSTD_CLEVEL=9 is -9");
+
+    let fast = run(&scratch, &["--fast=5", "-c", "tmp"]);
+    let fast_env = run_program_env(
+        binary,
+        &scratch.path,
+        &["-c", "tmp"],
+        None,
+        &[("ZSTD_CLEVEL", "-5")],
+    );
+    assert_eq!(0, code(&fast_env), "{}", stderr(&fast_env));
+    assert_eq!(fast.stdout, fast_env.stdout, "a minus sign selects --fast");
+
+    let plus = run_program_env(
+        binary,
+        &scratch.path,
+        &["-c", "tmp"],
+        None,
+        &[("ZSTD_CLEVEL", "+9")],
+    );
+    assert_eq!(0, code(&plus), "{}", stderr(&plus));
+    assert_eq!(nine.stdout, plus.stdout, "a plus sign is the numeric level");
+
+    // The command line overrides the environment, as the reference's `init_cLevel` order says.
+    let overridden = run_program_env(
+        binary,
+        &scratch.path,
+        &["-1", "-c", "tmp"],
+        None,
+        &[("ZSTD_CLEVEL", "9")],
+    );
+    let one = run(&scratch, &["-1", "-c", "tmp"]);
+    assert_eq!(one.stdout, overridden.stdout, "-1 wins over the environment");
+
+    // A non-integer is ignored, not applied, and the sentence is the reference's.
+    let invalid = run_program_env(
+        binary,
+        &scratch.path,
+        &["-c", "tmp"],
+        None,
+        &[("ZSTD_CLEVEL", "3a7")],
+    );
+    assert_eq!(default.stdout, invalid.stdout, "an invalid value is ignored");
+    assert!(
+        stderr(&invalid).contains(
+            "Ignore environment variable setting ZSTD_CLEVEL=3a7: not a valid integer value "
+        ),
+        "{}",
+        stderr(&invalid)
+    );
+
+    // All digits but past `UINT32_MAX` is the other sentence.
+    let huge = run_program_env(
+        binary,
+        &scratch.path,
+        &["-c", "tmp"],
+        None,
+        &[("ZSTD_CLEVEL", "99999999999999999999")],
+    );
+    assert_eq!(default.stdout, huge.stdout, "an overflowing value is ignored");
+    assert!(
+        stderr(&huge).contains(
+            "Ignore environment variable setting ZSTD_CLEVEL=99999999999999999999: numeric value too large "
+        ),
+        "{}",
+        stderr(&huge)
+    );
+}
+
+/// `-19` is exactly the reference's maximum without `--ultra`; `-20` is the first reduction. The
+/// warning is therefore an assertion about the boundary, not just about a large number. The
+/// parser's `read_u32_from_char` also has to accept a value whose prefix equals `u32::MAX / 10`
+/// (`4294967290`), which a `>`→`>=` mutation would reject as an overflow.
+#[test]
+fn the_level_and_size_boundaries_are_exact() {
+    let scratch = Scratch::new("boundaries");
+    scratch.input("tmp", 4096);
+
+    // Level 19 is allowed (even though this crate's parser for it may be absent, the warning about
+    // a reduction must not appear). Level 20 without --ultra is reduced to 19.
+    let at_max = run(&scratch, &["-19", "-c", "tmp"]);
+    assert!(
+        !stderr(&at_max).contains("reduced to 19"),
+        "-19 is not above the ceiling: {}",
+        stderr(&at_max)
+    );
+    let above = run(&scratch, &["-20", "-c", "tmp"]);
+    assert!(
+        stderr(&above).contains("reduced to 19"),
+        "-20 must be reduced: {}",
+        stderr(&above)
+    );
+
+    // `4294967290` fits a u32 and its prefix is exactly `u32::MAX / 10`; a `>=` in the overflow
+    // guard would call it an overflow before the last multiplication.
+    let mut samples = Vec::new();
+    for index in 0..5 {
+        let name = format!("s{index}");
+        scratch.input(&name, 64);
+        samples.push(name);
+    }
+    // `--split` goes through `read_u32_from_char` (the u32 reader with suffixes), not
+    // `read_number` (the i32 one). One huge chunk is still one sample, so the run must fail with
+    // the sample-count sentence, not with an overflow.
+    let split = run(&scratch, &["-q", "--train", "--split=4294967290", &samples[0]]);
+    assert_eq!(14, code(&split), "{}", stderr(&split));
+    assert_eq!("Error 14 : nb of samples too low\n", stderr(&split));
+}
+
+/// An accepted-with-no-effect key (`--asyncio`) gets the note at level 2; a refused key
+/// (`--trace`) gets the refusal and never the note. The `Effect` discriminant, not the presence in
+/// the unsupported list, is what chooses the sentence.
+#[test]
+fn accepted_no_effect_keys_are_noted_and_refused_keys_are_not() {
+    let scratch = Scratch::new("effect-none");
+    scratch.input("tmp", 512);
+
+    let noted = run(&scratch, &["--asyncio", "-c", "tmp"]);
+    assert_eq!(0, code(&noted), "{}", stderr(&noted));
+    assert!(
+        stderr(&noted).contains("zstd: note: --asyncio accepted, and it changes nothing here"),
+        "{}",
+        stderr(&noted)
+    );
+    assert!(
+        !stderr(&noted).contains("--asyncio refused"),
+        "{}",
+        stderr(&noted)
+    );
+
+    let refused = run(&scratch, &["--trace", "trace.log", "-c", "tmp"]);
+    assert_eq!(1, code(&refused));
+    assert!(
+        stderr(&refused).contains("--trace refused"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(
+        !stderr(&refused).contains("--trace accepted"),
+        "a refused key must not be noted: {}",
+        stderr(&refused)
+    );
+}
+
+/// A dictionary without the magic is raw content whatever its length; only four bytes that are the
+/// magic are parsed as a formatted dictionary. Three bytes (too short for the magic) and four
+/// non-magic bytes therefore both have to work as raw content.
+#[test]
+fn short_and_unformatted_dictionaries_are_raw_content() {
+    let scratch = Scratch::new("raw-dict");
+    let original = fs::read(scratch.input("tmp", 256)).unwrap();
+
+    for (name, bytes) in [("three.dict", &b"abc"[..]), ("four.dict", &b"abcd"[..])] {
+        fs::write(scratch.file(name), bytes).unwrap();
+        let packed = run(
+            &scratch,
+            &["-q", "-f", "-D", name, "-o", "out.zst", "tmp"],
+        );
+        assert_eq!(0, code(&packed), "{name}: {}", stderr(&packed));
+        let decoded = run(&scratch, &["-q", "-d", "-D", name, "-c", "out.zst"]);
+        assert_eq!(0, code(&decoded), "{name}: {}", stderr(&decoded));
+        assert_eq!(original, decoded.stdout, "{name} round-trips");
+    }
+}
+
+/// A magic is four bytes: a first byte in the v1.x range with the wrong rest is not a frame, and
+/// neither is the right three bytes behind a wrong first one. A skippable frame is a frame, even
+/// when it is the tail after a decodable one.
+#[test]
+fn near_miss_magics_are_unsupported_and_a_skippable_tail_is_stepped_over() {
+    let scratch = Scratch::new("magic-near-miss");
+
+    for name in ["wrong-rest", "wrong-head"] {
+        fs::write(scratch.file(name), [0x28, 0, 0, 0]).unwrap();
+    }
+    fs::write(scratch.file("wrong-head"), [0x00, 0xb5, 0x2f, 0xfd]).unwrap();
+    for name in ["wrong-rest", "wrong-head"] {
+        let output = run(&scratch, &["-d", "-c", name]);
+        assert_eq!(1, code(&output), "{name}: {}", stderr(&output));
+        assert_eq!(
+            &format!("zstd: {name}: unsupported format \n"),
+            &stderr(&output),
+            "{name}"
+        );
+    }
+
+    // A real empty frame, then a skippable frame with a four-byte payload. The tail is stepped
+    // over rather than reported as unsupported.
+    let mut stream = vec![0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x00, 0x01, 0x00, 0x00];
+    stream.extend_from_slice(&[0x50, 0x2a, 0x4d, 0x18, 4, 0, 0, 0]);
+    stream.extend_from_slice(b"meta");
+    fs::write(scratch.file("tail.zst"), &stream).unwrap();
+    let output = run(&scratch, &["-d", "-c", "tail.zst"]);
+    assert_eq!(0, code(&output), "{}", stderr(&output));
+    assert!(output.stdout.is_empty());
+}
+
+/// `--no-dictID` withholds the id from the frame header while the dictionary still compresses:
+/// `-l` reads the header, so the difference is observable without decoding. A dictionary trained
+/// with `--dictID=777` names 777 by default and 0 under the flag.
+#[test]
+fn no_dict_id_withholds_the_id_from_the_header() {
+    let scratch = Scratch::new("no-dict-id");
+    let mut samples = Vec::new();
+    for index in 0..6 {
+        let name = format!("s{index}");
+        let body: Vec<u8> = (0..1200)
+            .map(|i| b"alpha bravo charlie delta echo foxtrot "[i % 39])
+            .collect();
+        fs::write(scratch.file(&name), body).unwrap();
+        samples.push(name);
+    }
+    let mut args = vec![
+        "-q",
+        "--train",
+        "--maxdict=512",
+        "--dictID=777",
+        "-o",
+        "d.dict",
+    ];
+    args.extend(samples.iter().map(String::as_str));
+    let trained = run(&scratch, &args);
+    assert_eq!(0, code(&trained), "{}", stderr(&trained));
+    scratch.input("tmp", 2048);
+
+    let named = run(
+        &scratch,
+        &["-q", "-f", "-D", "d.dict", "-o", "named.zst", "tmp"],
+    );
+    assert_eq!(0, code(&named), "{}", stderr(&named));
+    let listed = run(&scratch, &["-v", "-l", "named.zst"]);
+    assert_eq!(0, code(&listed), "{}", stderr(&listed));
+    assert!(
+        String::from_utf8_lossy(&listed.stdout).contains("DictID: 777"),
+        "{}",
+        String::from_utf8_lossy(&listed.stdout)
+    );
+
+    let withheld = run(
+        &scratch,
+        &[
+            "-q",
+            "-f",
+            "--no-dictID",
+            "-D",
+            "d.dict",
+            "-o",
+            "no-id.zst",
+            "tmp",
+        ],
+    );
+    assert_eq!(0, code(&withheld), "{}", stderr(&withheld));
+    let listed = run(&scratch, &["-v", "-l", "no-id.zst"]);
+    assert_eq!(0, code(&listed), "{}", stderr(&listed));
+    assert!(
+        String::from_utf8_lossy(&listed.stdout).contains("DictID: 0"),
+        "{}",
+        String::from_utf8_lossy(&listed.stdout)
+    );
+
+    // The content still needs the dictionary, so the frame decodes with it.
+    let decoded = run(&scratch, &["-q", "-d", "-D", "d.dict", "-c", "no-id.zst"]);
+    assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+    assert_eq!(fs::read(scratch.file("tmp")).unwrap(), decoded.stdout);
+}
+
+/// `--size-hint` chooses a row for a stream without pledging its size, and the two row-match-finder
+/// spellings force the choice for the strategies that have one. All three change the frame, which
+/// is what makes them keys and not notes.
+#[test]
+fn the_size_hint_and_row_finder_reach_the_stream_frame() {
+    let scratch = Scratch::new("row-size-hint");
+    // A deterministic 128 KiB stream, larger than a small window and small enough to be quick.
+    let payload: Vec<u8> = (0..128 * 1024)
+        .map(|i| ((i % 251) as u8).wrapping_add(((i / 977) % 13) as u8))
+        .collect();
+
+    let plain = run_in(&scratch.path, &["-3", "-q", "-c"], Some(&payload));
+    assert_eq!(0, code(&plain), "{}", stderr(&plain));
+    let hinted = run_in(
+        &scratch.path,
+        &["-3", "-q", "--size-hint=4096", "-c"],
+        Some(&payload),
+    );
+    assert_eq!(0, code(&hinted), "{}", stderr(&hinted));
+    assert_ne!(
+        plain.stdout, hinted.stdout,
+        "--size-hint must choose a different row for the stream"
+    );
+    let back = run_in(&scratch.path, &["-d", "-c"], Some(&hinted.stdout));
+    assert_eq!(0, code(&back), "{}", stderr(&back));
+    assert_eq!(payload, back.stdout);
+
+    // Level 5 is `lazy2`, one of the strategies that has a row-finder answer to force, and its
+    // window is above 14 bits on this source. Levels 1-4 write the same frame either way; measured
+    // on this 128 KiB stream, 5 and above differ.
+    let row = run_in(
+        &scratch.path,
+        &["-5", "-q", "--row-match-finder", "-c"],
+        Some(&payload),
+    );
+    let chain = run_in(
+        &scratch.path,
+        &["-5", "-q", "--no-row-match-finder", "-c"],
+        Some(&payload),
+    );
+    assert_eq!(0, code(&row), "{}", stderr(&row));
+    assert_eq!(0, code(&chain), "{}", stderr(&chain));
+    assert_ne!(
+        row.stdout, chain.stdout,
+        "--[no-]row-match-finder must reach the frame"
+    );
+    for (name, output) in [("row", row), ("chain", chain)] {
+        let back = run_in(&scratch.path, &["-d", "-c"], Some(&output.stdout));
+        assert_eq!(0, code(&back), "{name}: {}", stderr(&back));
+        assert_eq!(payload, back.stdout, "{name}");
+    }
+}
+
+/// Ctrl-C removes the output the run had just created and exits 2, the reference's `INThandler`.
+/// The source is large enough that the run is still compressing when the signal arrives; the
+/// output's existence is the point at which the artefact has been registered, and the short pause
+/// after it closes the window between `create` and `addHandler`.
+#[test]
+fn an_interrupt_removes_the_created_output_and_exits_two() {
+    let scratch = Scratch::new("interrupt");
+    scratch.input("big", 16 * 1024 * 1024);
+    let mut child = Command::new(zstd())
+        .args(["-3", "-f", "-o", "out.zst", "big"])
+        .current_dir(&scratch.path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !scratch.file("out.zst").exists() && std::time::Instant::now() < deadline {
+        if child.try_wait().expect("try_wait").is_some() {
+            panic!("the run finished before it created an output to interrupt");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(scratch.file("out.zst").exists(), "the output was not created");
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    // SAFETY: `kill` takes this child's pid and a signal number; the child is still ours to signal.
+    let signalled = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+    assert_eq!(0, signalled, "kill(SIGINT)");
+    let status = child.wait().expect("wait");
+    assert_eq!(Some(2), status.code(), "INThandler exits 2");
+    assert!(
+        !scratch.file("out.zst").exists(),
+        "the interrupted run must remove its artefact"
+    );
 }

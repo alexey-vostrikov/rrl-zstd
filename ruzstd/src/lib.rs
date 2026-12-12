@@ -38,9 +38,7 @@ pub mod decoding;
 #[cfg(feature = "dict_builder")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dict_builder")))]
 pub mod dictionary;
-/// The encoder. It needs `hash`: the hash tables are how it finds matches, so a build without
-/// that feature has only the decoder rather than an encoder that cannot run.
-#[cfg(feature = "hash")]
+/// The encoder: the match finders, the entropy coders and the frame writer.
 pub mod encoding;
 
 pub(crate) mod blocks;
@@ -52,7 +50,6 @@ pub(crate) mod blocks;
 /// worth the measured 0.031 Ir/byte - 0.12 % of a level-5 run on that input, 0.68 % in the best
 /// corpus cell - so it is here for control of a fixed cost and for dropping the dependency from a
 /// default build, not as a headline win. `docs/checksum-cost.md` has both profiles.
-#[cfg(feature = "hash")]
 pub(crate) mod xxhash64;
 
 #[cfg(feature = "fuzz_exports")]

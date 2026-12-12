@@ -610,7 +610,6 @@ impl FrameDecoder {
 
     /// Returns the checksum that was calculated while decoding.
     /// Only a sensible value after all decoded bytes have been collected/read from the FrameDecoder
-    #[cfg(feature = "hash")]
     pub fn get_calculated_checksum(&self) -> Option<u32> {
         if self.legacy.is_some() {
             return None;

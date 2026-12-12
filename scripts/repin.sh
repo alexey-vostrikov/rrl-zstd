@@ -12,7 +12,7 @@ for i in $(seq 1 40); do
     -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
     rust:1.99.1-bullseye \
     sh -c 'cd /w && cargo test -q -p ruzstd --lib \
-      --features cli,dict_builder,fast-step-13,fuzz_exports,hash,instrumentation,lz4,std,zlib \
+      --features cli,dict_builder,fuzz_exports,instrumentation,lz4,std,zlib \
       -- --test-threads=1 2>&1' \
     > /tmp/pin_run.log 2>&1
 

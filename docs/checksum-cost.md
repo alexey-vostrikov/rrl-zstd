@@ -181,11 +181,12 @@ The zstd path does not call twox any more. It remains in two places, both record
 assumed:
 
 * `lz4` needs it for `XXH32` in `src/encoding/lz4` and `src/decoding/lz4` - that is production
-  code, so `lz4 = ["hash", "dep:twox-hash"]` and the dependency is optional. `cargo tree
-  --no-default-features --features hash,std` now lists `ruzstd` alone, with no `twox-hash`;
-  `--features lz4` lists it.
+  code, so `lz4 = ["dep:twox-hash"]` and the dependency is optional. `cargo tree
+  --no-default-features --features std` lists `ruzstd` alone, with no `twox-hash`; `--features lz4`
+  lists it.
 * The unit tests pin our XXH64 against twox for every length 0..=80, and the lz4 tests build
-  frame headers with its XXH32, so `twox-hash` is a dev-dependency as well. It is not in `hash`.
+  frame headers with its XXH32, so `twox-hash` is a dev-dependency as well. It is not a dependency
+  of a default build.
 
 ## Files and gates
 

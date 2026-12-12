@@ -120,7 +120,6 @@ impl core::fmt::Display for EncodingError {
 /// passes it to [`FrameCompressor::try_compress_mt_job`] on the last job. A caller that reads the
 /// source in pieces uses [`ContentChecksum`] instead, so the hash is one pass with the read rather
 /// than a second pass over the data.
-#[cfg(feature = "hash")]
 pub fn content_checksum(data: &[u8]) -> u32 {
     let mut checksum = ContentChecksum::new();
     checksum.update(data);
@@ -133,13 +132,11 @@ pub fn content_checksum(data: &[u8]) -> u32 {
 /// `new().update(a).update(b)` is the same digest as [`content_checksum`] of `a` followed by `b`.
 /// This is what lets a streaming caller avoid a separate pass over the whole input: the bytes are
 /// hashed once, while the reader already holds them.
-#[cfg(feature = "hash")]
 #[derive(Clone)]
 pub struct ContentChecksum {
     hasher: crate::xxhash64::XxHash64,
 }
 
-#[cfg(feature = "hash")]
 impl ContentChecksum {
     /// A checksum with the seed every zstd frame uses (`0`).
     #[must_use]
@@ -161,7 +158,6 @@ impl ContentChecksum {
     }
 }
 
-#[cfg(feature = "hash")]
 impl Default for ContentChecksum {
     fn default() -> Self {
         Self::new()

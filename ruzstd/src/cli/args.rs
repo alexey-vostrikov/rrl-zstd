@@ -667,7 +667,7 @@ pub struct Options {
     pub remove_source: bool,
 
     /// `--[no-]check` and `-C`: whether the frame carries the XXH64 checksum. `None` keeps the
-    /// build's default, which is on when the `hash` feature is compiled in.
+    /// default, which is on.
     pub checksum_flag: Option<bool>,
     /// `--[no-]pass-through`, `None` means "not given", and then the reference's default applies:
     /// pass-through is on when writing to standard output with `-f`, which is what makes

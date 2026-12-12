@@ -125,10 +125,22 @@ rm -rf "$STATE/out/$tag" "$STATE/list_$tag.txt"
 
 run_in_container() {   # run_in_container <name> <workdir> <target-dir> <shell command>
   local name=$1 wd=$2 tgt=$3 cmd=$4
+  # The reference oracle is mounted at the paths the tests look for. `HOME` inside the container is
+  # `/tmp`, so a test that resolves `$HOME/.cache/rrl-zstd-ref` asks for `/tmp/.cache/rrl-zstd-ref`.
+  # The mount source is `build-bullseye`, not `1.6.0`: the host-built `1.6.0/zstd` wants
+  # `GLIBC_2.38` and cannot run in this image at all, so mounting the raw host tree trades a missing
+  # oracle for a failing one. Read-only: the tests only execute the binary and read `libzstd.a`.
+  local ref_mount=()
+  if [ -d "$HOME/.cache/rrl-zstd-ref/build-bullseye" ]; then
+    ref_mount=(-v "$HOME/.cache/rrl-zstd-ref/build-bullseye:/tmp/.cache/rrl-zstd-ref/1.6.0:ro")
+    if [ -d "$HOME/.cache/rrl-zstd-ref/build-mt" ]; then
+      ref_mount+=(-v "$HOME/.cache/rrl-zstd-ref/build-mt:/tmp/.cache/rrl-zstd-ref/build-mt:ro")
+    fi
+  fi
   docker run --rm --name "$name" \
     --memory=6g --memory-swap=6g --cpus=4 --cpu-shares="$CPU_SHARES" \
     "${IO_FLAGS[@]}" \
-    -v "$wd:/w" -v "$CARGO_VOLUME:/cargo" -v "$tgt:/target" \
+    -v "$wd:/w" -v "$CARGO_VOLUME:/cargo" -v "$tgt:/target" "${ref_mount[@]}" \
     -w /w -u 1000:1000 \
     -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_TERM_COLOR=never \
     -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_BUILD_JOBS=2 -e RUST_TEST_THREADS=2 \

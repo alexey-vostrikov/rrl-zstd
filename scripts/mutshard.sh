@@ -88,6 +88,11 @@ ensure_image
 CARGO_VOLUME=${CARGO_VOLUME:-rrl-cargo-bullseye}
 FILE=${1:?usage: mutshard.sh <file> [shards]}
 SHARDS=${2:-4}
+# A prefix for the per-shard worktree and build directories. Empty by default so existing runs keep
+# their paths; a second concurrent measurement sets it (for example `SHARD_PREFIX=cli-`) and cannot
+# remove or overwrite another file's worktrees - `git worktree remove --force` at step 3 would do
+# exactly that, silently, to a run that was already in progress.
+SHARD_PREFIX=${SHARD_PREFIX:-}
 # The commit the shards measure. Defaults to HEAD, but the queue pins it at launch so that a
 # measurement describes one tree: the worktrees are created with `git worktree add --detach`, and
 # a moving HEAD would put different shards on different commits without saying so.
@@ -200,7 +205,7 @@ run_xtask() {   # run_xtask <args for xtask mutants ...>
 #    into four contiguous chunks gives chunk 0 = A[0:182] and chunk 2 = A[364:546] = A[0:182], and
 #    `round-robin` gives every shard the same set twice whenever the half-length divides by the
 #    shard count (364 = 4 x 91). Both "defects" were this duplication, not the shard modes.
-LIST_RAW=$(run_in_container "mutlist-$$" "$REPO" "$HOME/.cache/rrl/mutcache-0/target" \
+LIST_RAW=$(run_in_container "mutlist-$$" "$REPO" "$HOME/.cache/rrl/mutcache-${SHARD_PREFIX}0/target" \
         "cd /w && cargo mutants $CONFIG_OPT --list --file $FILE" 2>&1)
 if ! grep -q '\.rs:[0-9]' <<<"$LIST_RAW"; then
   printf 'ERROR: could not list mutants for %s\n%s\n' "$FILE" "$LIST_RAW" >&2
@@ -235,7 +240,7 @@ PREFLIGHT=0
 for entry in "${SHARD_RES[@]}"; do
   i=${entry%%:*}; rx=${entry#*:}
   [ "$rx" = "-" ] && continue
-  n=$(run_in_container "mutcheck-$i-$$" "$REPO" "$HOME/.cache/rrl/mutcache-0/target" \
+  n=$(run_in_container "mutcheck-$i-$$" "$REPO" "$HOME/.cache/rrl/mutcache-${SHARD_PREFIX}0/target" \
         "cd /w && cargo mutants $CONFIG_OPT --list --file $FILE --re '\\.rs:$rx:' 2>/dev/null" 2>&1 \
         | grep '\.rs:[0-9]' | sed 's/[[:space:]]*$//' | sort -u | grep -c '\.rs:[0-9]')
   PREFLIGHT=$((PREFLIGHT + n))
@@ -254,11 +259,11 @@ for entry in "${SHARD_RES[@]}"; do
     printf 'shard %s: no mutants assigned\n' "$i"
     continue
   fi
-  wt="$HOME/.cache/rrl/wt-shard$i"
+  wt="$HOME/.cache/rrl/wt-${SHARD_PREFIX}shard$i"
   git -C "$REPO" worktree remove --force "$wt" >/dev/null 2>&1
   git -C "$REPO" worktree add --detach "$wt" "$SNAPSHOT" >/dev/null 2>&1
   rm -rf "$wt/mutants.out"
-  cache="$HOME/.cache/rrl/mutcache-$i/target"
+  cache="$HOME/.cache/rrl/mutcache-${SHARD_PREFIX}$i/target"
   mkdir -p "$cache"
   log="$STATE/logs/shard${i}_$tag.log"
   run_in_container "mutshard-$i-$$" "$wt" "$cache" \

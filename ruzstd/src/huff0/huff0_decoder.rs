@@ -127,6 +127,22 @@ impl HuffmanTable {
         Ok(bytes_used)
     }
 
+    /// Build a table from an already decoded weight list.
+    ///
+    /// The legacy v0.2/v0.3 Huffman headers (`HUF_readStats` in `zstd_v02.c`) have an RLE spelling
+    /// for the weights (`header >= 242`) that the current-format header does not: every weight is
+    /// one and only their count is encoded. Rather than teach `read_weights` an old spelling it
+    /// must never apply to a v1.x frame, the legacy decoder decodes that list and hands it here.
+    ///
+    /// The last weight is implied, exactly as in [`Self::build_decoder`]: `weights` is the list the
+    /// header describes, and the final symbol's weight is derived from the sum.
+    pub(crate) fn build_from_weights(&mut self, weights: &[u8]) -> Result<(), HuffmanTableError> {
+        self.decode.clear();
+        self.weights.clear();
+        self.weights.extend_from_slice(weights);
+        self.build_table_from_weights()
+    }
+
     /// Read weights from the provided source.
     ///
     /// The huffman table is represented in the input data as a list of weights.

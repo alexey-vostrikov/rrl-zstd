@@ -1398,29 +1398,19 @@ fn a_file_that_is_not_a_frame_is_an_unsupported_format() {
     assert_eq!("zstd: plain: unsupported format \n", stderr(&output));
 }
 
-/// A legacy frame is recognised by its magic and refused by version number, not with the generic
-/// `unsupported format` of an input this build cannot identify.
+/// A legacy frame this build cannot decode is recognised by its magic and refused by version
+/// number, not with the generic `unsupported format` of an input it cannot identify.
 ///
-/// The list covers v0.1-v0.7. ZSTD-6.3 starts decoding v0.2/v0.3, so this test will then move to
-/// the versions still unimplemented, ending at `frame_v01.zst`; that is expected, not a regression.
+/// v0.2/v0.3 moved out of this list in ZSTD-6.3 and are decoded below; v0.4-v0.7 and v0.1 remain
+/// named refusals. v0.8 is the separate test after this one because it shares the v1.x magic.
 #[test]
-fn legacy_frame_versions_are_refused_by_name() {
+fn unimplemented_legacy_frame_versions_are_refused_by_name() {
     let scratch = Scratch::new("legacy-versions");
     for (name, frame, version) in [
         (
             "v01",
             &include_bytes!("fixtures/legacy/frame_v01.zst")[..],
             1,
-        ),
-        (
-            "v02",
-            &include_bytes!("fixtures/legacy/frame_v02.zst")[..],
-            2,
-        ),
-        (
-            "v03",
-            &include_bytes!("fixtures/legacy/frame_v03.zst")[..],
-            3,
         ),
         (
             "v04",
@@ -1452,6 +1442,25 @@ fn legacy_frame_versions_are_refused_by_name() {
             )),
             "{name}: expected the version in the message, got: {}",
             stderr(&output)
+        );
+    }
+}
+
+/// The two legacy formats this build decodes come out of the CLI as `block.txt`, byte for byte.
+#[test]
+fn v02_and_v03_fixtures_decode_through_the_cli() {
+    let scratch = Scratch::new("legacy-decode");
+    for (name, frame) in [
+        ("v02", &include_bytes!("fixtures/legacy/frame_v02.zst")[..]),
+        ("v03", &include_bytes!("fixtures/legacy/frame_v03.zst")[..]),
+    ] {
+        fs::write(scratch.file(name), frame).unwrap();
+        let output = run(&scratch, &["-d", "-c", name]);
+        assert_eq!(0, code(&output), "{name}: {}", stderr(&output));
+        assert_eq!(
+            output.stdout,
+            include_bytes!("fixtures/legacy/block.txt"),
+            "{name} did not decode to block.txt"
         );
     }
 }

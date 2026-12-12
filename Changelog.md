@@ -4,6 +4,30 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Decoder: v0.2 and v0.3 frames decode. `frame_v02.zst` and `frame_v03.zst` both produce the
+  registered 239-byte `block.txt`, U+2019 apostrophe included, through `decode_all`, the CLI and
+  `decompress_chunk` with input arriving in three-byte pieces. This is one legacy decoder, not two:
+  the normalised reference diff has 22 meaningful lines and only two change behaviour, so
+  `LegacyFormatParams` carries `initial_prev_offset` (1 for v0.2, 4 for v0.3 - the first two v1.x
+  `INITIAL_REP_OFFSETS`) and `reject_zero_offset` (true for v0.2, false for v0.3). `params_for` is
+  the single version-selection point; the frame loop reads header, blocks, literals/sequences and
+  output without a version branch. `NbSeqSchema` and `HuffmanTableScope` reserve the v0.5-v0.7
+  sequence-count and v0.7 frame-context Huffman shapes, and `LegacyDecodeError` names truncation by
+  section, block and byte count instead of the reference's one `corruption_detected`. v0.4-v0.7 and
+  v0.1 stay `UnsupportedLegacyVersion`, never a panic.
+
+  The repository fixtures cannot redden a swap of `initial_prev_offset`: both first sequences have
+  LL=11, so the reference reads `seq->offset` (0), not `seqState.prevOffset`. A synthetic 33-byte
+  frame whose second block's first sequence is LL=0/offset-code=0/ML=4 makes the difference visible:
+  v0.2 yields `ABCDEFGHHHHH`, v0.3 `ABCDEFGHEFGH`. Swapping the two values in the parameter table
+  fails `initial_prev_offset_is_observable_across_a_block_boundary` (the fixture test still passes);
+  swapping `reject_zero_offset` fails `v02_rejects_a_zero_offset_and_v03_does_not`. Both red runs
+  are in `.work/zstd63/red-initial-prev.txt` and `.work/zstd63/red-zero-offset.txt`. Gates: corpus
+  90/90; windows 114/114 in both layouts; param-grid 70/70 in both; patch-from 64/64 in both;
+  large-dictionary 2/2; dict-parity 18/18; legacy-fixtures 8/8; tests 636 dev / 635 release;
+  clippy 0 with `-D warnings`; fmt clean; `cargo check -p ruzstd --no-default-features` green; no
+  `unsafe` added.
+
 * Encoder: level 19 with a dictionary now matches the reference byte for byte in both dictionary
   shapes. `btultra2` has no dictionary variant; the reference runs `btultra_dictMatchState`, and
   two differences kept the parse apart. First, a loaded dictionary puts the reference's

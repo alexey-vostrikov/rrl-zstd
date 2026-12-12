@@ -6,10 +6,11 @@
 
 use super::frame;
 use super::frame::FrameFormat;
-use crate::common::MAX_BLOCK_SIZE;
+use super::legacy;
+use crate::common::{MAGIC_NUM, MAX_BLOCK_SIZE};
 use crate::decoding;
 use crate::decoding::dictionary::Dictionary;
-use crate::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+use crate::decoding::errors::{FrameDecoderError, FrameFormatError, ReadFrameHeaderError};
 use crate::decoding::scratch::DecoderScratch;
 use crate::io::{Error, Read, Write};
 use alloc::collections::BTreeMap;
@@ -140,6 +141,12 @@ pub const fn decode_stream_out_size() -> usize {
 /// ```
 pub struct FrameDecoder {
     state: Option<FrameDecoderState>,
+    /// A legacy frame is decoded whole when its header is opened.
+    ///
+    /// The old format has no window descriptor, no content size and no checksum, and a match may
+    /// refer to any earlier byte of the same frame. Holding the frame's output and reading it out
+    /// is therefore the faithful representation; `state` and `legacy` are never both `Some`.
+    legacy: Option<LegacyFrameState>,
     dicts: BTreeMap<u32, Dictionary>,
     max_window_size: u64,
     format: FrameFormat,
@@ -147,6 +154,27 @@ pub struct FrameDecoder {
     chunk_pending: Vec<u8>,
     /// Payload bytes left to discard from a skippable frame split across chunk calls.
     chunk_skip_remaining: usize,
+}
+
+/// A legacy frame that has been decoded and is waiting to be read out.
+struct LegacyFrameState {
+    frame: legacy::DecodedLegacyFrame,
+    read_position: usize,
+    format: FrameFormat,
+}
+
+impl LegacyFrameState {
+    fn remaining(&self) -> usize {
+        self.frame.output.len() - self.read_position
+    }
+
+    fn read_into(&mut self, target: &mut [u8]) -> usize {
+        let count = self.remaining().min(target.len());
+        target[..count]
+            .copy_from_slice(&self.frame.output[self.read_position..self.read_position + count]);
+        self.read_position += count;
+        count
+    }
 }
 
 /// What one [`FrameDecoder::decompress_chunk`] call did.
@@ -282,6 +310,7 @@ impl FrameDecoder {
         FrameDecoder {
             state: None,
             dicts: BTreeMap::new(),
+            legacy: None,
             max_window_size: DEFAULT_MAX_WINDOW_SIZE,
             format: FrameFormat::V1,
             chunk_pending: Vec::new(),
@@ -334,6 +363,9 @@ impl FrameDecoder {
     /// [`FrameFormat::V1`] reports `V1` for a frame whose magic is `0xFD2FB528` (which covers both
     /// v1.x and v0.8). `None` means no frame is open yet.
     pub fn detected_format(&self) -> Option<FrameFormat> {
+        if let Some(legacy) = &self.legacy {
+            return Some(legacy.format);
+        }
         self.state.as_ref().map(|state| state.format)
     }
 
@@ -353,7 +385,101 @@ impl FrameDecoder {
     /// Note that all bytes currently in the decodebuffer from any previous frame will be lost. Collect them with collect()/collect_to_writer()
     ///
     /// equivalent to init()
-    pub fn reset(&mut self, source: impl Read) -> Result<(), FrameDecoderError> {
+    pub fn reset(&mut self, mut source: impl Read) -> Result<(), FrameDecoderError> {
+        use FrameDecoderError as err;
+
+        // Only one frame can be open. The v1.x state and the legacy state are two spellings of
+        // the same slot, not two decoders running in parallel.
+        self.legacy = None;
+
+        // A magicless frame has no magic to dispatch on; the caller selected it explicitly.
+        if self.format.is_magicless() {
+            return self.reset_current(source);
+        }
+
+        // An explicitly selected v0.4-v0.7 format is still refused before any bytes are read, as
+        // it was before v0.2/v0.3 landed. That keeps `set_format(V07)` an answer about the
+        // selection, not about the bytes that happen to follow.
+        if let Some(version) = self.format.legacy_version() {
+            if legacy::params_for(self.format).is_none() {
+                return Err(err::UnsupportedLegacyVersion { version });
+            }
+        }
+
+        let mut magic = [0u8; 4];
+        source.read_exact(&mut magic).map_err(|error| {
+            err::ReadFrameHeaderError(ReadFrameHeaderError::MagicNumberReadError(error))
+        })?;
+
+        // The one version-selection point for framed input. Everything after this match reads the
+        // detected format (or its parameters); there is no second `if format == ...` in the frame
+        // loop.
+        let detected = match frame::detect_format(&magic) {
+            Ok(format) => format,
+            Err(FrameFormatError::SkippableFrame { magic_number }) => {
+                let mut length = [0u8; 4];
+                source.read_exact(&mut length).map_err(|error| {
+                    err::ReadFrameHeaderError(ReadFrameHeaderError::FrameDescriptorReadError(error))
+                })?;
+                return Err(err::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
+                    magic_number,
+                    length: u32::from_le_bytes(length),
+                }));
+            }
+            Err(FrameFormatError::UnsupportedLegacyVersion { version }) => {
+                return Err(err::UnsupportedLegacyVersion { version });
+            }
+            Err(FrameFormatError::NotZstd { magic_number }) => {
+                return Err(err::ReadFrameHeaderError(
+                    ReadFrameHeaderError::BadMagicNumber(magic_number),
+                ));
+            }
+            Err(FrameFormatError::TooShort { .. }) => {
+                unreachable!("four magic bytes were read")
+            }
+        };
+
+        match detected {
+            FrameFormat::V1 => {
+                if self.format.legacy_version().is_some() {
+                    // The caller asked for a legacy version but the bytes are current v1.x.
+                    return Err(err::ReadFrameHeaderError(
+                        ReadFrameHeaderError::BadMagicNumber(MAGIC_NUM),
+                    ));
+                }
+                // Give the four bytes back to the v1.x header parser: it is the parser that knows
+                // about skippable frames, descriptors and window sizes, and it re-checks the magic.
+                self.reset_current(PrefixedRead {
+                    prefix: magic,
+                    position: 0,
+                    inner: source,
+                })
+            }
+            other => {
+                // The same table that names a version's parameters is the one that says whether a
+                // version has a decoder. v0.4-v0.7 have a magic but no row.
+                let Some(params) = legacy::params_for(other) else {
+                    return Err(err::UnsupportedLegacyVersion {
+                        version: other
+                            .legacy_version()
+                            .expect("every remaining detected format is legacy"),
+                    });
+                };
+                if let Some(requested) = self.format.legacy_version() {
+                    if requested != other.legacy_version().expect("legacy format") {
+                        return Err(err::UnsupportedLegacyVersion { version: requested });
+                    }
+                }
+                let decoded = legacy::decode_frame(magic, &mut source, other, params)
+                    .map_err(err::LegacyDecodeError)?;
+                self.install_legacy(other, decoded);
+                Ok(())
+            }
+        }
+    }
+
+    /// The pre-legacy reset path: parse a v1.x header from `source` and prepare its decoder state.
+    fn reset_current(&mut self, source: impl Read) -> Result<(), FrameDecoderError> {
         use FrameDecoderError as err;
         let state = match &mut self.state {
             Some(s) => {
@@ -405,6 +531,16 @@ impl FrameDecoder {
         Ok(())
     }
 
+    /// Replace the open frame with a fully decoded legacy frame.
+    fn install_legacy(&mut self, format: FrameFormat, frame: legacy::DecodedLegacyFrame) {
+        self.state = None;
+        self.legacy = Some(LegacyFrameState {
+            frame,
+            read_position: 0,
+            format,
+        });
+    }
+
     /// Add a dict to the FrameDecoder that can be used when needed. The FrameDecoder uses the appropriate one dynamically
     pub fn add_dict(&mut self, dict: Dictionary) -> Result<(), FrameDecoderError> {
         self.dicts.insert(dict.id, dict);
@@ -429,6 +565,9 @@ impl FrameDecoder {
 
     /// Returns how many bytes the frame contains after decompression
     pub fn content_size(&self) -> u64 {
+        if let Some(legacy) = &self.legacy {
+            return legacy.frame.output.len() as u64;
+        }
         match &self.state {
             None => 0,
             Some(s) => s.frame_header.frame_content_size(),
@@ -437,6 +576,7 @@ impl FrameDecoder {
 
     /// Returns the checksum that was read from the data. Only available after all bytes have been read. It is the last 4 bytes of a zstd-frame
     pub fn get_checksum_from_data(&self) -> Option<u32> {
+        // Legacy v0.2/v0.3 frames have no content checksum field.
         let state = self.state.as_ref()?;
 
         state.check_sum
@@ -449,6 +589,9 @@ impl FrameDecoder {
     /// `zstd -l`, say - needs the flag rather than the value, and this is that flag: it mirrors
     /// `ZSTD_getFrameHeader`'s `fParams.checksumFlag`.
     pub fn content_checksum_flag(&self) -> bool {
+        if self.legacy.is_some() {
+            return false;
+        }
         self.state
             .as_ref()
             .map(|state| state.frame_header.descriptor.content_checksum_flag())
@@ -459,6 +602,9 @@ impl FrameDecoder {
     /// Only a sensible value after all decoded bytes have been collected/read from the FrameDecoder
     #[cfg(feature = "hash")]
     pub fn get_calculated_checksum(&self) -> Option<u32> {
+        if self.legacy.is_some() {
+            return None;
+        }
         let state = self.state.as_ref()?;
         let cksum_64bit = state.decoder_scratch.buffer.hash.finish();
         //truncate to lower 32bit because reasons...
@@ -467,6 +613,9 @@ impl FrameDecoder {
 
     /// Counter for how many bytes have been consumed while decoding the frame
     pub fn bytes_read_from_source(&self) -> u64 {
+        if let Some(legacy) = &self.legacy {
+            return legacy.frame.bytes_read;
+        }
         let state = match &self.state {
             None => return 0,
             Some(s) => s,
@@ -478,6 +627,10 @@ impl FrameDecoder {
     /// If this returns true you can call the drain* functions to get all content
     /// (the read() function will drain automatically if this returns true)
     pub fn is_finished(&self) -> bool {
+        // A legacy frame is decoded in full when it is opened.
+        if self.legacy.is_some() {
+            return true;
+        }
         let state = match &self.state {
             None => return true,
             Some(s) => s,
@@ -491,6 +644,9 @@ impl FrameDecoder {
 
     /// Counter for how many blocks have already been decoded
     pub fn blocks_decoded(&self) -> usize {
+        if let Some(legacy) = &self.legacy {
+            return legacy.frame.blocks;
+        }
         let state = match &self.state {
             None => return 0,
             Some(s) => s,
@@ -508,6 +664,10 @@ impl FrameDecoder {
         strat: BlockDecodingStrategy,
     ) -> Result<bool, FrameDecoderError> {
         use FrameDecoderError as err;
+        // The legacy frame is already decoded; `source` has nothing left to give it.
+        if self.legacy.is_some() {
+            return Ok(true);
+        }
         let state = self.state.as_mut().ok_or(err::NotYetInitialized)?;
 
         let mut block_dec = decoding::block_decoder::new();
@@ -575,6 +735,11 @@ impl FrameDecoder {
     /// Collect bytes and retain window_size bytes while decoding is still going on.
     /// After decoding of the frame (is_finished() == true) has finished it will collect all remaining bytes
     pub fn collect(&mut self) -> Option<Vec<u8>> {
+        if let Some(legacy) = &mut self.legacy {
+            let remaining = legacy.frame.output.split_off(legacy.read_position);
+            legacy.read_position = legacy.frame.output.len();
+            return Some(remaining);
+        }
         let finished = self.is_finished();
         let state = self.state.as_mut()?;
         if finished {
@@ -587,6 +752,13 @@ impl FrameDecoder {
     /// Collect bytes and retain window_size bytes while decoding is still going on.
     /// After decoding of the frame (is_finished() == true) has finished it will collect all remaining bytes
     pub fn collect_to_writer(&mut self, w: impl Write) -> Result<usize, Error> {
+        if let Some(legacy) = &mut self.legacy {
+            let mut writer = w;
+            writer.write_all(&legacy.frame.output[legacy.read_position..])?;
+            let written = legacy.remaining();
+            legacy.read_position = legacy.frame.output.len();
+            return Ok(written);
+        }
         let finished = self.is_finished();
         let state = match &mut self.state {
             None => return Ok(0),
@@ -603,6 +775,9 @@ impl FrameDecoder {
     /// because window_size bytes need to be retained for decoding.
     /// After decoding of the frame (is_finished() == true) has finished it will report all remaining bytes
     pub fn can_collect(&self) -> usize {
+        if let Some(legacy) = &self.legacy {
+            return legacy.remaining();
+        }
         let finished = self.is_finished();
         let state = match &self.state {
             None => return 0,
@@ -638,16 +813,25 @@ impl FrameDecoder {
         target: &mut [u8],
     ) -> Result<(usize, usize), FrameDecoderError> {
         use FrameDecoderError as err;
-        let bytes_read_at_start = match &self.state {
-            Some(s) => s.bytes_read_counter,
-            None => 0,
-        };
+        let bytes_read_at_start = self.bytes_read_from_source();
+
+        if let Some(legacy) = &mut self.legacy {
+            let result_len = legacy.read_into(target);
+            let read_len = self.bytes_read_from_source() - bytes_read_at_start;
+            return Ok((read_len as usize, result_len));
+        }
 
         if !self.is_finished() || self.state.is_none() {
             let mut mt_source = source;
 
             if self.state.is_none() {
                 self.init(&mut mt_source)?;
+                // The init call above may have opened a legacy frame and decoded it whole.
+                if let Some(legacy) = &mut self.legacy {
+                    let result_len = legacy.read_into(target);
+                    let read_len = self.bytes_read_from_source() - bytes_read_at_start;
+                    return Ok((read_len as usize, result_len));
+                }
             }
 
             //pseudo block to scope "state" so we can borrow self again after the block
@@ -716,10 +900,7 @@ impl FrameDecoder {
         }
 
         let result_len = self.read(target).map_err(err::FailedToDrainDecodebuffer)?;
-        let bytes_read_at_end = match &mut self.state {
-            Some(s) => s.bytes_read_counter,
-            None => panic!("Bug in library"),
-        };
+        let bytes_read_at_end = self.bytes_read_from_source();
         let read_len = bytes_read_at_end - bytes_read_at_start;
         Ok((read_len as usize, result_len))
     }
@@ -736,6 +917,9 @@ impl FrameDecoder {
     /// Returns the number of bytes written into `target`, which is the smaller of its length and
     /// what the decoder holds.
     pub fn drain_decoded(&mut self, target: &mut [u8]) -> Result<usize, Error> {
+        if let Some(legacy) = &mut self.legacy {
+            return Ok(legacy.read_into(target));
+        }
         match &mut self.state {
             None => Ok(0),
             Some(state) => state.decoder_scratch.buffer.read_all(target),
@@ -807,7 +991,7 @@ impl FrameDecoder {
         loop {
             // Hand over anything the current frame has released. While a frame is open the
             // decoder retains its window; after it ends the remainder becomes available.
-            if self.state.is_some() && self.can_collect() > 0 {
+            if (self.state.is_some() || self.legacy.is_some()) && self.can_collect() > 0 {
                 let n = self
                     .read(&mut output[*written..])
                     .map_err(FrameDecoderError::FailedToDrainDecodebuffer)?;
@@ -873,6 +1057,11 @@ impl FrameDecoder {
                 Ok(()) => {
                     let consumed = bytes_before - source.len();
                     pending.drain(..consumed);
+                    // A legacy frame is complete as soon as its header opens it; the v1.x frame
+                    // below is counted when its last block is decoded instead.
+                    if self.legacy.is_some() {
+                        *frames_finished += 1;
+                    }
                 }
                 Err(FrameDecoderError::ReadFrameHeaderError(HeaderError::SkipFrame {
                     length,
@@ -881,6 +1070,12 @@ impl FrameDecoder {
                     let consumed = bytes_before - source.len();
                     pending.drain(..consumed);
                     self.chunk_skip_remaining = length as usize;
+                }
+                Err(FrameDecoderError::LegacyDecodeError(error)) if error.is_truncated() => {
+                    // The chunk API cannot know that more bytes are not coming. Keep the pending
+                    // input untouched and wait; `at_frame_boundary` stays false until the frame is
+                    // complete.
+                    return Ok(());
                 }
                 Err(FrameDecoderError::ReadFrameHeaderError(error))
                     if frame_header_needs_more_input(&error) =>
@@ -988,6 +1183,29 @@ impl FrameDecoder {
     }
 }
 
+/// A reader that serves four already-read magic bytes before continuing with the real source.
+///
+/// `reset` reads the magic to choose a parser; the v1.x parser then expects to read it itself.
+/// Replaying it here keeps the header parser unchanged and keeps its byte count correct.
+struct PrefixedRead<R> {
+    prefix: [u8; 4],
+    position: usize,
+    inner: R,
+}
+
+impl<R: Read> Read for PrefixedRead<R> {
+    fn read(&mut self, target: &mut [u8]) -> Result<usize, Error> {
+        if self.position < self.prefix.len() {
+            let count = (self.prefix.len() - self.position).min(target.len());
+            target[..count].copy_from_slice(&self.prefix[self.position..self.position + count]);
+            self.position += count;
+            Ok(count)
+        } else {
+            self.inner.read(target)
+        }
+    }
+}
+
 /// Whether `pending` starts with a complete block (and the checksum, if it is the last one).
 ///
 /// The block decoder reads bodies with `read_exact`, so handing it a partial body would consume
@@ -1032,6 +1250,9 @@ fn frame_header_needs_more_input(error: &ReadFrameHeaderError) -> bool {
 /// this will retain window_size bytes, else it will drain it completely
 impl Read for FrameDecoder {
     fn read(&mut self, target: &mut [u8]) -> Result<usize, Error> {
+        if let Some(legacy) = &mut self.legacy {
+            return Ok(legacy.read_into(target));
+        }
         let state = match &mut self.state {
             None => return Ok(0),
             Some(s) => s,

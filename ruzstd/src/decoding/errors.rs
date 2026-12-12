@@ -94,7 +94,7 @@ impl From<FrameDescriptorError> for FrameHeaderError {
 ///
 /// [`detect_format`](crate::decoding::detect_format) returns this. A skippable frame has its own
 /// variant because it is not a version at all: the caller discards its payload before asking about
-/// versions again. A legacy version that is recognised but has no parser yet is
+/// versions again. A legacy version that is recognised but has no decoder in this build is
 /// [`FrameFormatError::UnsupportedLegacyVersion`], never a generic bad magic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -149,7 +149,7 @@ pub enum ReadFrameHeaderError {
         magic_number: u32,
         length: u32,
     },
-    /// A recognised legacy version with no decoder yet, named explicitly.
+    /// A recognised legacy version with no decoder in this build, named explicitly.
     UnsupportedLegacyVersion {
         version: u8,
     },
@@ -562,6 +562,146 @@ impl From<HuffmanTableError> for DictionaryDecodeError {
     }
 }
 
+/// Which part of a legacy frame a decoding error came from.
+///
+/// The legacy v0.2/v0.3 frame has no window descriptor, content size or checksum: its header is
+/// the four-byte magic and then a sequence of three-byte block headers. Naming the section makes a
+/// truncated or malformed frame say where it stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LegacyFrameSection {
+    /// The four-byte magic number at the start of the frame.
+    Magic,
+    /// A three-byte block header.
+    BlockHeader,
+    /// The body of a block (raw bytes, one RLE byte, or a compressed block).
+    BlockBody,
+    /// The literals sub-block inside a compressed block.
+    Literals,
+    /// The sequence headers or sequence bitstream inside a compressed block.
+    Sequences,
+}
+
+impl fmt::Display for LegacyFrameSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Magic => f.write_str("magic number"),
+            Self::BlockHeader => f.write_str("block header"),
+            Self::BlockBody => f.write_str("block body"),
+            Self::Literals => f.write_str("literals section"),
+            Self::Sequences => f.write_str("sequence section"),
+        }
+    }
+}
+
+/// Why a legacy v0.2/v0.3 frame could not be decoded.
+///
+/// The legacy decoders in the reference have no named errors of their own; they return the same
+/// `ERROR(corruption_detected)` for every malformed field. This type is deliberately more precise:
+/// truncation says which section ended and how many bytes were needed, and malformed offsets,
+/// tables and bitstreams name the rule that was broken. `FrameDecoderError::LegacyDecodeError`
+/// wraps it at the public surface.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum LegacyDecodeError {
+    /// The source ended before a section could be read.
+    TruncatedFrame {
+        section: LegacyFrameSection,
+        block_index: usize,
+        /// Bytes from the start of the frame to the beginning of the missing section.
+        offset: u64,
+        /// Bytes the section needed.
+        needed: usize,
+        /// Bytes that were available.
+        available: usize,
+    },
+    /// The source itself failed with an I/O error other than end-of-file.
+    Read {
+        section: LegacyFrameSection,
+        block_index: usize,
+        source: Error,
+    },
+    /// The bytes are not a well-formed legacy frame.
+    Corrupt {
+        block_index: usize,
+        /// Bytes from the start of the frame to the field that failed.
+        offset: u64,
+        reason: &'static str,
+    },
+    /// An FSE table description in the sequence section could not be read.
+    FseTable(FSETableError),
+    /// A Huffman table or literal bitstream could not be decoded.
+    HuffmanTable(HuffmanTableError),
+}
+
+impl fmt::Display for LegacyDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TruncatedFrame {
+                section,
+                block_index,
+                offset,
+                needed,
+                available,
+            } => write!(
+                f,
+                "legacy frame truncated in {section} of block {block_index} at byte {offset}: needed {needed} bytes, got {available}"
+            ),
+            Self::Read {
+                section,
+                block_index,
+                source,
+            } => write!(
+                f,
+                "error reading {section} of legacy block {block_index}: {source}"
+            ),
+            Self::Corrupt {
+                block_index,
+                offset,
+                reason,
+            } => write!(
+                f,
+                "corrupt legacy frame in block {block_index} at byte {offset}: {reason}"
+            ),
+            Self::FseTable(error) => write!(f, "corrupt legacy FSE table: {error:?}"),
+            Self::HuffmanTable(error) => write!(f, "corrupt legacy Huffman table: {error:?}"),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl StdError for LegacyDecodeError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::Read { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+impl LegacyDecodeError {
+    /// Whether this error only says that the input ended before the frame did.
+    ///
+    /// The chunk decoder treats that as "wait for more input" rather than as a malformed frame,
+    /// because it cannot know whether the source has ended. A reader that does know reports the
+    /// same value as a concrete error.
+    pub fn is_truncated(&self) -> bool {
+        matches!(self, Self::TruncatedFrame { .. })
+    }
+}
+
+impl From<FSETableError> for LegacyDecodeError {
+    fn from(error: FSETableError) -> Self {
+        Self::FseTable(error)
+    }
+}
+
+impl From<HuffmanTableError> for LegacyDecodeError {
+    fn from(error: HuffmanTableError) -> Self {
+        Self::HuffmanTable(error)
+    }
+}
+
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum FrameDecoderError {
@@ -593,7 +733,7 @@ pub enum FrameDecoderError {
     AmbiguousDict {
         attached: usize,
     },
-    /// The input is a recognised legacy version with no decoder yet, named explicitly.
+    /// The input is a recognised legacy version with no decoder in this build, named explicitly.
     UnsupportedLegacyVersion {
         version: u8,
     },
@@ -601,6 +741,11 @@ pub enum FrameDecoderError {
     ReservedBitSet {
         descriptor: u8,
     },
+    /// A legacy v0.2/v0.3 frame could not be decoded.
+    ///
+    /// The error is kept at the top level, like `UnsupportedLegacyVersion`, so a caller can match
+    /// the concrete legacy failure without digging through the v1.x block errors.
+    LegacyDecodeError(LegacyDecodeError),
 }
 
 #[cfg(feature = "std")]
@@ -615,6 +760,7 @@ impl StdError for FrameDecoderError {
             FrameDecoderError::FailedToReadChecksum(source) => Some(source),
             FrameDecoderError::FailedToInitialize(source) => Some(source),
             FrameDecoderError::FailedToDrainDecodebuffer(source) => Some(source),
+            FrameDecoderError::LegacyDecodeError(source) => Some(source),
             _ => None,
         }
     }
@@ -686,6 +832,7 @@ impl core::fmt::Display for FrameDecoderError {
                     "Frame header descriptor 0x{descriptor:02X} has the reserved bit set; reserved bits must be zero"
                 )
             }
+            FrameDecoderError::LegacyDecodeError(error) => write!(f, "{error}"),
         }
     }
 }

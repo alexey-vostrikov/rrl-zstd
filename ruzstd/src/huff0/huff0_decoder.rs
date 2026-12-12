@@ -129,7 +129,7 @@ impl HuffmanTable {
 
     /// Build a table from an already decoded weight list.
     ///
-    /// The legacy v0.2/v0.3 Huffman headers (`HUF_readStats` in `zstd_v02.c`) have an RLE spelling
+    /// The legacy v0.2-v0.5 Huffman headers (`HUF_readStats` in `zstd_v02.c`) have an RLE spelling
     /// for the weights (`header >= 242`) that the current-format header does not: every weight is
     /// one and only their count is encoded. Rather than teach `read_weights` an old spelling it
     /// must never apply to a v1.x frame, the legacy decoder decodes that list and hands it here.

@@ -89,11 +89,11 @@ fn v01_is_refused_by_name_from_both_spellings() {
 
 /// The legacy versions this build still has no parser for keep their named refusal.
 ///
-/// v0.2, v0.3 and v0.4 are decoded now (see the tests below); v0.5-v0.7 are still recognised by
+/// v0.2 through v0.5 are decoded now (see the tests below); v0.6 and v0.7 are still recognised by
 /// magic and refused with their own number, never with a generic bad-magic error.
 #[test]
 fn unimplemented_legacy_fixtures_are_refused_with_their_version() {
-    for (frame, version) in [(V05, 5), (V06, 6), (V07, 7)] {
+    for (frame, version) in [(V06, 6), (V07, 7)] {
         let mut decoder = FrameDecoder::new();
         let error = decoder
             .reset(Cursor::new(frame))
@@ -123,14 +123,15 @@ fn decode_all(frame: &[u8]) -> Result<Vec<u8>, FrameDecoderError> {
     Ok(output)
 }
 
-/// All three supported fixtures decode to `block.txt` byte for byte, including U+2019.
+/// All four supported fixtures decode to `block.txt` byte for byte, including U+2019.
 #[test]
-fn v02_v03_and_v04_decode_the_fixture_byte_for_byte() {
+fn v02_through_v05_decode_the_fixture_byte_for_byte() {
     let mut decoded = 0;
     for (frame, format) in [
         (V02, FrameFormat::V02),
         (V03, FrameFormat::V03),
         (V04, FrameFormat::V04),
+        (V05, FrameFormat::V05),
     ] {
         decoded += 1;
         let mut decoder = FrameDecoder::new();
@@ -153,7 +154,10 @@ fn v02_v03_and_v04_decode_the_fixture_byte_for_byte() {
         assert!(!decoder.content_checksum_flag(), "legacy has no checksum");
         assert!(decoder.is_finished());
     }
-    assert_eq!(decoded, 3, "the report must cover all three versions");
+    assert_eq!(
+        decoded, 4,
+        "the report must cover all four versions (4 of 4)"
+    );
 }
 
 /// The chunk API decodes the same fixtures when the input arrives in three-byte pieces.
@@ -161,11 +165,12 @@ fn v02_v03_and_v04_decode_the_fixture_byte_for_byte() {
 /// This exercises the path `decompress_chunk` takes through the legacy decoder: incomplete input
 /// is a wait, the frame is opened when its last byte arrives, and output is drained across calls.
 #[test]
-fn v02_v03_and_v04_decode_through_decompress_chunk() {
+fn v02_through_v05_decode_through_decompress_chunk() {
     for (frame, format) in [
         (V02, FrameFormat::V02),
         (V03, FrameFormat::V03),
         (V04, FrameFormat::V04),
+        (V05, FrameFormat::V05),
     ] {
         let mut decoder = FrameDecoder::new();
         let mut collected = Vec::new();
@@ -478,6 +483,69 @@ fn v04_initial_repeat_values_are_four() {
 
     let zero = with_v04_header(&zero_offset_frame());
     assert_eq!(decode_all(&zero).unwrap(), b"ABCDEFGHwxyzwxyz");
+}
+
+/// The v0.5 fixture has the same five-byte header as v0.4: descriptor `00` -> `windowLog = 11`.
+#[test]
+fn v05_fixture_has_the_minimum_window_log() {
+    assert_eq!(V05[4], 0x00, "the fixture's fifth byte is the descriptor");
+    let mut decoder = FrameDecoder::new();
+    let mut output = vec![0u8; 1024];
+    decoder.decode_all(V05, &mut output).expect("v0.5 decodes");
+    assert_eq!(decoder.legacy_window_log(), Some(11));
+    assert_eq!(decoder.legacy_window_log(), Some((V05[4] & 15) + 11));
+}
+
+/// Build a v0.5 frame with an RLE literals section, three RLE sequence tables and `nb_seq` bytes.
+///
+/// Each sequence is LL=0, offset code 1 (distance 1), ML=0 (length 4), so it repeats the byte at
+/// distance one four times. A one-byte bitstream contains only its end marker.
+fn v05_repeat_offset_frame(nb_seq: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0x25, 0xB5, 0x2F, 0xFD, 0x00];
+    frame.extend_from_slice(&[0x40, 0x00, 8]);
+    frame.extend_from_slice(b"ABCDEFGH");
+    // IS_RLE with lhSize 0: one-byte header, litSize = 0, then the repeated byte.
+    let mut body = vec![0xC0, 0x00];
+    body.extend_from_slice(nb_seq);
+    // control 0x54: LL/Off/ML all RLE, no dumps; dump length 0; symbols LL=0, Off=1, ML=0;
+    // one-byte bitstream containing only its end marker.
+    body.extend_from_slice(&[0x54, 0x00, 0x00, 0x01, 0x00, 0x01]);
+    frame.extend_from_slice(&[0x00, 0x00, body.len() as u8]);
+    frame.extend_from_slice(&body);
+    frame.extend_from_slice(&[0xC0, 0x00, 0x00]);
+    frame
+}
+
+/// v0.5's `nbSeq` is one byte, with a two-byte form only above `0x7F`; there is no `0xFF` escape.
+///
+/// `0x7F` is the largest one-byte count, not an escape. 127 sequences of four repeated bytes add
+/// 508 bytes. The fixture's own first sequence byte is `0x0E`, so only a synthetic frame can make
+/// this boundary visible.
+#[test]
+fn v05_one_byte_sequence_count_is_not_the_v06_escape() {
+    assert_eq!(V05[136], 0x0E, "the fixture's sequence-count byte");
+    assert_ne!(
+        V05[136], 0x7F,
+        "the fixture does not reach the one-byte maximum"
+    );
+
+    let frame = v05_repeat_offset_frame(&[0x7F]);
+    let expected = [b"ABCDEFGH".as_slice(), &[b'H'; 127 * 4][..]].concat();
+    assert_eq!(decode_all(&frame).expect("127 sequences"), expected);
+}
+
+/// The two-byte `nbSeq` form is `((first - 0x80) << 8) | second`, not a 0xFF escape.
+#[test]
+fn v05_two_byte_sequence_count_starts_at_0x80() {
+    let frame = v05_repeat_offset_frame(&[0x80, 0x01]);
+    assert_eq!(decode_all(&frame).expect("one sequence"), b"ABCDEFGHHHHH");
+}
+
+/// A zero sequence count ends the sequence section immediately; only the literals remain.
+#[test]
+fn v05_zero_sequence_count_needs_no_control_byte() {
+    let frame = v05_repeat_offset_frame(&[0x00]);
+    assert_eq!(decode_all(&frame).expect("zero sequences"), b"ABCDEFGH");
 }
 
 /// A cut v0.4 frame names the section that ended, including the new window-descriptor header.

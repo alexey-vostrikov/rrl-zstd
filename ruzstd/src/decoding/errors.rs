@@ -565,9 +565,9 @@ impl From<HuffmanTableError> for DictionaryDecodeError {
 /// Which part of a legacy frame a decoding error came from.
 ///
 /// A v0.2/v0.3 legacy frame has no window descriptor, content size or checksum: its header is the
-/// four-byte magic and then a sequence of three-byte block headers. A v0.4 frame adds one header
-/// byte, the window descriptor. Naming the section makes a truncated or malformed frame say where
-/// it stopped.
+/// four-byte magic and then a sequence of three-byte block headers. A v0.4/v0.5 frame adds one
+/// header byte, the window descriptor. Naming the section makes a truncated or malformed frame say
+/// where it stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LegacyFrameSection {
@@ -598,7 +598,7 @@ impl fmt::Display for LegacyFrameSection {
     }
 }
 
-/// Why a legacy v0.2/v0.3/v0.4 frame could not be decoded.
+/// Why a legacy v0.2-v0.5 frame could not be decoded.
 ///
 /// The legacy decoders in the reference have no named errors of their own; they return the same
 /// `ERROR(corruption_detected)` for every malformed field. This type is deliberately more precise:
@@ -632,7 +632,7 @@ pub enum LegacyDecodeError {
         offset: u64,
         reason: &'static str,
     },
-    /// The reserved bits (7-4) of the v0.4 window descriptor are not zero.
+    /// The reserved bits (7-4) of the v0.4/v0.5 window descriptor are not zero.
     ///
     /// The valid field is `windowLog = (byte & 15) + 11`; the high nibble has no meaning and the
     /// reference refuses it with `frameParameter_unsupported`.
@@ -754,7 +754,7 @@ pub enum FrameDecoderError {
     ReservedBitSet {
         descriptor: u8,
     },
-    /// A legacy v0.2/v0.3 frame could not be decoded.
+    /// A legacy v0.2-v0.5 frame could not be decoded.
     ///
     /// The error is kept at the top level, like `UnsupportedLegacyVersion`, so a caller can match
     /// the concrete legacy failure without digging through the v1.x block errors.

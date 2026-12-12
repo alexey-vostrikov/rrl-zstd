@@ -372,7 +372,7 @@ impl FrameDecoder {
     /// The `windowLog` a decoded legacy frame declared in its header.
     ///
     /// v0.4 introduced a five-byte legacy header whose fifth byte is a window descriptor:
-    /// `windowLog = (byte & 15) + 11`. v0.2 and v0.3 have no descriptor and return `None`, as
+    /// `windowLog = (byte & 15) + 11`; v0.5 keeps it. v0.2 and v0.3 have no descriptor and return `None`, as
     /// does a decoder with no legacy frame open. Current v1.x frames use
     /// [`FrameHeader::window_size`](crate::decoding::frame::FrameHeader) instead.
     pub fn legacy_window_log(&self) -> Option<u8> {
@@ -407,8 +407,8 @@ impl FrameDecoder {
             return self.reset_current(source);
         }
 
-        // An explicitly selected v0.5-v0.7 format is still refused before any bytes are read, as
-        // it was before v0.2/v0.3/v0.4 landed. That keeps `set_format(V07)` an answer about the
+        // An explicitly selected v0.6/v0.7 format is still refused before any bytes are read, as
+        // it was before v0.2-v0.5 landed. That keeps `set_format(V07)` an answer about the
         // selection, not about the bytes that happen to follow.
         if let Some(version) = self.format.legacy_version() {
             if legacy::params_for(self.format).is_none() {
@@ -467,7 +467,7 @@ impl FrameDecoder {
             }
             other => {
                 // The same table that names a version's parameters is the one that says whether a
-                // version has a decoder. v0.5-v0.7 have a magic but no row.
+                // version has a decoder. v0.6/v0.7 have a magic but no row.
                 let Some(params) = legacy::params_for(other) else {
                     return Err(err::UnsupportedLegacyVersion {
                         version: other
@@ -586,7 +586,7 @@ impl FrameDecoder {
 
     /// Returns the checksum that was read from the data. Only available after all bytes have been read. It is the last 4 bytes of a zstd-frame
     pub fn get_checksum_from_data(&self) -> Option<u32> {
-        // Legacy v0.2-v0.4 frames have no content checksum field.
+        // Legacy v0.2-v0.5 frames have no content checksum field.
         let state = self.state.as_ref()?;
 
         state.check_sum

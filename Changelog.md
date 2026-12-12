@@ -4,6 +4,62 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Decoder: v0.5 frames decode. `frame_v05.zst` (184 bytes) produces the registered 239-byte
+  `block.txt` byte for byte through `decode_all`, the CLI and `decompress_chunk`, so the supported
+  legacy fixtures are **4 of 4** (v0.2, v0.3, v0.4, v0.5). The fifth byte is `00`, so
+  `windowLog = (0 & 15) + 11 = 11`; the sequence-count byte at offset 136 is `0x0E`, not the
+  one-byte maximum. v0.5 turned out to be a parsing-schema break, not the `IS_HUFv05` constant the
+  task expected:
+
+  * literals header: selector in the high two bits, header length in bits 5-4, and a Huffman
+    payload that may be one stream or four (`LegacyLiteralsHeader::V05`);
+  * sequence-table type numbers: `0` raw, `1` RLE, `2` static, `3` dynamic
+    (`SequenceTableEncoding::V05`);
+  * `MaxLL`/`MaxML` replacement above 255: shifted little-endian `u16`, optionally extended by one
+    high byte (`LengthExtension::ShiftedU16`);
+  * `nbSeq`: one byte, `0` means none, `>= 0x80` is `((first - 0x80) << 8) | second`, and `0xFF`
+    has no long form (`NbSeqSchema::OneByte`);
+  * initial repeat offset and initial sequence offset are both 1, not v0.4's 4;
+  * sequence-bit order: v0.5 peeks LL and Off, reads the offset's extra bits, then updates Off and
+    LL, then decodes ML (`SequenceDecodeOrder::V05`).
+
+  Each difference is a parameter of `LegacyFormatParams`; no `FrameFormat` branch enters the frame
+  loop. The parameter table also gained `min_compressed_block` (11 -> 3) and
+  `require_exact_sequence_bitstream` (v0.5 stops on the sequence count, so trailing padding is not
+  an error).
+
+  What did **not** become a flag, and why:
+
+  * `IS_HUFv05`: the premise was wrong. `IS_HUFv05`/`IS_PCH`/`IS_RAW`/`IS_RLE` are `0`/`1`/`2`/`3`,
+    exactly the same values as `IS_HUF`/`IS_PCH`/`IS_RAW`/`IS_RLE`; only the names differ.
+  * Huffman table wire format: the table *syntax* is shared, but the weight stream's FSE
+    termination is not. The fixture's table is accepted by the shared `huff0` reader (31 bytes,
+    max 8 bits) yet that reader builds 229 weights against the legacy reader's 227 and decodes
+    U+2019 as `E4 80 99` instead of `E2 80 99`. v0.5 ends on the FSE state becoming zero; the
+    shared reader ends on bitstream overflow. The legacy `read_huffman_table` therefore stays,
+    and `v05_huffman_weights_need_the_legacy_fse_termination` records the evidence.
+  * Single-stream literals: selected by bit 4 of the block's own literals header, not by a version
+    parameter, so it is handled inline.
+  * `IS_PCH` (precomputed Huffman table): needs a dictionary's static table; a standalone frame
+    cannot reach it, so it is a named refusal rather than a flag.
+  * The v0.6/v0.7 `0xFF` long form: `NbSeqSchema::EscapedMarker` is not selected by `params_for`,
+    but `decode_nb_sequences` writes it next to `OneByte` so the sole difference is one `if`.
+  * v0.5 adds `MINMATCH` to every ML symbol and has no separate `matchLength < MINMATCH` guard, so
+    `require_min_match_length` stays false; `op > oend_8` remains a wild-copy guard with no
+    counterpart in a `Vec`-buffered decoder.
+
+  Mutation proof: treating `0x7F` as v0.6's `0xFF` long form in the reachable one-byte path turns
+  `v05_one_byte_sequence_count_is_not_the_v06_escape` red (exit 101; the mutated count runs past
+  the output buffer). The fixture does not contain `0x7F`, so the red proof uses a synthetic
+  8-byte compressed block with 127 sequences; its output is `ABCDEFGH` plus 508 `H` bytes. The
+  log is `.work/zstd65-red-nbseq.txt`.
+
+  Gates: corpus 90/90; windows 114/114 default and 114/114 `--single-thread`; param-grid 70/70 in
+  both layouts; patch-from 64/64 in both; large-dictionary 2/2 (1 ignored); dict-parity 18/18;
+  legacy-fixtures 8/8; tests 654 dev / 653 release, 0 failed; clippy 0 with `-D warnings`; fmt
+  clean; `cargo check -p ruzstd --no-default-features` green; no `unsafe` added. Logs are under
+  `.work/zstd65-*`.
+
 * Decoder: v0.4 frames decode. `frame_v04.zst` (198 bytes) produces the registered 239-byte
   `block.txt` byte for byte through `decode_all`, the CLI and `decompress_chunk`, so the three
   supported legacy fixtures are 3 of 3. The fixture's fifth byte is `00`; `windowLog = (0 & 15) +

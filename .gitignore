@@ -10,8 +10,10 @@ ruzstd/fuzz/corpus
 .idea
 # Mutation runner scratch (ub-mode measurement, not part of the build)
 .metrics/
-# cargo-mutants output: results, logs and per-mutant scratch
-mutants.out/
+# cargo-mutants output: results, logs and per-mutant scratch. The glob covers the suffixed
+# copies too (`mutants.out.old`, `mutants.out.bak`): a stale directory of results sitting in the
+# tree gets read as a current measurement, and 57 files of it were committed once already.
+mutants.out*
 # scratch frames for section-level diffs
 .cmp/
 # generated large/entropic inputs for `RRL_INPUTS` measurements (13 MB, per machine)

@@ -4,6 +4,72 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Decoder: v0.7 frames decode. `frame_v07.zst` (178 bytes) produces the registered 239-byte
+  `block.txt` byte for byte through `decode_all`, the CLI and `decompress_chunk`, so the supported
+  legacy fixtures are **6 of 6** (v0.2-v0.7). v0.1 remains the named
+  `UnsupportedLegacyVersion { version: 1 }` because its on-disk magic is big-endian, a separate
+  decision from the little-endian v0.2-v0.7 family.
+
+  The fixture is **direct mode**: byte 4 is `0x20` (`dictID`/checksum/reserved clear, bit 5 set,
+  `fcsID` 0), so there is no window byte and byte 5 is the one-byte content size `0xEF` = 239.
+  The header is six bytes and `windowSize` is the content size, 239. The fractional-window branch
+  cannot be reached by this fixture; it is covered by synthetic frames.
+
+  v0.7 is the v1.x header, not v0.6 with extra fields:
+
+  * `windowLog = (windowLogByte >> 3) + 10` (the third value of this minimum, after 11 for
+    v0.4/v0.5 and 12 for v0.6), with a fractional window
+    `windowSize = base + base/8 * mantissa`;
+  * the descriptor is parsed through the v1.x `FrameDescriptor`: bits 0-1 `dictID` (0/1/2/4 bytes),
+    bit 2 `checksumFlag`, bit 3 reserved (`0x08`), bit 5 `directMode`, bits 6-7 `fcsID`;
+  * a direct-mode frame has no window byte and always carries at least a one-byte content size;
+  * `fcsID` 1 stores `LE16 + 256`, 2 stores `LE32`, 3 stores `LE64`; a window or content size above
+    `1 << 27` is the named `WindowSizeTooLarge`, and a log above 27 is `WindowLogTooLarge`.
+
+  Literals-block type `1` changed meaning at the same number: v0.5/v0.6 `IS_PCH` (a precomputed
+  dictionary table, still refused) became v0.7 `lbt_repeat` (the frame context's table). The new
+  `literal_type_one` parameter selects the arm. A fresh Huffman block builds the table into
+  `LegacyFrameContext` and sets `litEntropy`; `lbt_repeat` reads only `litSize`/`litCSize` and
+  reuses that table. A repeat before any fresh block is the named
+  `HuffmanTableNotInContext { block_index }`. `HuffmanTableScope::FrameContext` is therefore live
+  and `HuffmanTableScope` no longer has an unimplemented variant.
+
+  The frame context also carries what v0.7 shares between blocks: the three sequence tables
+  (`fseEntropy`, so type 2 `STATIC` now reuses a previous block's table) and the three repeat
+  offsets, which start at `[1, 4, 8]` instead of v0.6's `[1, 1, 1]`. v0.6 still resets them per
+  block. v0.7's `OF_base` is algebraically v0.6's with two subtracted, so the sequence decoder is
+  shared; the offset/repeat predicate agrees for every reachable code.
+
+  Header, dictionary and checksum fields are exposed as `legacy_window_size`,
+  `legacy_dictionary_id`, `legacy_checksum_flag`, and `content_checksum_flag` now reflects the
+  v0.7 descriptor bit. A non-zero dictionary id is read and reported but not enforced: this
+  decoder has no legacy dictionary API. v0.7 keeps its checksum in the end-block header rather
+  than as four trailing bytes; the one-shot reference only updates its hash and never compares it,
+  and neither does this decoder.
+
+  The final schema table is in the `legacy.rs` module documentation, one row per element and one
+  column per version including v0.1, which is outside the decoder.
+
+  Synthetic coverage the fixture cannot provide: direct and non-direct headers, the fractional
+  window at logarithms 10/11/25, all dictionary-id widths, all content-size field lengths, the
+  reserved bit both ways, and both window limits. The repeat proof builds a large four-stream
+  Huffman block (which makes the reference build an X4 table) followed by a block that reuses that
+  table on 500 new literals; the reference's output is 8 692 bytes and matches the expected bytes
+  exactly. The negative frame starts with the repeat and returns `HuffmanTableNotInContext`.
+
+  Mutation proof in a separate tree and target directory:
+  `.work/zstd67-red-window.txt` changes the v0.7 window minimum from 10 to 11 and
+  `v07_non_direct_window_is_fractional_and_starts_at_ten` fails (`Some(11)` against `Some(10)`);
+  `.work/zstd67-red-huffman.txt` stops setting `litEntropy` and
+  `v07_repeated_huffman_table_decodes_across_blocks` fails with
+  `HuffmanTableNotInContext { block_index: 1 }`. Both exit 101.
+
+  Gates: corpus 90/90; windows 114/114 default and 114/114 `--single-thread`; param-grid 70/70 in
+  both layouts; patch-from 64/64 in both; large-dictionary 2/2 (1 ignored); dict-parity 18/18;
+  legacy-fixtures 8/8; tests 669 dev / 668 release, 0 failed; clippy 0 with `-D warnings` (workspace
+  and `--no-default-features`); fmt clean; `cargo check -p ruzstd --no-default-features` green;
+  no `unsafe` added. Logs are under `.work/zstd67-*`.
+
 * Decoder: v0.6 frames decode. `frame_v06.zst` (178 bytes) produces the registered 239-byte
   `block.txt` byte for byte through `decode_all`, the CLI and `decompress_chunk`, so the supported
   legacy fixtures are **5 of 5** (v0.2, v0.3, v0.4, v0.5, v0.6). v0.7 still returns

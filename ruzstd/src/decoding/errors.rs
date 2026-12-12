@@ -598,7 +598,7 @@ impl fmt::Display for LegacyFrameSection {
     }
 }
 
-/// Why a legacy v0.2-v0.6 frame could not be decoded.
+/// Why a legacy v0.2-v0.7 frame could not be decoded.
 ///
 /// The legacy decoders in the reference have no named errors of their own; they return the same
 /// `ERROR(corruption_detected)` for every malformed field. This type is deliberately more precise:
@@ -640,14 +640,21 @@ pub enum LegacyDecodeError {
     /// A reserved bit of a newer legacy frame descriptor is set.
     ///
     /// v0.6 narrows the reserved field to bit 5 only (`mask` = `0x20`); bit 4 is the minimum
-    /// match-length selector and bits 6-7 select the content-size field. The reference refuses a
-    /// set reserved bit with `frameParameter_unsupported` before it reads the content size.
+    /// match-length selector and bits 6-7 select the content-size field. v0.7 reserves bit 3
+    /// only (`mask` = `0x08`); bit 4 is unused and may be any value. The reference refuses a set
+    /// reserved bit with `frameParameter_unsupported` before it reads the rest of the header.
     ReservedFrameDescriptorBits { descriptor: u8, mask: u8 },
+    /// A v0.7 block repeats a Huffman table before any block has defined one.
+    HuffmanTableNotInContext { block_index: usize },
+    /// A v0.7 window-log byte names a logarithm above the format's maximum.
+    WindowLogTooLarge { window_log: u8 },
+    /// A v0.7 frame's window (or direct-mode content size) is larger than the maximum window.
+    WindowSizeTooLarge { window_size: u64 },
     /// A frame declared a content size that the decoded blocks did not produce.
     ///
-    /// v0.6 is the first legacy version with a frame content size. It is an expected output
-    /// length, not an allocation hint: the decoder applies it after the last block and refuses a
-    /// frame whose blocks produce a different number of bytes.
+    /// v0.6 is the first legacy version with a frame content size; v0.7 keeps one. It is an
+    /// expected output length, not an allocation hint: the decoder applies it after the last
+    /// block and refuses a frame whose blocks produce a different number of bytes.
     ContentSizeMismatch { declared: u64, actual: u64 },
     /// An FSE table description in the sequence section could not be read.
     FseTable(FSETableError),
@@ -691,6 +698,18 @@ impl fmt::Display for LegacyDecodeError {
             Self::ReservedFrameDescriptorBits { descriptor, mask } => write!(
                 f,
                 "legacy frame descriptor 0x{descriptor:02X} has reserved bits set; mask 0x{mask:02X} must be zero"
+            ),
+            Self::HuffmanTableNotInContext { block_index } => write!(
+                f,
+                "legacy v0.7 block {block_index} repeats a Huffman table before any block defined one"
+            ),
+            Self::WindowLogTooLarge { window_log } => write!(
+                f,
+                "legacy v0.7 window log {window_log} exceeds the format's maximum"
+            ),
+            Self::WindowSizeTooLarge { window_size } => write!(
+                f,
+                "legacy v0.7 window size {window_size} bytes exceeds the format's maximum"
             ),
             Self::ContentSizeMismatch { declared, actual } => write!(
                 f,
@@ -774,7 +793,7 @@ pub enum FrameDecoderError {
     ReservedBitSet {
         descriptor: u8,
     },
-    /// A legacy v0.2-v0.6 frame could not be decoded.
+    /// A legacy v0.2-v0.7 frame could not be decoded.
     ///
     /// The error is kept at the top level, like `UnsupportedLegacyVersion`, so a caller can match
     /// the concrete legacy failure without digging through the v1.x block errors.

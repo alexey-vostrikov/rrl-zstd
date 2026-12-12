@@ -86,7 +86,10 @@ fn run_program_env(
     environment: &[(&str, &str)],
 ) -> Output {
     let mut command = Command::new(program);
-    command.args(args).current_dir(dir).env_remove("ZSTD_CLEVEL");
+    command
+        .args(args)
+        .current_dir(dir)
+        .env_remove("ZSTD_CLEVEL");
     for (name, value) in environment {
         command.env(name, value);
     }
@@ -2742,7 +2745,6 @@ fn target_compressed_block_size_splits_and_decodes() {
     }
 }
 
-
 // ---------------------------------------------------------------------------------------------
 // `argv[0]` presets and `--format`: the two places where the same bytes go into different containers
 // ---------------------------------------------------------------------------------------------
@@ -2854,11 +2856,7 @@ fn the_format_values_dispatch_to_their_containers() {
 
     let typo = run(&scratch, &["-q", "--format=brotli", "-c", "tmp"]);
     assert_eq!(1, code(&typo));
-    assert!(
-        stderr(&typo).contains("unknown value"),
-        "{}",
-        stderr(&typo)
-    );
+    assert!(stderr(&typo).contains("unknown value"), "{}", stderr(&typo));
 }
 
 /// `--output-dir-flat` keeps only the file name and `--output-dir-mirror` keeps the path; two
@@ -2889,7 +2887,10 @@ fn the_output_directory_flags_place_the_frames() {
         stderr(&collision)
     );
 
-    let mirror = run(&scratch, &["-q", "--output-dir-mirror=mirror", "-f", "d1/x", "d2/x"]);
+    let mirror = run(
+        &scratch,
+        &["-q", "--output-dir-mirror=mirror", "-f", "d1/x", "d2/x"],
+    );
     assert_eq!(0, code(&mirror), "{}", stderr(&mirror));
     assert!(scratch.file("mirror/d1/x.zst").exists(), "mirror keeps d1");
     assert!(scratch.file("mirror/d2/x.zst").exists(), "mirror keeps d2");
@@ -3120,9 +3121,17 @@ fn the_long_spellings_keep_the_short_meanings() {
     assert!(stderr(&loud).contains("Zstandard CLI"), "{}", stderr(&loud));
     let quiet = run(&scratch, &["--quiet", "-c", "tmp"]);
     assert_eq!(0, code(&quiet), "{}", stderr(&quiet));
-    assert!(!stderr(&quiet).contains("Zstandard CLI"), "{}", stderr(&quiet));
+    assert!(
+        !stderr(&quiet).contains("Zstandard CLI"),
+        "{}",
+        stderr(&quiet)
+    );
 
-    let copied = run_in(&scratch.path, &["-d", "-f", "--pass-through"], Some(b"copied\n"));
+    let copied = run_in(
+        &scratch.path,
+        &["-d", "-f", "--pass-through"],
+        Some(b"copied\n"),
+    );
     assert_eq!(0, code(&copied), "{}", stderr(&copied));
     assert_eq!(b"copied\n", copied.stdout.as_slice());
 
@@ -3132,13 +3141,16 @@ fn the_long_spellings_keep_the_short_meanings() {
     assert_eq!(0, code(&sized), "{}", stderr(&sized));
     let no_size = run(&scratch, &["-3", "-q", "--no-content-size", "-c", "tmp"]);
     assert_eq!(0, code(&no_size), "{}", stderr(&no_size));
-    assert_ne!(0, sized.stdout[4] & 0x20, "--content-size keeps single-segment");
+    assert_ne!(
+        0,
+        sized.stdout[4] & 0x20,
+        "--content-size keeps single-segment"
+    );
     assert_eq!(0, no_size.stdout[4] & 0x20, "--no-content-size clears it");
     let back = run_in(&scratch.path, &["-d", "-c"], Some(&no_size.stdout));
     assert_eq!(0, code(&back), "{}", stderr(&back));
     assert_eq!(original, back.stdout, "a frame without FCS still decodes");
 }
-
 
 /// `ZSTD_CLEVEL` is the reference's own environment level: a sign selects the family, the digits
 /// are read as a `u32`, an invalid value is ignored with a sentence at level 2, and the command
@@ -3193,7 +3205,10 @@ fn the_clevel_environment_is_read_like_the_reference() {
         &[("ZSTD_CLEVEL", "9")],
     );
     let one = run(&scratch, &["-1", "-c", "tmp"]);
-    assert_eq!(one.stdout, overridden.stdout, "-1 wins over the environment");
+    assert_eq!(
+        one.stdout, overridden.stdout,
+        "-1 wins over the environment"
+    );
 
     // A non-integer is ignored, not applied, and the sentence is the reference's.
     let invalid = run_program_env(
@@ -3203,7 +3218,10 @@ fn the_clevel_environment_is_read_like_the_reference() {
         None,
         &[("ZSTD_CLEVEL", "3a7")],
     );
-    assert_eq!(default.stdout, invalid.stdout, "an invalid value is ignored");
+    assert_eq!(
+        default.stdout, invalid.stdout,
+        "an invalid value is ignored"
+    );
     assert!(
         stderr(&invalid).contains(
             "Ignore environment variable setting ZSTD_CLEVEL=3a7: not a valid integer value "
@@ -3220,7 +3238,10 @@ fn the_clevel_environment_is_read_like_the_reference() {
         None,
         &[("ZSTD_CLEVEL", "99999999999999999999")],
     );
-    assert_eq!(default.stdout, huge.stdout, "an overflowing value is ignored");
+    assert_eq!(
+        default.stdout, huge.stdout,
+        "an overflowing value is ignored"
+    );
     assert!(
         stderr(&huge).contains(
             "Ignore environment variable setting ZSTD_CLEVEL=99999999999999999999: numeric value too large "
@@ -3265,7 +3286,10 @@ fn the_level_and_size_boundaries_are_exact() {
     // `--split` goes through `read_u32_from_char` (the u32 reader with suffixes), not
     // `read_number` (the i32 one). One huge chunk is still one sample, so the run must fail with
     // the sample-count sentence, not with an overflow.
-    let split = run(&scratch, &["-q", "--train", "--split=4294967290", &samples[0]]);
+    let split = run(
+        &scratch,
+        &["-q", "--train", "--split=4294967290", &samples[0]],
+    );
     assert_eq!(14, code(&split), "{}", stderr(&split));
     assert_eq!("Error 14 : nb of samples too low\n", stderr(&split));
 }
@@ -3315,10 +3339,7 @@ fn short_and_unformatted_dictionaries_are_raw_content() {
 
     for (name, bytes) in [("three.dict", &b"abc"[..]), ("four.dict", &b"abcd"[..])] {
         fs::write(scratch.file(name), bytes).unwrap();
-        let packed = run(
-            &scratch,
-            &["-q", "-f", "-D", name, "-o", "out.zst", "tmp"],
-        );
+        let packed = run(&scratch, &["-q", "-f", "-D", name, "-o", "out.zst", "tmp"]);
         assert_eq!(0, code(&packed), "{name}: {}", stderr(&packed));
         let decoded = run(&scratch, &["-q", "-d", "-D", name, "-c", "out.zst"]);
         assert_eq!(0, code(&decoded), "{name}: {}", stderr(&decoded));
@@ -3504,7 +3525,10 @@ fn an_interrupt_removes_the_created_output_and_exits_two() {
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert!(scratch.file("out.zst").exists(), "the output was not created");
+    assert!(
+        scratch.file("out.zst").exists(),
+        "the output was not created"
+    );
     std::thread::sleep(std::time::Duration::from_millis(100));
 
     // SAFETY: `kill` takes this child's pid and a signal number; the child is still ours to signal.
@@ -3539,14 +3563,21 @@ fn parser_suffix_boundaries_are_exact() {
 
     // A leading zero is a digit: `007` is seven, and the equality guard must not call it an
     // overflow after the first multiplication.
-    let padded = run_in(&scratch.path, &["-q", "--stream-size=007"], Some(b"1234567"));
+    let padded = run_in(
+        &scratch.path,
+        &["-q", "--stream-size=007"],
+        Some(b"1234567"),
+    );
     assert_eq!(0, code(&padded), "{}", stderr(&padded));
 
     // `--adapt` reads through the i32 reader: the same magnitude is the *int* sentence, which is
     // a different one from the unsigned reader's.
     let adapt = run(&scratch, &["-q", "--adapt=min=4194303K", "-c", "tmp"]);
     assert_eq!(1, code(&adapt));
-    assert_eq!("error: numeric value overflows 32-bit int \n", stderr(&adapt));
+    assert_eq!(
+        "error: numeric value overflows 32-bit int \n",
+        stderr(&adapt)
+    );
 
     // `--zstd=`'s suffixes: M and G parse (the value is then out of the library's bounds), and a
     // trailing character is a syntax error rather than part of the number.
@@ -3561,10 +3592,7 @@ fn parser_suffix_boundaries_are_exact() {
     }
     let syntax = run(&scratch, &["-q", "--zstd=wlog=10X", "-c", "tmp"]);
     assert_eq!(1, code(&syntax));
-    assert_eq!(
-        "Incorrect parameter: --zstd=wlog=10X \n",
-        stderr(&syntax)
-    );
+    assert_eq!("Incorrect parameter: --zstd=wlog=10X \n", stderr(&syntax));
 }
 
 /// Every name in `apply_name_presets` is a different preset: `unzstd`/`gunzip` decode, the
@@ -3614,7 +3642,11 @@ fn every_name_preset_selects_its_own_meaning() {
 
         let copied = run_program(&link, &scratch.path, &["-q", "plain"], None);
         assert_eq!(0, code(&copied), "{program}: {}", stderr(&copied));
-        assert_eq!(b"not a frame\n", copied.stdout.as_slice(), "{program} copies");
+        assert_eq!(
+            b"not a frame\n",
+            copied.stdout.as_slice(),
+            "{program} copies"
+        );
     }
 
     // The three container names select their format on compression, too.
@@ -3676,7 +3708,10 @@ fn int_max_and_thread_overflow_are_not_crossed() {
     assert_eq!(0, code(&adapt), "{}", stderr(&adapt));
     let just_past = run(&scratch, &["-q", "--adapt=min=2147483648", "-c", "tmp"]);
     assert_eq!(1, code(&just_past));
-    assert_eq!("error: numeric value overflows 32-bit int \n", stderr(&just_past));
+    assert_eq!(
+        "error: numeric value overflows 32-bit int \n",
+        stderr(&just_past)
+    );
 
     let threads = run(
         &scratch,

@@ -4,6 +4,62 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Decoder: v0.6 frames decode. `frame_v06.zst` (178 bytes) produces the registered 239-byte
+  `block.txt` byte for byte through `decode_all`, the CLI and `decompress_chunk`, so the supported
+  legacy fixtures are **5 of 5** (v0.2, v0.3, v0.4, v0.5, v0.6). v0.7 still returns
+  `UnsupportedLegacyVersion { version: 7 }`.
+
+  The v0.6 header is six bytes, not five: descriptor `0x42` selects one content-size byte,
+  `0xEF` = 239, and `windowLog = (0x42 & 15) + 12 = 14`. The absolute window base really moved
+  from 11 to 12, and descriptor bit 5 is the only reserved bit. The content-size field is read and
+  applied: descriptor bits 6-7 select 0/1/2/8 bytes, the two-byte spelling stores `size - 256`,
+  and a mismatch is the named `LegacyDecodeError::ContentSizeMismatch { declared, actual }`.
+  Tests cover all four field lengths and both one-byte and eight-byte mismatches.
+
+  Descriptor bit 4 measured differently from the task's premise. `zstd_v06.c` calls it
+  "minmatch 4(0) or 3(1)", but `ZSTDv06_getFrameParams` stores only `windowLog` and
+  `frameContentSize`, and `ZSTDv06_decodeSequence` hardcodes `MINMATCH` = 3. Setting bit 4 on the
+  fixture leaves the reference decoder's 239-byte output unchanged (built `zstd_v06.c` and compared
+  directly), and the fixture needs 3: using 4 produced 253 bytes, exactly one extra byte for each
+  of its 14 sequences. v0.6 therefore keeps `min_match: 3`; bit 4 is outside the reserved mask
+  (`0x20`), so it is accepted but does not move match length. The `min_match_from_descriptor`
+  field stays in `LegacyFormatParams` for versions that do consume such a selector.
+
+  The task's "does not change" table was incomplete for decoding. The fixture proved five further
+  differences, all parameterised rather than branched on a version in the frame loop:
+
+  * sequence section: v0.6 removed the `dumps` field (`dumps_field: false`); length extras above
+    the base tables are in the sequence bitstream;
+  * `MaxLL`/`MaxML`/`MaxOff`: 35/52/28, not v0.5's 63/127/31
+    (`max_literal_length`, `max_match_length`, `max_offset_code`);
+  * a "raw" sequence table means the default FSE distribution at logs 9/8/9, not the fixed
+    six/five/seven-bit table (`RawSequenceTable::DefaultNorm`);
+  * repeat offsets: three values with the reference's exchange-and-rotate rules instead of one
+    (`RepeatOffsetSchema::Triple`);
+  * sequence-bit order: peek LL, ML and Off, read offset extras, then ML and LL extras, then
+    update LL, ML and Off (`SequenceDecodeOrder::V06`).
+
+  The Huffman table reader also selects by parameter: v0.5 keeps the old state-zero FSE weight
+  termination, while v0.6 uses the shared v1.x/v0.6 bitstream-overflow reader
+  (`HuffmanTableReader`). The literals header itself is v0.5's, and the FSE table-type numbers
+  remain `0` raw, `1` RLE, `2` static, `3` dynamic.
+
+  `NbSeqSchema::EscapedMarker` is now live: first byte `0xFF` reads a little-endian `u16` and adds
+  `LONGNBSEQ` (`0x7F00`). The unit test pins `0x7F00 + n`, the ordinary `0x80` two-byte form, and
+  a cut long form; an end-to-end synthetic frame with `0x7F00 + 1` sequences produces 97 547
+  bytes.
+
+  Mutation proof: `.work/zstd64-red-nbseq.txt` changes `LONG_NBSEQ` from `0x7F00` to zero and the
+  end-to-end long-count test goes red (11 bytes instead of 97 547). `.work/zstd64-red-window.txt`
+  changes v0.6's absolute window minimum from 12 to 11 and the fixture header test goes red
+  (`windowLog` 13 instead of 14). The red runs used a separate copy and target directory.
+
+  Gates: corpus 90/90; windows 114/114 default and 114/114 `--single-thread`; param-grid 70/70 in
+  both layouts; patch-from 64/64 in both; large-dictionary 2/2 (1 ignored); dict-parity 18/18;
+  legacy-fixtures 8/8; tests 660 dev / 659 release, 0 failed; clippy 0 with `-D warnings` (workspace
+  and `--no-default-features`); fmt clean; `cargo check -p ruzstd --no-default-features` green;
+  no `unsafe` added. Logs are under `.work/zstd64-*`.
+
 * Decoder: v0.5 frames decode. `frame_v05.zst` (184 bytes) produces the registered 239-byte
   `block.txt` byte for byte through `decode_all`, the CLI and `decompress_chunk`, so the supported
   legacy fixtures are **4 of 4** (v0.2, v0.3, v0.4, v0.5). The fifth byte is `00`, so

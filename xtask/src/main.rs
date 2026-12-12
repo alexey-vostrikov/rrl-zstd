@@ -1,6 +1,6 @@
 //! Corpus generation and the comparison harness against the C implementation.
 //!
-//! Two commands plus a debugging aid:
+//! Corpus, measurement and mutant commands:
 //!
 //! ```text
 //! cargo run -p xtask -- gen-corpus [--dir corpus]
@@ -9,7 +9,13 @@
 //! cargo run -p xtask -- mutants sites  [--file LIST]
 //! cargo run -p xtask -- mutants shard  --shards N [--file LIST]
 //! cargo run -p xtask -- mutants report --dir MUTANTS_OUT [--dir ...] [--sites N]
+//! cargo run -p xtask -- coverage --lcov FILE [--strip-prefix P] [--top N]
+//! cargo run -p xtask -- crap --json FILE [--threshold 10] [--top 15] [--max-missing 5]
 //! ```
+//!
+//! `crap --max-missing 5` is the phantom gate: it refuses a report where more than 5% of
+//! functions have `coverage = null`, because that means `cargo-crap` analyzed files the
+//! coverage run never compiled.
 //!
 //! `gen-corpus` is deterministic: the same seed produces the same bytes, so a size that moves
 //! between runs moved because of the codec.
@@ -166,9 +172,30 @@ fn crap_command(args: &[String]) -> Result<(), String> {
         .transpose()?
         .unwrap_or(10.0);
     let top = number_flag(args, "--top", 15)?;
+    let max_missing = percent_flag(args, "--max-missing")?;
     let entries = crap::parse_entries(&input)?;
+    // Gate first: a report scored against code the coverage run never built must not print a
+    // plausible function count and top-15 before it fails.
+    if let Some(max_missing) = max_missing {
+        crap::check_missing(&entries, &strip_prefix, max_missing)?;
+    }
     print!("{}", crap::render(&entries, &strip_prefix, threshold, top));
     Ok(())
+}
+
+fn percent_flag(args: &[String], name: &str) -> Result<Option<f64>, String> {
+    match flag(args, name) {
+        Some(value) => {
+            let parsed = value
+                .parse::<f64>()
+                .map_err(|_| format!("{name} is not a number: {value}"))?;
+            if !(0.0..=100.0).contains(&parsed) {
+                return Err(format!("{name} must be between 0 and 100: {value}"));
+            }
+            Ok(Some(parsed))
+        }
+        None => Ok(None),
+    }
 }
 
 fn number_flag(args: &[String], name: &str, default: usize) -> Result<usize, String> {

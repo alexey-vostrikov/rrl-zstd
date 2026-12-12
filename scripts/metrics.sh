@@ -40,9 +40,19 @@ fi
 CARGO_VOLUME=${CARGO_VOLUME:-rrl-cargo-bullseye}
 TARGET=${TARGET:-$HOME/.cache/rrl/target-zstd-cov}
 OUT=${OUT:-$REPO/target/metrics}
-# Features to build with. `--all-features` is not an option: it turns on
+# Features to build with. This list is the shipped surface: every feature that compiles code
+# under `ruzstd/src`. It is not a convenience default. `cargo-crap` analyzes every file under
+# `--path`, but `cargo llvm-cov` instruments only what these features compile; with a subset,
+# functions from `cli`, `zlib`, `lz4` and `lzma` have `coverage = null`, which cargo-crap scores
+# as 0% and turns into CRAP = CC² + CC. The top of such a report is the list of unmeasured code,
+# not the list of the worst code. `--all-features` is still not an option: it turns on
 # `rustc-dep-of-std`, whose `core`/`alloc` stubs only exist inside a rustc bootstrap.
-FEATURES=${FEATURES:-dict_builder,fuzz_exports}
+# `instrumentation` is excluded because it changes the code being measured.
+FEATURES=${FEATURES:-cli,dict_builder,zlib,lz4,lzma,fuzz_exports}
+# Percentage of functions allowed to have no coverage data (cargo-crap `coverage = null`).
+# The honest shipped-surface run has 26 such functions (2.1%: test helpers and the dump
+# helpers); a feature subset has hundreds. 5% is above the honest noise and far below a subset.
+MAX_MISSING=${METRICS_MAX_MISSING:-5}
 
 mkdir -p "$OUT" "$TARGET"
 COMMIT=$(git -C "$REPO" rev-parse --short HEAD)
@@ -172,8 +182,18 @@ if [ ! -s "$OUT/crap-human.txt" ]; then
     echo "metrics: cargo-crap human report is empty" >&2
     exit 2
 fi
+# The phantom gate lives in the same `xtask crap` run: it counts functions whose `coverage` is
+# `null` (the file was analyzed but never built for coverage) and exits 2 when their share is
+# above `$MAX_MISSING`, naming the files. The gate runs before the summary is printed, so a
+# subset run fails with the phantom list instead of publishing a plausible 285.
+crap_status=0
 run "cargo run -q -p xtask -- crap --json '$OUTD/crap.json' --strip-prefix '$W/ruzstd/' \
-     --threshold 10 --top 15" | tee "$OUT/crap-summary.txt"
+     --threshold 10 --top 15 --max-missing '$MAX_MISSING'" | tee "$OUT/crap-summary.txt" \
+    || crap_status=$?
+if [ "$crap_status" -ne 0 ]; then
+    echo "metrics: CRAP report does not cover the shipped surface (gate) — see the file list above" >&2
+    exit 2
+fi
 if ! grep -q '^функций ' "$OUT/crap-summary.txt"; then
     echo "metrics: CRAP summary is empty — refusing to publish zeros" >&2
     exit 2

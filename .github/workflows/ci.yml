@@ -64,6 +64,9 @@ jobs:
     name: metrics report (non-blocking)
     runs-on: ubuntu-latest
     continue-on-error: true
+    env:
+      # The script's phantom gate: functions cargo-crap sees but the coverage run never built.
+      METRICS_MAX_MISSING: 5
     steps:
       - name: Checkout sources
         uses: actions/checkout@v4
@@ -86,6 +89,16 @@ jobs:
       # a report when an oracle-dependent test cannot run; the test job owns "tests pass".
       - name: Measure
         run: METRICS_IN_DOCKER=0 scripts/metrics.sh
+
+      # The same `xtask crap --max-missing` gate the script runs, repeated against the saved
+      # JSON so the CI contract stays visible even if the measurement invocation is edited.
+      # A feature subset leaves hundreds of functions with `coverage = null`; that is a broken
+      # measurement, not a CRAP result, and exits 2 with the file list.
+      - name: Reject functions without coverage data
+        run: |
+          cargo run -q -p xtask -- crap --json target/metrics/crap.json \
+            --strip-prefix "$PWD/ruzstd/" --threshold 10 --top 15 \
+            --max-missing "$METRICS_MAX_MISSING" > /dev/null
 
       - name: Upload the report
         if: always()

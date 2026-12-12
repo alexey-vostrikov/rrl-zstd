@@ -7,6 +7,7 @@
 //! human table is still produced by `scripts/metrics.sh` as a separate artefact.
 
 use crate::json;
+use std::collections::BTreeMap;
 
 #[derive(Debug)]
 pub struct Entry {
@@ -72,6 +73,51 @@ pub fn parse_entries(input: &str) -> Result<Vec<Entry>, String> {
         );
     }
     Ok(out)
+}
+
+/// Reject a report where functions have no coverage data at all.
+///
+/// `cargo-crap` analyzes every `.rs` file under `--path`, while `cargo llvm-cov` instruments
+/// only what the feature set compiles. A function from an unbuilt module comes back with
+/// `coverage = null`, which cargo-crap treats as 0% and scores as `CC² + CC`. The top of such a
+/// report is a list of unmeasured code, not of the worst code, so a share above `max_percent`
+/// is a measurement error rather than a coverage result.
+///
+/// `coverage = 0.0` is deliberately not counted: the file *was* measured and the function simply
+/// never ran. Only `null` means there is no data to score.
+pub fn check_missing(
+    entries: &[Entry],
+    strip_prefix: &str,
+    max_percent: f64,
+) -> Result<(), String> {
+    let missing: Vec<&Entry> = entries
+        .iter()
+        .filter(|entry| entry.coverage.is_none())
+        .collect();
+    let percent = missing.len() as f64 * 100.0 / entries.len() as f64;
+    if percent <= max_percent {
+        return Ok(());
+    }
+    let mut by_file: BTreeMap<&str, usize> = BTreeMap::new();
+    for entry in &missing {
+        let file = entry.file.strip_prefix(strip_prefix).unwrap_or(&entry.file);
+        *by_file.entry(file).or_default() += 1;
+    }
+    let mut files: Vec<(&str, usize)> = by_file.into_iter().collect();
+    files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let mut message = format!(
+        "crap: {} из {} функций ({:.1}%) без данных покрытия — порог {:.1}%; \
+         измеренная поверхность не совпадает с поставляемой",
+        missing.len(),
+        entries.len(),
+        percent,
+        max_percent
+    );
+    message.push_str("\nфайлы без данных покрытия:");
+    for (file, count) in files {
+        message.push_str(&format!("\n  {count:>3}  {file}"));
+    }
+    Err(message)
 }
 
 pub fn render(entries: &[Entry], strip_prefix: &str, threshold: f64, top: usize) -> String {
@@ -178,6 +224,32 @@ mod tests {
         ]}"#;
         let err = parse_entries(json).unwrap_err();
         assert!(err.contains("0% coverage"), "{err}");
+    }
+
+    #[test]
+    fn the_missing_gate_counts_null_coverage_and_names_files() {
+        let entries = parse_entries(JSON).unwrap();
+        let err = check_missing(&entries, "/w/ruzstd/", 5.0).unwrap_err();
+        assert!(err.contains("1 из 3 функций (33.3%)"), "{err}");
+        assert!(err.contains("src/b.rs"), "{err}");
+    }
+
+    #[test]
+    fn the_missing_gate_ignores_measured_zero_coverage() {
+        let json = r#"{"entries": [
+            {"file": "/w/ruzstd/src/a.rs", "function": "f", "cyclomatic": 1.0,
+             "coverage": 0.0, "crap": 2.0},
+            {"file": "/w/ruzstd/src/a.rs", "function": "g", "cyclomatic": 1.0,
+             "coverage": 50.0, "crap": 2.0}
+        ]}"#;
+        let entries = parse_entries(json).unwrap();
+        check_missing(&entries, "/w/ruzstd/", 5.0).unwrap();
+    }
+
+    #[test]
+    fn the_missing_gate_passes_below_the_threshold() {
+        let entries = parse_entries(JSON).unwrap();
+        check_missing(&entries, "/w/ruzstd/", 34.0).unwrap();
     }
 
     #[test]

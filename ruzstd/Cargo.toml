@@ -119,6 +119,15 @@ name = "cli"
 path = "tests/cli.rs"
 required-features = ["cli"]
 
+# The MT-layout comparison drives the `zstd` binary and two reference builds, so it belongs to
+# the same feature as the CLI. Without this entry a plain `cargo test` compiles it anyway and
+# every test fails on a missing `CARGO_BIN_EXE_zstd`; the coverage run uses
+# `dict_builder,fuzz_exports` and must not be measured as a wall of failures.
+[[test]]
+name = "mt_layout"
+path = "tests/mt_layout.rs"
+required-features = ["cli"]
+
 # The scaled `tests/largeDictionary.c` port. It drives the streaming encoder and, for the parity
 # half, the CLI binary, so it lives behind the same feature as the CLI.
 [[test]]

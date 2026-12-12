@@ -10,7 +10,7 @@
 #   scripts/mutshard.sh <path/inside/repo> [shards]     # default 4 shards
 #
 # Environment: STATE (markers and logs), IMAGE, CARGO_VOLUME, SNAPSHOT, TIMEOUT, IO_SHARE_PCT,
-# IO_DEVICE, IO_LIMIT.
+# IO_DEVICE, IO_LIMIT, XTASK_TARGET.
 #
 # ---------------------------------------------------------------------------------------------
 # WHY THE RUN IS THROTTLED, AND WHY `ionice` IS NOT HOW
@@ -119,6 +119,9 @@ CPU_SHARES=${CPU_SHARES:-512}
 NICE_LEVEL=${NICE_LEVEL:-10}
 
 tag=$(printf '%s' "$FILE" | tr '/' '_')
+# Outcomes from an earlier run of the same file must not be mixed into this one: the report reads
+# these directories, not the logs, and a stale category would move a count.
+rm -rf "$STATE/out/$tag" "$STATE/list_$tag.txt"
 
 run_in_container() {   # run_in_container <name> <workdir> <target-dir> <shell command>
   local name=$1 wd=$2 tgt=$3 cmd=$4
@@ -131,6 +134,23 @@ run_in_container() {   # run_in_container <name> <workdir> <target-dir> <shell c
     -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_BUILD_JOBS=2 -e RUST_TEST_THREADS=2 \
     -e PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     "$IMAGE" nice -n "$NICE_LEVEL" sh -c "$cmd"
+}
+
+# The measurement arithmetic — line grouping and the score — is Rust (`xtask mutants`), not a second text-processing language.
+# It runs in the same image but does not need the shard's worktree or its throttled I/O: it reads
+# a list from `$STATE` (mounted read-only) and prints text.
+XTASK_TARGET=${XTASK_TARGET:-$HOME/.cache/rrl/xtask-target}
+mkdir -p "$XTASK_TARGET"
+
+run_xtask() {   # run_xtask <args for xtask mutants ...>
+  docker run --rm \
+    --memory=2g --memory-swap=2g --cpus=2 \
+    -v "$REPO:/w" -v "$CARGO_VOLUME:/cargo" -v "$STATE:/state:ro" -v "$XTASK_TARGET:/target" \
+    -w /w -u 1000:1000 \
+    -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_TERM_COLOR=never \
+    -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_BUILD_JOBS=2 \
+    -e PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    "$IMAGE" cargo run -q -p xtask -- "$@"
 }
 
 # 1. List the mutants once, up front, and DEDUPLICATE. A failure here is fatal: sharding a list we
@@ -156,7 +176,7 @@ LIST_RAW=$(run_in_container "mutlist-$$" "$REPO" "$HOME/.cache/rrl/mutcache-0/ta
         "cd /w && cargo mutants --list --file $FILE" 2>&1)
 if ! grep -q '\.rs:[0-9]' <<<"$LIST_RAW"; then
   printf 'ERROR: could not list mutants for %s\n%s\n' "$FILE" "$LIST_RAW" >&2
-  exit 1
+  exit 2
 fi
 LIST=$(printf '%s\n' "$LIST_RAW" | grep '\.rs:[0-9]' | sed 's/[[:space:]]*$//' | sort -u)
 SITES=$(printf '%s\n' "$LIST" | grep -c '\.rs:[0-9]')
@@ -167,27 +187,17 @@ printf 'sites: %s unique (%s listed, x%s from the doubled module tree)\n' "$SITE
 # 2. Split the LINE NUMBERS into even groups, never breaking a line across groups: two mutants on
 #    one line must be measured by the same shard, or the regex filters would both match them.
 #
-#    The awk pass counts mutants per line, then walks the sorted lines accumulating until it passes
-#    the next threshold. Groups come out even by mutant count, not by line count, which matters:
-#    one line can carry five mutants while twenty others carry one each.
-readarray -t SHARD_RES <<<"$(printf '%s\n' "$LIST" | awk -F: -v k="$SHARDS" '
-  NF >= 3 && $2 ~ /^[0-9]+$/ { n[$2]++; total++ }
-  END {
-    if (total == 0) { print "0:-"; exit 0 }
-    m = 0; for (l in n) { m++; lines[m] = l }
-    for (i = 1; i < m; i++) for (j = i + 1; j <= m; j++)
-      if (lines[j] + 0 < lines[i] + 0) { t = lines[i]; lines[i] = lines[j]; lines[j] = t }
-    per = total / k
-    s = 1; acc = 0
-    for (i = 1; i <= m; i++) {
-      # cnt[s], not a single counter: a shared counter left the second and later groups starting
-      # with an empty alternative, `(|49|66|...)`, which is a regex that matches everything.
-      regex[s] = (cnt[s]++ ? regex[s] "|" : "") lines[i]
-      acc += n[lines[i]]
-      while (acc >= per * s && s < k) { s++ }
-    }
-    for (i = 1; i <= k; i++) print i - 1 ":" (regex[i] == "" ? "-" : "(" regex[i] ")")
-  }')"
+#    `xtask mutants shard` counts mutants per line, walks the sorted lines accumulating until the
+#    next threshold, and prints one `index:(regex)` line per shard. Groups come out even by mutant
+#    count, not by line count: one line can carry five mutants while twenty others carry one each.
+#    The port is deliberately literal, including the point where the line that crosses the
+#    threshold stays in the old group — that is what the published runs did.
+printf '%s\n' "$LIST" > "$STATE/list_$tag.txt"
+mapfile -t SHARD_RES < <(run_xtask mutants shard --shards "$SHARDS" --file "/state/list_$tag.txt")
+if [ "${#SHARD_RES[@]}" -ne "$SHARDS" ]; then
+  printf 'ERROR: xtask did not produce %s shards (got %s)\n' "$SHARDS" "${#SHARD_RES[@]}" >&2
+  exit 2
+fi
 
 # 3. Pre-flight: verify the split before spending an hour. Each shard's own `--list` with its filter
 #    must find exactly the mutants assigned to it, and the four counts must sum to the total. This
@@ -205,7 +215,7 @@ done
 if [ "$PREFLIGHT" -ne "$SITES" ]; then
   printf 'ERROR: pre-flight found %s mutants across shards, the file lists %s\n' "$PREFLIGHT" "$SITES" >&2
   printf '       refusing to run: a split that does not add up measures some mutants twice\n' >&2
-  exit 1
+  exit 2
 fi
 printf 'pre-flight: %s mutants split over %s shards, sums to the site count\n' "$PREFLIGHT" "$SHARDS"
 
@@ -231,29 +241,16 @@ done
 
 for p in "${pids[@]}"; do wait "$p"; done
 
-total_c=0; total_m=0; total_t=0; total_u=0; any=0
+# The summary counts RUNS, not mutants, and for a module declared twice a run is doubled. The old
+# shell derived the unique numbers from the log; `xtask mutants report` derives them from the same
+# `mutants.out/` files this loop has just copied, category by category after deduplication. That
+# is the published derivation (a mutant caught in one configuration and missed in the other is
+# counted as missed, and `caught` is the remainder of the site count) in Rust.
+report_args=()
 for i in "${idx[@]}"; do
-  log="$STATE/logs/shard${i}_$tag.log"
-  line=$(grep -E '^[0-9]+ mutants tested' "$log" | tail -1)
-  printf 'shard %s: %s\n' "$i" "${line:-НЕТ ИТОГА}"
-  # Keep the per-mutant record before the next file overwrites the worktree. The log only itemises
-  # failures, so `outcomes.json` is the only place a later question about one mutant can be answered.
-  if [ -d "$HOME/.cache/rrl/wt-shard$i/mutants.out" ]; then
-    mkdir -p "$STATE/out/$tag/shard$i"
-    cp -f "$HOME/.cache/rrl/wt-shard$i/mutants.out"/{caught,missed,timeout,unviable}.txt \
-          "$HOME/.cache/rrl/wt-shard$i/mutants.out/outcomes.json" \
-          "$STATE/out/$tag/shard$i/" 2>/dev/null
+  if [ -d "$STATE/out/$tag/shard$i" ]; then
+    report_args+=(--dir "/state/out/$tag/shard$i")
   fi
-  [ -z "$line" ] && continue
-  any=1
-  # Parse by label, not by position: the labels are not always in the same order (shard 0 puts
-  # `missed` first, the others put `caught` first), and `timeouts` is plural only when it follows
-  # `unviable`. A positional parse silently reported zero for the whole run.
-  c=$(grep -oE '[0-9]+ caught' <<<"$line" | grep -oE '[0-9]+');   c=${c:-0}
-  m=$(grep -oE '[0-9]+ missed' <<<"$line" | grep -oE '[0-9]+');   m=${m:-0}
-  t=$(grep -oE '[0-9]+ timeouts?' <<<"$line" | grep -oE '[0-9]+'); t=${t:-0}
-  u=$(grep -oE '[0-9]+ unviable' <<<"$line" | grep -oE '[0-9]+'); u=${u:-0}
-  total_c=$((total_c + c)); total_m=$((total_m + m)); total_t=$((total_t + t)); total_u=$((total_u + u))
 done
 
 # Zero shards with a result is a failure of the run, not a clean file.
@@ -261,40 +258,13 @@ done
 # results.tsv is written by the QUEUE, not here: the queue is the only place that knows the
 # snapshot, and two writers gave every first file two rows, one of them without a commit. This
 # script prints; the caller records.
-if [ "$any" = 0 ]; then
+if [ "${#report_args[@]}" -eq 0 ]; then
   printf '%s\tERROR нет ни одного итога\n' "$FILE"
-  exit 1
+  exit 2
 fi
 
-# The summary counts RUNS, not mutants, and for a module declared twice a run is doubled. So for
-# those files the summary's numbers are `DUP` times the truth for every category.
-#
-# Failures are itemised in the log, so `missed` and `timeout` can be counted directly and exactly;
-# `caught` is then what remains of the site count. This is not an estimate: on five of the six
-# affected files the halved summary and this derivation agree to the mutant, and the one file where
-# they differ (`huff0_decoder`, 271 caught is odd) differs by exactly one mutant that is caught in
-# one configuration and missed in the other - which the derivation records as missed, the honest
-# answer, since the tests only pin the behaviour in one of the two builds.
-TESTED=$((total_c + total_m + total_t + total_u))
-if [ "$DUP" -gt 1 ]; then
-  tmp=/tmp/uniq_fail_$$.txt
-  cat "$STATE"/logs/shard*_"$tag".log 2>/dev/null \
-    | grep -E '^(MISSED|TIMEOUT)[[:space:]]+.*\.rs:[0-9]' \
-    | sed -E 's/[[:space:]]+in [0-9]+s build.*$//' | sort -u > "$tmp"
-  u_m=$(grep -c '^MISSED' "$tmp"); u_t=$(grep -c '^TIMEOUT' "$tmp")
-  rm -f "$tmp"
-  u_u=$((total_u / DUP))
-  u_c=$((SITES - u_m - u_t - u_u))
-  printf 'unique: caught=%s missed=%s timeout=%s unviable=%s of %s sites\n' "$u_c" "$u_m" "$u_t" "$u_u" "$SITES"
-  total_c=$u_c; total_m=$u_m; total_t=$u_t; total_u=$u_u
-else
-  [ "$TESTED" -eq "$SITES" ] || printf 'ВНИМАНИЕ: измерено %s из %s сайтов\n' "$TESTED" "$SITES" >&2
+if ! report=$(run_xtask mutants report --sites "$SITES" "${report_args[@]}"); then
+  printf '%s\tERROR xtask mutants report failed\n' "$FILE"
+  exit 2
 fi
-if [ $((total_c + total_m + total_t + total_u)) -ne "$SITES" ]; then
-  printf 'ВНИМАНИЕ: сумма по категориям не равна числу сайтов\n' >&2
-fi
-
-printf '%s\tcaught=%s missed=%s timeout=%s unviable=%s score=%s sites=%s\n' \
-  "$FILE" "$total_c" "$total_m" "$total_t" "$total_u" \
-  "$(awk -v c="$total_c" -v m="$total_m" -v t="$total_t" 'BEGIN{ if (c+m+t==0) print "n/a"; else printf "%.3f", c/(c+m+t) }')" \
-  "$SITES"
+printf '%s\n' "$report"

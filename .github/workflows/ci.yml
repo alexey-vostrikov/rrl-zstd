@@ -50,3 +50,53 @@ jobs:
       - run: cargo +nightly clippy --workspace -- -D warnings
       - run: cargo +nightly miri test ringbuffer
       - run: cargo +nightly miri test short_Writer
+
+  # The measurement report, deliberately NOT a merge gate. Coverage, CRAP and duplication are
+  # advisory signals: a drop is worth a look, but hiding a merge behind a number that moves with
+  # test ordering is worse. `continue-on-error` keeps this job out of the required-check path;
+  # a BROKEN measurement (empty lcov, no DA:, path mismatch, xtask refusing zeros) still exits 2,
+  # so the job turns red and says why instead of publishing a table of zeros.
+  #
+  # Mutation testing is not here on purpose: a large file takes ~80 minutes across four shards.
+  # The manual run is `scripts/mutqueue.sh`; the mutants known to be equivalent are listed in
+  # `docs/mutation-equivalents.md`.
+  metrics:
+    name: metrics report (non-blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+
+      - name: Install stable toolchain with llvm-tools
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      # Pinned to the versions in docker/toolchain.Dockerfile: a CRAP or coverage figure that
+      # moves because somebody published a release is not a measurement.
+      - name: Install measurement tools
+        run: |
+          cargo install cargo-llvm-cov --locked --version 0.6.18
+          cargo install cargo-crap --locked --version 0.9.0
+          cargo install cargo-dupes --locked --version 0.2.1
+
+      # No docker here: the tools above are already on PATH, and the shared image is built for
+      # Debian 11 targets, not for the runner. `--ignore-run-fail` inside the script still writes
+      # a report when an oracle-dependent test cannot run; the test job owns "tests pass".
+      - name: Measure
+        run: METRICS_IN_DOCKER=0 scripts/metrics.sh
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: metrics
+          path: target/metrics
+          if-no-files-found: warn
+
+      - name: Point at the manual mutation run
+        if: always()
+        run: |
+          echo "Mutation testing is manual: scripts/mutqueue.sh"
+          echo "Known equivalent mutants: docs/mutation-equivalents.md"

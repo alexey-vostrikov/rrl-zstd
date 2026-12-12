@@ -22,3 +22,8 @@ copy_target = true
 # worth nothing here (failures are read from test output), so the harness sets
 # CARGO_PROFILE_DEV_DEBUG=0 and this flag keeps the copy small.
 build_timeout_multiplier = 4.0
+
+# Known equivalent mutants are listed in `docs/mutation-equivalents.md`, with the reason each one
+# cannot be killed. They are NOT excluded here: a line number moves with every edit, and a stale
+# exclusion silently hides a real survivor. Check the list when reading a `missed` verdict, and
+# use `--exclude-re` only for a place whose explanation still holds.

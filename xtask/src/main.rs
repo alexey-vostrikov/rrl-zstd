@@ -6,6 +6,9 @@
 //! cargo run -p xtask -- gen-corpus [--dir corpus]
 //! cargo run -p xtask -- compare    [--dir corpus] [--level N]
 //! cargo run -p xtask -- blob FILE  # our frame on stdout, byte-identical to what compare measures
+//! cargo run -p xtask -- mutants sites  [--file LIST]
+//! cargo run -p xtask -- mutants shard  --shards N [--file LIST]
+//! cargo run -p xtask -- mutants report --dir MUTANTS_OUT [--dir ...] [--sites N]
 //! ```
 //!
 //! `gen-corpus` is deterministic: the same seed produces the same bytes, so a size that moves
@@ -15,10 +18,14 @@
 //! verifies on the way that our frame decodes with the C implementation. A size table nobody
 //! checked for round-trip is a table of numbers that mean nothing.
 
+mod coverage;
+mod crap;
+mod json;
+mod mutants;
 mod sd;
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -41,8 +48,11 @@ fn main() {
         "gen-corpus" => gen_corpus(&dir),
         "compare" => compare(&dir, level),
         "blob" => blob(&args),
+        "mutants" => mutants_command(&args[1..]),
+        "coverage" => finish(coverage_command(&args)),
+        "crap" => finish(crap_command(&args)),
         other => {
-            eprintln!("usage: xtask <gen-corpus|compare|blob> [--dir DIR] [--level N]");
+            eprintln!("usage: xtask <gen-corpus|compare|blob|mutants|coverage|crap> [options]");
             if !other.is_empty() {
                 eprintln!("unknown command: {other}");
             }
@@ -77,6 +87,160 @@ fn flag(args: &[String], name: &str) -> Option<String> {
     args.iter()
         .position(|a| a == name)
         .and_then(|i| args.get(i + 1).cloned())
+}
+
+fn flags(args: &[String], name: &str) -> Vec<String> {
+    args.iter()
+        .enumerate()
+        .filter(|(_, a)| a.as_str() == name)
+        .filter_map(|(i, _)| args.get(i + 1).cloned())
+        .collect()
+}
+
+/// The mutation-reporting half of the measurement path.
+///
+/// `cargo-mutants` prints a list and four outcome files, and nothing machine-readable. This
+/// command owns the arithmetic that used to live in `awk`, so `scripts/mutshard.sh` can stay a
+/// shell script without a second interpreter in the measurement path.
+fn mutants_command(args: &[String]) {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let result = match sub {
+        "sites" => mutants_sites(&read_mutants_input(args)),
+        "shard" => {
+            let shards = match flag(args, "--shards") {
+                Some(value) => match value.parse::<usize>() {
+                    Ok(shards) => shards,
+                    Err(_) => {
+                        eprintln!("mutants: --shards is not a number: {value}");
+                        std::process::exit(2);
+                    }
+                },
+                None => 4,
+            };
+            mutants_shard(&read_mutants_input(args), shards)
+        }
+        "report" => mutants_report(args),
+        other => {
+            eprintln!("usage: xtask mutants <sites|shard|report> [options]");
+            if !other.is_empty() {
+                eprintln!("unknown mutants command: {other}");
+            }
+            std::process::exit(2);
+        }
+    };
+    if let Err(message) = result {
+        eprintln!("{message}");
+        std::process::exit(2);
+    }
+}
+
+fn finish(result: Result<(), String>) {
+    if let Err(message) = result {
+        eprintln!("{message}");
+        std::process::exit(2);
+    }
+}
+
+fn coverage_command(args: &[String]) -> Result<(), String> {
+    let path =
+        flag(args, "--lcov").ok_or_else(|| "coverage: --lcov PATH is required".to_string())?;
+    let input = fs::read_to_string(&path)
+        .map_err(|error| format!("coverage: cannot read {path}: {error}"))?;
+    let strip_prefix = flag(args, "--strip-prefix").unwrap_or_default();
+    let top = number_flag(args, "--top", 10)?;
+    print!("{}", coverage::summarize_lcov(&input, &strip_prefix, top)?);
+    Ok(())
+}
+
+fn crap_command(args: &[String]) -> Result<(), String> {
+    let path = flag(args, "--json").ok_or_else(|| "crap: --json PATH is required".to_string())?;
+    let input =
+        fs::read_to_string(&path).map_err(|error| format!("crap: cannot read {path}: {error}"))?;
+    let strip_prefix = flag(args, "--strip-prefix").unwrap_or_default();
+    let threshold = flag(args, "--threshold")
+        .map(|value| {
+            value
+                .parse::<f64>()
+                .map_err(|_| format!("crap: --threshold is not a number: {value}"))
+        })
+        .transpose()?
+        .unwrap_or(10.0);
+    let top = number_flag(args, "--top", 15)?;
+    let entries = crap::parse_entries(&input)?;
+    print!("{}", crap::render(&entries, &strip_prefix, threshold, top));
+    Ok(())
+}
+
+fn number_flag(args: &[String], name: &str, default: usize) -> Result<usize, String> {
+    match flag(args, name) {
+        Some(value) => {
+            let parsed = value
+                .parse::<usize>()
+                .map_err(|_| format!("{name} is not a number: {value}"))?;
+            if parsed == 0 {
+                return Err(format!("{name} must be at least 1"));
+            }
+            Ok(parsed)
+        }
+        None => Ok(default),
+    }
+}
+
+fn read_mutants_input(args: &[String]) -> Result<String, String> {
+    match flag(args, "--file") {
+        Some(path) => fs::read_to_string(&path)
+            .map_err(|error| format!("mutants: cannot read {path}: {error}")),
+        None => {
+            let mut input = String::new();
+            std::io::stdin()
+                .read_to_string(&mut input)
+                .map_err(|error| format!("mutants: cannot read stdin: {error}"))?;
+            Ok(input)
+        }
+    }
+}
+
+fn mutants_sites(input: &Result<String, String>) -> Result<(), String> {
+    let input = input.as_ref().map_err(Clone::clone)?;
+    let counts = mutants::site_counts(input)?;
+    let mut total = 0;
+    for (file, sites) in &counts {
+        println!("{file}\t{sites}");
+        total += sites;
+    }
+    println!("total\t{total}");
+    Ok(())
+}
+
+fn mutants_shard(input: &Result<String, String>, shards: usize) -> Result<(), String> {
+    let input = input.as_ref().map_err(Clone::clone)?;
+    for (index, regex) in mutants::shard_regexes(input, shards)?.iter().enumerate() {
+        match regex {
+            Some(regex) => println!("{index}:({regex})"),
+            None => println!("{index}:-"),
+        }
+    }
+    Ok(())
+}
+
+fn mutants_report(args: &[String]) -> Result<(), String> {
+    let dirs = flags(args, "--dir");
+    if dirs.is_empty() {
+        return Err("mutants: report needs at least one --dir with mutants.out files".to_string());
+    }
+    let paths: Vec<PathBuf> = dirs.iter().map(PathBuf::from).collect();
+    let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let sites = match flag(args, "--sites") {
+        Some(value) => Some(
+            value
+                .parse::<usize>()
+                .map_err(|_| format!("mutants: --sites is not a number: {value}"))?,
+        ),
+        None => None,
+    };
+    let report = mutants::read_dirs(&paths, sites)?;
+    print!("{}", report.render());
+    Ok(())
 }
 
 fn gen_corpus(dir: &Path) {

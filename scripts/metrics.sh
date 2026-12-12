@@ -8,16 +8,35 @@
 # the report into empty output. Each of those still exits 0, so the script checks the
 # artefacts instead of trusting the exit code.
 #
-# Usage:
-#   scripts/metrics.sh              # measure and print
-#   scripts/metrics.sh --keep       # keep the raw lcov next to the output
+# The measurement path is Rust only: cargo-llvm-cov, cargo-crap, cargo-dupes and `xtask`. The
+# two small summaries that used to be interpreter heredocs now live in `xtask` because the
+# native tables cannot carry the published numbers. This is not cosmetic:
 #
-# Environment: needs docker and the pinned image below. Nothing else.
+# - `cargo llvm-cov report --text --summary-only` silently ignores `--summary-only` in
+#   cargo-llvm-cov 0.6.18 (the flag is documented for --json/--lcov/--cobertura only) and
+#   prints an annotated listing instead of a table. The JSON summary counts lines differently
+#   from LCOV: on one run, 23 832 lines / 87.50% against 23 529 / 87.94%, so it cannot replace
+#   the old number either. `xtask coverage` therefore reads the same LCOV the old block read.
+# - `cargo crap --format human` prints a pretty top-N table, but no function count and no
+#   median, and its footer counts only the rows shown. Dropping those two numbers would break
+#   comparison with docs/metrics-baseline.md, so `xtask crap` renders them from the JSON that
+#   cargo-crap already writes. The human table is still saved as an artefact.
+#
+# Usage:
+#   scripts/metrics.sh                      # measure and print
+#   scripts/metrics.sh --keep               # keep the raw lcov next to the output
+#   METRICS_LCOV=path scripts/metrics.sh    # re-render summaries from a saved lcov
+#   METRICS_IN_DOCKER=0 scripts/metrics.sh  # run the pinned tools already on PATH (CI)
+#
+# Environment: needs docker and the pinned image below unless METRICS_IN_DOCKER=0.
 set -euo pipefail
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-. "$REPO/scripts/image.sh"
-ensure_image
+IN_DOCKER=${METRICS_IN_DOCKER:-1}
+if [ "$IN_DOCKER" = 1 ]; then
+    . "$REPO/scripts/image.sh"
+    ensure_image
+fi
 CARGO_VOLUME=${CARGO_VOLUME:-rrl-cargo-bullseye}
 TARGET=${TARGET:-$HOME/.cache/rrl/target-zstd-cov}
 OUT=${OUT:-$REPO/target/metrics}
@@ -29,22 +48,63 @@ mkdir -p "$OUT" "$TARGET"
 COMMIT=$(git -C "$REPO" rev-parse --short HEAD)
 BRANCH=$(git -C "$REPO" rev-parse --abbrev-ref HEAD)
 
+# Paths as the measured process sees them. In docker the repository is /w and the artefact
+# directory is /out; without docker they are the host paths, so one set of command strings
+# serves both modes.
+if [ "$IN_DOCKER" = 1 ]; then
+    W=/w
+    OUTD=/out
+else
+    W=$REPO
+    OUTD=$OUT
+    export CARGO_TARGET_DIR=$TARGET
+fi
+
+# Reference binaries for the tests that refuse to skip without an oracle. `scripts/tests.sh`
+# mounts build-bullseye under the 1.6.0 name; the same layout is used here. On a host without
+# the cache (CI) the tests fail, and `--ignore-run-fail` still produces the coverage report:
+# the separate test job owns "tests pass", this job owns "the report exists".
+MOUNT_ARGS=()
+if [ "$IN_DOCKER" = 1 ]; then
+    REF_MOUNT=${RRL_REFERENCE_MOUNT:-$HOME/.cache/rrl-zstd-ref/build-bullseye}
+    if [ "$REF_MOUNT" != none ] && [ -e "$REF_MOUNT/programs/zstd" ] && [ ! -e "$REF_MOUNT/zstd" ]; then
+        REF_MOUNT=$REF_MOUNT/programs
+    fi
+    if [ "$REF_MOUNT" != none ] && [ -e "$REF_MOUNT/zstd" ]; then
+        MOUNT_ARGS+=(-v "$REF_MOUNT:/tmp/.cache/rrl-zstd-ref/1.6.0:ro")
+    fi
+    MT_MOUNT=${RRL_MT_REFERENCE_MOUNT:-$HOME/.cache/rrl-zstd-ref/build-mt}
+    if [ "$MT_MOUNT" != none ] && [ -e "$MT_MOUNT/programs/zstd" ] && [ ! -e "$MT_MOUNT/zstd" ]; then
+        MT_MOUNT=$MT_MOUNT/programs
+    fi
+    if [ "$MT_MOUNT" != none ] && [ -e "$MT_MOUNT/zstd" ]; then
+        MOUNT_ARGS+=(-v "$MT_MOUNT:/tmp/.cache/rrl-zstd-ref/build-mt:ro")
+    fi
+fi
+
 # The catalogue must belong to us before the first mount: docker creates mount points as
 # root, and `cargo llvm-cov` then dies on `failed to create directory ... Permission denied`
 # while `cargo crap` quietly prints an empty report.
-if [ "$(stat -c '%U' "$TARGET")" != "$(id -un)" ]; then
+if [ "$IN_DOCKER" = 1 ] && [ "$(stat -c '%U' "$TARGET")" != "$(id -un)" ]; then
     echo "metrics: $TARGET is owned by $(stat -c '%U' "$TARGET"), not $(id -un)" >&2
     echo "metrics: recreate it as yourself; a root-owned target writes an empty report" >&2
-    exit 1
+    exit 2
 fi
 
 run() {
+    if [ "$IN_DOCKER" != 1 ]; then
+        # `.cargo-crap.toml` is read from the working directory, so a no-docker run must start
+        # where the docker run starts.
+        ( cd "$REPO" && sh -c "$*" )
+        return
+    fi
     docker run --rm \
         --memory=6g --memory-swap=6g --cpus=6 \
         -v "$REPO":/w \
         -v "$CARGO_VOLUME":/cargo \
         -v "$TARGET":/target \
         -v "$OUT":/out \
+        "${MOUNT_ARGS[@]}" \
         -w /w -u "$(id -u):$(id -g)" \
         -e HOME=/tmp \
         -e CARGO_HOME=/cargo \
@@ -56,78 +116,72 @@ run() {
         "$IMAGE" sh -c "$*"
 }
 
-echo "== метрики ruzstd: $COMMIT ($BRANCH), фичи: $FEATURES"
+echo "== метрики ruzstd: $COMMIT ($BRANCH), фичи: $FEATURES, docker: $IN_DOCKER"
 
 # 1. Coverage. No `--summary-only`: it writes LF/LH counters and drops every `DA:` line, and
 #    CRAP then sees 0% coverage for the whole crate.
-run "cargo llvm-cov -p ruzstd --features $FEATURES --lcov --no-cfg-coverage \
-     --output-path /out/lcov.info --no-fail-fast" > "$OUT/coverage.log" 2>&1
-if ! grep -q 'Finished report saved' "$OUT/coverage.log"; then
-    echo "metrics: llvm-cov did not write a report, see $OUT/coverage.log" >&2
-    tail -20 "$OUT/coverage.log" >&2
-    exit 1
+if [ -n "${METRICS_LCOV:-}" ]; then
+    if [ ! -e "$METRICS_LCOV" ]; then
+        echo "metrics: METRICS_LCOV=$METRICS_LCOV does not exist" >&2
+        exit 2
+    fi
+    cp "$METRICS_LCOV" "$OUT/lcov.info"
+    echo "== пересчёт по сохранённому lcov: $METRICS_LCOV"
+else
+    run "cargo llvm-cov -p ruzstd --features $FEATURES --lcov --no-cfg-coverage \
+         --output-path '$OUTD/lcov.info' --ignore-run-fail" > "$OUT/coverage.log" 2>&1 || true
+    if ! grep -q 'Finished report saved' "$OUT/coverage.log"; then
+        echo "metrics: llvm-cov did not write a report, see $OUT/coverage.log" >&2
+        tail -20 "$OUT/coverage.log" >&2
+        exit 2
+    fi
+fi
+if [ ! -f "$OUT/lcov.info" ]; then
+    echo "metrics: llvm-cov produced no lcov.info" >&2
+    exit 2
 fi
 DA=$(grep -c '^DA:' "$OUT/lcov.info" || true)
 if [ "${DA:-0}" -eq 0 ]; then
     echo "metrics: lcov has no DA: lines — CRAP would score every function at 0%" >&2
-    exit 1
+    exit 2
 fi
 
 # 2. Line coverage over our own non-test files. Test files are excluded on purpose: they are
 #    written together with the tests and are covered by construction, so they only inflate.
-run "python3 - <<'PY'
-import collections
-files, cur = {}, None
-for line in open('/out/lcov.info'):
-    line = line.strip()
-    if line.startswith('SF:'):
-        cur = line[3:].replace('/w/', '')
-        files[cur] = {}
-    elif line.startswith('DA:') and cur:
-        n, c = line[3:].split(',')[:2]
-        files[cur][int(n)] = int(c)
-rows, tot, hit = [], 0, 0
-for f, da in files.items():
-    if '/src/tests/' in f or not da:
-        continue
-    t = len(da); h = sum(1 for v in da.values() if v > 0)
-    rows.append((f, t, h, t - h, 100.0 * h / t)); tot += t; hit += h
-rows.sort(key=lambda r: -r[3])
-print('файл                                        строк  покрыто  пусто   %')
-for f, t, h, m, p in rows[:10]:
-    print(f'{f:44} {t:6} {h:8} {m:6} {p:6.1f}')
-print()
-print(f'всего своих файлов {len(rows)}, строк {tot}, покрыто {hit} = {100.0*hit/tot:.2f}%')
-PY" | tee "$OUT/coverage-summary.txt"
+run "cargo run -q -p xtask -- coverage --lcov '$OUTD/lcov.info' --strip-prefix '$W/'" \
+    | tee "$OUT/coverage-summary.txt"
+if ! grep -q '^всего своих файлов ' "$OUT/coverage-summary.txt"; then
+    echo "metrics: coverage summary is empty — refusing to publish zeros" >&2
+    exit 2
+fi
 
 # 3. CRAP against the same lcov. Run from the workspace root with an absolute `--path`: the
 #    lcov records are `/w/ruzstd/src/...`, and any other base makes cargo-crap report
 #    "0 matched" — after which every function scores as uncovered and the result is nonsense.
-run "cargo crap --path /w/ruzstd --lcov /out/lcov.info --threshold 10 --min 0 --format json \
-     > /out/crap.json 2> /out/crap.err; echo код=\$?" | tee "$OUT/crap-status.txt"
+run "cargo crap --path '$W/ruzstd' --lcov '$OUTD/lcov.info' --threshold 10 --min 0 --format json \
+     > '$OUTD/crap.json' 2> '$OUTD/crap.err'; echo код=\$?" | tee "$OUT/crap-status.txt"
 if grep -q 'no overlap between the analyzed sources' "$OUT/crap.err"; then
     echo "metrics: cargo-crap matched no files — check the lcov root prefix" >&2
-    exit 1
+    exit 2
 fi
-run "python3 - <<'PY'
-import json, statistics, collections
-d = json.load(open('/out/crap.json'))
-e = d['entries']
-for x in e:
-    x['short'] = x['file'].replace('/w/ruzstd/', '')
-med = statistics.median(x['crap'] for x in e)
-over = [x for x in e if x['crap'] > 10]
-print(f'функций {len(e)}, медиана CRAP {med:.1f}, выше порога 10: {len(over)}')
-print()
-print('ТОП-15 по CRAP')
-for x in sorted(e, key=lambda y: -y['crap'])[:15]:
-    print(f\"{x['crap']:7.1f}  CC={x['cyclomatic']:4.0f}  cov={x['coverage'] or 0:5.1f}%  \"
-          f\"{x['short']:42} {x['function']}\")
-PY" | tee "$OUT/crap-summary.txt"
+# The native human table, kept as an artefact for readers. Its numbers are not parsed: the
+# table has no function count and no median, so `xtask crap` renders those from the JSON.
+run "cargo crap --path '$W/ruzstd' --lcov '$OUTD/lcov.info' --threshold 10 --min 0 \
+     --format human --top 15 > '$OUTD/crap-human.txt' 2>> '$OUTD/crap.err'"
+if [ ! -s "$OUT/crap-human.txt" ]; then
+    echo "metrics: cargo-crap human report is empty" >&2
+    exit 2
+fi
+run "cargo run -q -p xtask -- crap --json '$OUTD/crap.json' --strip-prefix '$W/ruzstd/' \
+     --threshold 10 --top 15" | tee "$OUT/crap-summary.txt"
+if ! grep -q '^функций ' "$OUT/crap-summary.txt"; then
+    echo "metrics: CRAP summary is empty — refusing to publish zeros" >&2
+    exit 2
+fi
 
 # 4. Duplication, test code excluded.
-run "cargo dupes -p /w/ruzstd/src --exclude-tests stats" | tee "$OUT/dupes.txt"
+run "cargo dupes -p '$W/ruzstd/src' --exclude-tests stats" | tee "$OUT/dupes.txt"
 
 echo
-echo "== артефакты: $OUT (lcov.info, coverage.log, crap.json)"
+echo "== артефакты: $OUT (lcov.info, coverage.log, crap.json, crap-human.txt, crap-summary.txt)"
 [ "${1:-}" = "--keep" ] || rm -f "$OUT/lcov.info"

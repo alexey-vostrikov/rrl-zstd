@@ -3008,6 +3008,7 @@ fn training_reports_the_size_cap_and_the_trainer_at_the_right_levels() {
     for expected in [
         "data size of samples too small for target dictionary size",
         "the trainer is this crate's own (LMC raw content)",
+        "not the reference's Cover trainer",
         "--dictID=777 is not written into it",
         "Save dictionary of size",
     ] {
@@ -3032,18 +3033,32 @@ fn training_reports_the_size_cap_and_the_trainer_at_the_right_levels() {
     let legacy = run(&scratch, &legacy);
     assert_eq!(0, code(&legacy), "{}", stderr(&legacy));
     assert!(scratch.file("legacy.dict").exists());
-
-    // A key the reference's cover parser does not know is the whole argument, not a field.
-    let mut bad = vec!["--train-cover=k=50,tempo=3", "-o", "bad.dict"];
-    bad.extend(samples.iter().map(String::as_str));
-    let bad = run(&scratch, &bad);
-    assert_eq!(1, code(&bad), "{}", stderr(&bad));
+    // `--train-legacy` names Legacy in the same sentence at level 2; this run is `-q`, so ask a
+    // second time without it.
+    let mut named = vec!["--train-legacy", "--maxdict=100", "-o", "named.dict"];
+    named.extend(samples.iter().map(String::as_str));
+    let named = run(&scratch, &named);
+    assert_eq!(0, code(&named), "{}", stderr(&named));
     assert!(
-        stderr(&bad).contains("Incorrect parameter: --train-cover=k=50,tempo=3"),
+        stderr(&named).contains("not the reference's Legacy trainer"),
         "{}",
-        stderr(&bad)
+        stderr(&named)
     );
-    assert!(!scratch.file("bad.dict").exists());
+
+    // A key the reference's cover parser does not know is the whole argument, not a field; and
+    // `f=`/`accel=` belong to fastCover alone, so the plain `--train-cover` must reject them.
+    for raw in ["--train-cover=k=50,tempo=3", "--train-cover=k=50,f=20"] {
+        let mut bad = vec![raw, "-o", "bad.dict"];
+        bad.extend(samples.iter().map(String::as_str));
+        let bad = run(&scratch, &bad);
+        assert_eq!(1, code(&bad), "{raw}: {}", stderr(&bad));
+        assert!(
+            stderr(&bad).contains(&format!("Incorrect parameter: {raw}")),
+            "{raw}: {}",
+            stderr(&bad)
+        );
+        assert!(!scratch.file("bad.dict").exists());
+    }
 }
 
 /// The long spellings of the short keys are the same keys: `--decompress`/`--compress` select the
@@ -3500,5 +3515,54 @@ fn an_interrupt_removes_the_created_output_and_exits_two() {
     assert!(
         !scratch.file("out.zst").exists(),
         "the interrupted run must remove its artefact"
+    );
+}
+
+/// The numeric readers' own boundaries: a suffix at `u32::MAX >> shift` is accepted, one past it
+/// is the unsigned-overflow sentence, a leading zero is still a digit (the multiply-overflow guard
+/// must not fire on equality), and `--zstd=` accepts `K`/`M`/`G` but not a trailing character.
+#[test]
+fn parser_suffix_boundaries_are_exact() {
+    let scratch = Scratch::new("suffix-boundaries");
+    scratch.input("tmp", 1024);
+
+    // `4194303K` is exactly `u32::MAX >> 10`; the memory ceiling accepts it.
+    let at_limit = run(&scratch, &["-q", "--memory=4194303K", "-c", "tmp"]);
+    assert_eq!(0, code(&at_limit), "{}", stderr(&at_limit));
+    // One past it is the reader's own sentence, not a wrapped value.
+    let past = run(&scratch, &["-q", "--memory=4194304K", "-c", "tmp"]);
+    assert_eq!(1, code(&past));
+    assert_eq!(
+        "error: numeric value overflows 32-bit unsigned int \n",
+        stderr(&past)
+    );
+
+    // A leading zero is a digit: `007` is seven, and the equality guard must not call it an
+    // overflow after the first multiplication.
+    let padded = run_in(&scratch.path, &["-q", "--stream-size=007"], Some(b"1234567"));
+    assert_eq!(0, code(&padded), "{}", stderr(&padded));
+
+    // `--adapt` reads through the i32 reader: the same magnitude is the *int* sentence, which is
+    // a different one from the unsigned reader's.
+    let adapt = run(&scratch, &["-q", "--adapt=min=4194303K", "-c", "tmp"]);
+    assert_eq!(1, code(&adapt));
+    assert_eq!("error: numeric value overflows 32-bit int \n", stderr(&adapt));
+
+    // `--zstd=`'s suffixes: M and G parse (the value is then out of the library's bounds), and a
+    // trailing character is a syntax error rather than part of the number.
+    for value in ["--zstd=clog=1M", "--zstd=hlog=1G"] {
+        let out = run(&scratch, &["-q", value, "-c", "tmp"]);
+        assert_eq!(11, code(&out), "{value}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("Parameter is out of bound"),
+            "{value}: {}",
+            stderr(&out)
+        );
+    }
+    let syntax = run(&scratch, &["-q", "--zstd=wlog=10X", "-c", "tmp"]);
+    assert_eq!(1, code(&syntax));
+    assert_eq!(
+        "Incorrect parameter: --zstd=wlog=10X \n",
+        stderr(&syntax)
     );
 }

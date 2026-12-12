@@ -130,7 +130,7 @@ NICE_LEVEL=${NICE_LEVEL:-10}
 case "$FILE" in
   ruzstd/src/cli/*|ruzstd/src/cli.rs)
     CONFIG_OPT="--config .cargo/mutants-cli.toml"
-    SURFACE="cli: features=cli,dict_builder,zlib,lz4,lzma,fuzz_exports, tests=--test=cli"
+    SURFACE="cli: features=cli,dict_builder,zlib,lz4,lzma,fuzz_exports, tests=--test=cli+--bin=zstd"
     ;;
   *)
     CONFIG_OPT=""
@@ -264,6 +264,13 @@ for entry in "${SHARD_RES[@]}"; do
   git -C "$REPO" worktree add --detach "$wt" "$SNAPSHOT" >/dev/null 2>&1
   rm -rf "$wt/mutants.out"
   cache="$HOME/.cache/rrl/mutcache-${SHARD_PREFIX}$i/target"
+  # A cache created by a root-uid container makes every later build fail on `/target/debug` with
+  # Permission denied, and the shard then reports no summary. Stop by name instead.
+  if [ -e "$cache" ] && [ "$(stat -c %u "$cache")" != "$(id -u)" ]; then
+    printf 'ERROR: %s belongs to uid %s, not %s\n' "$cache" "$(stat -c %u "$cache")" "$(id -u)" >&2
+    printf '       remove it as that uid; a root-owned target cannot be written by the shard\n' >&2
+    exit 2
+  fi
   mkdir -p "$cache"
   log="$STATE/logs/shard${i}_$tag.log"
   run_in_container "mutshard-$i-$$" "$wt" "$cache" \

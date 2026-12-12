@@ -259,7 +259,7 @@ CRAP-отчёта (`.cargo-crap.toml`). Score у него не определё�
   в них есть.
 
 Поэтому cli измеряется вторым файлом `.cargo/mutants-cli.toml` (фичи как у
-`scripts/metrics.sh`: `cli,dict_builder,zlib,lz4,lzma,fuzz_exports`, тест-таргет `--test=cli`).
+`scripts/metrics.sh`: `cli,dict_builder,zlib,lz4,lzma,fuzz_exports`, тест-таргеты `--test=cli` и `--bin=zstd`: 62 интеграционных теста плюс 43 unit-теста самого бинаря, из них 24 в `args.rs`).
 Полный набор фич нужен и для числа тестов: без `lzma` один из 62 cli-тестов выпадает по `cfg`,
 а диспетчеризация `--format=gzip/lz4/xz/lzma` в `main` не компилируется и не измеряется. `scripts/mutshard.sh` выбирает его по пути `ruzstd/src/cli/*` и печатает
 поверхность в начале прогона; `--config` заменяет `.cargo/mutants.toml`, а не сливается с ним.

@@ -18,6 +18,11 @@
 #   mutant stays MISSED with a 1 s build. `--test=cli` is the target that actually runs the 62
 #   checks (measured baseline: 9 s build + 59 s test).
 #
+# The same target split hides the *other* half of the cli tests: `args.rs` has 24 unit tests and
+# the binary has 43 in all, and `cargo test --test=cli` does not run them either. Leaving them out
+# would report a mutant that one of those unit tests already kills as MISSED - the same phantoms as
+# the missing feature, one target further in. `--bin=zstd` names them explicitly.
+#
 # Putting `cli` and `--test=cli` into `.cargo/mutants.toml` would make every one of the other 58
 # library files pay for building the binary and running the CLI suite on every mutant. So the two
 # surfaces stay separate, and `scripts/mutshard.sh` selects this file for paths under
@@ -33,6 +38,6 @@
 # (private build dir per shard), debug info off at the harness level, and the build timeout
 # multiplier.
 features = ["cli", "dict_builder", "zlib", "lz4", "lzma", "fuzz_exports"]
-additional_cargo_test_args = ["--test=cli"]
+additional_cargo_test_args = ["--test=cli", "--bin=zstd"]
 copy_target = true
 build_timeout_multiplier = 4.0

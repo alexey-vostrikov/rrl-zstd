@@ -3747,3 +3747,133 @@ fn the_default_dictionary_size_is_not_zero() {
         len
     );
 }
+
+/// Several inputs into one destination: the metadata refusal at `-q`, the prompt at level 2, the
+/// concatenation under `-f`, the stdout form, the `--rm` cancellation, and the stdin refusal.
+/// The per-file totals feed `report_multiple`, so the summary line is an assertion about the
+/// accumulated counts, not only about the text.
+#[test]
+fn multiple_inputs_have_their_own_warnings_and_totals() {
+    let scratch = Scratch::new("multiple-inputs");
+    let a = fs::read(scratch.input("a", 500)).unwrap();
+    let b = fs::read(scratch.input("b", 600)).unwrap();
+
+    // `-q` is display level 1: the two lines without the `zstd: ` prefix, and no prompt.
+    let quiet = run(&scratch, &["-q", "-o", "out.zst", "a", "b"]);
+    assert_eq!(1, code(&quiet));
+    assert_eq!(
+        "Concatenating multiple processed inputs into a single output loses file metadata. \n\
+         Aborting. \n",
+        stderr(&quiet)
+    );
+    assert!(!scratch.file("out.zst").exists());
+
+    // At level 2 the run asks; a closed stdin is the empty answer, which aborts.
+    let prompted = run(&scratch, &["-o", "out.zst", "a", "b"]);
+    assert_eq!(1, code(&prompted));
+    assert!(
+        stderr(&prompted).contains("Proceed? (y/n): "),
+        "{}",
+        stderr(&prompted)
+    );
+    assert!(
+        stderr(&prompted).contains("Aborting... "),
+        "{}",
+        stderr(&prompted)
+    );
+
+    // `-f` writes both as frames into one file, and the run summary carries the totals.
+    let forced = run(&scratch, &["-f", "-o", "out.zst", "a", "b"]);
+    assert_eq!(0, code(&forced), "{}", stderr(&forced));
+    let listed = run(&scratch, &["-l", "out.zst"]);
+    assert_eq!(0, code(&listed), "{}", stderr(&listed));
+    assert!(
+        String::from_utf8_lossy(&listed.stdout).contains("     2 "),
+        "{}",
+        String::from_utf8_lossy(&listed.stdout)
+    );
+    let summary = stderr(&forced);
+    assert!(
+        summary.contains(" 2 files compressed :") && summary.contains("% ("),
+        "the run summary must carry the accumulated totals: {}",
+        summary
+    );
+    assert!(!summary.contains("(0 => 0)"), "{}", summary);
+
+    let decoded = run(&scratch, &["-q", "-d", "-c", "out.zst"]);
+    assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+    let mut want = a.clone();
+    want.extend_from_slice(&b);
+    assert_eq!(want, decoded.stdout);
+
+    // `-c` with several inputs writes each frame to stdout in order; the decoder reads the
+    // concatenated stream back as one output.
+    let to_stdout = run(&scratch, &["-q", "-c", "a", "b"]);
+    assert_eq!(0, code(&to_stdout), "{}", stderr(&to_stdout));
+    let back = run_in(&scratch.path, &["-d", "-c"], Some(&to_stdout.stdout));
+    assert_eq!(0, code(&back), "{}", stderr(&back));
+    assert_eq!(want, back.stdout);
+
+    // `--rm` cannot apply to a concatenation, and says so at level 2.
+    let removing = run(&scratch, &["--rm", "-f", "-o", "rm.zst", "a", "b"]);
+    assert_eq!(0, code(&removing), "{}", stderr(&removing));
+    assert!(
+        stderr(&removing)
+            .contains("Since it's a destructive operation, input files will not be removed."),
+        "{}",
+        stderr(&removing)
+    );
+    assert!(scratch.file("a").exists() && scratch.file("b").exists());
+
+    // Standard input among several sources has no expected size and cannot be concatenated to a
+    // file that has one; the reference refuses it by name.
+    let stdin = run_in(&scratch.path, &["-o", "mixed.zst", "-", "a"], Some(&a));
+    assert_eq!(1, code(&stdin));
+    assert!(
+        stderr(&stdin).contains("stdin is an input - not proceeding."),
+        "{}",
+        stderr(&stdin)
+    );
+
+    // The decompressing run has its own sentence and its own totals.
+    let decompressed = run(&scratch, &["-d", "-f", "-o", "joined", "out.zst"]);
+    assert_eq!(0, code(&decompressed), "{}", stderr(&decompressed));
+    assert_eq!(want, fs::read(scratch.file("joined")).unwrap());
+}
+
+/// The identity check is `st_dev`/`st_ino`, not the spelling: a hard link and a symlink both name
+/// the input, and `-f` does not make overwriting it acceptable. Three spellings of the same file
+/// must each be refused before the destination is truncated.
+#[test]
+fn an_output_alias_of_the_input_is_refused_before_it_is_truncated() {
+    let scratch = Scratch::new("output-alias");
+    let original = fs::read(scratch.input("tmp", 4096)).unwrap();
+    std::fs::hard_link(scratch.file("tmp"), scratch.file("hard")).unwrap();
+    std::os::unix::fs::symlink("tmp", scratch.file("soft")).unwrap();
+
+    for (output, why) in [
+        ("tmp", "the same name"),
+        ("./tmp", "the same name, spelled differently"),
+        ("hard", "a hard link"),
+        ("soft", "a symlink"),
+    ] {
+        let run = run(&scratch, &["-q", "-f", "-o", output, "tmp"]);
+        assert_eq!(1, code(&run), "{why}: {}", stderr(&run));
+        assert!(
+            stderr(&run)
+                .contains("Refusing to open an output file which will overwrite the input file"),
+            "{why}: {}",
+            stderr(&run)
+        );
+        assert_eq!(
+            original,
+            fs::read(scratch.file("tmp")).unwrap(),
+            "{why}: the input was truncated"
+        );
+    }
+
+    // A genuinely different destination is not a false positive.
+    let distinct = run(&scratch, &["-q", "-f", "-o", "other.zst", "tmp"]);
+    assert_eq!(0, code(&distinct), "{}", stderr(&distinct));
+    assert_eq!(original, fs::read(scratch.file("tmp")).unwrap());
+}

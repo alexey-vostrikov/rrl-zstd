@@ -1033,6 +1033,19 @@ struct V07Header {
 /// `directMode` byte is called `single_segment_flag` there. A non-direct frame carries one
 /// fractional-window byte: `windowLog = (byte >> 3) + 10`,
 /// `windowSize = (1 << windowLog) + ((1 << windowLog) >> 3) * (byte & 7)`.
+/// The `Corrupt` answer for an invalid v0.7 header flag, at the field's offset.
+///
+/// Both size flags are one byte in the descriptor and both reject with `block_index: 0` and the
+/// offset reached so far; only the reason differs. Returning the mapper keeps that shared shape in
+/// one place instead of two identical closures.
+fn corrupt_v07_header<E>(reason: &'static str, offset: u64) -> impl FnOnce(E) -> Error {
+    move |_| Error::Corrupt {
+        block_index: 0,
+        offset,
+        reason,
+    }
+}
+
 fn read_v07_header(source: &mut impl Read, bytes_read: &mut u64) -> Result<V07Header, Error> {
     let mut descriptor = [0u8; 1];
     read_exact(
@@ -1076,11 +1089,12 @@ fn read_v07_header(source: &mut impl Read, bytes_read: &mut u64) -> Result<V07He
         window_size = Some(base + (base >> 3) * u64::from(window_descriptor & 7));
     }
 
-    let dict_len = fields.dictionary_id_bytes().map_err(|_| Error::Corrupt {
-        block_index: 0,
-        offset: *bytes_read,
-        reason: "v0.7 dictionary-id size flag is invalid",
-    })? as usize;
+    let dict_len = fields
+        .dictionary_id_bytes()
+        .map_err(corrupt_v07_header(
+            "v0.7 dictionary-id size flag is invalid",
+            *bytes_read,
+        ))? as usize;
     let mut dict_id = None;
     if dict_len != 0 {
         let mut bytes = [0u8; 8];
@@ -1103,11 +1117,10 @@ fn read_v07_header(source: &mut impl Read, bytes_read: &mut u64) -> Result<V07He
 
     let fcs_len = fields
         .frame_content_size_bytes()
-        .map_err(|_| Error::Corrupt {
-            block_index: 0,
-            offset: *bytes_read,
-            reason: "v0.7 content-size flag is invalid",
-        })? as usize;
+        .map_err(corrupt_v07_header(
+            "v0.7 content-size flag is invalid",
+            *bytes_read,
+        ))? as usize;
     let mut content_size = None;
     if fcs_len != 0 {
         let mut bytes = [0u8; 8];

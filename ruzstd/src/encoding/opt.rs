@@ -68,22 +68,27 @@ const ML_CODE: [u8; 128] = [
     42, 42, 42, 42, 42, 42,
 ];
 
+/// The shared shape of `ZSTD_LLcode` and `ZSTD_MLcode`: table below the limit, logarithm above it.
+///
+/// The two reference functions are the same expression with different cutoffs and offsets. Keeping
+/// that expression once makes it harder to fix one and forget the other; the tables and constants
+/// stay named per code, so the mapping to `zstd_internal.h` is still direct.
+fn code(value: u32, limit: u32, offset: u32, table: &[u8]) -> usize {
+    if value > limit {
+        (value.ilog2() + offset) as usize
+    } else {
+        table[value as usize] as usize
+    }
+}
+
 /// `ZSTD_LLcode`: the literal-length code of a length.
 pub(crate) fn ll_code(lit_length: u32) -> usize {
-    if lit_length > 63 {
-        (lit_length.ilog2() + 19) as usize
-    } else {
-        LL_CODE[lit_length as usize] as usize
-    }
+    code(lit_length, 63, 19, &LL_CODE)
 }
 
 /// `ZSTD_MLcode`: the match-length code of `mlBase`, which is `matchLength - 3`.
 pub(crate) fn ml_code(ml_base: u32) -> usize {
-    if ml_base > 127 {
-        (ml_base.ilog2() + 36) as usize
-    } else {
-        ML_CODE[ml_base as usize] as usize
-    }
+    code(ml_base, 127, 36, &ML_CODE)
 }
 
 /// `ZSTD_bitWeight`: whole bits, used by `optLevel == 0` (`btopt`).

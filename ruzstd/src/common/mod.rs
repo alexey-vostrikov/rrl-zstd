@@ -30,3 +30,16 @@ pub(crate) fn highest_bit_set(x: u32) -> u32 {
     assert!(x > 0);
     u32::BITS - x.leading_zeros()
 }
+
+/// `ZSTD_highbit32` / `FSE_highbit32`: index of the highest set bit, and **zero for zero**.
+///
+/// The reference's table lookup answers 0 for an input of 0, and its callers rely on that:
+/// `FSE_minTableLog` asks for the high bit of a single-symbol alphabet. `u32::ilog2` panics on
+/// zero, so the guard is part of the contract, not an optimisation.
+pub(crate) fn highbit(value: u32) -> u32 {
+    if value == 0 {
+        0
+    } else {
+        value.ilog2()
+    }
+}

@@ -51,12 +51,17 @@ mkdir -p "$STATE/done" "$STATE/logs" "$STATE/tries"
 LISTED='match_generator\.rs$|deflate/mod\.rs$|inflate/mod\.rs$|inflate/tables\.rs$|lz4/mod\.rs$|lzma\.rs$|huff0_encoder\.rs$|fse_encoder\.rs$|sequence_section_decoder\.rs$|blocks/compressed\.rs$|huff0_decoder\.rs$|block_decoder\.rs$|frame_decoder\.rs$|decode_buffer\.rs$|fse_decoder\.rs$|sequence_execution\.rs$|decoding/frame\.rs$|frame_compressor\.rs$|frame_header\.rs$|dictionary/mod\.rs$|dictionary/cover\.rs$|dictionary/reservoir\.rs$|blocks/literals_section\.rs$|blocks/sequence_section\.rs$|literals_section_decoder\.rs$|cli/args\.rs$|cli/main\.rs$'
 
 queue() {
-  # Priority order, largest and least-covered first. The codes added after the baseline was taken
-  # (`deflate`, `inflate`, `lz4`, `lzma`) were never measured at all — they are not in the old
-  # table and their mutation sites are large — so they follow the top of the list rather than
-  # waiting behind every small module the `find` at the bottom appends.
+  # Order by what yields the most new information per hour, not by size alone.
+  #
+  # `match_generator.rs` is deliberately LAST despite being the largest (4214 of 13226 sites, a
+  # third of the crate): it was already measured once for 16 hours, and that run is recorded in
+  # `docs/mutation-baseline.md` as history. Re-measuring it first would spend another 16 hours
+  # before a single new file is reported. Last place means the first day produces numbers for
+  # every other file, and the one already-known debt is re-confirmed at the end.
+  #
+  # The codes added after the baseline was taken (`deflate`, `inflate`, `lz4`, `lzma`) were never
+  # measured at all — they are in no table and their mutation sites are large — so they lead.
   printf '%s\n' \
-    ruzstd/src/encoding/match_generator.rs \
     ruzstd/src/encoding/deflate/mod.rs \
     ruzstd/src/decoding/inflate/mod.rs \
     ruzstd/src/decoding/inflate/tables.rs \
@@ -83,7 +88,8 @@ queue() {
     ruzstd/src/blocks/sequence_section.rs \
     ruzstd/src/decoding/literals_section_decoder.rs \
     ruzstd/src/cli/args.rs \
-    ruzstd/src/cli/main.rs
+    ruzstd/src/cli/main.rs \
+    ruzstd/src/encoding/match_generator.rs
   ( cd "$REPO" && find ruzstd/src -name '*.rs' | sort ) | grep -v -E "$LISTED"
 }
 

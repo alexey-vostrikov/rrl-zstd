@@ -142,16 +142,25 @@ NICE_LEVEL=${NICE_LEVEL:-10}
 # (cargo-mutants 27.1.0: "Read configuration from this file instead of ..."), so the choice is one
 # file or the other, never a merge. The CLI needs both a feature and a test target that the library
 # surface deliberately does not pay for; `.cargo/mutants-cli.toml` states the measured reason.
+#
+# The printed line is READ FROM THE CONFIG, not written out by hand: a hand-kept copy said
+# "features=dict_builder,fuzz_exports" for a whole run after the config had grown zlib, lz4 and
+# lzma, which sent a reader looking for a feature bug that was not there. A log line that lies
+# costs more than a log line that is missing.
 case "$FILE" in
   ruzstd/src/cli/*|ruzstd/src/cli.rs)
     CONFIG_OPT="--config .cargo/mutants-cli.toml"
-    SURFACE="cli: features=cli,dict_builder,zlib,lz4,lzma,fuzz_exports, tests=--test=cli+--bin=zstd"
+    CONFIG_FILE=.cargo/mutants-cli.toml
+    TEST_ARGS="--test=cli+--bin=zstd"
     ;;
   *)
     CONFIG_OPT=""
-    SURFACE="lib: features=dict_builder,fuzz_exports, tests=--lib"
+    CONFIG_FILE=.cargo/mutants.toml
+    TEST_ARGS="$(sed -n 's/^additional_cargo_test_args *= *\["\(.*\)"\]/\1/p' "$CONFIG_FILE" | head -1)"
     ;;
 esac
+SURFACE_FEATURES="$(sed -n 's/^features *= *\[\(.*\)\]/\1/p' "$CONFIG_FILE" | head -1 | tr -d '" ' )"
+SURFACE="$(basename "$CONFIG_FILE" .toml): features=$SURFACE_FEATURES, tests=${TEST_ARGS:-default}"
 printf 'surface: %s\n' "$SURFACE"
 
 tag=$(printf '%s' "$FILE" | tr '/' '_')

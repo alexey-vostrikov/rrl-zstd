@@ -97,10 +97,15 @@ SHARD_PREFIX=${SHARD_PREFIX:-}
 # measurement describes one tree: the worktrees are created with `git worktree add --detach`, and
 # a moving HEAD would put different shards on different commits without saying so.
 SNAPSHOT=${SNAPSHOT:-HEAD}
-# Explicit mutant timeout. The automatic one is 10x the baseline (192 s here) and every mutant that
-# makes a search loop diverge burns three minutes of a four-worker run; the suite itself is 20 s,
-# so 60 s is generous for a correct-but-slow mutant and cheap for a hang.
-TIMEOUT=${TIMEOUT:-60}
+# Explicit mutant timeout. The automatic one is 10x the baseline and every mutant that makes a
+# search loop diverge burns that whole time; the suite is what sets a sane floor.
+#
+# WHY 300 AND NOT 60. 60 was derived from a 20 s suite and died when the measurement surface grew:
+# adding `zlib`, `lz4` and `lzma` to the features took the lib suite to 47 s of test time, so a
+# 60 s cap left 13 s of headroom and EVERY mutant that did not fail fast came back TIMEOUT —
+# measured on `encoding/deflate/mod.rs`, four shards, four timeouts out of four verdicts. A timeout
+# must be several times the baseline, never a fixed number that happens to fit today's suite.
+TIMEOUT=${TIMEOUT:-300}
 mkdir -p "$STATE/logs"
 
 # The LIST and PRE-FLIGHT containers mount this directory before any shard has made it. Docker
@@ -311,6 +316,26 @@ for entry in "${SHARD_RES[@]}"; do
 done
 
 for p in "${pids[@]}"; do wait "$p"; done
+
+# Guard against a timeout that is too tight to be meaningful. `cargo-mutants` prints the baseline
+# as "Unmutated baseline in Xs build + Ys test"; a cap below three times that Y turns every mutant
+# that merely runs slowly into TIMEOUT, and a timeout verdict is indistinguishable from a hang in
+# the report. Measured once: a 60 s cap against a 47 s suite gave four timeouts out of four
+# verdicts on `encoding/deflate/mod.rs`, and nothing said the cap was the cause.
+# Exit 3 so the caller does NOT mark the file done: a bad measurement must not be filed as one.
+for i in "${idx[@]}"; do
+  log="$STATE/logs/shard${i}_$tag.log"
+  [ -f "$log" ] || continue
+  base=$(sed -n 's/.*Unmutated baseline in [0-9]*s build + \([0-9]*\)s test.*/\1/p' "$log" | tail -1)
+  [ -n "$base" ] || continue
+  timeouts=$(wc -l < "$HOME/.cache/rrl/wt-${SHARD_PREFIX}shard$i/mutants.out/timeout.txt" 2>/dev/null || echo 0)
+  if [ "$timeouts" -gt 0 ] && [ "$TIMEOUT" -lt $((base * 3)) ]; then
+    printf 'ERROR: shard%s timeout %ss is under 3x its %ss baseline; %s verdict(s) are TIMEOUT\n' \
+      "$i" "$TIMEOUT" "$base" "$timeouts" >&2
+    printf '       raise TIMEOUT (or shrink the surface); these verdicts are the cap, not the tests\n' >&2
+    exit 3
+  fi
+done
 
 # Collect each shard's result files BEFORE the report: `cargo-mutants` writes them inside the
 # worktree, while `xtask mutants report` reads `$STATE/out/$tag/shardN`. The copy lived here until

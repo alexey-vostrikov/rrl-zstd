@@ -27,6 +27,7 @@
 //! them rather than emitting a frame that is only close.
 
 use alloc::vec::Vec;
+use crate::xxhash32::xxh32;
 
 /// `LZ4_MATCH_MIN_LENGTH`: a sequence never encodes less than this.
 const MINMATCH: usize = 4;
@@ -383,13 +384,6 @@ pub fn wrap(
 }
 
 /// `XXH32` with seed 0, which is what every checksum in an lz4 frame is.
-fn xxh32(data: &[u8]) -> u32 {
-    use core::hash::Hasher;
-    let mut hasher = twox_hash::XxHash32::with_seed(0);
-    hasher.write(data);
-    hasher.finish() as u32
-}
-
 /// The level range the reference clamps lz4 to.
 #[must_use]
 pub fn clamp_level(level: i32) -> i32 {

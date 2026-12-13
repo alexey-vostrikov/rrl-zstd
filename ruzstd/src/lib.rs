@@ -51,6 +51,8 @@ pub(crate) mod blocks;
 /// corpus cell - so it is here for control of a fixed cost and for dropping the dependency from a
 /// default build, not as a headline win. `docs/checksum-cost.md` has both profiles.
 pub(crate) mod xxhash64;
+#[cfg(feature = "lz4")]
+pub(crate) mod xxhash32;
 
 #[cfg(feature = "fuzz_exports")]
 pub mod fse;

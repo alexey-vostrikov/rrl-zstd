@@ -219,20 +219,7 @@ impl fmt::Display for ReadFrameHeaderError {
     }
 }
 
-#[cfg(feature = "std")]
-impl StdError for ReadFrameHeaderError {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        match self {
-            ReadFrameHeaderError::MagicNumberReadError(source) => Some(source),
-            ReadFrameHeaderError::FrameDescriptorReadError(source) => Some(source),
-            ReadFrameHeaderError::InvalidFrameDescriptor(source) => Some(source),
-            ReadFrameHeaderError::WindowDescriptorReadError(source) => Some(source),
-            ReadFrameHeaderError::DictionaryIdReadError(source) => Some(source),
-            ReadFrameHeaderError::FrameContentSizeReadError(source) => Some(source),
-            _ => None,
-        }
-    }
-}
+impl_source!(ReadFrameHeaderError, MagicNumberReadError, FrameDescriptorReadError, InvalidFrameDescriptor, WindowDescriptorReadError, DictionaryIdReadError, FrameContentSizeReadError);
 
 impl_from!(ReadFrameHeaderError, InvalidFrameDescriptor, FrameDescriptorError);
 
@@ -343,20 +330,7 @@ pub enum DecompressBlockError {
     ExecuteSequencesError(ExecuteSequencesError),
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for DecompressBlockError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            DecompressBlockError::BlockContentReadError(source) => Some(source),
-            DecompressBlockError::DecompressLiteralsError(source) => Some(source),
-            DecompressBlockError::LiteralsSectionParseError(source) => Some(source),
-            DecompressBlockError::SequencesHeaderParseError(source) => Some(source),
-            DecompressBlockError::DecodeSequenceError(source) => Some(source),
-            DecompressBlockError::ExecuteSequencesError(source) => Some(source),
-            _ => None,
-        }
-    }
-}
+impl_source!(DecompressBlockError, BlockContentReadError, DecompressLiteralsError, LiteralsSectionParseError, SequencesHeaderParseError, DecodeSequenceError, ExecuteSequencesError);
 
 impl core::fmt::Display for DecompressBlockError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

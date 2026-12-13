@@ -2604,8 +2604,16 @@ fn decompress_inner(
         Detected::Lz4 => {
             #[cfg(feature = "lz4")]
             {
-                return decompress_lz4(options, input, reader, test_only, sink.as_deref(), pinned)
-                    .map(|()| Counts::default());
+                return decompress_whole(
+                    options,
+                    input,
+                    reader,
+                    test_only,
+                    sink.as_deref(),
+                    pinned,
+                    WholeFormat::Lz4,
+                )
+                .map(|()| Counts::default());
             }
             #[cfg(not(feature = "lz4"))]
             {
@@ -2618,8 +2626,16 @@ fn decompress_inner(
         Detected::Gzip => {
             #[cfg(feature = "zlib")]
             {
-                return decompress_gzip(options, input, reader, test_only, sink.as_deref(), pinned)
-                    .map(|()| Counts::default());
+                return decompress_whole(
+                    options,
+                    input,
+                    reader,
+                    test_only,
+                    sink.as_deref(),
+                    pinned,
+                    WholeFormat::Gzip,
+                )
+                .map(|()| Counts::default());
             }
             #[cfg(not(feature = "zlib"))]
             {
@@ -2857,20 +2873,30 @@ fn detect(head: &[u8]) -> Detected {
     Detected::Unknown
 }
 
-/// `-d`/`-t` for an lz4 frame.
+/// The slice decoders that `decompress_whole` can choose between.
+#[cfg(any(feature = "lz4", feature = "zlib"))]
+enum WholeFormat {
+    #[cfg(feature = "lz4")]
+    Lz4,
+    #[cfg(feature = "zlib")]
+    Gzip,
+}
+
+/// Read the whole input, decode it with the chosen slice decoder, and write the result.
 ///
-/// The whole input is read before decoding because the frame layer here takes a slice: an lz4
-/// frame is a container with per-block checksums, and a streaming reader would only add a buffer
-/// without changing what is checked. The reference streams because it can write as it goes; the
-/// output is the same either way.
-#[cfg(feature = "lz4")]
-fn decompress_lz4(
+/// The lz4 and gzip decoders take a slice: an lz4 frame is a container with per-block checksums,
+/// and the gzip decoder reads one member at a time, so a streaming reader would only add a buffer
+/// without changing what is checked. The two formats differ only in the decoder; the read, its
+/// error prefix and the write path are the same.
+#[cfg(any(feature = "lz4", feature = "zlib"))]
+fn decompress_whole(
     options: &Options,
     input: &Path,
     mut reader: impl Read,
     test_only: bool,
     sink: Option<&Path>,
     pinned: Option<&PinnedDir>,
+    format: WholeFormat,
 ) -> Result<(), String> {
     let mut bytes = Vec::new();
     reader
@@ -2878,7 +2904,16 @@ fn decompress_lz4(
         .map_err(|error| format!("cannot read: {error}"))?;
     // The name is added once, by the caller: these helpers are called from inside the same
     // function that prints `zstd: <file>: ...`, and spelling it here produced it twice.
-    let decoded = ruzstd::decoding::lz4::decompress(&bytes).map_err(|error| error.to_string())?;
+    let decoded = match format {
+        #[cfg(feature = "lz4")]
+        WholeFormat::Lz4 => {
+            ruzstd::decoding::lz4::decompress(&bytes).map_err(|error| error.to_string())?
+        }
+        #[cfg(feature = "zlib")]
+        WholeFormat::Gzip => {
+            ruzstd::decoding::inflate::decompress(&bytes).map_err(|error| error.to_string())?
+        }
+    };
     write_decoded(options, input, &decoded, test_only, sink, pinned)
 }
 
@@ -2908,27 +2943,6 @@ fn decompress_lzma(
     write_decoded(options, input, &decoded, test_only, sink, pinned)
 }
 
-/// `-d`/`-t` for a gzip member (or several, which the reference decodes one after another).
-///
-/// zlib's `inflate` here takes a slice for the same reason the lz4 decoder does: the input is read
-/// whole, so a partial stream is an error at the end rather than a resumption point.
-#[cfg(feature = "zlib")]
-fn decompress_gzip(
-    options: &Options,
-    input: &Path,
-    mut reader: impl Read,
-    test_only: bool,
-    sink: Option<&Path>,
-    pinned: Option<&PinnedDir>,
-) -> Result<(), String> {
-    let mut bytes = Vec::new();
-    reader
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read: {error}"))?;
-    let decoded =
-        ruzstd::decoding::inflate::decompress(&bytes).map_err(|error| error.to_string())?;
-    write_decoded(options, input, &decoded, test_only, sink, pinned)
-}
 
 /// The destination writer: the file `-o` named, or standard output when the console rules allow it.
 ///

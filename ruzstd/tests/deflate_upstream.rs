@@ -97,7 +97,7 @@ fn repeating_a_call_gives_the_same_bytes() {
     }
 }
 
-/// The window's own arithmetic, pinned by the size it produces.
+/// The window's own arithmetic, pinned by the bytes it produces.
 ///
 /// `MIN_LOOKAHEAD` (`deflate.c`, `MIN_LOOKAHEAD = MAX_MATCH + MIN_MATCH + 1` = 262) does two jobs,
 /// and the second is the one nothing else here can see: it sets
@@ -110,11 +110,12 @@ fn repeating_a_call_gives_the_same_bytes() {
 /// branch never runs; `scripts/gzip-parity.sh` does catch this mutation, but only because it feeds
 /// 128 KiB, and a script is invisible to the mutation runner.
 ///
-/// The expected lengths are the reference's: `zstd 1.6.0 --format=gzip` on this input emits frames
-/// of 54 364 / 54 097 / 54 097 bytes, and this crate's own frames match them to the byte. The
-/// `minus 18` is the gzip member's header and trailer; a payload length is what is asserted here.
-/// A mutant that widens the window finds the repeat and emits about half as much (27 543), so the
-/// comparison fails loudly rather than by a few bytes.
+/// The fixtures are the reference's payloads: `zstd 1.6.0 --format=gzip` writes these exact bytes
+/// for this input, and this crate's own output matches them with `cmp`. They are compared whole,
+/// not by length. Length alone is not enough: the mutation at `dist - 1` (coding a match one byte
+/// too far) keeps the payload the same size, because `d_code(dist - 1)` and `d_code(dist + 1)`
+/// land in the same class with the same extra-bit width — only the bits differ. A size check
+/// reports that mutation as caught by nothing, while a byte check fails on it.
 #[test]
 fn the_window_edge_decides_whether_a_distant_repeat_is_found() {
     let mut x: u32 = 999;
@@ -127,15 +128,26 @@ fn the_window_edge_decides_whether_a_distant_repeat_is_found() {
     input.extend_from_slice(&half);
     input.extend_from_slice(&half);
 
-    for (level, expected) in [(1, 54_346), (5, 54_079), (9, 54_079)] {
+    // Level 9 is not a distinct payload: zlib clamps anything above `Z_BEST_COMPRESSION` to 9, and
+    // levels 5 and 9 emit the same bytes for this input, which is the reference's own behaviour.
+    for (level, expected) in [
+        (1, include_bytes!("fixtures/gzip/window_edge_L1.deflate").as_slice()),
+        (5, include_bytes!("fixtures/gzip/window_edge_L5.deflate").as_slice()),
+        (9, include_bytes!("fixtures/gzip/window_edge_L5.deflate").as_slice()),
+    ] {
         let payload = Deflater::new(level).unwrap().compress(&input);
         assert_eq!(
             payload.len(),
-            expected,
+            expected.len(),
             "level {}: {} bytes, the reference's payload is {}",
             level,
             payload.len(),
-            expected
+            expected.len()
+        );
+        assert!(
+            payload == expected,
+            "level {}: payload differs from the reference's bytes",
+            level
         );
     }
 }

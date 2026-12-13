@@ -3531,9 +3531,13 @@ fn an_interrupt_removes_the_created_output_and_exits_two() {
     );
     std::thread::sleep(std::time::Duration::from_millis(100));
 
-    // SAFETY: `kill` takes this child's pid and a signal number; the child is still ours to signal.
-    let signalled = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
-    assert_eq!(0, signalled, "kill(SIGINT)");
+    // `kill(1)` rather than `libc::kill`: the test needs no new `unsafe`, and the pid is still
+    // this child's own.
+    let signalled = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .expect("kill -INT");
+    assert!(signalled.success(), "kill -INT failed: {signalled}");
     let status = child.wait().expect("wait");
     assert_eq!(Some(2), status.code(), "INThandler exits 2");
     assert!(

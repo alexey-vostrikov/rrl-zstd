@@ -237,6 +237,14 @@ pub mod counters {
                 $static.fetch_add($arg as u64, Ordering::Relaxed);
             }
         };
+        ($(#[$attr:meta])* $name:ident($arg:ident: usize) => $first:ident, $second:ident $(,)?) => {
+            $(#[$attr])*
+            #[inline(always)]
+            pub fn $name($arg: usize) {
+                $first.fetch_add(1, Ordering::Relaxed);
+                $second.fetch_add($arg as u64, Ordering::Relaxed);
+            }
+        };
     }
 
     /// A reading of all four, in the order they are declared.
@@ -379,11 +387,9 @@ pub mod counters {
         tree_skip => TREE_SKIPS,
     }
 
-    /// One `update_tree` call's span.
-    #[inline(always)]
-    pub fn tree_catchup(n: usize) {
-        TREE_CATCHUP_CALLS.fetch_add(1, Ordering::Relaxed);
-        TREE_CATCHUP.fetch_add(n as u64, Ordering::Relaxed);
+    counter! {
+        /// One `update_tree` call's span.
+        tree_catchup(n: usize) => TREE_CATCHUP_CALLS, TREE_CATCHUP,
     }
 
     counter! {
@@ -391,11 +397,9 @@ pub mod counters {
         tree_ahead(n: usize) => TREE_AHEAD,
     }
 
-    /// A repeat candidate won, and this is how many bytes the hashed candidate had on it.
-    #[inline(always)]
-    pub fn rep_over_tree(lost: usize) {
-        REP_OVER_TREE.fetch_add(1, Ordering::Relaxed);
-        REP_OVER_TREE_LOST.fetch_add(lost as u64, Ordering::Relaxed);
+    counter! {
+        /// A repeat candidate won, and this is how many bytes the hashed candidate had on it.
+        rep_over_tree(n: usize) => REP_OVER_TREE, REP_OVER_TREE_LOST,
     }
 
     counter! {

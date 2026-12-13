@@ -1,4 +1,5 @@
 use crate::bit_io::{BitReader, BitReaderReversed};
+use crate::common::highest_bit_set;
 use crate::decoding::errors::{FSEDecoderError, FSETableError};
 use alloc::vec::Vec;
 
@@ -355,11 +356,6 @@ pub struct Entry {
 /// This value is added to the first 4 bits of the stream to determine the
 /// `Accuracy_Log`
 const ACC_LOG_OFFSET: u8 = 5;
-
-fn highest_bit_set(x: u32) -> u32 {
-    assert!(x > 0);
-    u32::BITS - x.leading_zeros()
-}
 
 //utility functions for building the decoding table from probabilities
 /// Calculate the position of the next entry of the table given the current

@@ -19,3 +19,14 @@ pub const MAX_WINDOW_SIZE: u64 = (1 << 41) + 7 * (1 << 38);
 ///
 /// <https://github.com/facebook/zstd/blob/eca205fc7849a61ab287492931a04960ac58e031/doc/educational_decoder/zstd_decompress.c#L28-L29>
 pub const MAX_BLOCK_SIZE: u32 = 128 * 1024;
+
+/// Position of the highest set bit, counting from one: `1` for `1`, `2` for `2..=3`, and so on.
+///
+/// This is the reference's `BIT_highbit32` shape (the bit's position, not its zero-based index),
+/// used by the Huffman and FSE table builders. Both decoders had a private copy of the same three
+/// lines; `x` must be non-zero, and the assertion is kept rather than returning zero because every
+/// call site has already established it.
+pub(crate) fn highest_bit_set(x: u32) -> u32 {
+    assert!(x > 0);
+    u32::BITS - x.leading_zeros()
+}

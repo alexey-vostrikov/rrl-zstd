@@ -1786,6 +1786,14 @@ fn read_u32_from_char(raw: &str) -> Result<(u32, usize), ParseError> {
 const SUFFIX_MESSAGE: &str =
     "only numeric values with optional suffixes K, KB, KiB, M, MB, MiB, G, GB, GiB are allowed ";
 
+/// The reference's fatal sentence for a value that does not fit in 32 unsigned bits.
+const OVERFLOW_U32: &str = "numeric value overflows 32-bit unsigned int ";
+
+/// `map_err` target for a parse whose overflow means the same fatal sentence.
+fn overflow_u32<T>(_: T) -> ParseError {
+    ParseError::Fatal(OVERFLOW_U32.to_string())
+}
+
 /// `readU32FromCharChecked`, suffix rules included: `K`, `KB`, `KiB`, `M`, `MB`, `MiB`, `G`, `GB`,
 /// `GiB`, and nothing else. Uppercase only - the reference does not accept `kb` or `Kb`.
 ///
@@ -1799,9 +1807,7 @@ fn read_size(flag: &str, raw: &str) -> Result<u32, ParseError> {
     let mut value: u32 = if digits.is_empty() {
         0
     } else {
-        digits.parse().map_err(|_| {
-            ParseError::Fatal("numeric value overflows 32-bit unsigned int ".to_string())
-        })?
+        digits.parse().map_err(overflow_u32)?
     };
     if !suffix.is_empty() {
         let (shift, rest) = match suffix.as_bytes()[0] {
@@ -1838,9 +1844,7 @@ fn read_zstd_value(whole: &str, raw: &str) -> Result<u32, ParseError> {
     let mut value: u32 = if digits.is_empty() {
         0
     } else {
-        digits.parse().map_err(|_| {
-            ParseError::Fatal("numeric value overflows 32-bit unsigned int ".to_string())
-        })?
+        digits.parse().map_err(overflow_u32)?
     };
     if suffix.is_empty() {
         return Ok(value);
@@ -1906,7 +1910,7 @@ fn parse_zstd_parameters(raw: &str, whole: &str, options: &mut Options) -> Resul
 fn read_u32(flag: &str, raw: &str) -> Result<u32, ParseError> {
     raw.parse::<u32>().map_err(|error| match error.kind() {
         std::num::IntErrorKind::PosOverflow => {
-            ParseError::Fatal("numeric value overflows 32-bit unsigned int ".to_string())
+            ParseError::Fatal(OVERFLOW_U32.to_string())
         }
         _ => ParseError::Incorrect(format!("{flag}{raw}")),
     })
@@ -1917,7 +1921,7 @@ fn read_number(flag: &str, raw: &str) -> Result<i32, ParseError> {
     // sentence; a suffix like `-19MB` would be a different key there too, so it is not guessed at.
     raw.parse::<i32>().map_err(|error| match error.kind() {
         std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
-            ParseError::Fatal("numeric value overflows 32-bit unsigned int ".to_string())
+            ParseError::Fatal(OVERFLOW_U32.to_string())
         }
         // The reference reports a malformed number the way it reports any key it does not accept:
         // the whole argument, then the usage block.

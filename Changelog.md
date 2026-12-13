@@ -4,6 +4,18 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Metrics: the exact-duplicate report is now classified instead of chased to zero. On the
+  shipped surface the number is **1.2 %** — 33 groups, 81 units, 368 lines of 30 336 — down
+  from 2.4 % (51 groups, 170 units, 742 lines). Twenty groups were our own repeats and were
+  generalized one commit at a time (error `From`/`source` impls, instrumentation counters,
+  shared FSE/Huffman bit helpers, the lz4 checksum, the CLI read paths); the remaining groups
+  are the reference's deliberately parallel fast/dfast strategies (5), named-API-residual groups
+  (3) and shape coincidences that `cargo-dupes` normalizes into one fingerprint (25). No frame
+  changed: `corpus-parity` is 90 of 90 after every commit. `cargo-dupes --exclude-tests` does
+  not follow an out-of-line `mod tests;`, so `scripts/metrics.sh` now also passes
+  `--exclude tests`; that removes 29 units, one 12-line group. The table, the class-«a»
+  reasons and the deferred gates are in `docs/duplicates.md`.
+
 * Decoder: v0.7 frames decode. `frame_v07.zst` (178 bytes) produces the registered 239-byte
   `block.txt` byte for byte through `decode_all`, the CLI and `decompress_chunk`, so the supported
   legacy fixtures are **6 of 6** (v0.2-v0.7). v0.1 remains the named

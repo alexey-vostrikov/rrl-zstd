@@ -200,7 +200,13 @@ if ! grep -q '^функций ' "$OUT/crap-summary.txt"; then
 fi
 
 # 4. Duplication, test code excluded.
-run "cargo dupes -p '$W/ruzstd/src' --exclude-tests stats" | tee "$OUT/dupes.txt"
+#
+# `--exclude-tests` covers inline `#[cfg(test)]` items, but cargo-dupes 0.2.1 does not follow an
+# out-of-line `mod tests;` into its file. `src/tests/` and `src/cli/mt_pool/tests.rs` were therefore
+# still analyzed: 29 units, one 12-line group. `--exclude tests` matches the `tests` path component
+# and removes both. Measured at the ZSTD-2.6 tip: no flag 1840 units, `--exclude-tests` 1124,
+# both flags 1095. Without this line the published number includes test code.
+run "cargo dupes -p '$W/ruzstd/src' --exclude-tests --exclude tests stats" | tee "$OUT/dupes.txt"
 
 echo
 echo "== артефакты: $OUT (lcov.info, coverage.log, crap.json, crap-human.txt, crap-summary.txt)"

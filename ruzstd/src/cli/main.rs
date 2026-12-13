@@ -654,6 +654,14 @@ fn strerror(error: &io::Error) -> String {
     }
 }
 
+/// The `<path>: <strerror> ` prefix the CLI puts on a failed read.
+///
+/// Three readers used to build this string in an identical closure. Returning the closure from
+/// one place keeps the trailing space and the `strerror` trimming in one spot.
+fn path_error(path: &Path) -> impl FnOnce(io::Error) -> String + '_ {
+    move |error| format!("{}: {} ", path.display(), strerror(&error))
+}
+
 /// A file read through C's stream rather than the descriptor, because that is the interface the
 /// race tests interpose on.
 ///
@@ -1803,7 +1811,7 @@ fn load_dictionary(path: &Path) -> Result<LoadedDictionary, String> {
     use ruzstd::decoding::Dictionary;
 
     let raw = std::fs::read(path)
-        .map_err(|error| format!("{}: {} ", path.display(), strerror(&error)))?;
+        .map_err(path_error(path))?;
     // `MAGIC_NUM` is `0xEC30A437` little-endian, i.e. these four bytes in file order.
     if raw.len() >= 4 && raw[..4] == [0x37, 0xA4, 0x30, 0xEC] {
         // Formatted: the magic promises entropy tables and a content prefix, so a failure here is a
@@ -1831,7 +1839,7 @@ fn load_dictionary(path: &Path) -> Result<LoadedDictionary, String> {
 /// magic. Reading it through [`load_dictionary`] would strip those four bytes, which is a
 /// different prefix and therefore a different frame.
 fn load_patch(path: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|error| format!("{}: {} ", path.display(), strerror(&error)))
+    std::fs::read(path).map_err(path_error(path))
 }
 
 /// `FIO_highbit64(v) + 1` for a source size, i.e. the window log `--patch-from` derives.
@@ -1855,7 +1863,7 @@ fn load_dictionary_for_decoder(path: &Path) -> Result<ruzstd::decoding::Dictiona
     use ruzstd::decoding::Dictionary;
 
     let raw = std::fs::read(path)
-        .map_err(|error| format!("{}: {} ", path.display(), strerror(&error)))?;
+        .map_err(path_error(path))?;
     if raw.len() >= 4 && raw[..4] == [0x37, 0xA4, 0x30, 0xEC] {
         return Dictionary::decode_dict(&raw)
             .map_err(|error| format!("{}: {}", path.display(), error));

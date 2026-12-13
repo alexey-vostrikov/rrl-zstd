@@ -222,11 +222,7 @@ impl StdError for ReadFrameHeaderError {
     }
 }
 
-impl From<FrameDescriptorError> for ReadFrameHeaderError {
-    fn from(error: FrameDescriptorError) -> Self {
-        Self::InvalidFrameDescriptor(error)
-    }
-}
+impl_from!(ReadFrameHeaderError, InvalidFrameDescriptor, FrameDescriptorError);
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -265,11 +261,7 @@ impl ::core::fmt::Display for BlockHeaderReadError {
     }
 }
 
-impl From<Error> for BlockHeaderReadError {
-    fn from(val: Error) -> Self {
-        Self::ReadError(val)
-    }
-}
+impl_from!(BlockHeaderReadError, ReadError, Error);
 
 impl_from!(BlockHeaderReadError, BlockTypeError, BlockTypeError);
 
@@ -380,11 +372,7 @@ impl core::fmt::Display for DecompressBlockError {
     }
 }
 
-impl From<Error> for DecompressBlockError {
-    fn from(val: Error) -> Self {
-        Self::BlockContentReadError(val)
-    }
-}
+impl_from!(DecompressBlockError, BlockContentReadError, Error);
 
 impl_from!(DecompressBlockError, DecompressLiteralsError, DecompressLiteralsError);
 
@@ -715,17 +703,9 @@ impl LegacyDecodeError {
     }
 }
 
-impl From<FSETableError> for LegacyDecodeError {
-    fn from(error: FSETableError) -> Self {
-        Self::FseTable(error)
-    }
-}
+impl_from!(LegacyDecodeError, FseTable, FSETableError);
 
-impl From<HuffmanTableError> for LegacyDecodeError {
-    fn from(error: HuffmanTableError) -> Self {
-        Self::HuffmanTable(error)
-    }
-}
+impl_from!(LegacyDecodeError, HuffmanTable, HuffmanTableError);
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -864,11 +844,7 @@ impl core::fmt::Display for FrameDecoderError {
 
 impl_from!(FrameDecoderError, DictionaryDecodeError, DictionaryDecodeError);
 
-impl From<BlockHeaderReadError> for FrameDecoderError {
-    fn from(val: BlockHeaderReadError) -> Self {
-        Self::FailedToReadBlockHeader(val)
-    }
-}
+impl_from!(FrameDecoderError, FailedToReadBlockHeader, BlockHeaderReadError);
 
 impl_from!(FrameDecoderError, FrameHeaderError, FrameHeaderError);
 
@@ -1003,11 +979,7 @@ impl std::error::Error for ExecuteSequencesError {
     }
 }
 
-impl From<DecodeBufferError> for ExecuteSequencesError {
-    fn from(val: DecodeBufferError) -> Self {
-        Self::DecodebufferError(val)
-    }
-}
+impl_from!(ExecuteSequencesError, DecodebufferError, DecodeBufferError);
 
 #[derive(Debug)]
 #[non_exhaustive]

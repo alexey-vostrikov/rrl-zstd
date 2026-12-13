@@ -9,13 +9,19 @@
 #   is 17 s, and the integration and doc tests add little for these modules. The cost is stated
 #   rather than hidden: a mutant that only an integration test catches is reported MISSED, so the
 #   numbers answer "do the unit tests notice", not "does anyone notice".
-# - features mirror `scripts/metrics.sh`. The dictionary builder and the fuzz exports are compiled
-#   in the same configuration the coverage run measures, so the two reports describe one crate.
+# - the features are the shipped surface, the same set `scripts/metrics.sh` measures, minus `cli`
+#   (which only builds the binary and its test target — see `.cargo/mutants-cli.toml`).
 #
-# Not set here: `jobs` and `timeout`. The schema has no `jobs` key on purpose (a core count is a
-# property of the machine, and this file is committed); the test timeout is derived from the
-# measured baseline.
-features = ["dict_builder", "fuzz_exports"]
+# WHY `zlib`, `lz4` AND `lzma` ARE HERE. Omitting them is the phantom-measurement defect measured
+# on `encoding/deflate/mod.rs`: `cargo-mutants` lists a mutant in a file that the active features
+# do not compile, builds it in 0 s, runs the still-green suite and reports MISSED. The whole file
+# came back `caught=0 missed=723 timeout=36 score=0.000` — which reads as "the tests are blind",
+# not "nothing was compiled". `deflate` and `inflate` need `zlib`, `lz4` needs `lz4`, `lzma` needs
+# `lzma`: 1674 of 13226 sites, a seventh of the crate, measure nothing without them.
+#
+# The cost is real and measured: the lib suite grows from 399 to 432 tests, and the wall time on
+# one mutant stays inside the noise band (101-138 s observed for both configurations).
+features = ["dict_builder", "fuzz_exports", "zlib", "lz4", "lzma"]
 additional_cargo_test_args = ["--lib"]
 copy_target = true
 # The build directory is copied into every mutant's scratch tree; debug info is most of it and is

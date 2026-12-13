@@ -878,17 +878,7 @@ pub enum DecompressLiteralsError {
     DecodedLiteralCountMismatch { decoded: usize, expected: usize },
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for DecompressLiteralsError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            DecompressLiteralsError::GetBitsError(source) => Some(source),
-            DecompressLiteralsError::HuffmanTableError(source) => Some(source),
-            DecompressLiteralsError::HuffmanDecoderError(source) => Some(source),
-            _ => None,
-        }
-    }
-}
+impl_source!(DecompressLiteralsError, GetBitsError, HuffmanTableError, HuffmanDecoderError);
 impl core::fmt::Display for DecompressLiteralsError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -1002,17 +992,7 @@ pub enum DecodeSequenceError {
     MissingByteForRleMlTable,
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for DecodeSequenceError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            DecodeSequenceError::GetBitsError(source) => Some(source),
-            DecodeSequenceError::FSEDecoderError(source) => Some(source),
-            DecodeSequenceError::FSETableError(source) => Some(source),
-            _ => None,
-        }
-    }
-}
+impl_source!(DecodeSequenceError, GetBitsError, FSEDecoderError, FSETableError);
 
 impl core::fmt::Display for DecodeSequenceError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1250,17 +1230,7 @@ pub enum HuffmanTableError {
     },
 }
 
-#[cfg(feature = "std")]
-impl StdError for HuffmanTableError {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        match self {
-            HuffmanTableError::GetBitsError(source) => Some(source),
-            HuffmanTableError::FSEDecoderError(source) => Some(source),
-            HuffmanTableError::FSETableError(source) => Some(source),
-            _ => None,
-        }
-    }
-}
+impl_source!(HuffmanTableError, GetBitsError, FSEDecoderError, FSETableError);
 
 impl core::fmt::Display for HuffmanTableError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> ::core::fmt::Result {

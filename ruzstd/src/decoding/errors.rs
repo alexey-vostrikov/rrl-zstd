@@ -26,6 +26,26 @@ macro_rules! impl_from {
     };
 }
 
+/// Implement `std::error::Error::source` for the variants that carry a source.
+///
+/// The body is the same match in every error type: list the variants that wrap another error,
+/// answer `None` for the rest. Ten such impls were byte-identical up to the type and variant
+/// names; naming those in a macro keeps the source graph visible without ten copies of the
+/// boilerplate. The expansion is the code that was there, so the error chain is unchanged.
+macro_rules! impl_source {
+    ($ty:ty, $($variant:ident),+ $(,)?) => {
+        #[cfg(feature = "std")]
+        impl std::error::Error for $ty {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                match self {
+                    $(Self::$variant(source) => Some(source),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum FrameDescriptorError {
@@ -91,15 +111,7 @@ impl fmt::Display for FrameHeaderError {
     }
 }
 
-#[cfg(feature = "std")]
-impl StdError for FrameHeaderError {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        match self {
-            FrameHeaderError::FrameDescriptorError(source) => Some(source),
-            _ => None,
-        }
-    }
-}
+impl_source!(FrameHeaderError, FrameDescriptorError);
 
 impl_from!(FrameHeaderError, FrameDescriptorError, FrameDescriptorError);
 
@@ -969,15 +981,7 @@ impl core::fmt::Display for ExecuteSequencesError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for ExecuteSequencesError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            ExecuteSequencesError::DecodebufferError(source) => Some(source),
-            _ => None,
-        }
-    }
-}
+impl_source!(ExecuteSequencesError, DecodebufferError);
 
 impl_from!(ExecuteSequencesError, DecodebufferError, DecodeBufferError);
 
@@ -1067,15 +1071,7 @@ pub enum LiteralsSectionParseError {
     NotEnoughBytes { have: usize, need: u8 },
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for LiteralsSectionParseError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            LiteralsSectionParseError::GetBitsError(source) => Some(source),
-            _ => None,
-        }
-    }
-}
+impl_source!(LiteralsSectionParseError, GetBitsError);
 impl core::fmt::Display for LiteralsSectionParseError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -1157,15 +1153,7 @@ pub enum FSETableError {
     },
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for FSETableError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            FSETableError::GetBitsError(source) => Some(source),
-            _ => None,
-        }
-    }
-}
+impl_source!(FSETableError, GetBitsError);
 
 impl core::fmt::Display for FSETableError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1206,15 +1194,7 @@ pub enum FSEDecoderError {
     TableIsUninitialized,
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for FSEDecoderError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            FSEDecoderError::GetBitsError(source) => Some(source),
-            _ => None,
-        }
-    }
-}
+impl_source!(FSEDecoderError, GetBitsError);
 
 impl core::fmt::Display for FSEDecoderError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

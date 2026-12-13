@@ -64,6 +64,11 @@ SNAPSHOT=<commit> SHARD_PREFIX=cli- TIMEOUT=90 \
 Число cli-тестов: **было 62, стало 84** (+22, все — в `ruzstd/tests/cli.rs`). Unit-тесты бинаря
 (43) не менялись.
 
+Замер «после» снят на `2605e12`. Последующий коммит `5e76a3c` заменил в тесте сигнала
+`libc::kill` на `kill(1)` (чтобы не вносить `unsafe`) и не меняет ни одного вердикта: точечный
+прогон пяти мутантов `main.rs` в строках 939/958/1014/1024 на `5e76a3c` дал те же 3 caught и
+2 missed.
+
 ## Покрытие и CRAP
 
 Снято `scripts/metrics.sh` на тех же фичах (`cli,dict_builder,zlib,lz4,lzma,fuzz_exports`), docker.
@@ -169,7 +174,7 @@ SNAPSHOT=<commit> SHARD_PREFIX=cli- TIMEOUT=90 \
 | `cargo clippy` | 0 предупреждений (ruzstd со всеми фичами и весь workspace, `-D warnings`) |
 | `cargo fmt --all -- --check` | ok |
 | `no_std` | `cargo check -p ruzstd --no-default-features` — ok |
-| `unsafe` | production-код не менялся; единственный новый `unsafe` — `libc::kill` в тесте сигнала, рядом с уже существовавшим `unsafe extern "C"` для `atexit` в том же файле |
+| `unsafe` | нового `unsafe` нет ни в production, ни в тестах: тест сигнала использует `kill(1)`, а не `libc::kill`; production-код этой задачей не менялся |
 
 Повторная проверка cli-parity на baseline: `b945d6a` даёт те же 53/55 и те же два failing-скрипта;
 текущий HEAD — 53/55. Разница только в тестах, production-код не менялся.

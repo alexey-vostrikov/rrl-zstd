@@ -96,3 +96,46 @@ fn repeating_a_call_gives_the_same_bytes() {
         assert_eq!(first, second, "level {} is not deterministic", level);
     }
 }
+
+/// The window's own arithmetic, pinned by the size it produces.
+///
+/// `MIN_LOOKAHEAD` (`deflate.c`, `MIN_LOOKAHEAD = MAX_MATCH + MIN_MATCH + 1` = 262) does two jobs,
+/// and the second is the one nothing else here can see: it sets
+/// `MAX_DIST = W_SIZE - MIN_LOOKAHEAD`, the longest distance a match may reach. At 262 the ceiling
+/// is 32 506; at 256 it is 32 512 — a six-byte gap, and a match at a distance inside that gap is
+/// refused by the reference and accepted by the mutant.
+///
+/// So the input repeats itself at exactly 32 510 bytes. Every other test in this file uses an
+/// input shorter than one window, where both values of the constant behave identically and the
+/// branch never runs; `scripts/gzip-parity.sh` does catch this mutation, but only because it feeds
+/// 128 KiB, and a script is invisible to the mutation runner.
+///
+/// The expected lengths are the reference's: `zstd 1.6.0 --format=gzip` on this input emits frames
+/// of 54 364 / 54 097 / 54 097 bytes, and this crate's own frames match them to the byte. The
+/// `minus 18` is the gzip member's header and trailer; a payload length is what is asserted here.
+/// A mutant that widens the window finds the repeat and emits about half as much (27 543), so the
+/// comparison fails loudly rather than by a few bytes.
+#[test]
+fn the_window_edge_decides_whether_a_distant_repeat_is_found() {
+    let mut x: u32 = 999;
+    let mut half = Vec::with_capacity(32_510);
+    for _ in 0..32_510 {
+        x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345) & 0x7fff_ffff;
+        half.push(0x20 + ((x >> 16) % 95) as u8);
+    }
+    let mut input = Vec::with_capacity(65_020);
+    input.extend_from_slice(&half);
+    input.extend_from_slice(&half);
+
+    for (level, expected) in [(1, 54_346), (5, 54_079), (9, 54_079)] {
+        let payload = Deflater::new(level).unwrap().compress(&input);
+        assert_eq!(
+            payload.len(),
+            expected,
+            "level {}: {} bytes, the reference's payload is {}",
+            level,
+            payload.len(),
+            expected
+        );
+    }
+}

@@ -217,6 +217,21 @@ pub mod counters {
         }
     }
 
+    /// Define one counted call and attach its documentation to the expansion.
+    ///
+    /// The hot loops need a named function per counter. The bodies were the same
+    /// `fetch_add(1, Relaxed)` fifteen times; the macro keeps the name, the docs and
+    /// `#[inline(always)]` and states the bump once.
+    macro_rules! counter {
+        ($(#[$attr:meta])* $name:ident => $static:ident $(,)?) => {
+            $(#[$attr])*
+            #[inline(always)]
+            pub fn $name() {
+                $static.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+    }
+
     /// A reading of all four, in the order they are declared.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub struct Snapshot {
@@ -295,26 +310,23 @@ pub mod counters {
         TREE_CATCHUP_CALLS.store(0, Ordering::Relaxed);
     }
 
-    /// One iteration of the fast strategy's outer loop, before the match decision.
-    ///
-    /// `iteration()` only counts positions where a match was *stored*, so on data where most
-    /// positions are literals it says nothing about how much work the loop did. This one is per
-    /// step of the cursor.
-    #[inline(always)]
-    pub fn fast_probe() {
-        FAST_PROBES.fetch_add(1, Ordering::Relaxed);
+    counter! {
+        /// One iteration of the fast strategy's outer loop, before the match decision.
+        ///
+        /// `iteration()` only counts positions where a match was *stored*, so on data where most
+        /// positions are literals it says nothing about how much work the loop did. This one is per
+        /// step of the cursor.
+        fast_probe => FAST_PROBES,
     }
 
-    /// One call into the cross-entry match count.
-    #[inline(always)]
-    pub fn back_scan() {
-        BACK_SCANS.fetch_add(1, Ordering::Relaxed);
+    counter! {
+        /// One call into the cross-entry match count.
+        back_scan => BACK_SCANS,
     }
 
-    /// One window entry examined while locating where a scan starts.
-    #[inline(always)]
-    pub fn back_locate_step() {
-        BACK_LOCATE_STEPS.fetch_add(1, Ordering::Relaxed);
+    counter! {
+        /// One window entry examined while locating where a scan starts.
+        back_locate_step => BACK_LOCATE_STEPS,
     }
 
     /// Bytes one scan actually counted.
@@ -323,19 +335,16 @@ pub mod counters {
         BACK_SCAN_BYTES.fetch_add(n as u64, Ordering::Relaxed);
     }
 
-    #[inline(always)]
-    pub fn tree_insert() {
-        TREE_INSERTS.fetch_add(1, Ordering::Relaxed);
+    counter! {
+        tree_insert => TREE_INSERTS,
     }
 
-    #[inline(always)]
-    pub fn tree_node() {
-        TREE_NODES.fetch_add(1, Ordering::Relaxed);
+    counter! {
+        tree_node => TREE_NODES,
     }
 
-    #[inline(always)]
-    pub fn tree_search() {
-        TREE_SEARCHES.fetch_add(1, Ordering::Relaxed);
+    counter! {
+        tree_search => TREE_SEARCHES,
     }
 
     #[inline(always)]
@@ -343,19 +352,16 @@ pub mod counters {
         TREE_COMPARED.fetch_add(n as u64, Ordering::Relaxed);
     }
 
-    #[inline(always)]
-    pub fn tree_candidate() {
-        TREE_CANDIDATES.fetch_add(1, Ordering::Relaxed);
+    counter! {
+        tree_candidate => TREE_CANDIDATES,
     }
 
-    #[inline(always)]
-    pub fn tree_trim() {
-        TREE_TRIMS.fetch_add(1, Ordering::Relaxed);
+    counter! {
+        tree_trim => TREE_TRIMS,
     }
 
-    #[inline(always)]
-    pub fn tree_reinsert() {
-        TREE_REINSERTS.fetch_add(1, Ordering::Relaxed);
+    counter! {
+        tree_reinsert => TREE_REINSERTS,
     }
 
     /// Positions that a trim threw out of the tree and the next blocks will add back.
@@ -364,10 +370,9 @@ pub mod counters {
         TREE_REINSERTS.fetch_add(n as u64, Ordering::Relaxed);
     }
 
-    /// A search returned early because its position was already inside the tree.
-    #[inline(always)]
-    pub fn tree_skip() {
-        TREE_SKIPS.fetch_add(1, Ordering::Relaxed);
+    counter! {
+        /// A search returned early because its position was already inside the tree.
+        tree_skip => TREE_SKIPS,
     }
 
     /// One `update_tree` call's span.
@@ -390,34 +395,29 @@ pub mod counters {
         REP_OVER_TREE_LOST.fetch_add(lost as u64, Ordering::Relaxed);
     }
 
-    /// A hashed candidate won over a repeat one.
-    #[inline(always)]
-    pub fn tree_over_rep() {
-        TREE_OVER_REP.fetch_add(1, Ordering::Relaxed);
+    counter! {
+        /// A hashed candidate won over a repeat one.
+        tree_over_rep => TREE_OVER_REP,
     }
 
-    /// A descent met a candidate at or after its own position.
-    #[inline(always)]
-    pub fn tree_backwards() {
-        TREE_BACKWARDS.fetch_add(1, Ordering::Relaxed);
+    counter! {
+        /// A descent met a candidate at or after its own position.
+        tree_backwards => TREE_BACKWARDS,
     }
 
-    /// One turn of the loop.
-    #[inline(always)]
-    pub fn iteration() {
-        ITERATIONS.fetch_add(1, Ordering::Relaxed);
+    counter! {
+        /// One turn of the loop.
+        iteration => ITERATIONS,
     }
 
-    /// One candidate search.
-    #[inline(always)]
-    pub fn probe() {
-        PROBES.fetch_add(1, Ordering::Relaxed);
+    counter! {
+        /// One candidate search.
+        probe => PROBES,
     }
 
-    /// One position written to the suffix store.
-    #[inline(always)]
-    pub fn suffix_insert() {
-        SUFFIX_INSERTS.fetch_add(1, Ordering::Relaxed);
+    counter! {
+        /// One position written to the suffix store.
+        suffix_insert => SUFFIX_INSERTS,
     }
 
     /// `n` positions passed over without being examined.

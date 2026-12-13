@@ -1909,9 +1909,7 @@ fn parse_zstd_parameters(raw: &str, whole: &str, options: &mut Options) -> Resul
 /// `Incorrect parameter` answer as any other malformed key.
 fn read_u32(flag: &str, raw: &str) -> Result<u32, ParseError> {
     raw.parse::<u32>().map_err(|error| match error.kind() {
-        std::num::IntErrorKind::PosOverflow => {
-            ParseError::Fatal(OVERFLOW_U32.to_string())
-        }
+        std::num::IntErrorKind::PosOverflow => ParseError::Fatal(OVERFLOW_U32.to_string()),
         _ => ParseError::Incorrect(format!("{flag}{raw}")),
     })
 }

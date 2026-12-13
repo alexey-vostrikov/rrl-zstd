@@ -1810,8 +1810,7 @@ struct LoadedDictionary {
 fn load_dictionary(path: &Path) -> Result<LoadedDictionary, String> {
     use ruzstd::decoding::Dictionary;
 
-    let raw = std::fs::read(path)
-        .map_err(path_error(path))?;
+    let raw = std::fs::read(path).map_err(path_error(path))?;
     // `MAGIC_NUM` is `0xEC30A437` little-endian, i.e. these four bytes in file order.
     if raw.len() >= 4 && raw[..4] == [0x37, 0xA4, 0x30, 0xEC] {
         // Formatted: the magic promises entropy tables and a content prefix, so a failure here is a
@@ -1862,8 +1861,7 @@ fn patch_window_log(source_size: u64) -> u32 {
 fn load_dictionary_for_decoder(path: &Path) -> Result<ruzstd::decoding::Dictionary, String> {
     use ruzstd::decoding::Dictionary;
 
-    let raw = std::fs::read(path)
-        .map_err(path_error(path))?;
+    let raw = std::fs::read(path).map_err(path_error(path))?;
     if raw.len() >= 4 && raw[..4] == [0x37, 0xA4, 0x30, 0xEC] {
         return Dictionary::decode_dict(&raw)
             .map_err(|error| format!("{}: {}", path.display(), error));
@@ -2942,7 +2940,6 @@ fn decompress_lzma(
     let decoded = ruzstd::encoding::lzma::decompress(&bytes, limit)?;
     write_decoded(options, input, &decoded, test_only, sink, pinned)
 }
-
 
 /// The destination writer: the file `-o` named, or standard output when the console rules allow it.
 ///

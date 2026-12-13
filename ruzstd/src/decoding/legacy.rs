@@ -1089,12 +1089,10 @@ fn read_v07_header(source: &mut impl Read, bytes_read: &mut u64) -> Result<V07He
         window_size = Some(base + (base >> 3) * u64::from(window_descriptor & 7));
     }
 
-    let dict_len = fields
-        .dictionary_id_bytes()
-        .map_err(corrupt_v07_header(
-            "v0.7 dictionary-id size flag is invalid",
-            *bytes_read,
-        ))? as usize;
+    let dict_len = fields.dictionary_id_bytes().map_err(corrupt_v07_header(
+        "v0.7 dictionary-id size flag is invalid",
+        *bytes_read,
+    ))? as usize;
     let mut dict_id = None;
     if dict_len != 0 {
         let mut bytes = [0u8; 8];

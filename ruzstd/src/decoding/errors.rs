@@ -219,9 +219,21 @@ impl fmt::Display for ReadFrameHeaderError {
     }
 }
 
-impl_source!(ReadFrameHeaderError, MagicNumberReadError, FrameDescriptorReadError, InvalidFrameDescriptor, WindowDescriptorReadError, DictionaryIdReadError, FrameContentSizeReadError);
+impl_source!(
+    ReadFrameHeaderError,
+    MagicNumberReadError,
+    FrameDescriptorReadError,
+    InvalidFrameDescriptor,
+    WindowDescriptorReadError,
+    DictionaryIdReadError,
+    FrameContentSizeReadError
+);
 
-impl_from!(ReadFrameHeaderError, InvalidFrameDescriptor, FrameDescriptorError);
+impl_from!(
+    ReadFrameHeaderError,
+    InvalidFrameDescriptor,
+    FrameDescriptorError
+);
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -330,7 +342,15 @@ pub enum DecompressBlockError {
     ExecuteSequencesError(ExecuteSequencesError),
 }
 
-impl_source!(DecompressBlockError, BlockContentReadError, DecompressLiteralsError, LiteralsSectionParseError, SequencesHeaderParseError, DecodeSequenceError, ExecuteSequencesError);
+impl_source!(
+    DecompressBlockError,
+    BlockContentReadError,
+    DecompressLiteralsError,
+    LiteralsSectionParseError,
+    SequencesHeaderParseError,
+    DecodeSequenceError,
+    ExecuteSequencesError
+);
 
 impl core::fmt::Display for DecompressBlockError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -360,15 +380,35 @@ impl core::fmt::Display for DecompressBlockError {
 
 impl_from!(DecompressBlockError, BlockContentReadError, Error);
 
-impl_from!(DecompressBlockError, DecompressLiteralsError, DecompressLiteralsError);
+impl_from!(
+    DecompressBlockError,
+    DecompressLiteralsError,
+    DecompressLiteralsError
+);
 
-impl_from!(DecompressBlockError, LiteralsSectionParseError, LiteralsSectionParseError);
+impl_from!(
+    DecompressBlockError,
+    LiteralsSectionParseError,
+    LiteralsSectionParseError
+);
 
-impl_from!(DecompressBlockError, SequencesHeaderParseError, SequencesHeaderParseError);
+impl_from!(
+    DecompressBlockError,
+    SequencesHeaderParseError,
+    SequencesHeaderParseError
+);
 
-impl_from!(DecompressBlockError, DecodeSequenceError, DecodeSequenceError);
+impl_from!(
+    DecompressBlockError,
+    DecodeSequenceError,
+    DecodeSequenceError
+);
 
-impl_from!(DecompressBlockError, ExecuteSequencesError, ExecuteSequencesError);
+impl_from!(
+    DecompressBlockError,
+    ExecuteSequencesError,
+    ExecuteSequencesError
+);
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -412,7 +452,11 @@ impl core::fmt::Display for DecodeBlockContentError {
     }
 }
 
-impl_from!(DecodeBlockContentError, DecompressBlockError, DecompressBlockError);
+impl_from!(
+    DecodeBlockContentError,
+    DecompressBlockError,
+    DecompressBlockError
+);
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -828,13 +872,25 @@ impl core::fmt::Display for FrameDecoderError {
     }
 }
 
-impl_from!(FrameDecoderError, DictionaryDecodeError, DictionaryDecodeError);
+impl_from!(
+    FrameDecoderError,
+    DictionaryDecodeError,
+    DictionaryDecodeError
+);
 
-impl_from!(FrameDecoderError, FailedToReadBlockHeader, BlockHeaderReadError);
+impl_from!(
+    FrameDecoderError,
+    FailedToReadBlockHeader,
+    BlockHeaderReadError
+);
 
 impl_from!(FrameDecoderError, FrameHeaderError, FrameHeaderError);
 
-impl_from!(FrameDecoderError, ReadFrameHeaderError, ReadFrameHeaderError);
+impl_from!(
+    FrameDecoderError,
+    ReadFrameHeaderError,
+    ReadFrameHeaderError
+);
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -852,7 +908,12 @@ pub enum DecompressLiteralsError {
     DecodedLiteralCountMismatch { decoded: usize, expected: usize },
 }
 
-impl_source!(DecompressLiteralsError, GetBitsError, HuffmanTableError, HuffmanDecoderError);
+impl_source!(
+    DecompressLiteralsError,
+    GetBitsError,
+    HuffmanTableError,
+    HuffmanDecoderError
+);
 impl core::fmt::Display for DecompressLiteralsError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -905,11 +966,19 @@ impl core::fmt::Display for DecompressLiteralsError {
     }
 }
 
-impl_from!(DecompressLiteralsError, HuffmanDecoderError, HuffmanDecoderError);
+impl_from!(
+    DecompressLiteralsError,
+    HuffmanDecoderError,
+    HuffmanDecoderError
+);
 
 impl_from!(DecompressLiteralsError, GetBitsError, GetBitsError);
 
-impl_from!(DecompressLiteralsError, HuffmanTableError, HuffmanTableError);
+impl_from!(
+    DecompressLiteralsError,
+    HuffmanTableError,
+    HuffmanTableError
+);
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -966,7 +1035,12 @@ pub enum DecodeSequenceError {
     MissingByteForRleMlTable,
 }
 
-impl_source!(DecodeSequenceError, GetBitsError, FSEDecoderError, FSETableError);
+impl_source!(
+    DecodeSequenceError,
+    GetBitsError,
+    FSEDecoderError,
+    FSETableError
+);
 
 impl core::fmt::Display for DecodeSequenceError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1204,7 +1278,12 @@ pub enum HuffmanTableError {
     },
 }
 
-impl_source!(HuffmanTableError, GetBitsError, FSEDecoderError, FSETableError);
+impl_source!(
+    HuffmanTableError,
+    GetBitsError,
+    FSEDecoderError,
+    FSETableError
+);
 
 impl core::fmt::Display for HuffmanTableError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> ::core::fmt::Result {

@@ -18,7 +18,6 @@ pub use fse_decoder::*;
 
 pub mod fse_encoder;
 
-
 /// Calculate the position of the next entry of the table given the current position and size.
 ///
 /// The encoder's and decoder's table builders both walk the interleaved slot order this way.

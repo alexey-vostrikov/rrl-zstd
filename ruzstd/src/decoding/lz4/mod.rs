@@ -25,9 +25,9 @@
 //!
 //! Both are covered by tests, and neither changes the result for a stream the compressor wrote.
 
+use crate::xxhash32::xxh32;
 use alloc::vec;
 use alloc::vec::Vec;
-use crate::xxhash32::xxh32;
 use core::fmt;
 
 #[cfg(feature = "std")]

@@ -1,5 +1,5 @@
-use crate::bit_io::BitWriter;
 use super::next_position;
+use crate::bit_io::BitWriter;
 use crate::common::highbit;
 use alloc::vec::Vec;
 

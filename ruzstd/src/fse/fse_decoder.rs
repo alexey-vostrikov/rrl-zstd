@@ -1,5 +1,5 @@
-use crate::bit_io::{BitReader, BitReaderReversed};
 use super::next_position;
+use crate::bit_io::{BitReader, BitReaderReversed};
 use crate::common::highest_bit_set;
 use crate::decoding::errors::{FSEDecoderError, FSETableError};
 use alloc::vec::Vec;

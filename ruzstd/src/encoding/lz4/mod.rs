@@ -26,8 +26,8 @@
 //! `LZ4HC_compress_generic`, an optimal parser - and are not written here yet; [`wrap`] refuses
 //! them rather than emitting a frame that is only close.
 
-use alloc::vec::Vec;
 use crate::xxhash32::xxh32;
+use alloc::vec::Vec;
 
 /// `LZ4_MATCH_MIN_LENGTH`: a sequence never encodes less than this.
 const MINMATCH: usize = 4;

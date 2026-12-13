@@ -230,6 +230,13 @@ pub mod counters {
                 $static.fetch_add(1, Ordering::Relaxed);
             }
         };
+        ($(#[$attr:meta])* $name:ident($arg:ident: usize) => $static:ident $(,)?) => {
+            $(#[$attr])*
+            #[inline(always)]
+            pub fn $name($arg: usize) {
+                $static.fetch_add($arg as u64, Ordering::Relaxed);
+            }
+        };
     }
 
     /// A reading of all four, in the order they are declared.
@@ -329,10 +336,9 @@ pub mod counters {
         back_locate_step => BACK_LOCATE_STEPS,
     }
 
-    /// Bytes one scan actually counted.
-    #[inline(always)]
-    pub fn back_scan_bytes(n: usize) {
-        BACK_SCAN_BYTES.fetch_add(n as u64, Ordering::Relaxed);
+    counter! {
+        /// Bytes one scan actually counted.
+        back_scan_bytes(n: usize) => BACK_SCAN_BYTES,
     }
 
     counter! {
@@ -347,9 +353,8 @@ pub mod counters {
         tree_search => TREE_SEARCHES,
     }
 
-    #[inline(always)]
-    pub fn tree_compared(n: usize) {
-        TREE_COMPARED.fetch_add(n as u64, Ordering::Relaxed);
+    counter! {
+        tree_compared(n: usize) => TREE_COMPARED,
     }
 
     counter! {
@@ -364,10 +369,9 @@ pub mod counters {
         tree_reinsert => TREE_REINSERTS,
     }
 
-    /// Positions that a trim threw out of the tree and the next blocks will add back.
-    #[inline(always)]
-    pub fn tree_reinsert_many(n: usize) {
-        TREE_REINSERTS.fetch_add(n as u64, Ordering::Relaxed);
+    counter! {
+        /// Positions that a trim threw out of the tree and the next blocks will add back.
+        tree_reinsert_many(n: usize) => TREE_REINSERTS,
     }
 
     counter! {
@@ -382,10 +386,9 @@ pub mod counters {
         TREE_CATCHUP.fetch_add(n as u64, Ordering::Relaxed);
     }
 
-    /// How far the tree ran ahead of the cursor at one search.
-    #[inline(always)]
-    pub fn tree_ahead(n: usize) {
-        TREE_AHEAD.fetch_add(n as u64, Ordering::Relaxed);
+    counter! {
+        /// How far the tree ran ahead of the cursor at one search.
+        tree_ahead(n: usize) => TREE_AHEAD,
     }
 
     /// A repeat candidate won, and this is how many bytes the hashed candidate had on it.
@@ -420,10 +423,9 @@ pub mod counters {
         suffix_insert => SUFFIX_INSERTS,
     }
 
-    /// `n` positions passed over without being examined.
-    #[inline(always)]
-    pub fn skipped(n: usize) {
-        SKIPPED.fetch_add(n as u64, Ordering::Relaxed);
+    counter! {
+        /// `n` positions passed over without being examined.
+        skipped(n: usize) => SKIPPED,
     }
 }
 

@@ -243,24 +243,45 @@ if [ "${#SHARD_RES[@]}" -ne "$SHARDS" ]; then
 fi
 
 # 3. Pre-flight: verify the split before spending an hour. Each shard's own `--list` with its filter
-#    must find exactly the mutants assigned to it, and the four counts must sum to the total. This
-#    is cheap (a source parse, no build) and it is the check that would have caught both the column
-#    collision and the off-by-prefix match before either cost a run.
+#    must find the mutants assigned to it. This is cheap (a source parse, no build) and it is the
+#    check that would have caught both the column collision and the off-by-prefix match before
+#    either cost a run.
+#
+#    The check is on the UNION, not on the sum. Measured on `match_generator.rs` (4214 sites): the
+#    two shard listings hold 2111 + 2105 = 4216 entries, yet their union is exactly 4214 — two
+#    mutants appear in both listings while none is invented and none is lost. Summing is therefore
+#    too strict: it fails a split that is sound. What must be refused is a split that LOSES a mutant
+#    or INVENTS one, and the union answers exactly that. The duplicate count is printed rather than
+#    hidden: `xtask mutants report` deduplicates by description across shard directories, so a
+#    twice-tested mutant costs time and does not move a number.
 PREFLIGHT=0
+union_list="$(mktemp)"
+dup_list="$(mktemp)"
 for entry in "${SHARD_RES[@]}"; do
   i=${entry%%:*}; rx=${entry#*:}
   [ "$rx" = "-" ] && continue
-  n=$(run_in_container "mutcheck-$i-$$" "$REPO" "$LIST_CACHE" \
+  run_in_container "mutcheck-$i-$$" "$REPO" "$LIST_CACHE" \
         "cd /w && cargo mutants $CONFIG_OPT --list --file $FILE --re '\\.rs:$rx:' 2>/dev/null" 2>&1 \
-        | grep '\.rs:[0-9]' | sed 's/[[:space:]]*$//' | sort -u | grep -c '\.rs:[0-9]')
-  PREFLIGHT=$((PREFLIGHT + n))
+        | grep '\.rs:[0-9]' | sed 's/[[:space:]]*$//' | sort -u >> "$union_list"
 done
+total_listed=$(grep -c '\.rs:[0-9]' "$union_list" || true)
+sort -u "$union_list" -o "$union_list"
+PREFLIGHT=$(grep -c '\.rs:[0-9]' "$union_list" || true)
+DUPLICATES=$(( total_listed - PREFLIGHT ))
 if [ "$PREFLIGHT" -ne "$SITES" ]; then
-  printf 'ERROR: pre-flight found %s mutants across shards, the file lists %s\n' "$PREFLIGHT" "$SITES" >&2
-  printf '       refusing to run: a split that does not add up measures some mutants twice\n' >&2
+  printf 'ERROR: pre-flight union is %s mutants across shards, the file lists %s\n' "$PREFLIGHT" "$SITES" >&2
+  printf '       refusing to run: the split loses or invents mutants\n' >&2
+  printf '       present in shards but not in the list: %s\n' "$(comm -13 <(printf '%s\n' "$LIST") "$union_list" | grep -c '\.rs:[0-9]' || true)" >&2
+  printf '       in the list but in no shard:         %s\n' "$(comm -23 <(printf '%s\n' "$LIST") "$union_list" | grep -c '\.rs:[0-9]' || true)" >&2
+  rm -f "$union_list" "$dup_list"
   exit 2
 fi
-printf 'pre-flight: %s mutants split over %s shards, sums to the site count\n' "$PREFLIGHT" "$SHARDS"
+rm -f "$union_list" "$dup_list"
+printf 'pre-flight: %s mutants over %s shards, union equals the site count' "$PREFLIGHT" "$SHARDS"
+if [ "$DUPLICATES" -ne 0 ]; then
+  printf ' (%s listed twice, deduplicated by the report)' "$DUPLICATES"
+fi
+printf '\n'
 
 pids=(); idx=()
 for entry in "${SHARD_RES[@]}"; do

@@ -175,14 +175,20 @@ C-циклу относится расхождение, — а именно по
 * `scripts/corpus-parity.sh` — 90/90 после каждого коммита и на итоге;
 * `cargo check -p ruzstd --features instrumentation` — после каждого изменения счётчиков;
 * `cargo check -p ruzstd --no-default-features`, `--features cli,zlib`, `--features cli,lz4`;
+* `cargo check -p ruzstd --all-targets --features cli,dict_builder,zlib,lz4,lzma,fuzz_exports`
+  (тесты компилируются; единственное предупреждение — уже существовавшее в `tests/cli.rs`);
 * `cargo fmt --all -- --check`;
-* сборка release-CLI с `cli,lzma,lz4,zlib`.
+* сборка release-CLI с `cli,lzma,lz4,zlib`;
+* `scripts/lz4-parity.sh` — 90 passed, 0 failed;
+* `scripts/gzip-parity.sh` — 40 из 40 identical, 40 из 40 decoded;
+* `scripts/lzma-parity.sh` — 273 passed, 0 failed;
+* `scripts/legacy-fixtures-parity.sh` — 8 из 8.
 
 Отложено из-за мутационной очереди (4 шарда, ~10 из 18 ядер; запуск запрещён условиями
 задачи): `scripts/tests.sh`, `cargo mutants`, `scripts/mutqueue.sh`, `scripts/mutshard.sh`,
-`cargo llvm-cov` / полный `scripts/metrics.sh`, `cargo clippy`. Также отложены профильные
-гейты затронутых путей: `scripts/lz4-parity.sh`, `scripts/gzip-parity.sh`,
-`scripts/lzma-parity.sh`, `scripts/legacy-fixtures-parity.sh`. Ни один из них не запускался;
-итоговый процент и кадры от них не зависят.
+`cargo llvm-cov` / полный `scripts/metrics.sh`, `cargo clippy`. Также не запускались не
+затронутые работой гейты: `scripts/dict-parity.sh`, `scripts/param-grid.sh`,
+`scripts/window-slide-parity.sh`, `scripts/patch-from-matrix.sh`, `scripts/large-dictionary.sh`.
+Итоговый процент и кадры от них не зависят.
 
 Refs=ZSTD-2.6.

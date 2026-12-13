@@ -1,4 +1,5 @@
 use crate::bit_io::BitWriter;
+use super::next_position;
 use alloc::vec::Vec;
 
 pub(crate) struct FSEEncoder<'output, V: AsMut<Vec<u8>>> {
@@ -897,14 +898,6 @@ fn build_table_with_storage(
             delta: delta.to_vec(),
         },
     }
-}
-
-/// Calculate the position of the next entry of the table given the current
-/// position and size of the table.
-fn next_position(mut p: usize, table_size: usize) -> usize {
-    p += (table_size >> 1) + (table_size >> 3) + 3;
-    p &= table_size - 1;
-    p
 }
 
 #[cfg(test)]

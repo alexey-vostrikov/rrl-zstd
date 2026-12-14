@@ -22,11 +22,15 @@
 #   deflate   tests/deflate_upstream.rs            5 tests, listed
 #   inflate   tests/gzip_upstream.rs, gzip_decoder.rs, gzip_zlib.rs   22 tests, listed
 #   lz4       tests/lz4_upstream.rs (9), lz4_decoder.rs (16)          listed below
-#   lzma      NO test target of its own - reachable only through tests/cli.rs, which needs `cli`
-#             and therefore the other config. Its mutants are measured by `.cargo/mutants-cli.toml`
-#             only, and a lzma mutant can come back MISSED for that reason alone. Named here so the
-#             gap is visible instead of being read as weak tests.
-# Leaving the lz4 targets out was a real mistake, found by listing the test files against this line:
+#   lzma      tests/lzma_upstream.rs               4 tests, listed
+#             Golden frames written by the reference binary, byte for byte in both containers.
+#             Before this target existed, `encoding/lzma.rs` was reachable only through
+#             tests/cli.rs, which needs `cli` and therefore the other config: a lzma mutant there
+#             could come back MISSED for the absence of a target rather than for weak tests.
+#             Measured: `MAX_LEVEL` 9 -> 8 is missed by the four lib unit tests and by the CLI
+#             round-trip test (`cargo test --test=cli ... lzma`: 1 passed), and caught by this
+#             target and by `scripts/lzma-parity.sh` (22 of 207 cases differ).
+# Leaving a target out was a real mistake, found by listing the test files against this line:
 # `encoding/lz4` and `decoding/lz4` were routed here, so they measured through the gzip targets and
 # their own 25 tests never ran.
 features = ["dict_builder", "fuzz_exports", "zlib", "lz4", "lzma"]
@@ -36,4 +40,4 @@ features = ["dict_builder", "fuzz_exports", "zlib", "lz4", "lzma"]
 # the features also named in the test arguments the five tests run (`running 5 tests`, 0.06 s) and
 # the mutants are decided by them. Cheap insurance against an argument-order surprise in a future
 # cargo-mutants.
-additional_cargo_test_args = ["--test=deflate_upstream", "--test=gzip_upstream", "--test=gzip_decoder", "--test=gzip_zlib", "--test=lz4_upstream", "--test=lz4_decoder", "--features", "dict_builder,fuzz_exports,zlib,lz4,lzma"]
+additional_cargo_test_args = ["--test=deflate_upstream", "--test=gzip_upstream", "--test=gzip_decoder", "--test=gzip_zlib", "--test=lz4_upstream", "--test=lz4_decoder", "--test=lzma_upstream", "--features", "dict_builder,fuzz_exports,zlib,lz4,lzma"]

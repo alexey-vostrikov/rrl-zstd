@@ -1400,6 +1400,26 @@ mod table_description {
         }
     }
 
+    /// `FSE_getMaxNbBits` is the padded cost of one symbol, in whole bits, and the optimal parser
+    /// prices every candidate sequence with it.
+    ///
+    /// Round-trip and size tests cannot see it: a flat cost makes the parser pick different
+    /// sequences, never an unreadable frame. All four mutations of the arithmetic (`-> 0`,
+    /// `-> 1`, `-` -> `+`, `>>` -> `<<`) survived the whole suite before this test.
+    ///
+    /// The distribution covers a symbol that owns half the table, the powers of two below it,
+    /// and a symbol with no slots at all - the last one is the `tableLog + 1` fake cost the
+    /// comment on `max_nb_bits` promises.
+    #[test]
+    fn the_padded_cost_of_a_symbol_is_the_documented_one() {
+        let probs = [16, 8, 0, 4, 2, 2];
+        let table = build_table_from_probabilities(&probs, 5);
+        let costs: alloc::vec::Vec<u32> = (0..probs.len() as u8)
+            .map(|symbol| table.max_nb_bits(symbol))
+            .collect();
+        assert_eq!(alloc::vec![2, 3, 6, 4, 5, 5], costs);
+    }
+
     /// `acc_log` is the log of the table size, and `write_table` stores it as `acc_log - 5`
     /// because the format reserves four bits for `tableLog - FSE_MIN_TABLELOG`.
     #[test]

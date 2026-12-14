@@ -877,6 +877,32 @@ cargo mutants --config .cargo/mutants-codecs.toml --file ruzstd/src/encoding/lzm
 а не его валидность, и round-trip-тесты их не видят. Нужны golden-размеры на входе, где ветка
 исполняется. `seqdump` (тест-онли аксессуар) — 18 из 227, отдельный класс.
 
+### Результат: `encoding/parameters.rs` 0.625 (снимок `84695de`)
+
+Второй файл той же очереди, 355 сайтов, 4 шарда, потолок 300 с:
+
+| caught | missed | timeout | unviable | score |
+|---:|---:|---:|---:|---:|
+| 213 | 128 | 0 | 14 | **0.625** |
+
+Выжившие — таблицы и формулы параметров сжатия: они определяют уровень и стратегию, то есть
+снова меняют размер кадра, а не валидность.
+
+| функция | выжило |
+|---|---:|
+| `default_parameters` | 44 |
+| `CompressionParameters::with_window_log_and_dict` | 15 |
+| `CompressionParameters::for_numeric_level` | 15 |
+| `CompressionParameters::adjusted_to_source` | 12 |
+| `DefaultParameters::strategy_name` | 8 |
+| `Strategy::from_reference_id` | 6 |
+| `CompressionParameters::window_blocks_for` (+ fn-level) | 6 |
+| `CompressionParameters::implemented` (fn-level) | 4 |
+| `CompressionParameters::for_size_attached_dictionary` | 4 |
+| `CompressionParameters::with_overrides` | 4 |
+| `Strategy::reference_id` (fn-level), `min_match_floor` (fn-level), `display_line_with`, `for_named_level` | по 2 |
+| `Strategy::opt_level`, `CompressionParameters::from_level` | по 1 |
+
 ### Дефекты замера, найденные на снимке `7443efd` (история)
 
 Оба давали правдоподобные числа, у которых причина была не та, что в отчёте. Поэтому оба стоят

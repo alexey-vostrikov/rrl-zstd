@@ -918,20 +918,22 @@ mod fast_layout {
         let table = build_table_from_probabilities(&probs, 5);
         for (symbol, states) in table.states.iter().enumerate().take(probs.len()) {
             if probs[symbol] == 0 {
-                assert!(states.states.is_empty(), "unused symbol {symbol}");
+                assert!(states.states.is_empty(), "unused symbol {}", symbol);
                 continue;
             }
             let mut next = 0usize;
             for state in &states.states {
                 assert_eq!(
                     next, state.baseline,
-                    "symbol {symbol}: a gap or an overlap at slot {next}"
+                    "symbol {}: a gap or an overlap at slot {}",
+                    symbol, next
                 );
                 next = state.last_index + 1;
             }
             assert_eq!(
                 table.table_size, next,
-                "symbol {symbol}: the ranges must cover the table"
+                "symbol {}: the ranges must cover the table",
+                symbol
             );
         }
     }

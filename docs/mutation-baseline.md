@@ -985,6 +985,35 @@ cargo mutants --config .cargo/mutants-codecs.toml --file ruzstd/src/encoding/lzm
 46 оставшихся — классифицированы в `docs/mutation-equivalents.md` (эквивалентные и недостижимые).
 Расхождение с ожиданием агента (82 из 128 убито → 46 remain) — сошлось точно.
 
+### Результат: `encoding/frame_compressor.rs` 0.481 (снимок `84695de`)
+
+Третий файл очереди, 354 сайта, 4 шарда, потолок 300 с:
+
+| caught | missed | timeout | unviable | score |
+|---:|---:|---:|---:|---:|
+| 151 | 135 | 28 | 40 | **0.481** |
+
+Ниже него по измеренным файлам только `lzma` (0.421); вдвое хуже `legacy.rs` (0.962) и
+`parameters.rs` до правок (0.625). Выжившие — многопоточная раскладка и параметры словаря.
+
+| функция | missed |
+|---|---:|
+| `FrameCompressor::mt_plan` | 20 |
+| `FrameCompressor::recompute_parameters_for_dictionary` | 14 |
+| `FrameCompressor::begin_job` | 13 |
+| `FormattedDictionary::parse` | 12 |
+| `FrameCompressor::read_block_from` | 11 |
+| `FrameCompressor::try_compress_mt_job` | 10 |
+| `FrameCompressor::set_long_distance_matching` | 9 |
+| `FrameCompressor::try_compress_mt` | 6 |
+| `FrameCompressor::encode_block` | 4 |
+| `FrameCompressor::stream_pending` | 4 |
+| `FrameCompressor::stream_drain_into` | 3 |
+| `FrameCompressor::set_matcher_window` | 2 |
+| `FseTables::defaults`, `set_ldm_parameters`, `set_target_c_block_size`, `set_size_hint`, `set_compression_parameter_overrides`, `stream_buffered`, `match` | по 1–2 |
+
+28 таймаутов + 40 unviable не входят в знаменатель; `score = caught/(caught+missed+timeout)`.
+
 ### Дефекты замера, найденные на снимке `7443efd` (история)
 
 Оба давали правдоподобные числа, у которых причина была не та, что в отчёте. Поэтому оба стоят

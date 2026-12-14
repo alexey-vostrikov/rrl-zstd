@@ -129,6 +129,7 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 |---|---|---|---|
 | `encoding/blocks/compressed.rs` | `seqdump::push` / `seqdump::take` (18 сайтов) | подмена/очистка журнала | модуль под `#[cfg(feature = "instrumentation")]`, а `.cargo/mutants.toml` эту фичу не включает: в замере код не компилируется, 18 вердиктов — фантом. Тест `seqdump_push_and_take_are_a_drainable_log` проверяет журнал при включённой фиче |
 | `encoding/blocks/compressed.rs` | `collect_sequences` `:174` | `of <= 3` -> `>` в `seqdump::push` | та же причина: строка внутри `#[cfg(feature = "instrumentation")]`; тест с фичей проверяет rep-колонку |
+| `encoding/blocks/compressed.rs` | `estimate_block_size` `:2020` | `&&` -> `\|\|` в проверке `CMP` | та же причина: строка внутри `#[cfg(feature = "instrumentation")]`, в замере не компилируется — фантом. С фичей мутант меняет только условие печати отладочной строки `CMPO`; `--lib`-тесты не смотрят stderr |
 | `encoding/blocks/compressed.rs` | `extend_match_literals` `:58` | `<` -> `==`, `>`, `<=` в `dst.len() < dst.capacity()` | при `src.len() == 1` обе ветки делают `dst.push(src[0])`; условие выбирает только инструкции, не результат. `&&` -> `||` и `==` -> `!=` **не** эквивалентны и убиты тестом с запасом ёмкости |
 | `encoding/blocks/compressed.rs` | `encode_fse_table_modes` `:1153` | `\|` -> `^` (две позиции) | поля `ll << 6`, `of << 4`, `ml << 2` занимают непересекающиеся биты, поэтому OR и XOR дают одно значение |
 | `encoding/blocks/compressed.rs` | `choose_table` `:1016` | `count > 0` -> `>= 0` | `max` становится 255; циклы `entropy_cost`/`cross_entropy_cost` пропускают нулевые счётчики, а у них вклад 0. Вариант `>` -> `==` не эквивалентен и убит тестом с символом 255 |
@@ -136,6 +137,22 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 | `encoding/blocks/compressed.rs` | `derive_block_splits` `:2220` | `codes.len() <= 4` -> `>` | при `len <= 4` помощник всё равно возвращается на `end - start < 300`; при `len > 4` исходное условие ложно для обеих сторон, результат один |
 | `encoding/blocks/compressed.rs` | `derive_target_splits` `:2052` | `codes.len() < 2` -> `>` | для 0/1 последовательности цикл `.skip(1)` не делает ни одной итерации и возвращает пустой список, как ранний выход; для `>= 2` обе ветки идут дальше. `<=` и `==` убиты тестом с двумя кодами |
 | `encoding/blocks/compressed.rs` | `encode_sequences` `:1181` | `codes.len() > 1` -> `>= 1` | при `codes.len() == 1` срез `&codes[..0]` пуст, поэтому цикл не исполняется ни в одной ветке; при `> 1` обе ветки истинны |
+
+## Фантомы `feature = "instrumentation"` (снимок `8e7eb09`)
+
+52 сайта в семи файлах под `#[cfg(feature = "instrumentation")]`; в `.cargo/mutants.toml` и
+`.cargo/mutants-cli.toml` фича не входит, поэтому в текущем замере все 52 — фантомные
+`MISSED` (не компилируются), а не долг тестов. Разбор и цена включения —
+`docs/mutation-baseline.md`, раздел «Фантомы `feature = "instrumentation"`».
+
+| файл | сайтов под `instrumentation` | что это |
+|---|---:|---|
+| `encoding/blocks/compressed.rs` | 20 | `seqdump::push`/`take` 18, `collect_sequences` `:174` 1, `estimate_block_size` `:2020` 1 |
+| `encoding/match_generator.rs` | 16 | `counters::{trace_pos, trace, snapshot, reset}` 7, `debug_dump_tree` 9 |
+| `encoding/ldm.rs` | 14 | `print_block_sequences` |
+| `encoding/frame_compressor.rs` | 2 | `block_index += 1` `:2266` |
+| `decoding/mod.rs`, `decoding/sequence_execution.rs`, `encoding/mod.rs` | 0 | объявления, вызовы, реэкспорты без мутируемых операций |
+| **итого** | **52** | |
 
 ## Параметры кодировщика (`cargo-mutants`, снимок `84695de`)
 

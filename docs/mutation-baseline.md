@@ -884,12 +884,70 @@ cargo mutants --config .cargo/mutants-codecs.toml --file ruzstd/src/encoding/lzm
 | до (`84695de`) | 401 | 227 | 0 | 14 | 0.639 |
 | после (`a7baf1a`) | **577** | **51** | 0 | 14 | **0.919** |
 
-Остаток 51: 18 — фантомы `seqdump` под `feature = "instrumentation"`, которая в фичи замера не
-входит (задача `ZSTD-2.2.2`); остальные 33 — `compress_block_split` 11, `compress_literals` 4,
-`extend_match_literals` 3, `estimate_literals` 2, `encode_seqnum` 2, `encode_fse_table_modes` 2,
-и по одному в `fse_bit_cost`, `estimate_stream`, `estimate_block_size`, `encode_sequences`,
-`derive_target_splits`, `derive_splits_helper`. Классификация эквивалентных —
-`docs/mutation-equivalents.md`.
+Остаток 51: 20 — фантомы под `feature = "instrumentation"`, которая в фичи замера не входит
+(18 `seqdump`, `collect_sequences` `:174` и `estimate_block_size` `:2020`; задача `ZSTD-2.2.2`,
+полный счёт по семи файлам — ниже); остальные 31 — `compress_block_split` 11,
+`compress_literals` 4, `extend_match_literals` 3, `estimate_literals` 2, `encode_seqnum` 2,
+`encode_fse_table_modes` 2,
+и по одному в `fse_bit_cost`, `estimate_stream`, `encode_sequences`, `derive_target_splits`,
+`derive_splits_helper`. Классификация эквивалентных — `docs/mutation-equivalents.md`.
+
+### Фантомы `feature = "instrumentation"`: 52 сайта в 7 файлах (снимок `8e7eb09`)
+
+`cargo-mutants` обходит дерево модулей, не вычисляя `cfg`: сайты внутри
+`#[cfg(feature = "instrumentation")]` попадают в `--list`, даже когда фичи нет в
+`.cargo/mutants.toml`. В замере этот код не компилируется, поэтому мутант в нём обязан
+получить `MISSED`. Сборка при этом не нулевая (файл пересобирается целиком, 1-2 с) и полный
+прогон тестов идёт, так что признак «0 s build» из `ZSTD-2.16` здесь не срабатывает. Это
+фантом замера, а не слабые тесты и не долг.
+
+Снимок `8e7eb09`, `cargo mutants --list` по семи файлам, номера строк сверены со спанами
+`#[cfg(feature = "instrumentation")]`:
+
+| файл | всего сайтов | под `feature = "instrumentation"` | где |
+|---|---:|---:|---|
+| `decoding/mod.rs` | 0 | 0 | только объявление `decseqdump` |
+| `decoding/sequence_execution.rs` | 53 | 0 | `position`/`record`/`record_tail` — вызовы и приведения, мутируемых операций нет |
+| `encoding/match_generator.rs` | 4195 | **16** | `counters`: `trace_pos` 3, `trace` 2, `snapshot` 1, `reset` 1; `debug_dump_tree` 9 |
+| `encoding/mod.rs` | 37 | 0 | реэкспорты и пустой метод трейта |
+| `encoding/blocks/compressed.rs` | 642 | **20** | `seqdump::take` 17 + `seqdump::push` 1; `collect_sequences` `:174` 1; `estimate_block_size` `:2020` 1 |
+| `encoding/ldm.rs` | 306 | **14** | все в `print_block_sequences`: `:863` 1, `:871` 3, `:872` 2, `:873` 2, `:885` 4, `:887` 2 |
+| `encoding/frame_compressor.rs` | 354 | **2** | `block_index += 1` `:2266` (`+=` -> `-=`, `*=`) |
+| **итого** | **5587** | **52** | |
+
+В `match_generator.rs` под фичей всего 16 сайтов, а не 4214 из постановки (на снимке `8e7eb09`
+`--list` даёт 4195 сайтов в файле): вызовы `counters::...` в горячих
+циклах компилируются всегда и при выключенной фиче бьют в no-op заглушки, под `cfg` лежат
+только определения (`counters` и `debug_dump_tree`).
+
+**Решение: `instrumentation` в поверхность замера не включать; 52 сайта — фантомы, не долг.**
+
+Почему не включить, с замером на снимке `8e7eb09`:
+
+- При включённой фиче компилируются все 52 сайта, но `--lib`-тесты решают лишь 19 из них:
+  18 `seqdump` и `collect_sequences` `:174` (их проверяет
+  `seqdump_push_and_take_are_a_drainable_log`). Остальные 33 остаются `MISSED` уже как
+  настоящий долг: 16 в `match_generator.rs` (счётчики и `debug_dump_tree` тесты не вызывают),
+  14 в `ldm.rs` (`print_block_sequences` зовёт только `examples/ldmseq.rs`), 2 в
+  `frame_compressor.rs` и 1 в `compressed.rs` (`estimate_block_size` `:2020`). Плюс 1 сайт в
+  `#[cfg(not(feature = "instrumentation"))]` (`match_generator.rs:470`, `counters::snapshot ->
+  Default`) из компилируемого становится фантомом: фантомы не исчезают, а меняют 52 на 1 и
+  добавляют 33 реальных пропуска.
+- Цена включения, тот же `target` и фичи `.cargo/mutants.toml` + `instrumentation`:
+  тестовый бинарь `ruzstd` 17 305 272 -> 17 635 000 байт (**+329 728 байт, +1.9 %**),
+  пересборка тест-крейта `ruzstd` 15.3 -> 16.0 с (**+0.7 с**), библиотечный прогон
+  501 -> 502 теста (+1 тест `seqdump`), время 61.0 -> 59.1 с (в пределах шума). При этом
+  `instrumentation` меняет измеряемый код: счётчики-атомики в горячих циклах, `getenv` в
+  `ins_trace`/`seq_trace`, мьютекс `decseqdump` в декодере — поэтому `scripts/metrics.sh`
+  исключает её по той же причине.
+
+Замер маленького файла `ldm.rs` (306 сайтов) до/после: при текущей конфигурации 292 сайта
+компилируются, 14 — фантомы. С включённой фичей все 14 компилируются, но остаются `MISSED`:
+ручная мутация `print_block_sequences -> ()` (`:863`, замена тела на `()`) в копии `8e7eb09`
+не роняет `cargo test --lib encoding::ldm::tests` ни без фичи (4 passed, 14.7 с, мутант не
+компилируется), ни с фичей (4 passed, 15.4 с, мутант компилируется, но функция тестами не
+вызывается). То есть включение фичи для `ldm.rs` ничего не ловит, только объявляет 14
+пропусков долгом. Список мест — `docs/mutation-equivalents.md`.
 
 ### Результат: `encoding/parameters.rs` 0.625 (снимок `84695de`)
 
@@ -1434,7 +1492,7 @@ remove --force` снёс рабочие деревья первого прого
 | `fse_bit_cost` | 8 | все три transform-ветки, `None` на 0, `bad_cost`, точные стоимости | 0 |
 | `encode_seqnum` | 7 | все три ширины и границы 127/128/0x7FFF/0x8000/0x17EFF | 0 |
 | `resolve_repcode` | 7 | все 6 комбинаций `off_base` × `ll0` | 0 |
-| `estimate_block_size` | 6 | точные суммы для 1/128/300/32512 последовательностей | 0 |
+| `estimate_block_size` | 6 | точные суммы для 1/128/300/32512 последовательностей | 1 (фантом `instrumentation` `:2020`) |
 | `min_gain` | 5 | точные значения всех стратегий и границы `reference_index >= 8` | 0 |
 | строки 795 (`OF_DEFAULT` 5 × `delete -`) | 5 | точное сравнение `LL/ML/OF_DEFAULT` с RFC 8878 | 0 |
 | `cost_comparison` | 4 | все варианты стратегий | 0 |
@@ -1453,15 +1511,15 @@ XXH64 кадров сняты с `zstd 1.6.0` (`build-bullseye`), совпаде
 | `readme+rnd` | 19212 | 19212 | 19167 |
 | `mixed4` | 7371 | 7371 | 7392 |
 
-Ожидаемый итог после закрытия проверенных неэквивалентных мест: остаются 29
-эквивалентных/фантомных сайтов из `docs/mutation-equivalents.md` (19 `instrumentation`:
-18 `seqdump` + 1 `collect_sequences`; 3 `extend_match_literals`; 2
+Ожидаемый итог после закрытия проверенных неэквивалентных мест: остаются 30
+эквивалентных/фантомных сайтов из `docs/mutation-equivalents.md` (20 `instrumentation`:
+18 `seqdump` + 1 `collect_sequences` + 1 `estimate_block_size` `:2020`; 3 `extend_match_literals`; 2
 `encode_fse_table_modes`; 1 `choose_table`; 1 `estimate_stream`; 1 `derive_block_splits`;
 1 `derive_target_splits`; 1 `encode_sequences`) и непроверенные границы: `<` -> `<=` на
 точном равенстве в `derive_splits_helper`, плюс ветки без наблюдённого входа
 (`new_total >= lit_size` в `estimate_literals`, `table_written == false` в
-`compress_literals`). При 29 оставшихся missed из 628 сайтов вне `unviable` это было бы
-599 caught / 0.954, но без полного перезамера число не заявляется как измеренное.
+`compress_literals`). При 30 оставшихся missed из 628 сайтов вне `unviable` это было бы
+598 caught / 0.952, но без полного перезамера число не заявляется как измеренное.
 
 ### Долг `encoding/parameters.rs`: закрыто тестами (снимок `84695de`)
 

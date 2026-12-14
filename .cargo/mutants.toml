@@ -21,6 +21,23 @@
 #
 # The cost is real and measured: the lib suite grows from 399 to 432 tests, and the wall time on
 # one mutant stays inside the noise band (101-138 s observed for both configurations).
+#
+# WHY `instrumentation` IS NOT HERE. `cargo-mutants` walks the source without evaluating `cfg`, so
+# it lists 52 sites inside `#[cfg(feature = "instrumentation")]` across seven files (18 `seqdump` +
+# 1 `collect_sequences` + 1 `estimate_block_size` in `blocks/compressed.rs`; 16 in
+# `match_generator.rs`; 14 in `ldm.rs`; 2 in `frame_compressor.rs`; 0 in `decoding/mod.rs`,
+# `decoding/sequence_execution.rs` and `encoding/mod.rs`). Without the feature they are not
+# compiled, so every one of those 52 verdicts is a phantom MISSED, not weak tests; the file still
+# rebuilds in 1-2 s, so a zero-build check does not catch it. Enabling it would compile the 52
+# sites but the `--lib` tests cover only 19 of them (`seqdump` 18 + `collect_sequences`); 33 stay
+# MISSED (the counters tracer, `print_block_sequences`, `debug_dump_tree`, the block counter and
+# the `CMP` debug print), and the 1 site under `cfg(not(feature = "instrumentation"))`
+# (`match_generator.rs:470`) would become a phantom instead. Measured price of turning it on:
+# ruzstd test binary 17 305 272 -> 17 635 000 bytes (+329 728, +1.9 %), test-crate rebuild
+# 15.3 -> 16.0 s (+0.7 s), lib suite 501 -> 502 tests (+1 `seqdump` test), 61.0 -> 59.1 s
+# (unchanged within noise). `instrumentation` also changes the code being measured (`scripts/metrics.sh`
+# excludes it for the same reason), so it stays outside both mutation surfaces; the 52 sites are
+# documented in `docs/mutation-baseline.md` and `docs/mutation-equivalents.md`, not counted as debt.
 features = ["dict_builder", "fuzz_exports", "zlib", "lz4", "lzma"]
 additional_cargo_test_args = ["--lib"]
 copy_target = true

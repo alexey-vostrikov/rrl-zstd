@@ -37,6 +37,10 @@
 # Everything not mentioned here is deliberately the same as the library config: `copy_target`
 # (private build dir per shard), debug info off at the harness level, and the build timeout
 # multiplier.
+#
+# `instrumentation` is omitted for the same reason as in `.cargo/mutants.toml`: its 52 sites in
+# seven library files are not part of the shipped surface, and the tests that do cover 19 of them
+# are `--lib` tests this surface does not run. See the measurement in `.cargo/mutants.toml`.
 features = ["cli", "dict_builder", "zlib", "lz4", "lzma", "fuzz_exports"]
 additional_cargo_test_args = ["--test=cli", "--bin=zstd"]
 copy_target = true

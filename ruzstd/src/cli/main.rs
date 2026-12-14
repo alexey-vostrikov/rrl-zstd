@@ -1642,6 +1642,23 @@ const SAMPLES_MAX: u64 = i32::MAX as u64;
 /// `dibio.c:379`: fewer samples than this is refused, not warned about.
 const MIN_SAMPLES: u64 = 5;
 
+/// The number of samples one file contributes: one per file, or `(fileSize - 1) / chunkSize + 1`
+/// chunks of `--split` bytes. Kept on its own so the arithmetic, including the last partial chunk,
+/// is testable without touching the filesystem.
+fn sample_chunks(size: u64, chunk: Option<u64>) -> u64 {
+    match chunk {
+        // `(fileSize - 1) / chunkSize + 1`: the last partial chunk counts, without overflowing
+        // the numerator the way `ceil(fileSize / chunkSize)` would.
+        Some(width) => (size - 1) / width + 1,
+        None => 1,
+    }
+}
+
+/// Whether adding `count` samples to `samples` would pass `SAMPLES_MAX`.
+fn sample_overflow(samples: u64, count: u64) -> bool {
+    count > SAMPLES_MAX - samples
+}
+
 /// `--train`: build a dictionary from the sample set and write it where `-o` said.
 ///
 /// The reference's three trainers - fastCover, COVER and legacy - all sit behind the same sample
@@ -1688,13 +1705,8 @@ fn train(options: &Options, names: &[PathBuf]) -> ExitCode {
             }
             continue;
         }
-        let count = match chunk {
-            // `(fileSize - 1) / chunkSize + 1`: the last partial chunk counts, without overflowing
-            // the numerator the way `ceil(fileSize / chunkSize)` would.
-            Some(width) => (size - 1) / width + 1,
-            None => 1,
-        };
-        if count > SAMPLES_MAX - samples {
+        let count = sample_chunks(size, chunk);
+        if sample_overflow(samples, count) {
             eprintln!("Error 14 : too many samples for dictionary training");
             return ExitCode::from(14);
         }
@@ -1839,6 +1851,34 @@ fn load_dictionary(path: &Path) -> Result<LoadedDictionary, String> {
 /// different prefix and therefore a different frame.
 fn load_patch(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(path_error(path))
+}
+
+/// `ZSTD_cycleLog(cParams.chainLog, cParams.strategy)`: the binary-tree strategies spend one bit
+/// of the chain log on the tree selector, every other strategy uses it whole.
+fn patch_cycle_log(strategy: Strategy, chain_log: u32) -> u32 {
+    match strategy {
+        Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => {
+            chain_log.saturating_sub(1)
+        }
+        _ => chain_log,
+    }
+}
+
+/// Whether `--patch-from` has to turn the long-distance matcher on: the source's window log is
+/// longer than the level's own search can reach.
+fn patch_turns_on_ldm(file_window_log: u32, strategy: Strategy, chain_log: u32) -> bool {
+    file_window_log > patch_cycle_log(strategy, chain_log)
+}
+
+/// `fileWindowLog > ZSTD_WINDOWLOG_MAX_64`: the source is larger than a 31-bit window, printed at
+/// display level 1 and above.
+fn patch_window_warning(file_window_log: u32, display_level: i16) -> bool {
+    file_window_log > 31 && display_level >= 1
+}
+
+/// The automatic-LDM note: printed at level 2 only when `--long` did not already ask for it.
+fn patch_announces_long(long_is_set: bool, display_level: i16) -> bool {
+    !long_is_set && display_level >= 2
 }
 
 /// `FIO_highbit64(v) + 1` for a source size, i.e. the window log `--patch-from` derives.
@@ -2311,7 +2351,7 @@ fn compress(
         // the *source*: a prefix can only be reached as far back as the source's own window
         // allows, so asking for the patch's size would advertise memory the frame cannot use.
         let file_window_log = patch_window_log(patch_size);
-        if file_window_log > 31 && options.display_level() >= 1 {
+        if patch_window_warning(file_window_log, options.display_level()) {
             eprintln!("Max window log exceeded by file (compression ratio will suffer)");
         }
         let file_window_log = file_window_log.clamp(10, 31);
@@ -2320,14 +2360,8 @@ fn compress(
         // matcher is the reference's answer. `--long` already asked for it and says nothing.
         let parameters = *compressor.parameters();
         let chain_log = parameters.chain_log.unwrap_or(0);
-        let cycle_log = match parameters.strategy {
-            Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => {
-                chain_log.saturating_sub(1)
-            }
-            _ => chain_log,
-        };
-        if file_window_log > cycle_log {
-            if options.long.is_none() && options.display_level() >= 2 {
+        if patch_turns_on_ldm(file_window_log, parameters.strategy, chain_log) {
+            if patch_announces_long(options.long.is_some(), options.display_level()) {
                 eprintln!("long mode automatically triggered");
             }
             compressor.set_long_distance_matching(file_window_log);
@@ -3599,5 +3633,331 @@ mod tests {
                 "a fast level prints no warning"
             );
         }
+    }
+
+    #[test]
+    fn sample_counting_and_budget_helpers_are_exact_at_the_boundaries() {
+        // `(size - 1) / width + 1`: the last partial chunk counts, the exact multiple does not
+        // gain a phantom chunk, and the arithmetic cannot be swapped for `+` or `/` unnoticed.
+        assert_eq!(1, sample_chunks(1, Some(10)));
+        assert_eq!(1, sample_chunks(10, Some(10)));
+        assert_eq!(2, sample_chunks(11, Some(10)));
+        assert_eq!(2, sample_chunks(20, Some(10)));
+        assert_eq!(3, sample_chunks(21, Some(10)));
+        assert_eq!(1, sample_chunks(999, None));
+
+        // `count > SAMPLES_MAX - samples` is strict at the ceiling and the subtraction matters:
+        // equality fits, one past does not, and accumulating a sample changes the threshold.
+        assert_eq!(SAMPLES_MAX, i32::MAX as u64);
+        assert!(!sample_overflow(0, SAMPLES_MAX));
+        assert!(sample_overflow(0, SAMPLES_MAX + 1));
+        assert!(sample_overflow(1, SAMPLES_MAX));
+        assert!(!sample_overflow(1, SAMPLES_MAX - 1));
+    }
+
+    #[test]
+    fn the_patch_ldm_cycle_log_separates_binary_trees_from_the_rest() {
+        assert_eq!(4, patch_cycle_log(Strategy::BtLazy2, 5));
+        assert_eq!(4, patch_cycle_log(Strategy::BtOpt, 5));
+        assert_eq!(4, patch_cycle_log(Strategy::BtUltra, 5));
+        assert_eq!(4, patch_cycle_log(Strategy::BtUltra2, 5));
+        assert_eq!(5, patch_cycle_log(Strategy::Fast, 5));
+        assert_eq!(5, patch_cycle_log(Strategy::Greedy, 5));
+        assert_eq!(5, patch_cycle_log(Strategy::Lazy { depth: 2 }, 5));
+        assert_eq!(0, patch_cycle_log(Strategy::BtOpt, 0));
+
+        // `fileWindowLog > cycleLog`: strict, and the tree strategies give up one bit of reach.
+        assert!(!patch_turns_on_ldm(4, Strategy::BtOpt, 5));
+        assert!(patch_turns_on_ldm(5, Strategy::BtOpt, 5));
+        assert!(!patch_turns_on_ldm(5, Strategy::Fast, 5));
+        assert!(patch_turns_on_ldm(6, Strategy::Fast, 5));
+
+        // The 31-bit window warning: strict at 31, and level 1 is the floor.
+        assert!(!patch_window_warning(31, 1));
+        assert!(patch_window_warning(32, 1));
+        assert!(!patch_window_warning(32, 0));
+        assert!(patch_window_warning(32, 2));
+        // `--long` already asked for LDM and says nothing; level 2 is the floor of the note.
+        assert!(patch_announces_long(false, 2));
+        assert!(!patch_announces_long(false, 1));
+        assert!(!patch_announces_long(true, 2));
+    }
+
+    #[test]
+    fn the_patch_window_log_is_the_source_bit_length() {
+        assert_eq!(10, patch_window_log(0));
+        assert_eq!(1, patch_window_log(1));
+        assert_eq!(2, patch_window_log(2));
+        assert_eq!(2, patch_window_log(3));
+        assert_eq!(8, patch_window_log(255));
+        assert_eq!(9, patch_window_log(256));
+        assert_eq!(16, patch_window_log(50_000));
+    }
+
+    #[test]
+    fn stat_mode_reads_the_mode_word_at_the_platform_offset() {
+        let mut buffer = [0u64; 40];
+        // `struct stat` puts `st_mode` at byte 24 on x86_64 (word 3) and byte 16 elsewhere
+        // (word 2); the bytes within the word are native-endian. Setting the whole word is
+        // enough for both: a regular file, then a character device.
+        let word = if cfg!(target_arch = "x86_64") { 3 } else { 2 };
+        buffer[word] = 0o100644;
+        assert!(stat_mode(&buffer), "S_IFREG must be a regular file");
+        buffer[word] = 0o040755;
+        assert!(!stat_mode(&buffer), "S_IFDIR is not a regular file");
+        buffer[word] = 0o020666;
+        assert!(!stat_mode(&buffer), "S_IFCHR is not a regular file");
+    }
+
+    #[test]
+    fn stat_name_classifies_regular_entries_and_misses() {
+        let dir = std::env::temp_dir().join(format!("ruzstd-stat-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(Some(true), stat_name(&file));
+        assert_eq!(Some(false), stat_name(&dir));
+        assert_eq!(None, stat_name(&dir.join("absent")));
+        assert_eq!(None, stat_name(&dir.join("bad\0name")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_file_answers_by_identity_and_only_falls_back_to_the_spelling() {
+        let dir = std::env::temp_dir().join(format!("ruzstd-same-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a");
+        let b = dir.join("b");
+        let hard = dir.join("hard");
+        let soft = dir.join("soft");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        std::fs::hard_link(&a, &hard).unwrap();
+        std::os::unix::fs::symlink("a", &soft).unwrap();
+
+        assert!(!same_file(Path::new("-"), Path::new("-")));
+        assert!(same_file(&a, &a));
+        assert!(same_file(&a, &hard), "a hard link shares st_dev/st_ino");
+        assert!(same_file(&a, &soft), "a symlink resolves to the same inode");
+        assert!(
+            !same_file(&a, &b),
+            "two files on the same device have different inodes"
+        );
+        // Neither existing name resolves, so only the canonicalised spelling can decide.
+        let missing = dir.join("missing");
+        let aliased = dir.join(".").join("missing");
+        assert!(same_file(&missing, &aliased));
+        let other = dir.join("other");
+        assert!(!same_file(&missing, &other));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_name_drops_the_suffix_and_the_directories() {
+        assert_eq!(
+            Some(std::ffi::OsString::from("x")),
+            output_name(Path::new("d/x"), Mode::Compress)
+        );
+        assert_eq!(
+            Some(std::ffi::OsString::from("x")),
+            output_name(Path::new("d/x.zst"), Mode::Decompress)
+        );
+        assert_eq!(
+            Some(std::ffi::OsString::from("x.tar")),
+            output_name(Path::new("d/x.tzst"), Mode::Decompress)
+        );
+        assert_eq!(None, output_name(Path::new("d/x"), Mode::Decompress));
+    }
+
+    #[test]
+    fn frame_suffixes_are_the_three_zstd_spellings() {
+        for name in ["a.zst", "a.zstd", "a.tzst"] {
+            assert!(has_frame_suffix(Path::new(name)), "{}", name);
+        }
+        for name in ["a.bin", "a.zst.gz", "a.gz", "a"] {
+            assert!(!has_frame_suffix(Path::new(name)), "{}", name);
+        }
+    }
+
+    #[test]
+    fn skippable_payload_requires_an_eight_byte_header() {
+        let header = |len: u32| {
+            let mut bytes = vec![0x50, 0x2a, 0x4d, 0x18];
+            bytes.extend_from_slice(&len.to_le_bytes());
+            bytes
+        };
+        let exact = header(0);
+        assert_eq!(Some(0), skippable_payload(&exact));
+        assert_eq!(None, skippable_payload(&exact[..7]));
+        assert_eq!(Some(7), skippable_payload(&header(7)));
+        let mut wrong_magic = header(0);
+        wrong_magic[0] = 0x4f;
+        assert_eq!(None, skippable_payload(&wrong_magic));
+        let mut wrong_tail = header(0);
+        wrong_tail[1] = 0;
+        assert_eq!(None, skippable_payload(&wrong_tail));
+    }
+
+    #[test]
+    fn descriptor_is_regular_tells_files_from_directories_and_devices() {
+        use std::os::unix::io::AsRawFd;
+
+        let dir = std::env::temp_dir().join(format!("ruzstd-fd-regular-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let regular = std::fs::File::open(&file).unwrap();
+        let directory = std::fs::File::open(&dir).unwrap();
+        let device = std::fs::File::open("/dev/null").unwrap();
+        assert!(OutputFile::descriptor_is_regular(regular.as_raw_fd()));
+        assert!(!OutputFile::descriptor_is_regular(directory.as_raw_fd()));
+        assert!(!OutputFile::descriptor_is_regular(device.as_raw_fd()));
+        assert!(!OutputFile::descriptor_is_regular(-1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dup_fd_reports_failure_as_minus_one() {
+        assert_eq!(-1, dup_fd(-1));
+        assert!(dup_fd(-1) < 0);
+    }
+
+    #[test]
+    fn take_mode_on_checks_the_descriptor_and_copies_the_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        let dir = std::env::temp_dir().join(format!("ruzstd-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out");
+        let file = std::fs::File::create(&path).unwrap();
+        let origin = Origin {
+            mode: 0o600,
+            modified: None,
+            size: 0,
+            device: 0,
+            inode: 0,
+        };
+        let fd = file.as_raw_fd();
+        assert!(OutputFile::take_mode_on(fd, &origin).is_ok());
+        assert_eq!(
+            0o600,
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777
+        );
+        assert!(OutputFile::take_mode_on(-1, &origin).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn take_time_in_uses_the_working_directory_without_a_pin() {
+        // A relative name is what makes `AT_FDCWD` observable: an absolute path would ignore
+        // `dirfd` entirely. The file lives in the test's working directory and is removed before
+        // any assertion can leave it behind.
+        let path = std::path::PathBuf::from(format!("ruzstd-time-{}.tmp", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        let origin = Origin {
+            mode: 0o644,
+            modified: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000)),
+            size: 1,
+            device: 0,
+            inode: 0,
+        };
+        let name = std::ffi::CString::new(path.to_string_lossy().as_bytes()).unwrap();
+        let result = OutputFile::take_time_in(None, &name, &origin);
+        let modified = std::fs::metadata(&path)
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs());
+        let _ = std::fs::remove_file(&path);
+        assert!(result.is_ok(), "{:?}", result);
+        assert_eq!(Some(1_000_000), modified);
+    }
+
+    #[test]
+    fn the_training_constants_keep_their_exact_sizes() {
+        assert_eq!(128 * 1024, SAMPLE_MAX_BYTES);
+        assert_eq!(2 * 1024 * 1024 * 1024, TRAINING_BYTES_MAX);
+        assert_eq!(i32::MAX as u64, SAMPLES_MAX);
+        assert_eq!(5, MIN_SAMPLES);
+    }
+
+    #[test]
+    fn pinned_dir_pins_a_parent_and_resolves_children_through_it() {
+        let base = std::env::temp_dir().join(format!("ruzstd-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("x");
+        std::fs::write(&file, b"through the pin").unwrap();
+        let pin = PinnedDir::pin(&file).expect("an existing parent pins");
+        assert_eq!(sub, pin.path);
+        let through = pin
+            .child(&file)
+            .expect("a child in the pinned dir resolves");
+        assert_ne!(file, through, "the child must go through /proc/self/fd");
+        assert_eq!(
+            b"through the pin",
+            std::fs::read(&through).unwrap().as_slice()
+        );
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("y");
+        std::fs::write(&outside_file, b"not here").unwrap();
+        assert!(pin.child(&outside_file).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(PinnedDir::pin(&base.join("gone")).is_none());
+    }
+
+    #[test]
+    fn pinned_dir_holds_by_spelling_and_canonical_parent() {
+        let base = std::env::temp_dir().join(format!("ruzstd-holds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let pin = PinnedDir::pin(&sub.join("in")).unwrap();
+        assert!(pin.holds(&sub.join("out")), "same spelling");
+        assert!(
+            pin.holds(&sub.join("..").join("sub").join("out")),
+            "canonicalised parent"
+        );
+        assert!(!pin.holds(&base.join("other")), "a different directory");
+
+        // A bare name pins `.`; its empty parent is the working directory, not an error.
+        let bare = PinnedDir::pin(Path::new("bare-child")).unwrap();
+        assert_eq!(PathBuf::from("."), bare.path);
+        assert!(bare.holds(Path::new("bare-child")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pinned_dir_opens_a_search_only_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("ruzstd-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let search = base.join("search");
+        std::fs::create_dir_all(&search).unwrap();
+        std::fs::set_permissions(&search, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let pin = PinnedDir::pin(&search.join("child"));
+        std::fs::set_permissions(&search, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let pinned = pin.is_some();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(pinned, "O_PATH pins a directory that cannot be listed");
+    }
+
+    #[test]
+    fn clear_artefact_resets_every_registered_static() {
+        ARTEFACT_SET.store(false, Ordering::SeqCst);
+        ARTEFACT_DIR.store(7, Ordering::SeqCst);
+        ARTEFACT.store(std::ptr::null_mut(), Ordering::SeqCst);
+        clear_artefact();
+        assert_eq!(-1, ARTEFACT_DIR.load(Ordering::SeqCst));
+        assert!(ARTEFACT.load(Ordering::SeqCst).is_null());
+        assert!(!ARTEFACT_SET.load(Ordering::SeqCst));
     }
 }

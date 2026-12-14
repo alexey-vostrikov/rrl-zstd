@@ -877,6 +877,20 @@ cargo mutants --config .cargo/mutants-codecs.toml --file ruzstd/src/encoding/lzm
 а не его валидность, и round-trip-тесты их не видят. Нужны golden-размеры на входе, где ветка
 исполняется. `seqdump` (тест-онли аксессуар) — 18 из 227, отдельный класс.
 
+**После тестов `ZSTD-2.2.1` (снимок `a7baf1a`) — перезамер, 4 шарда, 642 сайта:**
+
+| | caught | missed | timeout | unviable | score |
+|---|---:|---:|---:|---:|---:|
+| до (`84695de`) | 401 | 227 | 0 | 14 | 0.639 |
+| после (`a7baf1a`) | **577** | **51** | 0 | 14 | **0.919** |
+
+Остаток 51: 18 — фантомы `seqdump` под `feature = "instrumentation"`, которая в фичи замера не
+входит (задача `ZSTD-2.2.2`); остальные 33 — `compress_block_split` 11, `compress_literals` 4,
+`extend_match_literals` 3, `estimate_literals` 2, `encode_seqnum` 2, `encode_fse_table_modes` 2,
+и по одному в `fse_bit_cost`, `estimate_stream`, `estimate_block_size`, `encode_sequences`,
+`derive_target_splits`, `derive_splits_helper`. Классификация эквивалентных —
+`docs/mutation-equivalents.md`.
+
 ### Результат: `encoding/parameters.rs` 0.625 (снимок `84695de`)
 
 Второй файл той же очереди, 355 сайтов, 4 шарда, потолок 300 с:

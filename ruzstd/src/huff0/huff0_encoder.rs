@@ -1312,6 +1312,15 @@ mod weight_table_regressions {
         }
     }
 
+    /// The generator behind the skewed inputs is fixed: a changed seed or shift would silently
+    /// move every "skewed" test to different data while the assertions stayed green.
+    #[test]
+    fn the_lcg_sequence_is_fixed() {
+        let mut rng = Lcg(0x1234_5678);
+        let values: alloc::vec::Vec<u64> = (0..3).map(|_| rng.next()).collect();
+        assert_eq!(alloc::vec![1703320802, 1150396665, 80925908], values);
+    }
+
     /// Ascending and uniform histograms produce near-uniform weight streams; those
     /// used to hit a degenerate FSE table (`p == table_size`) whose stream carries
     /// zero bits per symbol, so no decoder could find its end.

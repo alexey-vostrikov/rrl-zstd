@@ -2766,4 +2766,540 @@ mod tests {
             );
         }
     }
+
+    /// `ZSTD_getCParams(level, srcSize, dictSize)` from zstd 1.6.0 (`build-bullseye`), seven fields
+    /// per row. This is the table itself, not a corpus average: every row was printed by the
+    /// reference (`ZSTD_compressionParameters p = ZSTD_getCParams(...)`), including dictionaries,
+    /// unknown sizes, the negative axis, the band boundaries and the huge values whose u32/hash
+    /// caps are the surprising part of `ZSTD_adjustCParams_internal`.
+    #[test]
+    fn default_parameters_golden_table_matches_zstd_1_6_0() {
+        const fn p(
+            window_log: u32,
+            chain_log: u32,
+            hash_log: u32,
+            search_log: u32,
+            min_match: u32,
+            target_length: u32,
+            strategy: u8,
+        ) -> DefaultParameters {
+            DefaultParameters {
+                window_log,
+                chain_log,
+                hash_log,
+                search_log,
+                min_match,
+                target_length,
+                strategy,
+            }
+        }
+        const GOLDEN: &[(i32, Option<u64>, usize, DefaultParameters)] = &[
+            (3, Some(1_024), 0, p(10, 10, 11, 2, 4, 0, 2)),
+            (3, Some(2_048), 0, p(11, 11, 12, 2, 4, 0, 2)),
+            (-5, Some(1_000_000), 0, p(19, 12, 13, 1, 6, 5, 1)),
+            (
+                -131_073,
+                Some(1_000_000),
+                0,
+                p(19, 12, 13, 1, 6, 131_072, 1),
+            ),
+            (3, Some(5), 0, p(10, 6, 7, 2, 4, 0, 2)),
+            (3, Some(64), 0, p(10, 6, 7, 2, 4, 0, 2)),
+            (3, Some(5), 2, p(10, 6, 7, 2, 4, 0, 2)),
+            (3, Some(100_000), 2, p(17, 15, 16, 2, 5, 0, 2)),
+            // A source above `MAX_WINDOW_RESIZE` skips the first adjust; the u32 cast in the
+            // reference's `ZSTD_adjustCParams_internal` is not reached at all.
+            (3, Some((1u64 << 32) + 5), 0, p(21, 16, 17, 1, 5, 0, 2)),
+            // A dictionary above `MAX_WINDOW_RESIZE` skips the same half. These sizes sit above
+            // the 2^31 saturation branch (which returns 31 for the reference); the `else` below
+            // it is where a mutation falls into the u32-wrapped low bits.
+            (
+                3,
+                Some(1_000),
+                (1usize << 32) - 500,
+                p(21, 16, 17, 1, 5, 0, 2),
+            ),
+            (
+                3,
+                Some(1_000),
+                (1usize << 32) + 16 - (1usize << 21),
+                p(21, 16, 17, 1, 5, 0, 2),
+            ),
+            (3, Some(0), 0, p(21, 16, 17, 1, 5, 0, 2)),
+            (3, None, 0, p(21, 16, 17, 1, 5, 0, 2)),
+            (3, None, 70_000, p(17, 15, 16, 2, 5, 0, 2)),
+            (10, Some(8_600_000), 0, p(22, 21, 22, 5, 5, 16, 5)),
+            (12, Some((1u64 << 32) + 5), 0, p(22, 22, 23, 6, 5, 32, 5)),
+            (12, Some((1u64 << 32) + 5), 1, p(22, 22, 23, 6, 5, 32, 5)),
+            (5, Some(8_600_000), 0, p(21, 18, 19, 3, 5, 2, 3)),
+            (1, Some(1_024), 0, p(10, 10, 11, 1, 5, 0, 1)),
+            (5, Some(131_072), 0, p(17, 16, 17, 3, 4, 2, 3)),
+            (9, Some(16_384), 0, p(14, 15, 14, 5, 4, 8, 6)),
+            (22, Some(16_384), 0, p(14, 15, 15, 10, 3, 999, 9)),
+            (19, Some(1_024), 0, p(10, 11, 11, 8, 3, 256, 9)),
+            (19, Some(100_000), 0, p(17, 18, 17, 5, 3, 256, 9)),
+            (19, Some(1_000_000), 0, p(20, 21, 21, 7, 3, 256, 9)),
+            (3, Some(16_384), 0, p(14, 14, 15, 2, 4, 0, 2)),
+            (3, Some(16_385), 0, p(15, 15, 16, 2, 5, 0, 2)),
+            (3, Some(131_072), 0, p(17, 15, 16, 2, 5, 0, 2)),
+            (3, Some(131_073), 0, p(18, 16, 16, 1, 4, 0, 2)),
+            (3, Some(262_144), 0, p(18, 16, 16, 1, 4, 0, 2)),
+            (3, Some(262_145), 0, p(19, 16, 17, 1, 5, 0, 2)),
+            (3, Some(1_000_000), 70_000, p(21, 16, 17, 1, 5, 0, 2)),
+            (6, Some(16_384), 0, p(14, 14, 14, 4, 4, 8, 5)),
+            (6, Some(100_000), 0, p(17, 16, 17, 3, 4, 4, 4)),
+            (6, Some(1_000_000), 0, p(20, 18, 19, 3, 5, 4, 4)),
+        ];
+        for &(level, size, dict, expected) in GOLDEN {
+            assert_eq!(
+                expected,
+                default_parameters(level, size, dict),
+                "ZSTD_getCParams({level}, {size:?}, {dict})"
+            );
+        }
+    }
+
+    /// `reference_id` -> `from_reference_id` is the identity on every reference strategy, and the
+    /// inverse is total outside `1..=9`. This pins the two `Lazy` depths, the zero/none mapping and
+    /// every arm a deleted match arm would turn into `None`.
+    #[test]
+    fn strategy_ids_round_trip_for_every_variant() {
+        let ids = [
+            (Strategy::None, 0u8),
+            (Strategy::Fast, 1),
+            (Strategy::DFast, 2),
+            (Strategy::Greedy, 3),
+            (Strategy::Lazy { depth: 1 }, 4),
+            (Strategy::Lazy { depth: 2 }, 5),
+            (Strategy::BtLazy2, 6),
+            (Strategy::BtOpt, 7),
+            (Strategy::BtUltra, 8),
+            (Strategy::BtUltra2, 9),
+        ];
+        for (strategy, id) in ids {
+            assert_eq!(id, strategy.reference_id(), "{strategy:?}");
+            if id == 0 {
+                assert_eq!(None, Strategy::from_reference_id(0));
+            } else {
+                let parsed = Strategy::from_reference_id(u32::from(id));
+                assert_eq!(Some(strategy), parsed, "id {id} -> Strategy");
+                assert_eq!(id, parsed.expect("parsed").reference_id());
+            }
+        }
+        for depth in [0u8, 2, 3, 7, 255] {
+            assert_eq!(5, Strategy::Lazy { depth }.reference_id());
+        }
+        for id in [10u32, 11, 255, u32::MAX] {
+            assert_eq!(None, Strategy::from_reference_id(id), "id {id}");
+        }
+        assert_eq!(0, Strategy::BtOpt.opt_level());
+        assert_eq!(2, Strategy::BtUltra.opt_level());
+        assert_eq!(2, Strategy::BtUltra2.opt_level());
+        for strategy in [
+            Strategy::Fast,
+            Strategy::DFast,
+            Strategy::Greedy,
+            Strategy::Lazy { depth: 1 },
+            Strategy::Lazy { depth: 2 },
+            Strategy::BtLazy2,
+            Strategy::None,
+        ] {
+            assert_eq!(0, strategy.opt_level(), "{strategy:?}");
+        }
+    }
+
+    /// `printDefaultCParams` names every `ZSTD_strategyMap` entry; a deleted arm prints `""`.
+    #[test]
+    fn strategy_names_cover_every_reference_number() {
+        let names = [
+            (0u8, ""),
+            (1, "ZSTD_fast"),
+            (2, "ZSTD_dfast"),
+            (3, "ZSTD_greedy"),
+            (4, "ZSTD_lazy"),
+            (5, "ZSTD_lazy2"),
+            (6, "ZSTD_btlazy2"),
+            (7, "ZSTD_btopt"),
+            (8, "ZSTD_btultra"),
+            (9, "ZSTD_btultra2"),
+            (10, ""),
+            (255, ""),
+        ];
+        for (strategy, expected) in names {
+            let params = DefaultParameters {
+                window_log: 0,
+                chain_log: 0,
+                hash_log: 0,
+                search_log: 0,
+                min_match: 0,
+                target_length: 0,
+                strategy,
+            };
+            assert_eq!(expected, params.strategy_name(), "strategy {strategy}");
+        }
+    }
+
+    /// The optimal parsers floor `minMatch` at three and every other search at four. The current
+    /// table never asks for less, so only a direct call can see the floor itself.
+    #[test]
+    fn min_match_floor_is_three_for_optimal_and_four_otherwise() {
+        for strategy in [
+            Strategy::Fast,
+            Strategy::DFast,
+            Strategy::Greedy,
+            Strategy::Lazy { depth: 1 },
+            Strategy::Lazy { depth: 2 },
+            Strategy::BtLazy2,
+            Strategy::None,
+        ] {
+            assert_eq!(4, min_match_floor(strategy), "{strategy:?}");
+        }
+        for strategy in [Strategy::BtOpt, Strategy::BtUltra, Strategy::BtUltra2] {
+            assert_eq!(3, min_match_floor(strategy), "{strategy:?}");
+        }
+    }
+
+    /// The attached-dictionary row is `ZSTD_cpm_attachDict`: the source alone picks the row and
+    /// the table widths are capped against the unfloored window, so below 1 KiB both widths are one
+    /// bit narrower than `for_size` leaves them. The comment on the method measured 10/9/10 on 409
+    /// bytes; the exact boundary is 1024, where the decrement stops.
+    #[test]
+    fn attached_dictionary_widths_drop_below_the_window_floor() {
+        let level = CompressionLevel::numeric(3);
+        let plain = CompressionParameters::for_size(level, Some(409));
+        assert_eq!(
+            (10, Some(10), Some(11)),
+            (plain.window_log, plain.chain_log, plain.hash_log)
+        );
+        let attached = CompressionParameters::for_size_attached_dictionary(level, 409);
+        assert_eq!(
+            (10, Some(9), Some(10)),
+            (attached.window_log, attached.chain_log, attached.hash_log)
+        );
+
+        for (size, chain_log, hash_log) in [
+            (0u64, Some(9), Some(10)),
+            (5, Some(9), Some(10)),
+            (1_023, Some(9), Some(10)),
+            (1_024, Some(10), Some(11)),
+            (2_048, Some(11), Some(12)),
+        ] {
+            let p = CompressionParameters::for_size_attached_dictionary(level, size);
+            assert_eq!(
+                (chain_log, hash_log),
+                (p.chain_log, p.hash_log),
+                "attached dictionary at {size} bytes"
+            );
+            if size >= 1_024 {
+                assert_eq!(
+                    CompressionParameters::for_size(level, Some(size)),
+                    p,
+                    "at and above 1024 bytes the attached row is for_size"
+                );
+            }
+        }
+    }
+
+    /// `with_window_log_and_dict` is `ZSTD_dictAndWindowLog` plus the table caps. Every case below
+    /// exercises a branch the existing `--long` test did not: the row-finder boundary 14/15, a
+    /// dictionary that lifts the cap, the 2^31 saturation, the u64 `leading_zeros` arithmetic and
+    /// the tree strategies' `chainLog - 1` cycle.
+    #[test]
+    fn with_window_log_and_dict_caps_tables_and_resolves_modes() {
+        let base = CompressionParameters::for_size(CompressionLevel::numeric(9), None);
+        assert_eq!(Some(21), base.hash_log);
+        assert_eq!(Some(20), base.chain_log);
+        let at13 = base.with_window_log_and_dict(13, 0);
+        let at14 = base.with_window_log_and_dict(14, 0);
+        let at15 = base.with_window_log_and_dict(15, 0);
+        assert!(!at13.row_finder);
+        assert!(!at14.row_finder, "windowLog 14 is still the chain");
+        assert!(at15.row_finder, "windowLog 15 turns the row finder on");
+
+        let wide = CompressionParameters {
+            hash_log: Some(22),
+            chain_log: Some(22),
+            ..base
+        };
+        let same = wide.with_window_log_and_dict(20, 0);
+        assert_eq!((Some(21), Some(20)), (same.hash_log, same.chain_log));
+
+        // 1 MiB dictionary plus a 20-bit window is 2^21; the cap is 21, not the window 20.
+        let dicted = wide.with_window_log_and_dict(20, 1 << 20);
+        assert_eq!(
+            (Some(22), Some(21)),
+            (dicted.hash_log, dicted.chain_log),
+            "dictionary lifts the table cap above windowLog"
+        );
+
+        let widest = CompressionParameters {
+            hash_log: Some(40),
+            chain_log: Some(40),
+            ..base
+        };
+        let small_dict = widest.with_window_log_and_dict(20, 1);
+        assert_eq!(
+            (Some(22), Some(21)),
+            (small_dict.hash_log, small_dict.chain_log)
+        );
+        let saturated = widest.with_window_log_and_dict(20, 1usize << 31);
+        assert_eq!(
+            (Some(32), Some(31)),
+            (saturated.hash_log, saturated.chain_log),
+            "a dictionary reaching 2^31 saturates at windowLog 31"
+        );
+
+        let tree = CompressionParameters {
+            hash_log: Some(22),
+            chain_log: Some(30),
+            strategy: Strategy::BtOpt,
+            ..base
+        };
+        let tree_capped = tree.with_window_log_and_dict(20, 0);
+        assert_eq!(Some(21), tree_capped.chain_log, "cycleLog is chainLog - 1");
+        assert!(
+            tree_capped.block_splitter,
+            "windowLog 20 >= 17 for an optimal parser"
+        );
+        assert!(!tree.with_window_log_and_dict(16, 0).block_splitter);
+    }
+
+    /// `with_overrides` re-resolves the row finder and block splitter from the final window, and
+    /// treats zero requests as absent. The 14/15 and 16/17 boundaries are the ones a `>`/`>=`
+    /// change moves.
+    #[test]
+    fn with_overrides_resolves_mode_boundaries_and_ignores_zero() {
+        let row_finder_base =
+            CompressionParameters::for_size(CompressionLevel::numeric(5), Some(1 << 20));
+        assert!(row_finder_base.strategy.supports_row_finder());
+        let window = |w: u32| CompressionParameterOverrides {
+            window_log: Some(w),
+            ..CompressionParameterOverrides::default()
+        };
+        let at14 = row_finder_base.with_overrides(&window(14), Some(1 << 20));
+        let at15 = row_finder_base.with_overrides(&window(15), Some(1 << 20));
+        assert_eq!(14, at14.window_log);
+        assert!(!at14.row_finder, "14 bits stays on the chain");
+        assert_eq!(15, at15.window_log);
+        assert!(at15.row_finder, "15 bits runs the row finder");
+
+        let splitter_base =
+            CompressionParameters::for_size(CompressionLevel::numeric(19), Some(1 << 20));
+        let at16 = splitter_base.with_overrides(&window(16), Some(1 << 20));
+        let at17 = splitter_base.with_overrides(&window(17), Some(1 << 20));
+        assert!(!at16.block_splitter, "16 bits leaves the splitter off");
+        assert!(at17.block_splitter, "17 bits turns the splitter on");
+
+        let zeros = CompressionParameterOverrides {
+            window_log: Some(0),
+            chain_log: Some(0),
+            hash_log: Some(0),
+            search_log: Some(0),
+            min_match: Some(0),
+            target_length: Some(0),
+            strategy: Some(0),
+        };
+        let unchanged = row_finder_base.with_overrides(&zeros, Some(1 << 20));
+        assert_eq!(row_finder_base, unchanged, "zero means keep the row");
+        let bad_strategy = CompressionParameterOverrides {
+            strategy: Some(99),
+            ..CompressionParameterOverrides::default()
+        };
+        assert_eq!(
+            row_finder_base.strategy,
+            row_finder_base
+                .with_overrides(&bad_strategy, Some(1 << 20))
+                .strategy,
+            "an id outside 1..=9 is refused, not applied"
+        );
+        let zero_size =
+            row_finder_base.with_overrides(&CompressionParameterOverrides::default(), Some(0));
+        assert_eq!(10, zero_size.window_log);
+    }
+
+    /// `adjusted_to_source` is the second half of `ZSTD_adjustCParams_internal`: power-of-two
+    /// source sizes test the `(size - 1).ilog2() + 1` ceiling, `64` the floor at 6, and sizes
+    /// below 1 KiB the window floor at 10 before the table caps.
+    #[test]
+    fn adjusted_to_source_handles_zero_powers_and_caps() {
+        let base = CompressionParameters {
+            window_log: 22,
+            hash_log: Some(30),
+            chain_log: Some(30),
+            ..CompressionParameters::for_size(CompressionLevel::numeric(9), None)
+        };
+        assert_eq!(
+            base,
+            base.adjusted_to_source(None),
+            "unknown size is a no-op"
+        );
+
+        let zero = base.adjusted_to_source(Some(0));
+        assert_eq!(
+            (10, Some(11), Some(10)),
+            (zero.window_log, zero.hash_log, zero.chain_log),
+            "an empty source floors the window at 10"
+        );
+        let sixty_four = base.adjusted_to_source(Some(64));
+        assert_eq!(
+            (10, Some(11), Some(10)),
+            (
+                sixty_four.window_log,
+                sixty_four.hash_log,
+                sixty_four.chain_log
+            ),
+            "64 bytes is srcLog 6, floored to 10"
+        );
+        let power = base.adjusted_to_source(Some(2_048));
+        assert_eq!(
+            (11, Some(12), Some(11)),
+            (power.window_log, power.hash_log, power.chain_log),
+            "2048 bytes is exactly srcLog 11 and caps hash at 12"
+        );
+        let large = base.adjusted_to_source(Some(1 << 20));
+        assert_eq!(
+            (20, Some(21), Some(20)),
+            (large.window_log, large.hash_log, large.chain_log)
+        );
+        let at_window = CompressionParameters {
+            window_log: 22,
+            hash_log: Some(11),
+            chain_log: Some(10),
+            ..base
+        }
+        .adjusted_to_source(Some(2_048));
+        assert_eq!(
+            (11, Some(11)),
+            (at_window.window_log, at_window.hash_log),
+            "hashLog equal to windowLog stays put; only windowLog + 1 is the cap"
+        );
+    }
+
+    /// `window_blocks_for`: large windows shift by `window_log - 17`, unknown sizes take the cap,
+    /// an empty source still needs one block, and a source larger than the window is capped.
+    #[test]
+    fn window_blocks_for_pins_the_shift_and_zero_source() {
+        use super::super::match_generator::SLICE_SIZE;
+        assert_eq!(8, CompressionParameters::window_blocks_for(20, None));
+        assert_eq!(2, CompressionParameters::window_blocks_for(18, None));
+        assert_eq!(1, CompressionParameters::window_blocks_for(17, None));
+        assert_eq!(1, CompressionParameters::window_blocks_for(16, None));
+        assert_eq!(
+            1,
+            CompressionParameters::window_blocks_for(17, Some(0)),
+            "div_ceil(0) must floor at one block"
+        );
+        let block = SLICE_SIZE as u64;
+        assert_eq!(1, CompressionParameters::window_blocks_for(20, Some(1)));
+        assert_eq!(1, CompressionParameters::window_blocks_for(20, Some(block)));
+        assert_eq!(
+            3,
+            CompressionParameters::window_blocks_for(20, Some(3 * block))
+        );
+        assert_eq!(
+            8,
+            CompressionParameters::window_blocks_for(20, Some(100 * block)),
+            "a source wider than the window takes the cap"
+        );
+    }
+
+    /// `display_line_with` falls back to `wlog + 1` for a named level's absent `hashLog`, and zero
+    /// override fields mean "not requested". The existing `--zstd=` test always supplied every
+    /// field, so only this path exercises `self.hash_log.unwrap_or(wlog + 1)`.
+    #[test]
+    fn display_line_with_uses_the_reference_fallbacks() {
+        let mut named = CompressionParameters::from_level(CompressionLevel::Fastest);
+        // Pin the window log here so this test covers the absent-table fallback and not the
+        // `from_level` formula its own test owns.
+        named.window_log = 18;
+        assert_eq!(None, named.hash_log);
+        let expected = "--zstd=wlog=18,clog=18,hlog=19,slog=0,mml=6,tlen=0,strat=1";
+        assert_eq!(
+            expected,
+            named.display_line_with(&CompressionParameterOverrides::default())
+        );
+        let zeros = CompressionParameterOverrides {
+            window_log: Some(0),
+            chain_log: Some(0),
+            hash_log: Some(0),
+            search_log: Some(0),
+            min_match: Some(0),
+            target_length: Some(0),
+            strategy: Some(0),
+        };
+        assert_eq!(expected, named.display_line_with(&zeros));
+    }
+
+    /// Named levels keep the whole `from_level` row: two default window blocks (windowLog 18) and
+    /// none of the numeric reference columns. The `17 + trailing_zeros` expression is what turns
+    /// the block count into the advertised exponent.
+    #[test]
+    fn from_level_pins_every_field_and_the_default_window_log() {
+        for level in [
+            CompressionLevel::Uncompressed,
+            CompressionLevel::Fastest,
+            CompressionLevel::Default,
+            CompressionLevel::Greedy,
+            CompressionLevel::DoubleFast,
+            CompressionLevel::Better,
+        ] {
+            let p = CompressionParameters::from_level(level);
+            assert_eq!(DEFAULT_WINDOW_BLOCKS, p.window_blocks, "{level:?}");
+            assert_eq!(18, p.window_log, "{level:?}");
+            assert_eq!(None, p.hash_log, "{level:?}");
+            assert_eq!(None, p.chain_log, "{level:?}");
+            assert_eq!(None, p.search_log, "{level:?}");
+            assert_eq!(None, p.target_length, "{level:?}");
+            assert!(!p.row_finder, "{:?}: row_finder", level);
+            assert!(!p.row_finder_locked, "{:?}: row_finder_locked", level);
+            assert!(!p.block_splitter, "{:?}: block_splitter", level);
+        }
+    }
+
+    /// `implemented()` reports the four knobs the search may vary, in order, from the row itself.
+    /// A whole-function replacement with a constant array says nothing about the parameters.
+    #[test]
+    fn implemented_reports_the_four_varying_knobs() {
+        let better = CompressionParameters::from_level(CompressionLevel::Better);
+        assert_eq!(
+            [
+                ("window_blocks", DEFAULT_WINDOW_BLOCKS as u64),
+                ("min_match", 5),
+                ("chain_depth", 24),
+                ("strategy", 2),
+            ],
+            better.implemented()
+        );
+        let fastest = CompressionParameters::from_level(CompressionLevel::Fastest);
+        assert_eq!(
+            [
+                ("window_blocks", DEFAULT_WINDOW_BLOCKS as u64),
+                ("min_match", 6),
+                ("chain_depth", 0),
+                ("strategy", 0),
+            ],
+            fastest.implemented()
+        );
+    }
+
+    /// `for_named_level` must refuse `Best` rather than silently giving it `Better`'s row: the
+    /// named path is only for the measured named levels, and `Best` is numeric 19.
+    #[test]
+    #[should_panic(expected = "Best is resolved through for_numeric_level, not for_named_level")]
+    fn for_named_level_refuses_best() {
+        let _ = CompressionParameters::for_named_level(CompressionLevel::Best, Some(1_000));
+    }
+
+    /// `for_named_level` still resolves a normal named level at size 0 and above its windows.
+    #[test]
+    fn for_named_level_handles_zero_and_large_sizes() {
+        let zero = CompressionParameters::for_named_level(CompressionLevel::Default, Some(0));
+        assert_eq!(1, zero.window_blocks);
+        let huge = CompressionParameters::for_named_level(CompressionLevel::Default, Some(1 << 30));
+        assert_eq!(16, huge.window_blocks, "windowLog 21 cap");
+        assert_eq!(
+            CompressionParameters::for_named_level(CompressionLevel::Default, Some(1 << 30)),
+            CompressionParameters::for_size(CompressionLevel::Default, Some(1 << 30))
+        );
+    }
 }

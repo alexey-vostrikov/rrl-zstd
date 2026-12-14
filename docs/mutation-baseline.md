@@ -1448,3 +1448,77 @@ XXH64 кадров сняты с `zstd 1.6.0` (`build-bullseye`), совпаде
 (`new_total >= lit_size` в `estimate_literals`, `table_written == false` в
 `compress_literals`). При 29 оставшихся missed из 628 сайтов вне `unviable` это было бы
 599 caught / 0.954, но без полного перезамера число не заявляется как измеренное.
+
+### Долг `encoding/parameters.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 355 сайтов, 213 caught / 128 missed / 0 timeout / 14 unviable, score 0.625.
+Полный `cargo-mutants` после правок не перезапускался: в момент работы шла очередь `ZSTD-2.2`
+по фиксированному снимку. Все 128 выживших прогнаны поодиночке в прогретом `target` с
+фильтром `cargo test --lib encoding::parameters::tests`, с точными span/replacement из
+`outcomes.json`; 82 из них роняют новый тест, остальные 46 классифицированы как эквивалентные
+или недостижимые в `docs/mutation-equivalents.md`. Ожидаемый итог: **295 caught / 46 missed /
+0 timeout / 14 unviable, score 0.865** (295/341), плюс 14 новых тестов в модуле.
+
+Что добавлено:
+
+- `default_parameters_golden_table_matches_zstd_1_6_0` — 37 строк
+  `ZSTD_getCParams(level, srcSize, dictSize)` с числами из zstd 1.6.0 (`build-bullseye`):
+  все семь полей, отрицательные уровни и пол `-131072`, границы 16K/128K/256K, неизвестный
+  размер и `Some(0)`, словари 0/1/2/70 000 и 4 ГиБ, а также src/dict выше `MAX_WINDOW_RESIZE`
+  с u32-обёрткой второй половины `ZSTD_adjustCParams_internal`.
+- `strategy_ids_round_trip_for_every_variant` и
+  `strategy_names_cover_every_reference_number` — обратный ход `id -> Strategy -> id` на
+  всех девяти номерах и `None`/0, имена всех девяти `ZSTD_strategyMap`.
+- `min_match_floor_is_three_for_optimal_and_four_otherwise` — прямой тест пола, потому что
+  таблица 1.6.0 никогда не опускает `minMatch` ниже пола.
+- `attached_dictionary_widths_drop_below_the_window_floor` — 0/5/1023/1024/2048 байт,
+  граница 1024 и пара `for_size`/attached на 409 байтах.
+- `with_window_log_and_dict_caps_tables_and_resolves_modes`,
+  `with_overrides_resolves_mode_boundaries_and_ignores_zero`,
+  `adjusted_to_source_handles_zero_powers_and_caps`,
+  `window_blocks_for_pins_the_shift_and_zero_source` — окна 13/14/15/16/17, словарь 0/1/
+  1 МиБ/2 ГиБ, нулевые и степенные размеры, нулевой override, размер 0 в `window_blocks_for`.
+- `display_line_with_uses_the_reference_fallbacks`,
+  `from_level_pins_every_field_and_the_default_window_log`,
+  `implemented_reports_the_four_varying_knobs`,
+  `for_named_level_refuses_best`, `for_named_level_handles_zero_and_large_sizes`.
+
+Выжившие по функциям (было missed -> осталось эквивалентных/недостижимых):
+
+| функция | было | осталось |
+|---|---:|---:|
+| `default_parameters` | 44 | 20 |
+| `with_window_log_and_dict` | 15 | 3 |
+| `for_numeric_level` | 15 | 14 |
+| `adjusted_to_source` | 12 | 6 |
+| `strategy_name` | 8 | 0 |
+| `from_reference_id` | 6 | 0 |
+| `window_blocks_for` | 6 | 0 |
+| `for_size_attached_dictionary` | 4 | 0 |
+| `with_overrides` | 4 | 0 |
+| `implemented` | 4 | 0 |
+| `reference_id` | 2 | 0 |
+| `min_match_floor` | 2 | 0 |
+| `display_line_with` | 2 | 0 |
+| `for_named_level` | 2 | 2 |
+| `opt_level` | 1 | 1 |
+| `from_level` | 1 | 0 |
+| **итого** | **128** | **46** |
+
+Каждый новый тест проверен правкой в прогретом `target`: `+` -> `-` в таблице бэндов роняет
+только `default_parameters_golden_table_matches_zstd_1_6_0`; удаление арма `DFast` —
+только `strategy_ids_round_trip_for_every_variant`; удаление арма `ZSTD_fast` — только
+`strategy_names_cover_every_reference_number`; пол в 0 — только
+`min_match_floor_is_three_for_optimal_and_four_otherwise`; `<` -> `<=` на 1024 — только
+`attached_dictionary_widths_drop_below_the_window_floor`; `>=` -> `<` в
+`ZSTD_dictAndWindowLog` — только `with_window_log_and_dict_caps_tables_and_resolves_modes`;
+`>` -> `>=` в `row_finder` — только
+`with_overrides_resolves_mode_boundaries_and_ignores_zero`; `(size - 1)` -> `size + 1` —
+только `adjusted_to_source_handles_zero_powers_and_caps`; `needed == 0` -> `!=` — только
+`window_blocks_for_pins_the_shift_and_zero_source`; `wlog + 1` -> `wlog - 1` — только
+`display_line_with_uses_the_reference_fallbacks`; `17 + trailing_zeros` -> `17 *` — только
+`from_level_pins_every_field_and_the_default_window_log`; подмена тела `implemented` на
+`[("", 0); 4]` — только `implemented_reports_the_four_varying_knobs`. У
+`for_named_level_refuses_best` единственный сайт (`:1503`, удаление второго арма `Best`)
+недостижим: тот же `panic!` стоит раньше в `min_match`, поэтому тест остаётся зелёным при
+этой мутации и документирует контракт, а не убивает её.

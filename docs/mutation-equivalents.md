@@ -136,3 +136,31 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 | `encoding/blocks/compressed.rs` | `derive_block_splits` `:2220` | `codes.len() <= 4` -> `>` | при `len <= 4` помощник всё равно возвращается на `end - start < 300`; при `len > 4` исходное условие ложно для обеих сторон, результат один |
 | `encoding/blocks/compressed.rs` | `derive_target_splits` `:2052` | `codes.len() < 2` -> `>` | для 0/1 последовательности цикл `.skip(1)` не делает ни одной итерации и возвращает пустой список, как ранний выход; для `>= 2` обе ветки идут дальше. `<=` и `==` убиты тестом с двумя кодами |
 | `encoding/blocks/compressed.rs` | `encode_sequences` `:1181` | `codes.len() > 1` -> `>= 1` | при `codes.len() == 1` срез `&codes[..0]` пуст, поэтому цикл не исполняется ни в одной ветке; при `> 1` обе ветки истинны |
+
+## Параметры кодировщика (`cargo-mutants`, снимок `84695de`)
+
+Разбор замера — `docs/mutation-baseline.md`, раздел «Долг `encoding/parameters.rs`: закрыто
+тестами». Новые golden-тесты убивают 82 из 128 выживших; 46 ниже меняют только эквивалентное
+выражение или недостижимую ветку. Строки — из снимка `84695de`.
+
+| файл | место | мутация | почему эквивалентна / недостижима |
+|---|---|---|---|
+| `encoding/parameters.rs` | `Strategy::opt_level` `:166` | delete match arm `BtOpt` | оставшийся `_ => 0` возвращает то же `0` |
+| `encoding/parameters.rs` | `default_parameters` `:769:30`, `:775:14` | `<` -> `<=` в guard/`if level < 0` | уровень 0 уже пойман веткой `0 =>`; его `targetLength` и так 0, запись `-0` ничего не меняет |
+| `encoding/parameters.rs` | `default_parameters` `:784:32` | `<` -> `<=` в `total < 64` | при `total == 64` обе ветки дают `HASH_LOG_MIN` = 6 (`highbit32(63)+1`) |
+| `encoding/parameters.rs` | `default_parameters` `:789:23`, `:816:21`, `:819:22`, `:823:19` | `>` -> `>=`, `<` -> `<=` | при равенстве присваивается то же значение (window/hash/chain/10) |
+| `encoding/parameters.rs` | `default_parameters` `:795:43` | `dict == 0` -> `!=` | обе ветки вычисляют лог не меньше `windowLog`; если first half прошёл, условие возвращает сам `windowLog`, а если не прошёл — строка таблицы уже вписана в свой `windowLog` (`hash <= W+1`, `cycle <= W`), поэтому cap не срабатывает |
+| `encoding/parameters.rs` | `default_parameters` `:802:53` | `1 << 31` -> `1 >> 31` | заменяет вычисленный в ветке `else` лог на 31; в эту ветку попадают только без уменьшенного окна, а строка таблицы уже вписана в `W`, так что оба значения не режут таблицы |
+| `encoding/parameters.rs` | `default_parameters` `:805:49`, `:805:62` (`+` -> `*`) | `- 1` -> `+ 1`/`/ 1`, `+ 1` -> `* 1` | `else` при `dictAndWindowSize < 2^31` (без u32-обрезки); результат `>= windowLog`, а строка уже вписана в `W`; варианты только поднимают лог. `+ 1` -> `- 1` не эквивалентен и убит golden-строкой 12 уровня |
+| `encoding/parameters.rs` | `default_parameters` `:816:43`, `:1188:43`, `:1333:42`, with_window `:1058:43` | `+ 1` -> `* 1` в условии cap | условие `x > W` вместо `x > W + 1`; при `x == W + 1` ветка только записывает `W + 1`, то есть то же значение, а при остальных сравнениях результат совпадает |
+| `encoding/parameters.rs` | `default_parameters` `:832:29`, `:832:43` (3), `:834:31`, `:835:21` (`==`, `>=`) | условия row-finder cap | `max_hash_log = 32 - 8 + clamp(searchLog,4,6) >= 28`, а `hashLog` всех строк `<= 25` и размером только уменьшается: блок не меняет ничего. `-` -> `+` поднимает порог ещё выше; `>` -> `<` и `+` -> `-`/`*` не эквивалентны и убиты golden-таблицей |
+| `encoding/parameters.rs` | `with_window_log_and_dict` `:1058:21`, `:1069:26` | `>` -> `>=` | при равенстве `hashLog = D + 1` / `cycleLog = D` пишут то же значение |
+| `encoding/parameters.rs` | `adjusted_to_source` `:1176:31` | `<` -> `<=` в `size < 64` | при размере 64 оба пути дают `srcLog = 6`; для остальных размеров сравнения совпадают |
+| `encoding/parameters.rs` | `adjusted_to_source` `:1181:28`, `:1184:28`, `:1188:25`, `:1199:26` | `>` -> `>=`, `<` -> `<=` | при равенстве присваивается то же значение (window/10/hash/chain) |
+| `encoding/parameters.rs` | `for_numeric_level` `:1307:34` | `<` -> `<=` в guard отрицательных | ветка `0` стоит раньше |
+| `encoding/parameters.rs` | `for_numeric_level` `:1320:39` | `<` -> `<=` в `size < 64` | при 64 оба пути дают `srcLog = 6` |
+| `encoding/parameters.rs` | `for_numeric_level` `:1326:31`, `:1329:31`, `:1333:29`, `:1349:30`, `:1371:27` | `>` -> `>=`, `<` -> `<=` | при равенстве присваивается то же значение (window/10/hash/chain/cap) |
+| `encoding/parameters.rs` | `for_numeric_level` `:1386:44`, `:1392:36` | `>` -> `==`/`>=`, `>` -> `==`/`>=` | `searchLog` таблицы `>= 8` уже насыщает `chain_depth` в 255 (`(1 << 8) - 1`); локальный `depth` никогда не больше 255, поэтому `depth > 255` всегда ложно, а `== 255`/`>= 255` пишут те же 255 |
+| `encoding/parameters.rs` | `for_numeric_level` `:1408:42` | `<` -> `==`/`<=` в `row_min_match < floor` | ни одна строка `DEFAULT_PARAMETERS` не опускается ниже пола своего поиска: ветка не исполняется, а при равенстве оба варианта дают `floor` |
+| `encoding/parameters.rs` | `for_named_level` `:1503:13` | delete match arm `(Best, _)` | `panic!` для `Best` в `min_match` выше срабатывает раньше; удалённый арм недостижим |
+| `encoding/parameters.rs` | `for_named_level` `:1519:27` | `>` -> `>=` в `needed > window_cap` | при равенстве `needed = window_cap` присваивает то же значение |

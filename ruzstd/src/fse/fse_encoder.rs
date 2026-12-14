@@ -889,6 +889,23 @@ fn build_table_with_storage(
 mod fast_layout {
     use super::*;
 
+    /// `State::contains` answers whether a slot belongs to this state. Both halves of the range
+    /// are exclusive: with `&&` -> `||` every slot below `last_index` would be contained, and
+    /// with the body replaced by `true` there is no range at all. Nothing asked, so both survived
+    /// the whole suite; the representation is only built for tests and fuzz exports.
+    #[test]
+    fn a_state_contains_exactly_its_own_slot_range() {
+        let state = State {
+            num_bits: 2,
+            baseline: 10,
+            last_index: 13,
+            index: 7,
+        };
+        for idx in 0..=20 {
+            assert_eq!((10..=13).contains(&idx), state.contains(idx), "slot {idx}");
+        }
+    }
+
     /// The arithmetic transition must agree with the per-symbol representation entry
     /// for entry: same bits, same count, same next slot. Checked over every state of
     /// every symbol, for a table with a low-probability symbol and one dominant one.

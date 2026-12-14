@@ -1368,3 +1368,57 @@ remove --force` снёс рабочие деревья первого прого
 Гейты после правок: `sh scripts/tests.sh` — 824 passed, 0 failed, 12 сверок (9 single +
 3 mt), пропущено 0; `scripts/corpus-parity.sh` — 90 of 90 byte-identical;
 `cargo clippy --workspace -- -D warnings` — 0 замечаний.
+
+### Долг `encoding/blocks/compressed.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 642 сайта, 401 caught / 227 missed / 0 timeout / 14 unviable, score 0.639.
+Полный `cargo-mutants` после правок не перезапускался: в момент работы шла очередь `ZSTD-2.2`
+по фиксированному снимку. Каждая правка ниже проверена поодиночке в прогретом `target`
+(`cargo test --lib encoding::blocks::compressed::mutation_debt`), без пересечения с
+`mutshard-*`.
+
+Новые тесты (20 в `mutation_debt`: 19 исполняются в обычном прогоне и один под
+`instrumentation`, плюс расширение `literal_append`) закрывают следующие классы выживших:
+
+| функция | было missed | что закрыто тестом | осталось (эквивалент/фантом) |
+|---|---:|---|---:|
+| `compress_literals` | 41 | все ветки: fast/target, floor и `Valid`, RLE, sample/histogram эвристики, prefer-repeat, сравнение старой/новой таблицы, `single_stream`, форматы 10/14/18 бит, кэш описания, `minGain`-откат | 0 (ветка `table_written == false` не наблюдалась отдельным входом) |
+| `compress_block_split` | 27 | tiny <7, одиночный compressed/raw/RLE, RLE на первом блоке, target-split и splitter, возврат длины при ненулевом `start`, resolve repcode после raw-партиции | 0 |
+| `seqdump::take` + `push` | 18 | тест под `instrumentation` проверяет push/take и запись `collect_sequences` | 18 (фантом: фича не входит в `mutants.toml`) |
+| `estimate_sequences` | 16 | заголовки 1/2/3/4, of-default <=28 vs 29, `+=` потоков и описаний таблиц | 0 |
+| `estimate_literals` | 14 | raw/empty/RLE/63/64, noncompressible, optimal depth, повтор таблицы (включая внешний `&&`), jump 256, размеры 1024/16384 | 0 (ветка `new_total >= lit_size` не наблюдалась) |
+| `derive_splits_helper` | 14 | рекурсия `700 -> [175,350,525]`, границы 299/300, оба лимита `MAX_NB_BLOCK_SPLITS`, mid/арифметика | 0 (`<` -> `<=` на равенстве не найден перебором) |
+| `derive_target_splits` | 13 | целиком: пороги `<= target`/`>= src`, budget, точное равенство границы, len 1/2 | 1 (`< 2` -> `>`) |
+| `choose_table` | 11 | RLE/predefined/repeat/encoded со всеми guard'ами, `dynamic_min`, порог `most_frequent`, символ 255 | 1 (`>` -> `>=` в max) |
+| `estimate_stream` | 11 | все режимы, fallback 10 бит, max, extra-bits сдвиг | 1 (`>` -> `>=` в max) |
+| `fse_bit_cost` | 8 | все три transform-ветки, `None` на 0, `bad_cost`, точные стоимости | 0 |
+| `encode_seqnum` | 7 | все три ширины и границы 127/128/0x7FFF/0x8000/0x17EFF | 0 |
+| `resolve_repcode` | 7 | все 6 комбинаций `off_base` × `ll0` | 0 |
+| `estimate_block_size` | 6 | точные суммы для 1/128/300/32512 последовательностей | 0 |
+| `min_gain` | 5 | точные значения всех стратегий и границы `reference_index >= 8` | 0 |
+| строки 795 (`OF_DEFAULT` 5 × `delete -`) | 5 | точное сравнение `LL/ML/OF_DEFAULT` с RFC 8878 | 0 |
+| `cost_comparison` | 4 | все варианты стратегий | 0 |
+| `largest_count`, `estimate_chunk`, `extend_match_literals` | по 3 | прямой счёт, оба конца чанка, путь с запасом ёмкости | 3 в `extend_match_literals` (`<` -> `==`/`>`/`<=` в проверке capacity) |
+| `cached_or_built`, `encode_fse_table_modes`, `table_description_bytes` | по 2 | ключ кэша по трём полям, оба поля режимов, размер описания | 2 в `encode_fse_table_modes` (`\|` -> `^`) |
+| прочие по одной | 5 | `entropy_cost`/`cross_entropy_cost` (точные значения), golden split-кадры против zstd 1.6.0 | `collect_sequences` `:174` — фантом `instrumentation`; `derive_block_splits` и `encode_sequences` — эквивалентные условия |
+
+Golden-размеры в `golden_split_frames_match_the_reference_byte_for_byte`: четыре входа
+(`readme+acl`, `acl+inf`, `readme+rnd`, `mixed4`, 128 КиБ) на уровнях 16/17/19, длины и
+XXH64 кадров сняты с `zstd 1.6.0` (`build-bullseye`), совпадение байт в байт:
+
+| вход | L16 | L17 | L19 |
+|---|---|---|---|
+| `readme+acl` | 4895 | 4895 | 4899 |
+| `acl+inf` | 3193 | 3193 | 3199 |
+| `readme+rnd` | 19212 | 19212 | 19167 |
+| `mixed4` | 7371 | 7371 | 7392 |
+
+Ожидаемый итог после закрытия проверенных неэквивалентных мест: остаются 29
+эквивалентных/фантомных сайтов из `docs/mutation-equivalents.md` (19 `instrumentation`:
+18 `seqdump` + 1 `collect_sequences`; 3 `extend_match_literals`; 2
+`encode_fse_table_modes`; 1 `choose_table`; 1 `estimate_stream`; 1 `derive_block_splits`;
+1 `derive_target_splits`; 1 `encode_sequences`) и непроверенные границы: `<` -> `<=` на
+точном равенстве в `derive_splits_helper`, плюс ветки без наблюдённого входа
+(`new_total >= lit_size` в `estimate_literals`, `table_written == false` в
+`compress_literals`). При 29 оставшихся missed из 628 сайтов вне `unviable` это было бы
+599 caught / 0.954, но без полного перезамера число не заявляется как измеренное.

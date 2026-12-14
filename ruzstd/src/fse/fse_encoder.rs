@@ -906,6 +906,36 @@ mod fast_layout {
         }
     }
 
+    /// The ranges a symbol's states cover tile the whole table: no gap, no overlap.
+    ///
+    /// `last_index` is `baseline + 2^num_bits - 1`, and the decoder reads `num_bits` bits at the
+    /// baseline, so one state owns exactly that many incoming slots. Both mutations of the `- 1`
+    /// (`-> +`, `-> /`) widen every range by one and still pass every other test: the state
+    /// representation is built for tests and fuzz exports only.
+    #[test]
+    fn a_symbols_state_ranges_tile_the_whole_table() {
+        let probs = [16, 8, 0, 4, 2, 2];
+        let table = build_table_from_probabilities(&probs, 5);
+        for (symbol, states) in table.states.iter().enumerate().take(probs.len()) {
+            if probs[symbol] == 0 {
+                assert!(states.states.is_empty(), "unused symbol {symbol}");
+                continue;
+            }
+            let mut next = 0usize;
+            for state in &states.states {
+                assert_eq!(
+                    next, state.baseline,
+                    "symbol {symbol}: a gap or an overlap at slot {next}"
+                );
+                next = state.last_index + 1;
+            }
+            assert_eq!(
+                table.table_size, next,
+                "symbol {symbol}: the ranges must cover the table"
+            );
+        }
+    }
+
     /// The arithmetic transition must agree with the per-symbol representation entry
     /// for entry: same bits, same count, same next slot. Checked over every state of
     /// every symbol, for a table with a low-probability symbol and one dominant one.

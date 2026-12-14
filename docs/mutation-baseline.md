@@ -975,6 +975,16 @@ cargo mutants --config .cargo/mutants-codecs.toml --file ruzstd/src/encoding/lzm
 | `Strategy::reference_id` (fn-level), `min_match_floor` (fn-level), `display_line_with`, `for_named_level` | по 2 |
 | `Strategy::opt_level`, `CompressionParameters::from_level` | по 1 |
 
+**После тестов `ZSTD-2.2.3` (снимок `e4c813f` + `9dbc20c`) — перезамер, 4 шарда, 355 сайтов:**
+
+| | caught | missed | timeout | unviable | score |
+|---|---:|---:|---:|---:|---:|
+| до (`84695de`) | 213 | 128 | 0 | 14 | 0.625 |
+| после (`9dbc20c`) | **295** | **46** | 0 | 14 | **0.865** |
+
+46 оставшихся — классифицированы в `docs/mutation-equivalents.md` (эквивалентные и недостижимые).
+Расхождение с ожиданием агента (82 из 128 убито → 46 remain) — сошлось точно.
+
 ### Дефекты замера, найденные на снимке `7443efd` (история)
 
 Оба давали правдоподобные числа, у которых причина была не та, что в отчёте. Поэтому оба стоят

@@ -26,6 +26,14 @@ jobs:
           run: cargo hack check --workspace --feature-powerset --exclude-features rustc-dep-of-std
         - name: cargo hack clippy
           run: cargo hack clippy --workspace --feature-powerset --exclude-features rustc-dep-of-std
+        # The powerset step above lints only lib/bin targets. `--all-targets` cannot be folded into
+        # it: measured in `rust:1.99.1-bullseye`, `cargo hack clippy --workspace --all-targets
+        # --feature-powerset --exclude-features rustc-dep-of-std` enumerates 203 feature sets and
+        # stops at 1/203 after 5 s with 84 errors, because the first set is `--no-default-features`
+        # and the tests, examples and benches need `std`. Linting all targets once with every
+        # feature covers them instead and takes 3 s warm (0 warnings).
+        - name: clippy (all targets)
+          run: cargo clippy --workspace --all-targets --features cli,dict_builder,zlib,lz4,lzma,fuzz_exports -- -D warnings
         - name: cargo hack test
           run: cargo hack test --workspace --feature-powerset --exclude-features rustc-dep-of-std
         - name: Verify MSRV (cli)

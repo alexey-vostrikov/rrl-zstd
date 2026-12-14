@@ -3537,7 +3537,7 @@ fn an_interrupt_removes_the_created_output_and_exits_two() {
         .args(["-INT", &child.id().to_string()])
         .status()
         .expect("kill -INT");
-    assert!(signalled.success(), "kill -INT failed: {signalled}");
+    assert!(signalled.success(), "kill -INT failed: {}", signalled);
     let status = child.wait().expect("wait");
     assert_eq!(Some(2), status.code(), "INThandler exits 2");
     assert!(

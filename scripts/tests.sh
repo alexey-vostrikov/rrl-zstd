@@ -26,6 +26,10 @@
 #   was skipped, if no MT-layout comparison was made, or if `RRL_REQUIRE_REFERENCE=1` and
 #   `сверок с эталоном` is zero. There is no green no-reference path any more: the MT layout is a
 #   required half of the gate, not an optional extra.
+#
+# CLIPPY. This script runs the tests only and does not lint. The clippy gate lives only in CI
+# (`.github/workflows/ci.yml`): the feature-powerset step covers lib/bin targets, and a separate
+# all-targets step with every feature covers tests, examples and benches.
 set -u
 
 cd "$(dirname "$0")/.." || exit 1

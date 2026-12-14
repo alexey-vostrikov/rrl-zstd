@@ -29,6 +29,20 @@ pub(crate) fn next_position(mut p: usize, table_size: usize) -> usize {
 }
 
 #[test]
+#[should_panic(expected = "assertion")]
+fn check_tables_rejects_a_mismatched_encoder() {
+    // The oracle has to fail on a wrong table, not only pass on a right one. Without this, a
+    // mutation that empties `check_tables` is invisible: every table then "matches".
+    let probs = &[0, 0, -1, 3, 2, 2, (1 << 6) - 8];
+    let mut dec_table = FSETable::new(255);
+    dec_table.build_from_probabilities(6, probs).unwrap();
+    let other = &[0, 0, -1, 4, 1, 2, 56];
+    let enc_table = fse_encoder::build_table_from_probabilities(other, 6);
+
+    check_tables(&dec_table, &enc_table);
+}
+
+#[test]
 fn tables_equal() {
     let probs = &[0, 0, -1, 3, 2, 2, (1 << 6) - 8];
     let mut dec_table = FSETable::new(255);
@@ -54,7 +68,11 @@ fn check_tables(dec_table: &fse_decoder::FSETable, enc_table: &fse_encoder::FSET
 
 #[test]
 fn roundtrip() {
-    round_trip(&(0..64).collect::<alloc::vec::Vec<_>>());
+    assert_eq!(
+        round_trip(&(0..64).collect::<alloc::vec::Vec<_>>()),
+        64,
+        "a 64-byte mixed input must be round-tripped, not skipped"
+    );
     let mut data = alloc::vec![];
     data.extend(0..32);
     data.extend(0..32);
@@ -68,7 +86,11 @@ fn roundtrip() {
     data.extend(100..255);
     data.extend(20..32);
     data.extend(20..32);
-    round_trip(&data);
+    assert_eq!(
+        round_trip(&data),
+        data.len(),
+        "the long mixed input must be round-tripped, not skipped"
+    );
 
     #[cfg(feature = "std")]
     if std::fs::exists("fuzz/artifacts/fse").unwrap_or(false) {
@@ -85,20 +107,26 @@ fn roundtrip() {
 ///
 /// Encodes the data with a table built from that data
 /// Decodes the result again by first decoding the table and then the data
-/// Asserts that the decoded data equals the input
+/// Asserts that the decoded data equals the input.
+///
+/// Returns the number of symbols that were round-tripped, and `0` for the inputs the
+/// helper deliberately declines (shorter than 64 bytes, a single repeated byte). The
+/// count is what lets a caller assert that a case was actually exercised: with the
+/// plain `()` return, every one of the early exits is invisible and a mutation that
+/// turns "round-trip this" into "do nothing" keeps the suite green.
 #[cfg(any(test, feature = "fuzz_exports"))]
-pub fn round_trip(data: &[u8]) {
+pub fn round_trip(data: &[u8]) -> usize {
     use crate::bit_io::{BitReaderReversed, BitWriter};
     use fse_encoder::FSEEncoder;
 
     if data.len() < 2 {
-        return;
+        return 0;
     }
     if data.iter().all(|x| *x == data[0]) {
-        return;
+        return 0;
     }
     if data.len() < 64 {
-        return;
+        return 0;
     }
 
     let mut writer = BitWriter::new();
@@ -146,4 +174,5 @@ pub fn round_trip(data: &[u8]) {
     assert_eq!(&decoded, data);
 
     assert_eq!(br.bits_remaining(), 0);
+    data.len()
 }

@@ -410,7 +410,10 @@ mod tests {
             table.symbol_probabilities.is_empty(),
             "the probabilities must be empty"
         );
-        assert!(table.symbol_counter.is_empty(), "the counters must be empty");
+        assert!(
+            table.symbol_counter.is_empty(),
+            "the counters must be empty"
+        );
         assert_eq!(0, table.accuracy_log);
 
         table.build_from_probabilities(6, probs).unwrap();

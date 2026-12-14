@@ -98,7 +98,10 @@ fn level_nineteen_is_level_nine() {
     for plain in [false, true] {
         let nineteen = compress(19, plain, &text()).expect("compress at 19");
         let nine = compress(9, plain, &text()).expect("compress at 9");
-        assert_eq!(nineteen, nine, "plain={plain}: -19 must be the level-9 frame");
+        assert_eq!(
+            nineteen, nine,
+            "plain={plain}: -19 must be the level-9 frame"
+        );
         assert_eq!(nineteen, fixture(plain, 9, false), "plain={plain}");
     }
 }

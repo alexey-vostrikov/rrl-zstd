@@ -139,9 +139,18 @@ fn the_window_edge_decides_whether_a_distant_repeat_is_found() {
     // Level 9 is not a distinct payload: zlib clamps anything above `Z_BEST_COMPRESSION` to 9, and
     // levels 5 and 9 emit the same bytes for this input, which is the reference's own behaviour.
     for (level, expected) in [
-        (1, include_bytes!("fixtures/gzip/window_edge_L1.deflate").as_slice()),
-        (5, include_bytes!("fixtures/gzip/window_edge_L5.deflate").as_slice()),
-        (9, include_bytes!("fixtures/gzip/window_edge_L5.deflate").as_slice()),
+        (
+            1,
+            include_bytes!("fixtures/gzip/window_edge_L1.deflate").as_slice(),
+        ),
+        (
+            5,
+            include_bytes!("fixtures/gzip/window_edge_L5.deflate").as_slice(),
+        ),
+        (
+            9,
+            include_bytes!("fixtures/gzip/window_edge_L5.deflate").as_slice(),
+        ),
     ] {
         let payload = Deflater::new(level).unwrap().compress(&input);
         assert_eq!(

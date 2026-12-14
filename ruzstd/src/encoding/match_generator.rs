@@ -13075,8 +13075,7 @@ mod greedy_golden {
         let mut driver = MatchGeneratorDriver::new(block, slices);
         driver.reset_with(&parameters);
         if let Some(dictionary) = dictionary {
-            let row =
-                CompressionParameters::for_size(level, Some((dictionary.len() + 500) as u64));
+            let row = CompressionParameters::for_size(level, Some((dictionary.len() + 500) as u64));
             driver.set_dictionary_table_hash_log(row.hash_log.unwrap_or(0));
             driver.set_dictionary_table_chain_log(row.chain_log.unwrap_or(0));
             driver.set_dictionary_parameters(row);
@@ -13127,8 +13126,7 @@ mod greedy_golden {
                 covered
             );
             assert_eq!(
-                state,
-                trace.state,
+                state, trace.state,
                 "{name}, блок {index}: состояние таблиц/повторов изменилось"
             );
             assert_eq!(
@@ -13347,13 +13345,7 @@ mod greedy_golden {
         tree.prepare();
         tree.dict_low = WINDOW_START_INDEX;
         tree.dict_end = dictionary_end;
-        tree.update_tree(
-            &data,
-            dictionary_end - 8,
-            64,
-            mls,
-            dictionary_end,
-        );
+        tree.update_tree(&data, dictionary_end - 8, 64, mls, dictionary_end);
         data.extend_from_slice(source);
         (data, tree, dictionary_end)
     }
@@ -13380,13 +13372,7 @@ mod greedy_golden {
             &mut out,
         );
         out.iter()
-            .map(|candidate| {
-                (
-                    candidate.off_base,
-                    candidate.offset,
-                    candidate.length,
-                )
-            })
+            .map(|candidate| (candidate.off_base, candidate.offset, candidate.length))
             .collect()
     }
 
@@ -13438,5 +13424,4 @@ mod greedy_golden {
             );
         }
     }
-
 }

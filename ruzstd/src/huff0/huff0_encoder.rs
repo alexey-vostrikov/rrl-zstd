@@ -1211,20 +1211,26 @@ mod weight_table_regressions {
     }
 
     /// Round-trips one huffman block through our own decoder.
-    fn round_trips(data: &[u8]) -> bool {
+    ///
+    /// `None` means the input was skipped (too short, a single repeated byte, or a table the
+    /// encoder declines) and says nothing about the decoder. `Some(true)` is the only answer
+    /// that has checked something, so callers compare against `Some(true)` rather than against
+    /// `true`: a helper that silently turns "do nothing" into success cannot be distinguished
+    /// otherwise.
+    fn round_trips(data: &[u8]) -> Option<bool> {
         if data.len() < 2 || data.iter().all(|x| *x == data[0]) {
-            return true;
+            return None;
         }
         let mut writer = BitWriter::new();
         let encoder_table = HuffmanTable::build_from_data(data);
         let mut encoder = HuffmanEncoder::new(&encoder_table, &mut writer);
         if !encoder.encode(data, true) {
-            return true;
+            return None;
         }
         let encoded = writer.dump();
         let mut decoder_table = super::super::huff0_decoder::HuffmanTable::new();
         let Ok(table_bytes) = decoder_table.build_decoder(&encoded) else {
-            return false;
+            return Some(false);
         };
         let mut br = BitReaderReversed::new(&encoded[table_bytes as usize..]);
         let mut skipped = 0;
@@ -1242,7 +1248,7 @@ mod weight_table_regressions {
             decoded.push(decoder.decode_symbol());
             decoder.next_state(&mut br);
         }
-        decoded == data
+        Some(decoded == data)
     }
 
     /// Deterministic LCG, so the failing cases are reproducible.
@@ -1264,14 +1270,54 @@ mod weight_table_regressions {
     fn uniform_and_ascending_histograms() {
         for size in 2..512usize {
             let uniform = alloc::vec![123u8; size];
-            assert!(round_trips(&uniform), "uniform size {size}", size = size);
-            let ascending: Vec<u8> = (0..size).map(|x| x as u8).collect();
-            assert!(
-                round_trips(&ascending),
-                "ascending size {size}",
+            assert_eq!(
+                None,
+                round_trips(&uniform),
+                "uniform size {size} is declined, not checked",
                 size = size
             );
+            let ascending: Vec<u8> = (0..size).map(|x| x as u8).collect();
+            let got = round_trips(&ascending);
+            assert_ne!(
+                Some(false),
+                got,
+                "ascending size {size} must decode",
+                size = size
+            );
+            // A 256-symbol alphabet has no weight table the encoder will describe, so the
+            // helper declines it; every size below has to actually run.
+            if size < 256 {
+                assert_eq!(
+                    Some(true),
+                    got,
+                    "ascending size {size} must be checked, not skipped",
+                    size = size
+                );
+            }
         }
+    }
+
+    /// The reference check has to fail on a frame the reference rejects, otherwise
+    /// `reference_decodes` returning a constant `true` is indistinguishable from a real answer.
+    /// A byte flipped in the middle of a frame is either a checksum error or a different payload;
+    /// either way the answer is `false`.
+    #[test]
+    fn the_reference_rejects_a_corrupted_frame() {
+        let literals = b"the reference must reject this corrupted frame";
+        let blob = compress_to_vec(literals.as_slice(), CompressionLevel::Fastest);
+        let mut corrupted = blob.clone();
+        let at = corrupted.len() / 2;
+        corrupted[at] ^= 0xFF;
+        assert!(
+            !reference_decodes(&corrupted, literals),
+            "a corrupted frame must not be reported as decoded"
+        );
+        // A valid frame that decodes to other bytes must fail too: the helper has to compare
+        // the output, not only the exit status.
+        assert!(
+            !reference_decodes(&blob, b"not what the frame holds"),
+            "a frame for different bytes must not be reported as decoded"
+        );
     }
 
     /// Skewed literal histograms (the shape of the Huffman weight table with a

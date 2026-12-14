@@ -1026,19 +1026,23 @@ mod normalization {
     /// its decrement) still hang and stay timeouts, because that loop then never ends.
     #[test]
     fn the_last_resort_pass_walks_the_alphabet_to_place_the_remainder() {
-        let mut counts = alloc::vec![1usize; 20];
+        // The zero-count symbols are at both ends on purpose: the walk must skip the leading
+        // one without consuming a slot (`norm[s] > 0`), which a `>=` there would not.
+        let mut counts = alloc::vec![0usize];
+        counts.extend([1usize; 20]);
         counts.extend([10usize; 10]);
-        counts.extend([0usize; 2]);
+        counts.push(0);
         let total: usize = counts.iter().sum();
 
         let mut buffer = [0i32; 256];
         fse_normalize_count(5, &counts, total, false, &mut buffer);
         let norm = &buffer[..counts.len()];
 
-        let mut expected = alloc::vec![1i32; 30];
-        expected[0] = 2;
-        expected[1] = 2;
-        expected.extend([0i32; 2]);
+        let mut expected = alloc::vec![1i32; 28];
+        expected.insert(0, 2);
+        expected.insert(0, 2);
+        expected.insert(0, 0);
+        expected.push(0);
         assert_eq!(expected, norm);
     }
 

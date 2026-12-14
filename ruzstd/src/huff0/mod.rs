@@ -84,6 +84,15 @@ fn roundtrip() {
         2,
         "the two-symbol input sits exactly on the length guard and must not be skipped"
     );
+    // These four bytes end with exactly seven zero padding bits, so the end-marker scan consumes
+    // eight. Eight is legal (`> 8` is the corruption test); `>=` or `==` here would reject a
+    // stream the encoder itself produced. Found by scanning every input length.
+    let padded: alloc::vec::Vec<u8> = (0..4).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+    assert_eq!(
+        round_trip(&padded),
+        4,
+        "seven padding zeros before the end marker are legal"
+    );
 
     for size in 2..512 {
         use alloc::vec;

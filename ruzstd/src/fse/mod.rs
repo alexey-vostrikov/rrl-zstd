@@ -73,6 +73,21 @@ fn roundtrip() {
         64,
         "a 64-byte mixed input must be round-tripped, not skipped"
     );
+    assert_eq!(
+        round_trip(&[7u8; 200]),
+        0,
+        "a single repeated byte is declined, not encoded"
+    );
+    // A stream that ends with exactly seven zero padding bits, so the end-marker scan consumes
+    // eight bits before it sees the `1`. Eight is legal (`> 8` is the corruption test); a `>=`
+    // here would reject a stream the encoder itself produced, and an `==` would make the scan
+    // stop one bit early. Found by scanning every input length, not by guessing.
+    let padded: alloc::vec::Vec<u8> = (0..75).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+    assert_eq!(
+        round_trip(&padded),
+        padded.len(),
+        "seven padding zeros before the end marker are legal"
+    );
     let mut data = alloc::vec![];
     data.extend(0..32);
     data.extend(0..32);

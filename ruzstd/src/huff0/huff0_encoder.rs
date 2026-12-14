@@ -916,6 +916,28 @@ fn huffman() {
     assert_eq!(table.codes[5], (1, 4));
 }
 
+/// `HUF_getNbBitsFromCTable`: the code length the optimal parser prices a symbol with.
+///
+/// `huffman` asserts the `(code, length)` pairs themselves, but nothing read the accessor, so
+/// replacing its body with `0` or `1` survived the whole suite: a flat cost only changes which
+/// sequences the parser prefers, never whether the frame decodes.
+#[test]
+fn the_code_length_accessor_agrees_with_the_table() {
+    let table = HuffmanTable::build_from_weights(&[2, 2, 2, 1, 1]);
+    let lengths: alloc::vec::Vec<u32> = (0..5).map(|symbol| table.nb_bits(symbol)).collect();
+    assert_eq!(alloc::vec![2, 2, 2, 3, 3], lengths);
+
+    let table = HuffmanTable::build_from_weights(&[4, 3, 2, 0, 1, 1]);
+    let lengths: alloc::vec::Vec<u32> = (0..6).map(|symbol| table.nb_bits(symbol)).collect();
+    assert_eq!(alloc::vec![1, 2, 3, 0, 4, 4], lengths);
+
+    assert_eq!(
+        0,
+        table.nb_bits(7),
+        "a symbol the table does not name has no code length"
+    );
+}
+
 /// Distributes weights that add up to a clean power of two
 #[cfg(test)]
 fn distribute_weights(amount: usize) -> Vec<usize> {

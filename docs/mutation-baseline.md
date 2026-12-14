@@ -820,7 +820,7 @@ cargo mutants --config .cargo/mutants-codecs.toml --file ruzstd/src/encoding/lzm
 
 | кодек | мутация | cargo test | паритетный скрипт |
 |---|---|---|---|
-| `lzma` | `MAX_LEVEL` 9 → 8 | `--lib ... lzma::tests`: **4 passed**; `--test=cli ... lzma`: **1 passed** — обе слепы; `--test=lzma_upstream`: **3 failed, 1 passed** | `lzma-parity: 185 passed, 22 failed` |
+| `lzma` | `MAX_LEVEL` 9 → 8 | `--lib ... lzma::tests`: **4 passed**; весь `--test=cli`: **84 passed** — обе слепы; `--test=lzma_upstream`: **3 failed, 1 passed** | `lzma-parity: 185 passed, 22 failed` |
 | `inflate` | `nlen = ... + 257` → `+ 256` | `gzip_decoder`: **5 failed, 5 passed** (exit 101) | `gzip parity: 40 of 40 identical, 15 of 40 decoded` |
 | `lz4` | `ML_MASK` 15 → 14 | `lz4_upstream`: **1 failed, 7 passed, 1 ignored**; `lz4_decoder`: **7 failed, 9 passed** | `lz4-parity: 42 passed, 16 failed` |
 

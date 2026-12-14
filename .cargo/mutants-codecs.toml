@@ -27,9 +27,9 @@
 #             Before this target existed, `encoding/lzma.rs` was reachable only through
 #             tests/cli.rs, which needs `cli` and therefore the other config: a lzma mutant there
 #             could come back MISSED for the absence of a target rather than for weak tests.
-#             Measured: `MAX_LEVEL` 9 -> 8 is missed by the four lib unit tests and by the CLI
-#             round-trip test (`cargo test --test=cli ... lzma`: 1 passed), and caught by this
-#             target and by `scripts/lzma-parity.sh` (22 of 207 cases differ).
+#             Measured: `MAX_LEVEL` 9 -> 8 is missed by the four lib unit tests and by the whole
+#             CLI suite (`cargo test --test=cli ...`: 84 passed, 0 failed), and caught by this
+#             target (3 of 4 failed) and by `scripts/lzma-parity.sh` (22 of 207 cases differ).
 # Leaving a target out was a real mistake, found by listing the test files against this line:
 # `encoding/lz4` and `decoding/lz4` were routed here, so they measured through the gzip targets and
 # their own 25 tests never ran.

@@ -101,30 +101,38 @@ fn repeating_a_call_gives_the_same_bytes() {
 ///
 /// `MIN_LOOKAHEAD` (`deflate.c`, `MIN_LOOKAHEAD = MAX_MATCH + MIN_MATCH + 1` = 262) does two jobs,
 /// and the second is the one nothing else here can see: it sets
-/// `MAX_DIST = W_SIZE - MIN_LOOKAHEAD`, the longest distance a match may reach. At 262 the ceiling
-/// is 32 506; at 256 it is 32 512 — a six-byte gap, and a match at a distance inside that gap is
-/// refused by the reference and accepted by the mutant.
+/// `MAX_DIST = W_SIZE - MIN_LOOKAHEAD`, the longest distance a match may reach.
 ///
-/// So the input repeats itself at exactly 32 510 bytes. Every other test in this file uses an
-/// input shorter than one window, where both values of the constant behave identically and the
-/// branch never runs; `scripts/gzip-parity.sh` does catch this mutation, but only because it feeds
-/// 128 KiB, and a script is invisible to the mutation runner.
+/// The distance matters to six bytes of the constant, and the constant is mutated in exactly those
+/// six bytes: `cargo-mutants` rewrites `MAX_MATCH + MIN_MATCH + 1` as `MAX_MATCH + MIN_MATCH - 1`,
+/// which is 262 -> 257 and moves the ceiling from 32 506 to 32 511. A repeat is therefore placed at
+/// 32 507 bytes: inside the gap, so the mutant finds it and the reference does not, and the payload
+/// halves (54 341 against 27 524 at level 1) rather than shifting by a few bytes.
 ///
-/// The fixtures are the reference's payloads: `zstd 1.6.0 --format=gzip` writes these exact bytes
-/// for this input, and this crate's own output matches them with `cmp`. They are compared whole,
-/// not by length. Length alone is not enough: the mutation at `dist - 1` (coding a match one byte
-/// too far) keeps the payload the same size, because `d_code(dist - 1)` and `d_code(dist + 1)`
-/// land in the same class with the same extra-bit width — only the bits differ. A size check
-/// reports that mutation as caught by nothing, while a byte check fails on it.
+/// Measured across the boundary with both binaries, repeat size against payload at level 1:
+/// 32 500 and 32 502-32 504 emit the same bytes with and without the mutation; 32 506 differs by
+/// 67 bytes; **32 507 halves**; 32 508 differs; 32 509 and above are identical again because both
+/// ceilings refuse the match. 32 507 is the size where the mutation cannot be argued away.
+///
+/// Every other test in this file feeds less than one window, where both values behave identically
+/// and the branch never runs; `scripts/gzip-parity.sh` does catch this mutation, but only because it
+/// feeds 128 KiB, and a script is invisible to the mutation runner — which is why the codec files
+/// are measured through `.cargo/mutants-codecs.toml`, whose test arguments include this target.
+///
+/// The fixtures are the reference's payloads: `zstd 1.6.0 --format=gzip` writes these exact bytes,
+/// and this crate's own output equals them. They are compared whole rather than by length: a
+/// mutation that codes a match one byte too far keeps the payload the same size, since
+/// `d_code(dist - 1)` and `d_code(dist + 1)` land in the same class with the same extra-bit width,
+/// and only the bits differ.
 #[test]
 fn the_window_edge_decides_whether_a_distant_repeat_is_found() {
     let mut x: u32 = 999;
-    let mut half = Vec::with_capacity(32_510);
-    for _ in 0..32_510 {
+    let mut half = Vec::with_capacity(32_507);
+    for _ in 0..32_507 {
         x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345) & 0x7fff_ffff;
         half.push(0x20 + ((x >> 16) % 95) as u8);
     }
-    let mut input = Vec::with_capacity(65_020);
+    let mut input = Vec::with_capacity(65_014);
     input.extend_from_slice(&half);
     input.extend_from_slice(&half);
 

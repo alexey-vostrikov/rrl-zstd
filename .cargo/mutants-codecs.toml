@@ -1,0 +1,27 @@
+# Measurement surface for the ported codecs: `deflate`, `inflate`, `lz4`, `lzma`.
+#
+# WHY THIS FILE EXISTS. The library surface (`.cargo/mutants.toml`) runs `--lib`, and the codecs
+# have no unit tests of their own: `encoding/deflate/mod.rs` contains zero `#[test]`. Everything
+# that checks them lives in `tests/`, which `--lib` does not run. So a mutant in deflate compiled,
+# ran a green suite that never touched the file, and was reported MISSED — 0 caught out of 38
+# verdicts, which reads as "the tests are blind" rather than "the tests did not run".
+#
+# Measured: `cargo test --test=deflate_upstream` catches `MIN_LOOKAHEAD` 262 -> 256 in 0.03 s
+# (`level 1: 27525 bytes, the reference's payload is 54346`), and catches `dist - 1` -> `dist + 1`
+# by bytes (`payload differs from the reference's bytes`). Under `--lib` neither test exists.
+#
+# `cargo-mutants --config` REPLACES the main config rather than merging with it, so the features
+# have to be repeated here. They are the same shipped set.
+#
+# Cost: the codec tests run per mutant. Measured on this machine, `deflate_upstream` alone is 0.1 s
+# of test time; `gzip_upstream` and `gzip_decoder` are the decoder's cases and add little. The
+# timeout in `scripts/mutshard.sh` (300 s) is several times the whole suite, so a cap cannot be
+# mistaken for a hang.
+features = ["dict_builder", "fuzz_exports", "zlib", "lz4", "lzma"]
+# The `--features` pair is repeated on purpose even though `features` above is applied too. Measured
+# with the config alone: `cargo test --no-run ... --test=deflate_upstream` ran, but the run step
+# reported `0s test` and every mutant came back MISSED — the target was built and not executed. With
+# the features also named in the test arguments the five tests run (`running 5 tests`, 0.06 s) and
+# the mutants are decided by them. Cheap insurance against an argument-order surprise in a future
+# cargo-mutants.
+additional_cargo_test_args = ["--test=deflate_upstream", "--test=gzip_upstream", "--test=gzip_decoder", "--test=gzip_zlib", "--features", "dict_builder,fuzz_exports,zlib,lz4,lzma"]

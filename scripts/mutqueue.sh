@@ -48,49 +48,52 @@ mkdir -p "$STATE/done" "$STATE/logs" "$STATE/tries"
 
 # Files measured first, in the order they were worth measuring: the biggest and the least covered.
 # Everything else under ruzstd/src is appended by `queue()` below, unless it is in LISTED.
-LISTED='match_generator\.rs$|deflate/mod\.rs$|inflate/mod\.rs$|inflate/tables\.rs$|lz4/mod\.rs$|lzma\.rs$|huff0_encoder\.rs$|fse_encoder\.rs$|sequence_section_decoder\.rs$|blocks/compressed\.rs$|huff0_decoder\.rs$|block_decoder\.rs$|frame_decoder\.rs$|decode_buffer\.rs$|fse_decoder\.rs$|sequence_execution\.rs$|decoding/frame\.rs$|frame_compressor\.rs$|frame_header\.rs$|dictionary/mod\.rs$|dictionary/cover\.rs$|dictionary/reservoir\.rs$|blocks/literals_section\.rs$|blocks/sequence_section\.rs$|literals_section_decoder\.rs$|cli/args\.rs$|cli/main\.rs$'
+LISTED='match_generator\.rs$|deflate/mod\.rs$|inflate/mod\.rs$|inflate/tables\.rs$|lz4/mod\.rs$|lzma\.rs$|huff0_encoder\.rs$|fse_encoder\.rs$|sequence_section_decoder\.rs$|blocks/compressed\.rs$|huff0_decoder\.rs$|block_decoder\.rs$|frame_decoder\.rs$|decode_buffer\.rs$|fse_decoder\.rs$|sequence_execution\.rs$|decoding/frame\.rs$|frame_compressor\.rs$|frame_header\.rs$|dictionary/mod\.rs$|dictionary/cover\.rs$|dictionary/reservoir\.rs$|blocks/literals_section\.rs$|blocks/sequence_section\.rs$|literals_section_decoder\.rs$|cli/args\.rs$|cli/main\.rs$|parameters\.rs$|ldm\.rs$|cli/bench\.rs$|decoding/legacy\.rs$'
 
 queue() {
   # Order by what yields the most new information per hour, not by size alone.
   #
-  # `match_generator.rs` is deliberately LAST despite being the largest (4214 of 13226 sites, a
-  # third of the crate): it was already measured once for 16 hours, and that run is recorded in
-  # `docs/mutation-baseline.md` as history. Re-measuring it first would spend another 16 hours
-  # before a single new file is reported. Last place means the first day produces numbers for
-  # every other file, and the one already-known debt is re-confirmed at the end.
+  # ALREADY MEASURED AND VALID — not in the printf list and excluded from the `find` below, so this
+  # run does not spend hours re-confirming them: `deflate/mod.rs` (759 sites, 0.782),
+  # `lzma.rs` (38, 0.421), the entropy layer (`huff0_encoder` 514, `fse_encoder` 391,
+  # `huff0_decoder` 156, `fse_decoder` 136, `fse/mod.rs` 37, `huff0/mod.rs` 21) and `cli/args.rs` +
+  # `cli/main.rs` (840, 0.940). Their numbers are in `docs/mutation-baseline.md` with the snapshot.
   #
-  # The codes added after the baseline was taken (`deflate`, `inflate`, `lz4`, `lzma`) were never
-  # measured at all — they are in no table and their mutation sites are large — so they lead.
+  # NEXT are the files with no measurement at all, largest first: compressed 642, parameters 355,
+  # frame_compressor 354, ldm 306, lz4 286+266, frame_decoder 228, inflate 208, sequence section
+  # decoder 181, bench 175, inflate/tables 155.
+  #
+  # LAST are the two whose numbers went stale because the code changed after the run: `legacy.rs`
+  # (750 sites, 2.6 refactored it) and `match_generator.rs` (4214 sites — a third of the crate,
+  # 16 hours, refactored by 2.6 and given nine digest tests by 2.3). Putting them at the end means
+  # the first day produces numbers for everything else before the one long re-run starts.
   printf '%s\n' \
-    ruzstd/src/encoding/deflate/mod.rs \
-    ruzstd/src/decoding/inflate/mod.rs \
-    ruzstd/src/decoding/inflate/tables.rs \
+    ruzstd/src/encoding/blocks/compressed.rs \
+    ruzstd/src/encoding/parameters.rs \
+    ruzstd/src/encoding/frame_compressor.rs \
+    ruzstd/src/encoding/ldm.rs \
     ruzstd/src/encoding/lz4/mod.rs \
     ruzstd/src/decoding/lz4/mod.rs \
-    ruzstd/src/encoding/lzma.rs \
-    ruzstd/src/huff0/huff0_encoder.rs \
-    ruzstd/src/fse/fse_encoder.rs \
-    ruzstd/src/decoding/sequence_section_decoder.rs \
-    ruzstd/src/encoding/blocks/compressed.rs \
-    ruzstd/src/huff0/huff0_decoder.rs \
-    ruzstd/src/decoding/block_decoder.rs \
     ruzstd/src/decoding/frame_decoder.rs \
+    ruzstd/src/decoding/inflate/mod.rs \
+    ruzstd/src/decoding/sequence_section_decoder.rs \
+    ruzstd/src/cli/bench.rs \
+    ruzstd/src/decoding/inflate/tables.rs \
+    ruzstd/src/decoding/block_decoder.rs \
     ruzstd/src/decoding/decode_buffer.rs \
-    ruzstd/src/fse/fse_decoder.rs \
     ruzstd/src/decoding/sequence_execution.rs \
     ruzstd/src/decoding/frame.rs \
-    ruzstd/src/encoding/frame_compressor.rs \
     ruzstd/src/encoding/frame_header.rs \
     ruzstd/src/dictionary/mod.rs \
     ruzstd/src/dictionary/cover.rs \
     ruzstd/src/dictionary/reservoir.rs \
     ruzstd/src/blocks/literals_section.rs \
     ruzstd/src/blocks/sequence_section.rs \
-    ruzstd/src/decoding/literals_section_decoder.rs \
-    ruzstd/src/cli/args.rs \
-    ruzstd/src/cli/main.rs \
-    ruzstd/src/encoding/match_generator.rs
+    ruzstd/src/decoding/literals_section_decoder.rs
   ( cd "$REPO" && find ruzstd/src -name '*.rs' | sort ) | grep -v -E "$LISTED"
+  printf '%s\n' \
+    ruzstd/src/decoding/legacy.rs \
+    ruzstd/src/encoding/match_generator.rs
 }
 
 # Files with no mutation sites at all: `mod.rs` re-exports, `lib.rs`, the std I/O shim.

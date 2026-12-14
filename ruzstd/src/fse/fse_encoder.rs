@@ -953,6 +953,48 @@ mod normalization {
         norm.iter().map(|&p| if p < 0 { 1 } else { p }).sum()
     }
 
+    /// A tie for the largest probability keeps the FIRST symbol, because the reference scans
+    /// with a strict `>`. With `>=` the remainder lands on the last of the tied symbols - still a
+    /// valid table, which is why round-trip and size tests never saw it.
+    ///
+    /// `[10, 10, 10, 1]` in a 32-slot table: the three 10s each round to 10 slots and the 1
+    /// rounds to 1, so one slot is left over and goes to symbol 0.
+    #[test]
+    fn a_tie_for_the_largest_probability_keeps_the_first_symbol() {
+        let counts = [10usize, 10, 10, 1];
+        let total: usize = counts.iter().sum();
+        let mut buffer = [0i32; 256];
+        fse_normalize_count(5, &counts, total, false, &mut buffer);
+        assert_eq!(&[11, 10, 10, 1], &buffer[..4]);
+    }
+
+    /// The last-resort pass of `FSE_normalizeM2` spreads the remainder one slot at a time over
+    /// the symbols that already have a slot, walking the alphabet in a cycle.
+    ///
+    /// It needs a histogram where every non-zero symbol ends up with a small explicit count and
+    /// the zero-count symbols keep `Distributed` short of the alphabet length: 20 symbols of
+    /// count 1 and 10 of count 10 in a 32-slot table, plus two zeros. The remainder is two slots,
+    /// so symbols 0 and 1 take one each. Eight mutations of that loop survived the whole suite
+    /// before this test; the two that make `ToDistribute` grow (`-=` -> `+=` and `-=` -> `/=` in
+    /// its decrement) still hang and stay timeouts, because that loop then never ends.
+    #[test]
+    fn the_last_resort_pass_walks_the_alphabet_to_place_the_remainder() {
+        let mut counts = alloc::vec![1usize; 20];
+        counts.extend([10usize; 10]);
+        counts.extend([0usize; 2]);
+        let total: usize = counts.iter().sum();
+
+        let mut buffer = [0i32; 256];
+        fse_normalize_count(5, &counts, total, false, &mut buffer);
+        let norm = &buffer[..counts.len()];
+
+        let mut expected = alloc::vec![1i32; 30];
+        expected[0] = 2;
+        expected[1] = 2;
+        expected.extend([0i32; 2]);
+        assert_eq!(expected, norm);
+    }
+
     /// `FSE_minTableLog` is the smaller of two bounds: one from the source size, one from the
     /// alphabet. Everything below depends on it, and an off-by-one in either branch pushes the
     /// table log past what the input can describe.

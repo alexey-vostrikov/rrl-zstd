@@ -303,6 +303,29 @@ if [ "$DUPLICATES" -ne 0 ]; then
 fi
 printf '\n'
 
+# A SECOND RUN OVERWRITES THE FIRST. The worktrees are per `SHARD_PREFIX`, not per pid: a run with
+# the default prefix removes and re-adds `~/.cache/rrl/wt-shard0..3` and then deletes their
+# `mutants.out`. Start a second run while the first is alive and the first's shards lose their
+# result files mid-flight; the report then fails its own consistency check. Measured twice:
+#
+#   mutants: site count mismatch — --list says 391, outcomes cover 2
+#   ruzstd/src/fse/fse_encoder.rs     ERROR xtask mutants report failed
+#
+# ...after three shards had produced 584 verdicts. The same collision at the CPU level (six shard
+# containers, load 24 on 18 cores) also inflates the timeout count, so the loss is not only the
+# summary: the verdicts themselves are polluted.
+#
+# `SHARD_PREFIX` is the supported way to run two at once (see line 92); without it, refuse. Exit 4
+# so the caller does not mark the file `done` — a measurement that was clobbered is not one.
+foreign=$(docker ps --filter name=mutshard- --format '{{.Names}}' 2>/dev/null \
+          | grep -v -- "-$$$" | head -1)
+if [ -n "$foreign" ]; then
+  printf 'ERROR: %s is running; the worktrees are shared, so this run would overwrite its results\n' \
+    "$foreign" >&2
+  printf '       wait for it to finish, or set SHARD_PREFIX=something- to get separate worktrees\n' >&2
+  exit 4
+fi
+
 pids=(); idx=()
 for entry in "${SHARD_RES[@]}"; do
   i=${entry%%:*}; rx=${entry#*:}
@@ -324,7 +347,7 @@ for entry in "${SHARD_RES[@]}"; do
   fi
   mkdir -p "$cache"
   log="$STATE/logs/shard${i}_$tag.log"
-  run_in_container "mutshard-$i-$$" "$wt" "$cache" \
+  run_in_container "mutshard-${SHARD_PREFIX}$i-$$" "$wt" "$cache" \
     "cd /w && cargo mutants $CONFIG_OPT --file $FILE -j 1 --re '\\.rs:$rx:' --timeout $TIMEOUT" \
     > "$log" 2>&1 &
   pids+=($!); idx+=("$i")

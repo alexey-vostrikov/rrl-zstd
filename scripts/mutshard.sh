@@ -153,6 +153,12 @@ case "$FILE" in
     CONFIG_FILE=.cargo/mutants-cli.toml
     TEST_ARGS="--test=cli+--bin=zstd"
     ;;
+  ruzstd/src/encoding/deflate/*|ruzstd/src/decoding/inflate/*|\
+  ruzstd/src/encoding/lz4/*|ruzstd/src/decoding/lz4/*|ruzstd/src/encoding/lzma*)
+    CONFIG_OPT="--config .cargo/mutants-codecs.toml"
+    CONFIG_FILE=.cargo/mutants-codecs.toml
+    TEST_ARGS="$(sed -n 's/^additional_cargo_test_args *= *\[\(.*\)\]/\1/p' "$CONFIG_FILE" | head -1 | tr -d '"')"
+    ;;
   *)
     CONFIG_OPT=""
     CONFIG_FILE=.cargo/mutants.toml

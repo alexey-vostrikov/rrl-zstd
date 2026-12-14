@@ -317,7 +317,12 @@ printf '\n'
 #
 # `SHARD_PREFIX` is the supported way to run two at once (see line 92); without it, refuse. Exit 4
 # so the caller does not mark the file `done` — a measurement that was clobbered is not one.
-foreign=$(docker ps --filter name=mutshard- --format '{{.Names}}' 2>/dev/null \
+#
+# The filter carries the prefix: with SHARD_PREFIX=pr- the worktrees are wt-pr-shardN and the
+# containers mutshard-pr-N, so a prefixed run is genuinely isolated and must not be refused because
+# the unprefixed queue is busy. Measured need: re-measuring one file after a test commit while the
+# queue keeps working the rest.
+foreign=$(docker ps --filter "name=mutshard-${SHARD_PREFIX}" --format '{{.Names}}' 2>/dev/null \
           | grep -v -- "-$$$" | head -1)
 if [ -n "$foreign" ]; then
   printf 'ERROR: %s is running; the worktrees are shared, so this run would overwrite its results\n' \

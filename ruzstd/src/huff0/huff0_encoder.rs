@@ -916,6 +916,55 @@ fn huffman() {
     assert_eq!(table.codes[5], (1, 4));
 }
 
+/// `huf_optimal_table_log` lowers the table log for a short source from the source-size
+/// bound, not from the alphabet. A power of two is where `src_size - 1` and `src_size` differ:
+/// `highbit32(1023) = 9` asks for 8 bits, and shifting that one byte either way asks for 9.
+#[test]
+fn the_optimal_table_log_answers_the_source_size() {
+    assert_eq!(8, huf_optimal_table_log(1024, 15));
+    assert_eq!(7, huf_optimal_table_log(300, 15));
+    assert_eq!(5, huf_optimal_table_log(64, 15));
+    assert_eq!(5, huf_optimal_table_log(4, 1));
+    // A one-byte source is RLE and the alphabet bound is the floor.
+    assert_eq!(5, huf_optimal_table_log(1, 0));
+}
+
+/// The optimal-depth probe walks `min_table_log ..= 11` and keeps the table with the smallest
+/// `description + payload`. On a skewed input it must land on this table, not on a different
+/// depth the probe's bookkeeping would pick if its comparisons drifted.
+#[test]
+fn the_optimal_probe_builds_the_skewed_table() {
+    let mut data = alloc::vec::Vec::new();
+    for (sym, reps) in [
+        (0u8, 100usize),
+        (1, 50),
+        (2, 25),
+        (3, 12),
+        (4, 6),
+        (5, 3),
+        (6, 2),
+        (7, 1),
+    ] {
+        for _ in 0..reps {
+            data.push(sym);
+        }
+    }
+    let table = HuffmanTable::build_from_data_optimal(&data);
+    assert_eq!(
+        alloc::vec![
+            (1, 1),
+            (1, 2),
+            (1, 3),
+            (1, 4),
+            (0, 6),
+            (1, 6),
+            (2, 6),
+            (3, 6)
+        ],
+        table.codes
+    );
+}
+
 /// `HUF_getNbBitsFromCTable`: the code length the optimal parser prices a symbol with.
 ///
 /// `huffman` asserts the `(code, length)` pairs themselves, but nothing read the accessor, so

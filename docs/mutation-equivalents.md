@@ -67,3 +67,32 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 `catches/missed/timeout/unviable` тоже считаются по уникальным строкам, а `caught` — остаток
 от числа сайтов. Поэтому «пойман в одной конфигурации, пропущен в другой» честно попадает в
 `missed`.
+
+## Энтропийный слой (`cargo-mutants`, снимки `8d7d6e9`, `d0bbc72`, `10f7e0f`)
+
+Места найдены по описанию мутации; строки — из перечисленных снимков. Полный разбор
+классов — в `docs/mutation-baseline.md`, раздел «Энтропийный слой».
+
+| файл | место | мутация | почему эквивалентна / ненаблюдаема |
+|---|---|---|---|
+| `fse/mod.rs` | `round_trip` `137:19` | `len < 2` -> `==`, `<=` | вход длины 2 отклоняется следующим `len < 64`, оба дают 0 |
+| `fse/mod.rs` | `round_trip` `168:22` | `skipped_bits += 1` -> `-=`, `*=` | счётчик читается только `> 8`, а скан останавливается на бите `1` раньше |
+| `fse/mod.rs` | `round_trip` `169:37` | `> 8` -> `==`, `>=` | ненаблюдаемо: нужно 9 пропущенных бит; максимум на 336 длинах — 8 |
+| `huff0/mod.rs` | `round_trip` `49:22`, `50:37` | то же | то же; максимум на 398 длинах — 8 (92 входа дали ровно 8) |
+| `fse/fse_encoder.rs` | `max_nb_bits` `229:37` | `- 1` -> `+ 1`, `/ 1` | вычитаемое `count << (acc_log - highbit(count-1))` ≤ 8192, граница округления — кратное 65536 |
+| `fse/fse_encoder.rs` | `fse_normalize_count` `540:25` | `1 << table_log` -> `>>` | значение перезаписывается `fse_normalize_m2` (проба на 4 односимвольных гистограммах) |
+| `fse/fse_encoder.rs` | `fse_normalize_m2` `585:35` | сентинел `-2` -> `2` | пишется и читается через одну константу; ранние проходы дают только `-1`, `0`, `1` |
+| `fse/fse_encoder.rs` | `build_table_from_probabilities` `679:39` | `1 << 9` -> `1 >> 9` | константа выбирает стек или кучу; обе ветки зовут один построитель |
+| `fse/fse_encoder.rs` | `build_table_with_storage` `722:17`, `724:24`, `724:27` | сравнения в `reserve_exact` | меняются только ёмкости |
+| `fse/fse_encoder.rs` | `build_table_with_storage` `751:46` | `states[s].probability = -1` -> `1` | поле пишется и нигде не читается |
+| `fse/fse_encoder.rs` | `build_table_with_storage` `820:28` | `> max_used` -> `>=` | пишет то же значение |
+| `fse/fse_encoder.rs` | `fse_optimal_table_log` `500:21`, `503:17` | `<` -> `<=`, `>` -> `>=` | при равенстве присваивается то же значение |
+| `fse/fse_encoder.rs` | `fse_normalize_count` `557:25` | `rest > rest_to_beat` -> `>=` | **ненаблюдаемо**: нужен точный ничейный остаток; перебор логов 5..8 и сумм до 20000 не нашёл |
+| `huff0/huff0_encoder.rs` | `build_from_weights` `706:78` | `weight < 64` -> `<=`, `==`, `>` | counting sort и сравнение дают один порядок; вес 64 не встречается |
+| `huff0/huff0_encoder.rs` | `huf_optimal_table_log` `886:21`, `889:17` | `<` -> `<=`, `>` -> `>=` | при равенстве присваивается то же значение |
+| `huff0/huff0_encoder.rs` | `set_max_height` `467:17` | `pos -= 1` -> `/= 1` | `pos` остаётся, следующий шаг уменьшает его |
+| `huff0/huff0_encoder.rs` | `simple_quick_sort` `350:24` | `bucket_size > 1` -> `>=` | сортировка одного элемента — no-op |
+| `huff0/huff0_encoder.rs` | `round_trips` `1155:21`, `1156:34` | счётчик пропущенных бит | то же, что у `fse/mod.rs` |
+| `huff0/huff0_decoder.rs` | `read_weights` `251:43` | `> 255` -> `>=` | проверка `TooManyWeights` не достижима; это заявляет тест `the_weights_length_check_cannot_fire` |
+| `fse/fse_decoder.rs` | `build_decoding_table` `186:30`, `187:44` | `<` -> `<=`/`==`/`>`, `-` -> `+` | перед этим `decode.clear()`, `len == 0`; `- 0` и `+ 0` одно и то же |
+| `fse/fse_decoder.rs` | `read_probabilities` `301:25` | `prob > 0` -> `>=` | ветка под `if prob != 0` |

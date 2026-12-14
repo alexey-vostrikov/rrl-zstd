@@ -2585,6 +2585,14 @@ impl BtTree {
             if dict_index <= bt_low {
                 break;
             }
+            // No later candidate can beat a match that already reaches the end of the source.
+            // The reference reads the byte after `matchLength` from its padded input buffer; this
+            // port has no such padding, so the descent stops here. Without the guard a dictionary
+            // match of exactly `iend - curr` bytes that did not improve `best_length` indexed
+            // `data[c_rel]` one past the block and panicked.
+            if curr + match_length >= iend {
+                break;
+            }
             let m_rel = dict_index + match_length - self.base;
             let c_rel = curr + match_length - self.base;
             if data[m_rel] < data[c_rel] {
@@ -12968,4 +12976,467 @@ mod dictionary_repeat {
             B
         );
     }
+}
+
+#[cfg(test)]
+mod greedy_golden {
+    use super::fast_strategy::digest;
+    use super::*;
+
+    /// Deterministic data that crosses several 64-byte blocks: every block after the first
+    /// starts with a copy of an earlier block's interior, then adds fresh bytes and a repeated
+    /// phrase. The point is that a search which only looks inside the current block still finds
+    /// matches, while a search that stops at the previous segment boundary loses them.
+    fn crossing_data(blocks: usize, block: usize) -> Vec<u8> {
+        let mut state = 0x1234_5678u32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 24) as u8
+        };
+        let mut data: Vec<u8> = Vec::new();
+        for index in 0..blocks {
+            let start = data.len();
+            if index > 0 {
+                // A repeat at a distance that crosses the block boundary, followed by a shorter
+                // one inside the same block.
+                for k in 0..13 {
+                    let at = start - block + ((k * 7) % (block - 8));
+                    data.push(data[at]);
+                }
+                for k in 0..11 {
+                    let at = start - block / 2 + ((k * 5) % (block / 2 - 4));
+                    data.push(data[at]);
+                }
+            } else {
+                for _ in 0..24 {
+                    data.push(next());
+                }
+            }
+            while data.len() - start < block - 16 {
+                data.push(b'a' + (next() % 7));
+            }
+            data.extend_from_slice(b"repeatXYrepeatXY");
+        }
+        data.truncate(blocks * block);
+        data
+    }
+
+    fn hash_words(acc: &mut u64, words: &[u32]) {
+        for &word in words {
+            *acc ^= u64::from(word);
+            *acc = acc.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+
+    /// Everything the search decided is a list of sequences; everything it learned is a table of
+    /// absolute positions. The second half is what a round trip cannot see at all, and what a
+    /// mutation that only moves an insertion can change without moving a byte of output.
+    fn state_digest(driver: &MatchGeneratorDriver) -> u64 {
+        let mut acc: u64 = 0xcbf2_9ce4_8422_2325;
+        let generator = &driver.match_generator;
+        if let Some(fast) = generator.fast.as_ref() {
+            hash_words(&mut acc, &fast.table);
+            hash_words(&mut acc, &fast.dict_table);
+            hash_words(&mut acc, &fast.dropped.to_le_bytes().map(u32::from));
+            hash_words(&mut acc, &driver.match_generator.rep);
+        }
+        if let Some(dfast) = generator.dfast.as_ref() {
+            hash_words(&mut acc, &dfast.table_long);
+            hash_words(&mut acc, &dfast.table_short);
+            hash_words(&mut acc, &dfast.dict_table_long);
+            hash_words(&mut acc, &dfast.dict_table_short);
+            hash_words(&mut acc, &dfast.dropped.to_le_bytes().map(u32::from));
+            hash_words(&mut acc, &driver.match_generator.rep);
+        }
+        if let Some(tree) = generator.bt.as_ref() {
+            hash_words(&mut acc, &tree.nodes);
+        }
+        if let Some(tree) = generator.bt_dict.as_ref() {
+            hash_words(&mut acc, &tree.nodes);
+        }
+        acc
+    }
+
+    struct Trace {
+        sequences: Vec<(usize, usize, usize)>,
+        state: u64,
+    }
+
+    fn run_blocks(
+        data: &[u8],
+        block: usize,
+        slices: usize,
+        level: CompressionLevel,
+        dictionary: Option<&[u8]>,
+    ) -> Vec<Trace> {
+        let parameters = CompressionParameters::for_size(level, Some(data.len() as u64));
+        let mut driver = MatchGeneratorDriver::new(block, slices);
+        driver.reset_with(&parameters);
+        if let Some(dictionary) = dictionary {
+            let row =
+                CompressionParameters::for_size(level, Some((dictionary.len() + 500) as u64));
+            driver.set_dictionary_table_hash_log(row.hash_log.unwrap_or(0));
+            driver.set_dictionary_table_chain_log(row.chain_log.unwrap_or(0));
+            driver.set_dictionary_parameters(row);
+            driver.seed_dictionary(dictionary);
+        }
+        let mut out = Vec::new();
+        for chunk in data.chunks(block) {
+            let mut sequences = Vec::new();
+            let mut space = driver.get_next_space();
+            space.clear();
+            space.extend_from_slice(chunk);
+            driver.commit_space(space);
+            driver.start_matching(|sequence| match sequence {
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    ..
+                } => sequences.push((literals.len(), match_len, offset)),
+                Sequence::Literals { literals } => sequences.push((literals.len(), 0, 0)),
+            });
+            out.push(Trace {
+                sequences,
+                state: state_digest(&driver),
+            });
+        }
+        out
+    }
+
+    /// Pin the two halves separately and require full coverage of every block. A changed table
+    /// with the same sequences is still a changed search: the next block's decisions start from
+    /// that state, which is why it is pinned and not merely printed.
+    fn check(name: &str, traces: &[Trace], block: usize, expected: &[(u64, u64)]) {
+        assert_eq!(
+            expected.len(),
+            traces.len(),
+            "{name}: число блоков изменилось"
+        );
+        for (index, (trace, &(state, sequences))) in traces.iter().zip(expected).enumerate() {
+            let covered: usize = trace
+                .sequences
+                .iter()
+                .map(|(literals, match_len, _)| literals + match_len)
+                .sum();
+            assert_eq!(
+                block, covered,
+                "{name}, блок {index}: покрытие неполное - {} из {block}",
+                covered
+            );
+            assert_eq!(
+                state,
+                trace.state,
+                "{name}, блок {index}: состояние таблиц/повторов изменилось"
+            );
+            assert_eq!(
+                sequences,
+                digest(&trace.sequences),
+                "{name}, блок {index}: последовательности изменились"
+            );
+        }
+    }
+
+    /// A repeat into a dictionary is legal only if the search sees the dictionary, so this also
+    /// proves the attached table is where the match came from.
+    fn assert_dictionary_used(name: &str, trace: &Trace) {
+        let mut position = 0usize;
+        let mut from_dictionary = false;
+        for &(literals, match_len, offset) in &trace.sequences {
+            position += literals;
+            if match_len > 0 && offset > position {
+                from_dictionary = true;
+            }
+            position += match_len;
+        }
+        assert!(
+            from_dictionary,
+            "{name}: ни один матч не уходит в словарь - словарная таблица не использована",
+            name = name
+        );
+    }
+
+    #[test]
+    fn the_fast_search_crosses_a_64_byte_ext_dict_boundary_unchanged() {
+        let data = crossing_data(14, 64);
+        let traces = run_blocks(&data, 64, 4, CompressionLevel::numeric(1), None);
+        let expected: [(u64, u64); 14] = [
+            (15546928054180079272, 9761412604831933602),
+            (17754234159016744003, 6680756279026654857),
+            (12634710212485317768, 1612691616010256325),
+            (3623803056301405954, 1475435769221858625),
+            (17291460579700698869, 6680756279026654857),
+            (11474873353450155230, 13561986074294733339),
+            (3393400642191797863, 13315734751445833931),
+            (12737011313003721188, 14289822296043282345),
+            (13139307782549928093, 11533028184693073160),
+            (401974345066651305, 2481839037320941061),
+            (7996007532065291347, 1475435769221858625),
+            (3273782527960601914, 13315734751445833931),
+            (13638671710566299896, 6680756279026654857),
+            (13363938994599548056, 15566702002532806927),
+        ];
+        check("fast extDict", &traces, 64, &expected);
+    }
+
+    #[test]
+    fn the_dfast_ext_dict_loop_is_unchanged_across_the_same_boundary() {
+        let data = crossing_data(14, 64);
+        let traces = run_blocks(&data, 64, 4, CompressionLevel::numeric(3), None);
+        let expected: [(u64, u64); 14] = [
+            (15485089225561722693, 9761412604831933602),
+            (15138641374200406535, 6680756279026654857),
+            (5394954726397248110, 9339641839085695806),
+            (12819165415465695373, 1475435769221858625),
+            (17978314847760832033, 10245795385675061937),
+            (10328968202310403242, 14269867854305557309),
+            (16513007884263007563, 6166300674277224385),
+            (3866661165901475082, 15371479153247052787),
+            (7844720286662063196, 14960089146100235863),
+            (11426605775790016713, 18200084148445411025),
+            (11263795895492826229, 1475435769221858625),
+            (6480183372468823392, 13315734751445833931),
+            (1081621649628928154, 6405921151099546182),
+            (8746820048025314119, 18074072094048954674),
+        ];
+        check("dfast extDict", &traces, 64, &expected);
+    }
+
+    #[test]
+    fn the_dfast_no_dict_pair_loop_is_unchanged_over_eight_blocks() {
+        let data = crossing_data(8, 256);
+        let traces = run_blocks(&data, 256, 1, CompressionLevel::numeric(3), None);
+        let expected: [(u64, u64); 8] = [
+            (5055818949783625775, 7464790798254757964),
+            (2538930755426654088, 18342139569654404749),
+            (10461319013202175196, 10925101440576929685),
+            (11678517510707744220, 12799208612030827978),
+            (8803994073618160193, 14500169791115778664),
+            (16089074738189991932, 3064709340681228788),
+            (6683086171356710132, 14560018139409117301),
+            (10581320143565403540, 15442793988552422986),
+        ];
+        check("dfast noDict", &traces, 256, &expected);
+    }
+
+    /// A match found in the middle of a repeated phrase is pulled back to the start of the phrase.
+    ///
+    /// The other tests in this module feed pseudo-random bytes with an injected repeat, and that
+    /// shape never exercises the backward extension: for the loop to run, the byte *before* the
+    /// match must equal the byte before the candidate, and random data almost never supplies that.
+    /// Measured: mutating that loop's `len += 1` to `len += 2` left every digest test green
+    /// (`2 passed`), which means the loop body never executed.
+    ///
+    /// Prose supplies it by construction. A phrase repeated many times is found mid-phrase (the
+    /// hash needs four bytes of agreement), and the characters in front agree all the way back to
+    /// the phrase boundary, so the extension runs, repeatedly, at every phrase boundary after the
+    /// first. That is the shape real input has, and the shape the golden digest below pins.
+    #[test]
+    fn the_dfast_search_extends_a_match_backwards_through_repeating_prose() {
+        const PHRASE: &[u8] = b"the quick brown fox jumps over the lazy dog. ";
+        let mut data: Vec<u8> = Vec::new();
+        for index in 0..4_096u32 {
+            // A varying byte every few phrases, so the phrases are not one long identical run and
+            // the matcher has to decide between several candidates rather than one.
+            if index % 7 == 0 {
+                data.push(b'0' + (index % 10) as u8);
+            }
+            data.extend_from_slice(PHRASE);
+        }
+        let traces = run_blocks(&data, data.len(), 1, CompressionLevel::numeric(3), None);
+        check(
+            "dfast prose",
+            &traces,
+            data.len(),
+            &[(2256397503694044788, 10801851749090326715)],
+        );
+    }
+
+    #[test]
+    fn the_fast_pair_loop_is_unchanged_over_eight_blocks() {
+        let data = crossing_data(8, 256);
+        let traces = run_blocks(&data, 256, 1, CompressionLevel::numeric(1), None);
+        let expected: [(u64, u64); 8] = [
+            (7715485102573515796, 15477793461940231459),
+            (13035406019649829076, 2444690906353113020),
+            (15268816861167650743, 3451260375100294163),
+            (1479197928163285079, 16957426853003048362),
+            (12805490786265513421, 18013149145185339277),
+            (2526977907188103075, 3962286785772934251),
+            (15900138997843549394, 10797519332099327899),
+            (10472598182770764610, 15477793461940231459),
+        ];
+        check("fast noDict", &traces, 256, &expected);
+    }
+
+    fn bigdict() -> (Vec<u8>, Vec<u8>) {
+        use std::fs;
+        let raw = fs::read("./test_fixtures/bigdict/dictionary").expect("словарь bigdict");
+        let parsed = crate::decoding::dictionary::Dictionary::decode_dict(&raw)
+            .expect("словарь разбирается");
+        let source = fs::read("./test_fixtures/bigdict/ModemManager.service").expect("источник");
+        (parsed.dict_content, source)
+    }
+
+    #[test]
+    fn the_fast_attached_dictionary_search_is_unchanged() {
+        let (dictionary, source) = bigdict();
+        let traces = run_blocks(
+            &source,
+            source.len(),
+            1,
+            CompressionLevel::numeric(1),
+            Some(&dictionary),
+        );
+        check(
+            "fast dict",
+            &traces,
+            source.len(),
+            &[(4042553425869238158, 13437749402082044296)],
+        );
+        assert_dictionary_used("fast dict", &traces[0]);
+    }
+
+    #[test]
+    fn the_dfast_attached_dictionary_search_is_unchanged() {
+        let (dictionary, source) = bigdict();
+        let traces = run_blocks(
+            &source,
+            source.len(),
+            1,
+            CompressionLevel::numeric(3),
+            Some(&dictionary),
+        );
+        check(
+            "dfast dict",
+            &traces,
+            source.len(),
+            &[(11829606211007666740, 7560836480342888776)],
+        );
+        assert_dictionary_used("dfast dict", &traces[0]);
+    }
+
+    /// The only path into [`BtTree::get_dict_matches`] is the optimal parser with an attached
+    /// tree. A golden sequence list is not enough to prove the dictionary was searched, so the
+    /// test also requires a match whose offset reaches past the source position.
+    #[test]
+    fn the_optimal_parser_with_an_attached_tree_searches_the_dictionary() {
+        let (dictionary, source) = bigdict();
+        let traces = run_blocks(
+            &source,
+            source.len(),
+            1,
+            CompressionLevel::numeric(19),
+            Some(&dictionary),
+        );
+        check(
+            "bt dict",
+            &traces,
+            source.len(),
+            &[(3931310103246438380, 10562327907619933657)],
+        );
+        assert_dictionary_used("bt dict", &traces[0]);
+    }
+    fn dictionary_tree(dictionary: &[u8], source: &[u8], mls: usize) -> (Vec<u8>, BtTree, usize) {
+        let mut data = alloc::vec![0u8, 0u8];
+        data.extend_from_slice(dictionary);
+        let dictionary_end = data.len();
+        let mut tree = BtTree::new(10, 8, 1usize << 17, 17);
+        tree.prepare();
+        tree.dict_low = WINDOW_START_INDEX;
+        tree.dict_end = dictionary_end;
+        tree.update_tree(
+            &data,
+            dictionary_end - 8,
+            64,
+            mls,
+            dictionary_end,
+        );
+        data.extend_from_slice(source);
+        (data, tree, dictionary_end)
+    }
+
+    fn dict_matches(
+        dictionary: &[u8],
+        source: &[u8],
+        mls: usize,
+        best_length: usize,
+        nb_compares: u32,
+    ) -> Vec<(u32, u32, u32)> {
+        let (data, tree, dictionary_end) = dictionary_tree(dictionary, source, mls);
+        let curr = dictionary_end;
+        let mut out = alloc::vec::Vec::new();
+        tree.get_dict_matches(
+            &data,
+            curr,
+            data.len(),
+            best_length,
+            nb_compares,
+            mls,
+            tree.dict_low,
+            tree.dict_end,
+            &mut out,
+        );
+        out.iter()
+            .map(|candidate| {
+                (
+                    candidate.off_base,
+                    candidate.offset,
+                    candidate.length,
+                )
+            })
+            .collect()
+    }
+
+    /// The dictionary search is read-only, so its contract can be pinned without building a
+    /// frame: for each source, the exact (offBase, offset, length) ladder it appends. The five
+    /// cases are the branches the function has - a descent that finds two improving candidates,
+    /// a single hit, a candidate that reaches the end of the source without improving, a budget of
+    /// one, and a five-byte key that starts the walk at a different dictionary position.
+    ///
+    /// The third case used to panic: a match of exactly `iend - curr` bytes that did not improve
+    /// `best_length` fell through to the byte comparison and indexed one past the source. It is
+    /// kept as the regression because a caller can pass a longer `best_length` whenever its own
+    /// tree already found that much.
+    #[test]
+    fn the_dictionary_tree_appends_exactly_these_candidates() {
+        let dictionary = b"..ABCDEFGH_OLDER_LONGER_TAIL_XYZ..ABCDEFGH_MEDIUM..ABCDEFGH";
+        let long_source = b"ABCDEFGH_OLDER_LONGER_TAIL_XYZ";
+        let cases: [(&[u8], &[u8], usize, usize, u32, &[(u32, u32, u32)]); 5] = [
+            (
+                dictionary,
+                long_source,
+                4,
+                3,
+                64,
+                &[(28, 25, 9), (60, 57, 30)],
+            ),
+            (dictionary, b"ABCDEFGH", 4, 3, 64, &[(28, 25, 8)]),
+            // The candidate reaches the end of the source (30 bytes) but does not improve the
+            // caller's 30-byte incumbent: nothing is appended, and nothing is read past `iend`.
+            (dictionary, long_source, 4, 30, 64, &[]),
+            // A budget of one stops after the first candidate.
+            (dictionary, long_source, 4, 3, 1, &[(28, 25, 9)]),
+            (
+                b"..ZZZZZZZZ..ABCDEFGH_OLD..ABCDEFGH_MID..ABCDEFGH_NEW",
+                b"ABCDEFGH_OLD_TAIL",
+                5,
+                3,
+                64,
+                &[(15, 12, 9), (43, 40, 12)],
+            ),
+        ];
+        for (index, (dictionary, source, mls, best, compares, expected)) in
+            cases.iter().copied().enumerate()
+        {
+            assert_eq!(
+                expected,
+                dict_matches(dictionary, source, mls, best, compares).as_slice(),
+                "случай {index}: список кандидатов словарного дерева изменился"
+            );
+        }
+    }
+
 }

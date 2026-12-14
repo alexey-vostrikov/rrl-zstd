@@ -2692,4 +2692,79 @@ mod tests {
             assert_eq!(round_log2(n), expected, "n = {n}");
         }
     }
+    /// `display_line` is public API (`encoding` is a public module) even though the CLI prints
+    /// through `display_line_with`: a caller holding parameters and no override set uses it. The
+    /// test pins all seven columns twice - once with every field set and once with every optional
+    /// field absent, where `clog`/`hlog` follow `wlog`, `slog` is zero and `tlen` is zero - and
+    /// then every strategy number, including the two `Lazy` depths that the reference numbers 4
+    /// and 5.
+    #[test]
+    fn display_line_prints_the_seven_reference_columns() {
+        let mut parameters = CompressionParameters::for_size(CompressionLevel::numeric(3), None);
+        parameters.window_blocks = 1;
+        parameters.chain_log = Some(18);
+        parameters.hash_log = Some(19);
+        parameters.search_log = Some(4);
+        parameters.min_match = 5;
+        parameters.target_length = Some(32);
+        parameters.strategy = Strategy::BtUltra2;
+        assert_eq!(
+            "--zstd=wlog=17,clog=18,hlog=19,slog=4,mml=5,tlen=32,strat=9",
+            parameters.display_line(),
+            "все семь колонок с явными значениями"
+        );
+
+        parameters.window_blocks = 4;
+        parameters.chain_log = None;
+        parameters.hash_log = None;
+        parameters.search_log = None;
+        parameters.min_match = 4;
+        parameters.target_length = None;
+        parameters.strategy = Strategy::Greedy;
+        assert_eq!(
+            "--zstd=wlog=19,clog=19,hlog=20,slog=0,mml=4,tlen=0,strat=3",
+            parameters.display_line(),
+            "отсутствующие поля обязаны следовать за wlog"
+        );
+
+        // `round_log2` is not `ilog2`: 3 blocks round to 2 (wlog 19), 6 blocks to 3 (wlog 20).
+        parameters.window_blocks = 3;
+        assert_eq!(
+            "--zstd=wlog=19,clog=19,hlog=20,slog=0,mml=4,tlen=0,strat=3",
+            parameters.display_line(),
+            "три блока округляются до двух"
+        );
+        parameters.window_blocks = 6;
+        assert_eq!(
+            "--zstd=wlog=20,clog=20,hlog=21,slog=0,mml=4,tlen=0,strat=3",
+            parameters.display_line(),
+            "шесть блоков округляются до восьми"
+        );
+
+        let strategies = [
+            (Strategy::Fast, 1),
+            (Strategy::DFast, 2),
+            (Strategy::Greedy, 3),
+            (Strategy::Lazy { depth: 0 }, 4),
+            (Strategy::Lazy { depth: 1 }, 4),
+            (Strategy::Lazy { depth: 2 }, 5),
+            (Strategy::Lazy { depth: 9 }, 5),
+            (Strategy::BtLazy2, 6),
+            (Strategy::BtOpt, 7),
+            (Strategy::BtUltra, 8),
+            (Strategy::BtUltra2, 9),
+            (Strategy::None, 0),
+        ];
+        for (strategy, expected) in strategies {
+            parameters.strategy = strategy;
+            assert!(
+                parameters
+                    .display_line()
+                    .ends_with(&alloc::format!(",strat={expected}")),
+                "{strategy:?} обязан печататься как {expected}: {}",
+                parameters.display_line()
+            );
+        }
+    }
+
 }

@@ -179,3 +179,55 @@ SNAPSHOT=<commit> SHARD_PREFIX=cli- TIMEOUT=90 \
 Повторная проверка cli-parity на baseline: `b945d6a` даёт те же 53/55 и те же два failing-скрипта;
 текущий HEAD — 53/55. Разница только в тестах, production-код не менялся.
 
+
+## Остаток после задачи 2.11 (снимок `07dee9c`)
+
+Поверхность та же: `.cargo/mutants-cli.toml`, `args.rs` — 3 шарда, `main.rs` — 4 шарда,
+`SHARD_PREFIX=cli-`, потолок мутанта 300 с. Счёт — `xtask mutants report` по `mutants.out/`.
+
+| файл | до: caught/missed/timeout/unviable | до score | после: caught/missed/timeout/unviable | после score |
+|---|---:|---:|---:|---:|
+| `ruzstd/src/cli/args.rs` | 248 / 22 / 0 / 8 | 0.919 | 260 / 9 / 1 / 9 | 0.963 |
+| `ruzstd/src/cli/main.rs` | 374 / 158 / 4 / 13 | 0.698 | 509 / 35 / 4 / 13 | 0.929 |
+| **итого** | **622 / 180 / 4 / 21** | **0.772** | **769 / 44 / 5 / 22** | **0.940** |
+
+Сайтов стало 840 (279 + 561) вместо 827: `main.rs` получил 12 мест в вынесенных чистых
+функциях, `args.rs` — одно место в тестовом модуле. Из 180 выживших до правок осталось 44
+(минус 136); из них 37 — эквивалентные/недостижимые/не воспроизводимые без interposer'а и
+7 — настоящий остаток тестов.
+
+### До/после по группам
+
+| группа | до | после | что осталось |
+|---|---:|---:|---|
+| гонки и сигналы (`PinnedDir`, `int_handler`, `add_artefact`, `open_source`-identity, `create_output`-guard) | ~25 | 9 | 5 недостижимых на этой поверхности (`int_handler` `dir<0`: дескриптор всегда ≥3; `unwrap_or(-1)` не берётся; статик `ARTEFACT_DIR` перезаписывается до установки обработчика), 3 требуют interposer'а (`create_output` guards, `open_source` source-swap), 1 эквивалентный (`O_PATH_DIRECTORY` `\|`→`^`: биты не пересекаются) |
+| метаданные и дескрипторы (`stat_name`, `stat_mode`, `take_mode_on`, `take_time_in`, `dup_fd`, `SourceFile`, `OutputFile`) | ~20 | 15 | 2 `SourceFile::metadata` (`fd==0` невозможен: Rust std держит fd 0..2), 1 `take_mode_on` (`fd<=0`), 4 `stat_mode` (байты выше 16 бит маскируются), 2 `dup_fd` (`copy==0` недостижим), 5 `stat_name` (ветки `stat`/`fstatat`/`__fxstatat` не активны на glibc 2.31 контейнера — активная `__xstat` убита unit-тестом), 1 настоящий (`OutputFile::write` `&&`→`\|\|`: частичная запись с `ferror`) |
+| прогресс (`clear_progress_line`, `print_compress_progress`, `print_decompress_progress`, `report_decompressed`, `report`) | 13 | 0 | — |
+| `compress` / параметры / `--patch-from` | ~40 | 1 | 1 эквивалентный: `<`→`<=` уровня gzip при уже отклонённом нуле |
+| `train` | ~20 | 1 | 1 эквивалентный: `>`→`>=` при обрезке словаря ровно до `max_dict_size` |
+| `main` / сводка / прочее | ~15 | 9 | 1 эквивалентный `options.verbatim` (стр. 203, записан в `docs/mutation-equivalents.md`), 2 эквивалентных `decompress_inner` (`skips` не читается; `frames>0` на первой итерации всегда `Frame`), 1 `mirrored_dir` guard (меняет только `root/` на `root/.`), 2 `same_file` match-arm (нужен алиас с `..`, текущий тест берёт `./`), 3 `report_multiple` `verbose` (в тесте суммарный вывод меньше 1 KiB, поэтому scaled и raw совпадают) |
+| `args.rs` (числовые границы, CFG-ветки, поля) | 22 | 9 | все 9 эквивалентные: 4 cfg(not)-ветки, `worker_count` (только время), `Fast`/`Numeric` при нуле и на границе клампа, `*`→`/` у знака ±1, `&&`→`\|\|` в разборе `ZSTD_CLEVEL` |
+| **итого** | **180** | **44** | **37 эквивалентных/недостижимых/race-only + 7 настоящих пробелов** |
+
+Недостижимые и race-only не считаются тестовым долгом: их причины перечислены выше, а
+эквивалентные — в `docs/mutation-equivalents.md`. Таймауты: `main.rs` — те же 4 (мутанты
+`Read`-обёрток и `main:261`, читающие бесконечно); `args.rs` — 1 (`at += 1` → `-=` в
+`read_u32_from_char`, под 300 с уходит в underflow/panic в тестах). В score они входят в
+знаменатель, как и раньше.
+
+### Тесты и ворота после правок
+
+Добавлено 16 cli-тестов (84 → 100) и 22 unit-теста бинаря (43 → 65). Каждый новый тест
+проверен точечной мутацией: 41 мутант применён к дереву, соответствующий тест упал, дерево
+восстановлено.
+
+| ворота | результат |
+|---|---|
+| `sh scripts/tests.sh` | **862 passed, 0 failed** (13 сравнений с эталоном, 10 single + 3 mt; в снимке задачи было 792, на HEAD перед этой задачей — 824, +38 тестов этой задачи) |
+| corpus parity | **90/90** byte-identical |
+| dict parity | **18/18** byte-identical (levels 1, 3, 19, обе формы) |
+| cli-parity | **53/55**; `compression/adapt.sh` и `determinism/multithread.sh` — оба известные и воспроизведённые до правок |
+| `cargo clippy --workspace --features cli,dict_builder,zlib,lz4,lzma,fuzz_exports -- -D warnings` | 0 предупреждений |
+| `cargo fmt --all -- --check` | ok |
+| `cargo check -p ruzstd --no-default-features` | ok |
+| `unsafe` | не добавлен: вынесенные функции безопасны; тест сигнала использует `kill(1)` |

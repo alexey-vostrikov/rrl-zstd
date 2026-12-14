@@ -938,6 +938,62 @@ fn the_code_length_accessor_agrees_with_the_table() {
     );
 }
 
+/// `HuffmanTable::validate`: the table has to answer the histogram, not just itself.
+///
+/// Two independent rules and a length check are joined by `&&`, and nothing called the
+/// predicate, so `-> false`, `-> true` and `&&` -> `||` all survived.
+#[test]
+fn validate_answers_the_histogram_it_is_given() {
+    let table = HuffmanTable::build_from_weights(&[2, 2, 2, 1, 1]);
+
+    let mut counts = [0u32; 256];
+    counts[0] = 3;
+    counts[4] = 7;
+    assert!(table.validate(&counts, 4), "every used symbol has a code");
+
+    counts[5] = 1;
+    assert!(
+        !table.validate(&counts, 5),
+        "a histogram wider than the table must fail"
+    );
+
+    let table = HuffmanTable::build_from_weights(&[4, 3, 2, 0, 1, 1]);
+    let mut counts = [0u32; 256];
+    counts[3] = 5;
+    assert!(
+        !table.validate(&counts, 3),
+        "a used symbol with a zero-length code must fail"
+    );
+
+    assert!(
+        table.validate(&[0u32; 256], 5),
+        "an empty histogram asks for nothing"
+    );
+}
+
+/// Exactly 128 weights still go through the raw packing: the header is `128 + 127 = 255`, the
+/// last value the one-byte field can hold. `weights.len() > 128` -> `>=` sends this case to the
+/// FSE description instead, which no test looked at because every table it wrote was shorter.
+///
+/// The description drops the last weight (the decoder implies it), so a 129-symbol table is
+/// what gives the writer 128 weights. The first 128 are all 1, so an FSE description of them
+/// would be degenerate and the writer must fall back to the raw nibbles; the last one, 8, makes
+/// the Kraft sum `128 * 1 + 2^7 = 256`, a full code.
+#[test]
+fn exactly_128_written_weights_still_fit_the_raw_description() {
+    let mut weights = alloc::vec![1usize; 128];
+    weights.push(8);
+    let table = HuffmanTable::build_from_weights(&weights);
+    let mut writer = BitWriter::new();
+    {
+        let mut encoder = HuffmanEncoder::new(&table, &mut writer);
+        assert!(encoder.write_table());
+    }
+    let bytes = writer.dump();
+    assert_eq!(255, bytes[0], "128 weights are named as 128 + 127");
+    assert_eq!(65, bytes.len(), "one header byte plus 128 four-bit weights");
+}
+
 /// Distributes weights that add up to a clean power of two
 #[cfg(test)]
 fn distribute_weights(amount: usize) -> Vec<usize> {

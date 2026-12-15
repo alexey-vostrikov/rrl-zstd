@@ -381,3 +381,14 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 | файл | место | мутация | почему эквивалентна |
 |---|---|---|---|
 | `decoding/dictionary.rs` | `Dictionary::decode_dict` `:118:29` | `<` -> `<=`, `==` в `if raw_tables.len() < ll_size` | `FSETable::build_decoder` возвращает `ceil(bits_read / 8)`, а `BitReader` не читает дальше длины среза, поэтому `ll_size <= raw_tables.len()` всегда: `<` и `<=`/`==` различаются только при равенстве. При равенстве исходный код срезает остаток в пустой срез и на следующей проверке `raw_tables.len() < 12` возвращает `DictionaryDecodeError::NotEnoughBytes`; мутант возвращает ровно тот же `NotEnoughBytes` строкой раньше. Для `len > ll_size` оба условия ложны, для `len < ll_size` входов нет. Golden-тест `dictionary_table_boundaries_are_golden` фиксирует `NotEnoughBytes` на срезе 130 (ровно конец всех четырёх таблиц) |
+
+## `encoding/opt.rs` (`cargo-mutants`, снимок `84695de`)
+
+После golden- и boundary-тестов в `ruzstd/src/encoding/opt.rs` остаются три `MISS`, которые не
+различают входы. Строки — из снимка `84695de`.
+
+| файл | место | мутация | почему эквивалентна |
+|---|---|---|---|
+| `encoding/opt.rs` | `code` `:77:14` | `value > limit` -> `>=` | при `value == limit` таблица и логарифм совпадают по построению: `LL_CODE[63] = 24 = ilog2(63) + 19` и `ML_CODE[127] = 42 = ilog2(127) + 36`. Оба вызова `code` (`ll_code` с границей 63 и `ml_code` с границей 127) на равенстве дают тот же код, что и ветка таблицы; при `value != limit` знак сравнения не меняет ветку |
+| `encoding/opt.rs` | `freq_from_bit_cost` `:208:33` | `bit_cost < scale_log` -> `<=` | при `bit_cost == scale_log` исходное условие ложно и возвращает `1`; мутант входит в ветку и вычисляет `1u32 << (scale_log - scale_log) = 1u32 << 0 = 1`. При `bit_cost == 0` и `bit_cost > scale_log` ветку по-прежнему отсекает первый конъюнкт `bit_cost > 0` или ложность второго; на остальных значениях сравнение не меняется |
+| `encoding/opt.rs` | `raw_literals_cost` `:423:26` | `lit_price > lit_price_max` -> `>=` | при `lit_price == lit_price_max` исходный код пропускает присваивание, мутант присваивает `lit_price = lit_price_max`, то есть то же самое значение; ветка `lit_price > lit_price_max` остаётся одинаковой. На любом входе итоговая цена литерала совпадает |

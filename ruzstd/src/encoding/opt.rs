@@ -799,4 +799,149 @@ mod tests {
             );
         }
     }
+
+    /// `ZSTD_freqFromBitCost` at both guards and the arithmetic between them. The two conditions
+    /// (`bit_cost > 0`, `bit_cost < scale_log`) and the shift are all boundary-sensitive: zero and
+    /// the scale itself are the floor of one, an unreachable cost is still one, and every cost
+    /// strictly between them is a distinct power of two. Both production scales (10 and 11) are
+    /// pinned alongside a small scale so the arithmetic is not just a table of two rows.
+    #[test]
+    fn freq_from_bit_cost_is_a_power_of_two_below_the_scale_and_one_at_the_edges() {
+        let golden: [(u32, u32, u32); 18] = [
+            (0, 10, 1),
+            (1, 10, 512),
+            (2, 10, 256),
+            (5, 10, 32),
+            (8, 10, 4),
+            (9, 10, 2),
+            (10, 10, 1),
+            (11, 10, 1),
+            (u32::MAX, 10, 1),
+            (0, 11, 1),
+            (1, 11, 1024),
+            (5, 11, 64),
+            (10, 11, 2),
+            (11, 11, 1),
+            (12, 11, 1),
+            (u32::MAX, 11, 1),
+            (1, 2, 2),
+            (2, 2, 1),
+        ];
+        for (bit_cost, scale_log, want) in golden {
+            assert_eq!(
+                want,
+                freq_from_bit_cost(bit_cost, scale_log),
+                "freq_from_bit_cost({bit_cost}, {scale_log})"
+            );
+            assert_ne!(
+                0,
+                freq_from_bit_cost(bit_cost, scale_log),
+                "нулевая частота недопустима: {bit_cost}, {scale_log}"
+            );
+        }
+    }
+
+    /// `LL_Code` and `ML_Code` at their table limits and the first value above, where `code` hands
+    /// over from the table to the logarithm. Both limits agree with the logarithm by construction;
+    /// pinning the exact values still catches an off-by-one in either side of the handover.
+    #[test]
+    fn the_length_codes_at_the_table_limits_match_the_reference_values() {
+        assert_eq!(0, ll_code(0));
+        assert_eq!(15, ll_code(15));
+        assert_eq!(16, ll_code(16));
+        assert_eq!(24, ll_code(63));
+        assert_eq!(25, ll_code(64));
+
+        assert_eq!(0, ml_code(0));
+        assert_eq!(31, ml_code(31));
+        assert_eq!(32, ml_code(32));
+        assert_eq!(42, ml_code(127));
+        assert_eq!(43, ml_code(128));
+    }
+
+    /// `litLengthSum` is the "has any block run yet" test and is read outside this module, so it
+    /// must reflect the seeded sum, every `updateStats` increment, and the frame reset rather than
+    /// merely being zero.
+    #[test]
+    fn lit_length_sum_tracks_seeding_updates_and_the_frame_reset() {
+        let mut model = PriceModel::new();
+        assert_eq!(0, model.lit_length_sum(), "до первого блока");
+
+        model.rescale_freqs(b"etaoin shrdlu", 1);
+        assert_eq!(40, model.lit_length_sum(), "сумма базового распределения");
+        assert_eq!(model.sums().1, model.lit_length_sum());
+
+        model.update_stats(4, b"", 5, 7);
+        assert_eq!(41, model.lit_length_sum(), "после одной последовательности");
+        assert_eq!(model.sums().1, model.lit_length_sum());
+
+        model.reset_frame();
+        assert_eq!(0, model.lit_length_sum(), "после сброса кадра");
+    }
+
+    /// `rawLiteralsCost` on a dynamic model: a dominant byte is clamped to one bit below the
+    /// literal base price, while a byte absent from the histogram pays the unclamped weight. The
+    /// clamp is what stops a frequent literal from becoming free; without it the cost of `a` is 0.
+    #[test]
+    fn raw_literal_cost_clamps_the_dominant_byte_and_prices_an_absent_byte() {
+        let src = alloc::vec![b'a'; 4096];
+        for opt_level in [0u8, 1] {
+            let mut model = PriceModel::new();
+            model.rescale_freqs(&src, opt_level);
+            assert!(!model.is_predef(), "4096 байт не predefined");
+
+            assert_eq!(0, model.raw_literals_cost(b"", opt_level));
+            assert_eq!(
+                256,
+                model.raw_literals_cost(b"a", opt_level),
+                "доминирующий литерал упирается в пол в один бит, optLevel {opt_level}"
+            );
+            assert_eq!(
+                if opt_level == 0 { 1024 } else { 1056 },
+                model.raw_literals_cost(b"b", opt_level),
+                "отсутствующий в гистограмме литерал платит полный вес, optLevel {opt_level}"
+            );
+            assert_eq!(
+                3 * 256,
+                model.raw_literals_cost(b"aaa", opt_level),
+                "три ограниченных литерала, optLevel {opt_level}"
+            );
+        }
+    }
+
+    /// `getMatchPrice` at `optLevel == 2`: the long-offset handicap is only for `optLevel < 2`,
+    /// while code 19 and below are identical at levels 1 and 2 on the same seeded model. The
+    /// boundary values at codes 19, 20 and 21 pin that the code-20 jump appears only at level 1.
+    #[test]
+    fn the_long_offset_handicap_disappears_at_opt_level_two() {
+        let mut src = Vec::new();
+        for index in 0..4096 {
+            src.push(b"etaoin shrdlu"[index % 13]);
+        }
+        let mut at_two = PriceModel::new();
+        at_two.rescale_freqs(&src, 2);
+        let mut at_one = PriceModel::new();
+        at_one.rescale_freqs(&src, 1);
+
+        let golden: [(u32, u32, u32, u32); 5] = [
+            // (off_base, match_length, price at level 1, price at level 2)
+            (1 << 19, 100, 8595, 8595),
+            (1 << 20, 4, 8083, 7571),
+            (1 << 20, 100, 9363, 8851),
+            (2097153, 500, 10899, 9875),
+            (1 << 21, 100, 10131, 9107),
+        ];
+        for (off_base, match_length, want_one, want_two) in golden {
+            assert_eq!(
+                want_one,
+                at_one.get_match_price(off_base, match_length, 1),
+                "цена матча уровня 1: offBase={off_base} ml={match_length}"
+            );
+            assert_eq!(
+                want_two,
+                at_two.get_match_price(off_base, match_length, 2),
+                "цена матча уровня 2: offBase={off_base} ml={match_length}"
+            );
+        }
+    }
 }

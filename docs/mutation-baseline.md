@@ -2358,3 +2358,41 @@ true` и `false`, `is_magicless -> false`, `src.len() < 4 -> > 4`, `|| -> &&` в
 По арифметике вердиктов снимка это **31 caught / 1 missed / 0 timeout / 3 unviable = 0.969**
 (31/32), где оставшийся `missed` — эквивалентный арм; число не заявляется как измеренное до
 полного перезамера.
+
+### Долг `dictionary/mod.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 41 сайт, 15 caught / 25 missed / 0 timeout / 1 unviable, score 0.375.
+Полный `cargo-mutants` после правок не перезапускался (в это время шла очередь `ZSTD-2.2` по
+снимку `84695de`). Добавлены четыре unit-теста в `ruzstd/src/tests/dict_test.rs`:
+
+- `create_raw_dict_from_source_pins_exact_bytes_and_size_boundaries` — точные байты словаря
+  на детерминированном 5000-байтном источнике с маркером в epoch 1 (два сегмента: 904 + 2048
+  байт, `dict_size = 4096`), граница `source_size < 16` / `== 16` (15 копирует поток целиком,
+  16 идёт построителем и после чтения использует фактическую длину коллекции), а также
+  поток, выдаваемый кусками по 7 байт.
+- `create_raw_dict_from_source_panics_on_reader_and_writer_errors` — ошибки чтения и записи
+  на `source_size` 15, 16 и 128 обязаны прерывать построение, а не молча отдавать пустой
+  словарь.
+- `finalize_dictionary_pins_layout_padding_and_id` — точные байты маленького (padding 5) и
+  большого (без padding) словаря: magic, id (`Some` и производный по XXH64), Huffman-веса,
+  три FSE-таблицы, rep-коды `[1, 4, 8]`, содержимое; разбор через `Dictionary::decode_dict`;
+  границы `MIN_CONTENT = 8` для длин 0..=12 и всех трёх форм id.
+- `create_raw_dict_from_dir_bounds_multiple_files` — два файла по 4096 байт при
+  `dict_size = 2048`: сумма длин обязана накапливаться, иначе словарь выходит за границу.
+
+Локально проверены все убиваемые выжившие: `+= -> *=` в `create_raw_dict_from_dir`;
+`< -> <=`; `source_size / usize::min` -> `%` и `*`; `source_size / K -> *`;
+`dict_size / segment_size -> %`; все шесть арифметических мутаций производного id;
+`padding + content.len()` -> `-` в `reserve`; `header.len() + padding` -> `-` и `*` в
+`resize`; три подмены возврата `finalize_dictionary` на `vec![]`/`vec![0]`/`vec![1]`.
+
+Остаются 7 `MISS`, все эквивалентные или ненаблюдаемые на поверхности замера
+(`docs/mutation-equivalents.md`): `source_size / (2 * num_segments)` -> `*`,
+`2 * num_segments` -> `2 + num_segments`, две мутации `num_epochs` (читается только в
+`vprintln!` при `VERBOSE = false`), две мутации `epoch_counter` там же, и
+`header.reserve(padding + content.len())` -> `padding * content.len()` (меняется только
+ёмкость).
+
+По арифметике вердиктов снимка это **33 caught / 7 missed / 0 timeout / 1 unviable = 0.825**
+(33/40), где оставшиеся `missed` — эквивалентные; число не заявляется как измеренное до
+полного перезамера.

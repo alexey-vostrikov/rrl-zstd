@@ -449,3 +449,250 @@ fn formatted_dictionary_loads_its_entropy_tables() {
         "поток с тем же словарём обязан дать тот же кадр, что one-shot"
     );
 }
+
+/// Deterministic pseudo-random source used to pin the exact bytes of the raw dictionary builder.
+#[cfg(all(feature = "dict_builder", feature = "std"))]
+fn raw_dict_source_5000() -> alloc::vec::Vec<u8> {
+    use alloc::vec::Vec;
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut data: Vec<u8> = (0..5000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 24) as u8
+        })
+        .collect();
+    // A k-mer from offset 40 is inside the 136-byte sample a mutated sample-size formula would
+    // use, but outside the real 19-byte prefix sample. Its copy in epoch 1 then scores only under
+    // the mutation, which changes which two segments survive `max_segments = 4096 / 2048`.
+    let marker = data[40..56].to_vec();
+    data[2048..2064].copy_from_slice(&marker);
+    data
+}
+
+#[cfg(all(feature = "dict_builder", feature = "std"))]
+#[test]
+fn create_raw_dict_from_source_pins_exact_bytes_and_size_boundaries() {
+    use crate::dictionary::create_raw_dict_from_source;
+    use alloc::vec::Vec;
+    use std::io::Cursor;
+
+    let data = raw_dict_source_5000();
+    let mut out = Vec::new();
+    create_raw_dict_from_source(Cursor::new(data.clone()), data.len(), &mut out, 4096);
+
+    // The heap is a min-heap, so the lower-scoring epoch-2 segment (904 bytes) is written before
+    // the epoch-0 segment (2048 bytes): exact bytes, not just a length or a non-emptiness check.
+    let mut expected: Vec<u8> = Vec::new();
+    expected.extend_from_slice(&data[4096..]);
+    expected.extend_from_slice(&data[..2048]);
+    assert_eq!(2952, out.len());
+    assert_eq!(
+        expected, out,
+        "словарь обязан состоять из этих двух сегментов"
+    );
+
+    // `source_size == 16` is the first value on the builder path; only the declared size is 16,
+    // the reader still supplies all 5000 bytes and the builder must use the collection length.
+    let mut boundary = Vec::new();
+    create_raw_dict_from_source(Cursor::new(data.clone()), 16, &mut boundary, 4096);
+    assert_eq!(
+        out, boundary,
+        "source_size == 16 обязан идти построителем, а не копировать поток целиком"
+    );
+
+    // One below the boundary takes the pass-through branch and copies the whole reader, even
+    // when the caller's size estimate is smaller than the stream.
+    let mut passthrough = Vec::new();
+    create_raw_dict_from_source(Cursor::new(data.clone()), 15, &mut passthrough, 4096);
+    assert_eq!(data, passthrough, "source_size < 16 копирует вход целиком");
+
+    // A source delivered in tiny chunks must produce the same result as a contiguous cursor.
+    struct Chunked<'a>(&'a [u8], usize);
+    impl std::io::Read for Chunked<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let remaining = self.0.len().saturating_sub(self.1);
+            let n = remaining.min(7).min(buf.len());
+            buf[..n].copy_from_slice(&self.0[self.1..self.1 + n]);
+            self.1 += n;
+            Ok(n)
+        }
+    }
+    let mut chunked_out = Vec::new();
+    create_raw_dict_from_source(Chunked(&data, 0), data.len(), &mut chunked_out, 4096);
+    assert_eq!(out, chunked_out, "поток частями обязан дать те же байты");
+}
+
+#[cfg(all(feature = "dict_builder", feature = "std"))]
+#[test]
+fn create_raw_dict_from_source_panics_on_reader_and_writer_errors() {
+    use crate::dictionary::create_raw_dict_from_source;
+    use alloc::vec::Vec;
+    use std::io::{self, Read, Write};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    struct FailingReader;
+    impl Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("read failed"))
+        }
+    }
+    struct FailingWriter;
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("write failed"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for source_size in [15usize, 16, 128] {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut out = Vec::new();
+            create_raw_dict_from_source(FailingReader, source_size, &mut out, 64);
+        }));
+        assert!(
+            result.is_err(),
+            "ошибка чтения на source_size={} обязана остановить построение",
+            source_size
+        );
+    }
+
+    for source_size in [15usize, 16, 128] {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            create_raw_dict_from_source(
+                std::io::Cursor::new(alloc::vec![b'x'; 128]),
+                source_size,
+                &mut FailingWriter,
+                64,
+            );
+        }));
+        assert!(
+            result.is_err(),
+            "ошибка записи на source_size={} обязана остановить построение",
+            source_size
+        );
+    }
+}
+
+#[cfg(all(feature = "dict_builder", feature = "std"))]
+#[test]
+fn finalize_dictionary_pins_layout_padding_and_id() {
+    use crate::decoding::dictionary::{Dictionary, MAGIC_NUM};
+    use crate::dictionary::finalize_dictionary;
+    use alloc::vec::Vec;
+
+    let samples = b"hello hello world";
+
+    // Small content: 5 zero bytes of padding before the three content bytes. Full expected bytes
+    // pin the magic, explicit id, Huffman weights, the three FSE tables, rep codes and padding.
+    let small = finalize_dictionary(b"abc", samples, Some(0x1234_5678));
+    let expected_small = [
+        55, 164, 48, 236, 120, 86, 52, 18, 12, 208, 165, 3, 101, 193, 103, 228, 1, 128, 5, 17, 7,
+        144, 82, 62, 144, 82, 62, 144, 82, 62, 1, 0, 0, 0, 4, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0,
+        97, 98, 99,
+    ];
+    assert_eq!(expected_small.as_slice(), small.as_slice());
+    assert_eq!(&MAGIC_NUM, &small[..4]);
+    assert_eq!(0x1234_5678u32.to_le_bytes(), small[4..8]);
+    let parsed = Dictionary::decode_dict(&small).expect("маленький словарь разбирается");
+    assert_eq!(0x1234_5678, parsed.id);
+    assert_eq!(
+        alloc::vec![0, 0, 0, 0, 0, b'a', b'b', b'c'],
+        parsed.dict_content
+    );
+    assert_eq!([1, 4, 8], parsed.offset_hist);
+
+    // Derived id on small content: the reference formula `hash % (2^31 - 32768) + 32768`.
+    let small_derived = finalize_dictionary(b"abc", samples, None);
+    let expected_id = {
+        let mut hasher = crate::xxhash64::XxHash64::with_seed(0);
+        hasher.write(b"abc");
+        (hasher.finish() % ((1u64 << 31) - 32_768)) as u32 + 32_768
+    };
+    assert_eq!(expected_id.to_le_bytes(), small_derived[4..8]);
+    let parsed_small = Dictionary::decode_dict(&small_derived).expect("словарь разбирается");
+    assert_eq!(expected_id, parsed_small.id);
+    assert_eq!(
+        alloc::vec![0, 0, 0, 0, 0, b'a', b'b', b'c'],
+        parsed_small.dict_content
+    );
+
+    // Large content: no padding, exact bytes include the content unchanged at the tail.
+    let content = b"0123456789abcdef";
+    let mut expected_large: Vec<u8> = Vec::new();
+    expected_large.extend_from_slice(&[
+        55, 164, 48, 236, 11, 237, 86, 59, 12, 208, 165, 3, 101, 193, 103, 228, 1, 128, 5, 17, 7,
+        144, 82, 62, 144, 82, 62, 144, 82, 62, 1, 0, 0, 0, 4, 0, 0, 0, 8, 0, 0, 0,
+    ]);
+    expected_large.extend_from_slice(content);
+    let large = finalize_dictionary(content, samples, None);
+    assert_eq!(expected_large, large);
+    let parsed_large = Dictionary::decode_dict(&large).expect("большой словарь разбирается");
+    assert_eq!(content.as_slice(), parsed_large.dict_content.as_slice());
+    assert_eq!([1, 4, 8], parsed_large.offset_hist);
+
+    // Size boundary around MIN_CONTENT = 8: shorter contents are zero-padded to 8, longer ones
+    // are untouched, and every result still parses with rep codes that fit the content.
+    for len in 0usize..=12 {
+        let content: Vec<u8> = (0..len).map(|i| 0x40 + i as u8).collect();
+        for id in [None, Some(0x0000_8000u32), Some(0xffff_ffffu32)] {
+            let dict = finalize_dictionary(&content, samples, id);
+            assert_eq!(
+                42 + len.max(8),
+                dict.len(),
+                "длина при content.len()={}",
+                len
+            );
+            let parsed = Dictionary::decode_dict(&dict)
+                .unwrap_or_else(|e| panic!("content.len()={} не разбирается: {:?}", len, e));
+            let mut expected_content = Vec::new();
+            expected_content.resize(8usize.saturating_sub(len), 0);
+            expected_content.extend_from_slice(&content);
+            assert_eq!(expected_content, parsed.dict_content);
+            assert_eq!([1, 4, 8], parsed.offset_hist);
+            if let Some(requested) = id {
+                assert_eq!(requested, parsed.id);
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "dict_builder", feature = "std"))]
+#[test]
+fn create_raw_dict_from_dir_bounds_multiple_files() {
+    use crate::dictionary::create_raw_dict_from_dir;
+    use alloc::vec::Vec;
+    use std::fs;
+    use std::path::PathBuf;
+
+    static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let base: PathBuf = std::env::temp_dir().join(alloc::format!(
+        "ruzstd-dict-multi-{}-{}",
+        std::process::id(),
+        n
+    ));
+    fs::create_dir_all(&base).expect("temp dir");
+
+    // Two files larger than the requested dictionary. If the total length is multiplied instead
+    // of accumulated it stays zero, the builder takes its pass-through branch, and the whole
+    // 8192-byte source is written instead of a <= 2048-byte dictionary.
+    let a: Vec<u8> = (0..4096u32).map(|i| (i * 13 + 7) as u8).collect();
+    let b: Vec<u8> = (0..4096u32).map(|i| (i * 29 + 3) as u8).collect();
+    fs::write(base.join("a.bin"), &a).expect("write a");
+    fs::write(base.join("b.bin"), &b).expect("write b");
+
+    let mut out: Vec<u8> = Vec::new();
+    create_raw_dict_from_dir(&base, &mut out, 2048).expect("построение по двум файлам");
+    assert!(!out.is_empty(), "словарь по двум файлам не пуст");
+    assert!(
+        out.len() <= 2048,
+        "словарь {} байт превышает запрошенные 2048: сумма длин файлов потеряна",
+        out.len()
+    );
+
+    fs::remove_dir_all(&base).expect("cleanup");
+}

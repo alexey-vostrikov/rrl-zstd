@@ -314,3 +314,16 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 | файл | место | мутация | почему эквивалентна |
 |---|---|---|---|
 | `encoding/frame_header.rs` | `FrameHeader::descriptor` `:127:17` | delete match arm `0 => 0` в `match find_min_size(id)` | `find_min_size` (`encoding/util.rs`) возвращает только `1`, `2`, `4` или `8`: `0` явно отображён в `1` первой проверкой (`if val == 0 { return 1; }`). Ветка `0` недостижима ни при одном `u64`, поэтому её удаление не меняет ни один вход: значение 0 идёт в арм `1 => 1`, а `_ => panic!()` не становится достижимым |
+
+## `dictionary/mod.rs` (`cargo-mutants`, снимок `84695de`)
+
+После новых тестов в `ruzstd/src/tests/dict_test.rs` остаются 7 `MISS`, которые не различают
+поведение словаря. Строки — из снимка `84695de`.
+
+| файл | место | мутация | почему эквивалентна / ненаблюдаема |
+|---|---|---|---|
+| `dictionary/mod.rs` | `create_raw_dict_from_source` `:170:46` | `source_size / (2 * num_segments)` -> `*` | знаменатель внутри `usize::min(..., 256)`: при `source_size >= 2048` `num_segments = source_size / 2048`, произведение `source_size * 2 * num_segments >= 4096`, поэтому `min` равен 256 — как и у исходного деления (`source_size / (2 * num_segments) >= 1024`); при `16 <= source_size < 2048` `num_segments == 1`, исходное `min(source_size / 2, 256)` и мутантное `min(2 * source_size, 256)` оба дают `sample_size == 16` после `usize::max(16, ...)`. Значение `sample_size` совпадает на всех входах |
+| `dictionary/mod.rs` | `create_raw_dict_from_source` `:170:51` | `2 * num_segments` -> `2 + num_segments` | при `source_size >= 2048` `source_size / (num_segments + 2) >= 2048N / (N + 2) >= 682 > 256`, значит `min` снова 256; при `16 <= source_size < 2048` `num_segments == 1`, и `max(16, source_size / min(source_size / 3, 256))` равно 16 так же, как исходные 16 (для `source_size < 512` частное 2, для `512..2048` частное не больше 7). `sample_size` совпадает на всех входах |
+| `dictionary/mod.rs` | `create_raw_dict_from_source` `:186:34` | `source_size / epoch_size` -> `%`, `*` (2 сайта) | `num_epochs` нигде не читается, кроме двух `vprintln!` (расчёт эпох и печать номера эпохи), а макрос раскрывается в `if crate::VERBOSE`, где `VERBOSE` — `const false`; значение не влияет ни на байты, ни на ошибки (`epoch_size >= 1` всегда) |
+| `dictionary/mod.rs` | `create_raw_dict_from_source` `:205:23` | `epoch_counter += 1` -> `-=`, `*=` (2 сайта) | `epoch_counter` читается только в `vprintln!` при `VERBOSE = false`; присваивание мёртвое (мутация `-=` на счётчике с нуля проходит тесты: проверка переполнения в мёртвом локальном присваивании не наблюдается) |
+| `dictionary/mod.rs` | `finalize_dictionary` `:307:28` | `header.reserve(padding + content.len())` -> `padding * content.len()` | `reserve` — только подсказка ёмкости; для `content.len() >= 8` `padding == 0`, и следующий `extend_from_slice` резервирует те же `content.len()` при той же длине; для `content.len() == 0` `resize` резервирует те же 8 байт; для `1..7` меняется только итоговая ёмкость, байты результата те же |

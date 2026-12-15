@@ -2832,3 +2832,23 @@ TIMEOUT :43:9 len -> 0/1, :44:11 + -> *, :161:9 extend -> (),
 | `encoding/gzip.rs` | 45 | 0 | 0 | 8 | **1.000** | 53 |
 
 Задачи не заводятся. `blocks/mod.rs` и `encoding/deflate/tables.rs` — SKIPPED-NO-SITES.
+
+### Замер: `encoding/levels/fastest.rs` 0.750 (снимок `84695de`)
+
+24 сайта, 4 шарда, потолок 300 с:
+
+| caught | missed | timeout | unviable | score |
+|---:|---:|---:|---:|---:|
+| 18 | 6 | 0 | 0 | **0.750** |
+
+Все 6 выживших — в `compress_fastest`:
+
+```
+:91:56   || -> &&
+:91:85   != -> ==
+:133:29  < -> <=
+:133:53  >= -> <
+:149:64  > -> ==, > -> >=
+```
+
+`levels/fastest_tests.rs` и `levels/mod.rs` — SKIPPED-NO-SITES.

@@ -3180,3 +3180,26 @@ failed`. При этом `tests/decode_corpus.rs`, `encode_corpus.rs`, `errors_m
 `dictionary::cover::tests::equal_scores_keep_the_first_segment`. Ожидание после полного
 перезамера — 22/0/0/3 = 1.000, не измерено.
 
+### Долг `xxhash64.rs`: golden границ, выживший эквивалентен (снимок `84695de`)
+
+Исходный замер: 46 сайтов, 44 caught / 1 missed / 0 timeout / 1 unviable, score 0.978.
+Выживший один — `XxHash64::write :79:26 > -> >=`.
+Коммит `16635d7` — test-only (+37 строк) плюс запись в `docs/mutation-equivalents.md`:
+
+- новый `stripe_boundary_digests_are_golden`: точные XXH64 seed 0 из эталонного
+  `lib/common/xxhash.c` (zstd 1.6.0) на паттерне лестницы длин для 0, 31, 32, 33, 63,
+  64, 65, 95, 96, 97 — одним `write` и с разбиением на каждом шве полосы
+  (0, 1, 31, 32, 33, 63, 64, 95, 96).
+
+Локальная проверка на тёплой фильтрованной поверхности (дерево возвращено):
+`:84:30` `self.buffered < STRIPE -> <=` роняет новый тест; выживший `:79:26`
+`> -> >=` его проходит и эквивалентен — при `buffered == 0` top-up даёт тот же
+`buffered` и тот же `buffer[..buffered]`, что и ветка остатка `chunks_exact`, а
+байты `buffer` за пределами `buffered` не читаются (`finish` режет
+`buffer[..buffered]`, следующий top-up перезаписывает диапазон до `consume_stripe`).
+Разбор — в `docs/mutation-equivalents.md`.
+
+Гейты: `tests.sh` 1110 passed (+1), 0 failed, 13 сверок с эталоном (10 single + 3 mt),
+0 пропущено; `cargo fmt --all -- --check` чист. Ожидание после полного перезамера
+(не измерено) — 46 сайтов, 44 caught / 1 missed / 0 timeout / 1 unviable,
+score 0.978; единственный `MISS` эквивалентен.

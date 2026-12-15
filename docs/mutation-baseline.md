@@ -2822,3 +2822,13 @@ TIMEOUT :43:9 len -> 0/1, :44:11 + -> *, :161:9 extend -> (),
 13 сравнений с эталоном (10 single + 3 mt).
 По арифметике снимка: **46 caught / 0 missed / 0 timeout / 6 unviable = 1.000**
 (46/46), не измерено полным перезамером.
+
+### Файлы без долга: `dictionary/frequency.rs`, `encoding/block_header.rs`, `encoding/gzip.rs` (снимок `84695de`)
+
+| файл | caught | missed | timeout | unviable | score | sites |
+|---|---:|---:|---:|---:|---:|---:|
+| `dictionary/frequency.rs` | 49 | 0 | 0 | 0 | **1.000** | 49 |
+| `encoding/block_header.rs` | 5 | 0 | 0 | 0 | **1.000** | 5 |
+| `encoding/gzip.rs` | 45 | 0 | 0 | 8 | **1.000** | 53 |
+
+Задачи не заводятся. `blocks/mod.rs` и `encoding/deflate/tables.rs` — SKIPPED-NO-SITES.

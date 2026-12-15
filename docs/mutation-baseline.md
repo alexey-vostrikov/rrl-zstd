@@ -1213,6 +1213,35 @@ Display>::fmt` -> `Ok(())`. Ещё 5 — fn-level замены возвраща�
 Все выжившие (25) и все таймауты (5) — в одной функции `build` (построение таблиц
 Хаффмана для inflate). Остальные функции файла закрыты полностью.
 
+### Замер: `decoding/block_decoder.rs` 0.872 и сбой `decoding/decode_buffer.rs`
+
+Двенадцатый файл очереди, 43 сайта, 4 шарда, потолок 300 с:
+
+| caught | missed | timeout | unviable | score |
+|---:|---:|---:|---:|---:|
+| 34 | 5 | 0 | 4 | **0.872** |
+
+Все 5 выживших — граничные:
+
+```
+:147:22  < -> ==   BlockDecoder::decompress_block
+:147:22  < -> <=   BlockDecoder::decompress_block
+:268:9   reset_buffer -> () 
+:299:13  | -> ^    block_content_size_unchecked
+:300:13  | -> ^    block_content_size_unchecked
+```
+
+Следом очередь сбойнула на `decoding/decode_buffer.rs`:
+
+```
+84695de ruzstd/src/decoding/decode_buffer.rs -> ERROR: xtask did not produce 4 shards (got 0)
+```
+
+Список сайтов для файла есть (104 строки, `list_ruzstd_src_decoding_decode_buffer.rs.txt`),
+но логов `shard*_decode_buffer*.log` нет вовсе и в `done/` файл не отмечен — xtask не
+запустился, а не вернул нули. Это ошибка измерительного контура, не кода; файл требует
+отдельного перезамера.
+
 ### Дефекты замера, найденные на снимке `7443efd` (история)
 
 Оба давали правдоподобные числа, у которых причина была не та, что в отчёте. Поэтому оба стоят

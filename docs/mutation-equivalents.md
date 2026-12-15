@@ -368,3 +368,13 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 |---|---|---|---|
 | `cli/mt_pool.rs` | `read_next_job` `:380:25` | `overlap > 0` -> `>=` в `if !last && overlap > 0` | при `overlap > 0` обе формы истинны; при `overlap == 0` `tail` пуст, и мутант копирует пустой срез `prefix_len + len .. prefix_len + len` в пустой `tail`, то есть `copy_from_slice` пустого в пустой ничего не меняет — состояние после вызова совпадает |
 | `cli/mt_pool.rs` | `compress_mt` `:172:28` | `workers + 2` -> `workers * 2` в `capacity` | `capacity` задаёт только число заранее выделенных буферов источника (для `workers == 1` 3 -> 2, для `workers == 2` 4 -> 4, для `workers > 2` больше). При любом `workers >= 1` `capacity >= 2`, поэтому читатель всегда получает буфер обратно после записи очередного job и конвейер завершается; порядок, байты кадра, ошибки и число потоков не меняются, а число живых буферов через API не наблюдаемо — меняется только потребление памяти |
+
+## `decoding/dictionary.rs` (`cargo-mutants`, снимок `84695de`)
+
+После golden-тестов границ таблиц остаются два `MISS` в одной строке; входы их не различают.
+Строки — из снимка `84695de`; разбор — `docs/mutation-baseline.md`, раздел «Долг
+`decoding/dictionary.rs`: закрыто тестами».
+
+| файл | место | мутация | почему эквивалентна |
+|---|---|---|---|
+| `decoding/dictionary.rs` | `Dictionary::decode_dict` `:118:29` | `<` -> `<=`, `==` в `if raw_tables.len() < ll_size` | `FSETable::build_decoder` возвращает `ceil(bits_read / 8)`, а `BitReader` не читает дальше длины среза, поэтому `ll_size <= raw_tables.len()` всегда: `<` и `<=`/`==` различаются только при равенстве. При равенстве исходный код срезает остаток в пустой срез и на следующей проверке `raw_tables.len() < 12` возвращает `DictionaryDecodeError::NotEnoughBytes`; мутант возвращает ровно тот же `NotEnoughBytes` строкой раньше. Для `len > ll_size` оба условия ложны, для `len < ll_size` входов нет. Golden-тест `dictionary_table_boundaries_are_golden` фиксирует `NotEnoughBytes` на срезе 130 (ровно конец всех четырёх таблиц) |

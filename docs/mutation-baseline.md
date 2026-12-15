@@ -2772,3 +2772,28 @@ TIMEOUT :43:9 len -> 0/1, :44:11 + -> *, :161:9 extend -> (),
 
 Девять таймаутов в `RingBuffer::extend`/`len`/`data_slice_lengths` — мутации ломают
 продвижение и зацикливают циклы; стоит учитывать при написании тестов (watchdog).
+
+### Долг `decoding/dictionary.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 28 сайтов, 16 caught / 9 missed / 0 timeout / 3 unviable, score 0.640.
+Добавлены:
+
+- в `truncated_dictionary` (`ruzstd/src/decoding/dictionary.rs`) — смещение, равное размеру
+  содержимого (300 при `content_size = 300`), принимается и возвращает историю
+  `[300, 10, 0xEF]`: `:141:47 > -> >=` отверг бы равную границу;
+- `dictionary_table_boundaries_are_golden` — фикстура таблиц `55 + 16 + 41 + 18 = 130` байт,
+  срезы на пороге и на байт меньше/больше для каждой проверки размера стола:
+  54/55/56, 70/71/72, 111/112/113, 129/130/131. Golden-ошибки: 54 —
+  `HuffmanTableError::NotEnoughBytesForWeights { got_bytes: 53, expected_bytes: 54 }`;
+  55/71/112 — `FSETableError(GetBitsError(NotEnoughRemainingBits { requested: 4, remaining: 0 }))`
+  от следующего декодера (не `NotEnoughBytes`); 130/131 — `NotEnoughBytes` от проверки
+  двенадцати байт истории. Тесты входят в surface `.cargo/mutants.toml`: `--lib` с фичами
+  `dict_builder,fuzz_exports,zlib,lz4,lzma` (проверено фильтром `decoding::dictionary`:
+  2 passed, 0 failed).
+
+Проверено локально на прогретом `target` с фильтрованными тестами (временный worktree,
+рабочее дерево не менялось): все девять мутантов применены по одному; 7 killed (`:88`, `:98`,
+`:108` `< -> <=`/`==`, `:141 > -> >=`), 2 выживших (`:118 < -> <=`/`==`) эквивалентны и
+описаны в `docs/mutation-equivalents.md`. `cargo fmt --all -- --check` чисто.
+По арифметике снимка: **23 caught / 2 missed (экв.) / 0 timeout / 3 unviable = 0.920**
+(23/25), не измерено полным перезамером.

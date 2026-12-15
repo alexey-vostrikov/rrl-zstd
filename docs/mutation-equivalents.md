@@ -44,6 +44,9 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 | `decoding/dictionary.rs` | `Dictionary::new` | `id: 0` → `1` | идентификатор присваивается до первого чтения; слишком короткий вход возвращает ошибку раньше |
 | `decoding/ringbuffer.rs` | `copy_bytes_overshooting` | `if after_tail < len` → `<=` | при равенстве первая копия уже покрывает диапазон, второй передаётся длина 0 |
 | `decoding/ringbuffer.rs` | `copy_bytes_overshooting` | арифметика `src.1`/`dst.1` | функция копирует «не меньше» запрошенного; длины выбирают только последовательность инструкций |
+| `decoding/ringbuffer.rs` | `extend` | `if in_f1 > 0` → `>=` | при `in_f1 == 0` вызывается `copy_from_nonoverlapping` с длиной 0: `f1_ptr` указывает внутрь аллокации (`buf + tail`, `tail < cap`), источник — непустой срез (`len > 0`), нулевая копия ничего не читает и не пишет |
+| `decoding/ringbuffer.rs` | `extend` | `if in_f2 > 0` → `>=` | при `in_f2 == 0` копируется 0 байт из `ptr.add(len)` (валидный one-past-end) в `buf`; ни чтения, ни записи не происходит |
+| `decoding/ringbuffer.rs` | `extend_and_fill` | `if fill1 < fill_length` → `<=` | при `fill1 == fill_length` во вторую ветку передаётся `fill2 = 0`; `ptr2.write_bytes(..., 0)` в начало уже зарезервированной непустой аллокации ничего не меняет |
 | `decoding/sequence_section_decoder.rs` | `update_state_triple` | `<true>` → `<false>` | проверенный и непроверенный refill дают одинаковый результат |
 | `bit_io/bit_writer.rs` | `write_bits_64_cold` | `if num_bits > 0` → `>=` | при `num_bits == 0` маска `(1 << 0) - 1` равна 0, поэтому мутант записывает `partial = 0`, `bits_in_partial = 0` — ровно то состояние, которое уже установлено до цикла |
 

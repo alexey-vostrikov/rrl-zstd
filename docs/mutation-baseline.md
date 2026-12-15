@@ -2773,6 +2773,55 @@ TIMEOUT :43:9 len -> 0/1, :44:11 + -> *, :161:9 extend -> (),
 Девять таймаутов в `RingBuffer::extend`/`len`/`data_slice_lengths` — мутации ломают
 продвижение и зацикливают циклы; стоит учитывать при написании тестов (watchdog).
 
+### Долг `decoding/ringbuffer.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 133 сайта, 105 caught / 10 missed / 9 timeout / 9 unviable, score 0.847.
+Добавлены семь unit-тестов в `ruzstd/src/decoding/ringbuffer.rs` (surface `--lib` с фичами
+`dict_builder,fuzz_exports,zlib,lz4,lzma`):
+
+- `reserve_golden_capacities_at_small_and_slack_boundaries` — точные ёмкости 0, 2, 17, 33 и
+  границы `SLACK = 2 * MAX_BLOCK_SIZE` (262143/262144/262145/262146 → 262145/262145/262146/
+  262147), плюс ненулевой `free` (`reserve(10)` без роста, `reserve(11)` → 33, а не 65) и тот
+  же путь через slack при `cap = 262145`; убивает `:70:39 - -> +`, `:85:32 * -> +` и `* -> /`,
+  `:89:23 - -> +`, `:89:60 + -> *`;
+- `extend_golden_states_across_boundaries_and_wraps` — пустой срез, пустой буфер, точное
+  попадание в последний свободный слот, рост и перенос хвоста (в том числе `(tail + len)`
+  выше `cap` и две непустые секции 13 + 2 байта); убивает `:161:9 extend -> ()`,
+  `:163:16 == !=`, `:192:32 + -> *`, `:192:39 % -> /`;
+- `extend_and_fill_golden_states_and_wrap_split` — нулевая длина, точное заполнение, рост и
+  разрез свободной области при переносе (4 байта в конце + 1 в начале);
+- `extend_from_reader_golden_states_and_call_shape` — нулевое чтение, непрерывный буфер
+  (ровно один `read_exact` длины 5) и перенос (два вызова длины 7 и 2); свой `RecordingReader`
+  переопределяет `read_exact`, поэтому `:505:18 < -> <=` на равенстве вызывает второй
+  `read_exact` с пустым срезом и падает на счётчике вызовов;
+- `extend_from_reader_short_reader_does_not_advance_tail` — ошибка короткого читателя не
+  двигает хвост, следующий вызов дописывает данные после уже имеющихся;
+- `length_and_slice_layouts_are_golden` — `len` и `as_slices` в пустом, непрерывном,
+  смещённом и перенесённом состоянии; убивает `:43:9 len -> 0/1`, `:44:11 + -> *`,
+  `:210:9 data_slice_lengths -> (0, 0)/(0, 1)` и остальные подстановки длин;
+- `drop_releases_the_ringbuffer_allocation` — thread-local счётчик байт вокруг `System`
+  в `GlobalAlloc`; после двух ростов и выхода из области `live_bytes` возвращается к
+  исходному; убивает `:521:9 Drop::drop -> ()`.
+
+Таймауты. В `ruzstd/src/tests/mod.rs` добавлены `with_watchdog`, `decode_streaming_guarded` и
+`decode_streaming_capture` (рабочий поток, `recv_timeout(5 s)`, паника воркера
+перепробрасывается). Все пути `StreamingDecoder::read_to_end` в тестах, декодирующие кадры
+из raw/RLE-блоков, переведены на эти обёртки (`tests/mod.rs`, `tests/encode_corpus.rs`,
+`encoding/stream.rs`, `encoding/frame_compressor.rs`), а тест словаря
+`decode_buffer_dictionary_repeats_and_drain_variants` — на тот же watchdog: при `len -> 0`
+`repeat` из словаря превращается в `repeat(offset=0)` и цикл не продвигается. Под каждым из
+девяти таймаут-мутантов (`:43:9` 0/1, `:44:11`, `:161:9`, `:163:16`, `:192:32`, `:192:39`,
+`:210:9` (0,0)/(0,1)) полный `--lib` прогон теперь завершается `FAILED` за 25–26 с, без
+зависаний и без вердикта TIMEOUT.
+
+Проверено локально на прогретом `target` (временный worktree, рабочее дерево не менялось):
+все семь неэквивалентных выживших применены по одному и убиты своими тестами; три оставшихся
+(`:184:22`, `:187:22`, `:478:18`) эквивалентны и описаны в `docs/mutation-equivalents.md`.
+`cargo fmt --all -- --check` чисто; `sh scripts/tests.sh`: 1071 passed, 0 failed
+(16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt).
+По арифметике снимка: **121 caught / 3 missed (экв.) / 0 timeout / 9 unviable = 0.976**
+(121/124), не измерено полным перезамером.
+
 ### Долг `decoding/dictionary.rs`: закрыто тестами (снимок `84695de`)
 
 Исходный замер: 28 сайтов, 16 caught / 9 missed / 0 timeout / 3 unviable, score 0.640.

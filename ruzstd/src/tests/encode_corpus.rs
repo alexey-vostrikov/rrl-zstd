@@ -6,7 +6,6 @@ fn test_encode_corpus_files_uncompressed_our_decompressor() {
     use alloc::vec::Vec;
     use std::ffi::OsStr;
     use std::fs;
-    use std::io::Read;
     use std::path::PathBuf;
     use std::println;
 
@@ -35,10 +34,7 @@ fn test_encode_corpus_files_uncompressed_our_decompressor() {
         compressor.set_drain(&mut compressed_file);
 
         compressor.compress();
-        let mut decompressed_output = Vec::new();
-        let mut decoder =
-            crate::decoding::StreamingDecoder::new(compressed_file.as_slice()).unwrap();
-        decoder.read_to_end(&mut decompressed_output).unwrap();
+        let decompressed_output = crate::tests::decode_streaming_guarded(compressed_file);
 
         if input != decompressed_output {
             failures.push(path);
@@ -123,7 +119,6 @@ fn test_encode_corpus_files_compressed_our_decompressor() {
     use alloc::vec::Vec;
     use std::ffi::OsStr;
     use std::fs;
-    use std::io::Read;
     use std::path::PathBuf;
     use std::println;
 
@@ -152,10 +147,7 @@ fn test_encode_corpus_files_compressed_our_decompressor() {
         compressor.set_drain(&mut compressed_file);
 
         compressor.compress();
-        let mut decompressed_output = Vec::new();
-        let mut decoder =
-            crate::decoding::StreamingDecoder::new(compressed_file.as_slice()).unwrap();
-        decoder.read_to_end(&mut decompressed_output).unwrap();
+        let decompressed_output = crate::tests::decode_streaming_guarded(compressed_file);
 
         if input != decompressed_output {
             failures.push(path);
@@ -244,7 +236,6 @@ fn test_encode_corpus_lazy_levels() {
     use alloc::vec::Vec;
     use std::ffi::OsStr;
     use std::fs;
-    use std::io::Read;
 
     let mut files: Vec<_> = fs::read_dir("./decodecorpus_files")
         .unwrap()
@@ -276,10 +267,10 @@ fn test_encode_corpus_lazy_levels() {
             compressor.set_drain(&mut compressed_file);
             compressor.compress();
 
-            let mut ours = Vec::new();
-            match crate::decoding::StreamingDecoder::new(compressed_file.as_slice()) {
-                Ok(mut d) => {
-                    if d.read_to_end(&mut ours).is_err() || ours != input {
+            let (result, ours) = crate::tests::decode_streaming_capture(compressed_file.clone());
+            match result {
+                Ok(()) => {
+                    if ours != input {
                         failures.push((
                             path.display().to_string(),
                             level_name.to_owned(),
@@ -290,7 +281,7 @@ fn test_encode_corpus_lazy_levels() {
                 Err(e) => failures.push((
                     path.display().to_string(),
                     level_name.to_owned(),
-                    alloc::format!("our decoder error: {e:?}"),
+                    alloc::format!("our decoder error: {e}"),
                 )),
             }
 

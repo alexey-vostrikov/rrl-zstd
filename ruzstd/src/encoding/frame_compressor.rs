@@ -2753,10 +2753,7 @@ mod tests {
         compressor.set_drain(&mut output);
         compressor.compress();
 
-        let mut decoder = crate::decoding::StreamingDecoder::new(output.as_slice())
-            .expect("кадр обязан читаться собственным декодером");
-        let mut round: Vec<u8> = Vec::new();
-        std::io::Read::read_to_end(&mut decoder, &mut round).expect("кадр обязан распаковываться");
+        let round = crate::tests::decode_streaming_guarded(output.clone());
         assert_eq!(data, round, "цепочка обязана вернуть те же байты");
         // Pinned: with the block-relative cursor this input compressed to a frame that the debug
         // assertion in `debug_check_match` rejects outright ("match at offset … does not describe
@@ -2902,11 +2899,7 @@ mod tests {
             compressor.set_drain(&mut output);
             compressor.compress();
             assert!(!output.is_empty(), "level {} produced nothing", level);
-            let mut decoder = crate::decoding::StreamingDecoder::new(output.as_slice())
-                .expect("кадр обязан читаться собственным декодером");
-            let mut round: Vec<u8> = Vec::new();
-            std::io::Read::read_to_end(&mut decoder, &mut round)
-                .expect("кадр обязан распаковываться");
+            let round = crate::tests::decode_streaming_guarded(output.clone());
             assert_eq!(data, round, "level {level}: байты обязаны совпасть");
         }
     }
@@ -3158,26 +3151,30 @@ mod tests {
     fn fuzz_targets() {
         use std::io::Read;
         fn decode_ruzstd(data: &mut dyn std::io::Read) -> Vec<u8> {
-            let mut decoder = crate::decoding::StreamingDecoder::new(data).unwrap();
-            let mut result: Vec<u8> = Vec::new();
-            decoder.read_to_end(&mut result).expect("Decoding failed");
-            result
+            let mut compressed = Vec::new();
+            data.read_to_end(&mut compressed).unwrap();
+            crate::tests::decode_streaming_guarded(compressed)
         }
 
         fn decode_ruzstd_writer(mut data: impl Read) -> Vec<u8> {
-            let mut decoder = crate::decoding::FrameDecoder::new();
-            decoder.reset(&mut data).unwrap();
-            let mut result = vec![];
-            while !decoder.is_finished() || decoder.can_collect() > 0 {
-                decoder
-                    .decode_blocks(
-                        &mut data,
-                        crate::decoding::BlockDecodingStrategy::UptoBytes(1024 * 1024),
-                    )
-                    .unwrap();
-                decoder.collect_to_writer(&mut result).unwrap();
-            }
-            result
+            let mut compressed = Vec::new();
+            data.read_to_end(&mut compressed).unwrap();
+            crate::tests::with_watchdog("decode_ruzstd_writer", move || {
+                let mut source = compressed.as_slice();
+                let mut decoder = crate::decoding::FrameDecoder::new();
+                decoder.reset(&mut source).unwrap();
+                let mut result = vec![];
+                while !decoder.is_finished() || decoder.can_collect() > 0 {
+                    decoder
+                        .decode_blocks(
+                            &mut source,
+                            crate::decoding::BlockDecodingStrategy::UptoBytes(1024 * 1024),
+                        )
+                        .unwrap();
+                    decoder.collect_to_writer(&mut result).unwrap();
+                }
+                result
+            })
         }
 
         fn encode_zstd(data: &[u8]) -> Result<Vec<u8>, std::io::Error> {

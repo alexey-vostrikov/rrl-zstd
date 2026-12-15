@@ -633,9 +633,6 @@ mod tests {
     //! from an unknown build.
     use super::*;
     use crate::encoding::FrameCompressor;
-    // `read_to_end` comes from the `Read` trait, which is not in scope by default here.
-    use crate::io::Read as _;
-
     use alloc::string::String;
     use std::eprintln;
     use std::path::{Path, PathBuf};
@@ -1259,12 +1256,7 @@ mod tests {
                 };
 
                 // The closed frame: every byte, through our own decoder.
-                let mut decoder = crate::decoding::StreamingDecoder::new(&frame[..])
-                    .unwrap_or_else(|error| panic!("{}: кадр не читается: {error}", describe()));
-                let mut decoded = Vec::new();
-                decoder.read_to_end(&mut decoded).unwrap_or_else(|error| {
-                    panic!("{}: кадр не декодируется: {error}", describe())
-                });
+                let decoded = crate::tests::decode_streaming_guarded(frame.clone());
                 if decoded != data {
                     let at = decoded
                         .iter()
@@ -1361,10 +1353,7 @@ mod tests {
 
         // A truncated frame is exactly what a flush leaves behind, so the decoder is expected to
         // complain - what it must not do is fail before returning the bytes it has.
-        let mut decoded = Vec::new();
-        let mut decoder =
-            crate::decoding::StreamingDecoder::new(&frame[..]).expect("заголовок читается");
-        let read = decoder.read_to_end(&mut decoded);
+        let (read, decoded) = crate::tests::decode_streaming_capture(frame.clone());
         assert!(
             read.is_err() || decoded == data[..decoded.len()],
             "то, что декодер успел отдать, обязано быть началом источника"
@@ -1827,12 +1816,7 @@ mod tests {
             frame.len()
         );
 
-        let mut decoded = Vec::new();
-        let mut decoder =
-            crate::decoding::StreamingDecoder::new(&frame[..]).expect("заголовок читается");
-        decoder
-            .read_to_end(&mut decoded)
-            .expect("кадр обязан декодироваться");
+        let decoded = crate::tests::decode_streaming_guarded(frame.clone());
         assert_eq!(decoded, data, "кадр обязан декодироваться в исходник");
     }
 
@@ -1875,12 +1859,7 @@ mod tests {
             split.len()
         );
 
-        let mut decoded = Vec::new();
-        let mut decoder =
-            crate::decoding::StreamingDecoder::new(&split[..]).expect("заголовок читается");
-        decoder
-            .read_to_end(&mut decoded)
-            .expect("кадр обязан декодироваться");
+        let decoded = crate::tests::decode_streaming_guarded(split.clone());
         assert_eq!(
             decoded,
             incompressible(stream_in_size()),
@@ -2058,13 +2037,7 @@ mod tests {
     }
 
     fn decode_fully(frame: &[u8]) -> Vec<u8> {
-        let mut decoder =
-            crate::decoding::StreamingDecoder::new(frame).expect("кадр обязан читаться");
-        let mut decoded = Vec::new();
-        decoder
-            .read_to_end(&mut decoded)
-            .expect("кадр обязан декодироваться");
-        decoded
+        crate::tests::decode_streaming_guarded(frame.to_vec())
     }
 
     /// The defect this task is about: a pledge shorter than the source used to truncate it and
@@ -2438,10 +2411,8 @@ mod tests {
         // The abandoned prefix is a frame with no end: the decoder yields a prefix of the first
         // piece and then reports the truncation. What it must not do is yield bytes of the second
         // frame - the boundary is a frame boundary, not an arbitrary cut.
-        let mut decoder = crate::decoding::StreamingDecoder::new(&abandoned[..boundary])
-            .expect("заголовок оборванного кадра читается");
-        let mut decoded = Vec::new();
-        let read = decoder.read_to_end(&mut decoded);
+        let (read, decoded) =
+            crate::tests::decode_streaming_capture(abandoned[..boundary].to_vec());
         assert!(read.is_err(), "оборванный кадр обязан дать ошибку в конце");
         assert!(
             !decoded.is_empty(),

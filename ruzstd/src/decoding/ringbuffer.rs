@@ -843,6 +843,401 @@ mod tests {
         assert_eq!(16, rb.len(), "неудачное чтение не должно удлинять буфер");
     }
 
+    /// Exact growth policy of `reserve` at the small boundary and at the block-slack boundary.
+    ///
+    /// `reserve` passes `amount - free` to `reserve_amortized`, not `amount + free`; the latter
+    /// only differs when some space is already free, so that case gets its own state. The two
+    /// branches of the amortised sizing meet at `SLACK = 2 * MAX_BLOCK_SIZE = 262144`: one byte
+    /// below, equal and one/two bytes above pin both the `required <= SLACK` test and every
+    /// arithmetic term around it. Capacities are golden because the formula is the contract the
+    /// allocation and wrap invariants rest on.
+    #[test]
+    fn reserve_golden_capacities_at_small_and_slack_boundaries() {
+        let cases: &[(usize, usize)] = &[
+            (0, 0),
+            (1, 2),
+            (15, 17),
+            (16, 17),
+            (17, 33),
+            (262_143, 262_145),
+            (262_144, 262_145),
+            (262_145, 262_146),
+            (262_146, 262_147),
+        ];
+        for &(amount, want_cap) in cases {
+            let mut rb = RingBuffer::new();
+            rb.reserve(amount);
+            assert_eq!(want_cap, rb.cap, "reserve({amount}) на пустом буфере");
+            assert_eq!(0, rb.len(), "reserve({amount}) не должен менять длину");
+            let want_free = if want_cap == 0 { 0 } else { want_cap - 1 };
+            assert_eq!(
+                want_free,
+                rb.free(),
+                "reserve({amount}) обязан дать sentinel"
+            );
+        }
+
+        // Some space is already free: reserve(14) needs 4 more, not 14 + 10 = 24 more.
+        let mut rb = RingBuffer::new();
+        rb.reserve(15);
+        assert_eq!(17, rb.cap);
+        rb.extend(b"012345");
+        assert_eq!(6, rb.len());
+        assert_eq!(10, rb.free());
+        rb.reserve(10);
+        assert_eq!(17, rb.cap, "ровно свободное место не требует роста");
+        rb.reserve(11);
+        assert_eq!(33, rb.cap, "нехватка 1 байта растёт до 33, а не до 65");
+        assert_eq!(6, rb.len());
+        assert_eq!(b"012345", rb.as_slices().0);
+
+        // The same non-zero-free path across the slack branch: cap 262145, free 262144,
+        // reserve(262145) asks for one more byte, so required = cap + 1 = 262146 > SLACK.
+        let mut rb = RingBuffer::new();
+        rb.reserve(262_144);
+        assert_eq!(262_145, rb.cap);
+        assert_eq!(262_144, rb.free());
+        rb.reserve(262_145);
+        assert_eq!(262_147, rb.cap);
+        assert_eq!(0, rb.len());
+    }
+
+    /// `extend` golden state on an empty buffer, at the last free slot, and across a wrap.
+    ///
+    /// The empty slice is a no-op before capacity is touched. A non-empty slice on a zero-capacity
+    /// ring allocates 5 bytes for 3 bytes of data (round up to 4 plus sentinel), an exact fit
+    /// does not reallocate, and the tail arithmetic is checked where it wraps to 0 and where the
+    /// ring ends up split into two non-empty sections.
+    #[test]
+    fn extend_golden_states_across_boundaries_and_wraps() {
+        let mut rb = RingBuffer::new();
+        rb.extend(b"");
+        assert_eq!(0, rb.cap, "пустой extend на новом буфере не аллоцирует");
+        assert_eq!(0, rb.len());
+
+        rb.extend(b"abc");
+        assert_eq!(5, rb.cap);
+        assert_eq!(3, rb.len());
+        assert_eq!(1, rb.free());
+        assert_eq!((&b"abc"[..], &b""[..]), rb.as_slices());
+
+        // Exactly the last free slot: no growth, tail lands at 4.
+        rb.extend(b"d");
+        assert_eq!(5, rb.cap);
+        assert_eq!(4, rb.len());
+        assert_eq!(0, rb.free());
+        assert_eq!((&b"abcd"[..], &b""[..]), rb.as_slices());
+
+        // One more byte reallocates to 9 and keeps the data contiguous.
+        rb.extend(b"e");
+        assert_eq!(9, rb.cap);
+        assert_eq!(5, rb.len());
+        assert_eq!(3, rb.free());
+        assert_eq!((&b"abcde"[..], &b""[..]), rb.as_slices());
+
+        // A wrap over the end with (tail + len) > cap, so both `%` and `/` differ.
+        let mut rb = RingBuffer::new();
+        rb.reserve(8);
+        assert_eq!(9, rb.cap);
+        rb.extend(b"abcde");
+        rb.drop_first_n(2);
+        assert_eq!(3, rb.len());
+        assert_eq!(5, rb.free());
+        rb.extend(b"wxyz");
+        assert_eq!(9, rb.cap);
+        assert_eq!(7, rb.len());
+        assert_eq!(1, rb.free());
+        assert_eq!((&b"cdewxyz"[..], &b""[..]), rb.as_slices());
+        assert_eq!(Some(b'c'), rb.get(0));
+        assert_eq!(Some(b'z'), rb.get(6));
+        assert_eq!(None, rb.get(7));
+
+        // A split result with both occupied sections non-empty: 13 bytes + 2 bytes = 15, which
+        // also differs from the product 26.
+        let mut rb = RingBuffer::new();
+        rb.reserve(16);
+        assert_eq!(17, rb.cap);
+        rb.extend(b"0123456789");
+        rb.drop_first_n(4);
+        assert_eq!(6, rb.len());
+        assert_eq!(10, rb.free());
+        rb.extend(b"ABCDEFGHI");
+        assert_eq!(17, rb.cap);
+        assert_eq!(15, rb.len());
+        assert_eq!(1, rb.free());
+        assert_eq!((&b"456789ABCDEFG"[..], &b"HI"[..]), rb.as_slices());
+        let expected = b"456789ABCDEFGHI";
+        for (idx, &byte) in expected.iter().enumerate() {
+            assert_eq!(Some(byte), rb.get(idx), "get({idx})");
+        }
+        assert_eq!(None, rb.get(15));
+    }
+
+    /// `extend_and_fill` golden state: empty fill, exact fit, growth, and a fill split by the wrap.
+    #[test]
+    fn extend_and_fill_golden_states_and_wrap_split() {
+        let mut rb = RingBuffer::new();
+        rb.extend_and_fill(0x11, 0);
+        assert_eq!(0, rb.cap);
+        assert_eq!(0, rb.len());
+
+        rb.extend_and_fill(0x11, 5);
+        assert_eq!(9, rb.cap);
+        assert_eq!(5, rb.len());
+        assert_eq!(3, rb.free());
+        assert_eq!((&[0x11; 5][..], &b""[..]), rb.as_slices());
+
+        // Fill the remaining three free slots exactly, then one more triggers growth.
+        rb.extend_and_fill(0x22, 3);
+        assert_eq!(9, rb.cap);
+        assert_eq!(8, rb.len());
+        assert_eq!(0, rb.free());
+        assert_eq!(
+            (
+                &[0x11, 0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x22][..],
+                &b""[..]
+            ),
+            rb.as_slices()
+        );
+
+        rb.extend_and_fill(0x33, 1);
+        assert_eq!(17, rb.cap);
+        assert_eq!(9, rb.len());
+        assert_eq!(7, rb.free());
+        assert_eq!(
+            (
+                &[0x11, 0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x22, 0x33][..],
+                &b""[..]
+            ),
+            rb.as_slices()
+        );
+
+        // The free region wraps: four bytes at the end of the allocation, one at the start.
+        let mut rb = RingBuffer::new();
+        rb.reserve(8);
+        assert_eq!(9, rb.cap);
+        rb.extend(b"abcde");
+        rb.drop_first_n(2);
+        assert_eq!(5, rb.free());
+        rb.extend_and_fill(0xAB, 5);
+        assert_eq!(9, rb.cap);
+        assert_eq!(8, rb.len());
+        assert_eq!(0, rb.free());
+        assert_eq!((&b"cde\xAB\xAB\xAB\xAB"[..], &b"\xAB"[..]), rb.as_slices());
+        let expected = b"cde\xAB\xAB\xAB\xAB\xAB";
+        for (idx, &byte) in expected.iter().enumerate() {
+            assert_eq!(Some(byte), rb.get(idx), "get({idx})");
+        }
+    }
+
+    /// `extend_from_reader` golden state and the exact number of `read_exact` calls.
+    ///
+    /// When the destination does not wrap, the whole fill is one `read_exact`; entering the
+    /// second-write branch at equality would call the reader again with an empty buffer, which a
+    /// custom `read_exact` observer sees even though the default implementation makes it a no-op.
+    #[test]
+    fn extend_from_reader_golden_states_and_call_shape() {
+        struct RecordingReader {
+            data: alloc::vec::Vec<u8>,
+            pos: usize,
+            exact_calls: usize,
+            exact_lens: alloc::vec::Vec<usize>,
+        }
+
+        impl RecordingReader {
+            fn new(data: &[u8]) -> Self {
+                Self {
+                    data: data.to_vec(),
+                    pos: 0,
+                    exact_calls: 0,
+                    exact_lens: alloc::vec::Vec::new(),
+                }
+            }
+        }
+
+        impl crate::io::Read for RecordingReader {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize, crate::io::Error> {
+                let count = (self.data.len() - self.pos).min(buf.len());
+                buf[..count].copy_from_slice(&self.data[self.pos..self.pos + count]);
+                self.pos += count;
+                Ok(count)
+            }
+
+            fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), crate::io::Error> {
+                self.exact_calls += 1;
+                self.exact_lens.push(buf.len());
+                if buf.len() > self.data.len() - self.pos {
+                    return Err(crate::io::Error::from(crate::io::ErrorKind::UnexpectedEof));
+                }
+                buf.copy_from_slice(&self.data[self.pos..self.pos + buf.len()]);
+                self.pos += buf.len();
+                Ok(())
+            }
+        }
+
+        // Zero length never reaches the reader and never allocates.
+        let mut rb = RingBuffer::new();
+        let mut reader = RecordingReader::new(b"");
+        rb.extend_from_reader(&mut reader, 0)
+            .expect("нулевое чтение успешно");
+        assert_eq!(0, rb.cap);
+        assert_eq!(0, rb.len());
+        assert_eq!(0, reader.exact_calls);
+
+        // A contiguous destination uses exactly one read_exact of the full length.
+        let mut rb = RingBuffer::new();
+        rb.reserve(8);
+        assert_eq!(9, rb.cap);
+        let mut reader = RecordingReader::new(b"abcdefgh");
+        rb.extend_from_reader(&mut reader, 5)
+            .expect("пять байт читаются");
+        assert_eq!(
+            1, reader.exact_calls,
+            "без переноса чтение должно быть одно"
+        );
+        assert_eq!(&[5][..], &reader.exact_lens[..]);
+        assert_eq!(5, rb.len());
+        assert_eq!(3, rb.free());
+        assert_eq!((&b"abcde"[..], &b""[..]), rb.as_slices());
+
+        // A split destination reads 7 bytes before the end and 2 after the wrap.
+        let mut rb = RingBuffer::new();
+        rb.reserve(16);
+        assert_eq!(17, rb.cap);
+        rb.extend(b"0123456789");
+        rb.drop_first_n(4);
+        assert_eq!(10, rb.free());
+        let mut reader = RecordingReader::new(b"123456789");
+        rb.extend_from_reader(&mut reader, 9)
+            .expect("девять байт через перенос");
+        assert_eq!(2, reader.exact_calls);
+        assert_eq!(&[7, 2][..], &reader.exact_lens[..]);
+        assert_eq!(15, rb.len());
+        assert_eq!(1, rb.free());
+        assert_eq!((&b"4567891234567"[..], &b"89"[..]), rb.as_slices());
+        assert_eq!(Some(b'4'), rb.get(0));
+        assert_eq!(Some(b'9'), rb.get(14));
+        assert_eq!(None, rb.get(15));
+    }
+
+    /// A short reader fails without claiming the bytes and leaves the ring usable.
+    #[test]
+    fn extend_from_reader_short_reader_does_not_advance_tail() {
+        let mut rb = RingBuffer::new();
+        rb.reserve(8);
+        rb.extend(b"abc");
+        let mut short: &[u8] = b"xy";
+        assert!(rb.extend_from_reader(&mut short, 5).is_err());
+        assert_eq!(3, rb.len());
+        assert_eq!((&b"abc"[..], &b""[..]), rb.as_slices());
+        // The next read still lands after the existing three bytes.
+        let mut ok: &[u8] = b"defg";
+        rb.extend_from_reader(&mut ok, 4)
+            .expect("чтение после ошибки");
+        assert_eq!(7, rb.len());
+        assert_eq!((&b"abcdefg"[..], &b""[..]), rb.as_slices());
+    }
+
+    /// `len` and `as_slices` are golden in every layout, including both halves of a wrap.
+    ///
+    /// `data_slice_lengths` is the single source for both, so the four return values a mutation
+    /// substitutes are checked on an empty, contiguous, offset and wrapped buffer; the wrapped
+    /// case has lengths 13 and 2, which distinguishes the sum from the product too.
+    #[test]
+    fn length_and_slice_layouts_are_golden() {
+        let rb = RingBuffer::new();
+        assert_eq!(0, rb.len());
+        assert_eq!(0, rb.free());
+        assert_eq!((&b""[..], &b""[..]), rb.as_slices());
+
+        let mut rb = RingBuffer::new();
+        rb.reserve(15);
+        assert_eq!(17, rb.cap);
+        rb.extend(b"0123456789");
+        assert_eq!(10, rb.len());
+        assert_eq!((&b"0123456789"[..], &b""[..]), rb.as_slices());
+        rb.drop_first_n(4);
+        assert_eq!(6, rb.len());
+        assert_eq!((&b"456789"[..], &b""[..]), rb.as_slices());
+
+        let mut rb = RingBuffer::new();
+        rb.reserve(16);
+        rb.extend(b"0123456789");
+        rb.drop_first_n(4);
+        rb.extend(b"ABCDEFGHI");
+        assert_eq!(15, rb.len());
+        assert_eq!((&b"456789ABCDEFG"[..], &b"HI"[..]), rb.as_slices());
+        assert_eq!(Some(b'H'), rb.get(13));
+        assert_eq!(Some(b'I'), rb.get(14));
+        assert_eq!(None, rb.get(15));
+    }
+
+    /// Drop must return the allocation; a `Drop::drop` turned into `()` leaks it.
+    ///
+    /// The test binary installs a thread-local counting allocator around `System`; running the
+    /// test body on one thread keeps other tests' allocations out of the delta. `reserve` grows
+    /// twice, so the old buffer is freed by `reserve_amortized` and only the final buffer is left
+    /// for `Drop`.
+    #[cfg(feature = "std")]
+    #[test]
+    fn drop_releases_the_ringbuffer_allocation() {
+        extern crate std;
+        use core::cell::Cell;
+        use std::alloc::{GlobalAlloc, Layout, System};
+
+        struct Probe;
+        std::thread_local! {
+            static LIVE: Cell<isize> = const { Cell::new(0) };
+        }
+        unsafe impl GlobalAlloc for Probe {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                let ptr = System.alloc(layout);
+                if !ptr.is_null() {
+                    LIVE.with(|live| live.set(live.get() + layout.size() as isize));
+                }
+                ptr
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                LIVE.with(|live| live.set(live.get() - layout.size() as isize));
+                System.dealloc(ptr, layout);
+            }
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                let ptr = System.alloc_zeroed(layout);
+                if !ptr.is_null() {
+                    LIVE.with(|live| live.set(live.get() + layout.size() as isize));
+                }
+                ptr
+            }
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                let new_ptr = System.realloc(ptr, layout, new_size);
+                if !new_ptr.is_null() {
+                    LIVE.with(|live| {
+                        live.set(live.get() - layout.size() as isize + new_size as isize)
+                    });
+                }
+                new_ptr
+            }
+        }
+        #[global_allocator]
+        static ALLOCATOR: Probe = Probe;
+
+        let before = LIVE.with(|live| live.get());
+        {
+            let mut rb = RingBuffer::new();
+            rb.reserve(15);
+            assert_eq!(17, rb.cap);
+            rb.extend(b"abc");
+            rb.reserve(64);
+            assert_eq!(129, rb.cap);
+            assert_eq!(3, rb.len());
+        }
+        assert_eq!(
+            before,
+            LIVE.with(|live| live.get()),
+            "Drop обязан освободить буфер (иначе утечка)"
+        );
+    }
+
     /// `extend_from_within` copies a range of already-written bytes onto the tail, including the
     /// case where the copy wraps around the end of the buffer. It delegates to an unchecked
     /// routine with two branches - continuous write section and wrapped one - and both were

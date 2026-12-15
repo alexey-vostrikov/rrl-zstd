@@ -1012,7 +1012,20 @@ cargo mutants --config .cargo/mutants-codecs.toml --file ruzstd/src/encoding/lzm
 | `FrameCompressor::set_matcher_window` | 2 |
 | `FseTables::defaults`, `set_ldm_parameters`, `set_target_c_block_size`, `set_size_hint`, `set_compression_parameter_overrides`, `stream_buffered`, `match` | по 1–2 |
 
-28 таймаутов + 40 unviable не входят в знаменатель; `score = caught/(caught+missed+timeout)`.
+28 таймаутов входят в знаменатель (`score = caught/(caught+missed+timeout) = 151/314 = 0.481`),
+40 unviable — нет.
+
+**После тестов `ZSTD-2.2.4` (снимок `1b20fdb`) — перезамер, 4 шарда, 354 сайта:**
+
+| | caught | missed | timeout | unviable | score |
+|---|---:|---:|---:|---:|---:|
+| до (`84695de`) | 151 | 135 | 28 | 40 | 0.481 |
+| после (`1b20fdb`) | **264** | **22** | 28 | 40 | **0.841** |
+
+19 новых тестов (`debt_*`), агент прогнал 218 токен-мутантов затронутых функций в прогретом
+таргете: 205 пойманы, 12 остались (классифицированы в `docs/mutation-equivalents.md`), один
+(`:1426:35` `+` -> `*` в `try_compress_mt`) — не-зелёное зацикливание, а не вердикт.
+Оставшиеся 22 missed — пороговые (`<` vs `<=`), ср. классификацию там же.
 
 ### Дефекты замера, найденные на снимке `7443efd` (история)
 

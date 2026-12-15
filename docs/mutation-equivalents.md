@@ -403,3 +403,14 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 |---|---|---|---|
 | `encoding/presplit.rs` | `PreSplitter::split_from_borders` `:258:52` | `abs_diff(...) < min_distance` -> `<=` | обе границы и середина — 512-байтовые `hist_add`-гистограммы, поэтому каждое расстояние `distance` равно `512 * sum|a_i - b_i|`. Обе суммы равны 512, значит сумма положительных разностей равна сумме отрицательных, `sum|a_i - b_i|` чётна, и расстояние кратно 1024. Разность двух таких расстояний тоже кратна 1024, а `min_distance = 512 * 512 / 3 = 87381` на 1024 не делится: равенство недостижимо, строгое и нестрогое сравнение дают один результат на любом блоке |
 | `encoding/presplit.rs` | `PreSplitter::split_from_borders` `:261:28` | `dist_from_begin > dist_from_end` -> `>=` | в эту ветку попадают только после `abs_diff >= min_distance = 87381`; при `dist_from_begin == dist_from_end` разность равна нулю и срабатывает ранний `return 64 << 10`, поэтому равенство в ветке недостижимо. На всех входах, куда ветка доходит, расстояния различны и `>` совпадает с `>=` |
+
+## `encoding/stream.rs` (`cargo-mutants`, снимок `84695de`)
+
+После golden-таблицы `compress_bound`, тестов `compress_chunk` и fn-level сеттеров остаются
+пять `MISS`, которые не различают входы. Строки — из снимка `84695de`.
+
+| файл | место | мутация | почему эквивалентна |
+|---|---|---|---|
+| `encoding/stream.rs` | `compress_bound` `:258` | `<` -> `<=` | при `src_size == BLOCK` обе ветки дают одно и то же: `BLOCK + (BLOCK >> 8) + ((BLOCK - BLOCK) >> 11) = BLOCK + (BLOCK >> 8)`, потому что `0 >> 11 == 0`. При `src_size < BLOCK` условие истинно в обеих формах, при `src_size > BLOCK` ложно в обеих |
+| `encoding/stream.rs` | `CompressStream::compress_chunk` `:536:47` | `buffered > 0` -> `==`, `<`, `>=` в ветке `End` (3 сайта) | внутри цикла блока `self.inner.stream_finished()` всегда false: `FramePhase::Done` либо разбирается ранней веткой `:452`, либо снимается `stream_restart` на `:469` до входа в цикл, а `finish_frame` выставляет `Done` только вместе с `finished == true`, после чего цикл сразу выходит на `:556`. Поэтому `!stream_finished()` — всегда true, дизъюнкция с любым сравнением `buffered` всегда true и все три мутанта возвращают то же истинное `make_block` |
+| `encoding/stream.rs` | `CompressStream::compress_chunk` `:556:25` | `finished \|\| written == output.len()` -> `&&` | второй дизъюнкт дублирует условие самого `while written < output.len()`: при `written == output.len()` цикл всё равно не войдёт в следующую итерацию. Если `finished` истинно при `written < output.len()`, исходный код выходит сразу, а мутант делает ещё одну итерацию; последний блок потока уже израсходовал буфер, поэтому `End`-ветка `:536` ложна и мутант выходит на `:538` без изменения кадра, счётчиков и возвращаемого `StreamProgress`. Для `End` с пустым буфером `finished` достигается только на последнем (пустом) блоке, после чего буфер пуст |

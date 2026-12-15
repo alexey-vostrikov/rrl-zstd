@@ -3065,3 +3065,30 @@ XXH64 для `content_checksum`/`ContentChecksum`; значения по умо�
 
 (в логах по два дубля на мутацию, уникальных 4). `round_trip` под
 `#[cfg(any(test, feature = "fuzz_exports"))]`.
+
+### Долг `encoding/presplit.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 107 сайтов, 86 caught / 18 missed / 1 timeout / 2 unviable, score 0.819.
+Добавлены 8 unit-тестов в `ruzstd/src/encoding/presplit.rs` (коммит `de6d8f0`): golden-разрезы
+бордеров от `ZSTD_splitBlock(level=0)`, забывание бордеров при переиспользовании, штраф
+обхода чанков на уровнях 1..4, позиции смены на границах чанков, точные `distance`/`merge`/
+`clear`, `add_events` под `with_watchdog`, арифметика порога `too_different`.
+
+Агент проверил локальными мутациями все 89 операторных мутантов и замены тел `clear`/`merge`;
+2 оставшихся эквивалентны (`docs/mutation-equivalents.md`). Моя проверка: `THRESHOLD_BASE +
+penalty -> -` роняет `too_different_matches_the_reference_threshold_arithmetic`. Гейты:
+`tests.sh` 1101 passed (+8), corpus 90/90. Ожидание после полного перезамера —
+103/2/0/2 = 0.981, не измерено.
+
+### Класс ошибок: `tests/*.rs` дают `ERROR xtask mutants report failed`
+
+Очередь споткнулась на `ruzstd/src/tests/mod.rs` (4 сайта в `--list`) и
+`ruzstd/src/tests/dict_test.rs` (13 сайтов): шарды записали `Found 0 mutants to test` и
+`WARN No mutants found under the active filters`, отчёт упал с `ERROR xtask mutants report
+failed`. При этом `tests/decode_corpus.rs`, `encode_corpus.rs`, `errors_messages.rs`,
+`fuzz_regressions.rs` прошли как «no mutation sites, skipped». Причина — список и шарды
+расходятся на этих двух файлах; сайты находятся в тестовом коде (`#[cfg(test)]`-модули),
+то есть мутации там всё равно ни на что не влияют. Это тот же класс, что сбой
+`decoding/decode_buffer.rs` (ошибка контура замера, не кода). Правку в `mutshard.sh` —
+считать «Found 0 mutants» пометкой SKIPPED, а не ERROR — нужно делать после конца очереди:
+правка скрипта во время очереди уже ломала `dictionary/reservoir.rs`.

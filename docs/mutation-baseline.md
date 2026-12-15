@@ -3165,3 +3165,18 @@ failed`. При этом `tests/decode_corpus.rs`, `encode_corpus.rs`, `errors_m
 `huff0::huff0_encoder::height_cap::a_capped_table_round_trips`). Ожидание после полного
 перезамера — 17/0/0/0 = 1.000, не измерено.
 
+### Долг `dictionary/cover.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 25 сайтов, 20 caught / 2 missed / 0 timeout / 3 unviable, score 0.909.
+Коммит `d57ec62` — test-only (+38 строк):
+
+- в `segments_order_by_score` добавлено `low != high` — убивает `PartialEq for Segment::eq
+  -> true` (`:40:9`);
+- новый `equal_scores_keep_the_first_segment`: 64-байтная эпоха из двух 32-байтных
+  сегментов с равными счетами 17; фиксирует первый сегмент победителем — убивает
+  `pick_best_segment > -> >=` (`:85:26`).
+
+Гейты: `tests.sh` 1109 passed (+1), corpus 90/90; моя проверка `> -> >=` роняет
+`dictionary::cover::tests::equal_scores_keep_the_first_segment`. Ожидание после полного
+перезамера — 22/0/0/3 = 1.000, не измерено.
+

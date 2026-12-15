@@ -1100,6 +1100,32 @@ encoding::ldm::tests`). Новых тестов 20 (`debt_*`): golden-табли
 словаря и prefix. Это не фантом — конфиг кодеков применён (маршрут `encoding/lz4/*`),
 сборка `--test=lz4_upstream --test=lz4_decoder`, baseline 2 с.
 
+### Замер: `decoding/lz4/mod.rs` 0.696 (снимок `84695de`)
+
+Шестой файл очереди, 264 сайта, 4 шарда, потолок 300 с:
+
+| caught | missed | timeout | unviable | score |
+|---:|---:|---:|---:|---:|
+| 183 | 74 | 6 | 1 | **0.696** |
+
+Выжившие:
+
+| функция / место | missed |
+|---|---:|
+| `decompress_block_inner` | 21 |
+| `decode_frame` | 18 |
+| `decode_legacy_frame` | 10 + 2 (fn-level `Ok(0)`/`Ok(1)`) |
+| `starts_with_frame` | 7 + 2 (fn-level `true`/`false`) |
+| константы `LEGACY_BLOCK_SIZE` (L41) и `LAST_SEQUENCE_RESERVE` (L54) + `Display::fmt` | 8 |
+| `decompress` | 3 |
+| `is_skippable_magic` | 1 + 1 (fn-level `true`) |
+| `copy_match` | 1 |
+
+7 выживших — арифметика констант на уровне модуля: `LEGACY_BLOCK_SIZE = 8 * 1024 * 1024`
+(4 мутации) и `LAST_SEQUENCE_RESERVE = 2 + 1 + LASTLITERALS` (3 мутации); плюс `<Error as
+Display>::fmt` -> `Ok(())`. Ещё 5 — fn-level замены возвращаемого значения (`starts_with_frame`,
+`is_skippable_magic`, `decode_legacy_frame`).
+
 ### Дефекты замера, найденные на снимке `7443efd` (история)
 
 Оба давали правдоподобные числа, у которых причина была не та, что в отчёте. Поэтому оба стоят

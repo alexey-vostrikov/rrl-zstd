@@ -2958,3 +2958,33 @@ TIMEOUT :43:9 len -> 0/1, :44:11 + -> *, :161:9 extend -> (),
 Агент проверил локальными мутациями 22 из 22 выживших — убиты. Моя проверка:
 `8 * 1024 -> 8 + 1024` роняет `skip_exact_contract`. Гейты: `tests.sh` 1076 passed (+5),
 corpus 90/90. Ожидание после полного перезамера — 31/0/0/8 = 1.000 (31/31), не измерено.
+
+### Долг `encoding/levels/fastest.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 24 сайта, 18 caught / 6 missed / 0 timeout / 0 unviable, score 0.750.
+Добавлены 4 unit-теста в `ruzstd/src/encoding/levels/fastest_tests.rs` (коммит `59c214e`):
+
+- `compress_fastest_splitter_owns_the_block_when_target_is_zero`: golden 166-байтный кадр
+  уровня 19 из матчера на 350 последовательностей; убивает `:91:56 || -> &&`;
+- `compress_fastest_target_size_gates_the_split_path_and_frames_are_golden`: golden-кадры
+  target 0/4096 (4011 байт) и 1340 (4 блока, 4107 байт), побайтные Fastest-кадры для
+  нулевых серий 0, 1, 6, 7, 8, 24, 25, 26, 131071, 131072, 131073; убивает `:91:85 != -> ==`;
+- `compress_fastest_rle_rule_hits_the_25_and_min_gain_boundaries`: блок 100 байт с
+  `max_c_size` 97, payload 24/25/26/96/97; убивает `:133:29 < -> <=` и `:133:53 >= -> <`;
+- `compress_fastest_raw_guard_hits_the_max_block_size_boundary`: блок 140000 байт, сжатые
+  размеры 131071/131072/131073.
+
+Агент проверил локальными мутациями все 6 выживших — убиты. Моя проверка:
+`uses_block_splitter() || target != 0` -> `&&` роняет 2 теста из 4. Гейты: `tests.sh`
+1080 passed (+4), corpus 90/90. Ожидание после полного перезамера — 24/0/0/0 = 1.000.
+
+### Замер: `encoding/presplit.rs` 0.819 (снимок `84695de`)
+
+107 сайтов, 4 шарда, потолок 300 с:
+
+| caught | missed | timeout | unviable | score |
+|---:|---:|---:|---:|---:|
+| 86 | 18 | 1 | 2 | **0.819** |
+
+Выжившие (18): `PreSplitter::split_from_borders` 7, `PreSplitter::by_chunks` 5,
+`too_different` 2, `add_events` 2, fn-level 2. Таймаут (1): `add_events` `:85:11 += -> *=`.

@@ -2658,3 +2658,45 @@ unit-тесты `--bin zstd`: 88 passed, 0 failed, 1 ignored; `cargo fmt --all -
 ```
 
 `decoding/mod.rs` — SKIPPED-NO-SITES.
+
+### Долг `cli/list.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 108 сайтов, 58 caught / 48 missed / 1 timeout / 1 unviable, score 0.542.
+Добавлены восемь unit-тестов в `ruzstd/src/cli/list.rs` (дочерний probe-процесс того же
+бинаря печатает golden-вывод между маркерами, у родителя дедлайн 10 с, чтобы зависший под
+мутацией цикл падал, а не висел):
+
+- `analyze_marks_the_fields_and_counts_of_each_frame_shape` — golden-поля `analyze` для raw,
+  checksum, multi-block, RLE, кадра без FCS, двух кадров, словарных ID (same/diff/zero-then),
+  skippable с `frame_size` 10/2/20 и нулевого 8-байтного skippable;
+- `analyze_reports_each_refusal_and_the_boundary_truncations` — неполные 5/6/7 байт, пустой
+  файл, ошибка заголовка, зарезервированный блок, обрезанный checksum, block/seek past EOF,
+  мусор после кадра и near-miss magic: точные stdout/stderr и статусы;
+- `display_rows_and_verbose_blocks_are_golden_strings` — строки уровня 2 (обычная, без FCS,
+  нулевые размеры, ratio 100/40) и verbose-блоки уровней 3/4 (масштаб против байтов,
+  `# Skippable Frames`, `DictID`, checksum big-endian, отсутствие Decompressed/Ratio);
+- `listing_a_single_file_is_a_golden_table_row` — заголовок, строка и `true` для одного файла;
+- `listing_several_files_prints_the_golden_total_lines` — multi-итоги: все с checksum, mixed
+  checksum/skippable, смесь с недоступным размером, один битый файл, нулевой total;
+- `listing_at_verbose_level_prints_blocks_without_the_table_or_total` — multi на уровне 3:
+  нет заголовка и итога, блоки точные;
+- `list_all_refuses_stdin_and_empty_name_lists` — пустой список имён и `"-"` (в том числе
+  после обычного имени): точные stdout/stderr и `false`;
+- `list_file_reports_open_metadata_and_parse_failures_exactly` — отсутствующий файл на
+  уровнях 2/3 (пустая строка только выше 2), каталог, not-zstd и truncated на уровнях 2/3,
+  FrameError с частичной строкой таблицы и `false`.
+
+В `ruzstd/tests/cli.rs` существующий `listing_walks_the_frame_chain_and_refuses_short_headers`
+переведён на `run_bounded` с дедлайном 10 с: мутация `analyze` `:161:26 + -> *` на нулевом
+skippable уводит `seek` назад и раньше давала TIMEOUT, теперь тест падает через 10 с.
+
+Проверено локально на прогретом `target` с фильтрованными тестами (дерево возвращено, hash
+сверен): все 107 компилируемых сайтов из `cargo mutants --list --file` применены по одному;
+106 caught, один (`read_upto :179:18 < -> <=`) эквивалентен (`docs/mutation-equivalents.md`),
+`analyze -> Default::default()` остаётся unviable. Таймаут `:161:26 + -> *` теперь caught
+(10.9 с unit-probe, 10.0 с integration), не timeout. Фильтрованные `list::tests`: 8 passed,
+0 failed, 1 ignored; все unit-тесты `--bin zstd`: 96 passed, 0 failed, 2 ignored; `--test cli`:
+100 passed; `sh scripts/tests.sh`: 1051 passed, 0 failed, 13 сравнений с эталоном (10 single +
+3 mt); `cargo fmt --all -- --check` чисто.
+По арифметике снимка: **106 caught / 1 missed (экв.) / 0 timeout / 1 unviable = 0.991**
+(106/107), не измерено полным перезамером.

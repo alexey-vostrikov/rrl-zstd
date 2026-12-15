@@ -349,3 +349,12 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 | файл | место | мутация | почему эквивалентна |
 |---|---|---|---|
 | `cli/format.rs` | `fmt_duration` `:134:16` | `as_secs > 60.0` -> `>=` в `if as_secs > 60.0 && secs_portion != 0.0` | при `as_secs == 60.0` `secs_portion = as_secs % 60.0 = 0.0`, поэтому второй конъюнкт `secs_portion != 0.0` ложен в обеих формах и ветка не исполняется; для любого `as_secs != 60.0` строгий и нестрогий знак дают одинаковый результат. Golden-тест `duration_thresholds_are_golden_strings` с `Duration::from_secs(60) == "1m"` остаётся зелёным под мутантом |
+
+## `cli/list.rs` (`cargo-mutants`, снимок `84695de`)
+
+После golden-тестов `analyze`/`display`/`list_file`/`list_all` остаётся один `MISS`, который не
+различает входы. Строка — из снимка `84695de`.
+
+| файл | место | мутация | почему эквивалентна |
+|---|---|---|---|
+| `cli/list.rs` | `read_upto` `:179:18` | `while filled < buf.len()` -> `<=` | при `filled == buf.len()` тело исполняется ещё раз с пустым срезом `&mut buf[filled..]`; `File::read` на пустом срезе возвращает `Ok(0)`, `match` делает `break`, и функция возвращает то же `filled`. Для `filled != buf.len()` строгий и нестрогий знак дают одинаковое условие |

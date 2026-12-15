@@ -137,6 +137,51 @@ fn run(scratch: &Scratch, args: &[&str]) -> Output {
     run_in(&scratch.path, args, None)
 }
 
+/// Run the binary with a deadline. A mutation can turn the listing walk into an endless seek loop;
+/// killing the child turns that hang into a failing test instead of a runner timeout.
+fn run_bounded(scratch: &Scratch, args: &[&str]) -> Output {
+    let mut child = Command::new(zstd())
+        .args(args)
+        .current_dir(&scratch.path)
+        .env_remove("ZSTD_CLEVEL")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the binary must spawn");
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let out_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut stdout, &mut bytes).unwrap();
+        bytes
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut stderr, &mut bytes).unwrap();
+        bytes
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for binary") {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            panic!("listing did not finish within 10s: {:?}", args);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    Output {
+        status,
+        stdout: out_reader.join().expect("stdout reader"),
+        stderr: err_reader.join().expect("stderr reader"),
+    }
+}
+
 fn code(output: &Output) -> i32 {
     output.status.code().unwrap_or(-1)
 }
@@ -1945,7 +1990,7 @@ fn listing_walks_the_frame_chain_and_refuses_short_headers() {
 
     // No frame at all: incomplete, not "zero frames, fine".
     fs::write(scratch.file("empty.zst"), []).unwrap();
-    let empty = run(&scratch, &["-l", "empty.zst"]);
+    let empty = run_bounded(&scratch, &["-l", "empty.zst"]);
     assert_eq!(1, code(&empty), "пустой файл — отказ");
     assert!(
         stderr(&empty).contains("incomplete"),
@@ -1959,7 +2004,7 @@ fn listing_walks_the_frame_chain_and_refuses_short_headers() {
         let mut short = vec![0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0];
         short.truncate(taken);
         fs::write(scratch.file("short.zst"), &short).unwrap();
-        let output = run(&scratch, &["-l", "short.zst"]);
+        let output = run_bounded(&scratch, &["-l", "short.zst"]);
         assert_eq!(1, code(&output), "{taken} байт: отказ");
         assert!(
             stderr(&output).contains("incomplete"),
@@ -1979,7 +2024,7 @@ fn listing_walks_the_frame_chain_and_refuses_short_headers() {
         [0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0],
     )
     .unwrap();
-    let zero = run(&scratch, &["-l", "zero.zst"]);
+    let zero = run_bounded(&scratch, &["-l", "zero.zst"]);
     assert_eq!(0, code(&zero), "{}", stderr(&zero));
     let row = String::from_utf8_lossy(&zero.stdout).into_owned();
     assert!(
@@ -1995,7 +2040,7 @@ fn listing_walks_the_frame_chain_and_refuses_short_headers() {
         [0x50, 0x2a, 0x4d, 0x18, 0xf8, 0xff, 0xff, 0xff],
     )
     .unwrap();
-    let large = run(&scratch, &["-l", "large.zst"]);
+    let large = run_bounded(&scratch, &["-l", "large.zst"]);
     assert_eq!(1, code(&large), "за 2^32 — отказ");
     assert!(
         stderr(&large).contains("seeked to position 4294967296"),

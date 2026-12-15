@@ -2745,3 +2745,30 @@ surface `--bin=zstd`, который уже указан в `.cargo/mutants-cli.
 13 сравнений с эталоном (10 single + 3 mt); `cargo fmt --all -- --check` чисто.
 По арифметике снимка: **66 caught / 2 missed (экв.) / 0 timeout / 5 unviable = 0.971**
 (66/68), не измерено полным перезамером.
+
+### Замеры `decoding/ringbuffer.rs` 0.847 и `decoding/scratch.rs` 1.000 (снимок `84695de`)
+
+| файл | caught | missed | timeout | unviable | score | sites |
+|---|---:|---:|---:|---:|---:|---:|
+| `decoding/ringbuffer.rs` | 105 | 10 | 9 | 9 | **0.847** | 133 |
+| `decoding/scratch.rs` | 3 | 0 | 0 | 0 | **1.000** | 3 |
+
+`ringbuffer.rs` — 10 выживших и 9 таймаутов:
+
+```
+MISSED :70:39  - -> +      reserve
+MISSED :85:32  * -> +, /   reserve_amortized
+MISSED :89:23  - -> +      reserve_amortized
+MISSED :89:60  + -> *      reserve_amortized
+MISSED :184:22 > -> >=     extend
+MISSED :187:22 > -> >=     extend
+MISSED :478:18 < -> <=     extend_and_fill
+MISSED :505:18 < -> <=     extend_from_reader
+MISSED :521:9  Drop::drop -> ()
+TIMEOUT :43:9 len -> 0/1, :44:11 + -> *, :161:9 extend -> (),
+        :163:16 == !=, :192:32 + -> *, :192:39 % -> /,
+        :210:9 data_slice_lengths -> (0, 0)/(0, 1)
+```
+
+Девять таймаутов в `RingBuffer::extend`/`len`/`data_slice_lengths` — мутации ломают
+продвижение и зацикливают циклы; стоит учитывать при написании тестов (watchdog).

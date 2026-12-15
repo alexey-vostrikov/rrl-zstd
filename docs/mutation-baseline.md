@@ -1333,6 +1333,17 @@ scripts/mutshard.sh: строка 382: `-l < "$HOME/.cache/rrl/wt-${SHARD_PREFIX
 :85:26  > -> >=   pick_best_segment
 ```
 
+### Замер: `blocks/literals_section.rs` 1.000 и `blocks/sequence_section.rs` 1.000 (снимок `84695de`)
+
+Два следующих файла очереди — первые с нулём выживших:
+
+| файл | caught | missed | timeout | unviable | score | sites |
+|---|---:|---:|---:|---:|---:|---:|
+| `blocks/literals_section.rs` | 77 | 0 | 0 | 1 | **1.000** | 78 |
+| `blocks/sequence_section.rs` | 50 | 0 | 0 | 5 | **1.000** | 55 |
+
+Долга не осталось — задачи заводить не нужно.
+
 ### Дефекты замера, найденные на снимке `7443efd` (история)
 
 Оба давали правдоподобные числа, у которых причина была не та, что в отчёте. Поэтому оба стоят

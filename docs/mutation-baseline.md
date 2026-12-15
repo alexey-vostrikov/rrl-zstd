@@ -1027,6 +1027,34 @@ cargo mutants --config .cargo/mutants-codecs.toml --file ruzstd/src/encoding/lzm
 (`:1426:35` `+` -> `*` в `try_compress_mt`) — не-зелёное зацикливание, а не вердикт.
 Оставшиеся 22 missed — пороговые (`<` vs `<=`), ср. классификацию там же.
 
+### Результат: `encoding/ldm.rs` 0.537 (снимок `84695de`)
+
+Четвёртый файл очереди, 306 сайтов, 4 шарда, потолок 300 с:
+
+| caught | missed | timeout | unviable | score |
+|---:|---:|---:|---:|---:|
+| 159 | 129 | 8 | 10 | **0.537** |
+
+Выжившие — хранилище последовательностей и генерация длинных совпадений; часть —
+фантомы `instrumentation`:
+
+| функция | missed |
+|---|---:|
+| `RawSeqStore::skip_sequences` | 35 |
+| `RawSeqStore::take_block` | 23 |
+| `LdmState::generate_chunk` | 22 |
+| `LdmState::generate_job` | 17 |
+| `print_block_sequences` (фантом, `instrumentation`) | 13 + 1 (fn-level `replace … with ()`) |
+| `LdmParams::adjust` | 6 |
+| `LdmState::fill_hash_table` | 3 |
+| `backwards_length` | 2 |
+| `common_length`, `RawSeqStore::is_exhausted`, `LdmState::hash_at` | по 1 |
+| строки без функции (fn-level замены) | 4 |
+
+`14` сайтов `print_block_sequences` — те самые фантомы из `ZSTD-2.2.2` (13 по-строчных + 1
+уровня функции, все MISSED). Это подтверждает подсчёт статикой: `ldm.rs` 306 сайтов = 292
+компилируемых + 14 фантомов. Сумма 129 = 35+23+22+17+14+6+3+2+3+4.
+
 ### Дефекты замера, найденные на снимке `7443efd` (история)
 
 Оба давали правдоподобные числа, у которых причина была не та, что в отчёте. Поэтому оба стоят

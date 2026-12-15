@@ -3159,6 +3159,17 @@ failed`. При этом `tests/decode_corpus.rs`, `encode_corpus.rs`, `errors_m
 `the_reference_frames_decode_to_their_corpus`; 22 passed, 5 failed). Покрытие есть;
 после конца очереди добавить `xxhash32.rs` в маршрут кодеков и перемерить.
 
+**Закрыто тестом в `--lib` (ZSTD-2.2.40, коммит `c67faeb`, test-only +36 строк).**
+Проблема была не в поверхности, а в отсутствии юнит-теста на функцию: в `xxhash32.rs`
+добавлен `#[cfg(test)] mod tests` с golden-векторами XXH32 seed 0 (`b""` -> `0x02CC5D05`,
+`b"a"` -> `0x550D7456`, `b"abc"` -> `0x32D153FF`; сверены с эталонным
+`lib/common/xxhash.c` zstd 1.6.0 — 3/3) и сверкой с `twox_hash::XxHash32::with_seed(0)`
+на длинах 0, 1, 3, 16, 17, 33. Моя проверка: мутация `hasher.finish() as u32` -> `0u32`
+роняет оба теста (`xxhash32::tests::matches_published_vectors`,
+`xxhash32::tests::agrees_with_twox_hash_directly`; 0 passed, 2 failed); `tests.sh`
+1121 passed (+1), 13 сверок. Ожидание после перезамера (в `ZSTD-2.2.39`): 2 caught /
+0 missed / 0 timeout / 0 unviable = 1.000. Маршрут кодеков больше не обязателен.
+
 Поправка: `xxhash64.rs` в том же прогоне дал 46 сайтов и 0.978 (44 caught / 1 missed /
 0 timeout / 1 unviable) — там полная реализация и его тесты в `--lib` исполняются, маршрут
 ему не нужен. Выживший один: `:79:26 > -> >=` в `XxHash64::write`.
@@ -3326,7 +3337,7 @@ score 0.978; единственный `MISS` эквивалентен.
 |---|---:|---|
 | `decoding/decseqdump.rs` | 4 | модуль под `#[cfg(feature = "instrumentation")]`, фичи нет в поверхности |
 | `io_nostd.rs` | 55 | модуль под `#[cfg(not(feature = "std"))]`, а поверхность замера включает `std` (`default = ["std"]`, `dict_builder` требует `std`) |
-| `xxhash32.rs` | 2 | маршрута кодеков в `mutshard.sh` нет, шёл `--lib`, а тесты lz4-кодеков там не исполняются; мутация `xxh32 -> 0` против `--test=lz4_upstream --test=lz4_decoder` роняет 5 тестов |
+| `xxhash32.rs` | 2 | на момент замера юнит-теста на `xxh32` не было, `--lib` функцию не исполнял; **закрыто `ZSTD-2.2.40`** (`c67faeb`, golden-тест в самом файле), ожидание после перезамера 2 caught = 1.000 |
 
 `io_nostd.rs` требует отдельной поверхности `--no-default-features` (и отдельного
 конфига мутаций); `xxhash32.rs` — маршрута кодеков; `decseqdump.rs` — включения

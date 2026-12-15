@@ -200,3 +200,16 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 | `encoding/frame_compressor.rs` | `read_block_from` `:2090:48` | `-` -> `+` в `room = uncompressed_data.len() - read_bytes` | `read_bytes` инициализирован нулём строкой выше и до этой точки не меняется: `len - 0 == len + 0` |
 | `encoding/frame_compressor.rs` | `encode_block` `:2266:36` | `+=` -> `-=`, `*=` в `block_index` | внутри `#[cfg(feature = "instrumentation")]`, в `.cargo/mutants.toml` фича не компилируется — 2 фантома (см. таблицу фантомов) |
 | `encoding/frame_compressor.rs` | `FseTables::defaults` `:266:9` | замена тела `[Arc::new(Default::default()); 3]` | версия под `#[cfg(not(feature = "std"))]` не компилируется на поверхности замера (`std` включён); std-версия `:246` не собирается, потому что у `FSETable` нет `Default` |
+
+## `encoding/ldm.rs` (`cargo-mutants`, снимок `84695de`)
+
+Локальный replay после 20 новых тестов `debt_*` (разбор — `docs/mutation-baseline.md`, раздел
+«Результат: `encoding/ldm.rs` 0.537»). Оставшиеся 4 `MISS` не различают входы; 14 фантомов
+`print_block_sequences` уже в таблице фантомов, 5 бесконечных циклов — `TIMEOUT`, не `MISS`.
+
+| файл | место | мутация | почему эквивалентна |
+|---|---|---|---|
+| `encoding/ldm.rs` | `LdmParams::adjust` `:338:36` | `window_log > hash_log` -> `>=` | различие только при `window_log == hash_log > 0`, где обе ветки оставляют `hash_rate_log = 0` (`window - hash` равен нулю) |
+| `encoding/ldm.rs` | `RawSeqStore::skip_sequences` `:514:24` | `src_size > 0` -> `>=` | различие только при `src_size == 0`: цикл входит, но ветка `0 <= lit_length` сразу вычитает 0 и возвращает, состояние не меняется |
+| `encoding/ldm.rs` | `LdmState::generate_chunk` `:698:50` | длина блока `< min_match` -> `<=` | при длине ровно `min_match` исходный код делает reset над `min_match` байтами, затем `ip == block_end`, а `ilimit = block_end - HASH_READ_SIZE`: цикл не исполняется, результат тот же пустой `Vec` |
+| `encoding/ldm.rs` | `LdmState::generate_chunk` `:810:53` | `anchor - min_match` -> `anchor / min_match` в `reset` | ветка входит только при `anchor > ip + hashed >= block_start + min_match + 1`; для `min_match >= 2` начало среза `anchor / min_match` даёт длину `anchor - anchor/min_match >= min_match`. `GearHash::reset` кормит все байты среза, но маска и будущие решения зависят только от последних `min_match` байт (при `min_match < 64` — младшие биты маски, старшие вклады сдвинуты влево; при `min_match == 64` вклад старше 64 байт выходит за `u64`), поэтому лишний префикс среза ничего не меняет |

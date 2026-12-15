@@ -45,6 +45,7 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 | `decoding/ringbuffer.rs` | `copy_bytes_overshooting` | `if after_tail < len` → `<=` | при равенстве первая копия уже покрывает диапазон, второй передаётся длина 0 |
 | `decoding/ringbuffer.rs` | `copy_bytes_overshooting` | арифметика `src.1`/`dst.1` | функция копирует «не меньше» запрошенного; длины выбирают только последовательность инструкций |
 | `decoding/sequence_section_decoder.rs` | `update_state_triple` | `<true>` → `<false>` | проверенный и непроверенный refill дают одинаковый результат |
+| `bit_io/bit_writer.rs` | `write_bits_64_cold` | `if num_bits > 0` → `>=` | при `num_bits == 0` маска `(1 << 0) - 1` равна 0, поэтому мутант записывает `partial = 0`, `bits_in_partial = 0` — ровно то состояние, которое уже установлено до цикла |
 
 Список не применяется автоматически: `cargo-mutants` не знает об этих местах, а слепое
 `--exclude-re` спрячет и настоящий дефект, если строка сдвинется. Порядок такой:

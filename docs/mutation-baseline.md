@@ -2593,3 +2593,27 @@ TIMEOUT :161:9  consume -> (), :161:28  += -> *=
 Моя проверка: `index / 8` -> `index % 8` роняет `reset_to_truncates_to_byte_index`.
 По арифметике снимка: 118 caught / 1 missed (экв.) / 0 timeout / 5 unviable = 0.992
 (118/119), не измерено полным перезамером.
+
+### Долг `cli/format.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 66 сайтов, 58 caught / 7 missed / 0 timeout / 1 unviable, score 0.892.
+Добавлены три unit-теста в `ruzstd/src/cli/format.rs`:
+
+- `human_size_boundaries_are_golden_strings` — golden-строки `size_field` на 0, 1, 1023,
+  1024/1025, точных и соседних степенях KiB/MiB/GiB/TiB/PiB/EiB и `u64::MAX` (`16.0 EiB`);
+  контрольная локальная правка `size >= *scale` -> `>` роняет тест на 1024;
+- `verbose_size_cutoff_is_golden_strings` — граница `2^53` в `-v`: `(1<<53)-1` печатается
+  байтами (`9007199254740991 B`), `1<<53` и `u64::MAX` масштабируются в MiB
+  (`8589934592.00 MiB`, `17592186044416.00 MiB`); убивает три выживших `:33:36 / -> %`,
+  `:33:36 / -> *`, `:33:44 << -> >>`;
+- `duration_thresholds_are_golden_strings` — точные пороги `fmt_duration`: 0, 1ms, ровно 1s
+  (`1000.00ms`), 1001ms, ровно 4s (`4.00s`), 4001ms, 4500ms, 59s, ровно 60s (`1m`), 61s, 90s,
+  `90*60s` (`1h 30m`), 3599s (`59m 59s`), 3600s (`1h`); убивает `:123:38 - -> +`,
+  `:137:28 > -> >=`, `:140:28 > -> >=`.
+
+Проверено локальными мутациями на прогретом `target`, дерево возвращено: 6 из 7 выживших
+убиты перечисленными тестами; седьмой, `:134:16 > -> >=`, эквивалентен
+(`docs/mutation-equivalents.md`). Фильтрованные `format::tests`: 7 passed, 0 failed; все
+unit-тесты `--bin zstd`: 88 passed, 0 failed, 1 ignored; `cargo fmt --all -- --check` чист.
+По арифметике снимка: **64 caught / 1 missed (экв.) / 0 timeout / 1 unviable = 0.985**
+(64/65), не измерено полным перезамером.

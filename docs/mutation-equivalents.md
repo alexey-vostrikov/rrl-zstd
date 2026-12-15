@@ -340,3 +340,12 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 | `decoding/sequence_execution.rs` | `execute_sequences` `:25:19` | `>` -> `>=` в `if seq.ll > 0` | при `seq.ll == 0` лишняя ветка считает `high = literals_copy_counter + 0`; инвариант `literals_copy_counter <= literals_buffer.len()` держится после каждой предыдущей итерации, поэтому проверка `high > len` ложна, срез `[counter..counter]` пуст, `push` пустого среза — ранний `return` в `RingBuffer::extend` и `total_output_counter += 0`, счётчик литерал не меняется. История смещений и `seq_sum` те же |
 | `decoding/sequence_execution.rs` | `execute_sequences` `:61:30` | `<` -> `<=` в `if literals_copy_counter < scratch.literals_buffer.len()` | при равенстве `literals_copy_counter == len` мутант берёт `&literals_buffer[len..]` — пустой срез; `push` пустого среза ничего не пишет и не двигает `total_output_counter`, `seq_sum += 0`, проверка предела блока и финальный `assert` те же. Отличие видно только в `record_tail` под `#[cfg(feature = "instrumentation")]`, а эта фича в поверхность замера (`--lib` с фичами из `.cargo/mutants.toml`) не входит |
 | `decoding/sequence_execution.rs` | `do_offset_history` `:140:13` | delete match arm `2` в ветке `lit_len == 0` | тело удалённого арма `2` текстуально совпадает с `_`-армом (`scratch[2] = scratch[1]; scratch[1] = scratch[0]; scratch[0] = actual_offset`), поэтому `offset_value == 2` после удаления исполняет те же три присваивания и возвращает тот же `actual_offset` |
+
+## `cli/format.rs` (`cargo-mutants`, снимок `84695de`)
+
+После golden-тестов границ в `human_size` и `fmt_duration` остаётся один `MISS`, который не
+различает входы. Строка — из снимка `84695de`.
+
+| файл | место | мутация | почему эквивалентна |
+|---|---|---|---|
+| `cli/format.rs` | `fmt_duration` `:134:16` | `as_secs > 60.0` -> `>=` в `if as_secs > 60.0 && secs_portion != 0.0` | при `as_secs == 60.0` `secs_portion = as_secs % 60.0 = 0.0`, поэтому второй конъюнкт `secs_portion != 0.0` ложен в обеих формах и ветка не исполняется; для любого `as_secs != 60.0` строгий и нестрогий знак дают одинаковый результат. Golden-тест `duration_thresholds_are_golden_strings` с `Duration::from_secs(60) == "1m"` остаётся зелёным под мутантом |

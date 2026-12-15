@@ -1299,6 +1299,27 @@ Display>::fmt` -> `Ok(())`. Ещё 5 — fn-level замены возвраща�
 `fcs_field_size` — арифметика размера поля content size (граница); `descriptor` —
 ветка нулевого FCS-кода.
 
+### Замер: `dictionary/mod.rs` 0.375 и `dictionary/cover.rs` 0.909 (снимок `84695de`)
+
+Два следующих файла очереди. `cover.rs` — 25 сайтов, 4 шарда:
+
+| файл | caught | missed | timeout | unviable | score | sites |
+|---|---:|---:|---:|---:|---:|---:|
+| `dictionary/mod.rs` | 15 | 25 | 0 | 1 | **0.375** | 41 |
+| `dictionary/cover.rs` | 20 | 2 | 0 | 3 | **0.909** | 25 |
+
+`dictionary/mod.rs` — третий худший результат после `cli/bench.rs` (0.353) и `lzma`
+(0.421); выжившие: `create_raw_dict_from_source` 11, `finalize_dictionary` 10,
+`create_raw_dict_from_dir` 1, fn-level 3. По сути не покрыт построитель словаря
+из источника.
+
+`cover.rs` выжили двое:
+
+```
+:40:9   PartialEq for Segment::eq -> bool with true
+:85:26  > -> >=   pick_best_segment
+```
+
 ### Дефекты замера, найденные на снимке `7443efd` (история)
 
 Оба давали правдоподобные числа, у которых причина была не та, что в отчёте. Поэтому оба стоят

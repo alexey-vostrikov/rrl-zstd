@@ -2511,3 +2511,32 @@ TIMEOUT :161:9  consume -> (), :161:28  += -> *=
 Агент проверил локальными мутациями все 11 (9 выживших + 2 таймаута `consume`) — все убиты;
 моя проверка: `n > 64` -> `>= 64` роняет `get_bits_accepts_64_bits_and_rejects_65`.
 По арифметике снимка ожидается 1.000 по обоим файлам, не измерено полным перезамером.
+
+### Долг `decoding/sequence_execution.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 53 сайта, 46 caught / 4 missed / 1 timeout / 2 unviable, score 0.902.
+Добавлены четыре unit-теста в `ruzstd/src/tests/mod.rs`:
+
+- `zero_length_sequence_does_not_repeat_and_consumes_no_literals` — `ll == 0` и `ml == 0`
+  одновременно, `of == 1` даёт `scratch[1] == 8` при пустом буфере: исходный код обязан
+  вернуть `Ok`, ноль байт выхода и историю `[8, 4, 16]`;
+- `exact_literal_consumption_leaves_no_tail` — последовательность забирает ровно
+  `literals_buffer.len()` байт: golden-выход `"ab"`, история `[1, 1, 4]`, хвоста нет;
+- `offset_history_with_literals_rep_two_rotates_two_slots` — `do_offset_history(2, 1, ...)`
+  читает второй слот и не трогает третий: `[10, 20, 30]` -> `[20, 10, 30]`, возврат `20`;
+- `offset_history_without_literals_rep_two_rotates_all_three` — `do_offset_history(2, 0, ...)`
+  читает третий слот и сдвигает все три: `[10, 20, 30]` -> `[30, 10, 20]`, возврат `30`.
+
+Выжившие разобраны по одному (локальные правки на прогретом `target`, дерево возвращено):
+
+- `:45:19 > -> >=` убит `zero_length_sequence_does_not_repeat_and_consumes_no_literals`:
+  мутант вызывает `repeat(8, 0)` при пустом буфере и получает
+  `NotEnoughBytesInDictionary` вместо `Ok`; фильтрованный тест падает;
+- `:25:19 > -> >=`, `:61:30 < -> <=`, `:140:13 delete match arm 2` эквивалентны
+  (`docs/mutation-equivalents.md`): локальные правки оставляют все четыре новых теста
+  зелёными. Контрольная правка `:124:13 delete match arm 2` (ветка `lit_len > 0`) роняет
+  `offset_history_with_literals_rep_two_rotates_two_slots`, то есть тест различает удаление
+  арма там, где тела ветвей действительно различны.
+
+По арифметике вердиктов снимка это **47 caught / 3 missed (экв.) / 1 timeout / 2 unviable =
+0.922** (47/51); число не заявляется как измеренное до полного перезамера.

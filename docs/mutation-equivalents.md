@@ -327,3 +327,15 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 | `dictionary/mod.rs` | `create_raw_dict_from_source` `:186:34` | `source_size / epoch_size` -> `%`, `*` (2 сайта) | `num_epochs` нигде не читается, кроме двух `vprintln!` (расчёт эпох и печать номера эпохи), а макрос раскрывается в `if crate::VERBOSE`, где `VERBOSE` — `const false`; значение не влияет ни на байты, ни на ошибки (`epoch_size >= 1` всегда) |
 | `dictionary/mod.rs` | `create_raw_dict_from_source` `:205:23` | `epoch_counter += 1` -> `-=`, `*=` (2 сайта) | `epoch_counter` читается только в `vprintln!` при `VERBOSE = false`; присваивание мёртвое (мутация `-=` на счётчике с нуля проходит тесты: проверка переполнения в мёртвом локальном присваивании не наблюдается) |
 | `dictionary/mod.rs` | `finalize_dictionary` `:307:28` | `header.reserve(padding + content.len())` -> `padding * content.len()` | `reserve` — только подсказка ёмкости; для `content.len() >= 8` `padding == 0`, и следующий `extend_from_slice` резервирует те же `content.len()` при той же длине; для `content.len() == 0` `resize` резервирует те же 8 байт; для `1..7` меняется только итоговая ёмкость, байты результата те же |
+
+## `decoding/sequence_execution.rs` (`cargo-mutants`, снимок `84695de`)
+
+После новых тестов в `ruzstd/src/tests/mod.rs` остаются 3 `MISS`, которые не различают входы.
+Строки — из снимка `84695de`; разбор — `docs/mutation-baseline.md`, раздел «Долг
+`decoding/sequence_execution.rs`: закрыто тестами».
+
+| файл | место | мутация | почему эквивалентна |
+|---|---|---|---|
+| `decoding/sequence_execution.rs` | `execute_sequences` `:25:19` | `>` -> `>=` в `if seq.ll > 0` | при `seq.ll == 0` лишняя ветка считает `high = literals_copy_counter + 0`; инвариант `literals_copy_counter <= literals_buffer.len()` держится после каждой предыдущей итерации, поэтому проверка `high > len` ложна, срез `[counter..counter]` пуст, `push` пустого среза — ранний `return` в `RingBuffer::extend` и `total_output_counter += 0`, счётчик литерал не меняется. История смещений и `seq_sum` те же |
+| `decoding/sequence_execution.rs` | `execute_sequences` `:61:30` | `<` -> `<=` в `if literals_copy_counter < scratch.literals_buffer.len()` | при равенстве `literals_copy_counter == len` мутант берёт `&literals_buffer[len..]` — пустой срез; `push` пустого среза ничего не пишет и не двигает `total_output_counter`, `seq_sum += 0`, проверка предела блока и финальный `assert` те же. Отличие видно только в `record_tail` под `#[cfg(feature = "instrumentation")]`, а эта фича в поверхность замера (`--lib` с фичами из `.cargo/mutants.toml`) не входит |
+| `decoding/sequence_execution.rs` | `do_offset_history` `:140:13` | delete match arm `2` в ветке `lit_len == 0` | тело удалённого арма `2` текстуально совпадает с `_`-армом (`scratch[2] = scratch[1]; scratch[1] = scratch[0]; scratch[0] = actual_offset`), поэтому `offset_value == 2` после удаления исполняет те же три присваивания и возвращает тот же `actual_offset` |

@@ -456,4 +456,303 @@ mod tests {
         assert_eq!(split % CHUNK_SIZE, 0);
         assert!(split >= CHUNK_SIZE);
     }
+
+    /// A block whose first and last 512-byte border segments are all `A`/`B`, and whose middle
+    /// segment is `x` bytes of `A` followed by `512 - x` of `B`.
+    ///
+    /// With all three segments at 512 bytes the two middle distances are `1024 * (512 - x)` and
+    /// `1024 * x`, so their difference is `1024 * |512 - 2x|`: x=214 and 298 sit below the
+    /// 87381 threshold, x=213 and 299 sit above it. The reference answers below were measured with
+    /// `ZSTD_splitBlock(..., level=0)` from the same `~/.cache/rrl-zstd-ref/ct` build.
+    fn fill_border_tone(block: &mut [u8], x: usize) {
+        block.fill(b'A');
+        let n = block.len();
+        block[n - BORDER_SEGMENT..].fill(b'B');
+        let mid = n / 2 - BORDER_SEGMENT / 2;
+        block[mid..mid + x].fill(b'A');
+        block[mid + x..mid + BORDER_SEGMENT].fill(b'B');
+    }
+
+    /// `fromBorders` must pick 32 KiB, 64 KiB and 96 KiB on the exact sides of `minDistance`, and
+    /// at the two pure-border middles that take the `dist_from_begin > dist_from_end` branch in
+    /// each direction.
+    #[test]
+    fn the_border_splitter_chooses_32_64_or_96_kib_at_the_distance_boundaries() {
+        let mut block = alloc::vec![0u8; 128 << 10];
+        for &(x, expected) in &[
+            (0usize, 32 << 10),
+            (213, 32 << 10),
+            (214, 64 << 10),
+            (256, 64 << 10),
+            (298, 64 << 10),
+            (299, 96 << 10),
+            (512, 96 << 10),
+        ] {
+            fill_border_tone(&mut block, x);
+            let mut splitter = PreSplitter::new();
+            assert_eq!(
+                splitter.split_block(&block, 0),
+                expected,
+                "x={} ссылка режет на {}",
+                x,
+                expected
+            );
+        }
+    }
+
+    /// One `PreSplitter` is reused from block to block. The border path's `hist_add` only adds,
+    /// so its `clear` is what keeps the previous block's borders out of the next comparison.
+    #[test]
+    fn a_reused_border_splitter_forgets_the_previous_block() {
+        let mut block = alloc::vec![0u8; 128 << 10];
+        fill_switch(&mut block);
+        let mut splitter = PreSplitter::new();
+        assert_eq!(splitter.split_block(&block, 0), 64 << 10);
+        fill_uniform(&mut block);
+        assert_eq!(
+            splitter.split_block(&block, 0),
+            128 << 10,
+            "второй блок не должен видеть бордеры первого"
+        );
+    }
+
+    /// A block made of whole `CHUNK_SIZE` chunks: `P` is all `A`, and the selected chunks carry
+    /// the stated `B` runs.
+    fn fill_chunks_ab(block: &mut [u8], runs: &[(usize, usize)]) {
+        block.fill(b'A');
+        for &(start, end) in runs {
+            block[start..end].fill(b'B');
+        }
+    }
+
+    /// The chunk walk's penalty starts at 3, drops by one after each merge and stays at zero.
+    ///
+    /// `P` chunks are all `A`; the `Q` chunk in the first block is half `A`, half `B`, so its
+    /// normalised distance from `P` is `8192 / 8191` - enough for penalty 2 (`>= 1.0`) but not
+    /// for penalty 3 (`17/16`). It must therefore cut the second chunk (`16384`) at every level.
+    /// In the second block, chunks 0..=4 are `P` and chunk 5 is `4750` `A` then `B`: the distance
+    /// is `6884 / 8191`, between the penalty-0 threshold (`14/16`) and the penalty -1 threshold
+    /// (`13/16`), so a split would mean the penalty went below zero. Both answers are the
+    /// reference's `ZSTD_splitBlock` on the same bytes.
+    #[test]
+    fn the_chunk_walk_decrements_the_penalty_and_stops_it_at_zero() {
+        let mut block = alloc::vec![0u8; 128 << 10];
+        let q = 2 * CHUNK_SIZE;
+        fill_chunks_ab(&mut block, &[(q + CHUNK_SIZE / 2, q + CHUNK_SIZE)]);
+        for level in 1..=4u8 {
+            let mut splitter = PreSplitter::new();
+            assert_eq!(
+                splitter.split_block(&block, level),
+                16 << 10,
+                "уровень {}",
+                level
+            );
+        }
+
+        let five = 5 * CHUNK_SIZE;
+        fill_chunks_ab(&mut block, &[(five + 4750, five + CHUNK_SIZE)]);
+        let mut splitter = PreSplitter::new();
+        assert_eq!(
+            splitter.split_block(&block, 4),
+            128 << 10,
+            "штраф не должен уходить ниже нуля"
+        );
+    }
+
+    /// A content change on either side of each chunk boundary, pinned to the reference's
+    /// `ZSTD_splitBlock(..., level=4)` answers. `8191/8192/8193` all cut at the first chunk,
+    /// `16383/16384/16385` at the second, and a single trailing `B` at 131071 is not a cut.
+    #[test]
+    fn the_chunk_walk_cuts_around_chunk_boundaries_like_the_reference() {
+        let mut block = alloc::vec![0u8; 128 << 10];
+        for &(at, expected) in &[
+            (0usize, 128 << 10),
+            (8191, 8 << 10),
+            (8192, 8 << 10),
+            (8193, 8 << 10),
+            (16383, 16 << 10),
+            (16384, 16 << 10),
+            (16385, 16 << 10),
+            (24576, 24 << 10),
+            (32768, 32 << 10),
+            (57344, 56 << 10),
+            (122879, 120 << 10),
+            (122880, 120 << 10),
+            (131071, 128 << 10),
+            (131072, 128 << 10),
+        ] {
+            block.fill(b'A');
+            if at < block.len() {
+                block[at..].fill(b'B');
+            }
+            let mut splitter = PreSplitter::new();
+            assert_eq!(splitter.split_block(&block, 4), expected, "смена в {}", at);
+        }
+    }
+
+    /// The `by_chunks` loop only compares complete 8 KiB chunks: the exact `len == CHUNK_SIZE`
+    /// boundary has no comparison, one byte less than two chunks still has none, while exactly
+    /// two chunks and one byte more do compare the second one. Odd lengths on the far side of
+    /// the three-chunk boundary are checked as well.
+    #[test]
+    fn the_chunk_walk_handles_chunk_size_boundaries_and_odd_lengths() {
+        const C: usize = CHUNK_SIZE;
+        let make = |len: usize, switch: usize| {
+            let mut block = alloc::vec![b'A'; len];
+            let start = switch * C;
+            if start < len {
+                let end = core::cmp::min(start + C, len);
+                block[start..end].fill(b'B');
+            }
+            block
+        };
+        for &(len, switch, expected) in &[
+            (C, 1usize, C),
+            (C + 1, 1, C + 1),
+            (2 * C - 1, 1, 2 * C - 1),
+            (2 * C, 1, C),
+            (2 * C + 1, 1, C),
+            (3 * C - 1, 2, 3 * C - 1),
+            (3 * C, 2, 2 * C),
+            (3 * C + 1, 2, 2 * C),
+        ] {
+            let block = make(len, switch);
+            let mut splitter = PreSplitter::new();
+            assert_eq!(
+                splitter.split_block(&block, 4),
+                expected,
+                "длина {}, смена в чанке {}",
+                len,
+                switch
+            );
+        }
+    }
+
+    /// `distance`, `merge` and `clear` on fingerprints with hand-filled counts. The L1 distance is
+    /// weighted by the other side's event count, `merge` adds both the slots and `nb_events`, and
+    /// `clear` zeroes all of it - including the `nb_events` that `too_different` cannot see as 0.
+    #[test]
+    fn fingerprint_distance_merge_and_clear_are_exact() {
+        let mut x = Fingerprint::new();
+        x.events[0] = 3;
+        x.events[1] = 1;
+        x.nb_events = 4;
+        let mut y = Fingerprint::new();
+        y.events[0] = 1;
+        y.events[1] = 3;
+        y.nb_events = 4;
+        assert_eq!(distance(&x, &y, 8), 16);
+        assert_eq!(distance(&x, &x, 8), 0);
+
+        let mut a = Fingerprint::new();
+        a.events[7] = 5;
+        a.events[200] = 1;
+        a.nb_events = 9;
+        let mut b = Fingerprint::new();
+        b.events[7] = 3;
+        b.events[9] = 260;
+        b.nb_events = 4;
+        merge(&mut a, &b);
+        assert_eq!(a.events[7], 8);
+        assert_eq!(a.events[9], 260);
+        assert_eq!(a.events[200], 1);
+        assert_eq!(a.nb_events, 13);
+
+        a.clear();
+        assert_eq!(a.nb_events, 0);
+        assert!(a.events.iter().all(|&event| event == 0));
+    }
+
+    /// `add_events` counts every `rate`-th key over exactly `len - 1` positions and adds
+    /// `(len - 1) / rate` to `nb_events`, even when that division truncates. Small even/odd
+    /// lengths and rates that do not divide the span pin both sides of `limit` and the exact
+    /// quotient/remainder boundary. Wrapped in the crate watchdog because a broken loop increment
+    /// (`n += rate` -> `n *= rate`) never advances.
+    #[test]
+    fn add_events_counts_exact_positions_and_nb_events() {
+        crate::tests::with_watchdog("add_events", || {
+            let check = |src: &[u8],
+                         rate: usize,
+                         hash_log: u32,
+                         expected: &[(usize, u32)],
+                         nb_events: u64| {
+                let mut fp = Fingerprint::new();
+                fp.nb_events = 7;
+                add_events(&mut fp, src, rate, hash_log);
+                for &(index, count) in expected {
+                    assert_eq!(
+                        fp.events[index],
+                        count,
+                        "len={} rate={} hash_log={} slot={}",
+                        src.len(),
+                        rate,
+                        hash_log,
+                        index
+                    );
+                }
+                let total: u32 = fp.events[..1 << hash_log].iter().sum();
+                let expected_total: u32 = expected.iter().map(|&(_, count)| count).sum();
+                assert_eq!(
+                    total,
+                    expected_total,
+                    "len={} rate={} hash_log={} total events",
+                    src.len(),
+                    rate,
+                    hash_log
+                );
+                assert_eq!(
+                    fp.nb_events,
+                    7 + nb_events,
+                    "len={} rate={} hash_log={} nb_events",
+                    src.len(),
+                    rate,
+                    hash_log
+                );
+            };
+
+            let four = [10u8, 10, 20, 20];
+            check(&four, 1, 8, &[(10, 2), (20, 1)], 3);
+            check(&four, 2, 8, &[(10, 1), (20, 1)], 1);
+            check(&four, 3, 8, &[(10, 1)], 1);
+            check(&four, 4, 8, &[(10, 1)], 0);
+
+            let five = [1u8, 2, 3, 4, 5];
+            check(&five, 2, 8, &[(1, 1), (3, 1)], 2);
+            check(&five, 5, 8, &[(1, 1)], 0);
+
+            check(&[7u8, 8], 1, 8, &[(7, 1)], 1);
+            check(&[7u8, 8, 9], 2, 8, &[(7, 1)], 1);
+
+            let hashed = [0x11u8, 0x22, 0x33, 0x44, 0x55];
+            check(&hashed, 1, 10, &[(895, 1), (66, 1), (261, 1), (456, 1)], 4);
+            check(&hashed, 2, 9, &[(447, 1), (130, 1)], 2);
+        });
+    }
+
+    /// `too_different` compares the normalised L1 distance against
+    /// `p50 * (14 + penalty) / 16`, with `p50 = nb_events(ref) * nb_events(new)`. These two
+    /// fingerprints sit on opposite sides of the threshold (1022 < 1056 at penalty 1, and
+    /// 928 >= 920 at penalty 2); together they distinguish every arithmetic mutation of the
+    /// multiplication, the penalty sum and the division.
+    #[test]
+    fn too_different_matches_the_reference_threshold_arithmetic() {
+        fn fp(nb_events: u64, entries: &[(usize, u32)]) -> Fingerprint {
+            let mut fingerprint = Fingerprint::new();
+            fingerprint.nb_events = nb_events;
+            for &(index, count) in entries {
+                fingerprint.events[index] = count;
+            }
+            fingerprint
+        }
+
+        let a = fp(49, &[(51, 10), (78, 32), (167, 3), (240, 4)]);
+        let b = fp(23, &[(51, 12), (78, 5), (167, 1), (240, 5)]);
+        assert_eq!(distance(&a, &b, 8), 1022);
+        assert!(!too_different(&a, &b, 1, 8));
+
+        let c = fp(20, &[(86, 8), (87, 6), (116, 6)]);
+        let d = fp(46, &[(6, 2), (86, 3), (87, 35), (116, 6)]);
+        assert_eq!(distance(&c, &d, 8), 928);
+        assert!(too_different(&c, &d, 2, 8));
+    }
 }

@@ -232,6 +232,43 @@ mod tests {
         }
     }
 
+    /// Exact digests at the 32-byte stripe boundary and its neighbours, from the reference's own
+    /// `lib/common/xxhash.c` (zstd 1.6.0), over the same byte pattern the length ladder uses.
+    /// The published vectors are all shorter than one stripe, so these pin the lane loop at
+    /// 31/32/33 and across the second stripe at 63/64/65 and 95/96/97, including every split at
+    /// a stripe boundary (the partial-stripe top-up path).
+    #[test]
+    fn stripe_boundary_digests_are_golden() {
+        let all: Vec<u8> = (0..200usize).map(|i| (i * 7 % 251) as u8).collect();
+        let cases: &[(usize, u64)] = &[
+            (0, 0xEF46_DB37_51D8_E999),
+            (31, 0x0F18_7C62_B1E7_22B7),
+            (32, 0x91B0_CB09_31A8_C629),
+            (33, 0x931B_043C_F8D6_5B94),
+            (63, 0x5751_86C1_2DCE_BCFD),
+            (64, 0xAB64_977B_5AF9_D022),
+            (65, 0x0C05_3117_37AA_CE2A),
+            (95, 0xD5A0_693C_9432_E989),
+            (96, 0xDF97_E99D_D3CB_723A),
+            (97, 0xACC9_51BF_A1DF_04C2),
+        ];
+        for &(len, expected) in cases {
+            let mut hasher = XxHash64::with_seed(0);
+            hasher.write(&all[..len]);
+            assert_eq!(hasher.finish(), expected, "one write, len {len}");
+        }
+        for &(len, expected) in cases {
+            for split in [0usize, 1, 31, 32, 33, 63, 64, 95, 96] {
+                if split <= len {
+                    let mut hasher = XxHash64::with_seed(0);
+                    hasher.write(&all[..split]);
+                    hasher.write(&all[split..len]);
+                    assert_eq!(hasher.finish(), expected, "len {len}, split at {split}");
+                }
+            }
+        }
+    }
+
     /// Cross-checked against the crate this replaced, over every length that crosses a stripe
     /// boundary: the published vectors are all shorter than one 32-byte stripe, so they cannot
     /// catch a bug in the lane loop.

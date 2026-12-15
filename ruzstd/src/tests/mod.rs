@@ -7,12 +7,16 @@ use alloc::vec::Vec;
 #[cfg(test)]
 extern crate std;
 
-/// Run a test body in a worker thread and fail if it does not finish within five seconds.
+/// Run a test body in a worker thread and fail if it does not finish within thirty seconds.
 ///
 /// Several `RingBuffer` mutations break progress inside `StreamingDecoder::read_to_end` (the
 /// chunk loop keeps draining a buffer that reports one byte forever). Without a watchdog the
 /// test binary hangs until cargo-mutants' 300 s timeout and the verdict is TIMEOUT instead of
 /// CAUGHT. A panic in the worker is re-raised unchanged in the test thread.
+///
+/// The deadline is thirty rather than five seconds: a five-second cap tripped on a host loaded
+/// by four mutshard containers (load average 23.8 on 18 cores) and turned a green run red. Thirty
+/// seconds still catches a hanged mutant well inside the 300 s cap.
 #[cfg(test)]
 pub(crate) fn with_watchdog<T, F>(what: &'static str, f: F) -> T
 where
@@ -24,11 +28,11 @@ where
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
         let _ = sender.send(result);
     });
-    match receiver.recv_timeout(std::time::Duration::from_secs(5)) {
+    match receiver.recv_timeout(std::time::Duration::from_secs(30)) {
         Ok(Ok(value)) => value,
         Ok(Err(payload)) => std::panic::resume_unwind(payload),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            panic!("{}: не завершилось за 5 с (watchdog)", what)
+            panic!("{}: не завершилось за 30 с (watchdog)", what)
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             panic!("{}: рабочий поток не отправил результат", what)

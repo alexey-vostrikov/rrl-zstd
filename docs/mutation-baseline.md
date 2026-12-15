@@ -2804,8 +2804,11 @@ TIMEOUT :43:9 len -> 0/1, :44:11 + -> *, :161:9 extend -> (),
   исходному; убивает `:521:9 Drop::drop -> ()`.
 
 Таймауты. В `ruzstd/src/tests/mod.rs` добавлены `with_watchdog`, `decode_streaming_guarded` и
-`decode_streaming_capture` (рабочий поток, `recv_timeout(5 s)`, паника воркера
-перепробрасывается). Все пути `StreamingDecoder::read_to_end` в тестах, декодирующие кадры
+`decode_streaming_capture` (рабочий поток, `recv_timeout(30 s)`, паника воркера
+перепробрасывается). Дедлайн поднят с 5 до 30 с отдельным коммитом: пятисекундный порог
+ложно сработал на хосте под нагрузкой 23.8 на 18 ядрах (4 шарда очереди по 4 CPU) и дал
+красный прогон `tests.sh` на зелёном дереве; 30 с всё ещё ловят зависшего мутанта внутри
+потолка 300 с. Все пути `StreamingDecoder::read_to_end` в тестах, декодирующие кадры
 из raw/RLE-блоков, переведены на эти обёртки (`tests/mod.rs`, `tests/encode_corpus.rs`,
 `encoding/stream.rs`, `encoding/frame_compressor.rs`), а тест словаря
 `decode_buffer_dictionary_repeats_and_drain_variants` — на тот же watchdog: при `len -> 0`

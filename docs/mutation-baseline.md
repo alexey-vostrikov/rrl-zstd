@@ -2294,3 +2294,32 @@ watchdog `recv_timeout(2 s)`. Новые:
 `1 << (len - drop) -> >>`, `!= 0 -> == 0` в `while huff & incr`) роняют фильтрованный тест
 за 2 с вместо зависания. Дополнительно выборочно проверены 28 ранее пойманных сайтов
 (`huff`/`count`/`mask`/`resize`/`next` арифметика) — все по-прежнему падают на новых тестах.
+
+### Долг `decoding/frame.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 106 сайтов, 90 caught / 12 missed / 0 timeout / 4 unviable, score 0.882.
+Полный `cargo-mutants` после правок не перезапускался (в это время шла очередь `ZSTD-2.2` по
+снимку `84695de`). Все 12 выживших проверены локально на прогретом `target` против новых
+тестов (каждая правка роняет соответствующий тест, дерево возвращено). По арифметике
+вердиктов снимка это **102 caught / 0 missed / 0 timeout / 4 unviable = 1.000** (102/102);
+число не заявляется как измеренное до полного перезамера.
+
+Новые unit-тесты лежат в `ruzstd/src/tests/frame_format.rs` (lib-таргет, потому что
+`cargo-mutants` запускает `--lib`, а интеграционные `tests/legacy_formats.rs` его не
+достают), 4 теста:
+
+- `every_framed_magic_maps_to_its_exact_format` — таблица из шести legacy-магий
+  `0xFD2F_B522`..`0xFD2F_B527` и v1.x `0xFD2F_B528` с точными `FrameFormat` (`V02`..`V07`,
+  `V1`), числа литеральные;
+- `frame_format_accessors_report_exact_values_for_every_variant` — все восемь вариантов:
+  точные `magic_number`, `legacy_version` (`Some(2)`..`Some(7)` / `None`), `is_legacy` и
+  `is_magicless`;
+- `detect_format_requires_four_bytes_and_ignores_trailing_bytes` — длины 0..=3 дают
+  `TooShort { got }`, ровно 4 байта и 6 байт (magic + начало заголовка) дают `Ok(V1)`;
+- `v01_is_refused_by_name_from_both_spellings` — big-endian байты `FD 2F B5 1E` и
+  little-endian `0xFD2F_B51E` оба дают `UnsupportedLegacyVersion { version: 1 }` (каждая
+  запись задействует только одну половину `||`).
+
+Каждый выживший мутант проверен локальной правкой: `legacy_version -> None`, `is_legacy ->
+true` и `false`, `is_magicless -> false`, `src.len() < 4 -> > 4`, `|| -> &&` в проверке v0.1
+и удаление каждого из шести match-армов `0xFD2F_B527`..`0xFD2F_B522`.

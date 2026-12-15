@@ -2229,6 +2229,104 @@ fn sequence_execution_guards_and_offset_history() {
     assert_eq!(b"tail", &scratch.buffer.drain()[..]);
 }
 
+/// Zero-length sequences, exact literal consumption, and rep-code 2 in both branches of
+/// `do_offset_history`.
+///
+/// `execute_sequences` skips the literal push when `ll == 0` and the match repeat when `ml == 0`.
+/// Equality at those guards is valid input and must produce the empty output without consulting
+/// the dictionary: a `>=` on the match guard would call `repeat(offset, 0)`, which asks the
+/// dictionary for `offset` bytes and rejects an empty history.
+#[test]
+fn zero_length_sequence_does_not_repeat_and_consumes_no_literals() {
+    use crate::blocks::sequence_section::Sequence;
+    use crate::decoding::scratch::DecoderScratch;
+    use crate::decoding::sequence_execution::execute_sequences;
+
+    let mut scratch = DecoderScratch::new(1 << 17);
+    scratch.offset_hist = [4, 8, 16];
+    // `of == 1` with no literals takes `scratch[1] == 8`, deliberately larger than the empty
+    // output buffer. `ll == 0` and `ml == 0` are the exact equality of both `> 0` guards.
+    scratch.sequences.push(Sequence {
+        ll: 0,
+        ml: 0,
+        of: 1,
+    });
+    let result = execute_sequences(&mut scratch, 1 << 17);
+    assert!(
+        result.is_ok(),
+        "нулевая последовательность обязана давать пустой выход, получено: {:?}",
+        result
+    );
+    assert_eq!(
+        0,
+        scratch.buffer.len(),
+        "нулевая последовательность ничего не пишет"
+    );
+    assert_eq!(
+        [8, 4, 16],
+        scratch.offset_hist,
+        "rep-код без литералов сдвигает историю на одну позицию"
+    );
+}
+
+/// A sequence that consumes the literals buffer exactly must emit them and leave no tail.
+///
+/// This is the equality of `literals_copy_counter < literals_buffer.len()` (and also of the
+/// exact-fit check before the slice). Either branch at equality must produce the same "ab".
+#[test]
+fn exact_literal_consumption_leaves_no_tail() {
+    use crate::blocks::sequence_section::Sequence;
+    use crate::decoding::scratch::DecoderScratch;
+    use crate::decoding::sequence_execution::execute_sequences;
+
+    let mut scratch = DecoderScratch::new(1 << 17);
+    scratch.offset_hist = [1, 4, 8];
+    scratch.literals_buffer.extend_from_slice(b"ab");
+    scratch.sequences.push(Sequence {
+        ll: 2,
+        ml: 0,
+        of: 4,
+    });
+    execute_sequences(&mut scratch, 1 << 17).expect("литералы ровно по размеру буфера");
+    assert_eq!(b"ab", &scratch.buffer.drain()[..]);
+    assert_eq!(
+        [1, 1, 4],
+        scratch.offset_hist,
+        "новое смещение сдвигает историю и с литералами, и без матча"
+    );
+}
+
+/// Rep-code 2 with literals rotates only two history slots: slot 2 stays untouched.
+#[test]
+fn offset_history_with_literals_rep_two_rotates_two_slots() {
+    use crate::decoding::sequence_execution::do_offset_history;
+
+    let mut history = [10, 20, 30];
+    assert_eq!(20, do_offset_history(2, 1, &mut history));
+    assert_eq!(
+        [20, 10, 30],
+        history,
+        "при литералах rep-код 2 сдвигает только head и второй слот"
+    );
+}
+
+/// Rep-code 2 without literals reads slot 2 and rotates all three history slots.
+///
+/// The arm is textually identical to the `_` arm, so deleting it is an equivalent mutant; the
+/// test still pins the exact values the branch produces.
+#[test]
+fn offset_history_without_literals_rep_two_rotates_all_three() {
+    use crate::decoding::sequence_execution::do_offset_history;
+
+    let mut history = [10, 20, 30];
+    assert_eq!(30, do_offset_history(2, 0, &mut history));
+    assert_eq!(
+        [30, 10, 20],
+        history,
+        "без литерал rep-код 2 читает третий слот и сдвигает все три"
+    );
+}
+
 /// The frame-header descriptor's own accessors, and the two header reads that reject input.
 ///
 /// `FrameDescriptor` is a byte with six named bits and two derived field widths. Every branch

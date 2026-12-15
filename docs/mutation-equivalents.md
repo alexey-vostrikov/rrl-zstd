@@ -230,3 +230,15 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 | `encoding/ldm.rs` | `RawSeqStore::skip_sequences` `:514:24` | `src_size > 0` -> `>=` | различие только при `src_size == 0`: цикл входит, но ветка `0 <= lit_length` сразу вычитает 0 и возвращает, состояние не меняется |
 | `encoding/ldm.rs` | `LdmState::generate_chunk` `:698:50` | длина блока `< min_match` -> `<=` | при длине ровно `min_match` исходный код делает reset над `min_match` байтами, затем `ip == block_end`, а `ilimit = block_end - HASH_READ_SIZE`: цикл не исполняется, результат тот же пустой `Vec` |
 | `encoding/ldm.rs` | `LdmState::generate_chunk` `:810:53` | `anchor - min_match` -> `anchor / min_match` в `reset` | ветка входит только при `anchor > ip + hashed >= block_start + min_match + 1`; для `min_match >= 2` начало среза `anchor / min_match` даёт длину `anchor - anchor/min_match >= min_match`. `GearHash::reset` кормит все байты среза, но маска и будущие решения зависят только от последних `min_match` байт (при `min_match < 64` — младшие биты маски, старшие вклады сдвинуты влево; при `min_match == 64` вклад старше 64 байт выходит за `u64`), поэтому лишний префикс среза ничего не меняет |
+
+## `decoding/lz4/mod.rs` (`cargo-mutants`, снимок `84695de`)
+
+После boundary-тестов из `ruzstd/tests/lz4_decoder.rs` остаются 4 `MISS`, которые не
+различают входы. Строки — из снимка `84695de`.
+
+| файл | место | мутация | почему эквивалентна |
+|---|---|---|---|
+| `decoding/lz4/mod.rs` | `decompress_block_inner` `:287:19` | `>` -> `>=` в `offset > op` | при `offset == op` словарная ветка даёт `dict_start = dict_size`, `from_dict = 0`, затем `copy_match(dst, op, op, match_length)` — те же аргументы, что у обычной ветки; условия отказа `match_end + 12 > oend && match_end + 5 > oend` и `match_end + 5 > oend` совпадают, потому что первое влечёт второе |
+| `decoding/lz4/mod.rs` | `decompress_block_inner` `:299:23` | `<` -> `<=` в `copied < match_length` | при `copied == match_length` дополнительный `copy_match` вызывается с `length = 0`: пустой `copy_within` не пишет ничего, а `match_end <= oend` уже гарантирован проверкой выше |
+| `decoding/lz4/mod.rs` | `decompress_block_inner` `:312:49` | `>` -> `>=` в `match_end + MATCH_SAFEGUARD_DISTANCE > oend` | выражение стоит в `&&` с более сильным `match_end + LASTLITERALS > oend`; при равенстве первого `oend = match_end + 12` второе ложно, поэтому обе формы дают `false` |
+| `decoding/lz4/mod.rs` | `decompress_block_inner` `:312:22` | `+` -> `*` в `match_end + MATCH_SAFEGUARD_DISTANCE > oend` | при `match_end >= MINMATCH = 4` выполняется `12 * match_end > match_end + 5`; если второе условие `&&` истинно, то `oend < match_end + 5 < 12 * match_end`, а если ложно, весь конъюнкт ложен в обеих формах |

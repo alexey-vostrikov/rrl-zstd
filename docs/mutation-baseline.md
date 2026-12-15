@@ -1864,3 +1864,54 @@ XXH64 кадров сняты с `zstd 1.6.0` (`build-bullseye`), совпаде
   эталона в debug-сборке.
 
 Остальные 28 выживших разобраны в `docs/mutation-equivalents.md`.
+
+### Долг `decoding/lz4/mod.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 264 сайта, 183 caught / 74 missed / 6 timeout / 1 unviable, score 0.696.
+Полный `cargo-mutants` после правок не перезапускался (в это время шла очередь `ZSTD-2.2` по
+снимку `84695de`).
+
+Новые boundary-тесты добавлены в `ruzstd/tests/lz4_decoder.rs`:
+
+- `lz4_error_display_matches_the_exact_text` — точный текст всех 12 вариантов `Error`;
+  `Display::fmt` больше не может стать `Ok(())`.
+- `starts_with_frame_accepts_only_the_magic_prefixes` — длины 0/3/4/5, три магических
+  диапазона, границы `0x50..=0x5f` и ложные не-магические префиксы; закрывает fn-level
+  замены и мутации `len < 4`, `||`, `==` в `starts_with_frame`/`is_skippable_magic`.
+- `block_decoder_handles_empty_and_malformed_boundaries` — пустой блок при нулевом выходе,
+  пустой вход, литеральные серии 3 и 15 байт (плюс 255-цепочка), точная ёмкость и
+  хвостовые байты после литер.
+- `block_decoder_enforces_the_last_sequence_reserve_and_length_chains` — остаток входа
+  6/7/8/9 байт около `LAST_SEQUENCE_RESERVE`, включая расширение длины матча; закрывает
+  арифметику константы `LAST_SEQUENCE_RESERVE` и все три сравнения `>` с `>`-цепочкой.
+- `block_decoder_enforces_match_offset_and_dictionary_boundaries` — offset 0, offset за
+  границей `op + dict_size`, точное равенство границе, частичный словарный матч с
+  повтором хвоста, `OffsetOutsideBuffers { offset, available }` с точными полями и
+  проверка `LASTLITERALS` в словарной ветке.
+- `block_decoder_enforces_match_length_and_tail_restrictions` — равенство
+  `after_literals + MFLIMIT == oend`, `oend` на байт меньше, граница
+  `match_end + LASTLITERALS == oend` и с запасом, переполнение ограничения safeguard и
+  точная позиция `TruncatedInput` при 255-цепочке длины матча.
+- `block_decoder_copies_overlapping_matches` — run-length матч на distance 1 и шаблонный
+  матч на distance 4 с точной ёмкостью, чтобы проверить рост chunk и сохранение фазы;
+  тайм-аут превращает бесконечный цикл в падение теста.
+- `frame_decoder_supports_every_block_size_and_reports_oversize` — все четыре BD-ниббля
+  4..7, максимум блока, raw-блок ровно 64 KiB, `BlockTooLarge { size, maximum }` и
+  `InvalidHeader` для версии/резервных бит/резервных BD.
+- `frame_decoder_checks_block_checksums_and_block_independence` — валидная и неверная
+  контрольная сумма блока (точные `stored`/`calculated`), блок с флагом независимости,
+  отказывающий ссылке на историю, и связанные блоки, чей offset 8 достаёт до байта 0
+  истории.
+- `decompress_handles_skippable_and_truncated_inputs` — пустой вход, skippable-рамка,
+  заканчивающаяся ровно на конце входа, усечённая skippable с `at = pos + 8`, короткий
+  магический префикс и точный `NotAFrame`.
+- `legacy_frames_decode_and_enforce_the_eight_mib_limit` — легаси-рамка с нулевым выходом
+  (защищена тайм-аутом от fn-level `Ok(0)`), литеральный блок с современной рамкой после
+  неё, два блока подряд, `BlockTooLarge` на `8 MiB + 1` и `TruncatedInput` на ровно
+  `8 MiB`.
+
+Каждый новый тест проверен локальной мутацией: правка роняет соответствующий тест,
+дерево возвращено. Четыре выживших мутанта эквивалентны (`docs/mutation-equivalents.md`);
+остальные 70 наблюдаемо убиваются новыми тестами либо уже убиты прежними. По арифметике
+вердиктов снимка это 253 caught / 4 missed / 6 timeout / 1 unviable = 0.962; число не
+заявляется как измеренное до полного перезамера.

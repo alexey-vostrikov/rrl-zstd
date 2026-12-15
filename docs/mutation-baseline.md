@@ -1126,6 +1126,34 @@ encoding::ldm::tests`). Новых тестов 20 (`debt_*`): golden-табли
 Display>::fmt` -> `Ok(())`. Ещё 5 — fn-level замены возвращаемого значения (`starts_with_frame`,
 `is_skippable_magic`, `decode_legacy_frame`).
 
+### Замер: `decoding/frame_decoder.rs` 0.551 (снимок `84695de`)
+
+Седьмой файл очереди, 230 сайтов, 4 шарда, потолок 300 с:
+
+| caught | missed | timeout | unviable | score |
+|---:|---:|---:|---:|---:|
+| 124 | 95 | 6 | 5 | **0.551** |
+
+Выжившие — ядро декодера чанков и множество fn-level getter-мутаций:
+
+| функция / место | missed |
+|---|---:|
+| `FrameDecoder::decompress_chunk_inner` | 28 |
+| `FrameDecoder::decode_from_to` | 11 |
+| `pending_has_full_block` | 5 |
+| `LegacyFrameState::read_into` | 4 + 2 fn-level |
+| `FrameDecoder::decode_blocks` | 3 |
+| `legacy_window_log`, `legacy_window_size`, `legacy_dictionary_id` | по 3 fn-level |
+| константы (строка вне функции) | 3 |
+| `buffered_chunk_input`, `detected_format`, `drain_decoded`, `legacy_checksum_flag` | по 2 fn-level |
+| `LegacyFrameState::remaining`, `decode_stream_in_size`, `frame_header_needs_more_input` | по 2 + 2 fn-level |
+| `FrameDecoder::decode_all` | 2 |
+| `decode_stream_out_size` | 2 fn-level |
+| `content_checksum_flag`, `format`, `legacy_frame` | по 1 fn-level |
+| `decompress_chunk`, `reset`, `check_window_size` | по 1 |
+
+Сумма 95: 28+11+5+6+3+9+3+8+2+4+4+2+4+3+3.
+
 ### Дефекты замера, найденные на снимке `7443efd` (история)
 
 Оба давали правдоподобные числа, у которых причина была не та, что в отчёте. Поэтому оба стоят

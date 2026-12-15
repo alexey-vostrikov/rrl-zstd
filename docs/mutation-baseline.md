@@ -2617,3 +2617,26 @@ TIMEOUT :161:9  consume -> (), :161:28  += -> *=
 unit-тесты `--bin zstd`: 88 passed, 0 failed, 1 ignored; `cargo fmt --all -- --check` чист.
 По арифметике снимка: **64 caught / 1 missed (экв.) / 0 timeout / 1 unviable = 0.985**
 (64/65), не измерено полным перезамером.
+
+### Замеры `common/mod.rs` 1.000, `decseqdump.rs` (фантом), `decoding/dictionary.rs` 0.640 (снимок `84695de`)
+
+| файл | caught | missed | timeout | unviable | score | sites |
+|---|---:|---:|---:|---:|---:|---:|
+| `common/mod.rs` | 13 | 0 | 0 | 2 | **1.000** | 15 |
+| `decoding/decseqdump.rs` | 0 | 4 | 0 | 0 | 0.000 | 4 |
+| `decoding/dictionary.rs` | 16 | 9 | 0 | 3 | **0.640** | 28 |
+
+`decseqdump.rs` — не долг, а фантом: модуль целиком объявлен под
+`#[cfg(feature = "instrumentation")]` (`decoding/mod.rs:18`), фичи нет в поверхности
+замера, поэтому 4 сайта не компилируются. Тот же класс, что `print_block_sequences` 14
+сайтов в `ldm.rs`.
+
+`decoding/dictionary.rs` — все 9 выживших в одной функции `Dictionary::decode_dict`:
+
+```
+:88:29   < -> <=, < -> ==
+:98:29   < -> <=, < -> ==
+:108:29  < -> <=, < -> ==
+:118:29  < -> <=, < -> ==
+:141:47  > -> >=
+```

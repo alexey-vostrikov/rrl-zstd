@@ -2852,3 +2852,18 @@ TIMEOUT :43:9 len -> 0/1, :44:11 + -> *, :161:9 extend -> (),
 ```
 
 `levels/fastest_tests.rs` и `levels/mod.rs` — SKIPPED-NO-SITES.
+
+### Замеры `encoding/mod.rs` 0.423 и `encoding/offset_history.rs` 1.000 (снимок `84695de`)
+
+| файл | caught | missed | timeout | unviable | score | sites |
+|---|---:|---:|---:|---:|---:|---:|
+| `encoding/mod.rs` | 11 | 15 | 0 | 11 | **0.423** | 37 |
+| `encoding/offset_history.rs` | 31 | 0 | 0 | 0 | **1.000** | 31 |
+
+`encoding/mod.rs` — почти на дне (рядом с `lzma` 0.421 и `cli/bench.rs` 0.353). Выжившие:
+`ContentChecksum` (`content_checksum -> 0/1`, `update -> ()`, `finish -> 0/1`),
+`Matcher` (`job_ldm_applies -> true`, `reset_with_parameters -> ()`, `reset_for_frame -> ()`,
+`block_size` пять мутаций, `seed_prefix -> ()`, `seed_history -> ()`),
+`EncodingError::source`. Долг — в аксессорах и трейте матчера, которые тесты не наблюдают.
+
+`encoding/offset_history.rs` — 31 сайт, 0 выживших; долга нет.

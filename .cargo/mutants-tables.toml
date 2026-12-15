@@ -1,0 +1,18 @@
+# Measurement surface for `ruzstd/src/decoding/inflate/tables.rs`.
+#
+# This file has its own surface because the Huffman table builder is crate-private (`pub(super)`)
+# and its unit tests live in `tables.rs` itself, so the codec integration targets in
+# `.cargo/mutants-codecs.toml` cannot reach it. The default library surface would run the whole
+# `--lib` suite, whose inflate round-trip tests call `build` and would turn the builder's
+# loop-forming mutants into timeouts before the watchdog in `tables.rs` could report them as
+# failures. Filtering to `decoding::inflate::tables::tests` runs exactly the table tests.
+#
+# The shipped features are repeated here for the same reason as in the codec config: `--config`
+# replaces the main config, and the feature set must match the measured library surface.
+features = ["dict_builder", "fuzz_exports", "zlib", "lz4", "lzma"]
+# The features are repeated in the arguments for the same measured reason as in
+# `.cargo/mutants-codecs.toml`: the run step must build the same feature surface as the list step.
+# The filter after `--` is the test-binary filter; only the table builder's own tests run.
+additional_cargo_test_args = ["--lib", "--features", "dict_builder,fuzz_exports,zlib,lz4,lzma", "--", "decoding::inflate::tables::tests"]
+copy_target = true
+build_timeout_multiplier = 4.0

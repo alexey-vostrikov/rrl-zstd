@@ -153,6 +153,13 @@ case "$FILE" in
     CONFIG_FILE=.cargo/mutants-cli.toml
     TEST_ARGS="--test=cli+--bin=zstd"
     ;;
+  # The table builder is crate-private and tested by unit tests in its own file; the codec
+  # surface runs integration targets only, so it gets a filtered `--lib` surface instead.
+  ruzstd/src/decoding/inflate/tables.rs)
+    CONFIG_OPT="--config .cargo/mutants-tables.toml"
+    CONFIG_FILE=.cargo/mutants-tables.toml
+    TEST_ARGS="$(sed -n 's/^additional_cargo_test_args *= *\[\(.*\)\]/\1/p' "$CONFIG_FILE" | head -1 | tr -d '"')"
+    ;;
   ruzstd/src/encoding/deflate/*|ruzstd/src/decoding/inflate/*|\
   ruzstd/src/encoding/lz4/*|ruzstd/src/decoding/lz4/*|ruzstd/src/encoding/lzma*)
     CONFIG_OPT="--config .cargo/mutants-codecs.toml"

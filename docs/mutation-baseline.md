@@ -2224,3 +2224,60 @@ Predefined-ветке, `bytes_read *= bytes` для of-таблицы, сбро�
 `>` -> `==` на 31 в `decode_sequence_without_rle`, `<` -> `<=` в `n - 1`, `&&` -> `||` в
 guard быстрого цикла, `seq_idx -= UNROLL` и `+` -> `-` в бюджете битов. Таймауты остались
 прежними (`decode_sequences` `skipped_bits *= 1` и один сайт в `decode_sequence_without_rle`).
+
+### Долг `decoding/inflate/tables.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 155 сайтов, 121 caught / 25 missed / 5 timeout / 4 unviable, score 0.801.
+Полный `cargo-mutants` после правок не перезапускался (в это время шла очередь `ZSTD-2.2` по
+снимку `84695de`). Девять выживших убиты новыми тестами, шестнадцать эквивалентны
+(`docs/mutation-equivalents.md`); все пять таймаутов становятся caught: один (`:249`
+`curr += 1` -> `*= 1`) падает по неверной таблице/underflow, четыре (`:98`, `:113`, `:200`,
+`:217`) — бесконечные циклы, которые watchdog в тестах превращает в падение теста за 2 с. По
+арифметике вердиктов снимка это **135 caught / 16 missed / 0 timeout / 4 unviable = 0.894**
+(135/151); число не заявляется как измеренное до полного перезамера.
+
+Поверхность замера: `tables.rs` приватный (`build` — `pub(super)`), а его тесты лежат в самом
+файле, поэтому `.cargo/mutants-codecs.toml` (интеграционные `gzip_*` таргеты) их не запускает.
+Для файла добавлена отдельная поверхность `.cargo/mutants-tables.toml` (`--lib` с фильтром
+`decoding::inflate::tables::tests`) и маршрут в `scripts/mutshard.sh`; фильтр оставляет только
+тесты таблицы, чтобы зависающие мутанты не держали остальные lib-тесты.
+
+Тесты в `ruzstd/src/decoding/inflate/tables.rs`: в модуле 14 тестов (13 новых, существующий
+`the_fixed_tables_build_and_decode_known_symbols` переписан), все вызовы `build` идут через
+watchdog `recv_timeout(2 s)`. Новые:
+
+- `empty_and_single_symbol_tables_are_exact` — пустой набор для всех трёх `Kind` (два
+  `INVALID`, `bits = 1`), одиночный one-bit код расстояния (`{16,1,1}` и `{64,1,0}`), нули
+  до/после одиночного символа;
+- `root_is_clamped_to_the_max_and_raised_to_the_min` — `root` 6 -> 1 на `[1,1]`, `root` 0 -> 1,
+  `root` 1 -> 2 на `[2,2,2,2]`, точные таблицы;
+- `zero_length_symbols_are_skipped_without_renumbering` — нули не сдвигают индексы символов;
+- `full_tree_with_maximum_length_fifteen_builds` — полное дерево `[1..14,15,15]`, `root=8`:
+  `bits=8`, 384 записи, точные записи 0/1/255/383; `root=15` (32768 записей) отвергается
+  по `ENOUGH_LENS`;
+- `invalid_and_incomplete_sets_are_refused` — over-subscribed, неполные наборы всех видов,
+  одиночный one-bit у `Codes` и длина 16;
+- `literal_eob_and_length_entries_map_exactly` — литерал, EOB (`op=96`) и length-код 257
+  (`op=16,val=3`) в разреженном 258-символьном наборе;
+- `fixed_distance_entries_map_exactly` — фиксированная distance-таблица `[5;32]`: точные
+  DBASE/DEXT записи, включая невалидные символы 30/31;
+- `a_subtable_is_sized_by_the_code_length_minus_drop` — `[1,2,2]`, root 1: подтаблица
+  одного бита (`curr = len - drop`), точная таблица из 4 записей;
+- `subtable_growth_subtracts_the_remaining_count` — `[3,1,4,3,4,3]`, root 2: точная таблица
+  из 10 записей (12 при `-=` -> `+=`);
+- `a_table_over_enough_lens_is_refused` — `[1..10,11,11]`, root 1: `used=2+1024=1026 > 852`,
+  ошибка;
+- `the_exact_distance_budget_is_accepted` — 31 длина, root 6, ровно `ENOUGH_DISTS = 592`
+  записей: граница `used > limit` включительная, `>=` её ломает;
+- `a_subtable_is_sized_from_next_plus_its_size` — `[1,2,3,3]`, root 1: 6 записей, не 8;
+- `a_subtable_advances_through_gaps_between_code_lengths` — `[1,3,3,3,4,4]`, root 1: цикл
+  роста `curr` завершается, точная таблица из 10 записей.
+
+Каждый новый тест проверен локальной мутацией (правка роняет соответствующий тест, дерево
+возвращено): `max == 0 -> !=`, `len != 0 -> ==`, `root > max -> ==`, `root < min -> ==`,
+`used > limit -> ==`, `kind == Codes -> !=`, `len - drop -> /`, `-= -> +=` в росте подтаблицы,
+`<< -> >>` в `used`, `>` -> `==`/`>=` в проверке бюджета, `next + size -> *` в `resize`,
+`curr += 1 -> *= 1`; четыре watchdog-проверки (`max -= 1 -> /= 1`, `min += 1 -> *= 1`,
+`1 << (len - drop) -> >>`, `!= 0 -> == 0` в `while huff & incr`) роняют фильтрованный тест
+за 2 с вместо зависания. Дополнительно выборочно проверены 28 ранее пойманных сайтов
+(`huff`/`count`/`mask`/`resize`/`next` арифметика) — все по-прежнему падают на новых тестах.

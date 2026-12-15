@@ -284,3 +284,24 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 | `decoding/sequence_section_decoder.rs` | `decode_sequences_without_rle` `:193:23` | `<` -> `==`, `>` в `while seq_idx < section.num_sequences - UNROLL` | `seq_idx` стартует с 0 и при `n > 4` не равен и не больше `n - 4`, поэтому быстрый цикл не входит ни разу и все последовательности декодирует хвостовой цикл — тот же порядок и те же проверки |
 | `decoding/sequence_section_decoder.rs` | `decode_sequences_without_rle` `:193:47` | `-` -> `/` в `n - UNROLL` | порог `n / 4` меньше `n - 4`; быстрый цикл делает меньше итераций, но всегда оставляет не меньше четырёх последовательностей хвосту. Разбиение fast/tail не меняет последовательности, состояния и итоговый `bits_remaining` |
 | `decoding/sequence_section_decoder.rs` | `decode_sequences_without_rle` `:193:73` | `>` -> `==`, `>=` в `br.byte_idx() > MAX_BYTES_READ_PER_LOOP` | отличие только при `byte_idx() == 32`. Одному пакету быстрого цикла нужно не больше `max_bits_read_per_loop = 167` бит = 21 байта, а `refill_unchecked` читает 8 байт из окна, которое при 32 оставшихся байтах ещё внутри источника; после пакета остаток уходит в хвост. Поведение то же, что у исходного порога `> 32` |
+
+## `decoding/inflate/tables.rs` (`cargo-mutants`, снимок `84695de`)
+
+После unit-тестов `build` остаются 16 `MISS`, которые не различают ни один допустимый вход.
+Строки — из снимка `84695de`; разбор — `docs/mutation-baseline.md`, раздел «Долг
+`decoding/inflate/tables.rs`».
+
+| файл | место | мутация | почему эквивалентна |
+|---|---|---|---|
+| `decoding/inflate/tables.rs` | `build` `:100:13` | `root > max` -> `>=` | при равенстве `root = max` присваивает то же значение |
+| `decoding/inflate/tables.rs` | `build` `:112:15` | `min < max` -> `<=` | при `min == max` значение `count[max] > 0` по построению `max`, поэтому тело цикла с `count[min] == 0` ложно в обеих формах |
+| `decoding/inflate/tables.rs` | `build` `:115:24` | `root < min` -> `<=` | при равенстве `root = min` присваивает то же значение |
+| `decoding/inflate/tables.rs` | `build` `:168:13` | `used > limit` -> `>=` | начальное `used = 1 << root` — степень двойки, а `ENOUGH_LENS = 852` и `ENOUGH_DISTS = 592` степенями двойки не являются; равенство недостижимо |
+| `decoding/inflate/tables.rs` | `build` `:207:38` | `resize(index + 1)` -> `-`, `*` (2 сайта) | условие `index >= entries.len()` на строке 206 недостижимо для допустимых таблиц: корневая таблица и каждая подтаблица заранее имеют длину не меньше `next + 2^curr`, а индекс заполнения всегда меньше неё. Обе мутации мёртвого тела не наблюдаемы |
+| `decoding/inflate/tables.rs` | `build` `:244:31` | `curr + drop < max` -> `<=` | при `curr + drop == max` полный допустимый набор заполняет слоты корневого префикса ровно, поэтому `count[max] == left`; лишняя итерация вычитает равное и делает `left <= 0`, не меняя `curr`. Неполный набор допускается только при `max == 1`, где `root == 1` и подтаблиц нет |
+| `decoding/inflate/tables.rs` | `build` `:259:41` | `1usize << curr` -> `>>` (в `sub_table_size`) | `curr = len - drop >= 1`, поэтому мутант даёт размер 0 и пропускает предварительный `resize`; строка 206/207 доращивает `entries` до каждого записанного индекса, а полная подтаблица записывает все слоты, так что итоговый вектор тот же |
+| `decoding/inflate/tables.rs` | `build` `:260:21` | `next + sub_table_size` -> `*` (в условии) | к моменту создания подтаблицы `next == entries.len()` и `sub_table_size >= 2`, поэтому и `next + sub > len`, и `next * sub > len` истинны; размер для `resize` на строке 261 не мутирован и остаётся `next + sub` |
+| `decoding/inflate/tables.rs` | `build` `:260:38` | условие `>` -> `==`, `<`, `>=` (3 сайта) | `next == entries.len()` и `sub_table_size >= 1`: `next + sub == len` и `next + sub < len` ложны в обеих формах, а `>=` отличается только равенством, которого нет (`sub > 0`). Пропущенный `resize` доращивается строкой 206/207 до тех же `next + sub` записей, и все слоты полной подтаблицы перезаписываются |
+| `decoding/inflate/tables.rs` | `build` `:275:18` | `index >= entries.len()` -> `<` | блок неполного кода входит только для одиночного one-bit кода: `root` поднят до 1, `entries.len() == 2`, `next == 0`, `huff == 1`, поэтому `index == 1 < 2`; мутант вызывает `resize(2)`, что не меняет длину. Для полных наборов `huff == 0`, и блок не исполняется |
+| `decoding/inflate/tables.rs` | `build` `:276:34` | `resize(index + 1)` -> `-`, `*` (2 сайта) | условие на строке 275 для допустимых входов ложно (см. выше), поэтому тело строки 276 не исполняется ни в одной форме |
+| `decoding/inflate/tables.rs` | `build` `:280:24` | `len - drop` -> `+` в `bits` финальной невалидной записи | блок исполняется только для одиночного one-bit кода, где `len == 1` и `drop == 0` (подтаблицы нет), поэтому `1 - 0 == 1 + 0 == 1` |

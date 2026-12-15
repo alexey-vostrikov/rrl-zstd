@@ -677,6 +677,8 @@ pub(crate) mod fse;
 ### Текущие итоги по поверхностям
 
 Снимки: `eee7bd0` для `legacy.rs`, `2605e12` для cli, `5b71068` для `match_generator`.
+Устарело: полная сводка на снимке `84695de` (49 файлов) — в разделе «Сводка очереди
+`ZSTD-2.2` на снимке `84695de`» в конце документа.
 
 | поверхность | снимок | сайтов | поймано / выжило / таймаут / unviable | score |
 |---|---|---:|---|---:|
@@ -3203,3 +3205,86 @@ failed`. При этом `tests/decode_corpus.rs`, `encode_corpus.rs`, `errors_m
 0 пропущено; `cargo fmt --all -- --check` чист. Ожидание после полного перезамера
 (не измерено) — 46 сайтов, 44 caught / 1 missed / 0 timeout / 1 unviable,
 score 0.978; единственный `MISS` эквивалентен.
+
+### Сводка очереди `ZSTD-2.2` на снимке `84695de`: 49 файлов
+
+Все замеры очереди `STATE=mut-state-q5` (`SNAPSHOT=84695de`, 4 шарда, потолок 300 с).
+Сумма по 49 файлам с `caught=...` в `results.tsv`: **3507 caught / 1362 missed /
+98 timeout / 233 unviable, 5200 сайтов, score 0.706** (`3507/(3507+1362+98)`).
+Из них 36 файлов с долгом (score < 1), 10 файлов уже 1.000, 3 — не поверхность
+замера.
+
+#### Файлы с долгом (36): замер и что с ним
+
+| файл | сайтов | caught/missed/timeout/unviable | score | задача (ожидание после) |
+|---|---:|---|---:|---|
+| `decoding/streaming_decoder.rs` | 39 | 9 / 22 / 0 / 8 | 0.290 | 2.2.28 (1.000) |
+| `cli/bench.rs` | 175 | 60 / 107 / 3 / 5 | 0.353 | 2.2.11 |
+| `dictionary/mod.rs` | 41 | 15 / 25 / 0 / 1 | 0.375 | 2.2.16 (0.825) |
+| `encoding/mod.rs` | 37 | 11 / 15 / 0 / 11 | 0.423 | 2.2.30 (1.000) |
+| `encoding/frame_compressor.rs` | 354 | 151 / 135 / 28 / 40 | 0.481 | 2.2.4 (0.841, перезамерено) |
+| `encoding/ldm.rs` | 306 | 159 / 129 / 8 / 10 | 0.537 | 2.2.5 (0.895) |
+| `cli/list.rs` | 108 | 58 / 48 / 1 / 1 | 0.542 | 2.2.23 |
+| `decoding/frame_decoder.rs` | 230 | 124 / 95 / 6 / 5 | 0.551 | 2.2.8 |
+| `encoding/stream.rs` | 69 | 36 / 20 / 8 / 5 | 0.562 | 2.2.33 (0.922) |
+| `encoding/parameters.rs` | 355 | 213 / 128 / 0 / 14 | 0.625 | 2.2.3 (0.865) |
+| `encoding/blocks/compressed.rs` | 642 | 401 / 227 / 0 / 14 | 0.639 | 2.2.1 (0.919) |
+| `decoding/dictionary.rs` | 28 | 16 / 9 / 0 / 3 | 0.640 | 2.2.25 (0.920) |
+| `cli/mt_pool.rs` | 73 | 47 / 14 / 7 / 5 | 0.691 | 2.2.24 (0.971) |
+| `decoding/lz4/mod.rs` | 264 | 183 / 74 / 6 / 1 | 0.696 | 2.2.7 (0.962) |
+| `encoding/levels/fastest.rs` | 24 | 18 / 6 / 0 / 0 | 0.750 | 2.2.29 (1.000) |
+| `encoding/lz4/mod.rs` | 284 | 209 / 61 / 2 / 12 | 0.768 | 2.2.6 (0.887) |
+| `decoding/inflate/tables.rs` | 155 | 121 / 25 / 5 / 4 | 0.801 | 2.2.12 (0.894) |
+| `huff0/mod.rs` | 21 | 17 / 4 / 0 / 0 | 0.810 | 2.2.35 (1.000) |
+| `fse/mod.rs` | 37 | 30 / 6 / 1 / 0 | 0.811 | 2.2.34 (1.000) |
+| `encoding/presplit.rs` | 107 | 86 / 18 / 1 / 2 | 0.819 | 2.2.32 (0.981) |
+| `decoding/sequence_section_decoder.rs` | 181 | 147 / 29 / 2 / 3 | 0.826 | 2.2.10 (0.927) |
+| `decoding/literals_section_decoder.rs` | 70 | 58 / 12 / 0 / 0 | 0.829 | 2.2.17 (1.000) |
+| `decoding/ringbuffer.rs` | 133 | 105 / 10 / 9 / 9 | 0.847 | 2.2.27 (0.976) |
+| `encoding/opt.rs` | 146 | 100 / 17 / 0 / 29 | 0.855 | 2.2.31 (0.974) |
+| `decoding/block_decoder.rs` | 43 | 34 / 5 / 0 / 4 | 0.872 | 2.2.13 (0.949) |
+| `decoding/frame.rs` | 106 | 90 / 12 / 0 / 4 | 0.882 | 2.2.14 (1.000) |
+| `cli/format.rs` | 66 | 58 / 7 / 0 / 1 | 0.892 | 2.2.22 (0.985) |
+| `decoding/sequence_execution.rs` | 53 | 46 / 4 / 1 / 2 | 0.902 | 2.2.19 (0.922) |
+| `decoding/inflate/mod.rs` | 208 | 186 / 11 / 8 / 3 | 0.907 | 2.2.9 (1.000) |
+| `dictionary/cover.rs` | 25 | 20 / 2 / 0 / 3 | 0.909 | 2.2.20 (1.000) |
+| `decoding/errors.rs` | 52 | 42 / 4 / 0 / 6 | 0.913 | 2.2.26 (1.000) |
+| `bit_io/bit_writer.rs` | 124 | 110 / 9 / 0 / 5 | 0.924 | 2.2.21 (0.992) |
+| `encoding/frame_header.rs` | 35 | 30 / 2 / 0 / 3 | 0.938 | 2.2.15 (0.969) |
+| `bit_io/bit_reader_reverse.rs` | 127 | 120 / 5 / 2 / 0 | 0.945 | 2.2.18 (1.000) |
+| `bit_io/bit_reader.rs` | 73 | 70 / 3 / 0 / 0 | 0.959 | 2.2.18 (1.000) |
+| `xxhash64.rs` | 46 | 44 / 1 / 0 / 1 | 0.978 | 2.2.36 (0.978, 1 экв.) |
+
+Ожидания — по арифметике снимка из разделов выше; **полного перезамера после правок
+не было ни для одного файла, кроме `frame_compressor.rs`** (он перезамерен: 0.841,
+задача 2.2.4). После конца очереди нужен перезамер всех изменённых файлов.
+
+#### Файлы с 1.000 (10)
+
+`blocks/literals_section.rs` (78), `blocks/sequence_section.rs` (55), `blocks/block.rs` (1),
+`common/mod.rs` (15), `decoding/scratch.rs` (3), `dictionary/frequency.rs` (49),
+`encoding/block_header.rs` (5), `encoding/gzip.rs` (53), `encoding/offset_history.rs` (31),
+`encoding/util.rs` (12). Долга нет.
+
+#### Три файла с 0.000 — не долг, а поверхность
+
+| файл | сайтов | почему 0.000 |
+|---|---:|---|
+| `decoding/decseqdump.rs` | 4 | модуль под `#[cfg(feature = "instrumentation")]`, фичи нет в поверхности |
+| `io_nostd.rs` | 55 | модуль под `#[cfg(not(feature = "std"))]`, а поверхность замера включает `std` (`default = ["std"]`, `dict_builder` требует `std`) |
+| `xxhash32.rs` | 2 | маршрута кодеков в `mutshard.sh` нет, шёл `--lib`, а тесты lz4-кодеков там не исполняются; мутация `xxh32 -> 0` против `--test=lz4_upstream --test=lz4_decoder` роняет 5 тестов |
+
+`io_nostd.rs` требует отдельной поверхности `--no-default-features` (и отдельного
+конфига мутаций); `xxhash32.rs` — маршрута кодеков; `decseqdump.rs` — включения
+`instrumentation`.
+
+#### Сбои очереди (нет результата в `results.tsv`)
+
+`decoding/decode_buffer.rs` (`ERROR: xtask did not produce 4 shards (got 0)`),
+`dictionary/reservoir.rs` (bash прочитал изменённый `mutshard.sh` со сдвигом),
+`tests/mod.rs` и `tests/dict_test.rs` (`ERROR xtask mutants report failed`: в `--list`
+4 и 13 сайтов, шарды нашли 0). `blocks/mod.rs`, `encoding/blocks/mod.rs`,
+`encoding/deflate/tables.rs`, `bit_io/mod.rs`, `decoding/mod.rs`,
+`encoding/levels/fastest_tests.rs`, `encoding/levels/mod.rs`, `cli/mt_pool/tests.rs`,
+`tests/decode_corpus.rs`, `tests/encode_corpus.rs`, `tests/errors_messages.rs`,
+`tests/fuzz_regressions.rs` — `SKIPPED-NO-SITES`.

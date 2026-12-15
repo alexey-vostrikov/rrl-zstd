@@ -3124,3 +3124,27 @@ failed`. При этом `tests/decode_corpus.rs`, `encode_corpus.rs`, `errors_m
 `src_size < BLOCK -> <=` роняет 4+ теста `encoding::stream::tests`. Гейты: `tests.sh`
 1106 passed (+5), corpus 90/90. Ожидание после полного перезамера — 59/5/0/5 = 0.922,
 не измерено.
+
+### Долг `fse/mod.rs`: закрыто тестами и прогресс-гардом (снимок `84695de`)
+
+Исходный замер: 37 сайтов, 30 caught / 6 missed / 1 timeout / 0 unviable, score 0.811.
+Коммит `ad475cc`:
+
+- `ruzstd/src/fse/mod.rs`: тест `next_position_steps_and_masks_exactly` (golden-позиции для
+  таблиц 32/64/256, watchdog-прогон полного построения) и расширенный `roundtrip` (длины
+  0..=80, граница 64, один отличающийся байт, 7 нулевых битов);
+- в `round_trip` (под `cfg(test|fuzz_exports)`) убран избыточный `data.len() < 2` guard
+  (all-equal проверка для пустого среза возвращает `true` без индексации), скан маркера конца
+  переставлен (`skipped_bits > 8` раньше `val == 1`), добавлен `assert!(skipped_bits != 0)`;
+- **продуктовый код**: в `fse_decoder.rs` и `fse_encoder.rs` в циклы раскладки таблиц
+  добавлены счётчик шагов и `assert!(steps <= table_size, "... must make progress within
+  one table")` — зацикливание при мутации `next_position &= -> |` стало падением, а не
+  таймаутом. Данные на корректных входах не меняются (corpus 90/90).
+
+Число сайтов `fse/mod.rs` после правок: `cargo mutants --list` даёт 30 (было 37).
+Гейты: `tests.sh` 1107 passed (+1), corpus 90/90; моя проверка `skipped_bits > 8 -> >= 8`
+роняет `fse::roundtrip`. Ожидание после полного перезамера — 30/0/0/0 = 1.000, не измерено.
+
+Замечание: `assert!` в `fse_decoder.rs`/`fse_encoder.rs` — новые мутационные сайты этих
+файлов (их замеры шли отдельно: 136 и 814 сайтов); при полном перезамере учесть.
+

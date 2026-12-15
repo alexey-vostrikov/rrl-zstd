@@ -2988,3 +2988,30 @@ corpus 90/90. Ожидание после полного перезамера �
 
 Выжившие (18): `PreSplitter::split_from_borders` 7, `PreSplitter::by_chunks` 5,
 `too_different` 2, `add_events` 2, fn-level 2. Таймаут (1): `add_events` `:85:11 += -> *=`.
+
+### Долг `encoding/mod.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 37 сайтов, 11 caught / 15 missed / 0 timeout / 11 unviable, score 0.423.
+Добавлены 8 unit-тестов в `ruzstd/src/encoding/mod_tests.rs` (коммит `7a2283c`): младшие слова
+XXH64 для `content_checksum`/`ContentChecksum`; значения по умолчанию `Matcher` (`block_size`
+131072, `job_ldm_applies` false), откаты сбросов и сидов; `MatchGeneratorDriver::block_size`
+после окон 4/128/256 КиБ и `reset_with_parameters` на восьми уровнях; `EncodingError::source`.
+
+Агент проверил 15 из 15 выживших — убиты. Моя проверка: `1024 * 128 -> 1024 + 128` роняет
+`matcher_defaults_report_block_size_and_job_ldm`. Гейты: `tests.sh` 1088 passed (+8), corpus
+90/90. Ожидание после полного перезамера — 26/0/0/11 = 1.000, не измерено.
+
+### Замеры `encoding/stream.rs` 0.562 и `encoding/util.rs` 1.000 (снимок `84695de`)
+
+| файл | caught | missed | timeout | unviable | score | sites |
+|---|---:|---:|---:|---:|---:|---:|
+| `encoding/stream.rs` | 36 | 20 | 8 | 5 | **0.562** | 69 |
+| `encoding/util.rs` | 9 | 0 | 0 | 3 | **1.000** | 12 |
+
+`stream.rs` — 20 выживших: `compress_bound` 11 (пороговые `<` и арифметика `+`/`>>` в
+`:258-:259`), `CompressStream::compress_chunk` 7 (`> -> <, ==, >=`, `|| -> &&` на
+`:536/:556/:571`), fn-level `set_compression_parameter_overrides` и `set_mt_layout` (по 1).
+Таймауты (8): `compress_chunk` (`:452`, `:527`, `:528`, `:536`, `:538`) — мутации ломают
+продвижение цикла.
+
+`util.rs` — 12 сайтов, 0 выживших; долга нет.

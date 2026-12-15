@@ -3092,3 +3092,16 @@ failed`. При этом `tests/decode_corpus.rs`, `encode_corpus.rs`, `errors_m
 `decoding/decode_buffer.rs` (ошибка контура замера, не кода). Правку в `mutshard.sh` —
 считать «Found 0 mutants» пометкой SKIPPED, а не ERROR — нужно делать после конца очереди:
 правка скрипта во время очереди уже ломала `dictionary/reservoir.rs`.
+
+### Замер `xxhash32.rs` 0.000 — не долг, а неверная поверхность
+
+`ruzstd/src/xxhash32.rs`, 2 сайта, оба fn-level: `xxh32 -> 0` и `xxh32 -> 1`; 0 caught /
+2 missed / 0 timeout / 0 unviable, score 0.000. Маршрута в `scripts/mutshard.sh` для
+`xxhash32.rs` нет, поэтому очередь гоняла `--lib`, а тесты lz4-кодеков там не исполняются.
+
+Проверка моя: мутация `xxh32 -> 0` при запуске `--test=lz4_upstream --test=lz4_decoder`
+роняет 5 тестов (`a_corrupt_header_is_refused`, `a_frame_naming_a_dictionary_is_refused_by_id`,
+`frame_decoder_checks_block_checksums_and_block_independence`,
+`frame_decoder_supports_every_block_size_and_reports_oversize`,
+`the_reference_frames_decode_to_their_corpus`; 22 passed, 5 failed). Покрытие есть;
+после конца очереди добавить `xxhash32.rs`/`xxhash64.rs` в маршрут кодеков и перемерить.

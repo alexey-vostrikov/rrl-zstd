@@ -3104,4 +3104,23 @@ failed`. При этом `tests/decode_corpus.rs`, `encode_corpus.rs`, `errors_m
 `frame_decoder_checks_block_checksums_and_block_independence`,
 `frame_decoder_supports_every_block_size_and_reports_oversize`,
 `the_reference_frames_decode_to_their_corpus`; 22 passed, 5 failed). Покрытие есть;
-после конца очереди добавить `xxhash32.rs`/`xxhash64.rs` в маршрут кодеков и перемерить.
+после конца очереди добавить `xxhash32.rs` в маршрут кодеков и перемерить.
+
+Поправка: `xxhash64.rs` в том же прогоне дал 46 сайтов и 0.978 (44 caught / 1 missed /
+0 timeout / 1 unviable) — там полная реализация и его тесты в `--lib` исполняются, маршрут
+ему не нужен. Выживший один: `:79:26 > -> >=` в `XxHash64::write`.
+
+### Долг `encoding/stream.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 69 сайтов, 36 caught / 20 missed / 8 timeout / 5 unviable, score 0.562.
+Добавлены 5 unit-тестов в `ruzstd/src/encoding/stream.rs` (коммит `29ecb16`, все правки внутри
+`#[cfg(test)]`): golden-таблица `compress_bound` по 0..1 MiB, сеттеры `CompressStream`
+(`overrides` в `parameters()`, MT-раскладка отдельным кадром `DoubleFast`), пустой `End`,
+частичные `Continue`/`Flush`, `Flush remaining` (очередь раньше буфера), ограниченные циклы
+дренажа и `with_watchdog` вокруг мультибуферных тестов.
+
+Агент проверил локальными мутациями все 23 убиваемых (10 `compress_bound`, 2 сеттера,
+3 missed + 8 timeout `compress_chunk`); 5 оставшихся эквивалентны. Моя проверка:
+`src_size < BLOCK -> <=` роняет 4+ теста `encoding::stream::tests`. Гейты: `tests.sh`
+1106 passed (+5), corpus 90/90. Ожидание после полного перезамера — 59/5/0/5 = 0.922,
+не измерено.

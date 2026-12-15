@@ -270,3 +270,274 @@ impl<READ: Read, DEC: BorrowMut<FrameDecoder>> Read for StreamingDecoder<READ, D
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{skip_exact, StreamingDecoder};
+    use crate::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+    use crate::io::{Error, ErrorKind, Read};
+    use alloc::collections::VecDeque;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    // One-block frames written by the reference for `AAAA` and `BBBB`, each with a checksum.
+    const FRAME_A: &[u8] = &[
+        0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x58, 0x21, 0x00, 0x00, 0x41, 0x41, 0x41, 0x41, 0x77, 0x3e,
+        0xc4, 0x2b,
+    ];
+    const FRAME_B: &[u8] = &[
+        0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x58, 0x21, 0x00, 0x00, 0x42, 0x42, 0x42, 0x42, 0x94, 0x13,
+        0xe2, 0x76,
+    ];
+    // The reference's frame for an empty payload, with a checksum.
+    const EMPTY_FRAME: &[u8] = &[
+        0x28, 0xb5, 0x2f, 0xfd, 0x24, 0x00, 0x01, 0x00, 0x00, 0x99, 0xe9, 0xd8, 0x51,
+    ];
+
+    /// A reader that records every requested buffer length and can script short reads/errors.
+    struct TestReader {
+        data: Vec<u8>,
+        pos: usize,
+        max_chunk: usize,
+        requests: Vec<usize>,
+        pending_errors: VecDeque<ErrorKind>,
+    }
+
+    impl TestReader {
+        fn new(data: &[u8], max_chunk: usize) -> Self {
+            TestReader {
+                data: Vec::from(data),
+                pos: 0,
+                max_chunk,
+                requests: Vec::new(),
+                pending_errors: VecDeque::new(),
+            }
+        }
+
+        fn with_error(mut self, kind: ErrorKind) -> Self {
+            self.pending_errors.push_back(kind);
+            self
+        }
+
+        fn remaining(&self) -> &[u8] {
+            &self.data[self.pos..]
+        }
+    }
+
+    impl Read for TestReader {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+            self.requests.push(buf.len());
+            if let Some(kind) = self.pending_errors.pop_front() {
+                return Err(Error::from(kind));
+            }
+            let mut n = buf.len().min(self.data.len() - self.pos);
+            if self.max_chunk != 0 {
+                n = n.min(self.max_chunk);
+            }
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn skip_exact_contract() {
+        let data: Vec<u8> = (0..9001).map(|i| (i % 251) as u8).collect();
+
+        // Zero bytes must not touch the source or read through an empty buffer.
+        let mut zero = TestReader::new(&data, 0);
+        skip_exact(&mut zero, 0).unwrap();
+        assert_eq!(0, zero.pos, "skip_exact(0) сдвинул источник");
+        assert!(
+            zero.requests.is_empty(),
+            "skip_exact(0) читал источник: {:?}",
+            zero.requests
+        );
+
+        // A full buffer's worth plus a remainder: exact position, next byte intact, and the
+        // chunk requested from the source is the 8 KiB buffer, not a different size.
+        let mut full = TestReader::new(&data, 0);
+        skip_exact(&mut full, 9000).unwrap();
+        assert_eq!(9000, full.pos, "skip_exact пропустил не ровно 9000 байт");
+        assert_eq!(
+            &data[9000..],
+            full.remaining(),
+            "после skip_exact источник сдвинут не на golden-позицию"
+        );
+        assert_eq!(
+            8 * 1024,
+            full.requests[0],
+            "первый запрос skip_exact обязан быть размером 8 KiB, получено {:?}",
+            full.requests
+        );
+
+        // Short reads: the remaining count drops by what was read, not by what was asked for.
+        let mut chunked = TestReader::new(&data[..40], 7);
+        skip_exact(&mut chunked, 20).unwrap();
+        assert_eq!(20, chunked.pos, "чанковый skip_exact сдвинулся не на 20");
+        assert_eq!(20, chunked.remaining().len());
+        assert_eq!(vec![20, 13, 6], chunked.requests);
+
+        // Fewer bytes available than requested is a specific failure, after draining the input.
+        let mut short = TestReader::new(&data[..3], 0);
+        let err = skip_exact(&mut short, 4).unwrap_err();
+        assert!(
+            matches!(err, FrameDecoderError::FailedToSkipFrame),
+            "нехватка байт обязана дать FailedToSkipFrame, получено: {:?}",
+            err
+        );
+        assert_eq!(3, short.pos, "нехватка байт должна дочитать до конца");
+
+        // Interrupted is retried without consuming the length.
+        let mut interrupted = TestReader::new(&data[..10], 0).with_error(ErrorKind::Interrupted);
+        skip_exact(&mut interrupted, 4).unwrap();
+        assert_eq!(4, interrupted.pos, "Interrupted не должен сдвигать пропуск");
+        assert_eq!(
+            2,
+            interrupted.requests.len(),
+            "Interrupted обязан быть повторён"
+        );
+
+        // Any other error is wrapped as a descriptor read error and not retried.
+        let mut fatal = TestReader::new(&data[..10], 0).with_error(ErrorKind::Other);
+        let err = skip_exact(&mut fatal, 4).unwrap_err();
+        match err {
+            FrameDecoderError::ReadFrameHeaderError(
+                ReadFrameHeaderError::FrameDescriptorReadError(error),
+            ) => assert_eq!(
+                ErrorKind::Other,
+                error.kind(),
+                "в обёртке обязан сохраниться исходный kind"
+            ),
+            other => panic!(
+                "ожидалась обёртка FrameDescriptorReadError, получено: {:?}",
+                other
+            ),
+        }
+        assert_eq!(0, fatal.pos, "ошибка чтения не должна сдвигать источник");
+        assert_eq!(
+            1,
+            fatal.requests.len(),
+            "не-Interrupted ошибку нельзя повторять"
+        );
+    }
+
+    #[test]
+    fn multi_frame_flag_defaults_and_toggles() {
+        let stream = StreamingDecoder::new(FRAME_A).unwrap();
+        assert!(
+            stream.is_multi_frame(),
+            "new обязан включать multi-frame по умолчанию"
+        );
+
+        let stream = StreamingDecoder::new_with_max_window_size(
+            FRAME_A,
+            crate::decoding::DEFAULT_MAX_WINDOW_SIZE,
+        )
+        .unwrap();
+        assert!(
+            stream.is_multi_frame(),
+            "new_with_max_window_size обязан включать multi-frame"
+        );
+
+        let decoder = crate::decoding::FrameDecoder::new();
+        let stream = StreamingDecoder::new_with_decoder(FRAME_A, decoder).unwrap();
+        assert!(
+            stream.is_multi_frame(),
+            "new_with_decoder обязан включать multi-frame"
+        );
+
+        let mut stream = StreamingDecoder::new(FRAME_A).unwrap();
+        for value in [false, true, false, true] {
+            stream.set_multi_frame(value);
+            assert_eq!(
+                value,
+                stream.is_multi_frame(),
+                "set_multi_frame({value}) не сохранил значение"
+            );
+        }
+    }
+
+    #[test]
+    fn single_frame_reads_one_frame_and_stops_at_the_next() {
+        crate::tests::with_watchdog("single_frame_reads_one_frame", || {
+            let mut input = Vec::from(FRAME_A);
+            input.extend_from_slice(FRAME_B);
+
+            let mut stream = StreamingDecoder::new(input.as_slice()).unwrap();
+            stream.set_multi_frame(false);
+            let mut out = [0u8; 8];
+            let n = Read::read(&mut stream, &mut out).unwrap();
+            assert_eq!(4, n, "single-frame read обязан вернуть 4 байта");
+            assert_eq!(b"AAAA", &out[..n]);
+            let n = Read::read(&mut stream, &mut out).unwrap();
+            assert_eq!(0, n, "после первого кадра обязан быть чистый EOF");
+            assert_eq!(
+                &input[FRAME_A.len()..],
+                *stream.get_ref(),
+                "single-frame режим обязан оставить источник на следующем кадре"
+            );
+
+            // One byte at a time: after the decoder finishes the frame it still has bytes to
+            // collect, and the early return must not fire while `can_collect()` is non-zero.
+            let mut stream = StreamingDecoder::new(input.as_slice()).unwrap();
+            stream.set_multi_frame(false);
+            let mut one = [0u8; 1];
+            for expected in b"AAAA" {
+                let n = Read::read(&mut stream, &mut one).unwrap();
+                assert_eq!(1, n, "пошаговое чтение вернуло {n} вместо 1");
+                assert_eq!(*expected, one[0]);
+            }
+            let n = Read::read(&mut stream, &mut one).unwrap();
+            assert_eq!(0, n);
+            assert_eq!(&input[FRAME_A.len()..], *stream.get_ref());
+        });
+    }
+
+    #[test]
+    fn single_frame_empty_frame_is_a_clean_eof() {
+        crate::tests::with_watchdog("single_frame_empty_frame", || {
+            let mut stream = StreamingDecoder::new(EMPTY_FRAME).unwrap();
+            stream.set_multi_frame(false);
+            let mut buf = [0u8; 4];
+            let n = Read::read(&mut stream, &mut buf).unwrap();
+            assert_eq!(0, n, "пустой кадр обязан дать чистый EOF, а не ошибку");
+            assert!(
+                stream.get_ref().is_empty(),
+                "пустой кадр обязан быть дочитан до конца источника"
+            );
+        });
+    }
+
+    #[test]
+    fn multi_frame_reads_source_in_16k_chunks() {
+        crate::tests::with_watchdog("multi_frame_16k_chunks", || {
+            let mut input = Vec::from(FRAME_A);
+            input.extend_from_slice(FRAME_B);
+            let mut stream = StreamingDecoder::new(TestReader::new(&input, 0)).unwrap();
+            assert!(stream.is_multi_frame());
+            stream.get_mut().requests.clear();
+
+            let mut decoded = Vec::new();
+            loop {
+                let mut buf = [0u8; 5];
+                let n = Read::read(&mut stream, &mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                decoded.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(b"AAAABBBB", decoded.as_slice());
+            let requests = &stream.get_ref().requests;
+            assert!(
+                !requests.is_empty(),
+                "multi-frame чтение не читало источник"
+            );
+            assert!(
+                requests.iter().all(|&n| n == 16 * 1024),
+                "multi-frame обязан читать источник буфером 16 KiB, запросы: {:?}",
+                requests
+            );
+        });
+    }
+}

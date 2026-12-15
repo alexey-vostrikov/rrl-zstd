@@ -224,7 +224,13 @@ impl FSETable {
                 entry.symbol = symbol;
 
                 position = next_position(position, table_size);
+                let mut steps = 0usize;
                 while position >= negative_idx {
+                    steps += 1;
+                    assert!(
+                        steps <= table_size,
+                        "the decoding table spread must make progress within one table"
+                    );
                     position = next_position(position, table_size);
                     //everything above negative_idx is already taken
                 }

@@ -43,6 +43,30 @@ fn check_tables_rejects_a_mismatched_encoder() {
 }
 
 #[test]
+fn next_position_steps_and_masks_exactly() {
+    // Table sizes used by FSE are powers of two. The step is table/2 + table/8 + 3 and the
+    // result is masked into the table, so every value here is an exact golden position.
+    assert_eq!(next_position(0, 64), 43);
+    assert_eq!(next_position(20, 64), 63, "the mask boundary is inclusive");
+    assert_eq!(next_position(63, 64), 42);
+    assert_eq!(next_position(0, 256), 163);
+    assert_eq!(next_position(100, 256), 7);
+    assert_eq!(next_position(0, 32), 23);
+    assert_eq!(next_position(31, 32), 22);
+
+    // A full table build must make progress. The mutation `p &= table_size - 1` -> `p |= ...`
+    // stalls the spread loop; the builders have a bounded loop guard, and the watchdog turns a
+    // hypothetical regression into a failed test rather than a hung suite.
+    crate::tests::with_watchdog("next_position table build", || {
+        let probs = &[0, 0, -1, 3, 2, 2, (1 << 6) - 8];
+        let mut dec_table = FSETable::new(255);
+        dec_table.build_from_probabilities(6, probs).unwrap();
+        let enc_table = fse_encoder::build_table_from_probabilities(probs, 6);
+        check_tables(&dec_table, &enc_table);
+    });
+}
+
+#[test]
 fn tables_equal() {
     let probs = &[0, 0, -1, 3, 2, 2, (1 << 6) - 8];
     let mut dec_table = FSETable::new(255);
@@ -68,6 +92,22 @@ fn check_tables(dec_table: &fse_decoder::FSETable, enc_table: &fse_encoder::FSET
 
 #[test]
 fn roundtrip() {
+    // Every length around the two early exits, including the empty and one-byte inputs that
+    // used to be rejected by `data.len() < 2`. The all-equal guard accepts both without
+    // indexing, and the 64-byte floor must let exactly length 64 through.
+    let short = [11u8];
+    assert_eq!(round_trip(&[]), 0, "empty input is declined");
+    assert_eq!(round_trip(&short), 0, "one byte is declined");
+    assert_eq!(round_trip(&[11u8, 48]), 0, "two mixed bytes are below 64");
+    for len in 0..=80usize {
+        let mixed: alloc::vec::Vec<u8> = (0..len).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+        let expected = if len < 64 { 0 } else { len };
+        assert_eq!(
+            round_trip(&mixed),
+            expected,
+            "length {len} sits on the {expected}-symbol side of the 64-byte floor"
+        );
+    }
     assert_eq!(
         round_trip(&(0..64).collect::<alloc::vec::Vec<_>>()),
         64,
@@ -77,6 +117,13 @@ fn roundtrip() {
         round_trip(&[7u8; 200]),
         0,
         "a single repeated byte is declined, not encoded"
+    );
+    let mut one_different = alloc::vec![7u8; 64];
+    one_different[37] = 8;
+    assert_eq!(
+        round_trip(&one_different),
+        64,
+        "one differing byte on the all-equal boundary must be encoded"
     );
     // A stream that ends with exactly seven zero padding bits, so the end-marker scan consumes
     // eight bits before it sees the `1`. Eight is legal (`> 8` is the corruption test); a `>=`
@@ -134,9 +181,6 @@ pub fn round_trip(data: &[u8]) -> usize {
     use crate::bit_io::{BitReaderReversed, BitWriter};
     use fse_encoder::FSEEncoder;
 
-    if data.len() < 2 {
-        return 0;
-    }
     if data.iter().all(|x| *x == data[0]) {
         return 0;
     }
@@ -162,18 +206,22 @@ pub fn round_trip(data: &[u8]) -> usize {
     check_tables(&dec_table, &enc_table);
 
     let mut br = BitReaderReversed::new(encoded);
-    let mut skipped_bits = 0;
+    let mut skipped_bits: usize = 0;
     loop {
         let val = br.get_bits(1);
         skipped_bits += 1;
-        if val == 1 || skipped_bits > 8 {
+        if skipped_bits > 8 {
+            //if more than 7 bits are 0, this is not the correct end of the bitstream. Either a bug or corrupted data
+            panic!("Corrupted end marker");
+        }
+        if val == 1 {
             break;
         }
     }
-    if skipped_bits > 8 {
-        //if more than 7 bits are 0, this is not the correct end of the bitstream. Either a bug or corrupted data
-        panic!("Corrupted end marker");
-    }
+    assert!(
+        skipped_bits != 0,
+        "the end-marker scan must consume at least the marker bit"
+    );
     decoder.init_state(&mut br).unwrap();
     let mut decoded = alloc::vec::Vec::new();
 

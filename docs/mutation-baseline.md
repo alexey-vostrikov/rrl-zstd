@@ -2941,3 +2941,20 @@ TIMEOUT :43:9 len -> 0/1, :44:11 + -> *, :161:9 extend -> (),
 ```
 
 12 из 17 — одна функция `freq_from_bit_cost` (пороговые сравнения и арифметика внутри цикла).
+
+### Долг `decoding/streaming_decoder.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 39 сайтов, 9 caught / 22 missed / 0 timeout / 8 unviable, score 0.290.
+Добавлены 5 unit-тестов в `ruzstd/src/decoding/streaming_decoder.rs` (коммит `2086149`):
+
+- `skip_exact_contract` — нулевая длина, пропуск 9000 байт (golden-позиция, запрос буфера 8 КиБ),
+  20 байт кусками по 7 (`[20, 13, 6]`), 4 при 3 доступных (`FailedToSkipFrame` после дренажа),
+  `Interrupted` ретраится, прочая ошибка -> `FrameDescriptorReadError` без ретрая;
+- `multi_frame_flag_defaults_and_toggles` — `true` по умолчанию и переключения;
+- `single_frame_reads_one_frame_and_stops_at_the_next` — single-frame чтение до следующей рамки;
+- `single_frame_empty_frame_is_a_clean_eof` — пустая рамка даёт `Ok(0)` после чтения источника;
+- `multi_frame_reads_source_in_16k_chunks` — каждое чтение источника просит 16 КиБ.
+
+Агент проверил локальными мутациями 22 из 22 выживших — убиты. Моя проверка:
+`8 * 1024 -> 8 + 1024` роняет `skip_exact_contract`. Гейты: `tests.sh` 1076 passed (+5),
+corpus 90/90. Ожидание после полного перезамера — 31/0/0/8 = 1.000 (31/31), не измерено.

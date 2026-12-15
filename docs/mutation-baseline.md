@@ -2089,3 +2089,60 @@ XXH64 кадров сняты с `zstd 1.6.0` (`build-bullseye`), совпаде
 на входе: `inflate_codes` `extra > 0 -> >=` (2), `dynamic_tables` `286 + 30 -> 286 * 30` и три
 арифметики `Bits::stream_pos` (сводка называла их «константы (строка вне функции)»; на деле
 это `:519:18` и `:519:32`). Таймауты не менялись.
+
+### Долг `decoding/sequence_section_decoder.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 181 сайт, 147 caught / 29 missed / 2 timeout / 3 unviable, score 0.826
+(выжившие: `decode_sequences_without_rle` 15, константы 5, `maybe_update_fse_tables` 4,
+`decode_sequences_with_rle` 3, `decode_sequence_without_rle` 2).
+
+Полный `cargo-mutants` после правок не перезапускался (в это время шла очередь `ZSTD-2.2` по
+снимку `84695de`). Операторные сайты файла прогнаны локально по одному в прогретом `target`
+против новых тестов, а оставшиеся кандидаты — ещё и полной lib-сюитой с эталонными
+монтированиями. Восемнадцать выживших убиты новыми тестами; одиннадцать оставшихся
+эквивалентны (`docs/mutation-equivalents.md`). Таймауты не менялись. По арифметике вердиктов
+снимка это **165 caught / 11 missed / 2 timeout / 3 unviable = 0.927** (165/178); число не
+заявляется как измеренное до полного перезамера.
+
+Новые unit-тесты лежат в `ruzstd/src/decoding/sequence_section_decoder.rs`
+(`mod mutation_debt`, lib-таргет) — они строят FSE-таблицы прямо в scratch, собирают
+обращённый битпоток из точных читаемых битов (padding, маркер, начальные состояния, extras и
+обновления состояний в порядке декодера) и сверяют точные последовательности:
+
+- `predefined_distributions_and_accuracy_logs_match_the_format` — точные массивы
+  распределений и `LL/ML/OF_DEFAULT_ACC_LOG`, плюс максимумы логов.
+- `code_lookup_tables_cover_every_legal_code` — все 36 кодов literal length и все 53 кода
+  match length с точными значениями и числом дополнительных битов (включая `ml + 3`).
+- `rle_tables_accept_the_maximum_code_of_each_kind_and_reject_extra_stream_bits` — граничные
+  коды 35/31/52 в RLE-режиме, `ExtraBits { bits_remaining: 7 }` и
+  `NotEnoughBytesForNumSequences` на усечённом потоке.
+- `rle_mixed_tables_update_state_between_sequences_only` — смешанные режимы (ll RLE + FSE и
+  of RLE + FSE), обе ветки `||` выбора RLE-пути, обновление состояний между последовательностями
+  и отсутствие обновления после последней.
+- `predefined_mode_decodes_exact_sequences_without_rle` — Predefined-таблицы в without-RLE
+  пути, точные последовательности и логи/флаги `rle` в scratch.
+- `fse_compressed_mode_reads_the_three_table_descriptions_in_order` — три разные по длине
+  FSE-таблицы в режиме FSECompressed: смещение `bytes_read` после каждой таблицы и точный
+  результат декодирования.
+- `repeat_mode_keeps_the_prepared_tables` — режим Repeat сохраняет предварительно
+  подготовленные таблицы и декодирует по ним.
+- `without_rle_accepts_the_maximum_offset_code_and_reports_stream_errors` — код смещения 31
+  в without-RLE пути, `ExtraBits { bits_remaining: 8 }` от лишнего байта и
+  `NotEnoughBytesForNumSequences` для нехватки начальных состояний.
+- `without_rle_single_sequence_does_not_update_after_the_last` — одна последовательность:
+  обновление после последней не читается, границы `n - 1` не трогают поток.
+- `without_rle_short_five_sequence_stream_takes_the_tail_loop` — пять последовательностей в
+  потоке короче 32 байт: быстрый цикл не должен входить.
+- `without_rle_high_accuracy_stream_takes_the_unrolled_loop` — восемь последовательностей с
+  логами 9/9/8, редкими символами и большими extras: поток длиннее 40 байт, быстрый цикл
+  обрабатывает первые четыре, хвост — последние четыре.
+- `without_rle_low_accuracy_logs_do_not_break_the_bit_budget` — пары логов, где вычитание или
+  умножение в бюджете битов меняет `debug_assert`/уходит в underflow.
+
+Каждый новый тест проверен локальной правкой в прогретом `target` (тест падает, дерево
+возвращено): удаление `-1` из LL-распределения, `16 => (17, 1)` в `lookup_ll_code`,
+`>` -> `>=` на коде смещения 31, `<` -> `==` в RLE-цикле, `LL_DEFAULT_ACC_LOG + 1` в
+Predefined-ветке, `bytes_read *= bytes` для of-таблицы, сброс таблицы в Repeat-ветке,
+`>` -> `==` на 31 в `decode_sequence_without_rle`, `<` -> `<=` в `n - 1`, `&&` -> `||` в
+guard быстрого цикла, `seq_idx -= UNROLL` и `+` -> `-` в бюджете битов. Таймауты остались
+прежними (`decode_sequences` `skipped_bits *= 1` и один сайт в `decode_sequence_without_rle`).

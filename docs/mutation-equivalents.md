@@ -45,7 +45,6 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 | `decoding/ringbuffer.rs` | `copy_bytes_overshooting` | `if after_tail < len` → `<=` | при равенстве первая копия уже покрывает диапазон, второй передаётся длина 0 |
 | `decoding/ringbuffer.rs` | `copy_bytes_overshooting` | арифметика `src.1`/`dst.1` | функция копирует «не меньше» запрошенного; длины выбирают только последовательность инструкций |
 | `decoding/sequence_section_decoder.rs` | `update_state_triple` | `<true>` → `<false>` | проверенный и непроверенный refill дают одинаковый результат |
-| `decoding/sequence_section_decoder.rs` | `seq_idx < n - UNROLL` | `n + UNROLL` | цикл всё равно выходит по `byte_idx() > 32` на любом входе |
 
 Список не применяется автоматически: `cargo-mutants` не знает об этих местах, а слепое
 `--exclude-re` спрячет и настоящий дефект, если строка сдвинется. Порядок такой:
@@ -270,3 +269,18 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 | `decoding/inflate/mod.rs` | `Bits::stream_pos` `:519:18` | `-` -> `+` в `self.pos - (self.count / 8) as usize` | в каждом из трёх вызовов `stream_pos` значение `count` равно нулю. В `read_header` `start` берётся у нового читателя (`count = 0`), а `crc_position` — после полей, кратных 8 битам, которые при `count = 0` загружают ровно столько байт, сколько читают, и возвращают `count` к 0. В `decompress_member` вызов стоит после `take(32)` и `take(32)`: `align` оставляет `count` кратным 8 и не больше 16, а `need(32)` добирает ровно до 32, после `drop(32)` снова 0. Поэтому `pos - 0 == pos + 0` |
 | `decoding/inflate/mod.rs` | `Bits::stream_pos` `:519:32` | `/` -> `%` в `(self.count / 8)` | тот же инвариант `count == 0`: `0 / 8 == 0 % 8 == 0`, результат `pos` |
 | `decoding/inflate/mod.rs` | `Bits::stream_pos` `:519:32` | `/` -> `*` в `(self.count / 8)` | `0 / 8 == 0 * 8 == 0`, результат `pos` |
+
+## `decoding/sequence_section_decoder.rs` (`cargo-mutants`, снимок `84695de`)
+
+После тестов `mutation_debt` остаются 11 `MISS`, которые не различают входы. Строки — из
+снимка `84695de` (разбор — `docs/mutation-baseline.md`, раздел «Долг
+`decoding/sequence_section_decoder.rs`»).
+
+| файл | место | мутация | почему эквивалентна |
+|---|---|---|---|
+| `decoding/sequence_section_decoder.rs` | `decode_sequences_without_rle` `:185:39`, `:185:44` | `+` -> `-` в `16 + 16 + MAX_OFFSET_CODE` | значение `max_bits_read_per_triple` идёт только в `max_bits_read_per_loop`, а тот — только в `debug_assert!(max_bytes_read_per_loop <= 32)` и больше нигде не читается. Мутант даёт 31 или 1 вместо 63: утверждение по-прежнему истинно, наблюдаемого поведения нет |
+| `decoding/sequence_section_decoder.rs` | `decode_sequences_without_rle` `:187:75` | `*` -> `+`, `/` в `max_bits_read_per_triple as u32 + max_bits_read_per_update as u32 * UNROLL` | тот же `debug_assert`-only путь. Для максимальных логов 9+9+8 исходное значение 63+26*4=167 бит (21 байт) <= 32; мутанты дают 63+26+4 и 63+26/4 — меньше и тоже <= 32 |
+| `decoding/sequence_section_decoder.rs` | `decode_sequences_without_rle` `:192:30` | `>` -> `==`, `>=` в `if section.num_sequences > UNROLL` | `>` -> `>=` меняет только `n == 4`, где внутреннее условие `seq_idx < n - UNROLL` равно `0 < 0` и цикл не исполняется. `>` -> `==` включает ветку только при `n == 4` (тоже ноль итераций), а при `n > 4` оставляет только хвостовой цикл. Быстрый и хвостовой циклы декодируют одинаковые последовательности и обновляют состояния в одном порядке; быстрый цикл не может исчерпать поток за пакет (не более 21 байта на пакет при пороге 32), поэтому перенос работы в хвост не меняет ни результат, ни ошибки |
+| `decoding/sequence_section_decoder.rs` | `decode_sequences_without_rle` `:193:23` | `<` -> `==`, `>` в `while seq_idx < section.num_sequences - UNROLL` | `seq_idx` стартует с 0 и при `n > 4` не равен и не больше `n - 4`, поэтому быстрый цикл не входит ни разу и все последовательности декодирует хвостовой цикл — тот же порядок и те же проверки |
+| `decoding/sequence_section_decoder.rs` | `decode_sequences_without_rle` `:193:47` | `-` -> `/` в `n - UNROLL` | порог `n / 4` меньше `n - 4`; быстрый цикл делает меньше итераций, но всегда оставляет не меньше четырёх последовательностей хвосту. Разбиение fast/tail не меняет последовательности, состояния и итоговый `bits_remaining` |
+| `decoding/sequence_section_decoder.rs` | `decode_sequences_without_rle` `:193:73` | `>` -> `==`, `>=` в `br.byte_idx() > MAX_BYTES_READ_PER_LOOP` | отличие только при `byte_idx() == 32`. Одному пакету быстрого цикла нужно не больше `max_bits_read_per_loop = 167` бит = 21 байта, а `refill_unchecked` читает 8 байт из окна, которое при 32 оставшихся байтах ещё внутри источника; после пакета остаток уходит в хвост. Поведение то же, что у исходного порога `> 32` |

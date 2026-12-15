@@ -676,3 +676,954 @@ fn rle_sequence_tables_decode_without_state_updates() {
         result
     );
 }
+
+/// Mutation-debt tests for the sequence section decoder.
+///
+/// These build the sequence section by hand: table distributions are built directly into the
+/// scratch, and the reversed bit stream is packed from the exact bits the format reads (padding
+/// zeros, the `1` end marker, then the FSE initial states, sequence extras and state updates in
+/// the order the decoder consumes them). The expected sequences are computed from the FSE tables
+/// and the format's code tables, so a change in update order, a skipped update, or arithmetic in
+/// the value lookup shows up as a different sequence rather than being hidden by a round trip.
+#[cfg(test)]
+mod mutation_debt {
+    use super::*;
+    use crate::bit_io::BitWriter;
+    use crate::fse::fse_encoder::{build_table_from_probabilities, description_bits};
+    use crate::fse::{Entry, FSETable};
+    use alloc::vec;
+
+    /// The bit stream in consumption order, packed into the byte array the reversed reader sees.
+    /// The reader consumes bytes from the end to the start, each byte MSB first.
+    fn pack_stream(bits: &[bool], padding: usize) -> Vec<u8> {
+        let mut all = Vec::with_capacity(padding + 1 + bits.len());
+        all.resize(padding, false);
+        all.push(true);
+        all.extend_from_slice(bits);
+        let nbytes = all.len().div_ceil(8);
+        let mut out = vec![0u8; nbytes];
+        for (k, bit) in all.iter().enumerate() {
+            if *bit {
+                let byte = nbytes - 1 - k / 8;
+                let bit_in_byte = 7 - (k % 8);
+                out[byte] |= 1u8 << bit_in_byte;
+            }
+        }
+        out
+    }
+
+    /// Exact stream: choose the padding so marker + data fill whole bytes.
+    fn exact_stream(bits: &[bool]) -> Vec<u8> {
+        let padding = (8 - ((1 + bits.len()) % 8)) % 8;
+        pack_stream(bits, padding)
+    }
+
+    fn push_bits(bits: &mut Vec<bool>, value: u64, count: u8) {
+        for shift in (0..count).rev() {
+            bits.push(((value >> shift) & 1) != 0);
+        }
+    }
+
+    fn mask(value: u64, count: u8) -> u64 {
+        if count == 0 {
+            0
+        } else {
+            value & ((1u64 << count) - 1)
+        }
+    }
+
+    fn single_symbol_table(symbol: u8, acc_log: u8) -> FSETable {
+        let mut table = FSETable::new(symbol);
+        let mut probs = vec![0i32; symbol as usize + 1];
+        probs[symbol as usize] = 1i32 << acc_log;
+        table.build_from_probabilities(acc_log, &probs).unwrap();
+        table
+    }
+
+    fn two_symbol_table(acc_log: u8) -> FSETable {
+        let mut table = FSETable::new(1);
+        let half = 1i32 << (acc_log - 1);
+        table
+            .build_from_probabilities(acc_log, &[half, half])
+            .unwrap();
+        table
+    }
+
+    /// A table with one rare symbol of probability 1 and one very common symbol. The rare
+    /// symbol's entry has `num_bits == acc_log` and `base_line == 0`, and updating with the
+    /// entry's own index selects it again, so a stream can stay on that symbol and consume a full
+    /// `acc_log` update bits per sequence. Used to make large, exact streams for the fast loop.
+    fn rare_symbol_table(symbol: u8, acc_log: u8) -> (FSETable, u32, u64) {
+        assert_ne!(symbol, 0);
+        let mut table = FSETable::new(symbol);
+        let mut probs = vec![0i32; symbol as usize + 1];
+        probs[0] = (1i32 << acc_log) - 1;
+        probs[symbol as usize] = 1;
+        table.build_from_probabilities(acc_log, &probs).unwrap();
+        let index = table
+            .decode
+            .iter()
+            .position(|entry| entry.symbol == symbol && entry.base_line == 0)
+            .expect("the rare symbol must have its entry");
+        let entry = table.decode[index];
+        assert_eq!(entry.num_bits, acc_log);
+        (table, index as u32, index as u64)
+    }
+
+    fn state_with_symbol(table: &FSETable, symbol: u8) -> u32 {
+        table
+            .decode
+            .iter()
+            .position(|entry| entry.symbol == symbol && entry.num_bits > 0)
+            .expect("a state with the symbol and a non-zero update") as u32
+    }
+
+    fn state_changing_symbol(table: &FSETable) -> (u32, u64) {
+        for (index, entry) in table.decode.iter().enumerate() {
+            for add in 0..(1u32 << entry.num_bits) {
+                let next = table.decode[entry.base_line as usize + add as usize];
+                if next.symbol != entry.symbol {
+                    return (index as u32, add as u64);
+                }
+            }
+        }
+        panic!("no state transition changes the symbol");
+    }
+
+    #[derive(Clone, Copy)]
+    enum Source<'a> {
+        Rle(u8),
+        Fse {
+            table: &'a FSETable,
+            init_state: u32,
+            update_add: u64,
+        },
+    }
+
+    /// Build a bit stream and the sequences it must produce.
+    ///
+    /// `sources` are [literal length, offset, match length]. Initial states are read in that
+    /// order (`ll, of, ml`), but state updates are read in `ll, ml, of` order, as the decoder does.
+    fn plan_sequences(
+        sources: [Source<'_>; 3],
+        num_sequences: usize,
+        extras: &[(u64, u64, u64)],
+    ) -> (Vec<u8>, Vec<(u32, u32, u32)>) {
+        assert_eq!(extras.len(), num_sequences);
+        let mut bits = Vec::new();
+        let mut entries: [Option<Entry>; 3] = [None; 3];
+        for (idx, source) in sources.iter().enumerate() {
+            if let Source::Fse {
+                table, init_state, ..
+            } = source
+            {
+                push_bits(&mut bits, u64::from(*init_state), table.accuracy_log);
+                entries[idx] = Some(table.decode[*init_state as usize]);
+            }
+        }
+
+        let mut sequences = Vec::with_capacity(num_sequences);
+        for seq_idx in 0..num_sequences {
+            let mut codes = [0u8; 3];
+            for idx in 0..3 {
+                codes[idx] = match sources[idx] {
+                    Source::Rle(symbol) => symbol,
+                    Source::Fse { .. } => entries[idx].unwrap().symbol,
+                };
+            }
+            let (ll_code, of_code, ml_code) = (codes[0], codes[1], codes[2]);
+            let (ll_value, ll_num_bits) = lookup_ll_code(ll_code);
+            let (ml_value, ml_num_bits) = lookup_ml_code(ml_code);
+            assert!(of_code <= MAX_OFFSET_CODE);
+
+            let (obits, ml_add, ll_add) = extras[seq_idx];
+            let obits = mask(obits, of_code);
+            let ml_add = mask(ml_add, ml_num_bits);
+            let ll_add = mask(ll_add, ll_num_bits);
+            push_bits(&mut bits, obits, of_code);
+            push_bits(&mut bits, ml_add, ml_num_bits);
+            push_bits(&mut bits, ll_add, ll_num_bits);
+
+            let offset = obits as u32 + (1u32 << of_code);
+            sequences.push((ll_value + ll_add as u32, ml_value + ml_add as u32, offset));
+
+            if seq_idx + 1 < num_sequences {
+                for idx in [0usize, 2, 1] {
+                    if let Source::Fse {
+                        table, update_add, ..
+                    } = sources[idx]
+                    {
+                        let entry = entries[idx].unwrap();
+                        let add = mask(update_add, entry.num_bits);
+                        push_bits(&mut bits, add, entry.num_bits);
+                        entries[idx] = Some(table.decode[entry.base_line as usize + add as usize]);
+                    }
+                }
+            }
+        }
+        (exact_stream(&bits), sequences)
+    }
+
+    fn header(num_sequences: u8, mode_byte: u8) -> SequencesHeader {
+        let mut header = SequencesHeader::new();
+        header
+            .parse_from_header(&[num_sequences, mode_byte])
+            .expect("sequence header");
+        header
+    }
+
+    fn decode(
+        section: &SequencesHeader,
+        source: &[u8],
+        scratch: &mut FSEScratch,
+    ) -> (Result<(), DecodeSequenceError>, Vec<(u32, u32, u32)>) {
+        let mut target = Vec::new();
+        let result = decode_sequences(section, source, scratch, &mut target);
+        let sequences = target.iter().map(|s| (s.ll, s.ml, s.of)).collect();
+        (result, sequences)
+    }
+
+    fn mode(ll: u8, of: u8, ml: u8) -> u8 {
+        (ll << 6) | (of << 4) | (ml << 2)
+    }
+
+    fn serialize_fse_table(probs: &[i32], acc_log: u8) -> Vec<u8> {
+        let table = build_table_from_probabilities(probs, acc_log);
+        let mut writer = BitWriter::new();
+        table.write_table(&mut writer);
+        let bytes = writer.dump();
+        assert_eq!(bytes.len(), description_bits(probs, acc_log).div_ceil(8));
+        bytes
+    }
+
+    #[test]
+    fn predefined_distributions_and_accuracy_logs_match_the_format() {
+        assert_eq!(6, LL_DEFAULT_ACC_LOG);
+        assert_eq!(6, ML_DEFAULT_ACC_LOG);
+        assert_eq!(5, OF_DEFAULT_ACC_LOG);
+        assert_eq!(
+            [
+                4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1,
+                1, 1, 1, 1, -1, -1, -1, -1,
+            ],
+            LITERALS_LENGTH_DEFAULT_DISTRIBUTION
+        );
+        assert_eq!(
+            [
+                1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1,
+            ],
+            MATCH_LENGTH_DEFAULT_DISTRIBUTION
+        );
+        assert_eq!(
+            [
+                1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1,
+                -1, -1,
+            ],
+            OFFSET_DEFAULT_DISTRIBUTION
+        );
+        assert_eq!(9, LL_MAX_LOG);
+        assert_eq!(9, ML_MAX_LOG);
+        assert_eq!(8, OF_MAX_LOG);
+    }
+
+    #[test]
+    fn code_lookup_tables_cover_every_legal_code() {
+        // Every literal-length code through the RLE path: the missing table writes nothing, and
+        // the extra bits are added to the value from the code table.
+        const LL_CODES: [(u32, u8); 36] = [
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (3, 0),
+            (4, 0),
+            (5, 0),
+            (6, 0),
+            (7, 0),
+            (8, 0),
+            (9, 0),
+            (10, 0),
+            (11, 0),
+            (12, 0),
+            (13, 0),
+            (14, 0),
+            (15, 0),
+            (16, 1),
+            (18, 1),
+            (20, 1),
+            (22, 1),
+            (24, 2),
+            (28, 2),
+            (32, 3),
+            (40, 3),
+            (48, 4),
+            (64, 6),
+            (128, 7),
+            (256, 8),
+            (512, 9),
+            (1024, 10),
+            (2048, 11),
+            (4096, 12),
+            (8192, 13),
+            (16384, 14),
+            (32768, 15),
+            (65536, 16),
+        ];
+        for (code, &(value, num_bits)) in LL_CODES.iter().enumerate() {
+            let extra_value = if num_bits == 0 {
+                0
+            } else {
+                ((1u64 << num_bits) - 1) ^ 0b1010_0101
+            };
+            let extra_value = mask(extra_value, num_bits);
+            let source = [code as u8, 0, 0];
+            let bits = {
+                let mut bits = Vec::new();
+                push_bits(&mut bits, extra_value, num_bits);
+                exact_stream(&bits)
+            };
+            let mut full = source.to_vec();
+            full.extend_from_slice(&bits);
+            let mut scratch = FSEScratch::new();
+            let (result, sequences) = decode(&header(1, mode(1, 1, 1)), &full, &mut scratch);
+            assert!(result.is_ok(), "ll code {} failed: {:?}", code, result);
+            assert_eq!(
+                vec![(value + extra_value as u32, 3, 1)],
+                sequences,
+                "ll code {}",
+                code
+            );
+        }
+
+        // The same for every match-length code: code 0..=31 is value + 3, and the remaining
+        // rows carry their own value and number of extra bits.
+        const ML_CODES: [(u32, u8); 53] = [
+            (3, 0),
+            (4, 0),
+            (5, 0),
+            (6, 0),
+            (7, 0),
+            (8, 0),
+            (9, 0),
+            (10, 0),
+            (11, 0),
+            (12, 0),
+            (13, 0),
+            (14, 0),
+            (15, 0),
+            (16, 0),
+            (17, 0),
+            (18, 0),
+            (19, 0),
+            (20, 0),
+            (21, 0),
+            (22, 0),
+            (23, 0),
+            (24, 0),
+            (25, 0),
+            (26, 0),
+            (27, 0),
+            (28, 0),
+            (29, 0),
+            (30, 0),
+            (31, 0),
+            (32, 0),
+            (33, 0),
+            (34, 0),
+            (35, 1),
+            (37, 1),
+            (39, 1),
+            (41, 1),
+            (43, 2),
+            (47, 2),
+            (51, 3),
+            (59, 3),
+            (67, 4),
+            (83, 4),
+            (99, 5),
+            (131, 7),
+            (259, 8),
+            (515, 9),
+            (1027, 10),
+            (2051, 11),
+            (4099, 12),
+            (8195, 13),
+            (16387, 14),
+            (32771, 15),
+            (65539, 16),
+        ];
+        for (code, &(value, num_bits)) in ML_CODES.iter().enumerate() {
+            let extra_value = if num_bits == 0 {
+                0
+            } else {
+                ((1u64 << num_bits) - 1) ^ 0b0101_1010
+            };
+            let extra_value = mask(extra_value, num_bits);
+            let bits = {
+                let mut bits = Vec::new();
+                push_bits(&mut bits, extra_value, num_bits);
+                exact_stream(&bits)
+            };
+            let mut full = vec![0u8, 0, code as u8];
+            full.extend_from_slice(&bits);
+            let mut scratch = FSEScratch::new();
+            let (result, sequences) = decode(&header(1, mode(1, 1, 1)), &full, &mut scratch);
+            assert!(result.is_ok(), "ml code {} failed: {:?}", code, result);
+            assert_eq!(
+                vec![(0, value + extra_value as u32, 1)],
+                sequences,
+                "ml code {}",
+                code
+            );
+        }
+    }
+
+    #[test]
+    fn rle_tables_accept_the_maximum_code_of_each_kind_and_reject_extra_stream_bits() {
+        let all_rle = mode(1, 1, 1);
+
+        // The maximum legal code in each table is accepted, not rejected by an off-by-one on the
+        // `>` range check.
+        let ll_table = [Source::Rle(35), Source::Rle(0), Source::Rle(0)];
+        let (stream, expected) = plan_sequences(ll_table, 1, &[(0, 0, 0x1234)]);
+        let mut source = vec![35u8, 0, 0];
+        source.extend_from_slice(&stream);
+        let mut scratch = FSEScratch::new();
+        let (result, sequences) = decode(&header(1, all_rle), &source, &mut scratch);
+        assert!(result.is_ok(), "ll 35 must decode: {:?}", result);
+        assert_eq!(expected, sequences);
+
+        let of_table = [Source::Rle(0), Source::Rle(31), Source::Rle(0)];
+        let (stream, expected) = plan_sequences(of_table, 1, &[(0x1234_5678, 0, 0)]);
+        let mut source = vec![0u8, 31, 0];
+        source.extend_from_slice(&stream);
+        let mut scratch = FSEScratch::new();
+        let (result, sequences) = decode(&header(1, all_rle), &source, &mut scratch);
+        assert!(result.is_ok(), "of 31 must decode: {:?}", result);
+        assert_eq!(expected, sequences);
+
+        let ml_table = [Source::Rle(0), Source::Rle(0), Source::Rle(52)];
+        let (stream, expected) = plan_sequences(ml_table, 1, &[(0, 0x4321, 0)]);
+        let mut source = vec![0u8, 0, 52];
+        source.extend_from_slice(&stream);
+        let mut scratch = FSEScratch::new();
+        let (result, sequences) = decode(&header(1, all_rle), &source, &mut scratch);
+        assert!(result.is_ok(), "ml 52 must decode: {:?}", result);
+        assert_eq!(expected, sequences);
+
+        // Leftover bits after the last sequence are reported as ExtraBits, with the exact count.
+        // `0x80` places the marker in the first bit read and consumes no data bits, leaving seven.
+        let mut scratch = FSEScratch::new();
+        let (result, _) = decode(&header(1, all_rle), &[0, 0, 0, 0x80], &mut scratch);
+        assert!(
+            matches!(
+                result,
+                Err(DecodeSequenceError::ExtraBits { bits_remaining: 7 })
+            ),
+            "leftover bits must be reported, got: {:?}",
+            result
+        );
+
+        // A stream that ends before the one extra bit required by literal-length code 16 is
+        // NotEnoughBytesForNumSequences, not a successful decode.
+        let mut scratch = FSEScratch::new();
+        let (result, _) = decode(&header(1, all_rle), &[16, 0, 0, 0x01], &mut scratch);
+        assert!(
+            matches!(
+                result,
+                Err(DecodeSequenceError::NotEnoughBytesForNumSequences)
+            ),
+            "truncated stream must be NotEnoughBytesForNumSequences, got: {:?}",
+            result
+        );
+    }
+
+    #[test]
+    fn rle_mixed_tables_update_state_between_sequences_only() {
+        // Literal lengths are RLE, offsets and match lengths are FSE: mixed modes must take the
+        // RLE path (not the without-RLE one), and the FSE states have to be updated after the
+        // first sequence but never after the last.
+        let of_table = two_symbol_table(5);
+        let ml_table = two_symbol_table(5);
+        let (of_init, of_add) = state_changing_symbol(&of_table);
+        let (ml_init, ml_add) = state_changing_symbol(&ml_table);
+        let sources = [
+            Source::Rle(0),
+            Source::Fse {
+                table: &of_table,
+                init_state: of_init,
+                update_add: of_add,
+            },
+            Source::Fse {
+                table: &ml_table,
+                init_state: ml_init,
+                update_add: ml_add,
+            },
+        ];
+        let (stream, expected) = plan_sequences(sources, 2, &[(0, 0, 0), (0, 0, 0)]);
+        let mut source = vec![0u8];
+        source.extend_from_slice(&stream);
+        let mut scratch = FSEScratch::new();
+        scratch.offsets = of_table;
+        scratch.match_lengths = ml_table;
+        // ll RLE, of repeat, ml repeat: maybe_update only reads the one ll byte.
+        let section = header(2, mode(1, 3, 3));
+        let (result, sequences) = decode(&section, &source, &mut scratch);
+        assert!(result.is_ok(), "mixed RLE must decode: {:?}", result);
+        assert_eq!(expected, sequences);
+
+        // The mirror case: only the offset table is RLE. The dispatch condition has three
+        // operands, so a short-circuit change in the second `||` is only visible when the first
+        // two tables are not RLE and the offset one is.
+        let ll_table = two_symbol_table(5);
+        let ml_table = two_symbol_table(5);
+        let sources = [
+            Source::Fse {
+                table: &ll_table,
+                init_state: state_with_symbol(&ll_table, 1),
+                update_add: 0,
+            },
+            Source::Rle(1),
+            Source::Fse {
+                table: &ml_table,
+                init_state: state_with_symbol(&ml_table, 1),
+                update_add: 0,
+            },
+        ];
+        let (stream, expected) = plan_sequences(sources, 2, &[(0, 0, 0), (0, 0, 0)]);
+        let mut source = vec![1u8];
+        source.extend_from_slice(&stream);
+        let mut scratch = FSEScratch::new();
+        scratch.literal_lengths = ll_table;
+        scratch.match_lengths = ml_table;
+        // ll repeat, of RLE, ml repeat: maybe_update reads the offset byte at index 0.
+        let section = header(2, mode(3, 1, 3));
+        let (result, sequences) = decode(&section, &source, &mut scratch);
+        assert!(result.is_ok(), "mixed offset RLE must decode: {:?}", result);
+        assert_eq!(expected, sequences);
+    }
+
+    #[test]
+    fn predefined_mode_decodes_exact_sequences_without_rle() {
+        let mut ll = FSETable::new(MAX_LITERAL_LENGTH_CODE);
+        ll.build_from_probabilities(
+            LL_DEFAULT_ACC_LOG,
+            &Vec::from(&LITERALS_LENGTH_DEFAULT_DISTRIBUTION[..]),
+        )
+        .unwrap();
+        let mut of = FSETable::new(MAX_OFFSET_CODE);
+        of.build_from_probabilities(
+            OF_DEFAULT_ACC_LOG,
+            &Vec::from(&OFFSET_DEFAULT_DISTRIBUTION[..]),
+        )
+        .unwrap();
+        let mut ml = FSETable::new(MAX_MATCH_LENGTH_CODE);
+        ml.build_from_probabilities(
+            ML_DEFAULT_ACC_LOG,
+            &Vec::from(&MATCH_LENGTH_DEFAULT_DISTRIBUTION[..]),
+        )
+        .unwrap();
+
+        let ll_init = state_with_symbol(&ll, 16);
+        let of_init = state_with_symbol(&of, 10);
+        let ml_init = state_with_symbol(&ml, 32);
+        let sources = [
+            Source::Fse {
+                table: &ll,
+                init_state: ll_init,
+                update_add: 0,
+            },
+            Source::Fse {
+                table: &of,
+                init_state: of_init,
+                update_add: 0,
+            },
+            Source::Fse {
+                table: &ml,
+                init_state: ml_init,
+                update_add: 0,
+            },
+        ];
+        let extras = [(0b101, 0b11, 0b1), (0b010, 0b01, 0b0)];
+        let (stream, expected) = plan_sequences(sources, 2, &extras);
+        let mut scratch = FSEScratch::new();
+        let (result, sequences) = decode(&header(2, mode(0, 0, 0)), &stream, &mut scratch);
+        assert!(result.is_ok(), "predefined decode failed: {:?}", result);
+        assert_eq!(expected, sequences);
+        assert_eq!(6, scratch.literal_lengths.accuracy_log);
+        assert_eq!(5, scratch.offsets.accuracy_log);
+        assert_eq!(6, scratch.match_lengths.accuracy_log);
+        assert!(scratch.ll_rle.is_none());
+        assert!(scratch.of_rle.is_none());
+        assert!(scratch.ml_rle.is_none());
+    }
+
+    #[test]
+    fn fse_compressed_mode_reads_the_three_table_descriptions_in_order() {
+        // Three different distributions, so the three descriptions have different lengths.
+        // With equal lengths, `bytes_read *= bytes` can coincidentally equal `bytes_read += bytes`
+        // (2 * 2 == 2 + 2) and the index arithmetic would not be observable.
+        let ll_probs = [16i32, 16];
+        let of_probs = [8i32, 8, 8, 8];
+        let ml_probs = [4i32, 4, 4, 4, 4, 4, 4, 4];
+        let ll_desc = serialize_fse_table(&ll_probs, 5);
+        let of_desc = serialize_fse_table(&of_probs, 5);
+        let ml_desc = serialize_fse_table(&ml_probs, 5);
+        let ll_len = ll_desc.len();
+        let of_len = of_desc.len();
+        let ml_len = ml_desc.len();
+        assert_ne!(ll_len * of_len, ll_len + of_len);
+        assert_ne!((ll_len + of_len) * ml_len, ll_len + of_len + ml_len);
+
+        let mut ll = FSETable::new(MAX_LITERAL_LENGTH_CODE);
+        ll.build_from_probabilities(5, &ll_probs).unwrap();
+        let mut of = FSETable::new(MAX_OFFSET_CODE);
+        of.build_from_probabilities(5, &of_probs).unwrap();
+        let mut ml = FSETable::new(MAX_MATCH_LENGTH_CODE);
+        ml.build_from_probabilities(5, &ml_probs).unwrap();
+
+        let sources = [
+            Source::Fse {
+                table: &ll,
+                init_state: 0,
+                update_add: 0,
+            },
+            Source::Fse {
+                table: &of,
+                init_state: 0,
+                update_add: 0,
+            },
+            Source::Fse {
+                table: &ml,
+                init_state: 0,
+                update_add: 0,
+            },
+        ];
+        let (stream, expected) = plan_sequences(sources, 2, &[(0, 0, 0), (0, 0, 0)]);
+        let mut source = Vec::new();
+        source.extend_from_slice(&ll_desc);
+        source.extend_from_slice(&of_desc);
+        source.extend_from_slice(&ml_desc);
+        source.extend_from_slice(&stream);
+
+        // All three tables FSE-compressed.
+        let mut scratch = FSEScratch::new();
+        let (result, sequences) = decode(&header(2, mode(2, 2, 2)), &source, &mut scratch);
+        assert!(result.is_ok(), "FSE table decode failed: {:?}", result);
+        assert_eq!(expected, sequences);
+        assert_eq!(5, scratch.literal_lengths.accuracy_log);
+        assert_eq!(5, scratch.offsets.accuracy_log);
+        assert_eq!(5, scratch.match_lengths.accuracy_log);
+        assert!(scratch.ll_rle.is_none());
+        assert!(scratch.of_rle.is_none());
+        assert!(scratch.ml_rle.is_none());
+    }
+
+    #[test]
+    fn repeat_mode_keeps_the_prepared_tables() {
+        let ll_table = two_symbol_table(5);
+        let of_table = two_symbol_table(5);
+        let ml_table = two_symbol_table(5);
+        let sources = [
+            Source::Fse {
+                table: &ll_table,
+                init_state: state_with_symbol(&ll_table, 1),
+                update_add: 0,
+            },
+            Source::Fse {
+                table: &of_table,
+                init_state: state_with_symbol(&of_table, 1),
+                update_add: 1,
+            },
+            Source::Fse {
+                table: &ml_table,
+                init_state: state_with_symbol(&ml_table, 1),
+                update_add: 1,
+            },
+        ];
+        let (stream, expected) = plan_sequences(sources, 2, &[(1, 1, 0), (0, 1, 0)]);
+        let mut scratch = FSEScratch::new();
+        scratch.literal_lengths = ll_table;
+        scratch.offsets = of_table;
+        scratch.match_lengths = ml_table;
+        let (result, sequences) = decode(&header(2, mode(3, 3, 3)), &stream, &mut scratch);
+        assert!(result.is_ok(), "repeat mode failed: {:?}", result);
+        assert_eq!(expected, sequences);
+        assert_eq!(5, scratch.literal_lengths.accuracy_log);
+        assert_eq!(5, scratch.offsets.accuracy_log);
+        assert_eq!(5, scratch.match_lengths.accuracy_log);
+    }
+
+    #[test]
+    fn without_rle_accepts_the_maximum_offset_code_and_reports_stream_errors() {
+        // Offset code 31 is legal in the without-RLE path too: it must decode to `1 << 31`, not
+        // be rejected by the `> MAX_OFFSET_CODE` check.
+        let ll_table = single_symbol_table(0, 5);
+        let of_table = single_symbol_table(31, 5);
+        let ml_table = single_symbol_table(0, 5);
+        let sources = [
+            Source::Fse {
+                table: &ll_table,
+                init_state: 0,
+                update_add: 0,
+            },
+            Source::Fse {
+                table: &of_table,
+                init_state: 0,
+                update_add: 0,
+            },
+            Source::Fse {
+                table: &ml_table,
+                init_state: 0,
+                update_add: 0,
+            },
+        ];
+        let (stream, expected) = plan_sequences(sources, 1, &[(0x1234_5678, 0, 0)]);
+        let mut scratch = FSEScratch::new();
+        scratch.literal_lengths = ll_table;
+        scratch.offsets = of_table;
+        scratch.match_lengths = ml_table;
+        let (result, sequences) = decode(&header(1, mode(3, 3, 3)), &stream, &mut scratch);
+        assert!(result.is_ok(), "offset code 31 must decode: {:?}", result);
+        assert_eq!(expected, sequences);
+        assert_eq!(1u32 << 31, sequences[0].2 - 0x1234_5678);
+
+        // A zero byte before the stream is consumed last: it leaves eight extra bits. The
+        // offset symbol is 1, so each decoded sequence consumes one bit and a decoder stuck
+        // re-reading the same sequence cannot spin forever.
+        let ll_table = single_symbol_table(0, 5);
+        let of_table = single_symbol_table(1, 5);
+        let ml_table = single_symbol_table(0, 5);
+        let sources = [
+            Source::Fse {
+                table: &ll_table,
+                init_state: 0,
+                update_add: 0,
+            },
+            Source::Fse {
+                table: &of_table,
+                init_state: 0,
+                update_add: 0,
+            },
+            Source::Fse {
+                table: &ml_table,
+                init_state: 0,
+                update_add: 0,
+            },
+        ];
+        let (stream, _) = plan_sequences(sources, 1, &[(1, 0, 0)]);
+        let mut with_extra = vec![0u8];
+        with_extra.extend_from_slice(&stream);
+        let mut scratch = FSEScratch::new();
+        scratch.literal_lengths = ll_table.clone();
+        scratch.offsets = of_table.clone();
+        scratch.match_lengths = ml_table.clone();
+        let (result, _) = decode(&header(1, mode(3, 3, 3)), &with_extra, &mut scratch);
+        assert!(
+            matches!(
+                result,
+                Err(DecodeSequenceError::ExtraBits { bits_remaining: 8 })
+            ),
+            "extra byte must give ExtraBits(8), got: {:?}",
+            result
+        );
+
+        // The marker alone is not enough for the three initial states: the reader reports
+        // NotEnoughBytesForNumSequences rather than decoding zero states as success.
+        let mut scratch = FSEScratch::new();
+        scratch.literal_lengths = ll_table;
+        scratch.offsets = of_table;
+        scratch.match_lengths = ml_table;
+        let (result, _) = decode(&header(1, mode(3, 3, 3)), &[0x01], &mut scratch);
+        assert!(
+            matches!(
+                result,
+                Err(DecodeSequenceError::NotEnoughBytesForNumSequences)
+            ),
+            "truncated initial state must give NotEnoughBytesForNumSequences, got: {:?}",
+            result
+        );
+    }
+
+    #[test]
+    fn without_rle_single_sequence_does_not_update_after_the_last() {
+        let ll_table = single_symbol_table(0, 5);
+        let of_table = two_symbol_table(5);
+        let ml_table = single_symbol_table(0, 5);
+        let of_init = state_with_symbol(&of_table, 1);
+        let sources = [
+            Source::Fse {
+                table: &ll_table,
+                init_state: 0,
+                update_add: 0,
+            },
+            Source::Fse {
+                table: &of_table,
+                init_state: of_init,
+                update_add: 0,
+            },
+            Source::Fse {
+                table: &ml_table,
+                init_state: 0,
+                update_add: 0,
+            },
+        ];
+        let (stream, expected) = plan_sequences(sources, 1, &[(0, 0, 0)]);
+        let mut scratch = FSEScratch::new();
+        scratch.literal_lengths = ll_table;
+        scratch.offsets = of_table;
+        scratch.match_lengths = ml_table;
+        let (result, sequences) = decode(&header(1, mode(3, 3, 3)), &stream, &mut scratch);
+        assert!(result.is_ok(), "single sequence failed: {:?}", result);
+        assert_eq!(expected, sequences);
+    }
+
+    #[test]
+    fn without_rle_short_five_sequence_stream_takes_the_tail_loop() {
+        // Five sequences but only a few bytes of stream: the fast loop's `byte_idx() > 32`
+        // guard must keep it in the checked tail loop, which decodes all five sequences.
+        let ll_table = single_symbol_table(0, 5);
+        let of_table = single_symbol_table(1, 5);
+        let ml_table = single_symbol_table(0, 5);
+        let sources = [
+            Source::Fse {
+                table: &ll_table,
+                init_state: 0,
+                update_add: 0,
+            },
+            Source::Fse {
+                table: &of_table,
+                init_state: 0,
+                update_add: 0,
+            },
+            Source::Fse {
+                table: &ml_table,
+                init_state: 0,
+                update_add: 0,
+            },
+        ];
+        let extras = [(0, 0, 0), (1, 0, 0), (0, 0, 0), (1, 0, 0), (0, 0, 0)];
+        let (stream, expected) = plan_sequences(sources, 5, &extras);
+        assert!(
+            stream.len() < 32,
+            "fixture must stay below the fast-loop guard"
+        );
+        let mut scratch = FSEScratch::new();
+        scratch.literal_lengths = ll_table;
+        scratch.offsets = of_table;
+        scratch.match_lengths = ml_table;
+        let (result, sequences) = decode(&header(5, mode(3, 3, 3)), &stream, &mut scratch);
+        assert!(result.is_ok(), "five short sequences failed: {:?}", result);
+        assert_eq!(expected, sequences);
+    }
+
+    #[test]
+    fn without_rle_high_accuracy_stream_takes_the_unrolled_loop() {
+        // Accuracy logs at the format maximum (9, 9, 8), rare symbols with `num_bits == acc_log`
+        // so every update consumes bits, and large extras on every sequence. Eight sequences make
+        // the stream longer than the 32-byte guard so the unrolled loop decodes the first four and
+        // the tail loop the last four.
+        let (ll_table, ll_init, ll_add) = rare_symbol_table(35, 9);
+        let (of_table, of_init, of_add) = rare_symbol_table(25, 8);
+        let (ml_table, ml_init, ml_add) = rare_symbol_table(52, 9);
+        let sources = [
+            Source::Fse {
+                table: &ll_table,
+                init_state: ll_init,
+                update_add: ll_add,
+            },
+            Source::Fse {
+                table: &of_table,
+                init_state: of_init,
+                update_add: of_add,
+            },
+            Source::Fse {
+                table: &ml_table,
+                init_state: ml_init,
+                update_add: ml_add,
+            },
+        ];
+        let mut extras = Vec::new();
+        for idx in 0..8u64 {
+            extras.push((idx + 1, idx + 3, idx + 5));
+        }
+        let (stream, expected) = plan_sequences(sources, 8, &extras);
+        assert!(stream.len() > 40, "fixture must reach the fast loop");
+        let mut scratch = FSEScratch::new();
+        scratch.literal_lengths = ll_table;
+        scratch.offsets = of_table;
+        scratch.match_lengths = ml_table;
+        let (result, sequences) = decode(&header(8, mode(3, 3, 3)), &stream, &mut scratch);
+        assert!(result.is_ok(), "high-accuracy stream failed: {:?}", result);
+        assert_eq!(expected, sequences);
+    }
+
+    #[test]
+    fn without_rle_low_accuracy_logs_do_not_break_the_bit_budget() {
+        // A literal-length table with a smaller accuracy log than the match-length table: the
+        // three logs are added, and a subtraction here underflows.
+        let (ll_table, ll_init, ll_add) = (single_symbol_table(0, 5), 0u32, 0u64);
+        let (ml_table, ml_init, ml_add) = (single_symbol_table(0, 9), 0u32, 0u64);
+        let of_table = single_symbol_table(1, 5);
+        let sources = [
+            Source::Fse {
+                table: &ll_table,
+                init_state: ll_init,
+                update_add: ll_add,
+            },
+            Source::Fse {
+                table: &of_table,
+                init_state: 0,
+                update_add: 0,
+            },
+            Source::Fse {
+                table: &ml_table,
+                init_state: ml_init,
+                update_add: ml_add,
+            },
+        ];
+        let (stream, expected) = plan_sequences(sources, 1, &[(1, 0, 0)]);
+        let mut scratch = FSEScratch::new();
+        scratch.literal_lengths = ll_table;
+        scratch.offsets = of_table;
+        scratch.match_lengths = ml_table;
+        let (result, sequences) = decode(&header(1, mode(3, 3, 3)), &stream, &mut scratch);
+        assert!(result.is_ok(), "low/high log pair failed: {:?}", result);
+        assert_eq!(expected, sequences);
+
+        // Two very small accuracy logs whose sum is below the offset log: the original
+        // `(ll + ml) + of` succeeds, while turning the second `+` into `-` underflows.
+        let (ll_table, _, _) = rare_symbol_table(1, 2);
+        let (ml_table, _, _) = rare_symbol_table(2, 2);
+        let of_table = single_symbol_table(1, 8);
+        let sources = [
+            Source::Fse {
+                table: &ll_table,
+                init_state: 0,
+                update_add: 0,
+            },
+            Source::Fse {
+                table: &of_table,
+                init_state: 0,
+                update_add: 0,
+            },
+            Source::Fse {
+                table: &ml_table,
+                init_state: 0,
+                update_add: 0,
+            },
+        ];
+        let (stream, expected) = plan_sequences(sources, 1, &[(1, 0, 0)]);
+        let mut scratch = FSEScratch::new();
+        scratch.literal_lengths = ll_table;
+        scratch.offsets = of_table;
+        scratch.match_lengths = ml_table;
+        let (result, sequences) = decode(&header(1, mode(3, 3, 3)), &stream, &mut scratch);
+        assert!(
+            result.is_ok(),
+            "small logs under offset log failed: {:?}",
+            result
+        );
+        assert_eq!(expected, sequences);
+    }
+}

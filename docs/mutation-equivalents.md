@@ -419,3 +419,24 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 | файл | место | мутация | почему эквивалентна |
 |---|---|---|---|
 | `xxhash64.rs` | `XxHash64::write` `:79:26` | `if self.buffered > 0` -> `>=` | при `buffered == 0` мутант входит в top-up: если `data.len() < 32`, он копирует весь срез в `buffer` и возвращается (`buffered == data.len()`), ровно как ветка остатка `chunks_exact` в исходнике; если `data.len() >= 32`, он копирует первую полную полосу в `buffer`, потребляет её, обнуляет `buffered` и дальше обрабатывает остаток тем же циклом `chunks_exact`, с тем же `buffered` и тем же `buffer[..buffered]`. Различаются только байты `buffer` за пределами `buffered`: `finish` режет `buffer[..buffered]`, а следующий top-up перезаписывает нужный диапазон до `consume_stripe`, поэтому ни хеш, ни наблюдаемое состояние не меняются. Golden-тест `stripe_boundary_digests_are_golden` остаётся зелёным под мутантом |
+
+## `decoding/legacy.rs` (`cargo-mutants`, снимок `84695de`)
+
+Замер: 750 сайтов, 728 caught / 15 missed / 2 timeout / 5 unviable, score 0.977.
+Коммит `5d4cd03` (test-only, 9 lib-тестов и watchdog-обёртки) убил 6 из 17:
+`:864:43 & -> ^, & -> |`, `:864:50 != -> ==`, `:2062:21 + -> *`,
+`:1221:27` (match guard `Interrupted` -> true), `:1897:17` (`+= -> *=`).
+Оставшиеся 11 не различают входы:
+
+| файл | место | мутация | почему эквивалентна |
+|---|---|---|---|
+| `decoding/legacy.rs` | `read_content_size` `:1193:9` | `delete match arm 1` | ветка `_ => u64::from_le_bytes(bytes)` на zero-padded `[u8; 8]` даёт то же значение, что `bytes[0] as u64` |
+| `decoding/legacy.rs` | `decode_repeated_literals` `:1579:21` | `> -> ==`, `> -> >=` | `literal_size` — 10-битное поле (`((body[0]&15)<<6) + (body[1]>>2)`, максимум 1023), `LEGACY_BLOCK_SIZE` = 8 MiB: ни равенства, ни превышения не бывает |
+| `decoding/legacy.rs` | `decode_nb_sequences` `:2009:50` | `\| -> ^` | `(first - 0x80) << 8` имеет младшие 8 бит нулевыми, `source[1] as usize` — только младшие: операнды не пересекаются |
+| `decoding/legacy.rs` | `decode_sequences` `:2198:45` | `> -> >=` | `match_code == 31`: `V06_ML_BITS[31] == 0`, `get_bits(0) == 0` — тот же результат, что без входа в ветку |
+| `decoding/legacy.rs` | `decode_sequences` `:2204:49` | `> -> >=` | `literal_code == 15`: `V06_LL_BITS[15] == 0`, `get_bits(0) == 0` |
+| `decoding/legacy.rs` | `extend_length` `:2384:25`, `:2385:25`, `:2392:51` | `\| -> ^` | склейка байтов со сдвигами 0/8/16 — битовые поля не пересекаются |
+| `decoding/legacy.rs` | `read_symbol_table` `:2584:44` | `+ -> *`, `+ -> -` | ветка `used == 0` недостижима: `build_decoder` Ok всегда читает ≥ 4 бит, то есть ≥ 1 байт |
+
+Ожидание после `5d4cd03` (полный перезамер не запускался): 734 caught / 11 missed /
+0 timeout / 5 unviable = 0.985.

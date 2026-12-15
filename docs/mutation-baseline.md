@@ -2416,3 +2416,39 @@ true` и `false`, `is_magicless -> false`, `src.len() < 4 -> > 4`, `|| -> &&` в
 По арифметике вердиктов снимка это **33 caught / 7 missed / 0 timeout / 1 unviable = 0.825**
 (33/40), где оставшиеся `missed` — эквивалентные; число не заявляется как измеренное до
 полного перезамера.
+
+### Долг `decoding/block_decoder.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 43 сайта, 34 caught / 5 missed / 0 timeout / 4 unviable, score 0.872.
+Добавлены три unit-теста в `ruzstd/src/decoding/block_decoder.rs`:
+
+- `literal_length_guard_accepts_exact_fit_and_rejects_one_byte_short` — граница `:147`
+  (`<` -> `==` и `<` -> `<=`): `content_size` 3 даёт golden-байт `"a"`, 2 — точное
+  равенство и отказ позже на заголовке последовательностей, 1 — `MalformedSectionHeader`;
+- `read_block_header_clears_header_buffer_after_parsing` — `reset_buffer -> ()` в `:268`:
+  после разбора ненулевого raw-заголовка `header_buffer` равен `[0, 0, 0]`;
+- `block_content_size_uses_all_twenty_one_bits` — все 21 бит и вклады 5+8+8 байт.
+
+Два сайта `| -> ^` в `block_content_size_unchecked` (`:299`, `:300`) признаны
+эквивалентными: слагаемые занимают непересекающиеся диапазоны бит (0..4, 5..12, 13..20),
+OR и XOR совпадают на любом входе. По арифметике снимка: **37 caught / 2 missed (экв.) /
+0 timeout / 4 unviable = 0.949** (37/39), не измерено полным перезамером.
+
+### Долг `cli/bench.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 175 сайтов, 60 caught / 107 missed / 3 timeout / 5 unviable, score 0.353.
+Добавлены 20 тестов и один `#[ignore]` subprocess-probe в `ruzstd/src/cli/bench.rs`
+(коммит `2d1c0a7`); `bench::tests` вырос 6 -> 26 passed, тесты бинарника zstd 65 -> 85.
+
+Покрыто: чистые границы (`level_range`, `split_chunks`, `non_zero`, `truncated_name`,
+формат `report` уровней 1/2/0, `measure` с нулевым и положительным бюджетом и потолком в
+миллион прогонов); `find_decompressed_size` и `frame_size` (raw, RLE, много блоков,
+контрольная сумма, зарезервированный блок, точные и усечённые skippable, хвостовые байты,
+переполнение); `load` (склейка файлов, пропуск каталога, stdin, уровни прогресса и
+предупреждений, ошибки отсутствия/пустоты); `run`/`bench_files`/`bench_decode_only`/
+`bench_both`/`synthetic` (golden-заголовки, имена, границы чанков, размеры, отношения,
+коды ошибок, golden-размеры сжатых байт); `decode_chunk` (успех, малая цель, ошибка).
+
+32 точечные мутационные правки агента; проверено мной: `level_range` -> `(0, 0)` роняет
+`bench::tests::level_range_clamps_and_fills_the_interval`. Полного перезамера не было —
+новое число не заявляется.

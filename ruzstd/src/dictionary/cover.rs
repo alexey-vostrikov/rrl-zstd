@@ -269,5 +269,43 @@ mod tests {
             },
             "сравнение идёт по счёту, а не по содержимому"
         );
+        assert!(
+            low != high,
+            "сегменты с разными счетами обязаны быть не равны"
+        );
+    }
+
+    /// При равных оценках `pick_best_segment` оставляет первый сегмент, а не последний.
+    ///
+    /// Коллекция из двух сегментов по `2 * K` байт: сегмент из `a` и сегмент из `b`. В 64-байтовой
+    /// выборке каждый из k-меров `[a; K]` и `[b; K]` встречается по 17 раз, поэтому обе оценки
+    /// равны 17. Строгое `>` сохраняет первый сегмент; `>=` перезаписал бы победителя вторым.
+    #[test]
+    fn equal_scores_keep_the_first_segment() {
+        let segment_size = 2 * K;
+        let params = DictParams {
+            segment_size: segment_size as u32,
+        };
+
+        let mut collection: Vec<u8> = Vec::new();
+        collection.extend(core::iter::repeat_n(b'a', segment_size));
+        collection.extend(core::iter::repeat_n(b'b', segment_size));
+
+        let mut ctx = Context {
+            frequencies: std::collections::HashMap::new(),
+        };
+        let best = pick_best_segment(
+            &params,
+            &mut ctx,
+            &collection,
+            &WindowIndex::new(&collection, K),
+        );
+
+        assert_eq!(segment_size, best.raw.len(), "сегмент размера segment_size");
+        assert_eq!(17, best.score, "обе оценки равны 17");
+        assert!(
+            best.raw.iter().all(|&byte| byte == b'a'),
+            "при равенстве оценок побеждает первый сегмент"
+        );
     }
 }

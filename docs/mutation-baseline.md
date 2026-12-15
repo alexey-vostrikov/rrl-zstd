@@ -1633,3 +1633,62 @@ XXH64 кадров сняты с `zstd 1.6.0` (`build-bullseye`), совпаде
 `for_named_level_refuses_best` единственный сайт (`:1503`, удаление второго арма `Best`)
 недостижим: тот же `panic!` стоит раньше в `min_match`, поэтому тест остаётся зелёным при
 этой мутации и документирует контракт, а не убивает её.
+
+### Долг `encoding/frame_compressor.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 354 сайта, 151 caught / 135 missed / 28 timeout / 40 unviable, score 0.481.
+Полный `cargo-mutants` после правок не перезапускался: в момент работы шла очередь `ZSTD-2.2`
+по фиксированному снимку `84695de`. Все сайты затронутых функций (255 записей списка) разобраны
+в прогретом `target`: 37 — замены тела функции и многорядные армы, проверенные отдельно по
+одному представителю; 218 токен-мутантов прогнаны поодиночке против новых тестов
+`encoding::frame_compressor::tests::debt_`. После последних правок поймано 205 из 218,
+12 оставшихся классифицированы ниже в `docs/mutation-equivalents.md` (10 ненаблюдаемых или
+эквивалентных и 2 фантома `instrumentation`), один (`:1426:35`, `+` -> `*` в `try_compress_mt`)
+не завершается зелёным тестом (незелёный вердикт вне трёх файлов `cargo-mutants`).
+
+Новые тесты: 19 в `encoding::frame_compressor::tests::debt_`. Покрытие по выжившим функциям:
+
+- `mt_plan` (20 missed): таблица `mt_job_plan` по всем девяти стратегиям, `ldm` с `chain_log`
+  деревьев и без, отсутствие `chain_log`, `window_log` 3/15/18/19/21/22/24/25/26, границы
+  `clamp(512 KiB, 1 GiB)`, `job_size < overlap`, нулевой `overlap_log`. Остаётся только
+  `:1392:21` `<` -> `<=` (равенство пишет то же значение).
+- `recompute_parameters_for_dictionary` (14): привязка `Fast`/`DFast`/`BtUltra2` на границах
+  8/16 КиБ (включительно и на байт выше), обе ветви `attach`, дерево `bt` с полями из
+  `dict_row`, `dict_size + 500` на границах бэндов, `None`-pledge как no-op.
+- `begin_job` (13): обрезка словаря и префикса до окна (включая равенство и `attached`),
+  `seed_prefix` против `seed_dictionary`, `seed_history`, `set_streaming_slides`,
+  `reset_for_frame(keep_flat)`, `set_dictionary_*` для attached CDict, таблицы
+  `HufRepeat::Valid` против `Check`, `singleSegment` при `content_size`/размере на границе
+  окна, выделение и переиспользование `frame.output`.
+- `FormattedDictionary::parse` (12): негодная магия и обрезанный вход дают `None`; точные
+  `rep_offsets`, содержимое и `huf_repeat` (`Valid` на всех 256 ненулевых весах, `Check` на
+  строгом префиксе алфавита); `of_repeat` на таблице с нулём точечно за `offcode_max` и на
+  размерах содержимого 8/40 000/150 000; прямой тест `repeat_mode`.
+- `read_block_from` (11): исчерпание ровно на `remaining == Some(0)`, `carried`, короткий
+  `Continue`/`Flush`, ровно полный блок, `stream_in.len() - stream_pos` при частично
+  прочитанном буфере, заёмный срез с ненулевой позицией, очистка буфера на точном конце,
+  `last_block` для полного/короткого/Flush/не-последнего MT-джоба, pledge на нуле и в
+  середине, `wanted = min(block_size, remaining)`, не-потоковое чтение кусками с EOF,
+  создание сплиттера и `at < read_bytes` (включая `at == read_bytes`).
+- `try_compress_mt_job` (10): LDM-precompute на границе 512 КиБ, `first` и `job_ldm_applies`,
+  `skip_hasher` для `frame_checksum`/`--no-check`/None, запись checksum в кадр, пустой
+  `last`-джоб; сборка кадра из джобов сравнена с MT-эталоном zstd 1.6.0 побайтно.
+- `set_long_distance_matching` (9): таблица размеров 0/1/32/64/8192/10 000/100 000/1e6/4e6
+  и `None`, `window_log` 18/19, `blocks` 1/2/4, `matcher.window_size`, LDM-параметры
+  (включая `set_ldm_parameters` и `adjust`), словарь в сумме размера, `clear`.
+- `try_compress_mt` (6): golden-кадры MT-сборки zstd 1.6.0 для 525 312/600 000/0 байт
+  (длина и FNV64, плюс побайтное равенство с покадровой сборкой через `try_compress_mt_job`).
+- `encode_block` (4): возврат `last_block` в обе стороны, пустой блок, `skip_hasher`,
+  `blocks_written`, `savings = block_len - compressed_len`.
+- `stream_pending` (4), `stream_drain_into` (3), `stream_drain_queued_into`: ручная раскладка
+  `output`/`compressed_data`/`queued_from`/`stream_in`/`stream_pos`, частичный слив заголовка
+  перед очередью, сохранение `queued_from` до полного слива, пустая очередь; `stream_buffered`;
+  `stream_restart(Some(0))` против `Some(5)` и `stream_mid_frame` в `Done`.
+- `set_*` и `set_matcher_window` (2 + 1–2): `set_size_hint` (меняет строку, не pledge; pledge
+  игнорирует hint), `set_compression_parameter_overrides`, `set_target_c_block_size`,
+  `set_ldm_parameters`; `set_matcher_window` ниже блока (4 КиБ), на `window_log == 17` с
+  `window_blocks = 2`, при `window_blocks = 0`.
+
+Ожидаемый итог после закрытия перечисленных мест: из 135 missed не-эквивалентными остаются
+единицы, а полный перезамер должен быть заметно выше 0.481; точное число не заявляется без
+перезапуска `cargo-mutants` на новом снимке.

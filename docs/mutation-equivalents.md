@@ -181,3 +181,22 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 | `encoding/parameters.rs` | `for_numeric_level` `:1408:42` | `<` -> `==`/`<=` в `row_min_match < floor` | ни одна строка `DEFAULT_PARAMETERS` не опускается ниже пола своего поиска: ветка не исполняется, а при равенстве оба варианта дают `floor` |
 | `encoding/parameters.rs` | `for_named_level` `:1503:13` | delete match arm `(Best, _)` | `panic!` для `Best` в `min_match` выше срабатывает раньше; удалённый арм недостижим |
 | `encoding/parameters.rs` | `for_named_level` `:1519:27` | `>` -> `>=` в `needed > window_cap` | при равенстве `needed = window_cap` присваивает то же значение |
+
+## `encoding/frame_compressor.rs` (`cargo-mutants`, снимок `84695de`)
+
+Разбор замера — `docs/mutation-baseline.md`, раздел «Долг `encoding/frame_compressor.rs`:
+закрыто тестами». После новых тестов в прогретом `target` прогнано 218 токен-мутантов
+затронутых функций; ниже — оставшиеся выжившие, которые не различает ни один вход (кроме
+двух фантомов `instrumentation`, уже учтённых в таблице фантомов).
+
+| файл | место | мутация | почему эквивалентна / ненаблюдаема |
+|---|---|---|---|
+| `encoding/frame_compressor.rs` | `FormattedDictionary::parse` `:380:62` | `-` -> `+`, `/` в условии `content_size <= u32::MAX as u64 - 128 * 1024` | порог остаётся `> u32::MAX`; ветка `else` отличается только для словаря размером около 4 ГиБ, недостижимого как вход теста |
+| `encoding/frame_compressor.rs` | `FormattedDictionary::parse` `:380:68` | `*` -> `+`, `/` в `128 * 1024` того же условия | при `+` порог `u32::MAX - 1152`, при `/` — `u32::MAX`; снова различие только для словаря ~4 ГиБ |
+| `encoding/frame_compressor.rs` | `set_long_distance_matching` `:963:39` | `<` -> `<=` в `size < (1 << 6)` | при `size == 64` ветка `if` даёт `src_log = 6`, ветка `else` — `ilog2(63) + 1 = 6`; на остальных размерах сравнения совпадают |
+| `encoding/frame_compressor.rs` | `mt_plan` `:1392:21` | `<` -> `<=` в `job_size < overlap` | при равенстве обе ветки оставляют `job_size == overlap` |
+| `encoding/frame_compressor.rs` | `begin_job` `:1836:79`, `:1852:40` | `>` -> `>=` в `content.len() > window` / `prefix.len() > window` | при равенстве срез `[len - window..]` — весь буфер, то же, что не обрезать; на остальных размерах сравнения совпадают |
+| `encoding/frame_compressor.rs` | `read_block_from` `:2073:38` | `<` -> `<=` в `wanted = if left < block_size` | при `left == block_size` обе ветки дают `block_size` |
+| `encoding/frame_compressor.rs` | `read_block_from` `:2090:48` | `-` -> `+` в `room = uncompressed_data.len() - read_bytes` | `read_bytes` инициализирован нулём строкой выше и до этой точки не меняется: `len - 0 == len + 0` |
+| `encoding/frame_compressor.rs` | `encode_block` `:2266:36` | `+=` -> `-=`, `*=` в `block_index` | внутри `#[cfg(feature = "instrumentation")]`, в `.cargo/mutants.toml` фича не компилируется — 2 фантома (см. таблицу фантомов) |
+| `encoding/frame_compressor.rs` | `FseTables::defaults` `:266:9` | замена тела `[Arc::new(Default::default()); 3]` | версия под `#[cfg(not(feature = "std"))]` не компилируется на поверхности замера (`std` включён); std-версия `:246` не собирается, потому что у `FSETable` нет `Default` |

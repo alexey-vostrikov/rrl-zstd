@@ -3540,4 +3540,1669 @@ mod tests {
         let _: FrameCompressor<&[u8], alloc::vec::Vec<u8>, _> =
             FrameCompressor::with_window_blocks(super::CompressionLevel::Fastest, 0);
     }
+    // ---- mutation-debt tests: frame_compressor.rs ----
+
+    use super::{FormattedDictionary, FramePhase, FseRepeat, HufRepeat};
+    use crate::encoding::parameters::{CompressionParameters, Strategy};
+    use crate::encoding::{CompressionLevel, Matcher, Sequence};
+
+    /// A matcher that records the calls `FrameCompressor` makes and hands back spaces of the
+    /// configured size. It replaces the real search only where the frame compressor's contract is
+    /// the subject: which prefix is seeded, which flags reach the matcher, which block size is
+    /// requested, and whether a job's LDM precomputation ran.
+    #[derive(Default)]
+    struct RecordingMatcher {
+        window_size: u64,
+        block_size: usize,
+        requested: Vec<usize>,
+        last_space: Vec<u8>,
+        keep_flat: Vec<bool>,
+        streaming_slides: Vec<bool>,
+        stream_exact: Vec<bool>,
+        reset_stream_segments: usize,
+        notes: Vec<usize>,
+        seeded_dictionary: Vec<Vec<u8>>,
+        seeded_prefix: Vec<Vec<u8>>,
+        seeded_history: Vec<Vec<u8>>,
+        entropy_all_some: Vec<bool>,
+        dict_hash_logs: Vec<u32>,
+        dict_chain_logs: Vec<u32>,
+        dict_params: Vec<CompressionParameters>,
+        job_ldm: bool,
+        precomputed: Vec<Vec<u8>>,
+    }
+
+    fn recording(window_size: u64, block_size: usize) -> RecordingMatcher {
+        RecordingMatcher {
+            window_size,
+            block_size,
+            ..RecordingMatcher::default()
+        }
+    }
+
+    impl Matcher for RecordingMatcher {
+        fn get_next_space(&mut self) -> Vec<u8> {
+            let len = self.block_size;
+            self.requested.push(len);
+            vec![0u8; len]
+        }
+
+        fn get_next_space_sized(&mut self, len: usize) -> Vec<u8> {
+            self.requested.push(len);
+            vec![0u8; len]
+        }
+
+        fn get_last_space(&mut self) -> &[u8] {
+            &self.last_space
+        }
+
+        fn commit_space(&mut self, space: Vec<u8>) {
+            self.last_space = space;
+        }
+
+        fn skip_matching(&mut self) {}
+
+        fn start_matching(&mut self, _handle_sequence: impl for<'a> FnMut(Sequence<'a>)) {}
+
+        fn reset(&mut self, _level: CompressionLevel) {}
+
+        fn window_size(&self) -> u64 {
+            self.window_size
+        }
+
+        fn block_size(&self) -> usize {
+            self.block_size
+        }
+
+        fn reset_for_frame(
+            &mut self,
+            _parameters: &CompressionParameters,
+            _level: CompressionLevel,
+            keep_flat_window: bool,
+        ) {
+            self.keep_flat.push(keep_flat_window);
+        }
+
+        fn set_streaming_slides(&mut self, enabled: bool) {
+            self.streaming_slides.push(enabled);
+        }
+
+        fn reset_stream_segment(&mut self) {
+            self.reset_stream_segments += 1;
+        }
+
+        fn set_stream_segments_exact(&mut self, enabled: bool) {
+            self.stream_exact.push(enabled);
+        }
+
+        fn note_loaded_block(&mut self, len: usize) {
+            self.notes.push(len);
+        }
+
+        fn seed_dictionary(&mut self, content: &[u8]) {
+            self.seeded_dictionary.push(content.to_vec());
+        }
+
+        fn seed_prefix(&mut self, content: &[u8]) {
+            self.seeded_prefix.push(content.to_vec());
+        }
+
+        fn seed_history(&mut self, content: &[u8]) {
+            self.seeded_history.push(content.to_vec());
+        }
+
+        fn set_dictionary_entropy_tables(
+            &mut self,
+            huff: Option<&crate::huff0::huff0_encoder::HuffmanTable>,
+            ll: Option<&crate::fse::fse_encoder::FSETable>,
+            ml: Option<&crate::fse::fse_encoder::FSETable>,
+            of: Option<&crate::fse::fse_encoder::FSETable>,
+        ) {
+            self.entropy_all_some
+                .push(huff.is_some() && ll.is_some() && ml.is_some() && of.is_some());
+        }
+
+        fn set_dictionary_table_hash_log(&mut self, hash_log: u32) {
+            self.dict_hash_logs.push(hash_log);
+        }
+
+        fn set_dictionary_table_chain_log(&mut self, chain_log: u32) {
+            self.dict_chain_logs.push(chain_log);
+        }
+
+        fn set_dictionary_parameters(&mut self, parameters: CompressionParameters) {
+            self.dict_params.push(parameters);
+        }
+
+        fn job_ldm_applies(&self) -> bool {
+            self.job_ldm
+        }
+
+        fn precompute_job_ldm(&mut self, input: &[u8]) {
+            self.precomputed.push(input.to_vec());
+        }
+    }
+
+    fn recording_compressor(
+        level: CompressionLevel,
+        window_size: u64,
+        block_size: usize,
+    ) -> FrameCompressor<&'static [u8], Vec<u8>, RecordingMatcher> {
+        let mut compressor =
+            FrameCompressor::new_with_matcher(recording(window_size, block_size), level);
+        compressor.set_drain(Vec::new());
+        compressor
+    }
+
+    fn write_fse_description(out: &mut Vec<u8>, probabilities: &[i32], log: u8) {
+        use crate::bit_io::BitWriter;
+        use crate::fse::fse_encoder::build_table_from_probabilities;
+        let table = build_table_from_probabilities(probabilities, log);
+        let mut writer = BitWriter::new();
+        table.write_table(&mut writer);
+        out.extend_from_slice(&writer.dump());
+    }
+
+    /// A formatted dictionary with exact offsets-table probabilities, so `FormattedDictionary::parse`
+    /// can be driven through every `repeat_mode` and `offcode_max` branch.
+    fn formatted_dictionary_with_offsets(
+        content: &[u8],
+        of_probabilities: &[i32],
+        huf_samples: &[u8],
+    ) -> Vec<u8> {
+        use crate::bit_io::BitWriter;
+        use crate::huff0::huff0_encoder::{HuffmanEncoder, HuffmanTable};
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&crate::decoding::dictionary::MAGIC_NUM);
+        raw.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+        let huf = HuffmanTable::build_from_data(huf_samples);
+        let mut writer = BitWriter::new();
+        {
+            let mut encoder = HuffmanEncoder::new(&huf, &mut writer);
+            assert!(
+                encoder.write_table(),
+                "the test huffman table must be serializable"
+            );
+        }
+        raw.extend_from_slice(&writer.dump());
+        write_fse_description(&mut raw, of_probabilities, 5);
+        // ML and LL: four nonzero symbols, so both repeat modes are Check (their max symbols are
+        // 52 and 35, far past the table's four symbols).
+        write_fse_description(&mut raw, &[8, 8, 8, 8], 5);
+        write_fse_description(&mut raw, &[8, 8, 8, 8], 5);
+        for offset in [1u32, 4, 8] {
+            raw.extend_from_slice(&offset.to_le_bytes());
+        }
+        raw.extend_from_slice(content);
+        raw
+    }
+
+    fn offsets_probs_zero_at_18() -> [i32; 32] {
+        let mut probabilities = [0i32; 32];
+        for p in &mut probabilities[..=17] {
+            *p = 1;
+        }
+        for p in &mut probabilities[19..=30] {
+            *p = 1;
+        }
+        probabilities[31] = 2;
+        probabilities
+    }
+
+    fn offsets_probs_zero_at_12() -> [i32; 32] {
+        let mut probabilities = [0i32; 32];
+        for p in &mut probabilities[..=11] {
+            *p = 1;
+        }
+        probabilities[12] = 0;
+        for p in &mut probabilities[13..=30] {
+            *p = 1;
+        }
+        probabilities[31] = 2;
+        probabilities
+    }
+
+    fn offsets_probs_len19_zero_at_16() -> [i32; 19] {
+        let mut probabilities = [1i32; 19];
+        probabilities[0] = 15;
+        probabilities[16] = 0;
+        probabilities
+    }
+
+    fn huf_samples_over(prefix_len: usize) -> Vec<u8> {
+        let mut samples = Vec::new();
+        for byte in 0..prefix_len {
+            let count = 1 + (byte % 16);
+            for _ in 0..count {
+                samples.push(byte as u8);
+            }
+        }
+        samples
+    }
+
+    #[test]
+    fn debt_formatted_dictionary_parse_drives_repeat_modes_and_offcode_math() {
+        // Invalid input is None, not a panic from inside the compressor.
+        assert!(
+            FormattedDictionary::parse(&[0x37, 0xa4, 0x30, 0xec]).is_none(),
+            "magic alone cannot parse"
+        );
+        assert!(
+            FormattedDictionary::parse(b"not a dictionary file").is_none(),
+            "wrong magic falls back to raw content"
+        );
+
+        let content = [b'x'; 8];
+        let all_bytes = huf_samples_over(256);
+        let raw_valid =
+            formatted_dictionary_with_offsets(&content, &offsets_probs_zero_at_18(), &all_bytes);
+        let parsed = FormattedDictionary::parse(&raw_valid).expect("valid dictionary");
+        assert_eq!(parsed.content, content);
+        assert_eq!(parsed.rep_offsets, [1, 4, 8]);
+        // All 256 weights nonzero => the dictionary table is Valid. The offsets table covers
+        // symbols 0..=17 and has a zero at 18: content 8 resolves offcode_max=17, so Valid.
+        assert_eq!(parsed.huf_repeat, HufRepeat::Valid);
+        assert_eq!(parsed.of_repeat, FseRepeat::Valid);
+        assert_eq!(parsed.ll_repeat, FseRepeat::Check);
+        assert_eq!(parsed.ml_repeat, FseRepeat::Check);
+
+        // Zero inside 0..=17 makes offsets Check while a shrunken offcode_max (10 or 3) would
+        // wrongly ignore the zero and call it Valid.
+        let raw_zero12 =
+            formatted_dictionary_with_offsets(&content, &offsets_probs_zero_at_12(), &all_bytes);
+        let parsed = FormattedDictionary::parse(&raw_zero12).expect("valid dictionary");
+        assert_eq!(parsed.of_repeat, FseRepeat::Check);
+
+        // A content past 32767 distinguishes `u32::MAX - 128 KiB` from `u32::MAX / 128 KiB`.
+        let large_content = vec![0u8; 40_000];
+        let raw_large = formatted_dictionary_with_offsets(
+            &large_content,
+            &offsets_probs_zero_at_18(),
+            &all_bytes,
+        );
+        let parsed = FormattedDictionary::parse(&raw_large).expect("valid dictionary");
+        assert_eq!(parsed.of_repeat, FseRepeat::Valid);
+        assert_eq!(parsed.content.len(), 40_000);
+
+        // Content 150000 resolves offcode_max=18; the zero at 16 makes this Check, while
+        // `content - 128 KiB` (offcode_max 14) would miss the zero and answer Valid.
+        let mid_content = vec![0u8; 150_000];
+        let raw_mid = formatted_dictionary_with_offsets(
+            &mid_content,
+            &offsets_probs_len19_zero_at_16(),
+            &all_bytes,
+        );
+        let parsed = FormattedDictionary::parse(&raw_mid).expect("valid dictionary");
+        assert_eq!(parsed.of_repeat, FseRepeat::Check);
+        assert_eq!(parsed.content.len(), 150_000);
+
+        // A Huffman table over a strict prefix of the alphabet has all weights nonzero but
+        // length != 256: Check, not Valid.
+        let partial_samples = huf_samples_over(16);
+        let raw_partial = formatted_dictionary_with_offsets(
+            &content,
+            &offsets_probs_zero_at_18(),
+            &partial_samples,
+        );
+        let parsed = FormattedDictionary::parse(&raw_partial).expect("valid dictionary");
+        assert_eq!(
+            parsed.huf_repeat,
+            HufRepeat::Check,
+            "weights shorter than 256 are only Check even when none is zero"
+        );
+    }
+
+    #[test]
+    fn debt_repeat_mode_checks_every_symbol_up_to_the_format_maximum() {
+        use super::repeat_mode;
+        // Short table: length <= max_symbol_value.
+        assert_eq!(repeat_mode(&[2, 2, 2, 2], 35), FseRepeat::Check);
+        // Exactly max+1 nonzero entries => Valid.
+        let full = vec![1i32; 36];
+        assert_eq!(repeat_mode(&full, 35), FseRepeat::Valid);
+        // A zero inside 0..=max => Check; a zero past max is ignored.
+        let mut zero_inside = full.clone();
+        zero_inside[12] = 0;
+        assert_eq!(repeat_mode(&zero_inside, 35), FseRepeat::Check);
+        let mut zero_outside = full.clone();
+        zero_outside.push(0);
+        assert_eq!(repeat_mode(&zero_outside, 35), FseRepeat::Valid);
+        assert_eq!(repeat_mode(&[1i32; 18], 17), FseRepeat::Valid);
+        assert_eq!(repeat_mode(&[1i32; 17], 17), FseRepeat::Check);
+    }
+
+    fn long_compressor(
+        level: i32,
+        src_size: Option<u64>,
+    ) -> FrameCompressor<
+        &'static [u8],
+        Vec<u8>,
+        crate::encoding::match_generator::MatchGeneratorDriver,
+    > {
+        match src_size {
+            Some(size) => FrameCompressor::with_source_size(CompressionLevel::numeric(level), size),
+            None => FrameCompressor::new(CompressionLevel::numeric(level)),
+        }
+    }
+
+    #[test]
+    fn debt_long_distance_matching_resolves_the_reference_window_and_ldm_parameters() {
+        use crate::encoding::ldm::LdmParams;
+        // (src_size, requested window_log, expected effective window_log, expected window_blocks)
+        let cases = [
+            (Some(0u64), 18u32, 18u32, 2usize),
+            (Some(1), 18, 10, 1),
+            (Some(32), 18, 10, 1),
+            (Some(64), 18, 10, 1),
+            (Some(8192), 18, 13, 1),
+            (Some(10_000), 18, 14, 1),
+            (Some(1_000_000), 18, 18, 2),
+            (Some(4_000_000), 19, 19, 4),
+            (None, 18, 18, 2),
+        ];
+        for (size, requested, expected_log, expected_blocks) in cases {
+            let mut compressor = long_compressor(1, size);
+            compressor.set_long_distance_matching(requested);
+            assert_eq!(
+                expected_log,
+                compressor.parameters().window_log,
+                "size {size:?}, --long={requested}"
+            );
+            assert_eq!(
+                expected_blocks,
+                compressor.parameters().window_blocks,
+                "size {size:?}, --long={requested}: blocks"
+            );
+            assert_eq!(
+                1usize << expected_log,
+                compressor.state.matcher.window_size() as usize,
+                "matcher window for size {size:?}"
+            );
+            let ldm = compressor
+                .state
+                .matcher
+                .ldm_params()
+                .expect("LDM installed");
+            assert_eq!(expected_log, ldm.window_log);
+        }
+
+        // Custom LDM parameters survive set_long_distance_matching and are adjusted with the
+        // strategy's reference id.
+        let mut compressor = long_compressor(19, Some(4_000_000));
+        compressor.set_ldm_parameters(20, 33, 5, 7);
+        compressor.set_long_distance_matching(19);
+        let mut expected = LdmParams::new(19);
+        expected.hash_log = 20;
+        expected.min_match_length = 33;
+        expected.bucket_size_log = 5;
+        expected.hash_rate_log = 7;
+        expected.adjust(Strategy::BtUltra2.reference_id());
+        assert_eq!(compressor.state.matcher.ldm_params(), Some(expected));
+
+        // The default derivation also has to reach the matcher (install_ldm_params is not a no-op).
+        let mut default_ldm = long_compressor(1, Some(100_000));
+        default_ldm.set_long_distance_matching(18);
+        let mut expected_default = LdmParams::new(17);
+        expected_default.adjust(Strategy::Fast.reference_id());
+        assert_eq!(
+            default_ldm.state.matcher.ldm_params(),
+            Some(expected_default)
+        );
+        default_ldm.clear_long_distance_matching();
+        assert_eq!(default_ldm.state.matcher.ldm_params(), None);
+        assert!(default_ldm.parameters().window_log == 17);
+
+        // A dictionary adds its size to the source before the clamp.
+        let mut with_dict = long_compressor(1, Some(10_000));
+        with_dict.set_dictionary(vec![0u8; 100_000], None);
+        with_dict.set_long_distance_matching(18);
+        // src 10000 + dict 100000 = 110000 => src_log 17, min(18,17)=17.
+        assert_eq!(with_dict.parameters().window_log, 17);
+        assert_eq!(with_dict.state.matcher.window_size() as usize, 1usize << 17);
+    }
+
+    #[test]
+    fn debt_parameter_setters_change_the_state_and_the_matcher_window() {
+        let level = CompressionLevel::numeric(1);
+        // set_size_hint chooses a row for the hint but leaves the pledge unset.
+        let mut compressor: FrameCompressor<
+            &'static [u8],
+            Vec<u8>,
+            crate::encoding::match_generator::MatchGeneratorDriver,
+        > = FrameCompressor::new(level);
+        compressor.set_size_hint(4096);
+        let expected = CompressionParameters::for_size(level, Some(4096));
+        assert_eq!(compressor.parameters(), &expected);
+        assert_eq!(compressor.pledged_size(), None);
+        assert_eq!(
+            4096,
+            compressor.state.matcher.window_size() as usize,
+            "narrow row window"
+        );
+        // A pledged size makes the hint a no-op.
+        let mut pledged: FrameCompressor<
+            &'static [u8],
+            Vec<u8>,
+            crate::encoding::match_generator::MatchGeneratorDriver,
+        > = FrameCompressor::with_source_size(level, 65_536);
+        let before = *pledged.parameters();
+        pledged.set_size_hint(4096);
+        assert_eq!(pledged.parameters(), &before);
+        assert_eq!(pledged.pledged_size(), Some(65_536));
+
+        // set_compression_parameter_overrides applies the override and rebuilds the matcher window.
+        let mut overridden: FrameCompressor<
+            &'static [u8],
+            Vec<u8>,
+            crate::encoding::match_generator::MatchGeneratorDriver,
+        > = FrameCompressor::with_source_size(level, 1_000_000);
+        let overrides = crate::encoding::parameters::CompressionParameterOverrides {
+            window_log: Some(18),
+            hash_log: Some(14),
+            strategy: Some(2),
+            ..Default::default()
+        };
+        let base = *overridden.parameters();
+        overridden.set_compression_parameter_overrides(&overrides);
+        let expected = base.with_overrides(&overrides, Some(1_000_000));
+        assert_eq!(overridden.parameters(), &expected);
+        assert_ne!(overridden.parameters(), &base);
+        assert_eq!(
+            1usize << expected.window_log,
+            overridden.state.matcher.window_size() as usize
+        );
+
+        // set_target_c_block_size writes the field, including zero.
+        let mut target: FrameCompressor<
+            &'static [u8],
+            Vec<u8>,
+            crate::encoding::match_generator::MatchGeneratorDriver,
+        > = FrameCompressor::new(level);
+        assert_eq!(0, target.state.target_c_block_size);
+        target.set_target_c_block_size(16_384);
+        assert_eq!(16_384, target.state.target_c_block_size);
+        target.set_target_c_block_size(0);
+        assert_eq!(0, target.state.target_c_block_size);
+
+        // set_ldm_parameters stores all four values even before --long turns LDM on.
+        let mut ldm: FrameCompressor<
+            &'static [u8],
+            Vec<u8>,
+            crate::encoding::match_generator::MatchGeneratorDriver,
+        > = FrameCompressor::new(level);
+        ldm.set_ldm_parameters(21, 34, 6, 8);
+        assert_eq!(21, ldm.state.ldm_hash_log);
+        assert_eq!(34, ldm.state.ldm_min_match);
+        assert_eq!(6, ldm.state.ldm_bucket_size_log);
+        assert_eq!(8, ldm.state.ldm_hash_rate_log);
+        assert_eq!(None, ldm.state.matcher.ldm_params());
+    }
+
+    #[test]
+    fn debt_set_matcher_window_uses_the_row_below_one_block_and_blocks_above() {
+        use crate::encoding::match_generator::SLICE_SIZE;
+        // Below one 128 KiB block the row's windowLog is authoritative (4096 => 12).
+        let p4096 = CompressionParameters::for_size(CompressionLevel::numeric(1), Some(4096));
+        let mut c: FrameCompressor<
+            &'static [u8],
+            Vec<u8>,
+            crate::encoding::match_generator::MatchGeneratorDriver,
+        > = FrameCompressor::new(CompressionLevel::numeric(1));
+        c.state.parameters = p4096;
+        super::FrameCompressor::<
+            &'static [u8],
+            Vec<u8>,
+            crate::encoding::match_generator::MatchGeneratorDriver,
+        >::set_matcher_window(&mut c.state.matcher, &p4096);
+        assert_eq!(4096, c.state.matcher.window_size() as usize);
+
+        // At and above one block the block count is authoritative.
+        let p_large =
+            CompressionParameters::for_size(CompressionLevel::numeric(1), Some(1_000_000));
+        let mut c2: FrameCompressor<
+            &'static [u8],
+            Vec<u8>,
+            crate::encoding::match_generator::MatchGeneratorDriver,
+        > = FrameCompressor::new(CompressionLevel::numeric(1));
+        super::FrameCompressor::<
+            &'static [u8],
+            Vec<u8>,
+            crate::encoding::match_generator::MatchGeneratorDriver,
+        >::set_matcher_window(&mut c2.state.matcher, &p_large);
+        let expected = p_large
+            .window_blocks
+            .max(1)
+            .saturating_mul(SLICE_SIZE)
+            .min(super::MAX_WINDOW_BLOCKS * SLICE_SIZE);
+        assert_eq!(expected, c2.state.matcher.window_size() as usize);
+        // window_blocks zero still allocates one block.
+        let mut zero_blocks = p_large;
+        zero_blocks.window_blocks = 0;
+        let mut c3: FrameCompressor<
+            &'static [u8],
+            Vec<u8>,
+            crate::encoding::match_generator::MatchGeneratorDriver,
+        > = FrameCompressor::new(CompressionLevel::numeric(1));
+        super::FrameCompressor::<
+            &'static [u8],
+            Vec<u8>,
+            crate::encoding::match_generator::MatchGeneratorDriver,
+        >::set_matcher_window(&mut c3.state.matcher, &zero_blocks);
+        assert_eq!(SLICE_SIZE, c3.state.matcher.window_size() as usize);
+        // At exactly one block the row window equals one block, but the block count stays
+        // authoritative when it asks for more than one.
+        let mut at_block = p_large;
+        at_block.window_log = 17;
+        at_block.window_blocks = 2;
+        let mut c4: FrameCompressor<
+            &'static [u8],
+            Vec<u8>,
+            crate::encoding::match_generator::MatchGeneratorDriver,
+        > = FrameCompressor::new(CompressionLevel::numeric(1));
+        super::FrameCompressor::<
+            &'static [u8],
+            Vec<u8>,
+            crate::encoding::match_generator::MatchGeneratorDriver,
+        >::set_matcher_window(&mut c4.state.matcher, &at_block);
+        assert_eq!(2 * SLICE_SIZE, c4.state.matcher.window_size() as usize);
+    }
+
+    #[test]
+    fn debt_recompute_parameters_for_dictionary_covers_every_attach_strategy_and_cutoff() {
+        let cases: &[(i32, u64, usize, u64)] = &[
+            // (level, source, dict, attach cutoff)
+            (1, 8192, 4096, 8 * 1024),
+            (1, 8193, 4096, 8 * 1024),
+            (3, 16_384, 4096, 16 * 1024),
+            (3, 16_385, 4096, 16 * 1024),
+            (19, 8192, 4096, 8 * 1024),
+            (19, 8193, 4096, 8 * 1024),
+        ];
+        for &(level, src_size, dict_size, cutoff) in cases {
+            let comp_level = CompressionLevel::numeric(level);
+            let mut compressor: FrameCompressor<
+                &'static [u8],
+                Vec<u8>,
+                crate::encoding::match_generator::MatchGeneratorDriver,
+            > = FrameCompressor::with_source_size(comp_level, src_size);
+            compressor.recompute_parameters_for_dictionary(dict_size);
+            let total = src_size + dict_size as u64;
+            let outer = CompressionParameters::for_size(comp_level, Some(total));
+            let dict_row =
+                CompressionParameters::for_size(comp_level, Some(dict_size as u64 + 500));
+            let attach = src_size <= cutoff
+                && matches!(
+                    outer.strategy,
+                    Strategy::Fast | Strategy::DFast | Strategy::BtUltra2
+                );
+            let expected = if attach {
+                let mut row =
+                    CompressionParameters::for_size_attached_dictionary(comp_level, src_size);
+                if outer.strategy.uses_bt_tree() {
+                    row.search_log = dict_row.search_log;
+                    row.min_match = dict_row.min_match;
+                    row.target_length = dict_row.target_length;
+                } else {
+                    row.min_match = dict_row.min_match;
+                }
+                row
+            } else {
+                let mut row = dict_row;
+                row.window_log = outer.window_log;
+                row.window_blocks = outer.window_blocks;
+                row
+            };
+            assert_eq!(
+                expected,
+                *compressor.parameters(),
+                "level {level} src {src_size} dict {dict_size} attach={attach}"
+            );
+            assert_eq!(
+                attach.then_some(dict_row.hash_log.unwrap_or(0)),
+                compressor.state.dictionary_table_hash_log,
+                "hash log for level {level} src {src_size}"
+            );
+            assert_eq!(
+                attach.then_some(dict_row.chain_log.unwrap_or(0)),
+                compressor.state.dictionary_table_chain_log
+            );
+            assert_eq!(
+                attach.then_some(dict_row),
+                compressor.state.dictionary_parameters
+            );
+        }
+
+        // dict_size + 500, not - 500 or * 500: pick a size whose two rows straddle a band edge.
+        let comp_level = CompressionLevel::numeric(3);
+        for dict_size in [16_384usize, 130_000, 300_000] {
+            let mut compressor: FrameCompressor<
+                &'static [u8],
+                Vec<u8>,
+                crate::encoding::match_generator::MatchGeneratorDriver,
+            > = FrameCompressor::with_source_size(comp_level, 100_000);
+            compressor.recompute_parameters_for_dictionary(dict_size);
+            let dict_row =
+                CompressionParameters::for_size(comp_level, Some(dict_size as u64 + 500));
+            let outer =
+                CompressionParameters::for_size(comp_level, Some(100_000 + dict_size as u64));
+            let mut expected = dict_row;
+            expected.window_log = outer.window_log;
+            expected.window_blocks = outer.window_blocks;
+            assert_eq!(
+                &expected,
+                compressor.parameters(),
+                "dict row for dict_size {dict_size}"
+            );
+        }
+
+        // No pledge: recompute is a no-op.
+        let mut unpledged: FrameCompressor<
+            &'static [u8],
+            Vec<u8>,
+            crate::encoding::match_generator::MatchGeneratorDriver,
+        > = FrameCompressor::new(CompressionLevel::numeric(1));
+        let before = *unpledged.parameters();
+        unpledged.recompute_parameters_for_dictionary(10_000);
+        assert_eq!(&before, unpledged.parameters());
+    }
+
+    #[test]
+    fn debt_mt_plan_matches_the_reference_formula_across_strategies_and_ldm() {
+        use crate::encoding::parameters::CompressionParameters;
+        struct Case {
+            strategy: Strategy,
+            window_log: u32,
+            chain_log: Option<u32>,
+            ldm: bool,
+            job_size: Option<u64>,
+            expected: (usize, usize),
+        }
+        let cases = [
+            Case {
+                strategy: Strategy::BtUltra2,
+                window_log: 22,
+                chain_log: Some(22),
+                ldm: false,
+                job_size: None,
+                expected: (16 << 20, 4 << 20),
+            },
+            Case {
+                strategy: Strategy::BtOpt,
+                window_log: 18,
+                chain_log: Some(18),
+                ldm: false,
+                job_size: None,
+                expected: (1 << 20, 128 << 10),
+            },
+            Case {
+                strategy: Strategy::BtUltra,
+                window_log: 18,
+                chain_log: Some(18),
+                ldm: false,
+                job_size: None,
+                expected: (1 << 20, 128 << 10),
+            },
+            Case {
+                strategy: Strategy::BtLazy2,
+                window_log: 21,
+                chain_log: Some(21),
+                ldm: false,
+                job_size: None,
+                expected: (8 << 20, 512 << 10),
+            },
+            Case {
+                strategy: Strategy::Lazy { depth: 2 },
+                window_log: 20,
+                chain_log: Some(20),
+                ldm: false,
+                job_size: None,
+                expected: (4 << 20, 256 << 10),
+            },
+            Case {
+                strategy: Strategy::Fast,
+                window_log: 15,
+                chain_log: Some(15),
+                ldm: false,
+                job_size: None,
+                expected: (1 << 20, 4 << 10),
+            },
+            Case {
+                strategy: Strategy::Fast,
+                window_log: 3,
+                chain_log: None,
+                ldm: false,
+                job_size: None,
+                expected: (1 << 20, 0),
+            },
+            // LDM: tree strategies reduce cycle_log by one; lazy leaves chain_log alone.
+            Case {
+                strategy: Strategy::BtLazy2,
+                window_log: 24,
+                chain_log: Some(21),
+                ldm: true,
+                job_size: None,
+                expected: (8 << 20, 512 << 10),
+            },
+            Case {
+                strategy: Strategy::BtUltra2,
+                window_log: 24,
+                chain_log: Some(19),
+                ldm: true,
+                job_size: None,
+                expected: (2 << 20, 512 << 10),
+            },
+            Case {
+                strategy: Strategy::Lazy { depth: 2 },
+                window_log: 26,
+                chain_log: Some(25),
+                ldm: true,
+                job_size: None,
+                expected: (256 << 20, 16 << 20),
+            },
+            Case {
+                strategy: Strategy::Fast,
+                window_log: 25,
+                chain_log: None,
+                ldm: true,
+                job_size: None,
+                expected: (2 << 20, 64 << 10),
+            },
+            // Explicit job size clamps to [512 KiB, 1 GiB].
+            Case {
+                strategy: Strategy::Fast,
+                window_log: 15,
+                chain_log: None,
+                ldm: false,
+                job_size: Some(1000),
+                expected: (512 << 10, 4 << 10),
+            },
+            Case {
+                strategy: Strategy::Fast,
+                window_log: 15,
+                chain_log: None,
+                ldm: false,
+                job_size: Some(512 << 10),
+                expected: (512 << 10, 4 << 10),
+            },
+            Case {
+                strategy: Strategy::Fast,
+                window_log: 15,
+                chain_log: None,
+                ldm: false,
+                job_size: Some(2 << 20),
+                expected: (2 << 20, 4 << 10),
+            },
+            Case {
+                strategy: Strategy::Fast,
+                window_log: 15,
+                chain_log: None,
+                ldm: false,
+                job_size: Some(3 << 29),
+                expected: (1 << 30, 4 << 10),
+            },
+            // job_size below overlap is raised to overlap.
+            Case {
+                strategy: Strategy::Fast,
+                window_log: 23,
+                chain_log: None,
+                ldm: false,
+                job_size: Some(512 << 10),
+                expected: (1 << 20, 1 << 20),
+            },
+        ];
+        for (index, case) in cases.iter().enumerate() {
+            let mut parameters = CompressionParameters::from_level(CompressionLevel::Fastest);
+            parameters.strategy = case.strategy;
+            parameters.window_log = case.window_log;
+            parameters.chain_log = case.chain_log;
+            let mut compressor: FrameCompressor<
+                &'static [u8],
+                Vec<u8>,
+                crate::encoding::match_generator::MatchGeneratorDriver,
+            > = FrameCompressor::with_parameters(parameters, None);
+            compressor.ldm_enabled = case.ldm;
+            compressor.mt_job_size = case.job_size.map(|size| size as usize as u64);
+            assert_eq!(
+                case.expected,
+                compressor.mt_job_plan(),
+                "case {index}: strategy {:?}, window {}, ldm {}, job {:?}",
+                case.strategy,
+                case.window_log,
+                case.ldm,
+                case.job_size
+            );
+        }
+    }
+
+    fn fnv1a64(bytes: &[u8]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+
+    fn mt_input(size: usize) -> Vec<u8> {
+        (0..size).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn debt_mt_layout_frame_matches_the_reference_golden_and_assembles_from_jobs() {
+        // Golden from zstd 1.6.0 MT build: `-1 --jobsize=512K -T4 -c` on (i % 251).
+        let cases: &[(usize, usize, u64)] = &[
+            (525_312, 325, 0x10c3_d75f_9774_8ca8),
+            (600_000, 326, 0x7f69_4f9c_1f8a_3ac6),
+            (0, 13, 0x804a_2363_e726_723c),
+        ];
+        for &(size, expected_len, expected_hash) in cases {
+            let data = mt_input(size);
+            let level = CompressionLevel::numeric(1);
+
+            // The sequential MT path (`try_compress_mt`).
+            let mut mt: FrameCompressor<
+                &[u8],
+                Vec<u8>,
+                crate::encoding::match_generator::MatchGeneratorDriver,
+            > = FrameCompressor::with_source_size(level, size as u64);
+            mt.set_mt_layout(true);
+            mt.set_job_size(512 * 1024);
+            mt.set_source(data.as_slice());
+            mt.set_drain(Vec::new());
+            mt.try_compress().expect("mt frame");
+            let mt_out = mt.take_drain().expect("mt drain");
+            assert_eq!(expected_len, mt_out.len(), "size {size}: MT frame length");
+            assert_eq!(
+                expected_hash,
+                fnv1a64(&mt_out),
+                "size {size}: MT frame bytes differ from the reference"
+            );
+
+            // The job API, assembled in job order, must be the same frame.
+            let mut configured: FrameCompressor<
+                &'static [u8],
+                Vec<u8>,
+                crate::encoding::match_generator::MatchGeneratorDriver,
+            > = FrameCompressor::with_source_size(level, size as u64);
+            configured.set_mt_layout(true);
+            configured.set_job_size(512 * 1024);
+            let (job_size, overlap) = configured.mt_job_plan();
+            let mut assembled = Vec::new();
+            let mut offset = 0usize;
+            let mut first = true;
+            let mut frame_hasher = crate::xxhash64::XxHash64::with_seed(0);
+            frame_hasher.write(&data);
+            let checksum = frame_hasher.finish() as u32;
+            loop {
+                let len = (size - offset).min(job_size);
+                let last = offset + len == size;
+                let prefix = if first || overlap == 0 {
+                    None
+                } else {
+                    Some(&data[offset - overlap..offset])
+                };
+                let mut job = configured.mt_job_encoder(first);
+                job.try_compress_mt_job(
+                    &data[offset..offset + len],
+                    prefix,
+                    first,
+                    last,
+                    Some(checksum),
+                )
+                .expect("job");
+                assembled.extend_from_slice(job.drain().expect("job drain"));
+                if last {
+                    break;
+                }
+                offset += len;
+                first = false;
+            }
+            assert_eq!(
+                mt_out, assembled,
+                "size {size}: jobs assembled out of order or with wrong prefix/checksum"
+            );
+        }
+    }
+
+    #[test]
+    fn debt_mt_job_ldm_precomputation_honours_first_and_the_512k_boundary() {
+        // Unit-scope recording matcher: observe exactly when precompute_job_ldm is called.
+        let boundary = 512 * 1024;
+        for (first, input_len, job_ldm, expected_calls) in [
+            (true, boundary, true, 0usize),
+            (true, boundary + 1, true, 1),
+            (false, boundary + 1, true, 0),
+            (true, boundary + 1, false, 0),
+        ] {
+            let mut matcher = recording(1 << 18, 1024);
+            matcher.job_ldm = job_ldm;
+            let mut compressor: FrameCompressor<&'static [u8], Vec<u8>, RecordingMatcher> =
+                FrameCompressor::new_with_matcher(matcher, CompressionLevel::Uncompressed);
+            compressor.set_drain(Vec::new());
+            let input = vec![0u8; input_len];
+            compressor
+                .try_compress_mt_job(&input, None, first, true, Some(0))
+                .expect("job");
+            assert_eq!(
+                expected_calls,
+                compressor.state.matcher.precomputed.len(),
+                "first={first}, len={input_len}, job_ldm={job_ldm}"
+            );
+        }
+    }
+
+    #[test]
+    fn debt_mt_job_checksum_and_hasher_skip_follow_the_caller_contract() {
+        let fresh = crate::xxhash64::XxHash64::with_seed(0).finish();
+        let input = b"the job payload that must be hashed or skipped";
+
+        // frame_checksum Some => the caller supplied the whole-frame checksum; skip hashing.
+        let mut with_checksum: FrameCompressor<&'static [u8], Vec<u8>, RecordingMatcher> =
+            FrameCompressor::new_with_matcher(
+                recording(1 << 18, 1024),
+                CompressionLevel::Uncompressed,
+            );
+        with_checksum.set_drain(Vec::new());
+        with_checksum
+            .try_compress_mt_job(input, None, true, true, Some(0xdead_beef))
+            .unwrap();
+        assert_eq!(
+            fresh,
+            with_checksum.hasher.finish(),
+            "frame_checksum Some must skip the hasher"
+        );
+        let out = with_checksum.take_drain().unwrap();
+        assert!(
+            out.windows(4).any(|w| w == 0xdead_beefu32.to_le_bytes()),
+            "supplied checksum must close the frame"
+        );
+        assert!(out.windows(input.len()).any(|w| w == input));
+
+        // content_checksum false => no checksum is written and hashing is skipped.
+        let mut no_checksum: FrameCompressor<&'static [u8], Vec<u8>, RecordingMatcher> =
+            FrameCompressor::new_with_matcher(
+                recording(1 << 18, 1024),
+                CompressionLevel::Uncompressed,
+            );
+        no_checksum.content_checksum = false;
+        no_checksum.set_drain(Vec::new());
+        no_checksum
+            .try_compress_mt_job(input, None, true, true, None)
+            .unwrap();
+        assert_eq!(
+            fresh,
+            no_checksum.hasher.finish(),
+            "no checksum means no hashing"
+        );
+
+        // Checked frame with no caller checksum => the job hashes its input and writes it.
+        let mut self_hashed: FrameCompressor<&'static [u8], Vec<u8>, RecordingMatcher> =
+            FrameCompressor::new_with_matcher(
+                recording(1 << 18, 1024),
+                CompressionLevel::Uncompressed,
+            );
+        self_hashed.set_drain(Vec::new());
+        self_hashed
+            .try_compress_mt_job(input, None, true, true, None)
+            .unwrap();
+        let mut expected_hasher = crate::xxhash64::XxHash64::with_seed(0);
+        expected_hasher.write(input);
+        assert_eq!(expected_hasher.finish(), self_hashed.hasher.finish());
+        let out = self_hashed.take_drain().unwrap();
+        assert!(out
+            .windows(4)
+            .any(|w| w == (expected_hasher.finish() as u32).to_le_bytes()));
+    }
+
+    #[test]
+    fn debt_begin_job_seeds_trimmed_dictionaries_prefixes_and_entropy_tables() {
+        use super::History;
+        let dictionary: Vec<u8> = (1u8..=10).collect();
+        let window = 4u64;
+
+        // Plain dictionary longer than the window: only the tail is seeded.
+        let mut c = recording_compressor(CompressionLevel::numeric(1), window, 16);
+        c.state.history = Some(History::Dictionary(dictionary.clone()));
+        c.begin_job(true, None, true).unwrap();
+        assert_eq!(
+            vec![dictionary[6..].to_vec()],
+            c.state.matcher.seeded_dictionary
+        );
+        assert!(c.state.matcher.seeded_prefix.is_empty());
+        assert_eq!(Some(&true), c.state.matcher.streaming_slides.first());
+        assert_eq!(Some(&false), c.state.matcher.keep_flat.first());
+        assert_eq!(1, c.state.matcher.reset_stream_segments);
+        assert_eq!(FramePhase::Block, c.frame.phase);
+        assert!(c.frame.output.len() >= 4);
+
+        // A prefix is not cut to the window and uses seed_prefix.
+        let mut c = recording_compressor(CompressionLevel::numeric(1), window, 16);
+        c.state.history = Some(History::Prefix(dictionary.clone()));
+        c.begin_job(true, None, true).unwrap();
+        assert_eq!(vec![dictionary.clone()], c.state.matcher.seeded_prefix);
+        assert!(c.state.matcher.seeded_dictionary.is_empty());
+        assert_eq!(Some(&false), c.state.matcher.keep_flat.first());
+
+        // An attached dictionary is not cut to the window either.
+        let mut c = recording_compressor(CompressionLevel::numeric(1), window, 16);
+        c.state.history = Some(History::Dictionary(dictionary.clone()));
+        c.state.dictionary_table_hash_log = Some(15);
+        c.state.dictionary_table_chain_log = Some(14);
+        c.state.dictionary_parameters = Some(c.state.parameters);
+        c.begin_job(true, None, true).unwrap();
+        assert_eq!(vec![dictionary.clone()], c.state.matcher.seeded_dictionary);
+        assert_eq!(vec![15], c.state.matcher.dict_hash_logs);
+        assert_eq!(vec![14], c.state.matcher.dict_chain_logs);
+        assert_eq!(1, c.state.matcher.dict_params.len());
+
+        // A prefix longer than the window is trimmed to its tail.
+        let mut c = recording_compressor(CompressionLevel::numeric(1), window, 16);
+        c.begin_job(true, Some(&dictionary), true).unwrap();
+        assert_eq!(
+            vec![dictionary[6..].to_vec()],
+            c.state.matcher.seeded_history
+        );
+
+        // MT layout tells the matcher not to slide the stream window.
+        let mut c = recording_compressor(CompressionLevel::numeric(1), window, 16);
+        c.mt_layout = true;
+        c.begin_job(false, None, true).unwrap();
+        assert_eq!(Some(&false), c.state.matcher.streaming_slides.first());
+        assert!(
+            c.frame.output.is_empty(),
+            "write_header=false writes no header"
+        );
+
+        // A formatted dictionary with HufRepeat::Valid seeds the entropy tables; Check does not.
+        let valid_bytes = formatted_dictionary_with_offsets(
+            &[b'x'; 8],
+            &offsets_probs_zero_at_18(),
+            &huf_samples_over(256),
+        );
+        let parsed = FormattedDictionary::parse(&valid_bytes).expect("valid dictionary");
+        assert_eq!(HufRepeat::Valid, parsed.huf_repeat);
+        let mut c = recording_compressor(CompressionLevel::numeric(1), window, 16);
+        c.state.history = Some(History::FormattedDictionary(parsed.clone()));
+        c.begin_job(true, None, true).unwrap();
+        assert_eq!(vec![true], c.state.matcher.entropy_all_some);
+        assert_eq!(Some(HufRepeat::Valid), Some(c.state.huf_repeat));
+
+        let mut check_dict = parsed;
+        check_dict.huf_repeat = HufRepeat::Check;
+        let mut c = recording_compressor(CompressionLevel::numeric(1), window, 16);
+        c.state.history = Some(History::FormattedDictionary(check_dict));
+        c.begin_job(true, None, true).unwrap();
+        assert!(
+            c.state.matcher.entropy_all_some.is_empty(),
+            "Check does not seed"
+        );
+        assert_eq!(Some(HufRepeat::Check), Some(c.state.huf_repeat));
+
+        // Header state: singleSegment follows content_size && src <= window.
+        for (content_size, src_size, single) in [
+            (true, Some(4u64), true),
+            (true, Some(5), false),
+            (false, Some(4), false),
+        ] {
+            let mut c = recording_compressor(CompressionLevel::numeric(1), window, 16);
+            c.content_size = content_size;
+            c.state.src_size = src_size;
+            c.frame.defer_header = true;
+            c.begin_job(true, None, true).unwrap();
+            let header = c.frame.pending_header.as_ref().expect("deferred header");
+            assert_eq!(single, header.single_segment, "{content_size} {src_size:?}");
+            assert_eq!(if single { None } else { Some(window) }, header.window_size);
+        }
+
+        // Output buffer reuse: capacity 0 allocates the 130 KiB scratch, nonzero is cleared in place.
+        let mut fresh_output = recording_compressor(CompressionLevel::numeric(1), window, 16);
+        fresh_output.begin_job(false, None, true).unwrap();
+        assert!(
+            fresh_output.frame.output.capacity() >= 130 * 1024,
+            "the frame output must be preallocated for a full block"
+        );
+        let mut reused = recording_compressor(CompressionLevel::numeric(1), window, 16);
+        reused.frame.output = Vec::with_capacity(77);
+        reused.begin_job(false, None, true).unwrap();
+        assert_eq!(77, reused.frame.output.capacity(), "clear keeps capacity");
+    }
+
+    #[test]
+    fn debt_read_block_from_splits_borrowed_and_streamed_input_at_exact_boundaries() {
+        // Helper constructs a compressor in stream mode over a recording matcher.
+        let stream = |block_size: usize, stream_in: Vec<u8>, stream_pos: usize| {
+            let mut c = recording_compressor(CompressionLevel::Uncompressed, 1 << 18, block_size);
+            c.frame.stream_mode = true;
+            c.frame.stream_in = stream_in;
+            c.frame.stream_pos = stream_pos;
+            c
+        };
+
+        // Exact exhaustion of a job returns None.
+        let mut c = stream(8, Vec::new(), 0);
+        c.frame.remaining = Some(0);
+        let mut position = 0usize;
+        assert!(c
+            .read_block_from(true, true, None, &mut position)
+            .unwrap()
+            .is_none());
+        // remaining != Some(0) with an empty stream is not the exact-exhaustion early return.
+        let mut c = stream(8, Vec::new(), 0);
+        c.frame.remaining = Some(5);
+        let (empty, last) = c
+            .read_block_from(true, true, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert!(empty.is_empty());
+        assert!(last);
+        assert_eq!(Some(5), c.frame.remaining);
+
+        // carried remainder is returned first, with its inherited last flag.
+        let mut c = stream(8, vec![9; 3], 0);
+        c.frame.carried = vec![1, 2, 3];
+        c.frame.carried_last = true;
+        let (block, last) = c
+            .read_block_from(false, false, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert_eq!((vec![1, 2, 3], true), (block, last));
+        assert!(c.frame.carried.is_empty());
+
+        // A short stream without end_input waits for more input; with end_input it emits.
+        let mut c = stream(8, vec![1, 2, 3], 0);
+        assert!(
+            c.read_block_from(false, false, None, &mut position)
+                .unwrap()
+                .is_none(),
+            "Continue with a partial block emits nothing"
+        );
+        let (block, last) = c
+            .read_block_from(true, false, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert_eq!(vec![1, 2, 3], block);
+        assert!(!last, "Flush does not mark the block last");
+
+        // stream_left == block_size is enough for a block even without end_input.
+        let mut c = stream(8, vec![1; 8], 0);
+        let (block, last) = c
+            .read_block_from(false, true, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert_eq!(8, block.len());
+        assert!(
+            !last,
+            "a full block is not marked last just because the buffer ends"
+        );
+
+        // stream_in.len() - stream_pos, including a partially consumed buffer.
+        let mut c = stream(8, vec![0; 10], 4);
+        assert!(
+            c.read_block_from(false, false, None, &mut position)
+                .unwrap()
+                .is_none(),
+            "6 bytes left is below the 8-byte block"
+        );
+        let mut c = stream(8, vec![0; 20], 4);
+        let (block, _) = c
+            .read_block_from(false, false, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert_eq!(8, block.len());
+        assert_eq!(12, c.frame.stream_pos);
+        assert_eq!(20, c.frame.stream_in.len());
+
+        // A borrowed slice advances position; a full buffer advances and wraps exactly.
+        let input: Vec<u8> = (10u8..20).collect();
+        let mut c = stream(8, vec![0; 3], 0);
+        let mut position = 2usize;
+        let (block, last) = c
+            .read_block_from(true, true, Some(&input), &mut position)
+            .unwrap()
+            .unwrap();
+        assert_eq!((vec![12, 13, 14, 15, 16, 17, 18, 19], false), (block, last));
+        assert_eq!(10, position);
+
+        // Non-borrowed exact wrap clears the stream buffer at len == stream_pos.
+        let mut c = stream(8, vec![1, 2, 3, 4, 5, 6, 7, 8], 0);
+        let (block, _) = c
+            .read_block_from(true, true, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert_eq!(vec![1, 2, 3, 4, 5, 6, 7, 8], block);
+        assert!(c.frame.stream_in.is_empty());
+        assert_eq!(0, c.frame.stream_pos);
+    }
+
+    #[test]
+    fn debt_read_block_from_marks_last_only_for_last_jobs_and_pledges() {
+        // Helper constructs a compressor in stream mode over a recording matcher.
+        let stream = |block_size: usize, stream_in: Vec<u8>, stream_pos: usize| {
+            let mut c = recording_compressor(CompressionLevel::Uncompressed, 1 << 18, block_size);
+            c.frame.stream_mode = true;
+            c.frame.stream_in = stream_in;
+            c.frame.stream_pos = stream_pos;
+            c
+        };
+        let mut position = 0usize;
+
+        // last_block: full block is not last, short block at end is; Flush not last.
+        let mut c = stream(8, vec![1; 8], 0);
+        let (_, last) = c
+            .read_block_from(true, true, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert!(!last, "full block does not mark last");
+        let mut c = stream(8, vec![1; 3], 0);
+        let (_, last) = c
+            .read_block_from(true, true, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert!(last, "short End block is last");
+        let mut c = stream(8, vec![1; 3], 0);
+        let (_, last) = c
+            .read_block_from(true, false, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert!(!last, "mark_last=false leaves the block open");
+
+        // MT layout: only the last job may mark its final block last.
+        let mut c = stream(8, vec![1; 3], 0);
+        c.mt_layout = true;
+        c.frame.job_is_last = false;
+        let (_, last) = c
+            .read_block_from(true, true, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert!(!last);
+        let mut c = stream(8, vec![1; 3], 0);
+        c.mt_layout = true;
+        c.frame.job_is_last = true;
+        let (_, last) = c
+            .read_block_from(true, true, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert!(last);
+
+        // A pledge with bytes left does not close on a full block; exact zero closes on End.
+        let mut c = stream(8, vec![1; 8], 0);
+        c.frame.remaining = Some(16);
+        let (_, last) = c
+            .read_block_from(true, true, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert!(!last, "8 of 16 read");
+        assert_eq!(Some(8), c.frame.remaining);
+        let mut c = stream(8, vec![1; 8], 0);
+        c.frame.remaining = Some(8);
+        let (_, last) = c
+            .read_block_from(true, true, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert!(last, "the pledge is complete on End");
+        let mut c = stream(8, vec![1; 8], 0);
+        c.frame.remaining = Some(8);
+        let (_, last) = c
+            .read_block_from(true, false, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !last,
+            "a Flush that ends the pledge still leaves the frame open"
+        );
+    }
+
+    #[test]
+    fn debt_read_block_from_requests_the_capped_wanted_size() {
+        // Helper constructs a compressor in stream mode over a recording matcher.
+        let stream = |block_size: usize, stream_in: Vec<u8>, stream_pos: usize| {
+            let mut c = recording_compressor(CompressionLevel::Uncompressed, 1 << 18, block_size);
+            c.frame.stream_mode = true;
+            c.frame.stream_in = stream_in;
+            c.frame.stream_pos = stream_pos;
+            c
+        };
+        let mut position = 0usize;
+
+        // wanted = min(block_size, remaining): recorded directly on the matcher.
+        let mut c = stream(8, vec![1; 3], 0);
+        c.frame.remaining = Some(3);
+        let _ = c
+            .read_block_from(true, true, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert_eq!(vec![3], c.state.matcher.requested);
+        let mut c = stream(8, vec![1; 8], 0);
+        c.frame.remaining = Some(10);
+        let _ = c
+            .read_block_from(true, true, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert_eq!(vec![8], c.state.matcher.requested);
+    }
+
+    #[test]
+    fn debt_read_block_non_stream_reads_partial_sources_and_marks_eof_last() {
+        use std::io::Read;
+        struct ChunkReader<'a> {
+            data: &'a [u8],
+            at: usize,
+            chunk: usize,
+        }
+        impl Read for ChunkReader<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let take = self.chunk.min(out.len()).min(self.data.len() - self.at);
+                out[..take].copy_from_slice(&self.data[self.at..self.at + take]);
+                self.at += take;
+                Ok(take)
+            }
+        }
+        // A source delivered one byte at a time fills an 8-byte block and only the next read sees EOF.
+        let mut c: FrameCompressor<ChunkReader<'_>, Vec<u8>, RecordingMatcher> =
+            FrameCompressor::new_with_matcher(
+                recording(1 << 18, 8),
+                CompressionLevel::Uncompressed,
+            );
+        c.set_drain(Vec::new());
+        c.frame.stream_mode = false;
+        c.set_source(ChunkReader {
+            data: b"abcdefghijk",
+            at: 0,
+            chunk: 1,
+        });
+        let mut position = 0usize;
+        let (first, last) = c
+            .read_block_from(true, true, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert_eq!(b"abcdefgh".to_vec(), first);
+        assert!(!last, "full block before EOF is not last");
+        let (second, last) = c
+            .read_block_from(true, true, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert_eq!(b"ijk".to_vec(), second);
+        assert!(last, "short final read is last");
+    }
+
+    #[test]
+    fn debt_encode_block_tracks_returns_hasher_savings_and_block_count() {
+        let fresh = crate::xxhash64::XxHash64::with_seed(0).finish();
+
+        // last_block is returned unchanged, not forced to true/false.
+        let mut c = recording_compressor(CompressionLevel::Uncompressed, 1 << 18, 8);
+        assert!(!c.encode_block(b"abcd".to_vec(), false).unwrap());
+        assert_eq!(1, c.state.blocks_written);
+        assert!(c.encode_block(b"abcd".to_vec(), true).unwrap());
+        assert_eq!(2, c.state.blocks_written);
+
+        // The empty block writes its raw header and increments the block count.
+        let mut c = recording_compressor(CompressionLevel::Uncompressed, 1 << 18, 8);
+        let out = c.take_drain().unwrap();
+        assert!(out.is_empty());
+        c.set_drain(Vec::new());
+        assert!(c.encode_block(Vec::new(), false).unwrap());
+        assert_eq!(1, c.state.blocks_written);
+        let out = c.take_drain().unwrap();
+        assert_eq!(3, out.len(), "raw empty block header");
+
+        // skip_hasher true leaves the hasher untouched; false hashes the block.
+        let mut skipped = recording_compressor(CompressionLevel::Uncompressed, 1 << 18, 8);
+        skipped.frame.skip_hasher = true;
+        skipped.encode_block(b"payload".to_vec(), false).unwrap();
+        assert_eq!(fresh, skipped.hasher.finish());
+        let mut hashed = recording_compressor(CompressionLevel::Uncompressed, 1 << 18, 8);
+        hashed.encode_block(b"payload".to_vec(), false).unwrap();
+        let mut expected = crate::xxhash64::XxHash64::with_seed(0);
+        expected.write(b"payload");
+        assert_eq!(expected.finish(), hashed.hasher.finish());
+
+        // savings = block_len - compressed_len (header included), so a raw block is negative.
+        let mut c = recording_compressor(CompressionLevel::Uncompressed, 1 << 18, 8);
+        c.encode_block(b"0123456789".to_vec(), false).unwrap();
+        // 10 payload bytes + 3-byte raw block header = 13 bytes written.
+        assert_eq!(-3, c.frame.savings);
+    }
+
+    #[test]
+    fn debt_stream_pending_drain_and_buffered_accounting_match_the_held_bytes() {
+        let mut c = FrameCompressor::<
+            &'static [u8],
+            Vec<u8>,
+            crate::encoding::match_generator::MatchGeneratorDriver,
+        >::new(CompressionLevel::numeric(1));
+        c.stream_start();
+
+        // output pending = queued[queued_from..], header separate, stream_in minus stream_pos.
+        c.frame.output = vec![1, 2, 3, 4];
+        c.compressed_data = Some(vec![10, 20, 30, 40]);
+        c.frame.queued_from = 1;
+        c.frame.stream_in = vec![5, 6, 7, 8, 9, 10, 11];
+        c.frame.stream_pos = 2;
+        assert_eq!(3, c.stream_output_pending());
+        assert_eq!(3 + 4 + 5, c.stream_pending());
+        assert_eq!(5, c.frame.stream_in.len() - c.frame.stream_pos);
+        assert_eq!(5, c.stream_buffered());
+
+        // carried adds to buffered.
+        c.frame.carried = vec![0; 4];
+        assert_eq!(9, c.stream_buffered());
+        assert_eq!(
+            3 + 4 + 5,
+            c.stream_pending(),
+            "carried is not part of pending"
+        );
+
+        // drain_into copies the header before the queued blocks, and stops at the slice length.
+        let mut c = FrameCompressor::<
+            &'static [u8],
+            Vec<u8>,
+            crate::encoding::match_generator::MatchGeneratorDriver,
+        >::new(CompressionLevel::numeric(1));
+        c.stream_start();
+        c.frame.output = vec![1, 2, 3, 4];
+        c.compressed_data = Some(vec![5, 6, 7, 8, 9]);
+        c.frame.queued_from = 1;
+        let mut small = [0u8; 3];
+        assert_eq!(3, c.stream_drain_into(&mut small));
+        assert_eq!([1, 2, 3], small);
+        assert_eq!(vec![4], c.frame.output);
+        assert_eq!(1, c.frame.queued_from);
+        let mut rest = [0u8; 10];
+        assert_eq!(5, c.stream_drain_into(&mut rest));
+        assert_eq!(&[4, 6, 7, 8, 9], &rest[..5]);
+        assert!(c.frame.output.is_empty());
+        assert_eq!(0, c.frame.queued_from);
+        assert!(c.compressed_data.as_ref().unwrap().is_empty());
+
+        // queued-only drain keeps the offset until every byte has been handed over.
+        let mut c = FrameCompressor::<
+            &'static [u8],
+            Vec<u8>,
+            crate::encoding::match_generator::MatchGeneratorDriver,
+        >::new(CompressionLevel::numeric(1));
+        c.stream_start();
+        c.frame.output = vec![9, 9];
+        c.compressed_data = Some(vec![5, 6, 7, 8, 9]);
+        c.frame.queued_from = 1;
+        let mut first = [0u8; 2];
+        assert_eq!(2, c.stream_drain_queued_into(&mut first));
+        assert_eq!([6, 7], first);
+        assert_eq!(3, c.frame.queued_from);
+        assert_eq!(5, c.compressed_data.as_ref().unwrap().len());
+        let mut rest = [0u8; 8];
+        assert_eq!(2, c.stream_drain_queued_into(&mut rest));
+        assert_eq!(&[8, 9], &rest[..2]);
+        assert_eq!(0, c.frame.queued_from);
+        assert!(c.compressed_data.as_ref().unwrap().is_empty());
+        // The header is left alone by the queued-only drain.
+        assert_eq!(vec![9, 9], c.frame.output);
+        let mut all = [0u8; 10];
+        assert_eq!(0, c.stream_drain_queued_into(&mut all));
+    }
+
+    #[test]
+    fn debt_stream_restart_zero_pledge_keeps_the_empty_frame_open_until_end() {
+        let mut c = FrameCompressor::<
+            &'static [u8],
+            Vec<u8>,
+            crate::encoding::match_generator::MatchGeneratorDriver,
+        >::new(CompressionLevel::numeric(1));
+        c.stream_start();
+        c.stream_restart(Some(0)).unwrap();
+        assert_eq!(None, c.frame.remaining);
+        assert_eq!(FramePhase::Block, c.frame.phase);
+        let mut c2 = FrameCompressor::<
+            &'static [u8],
+            Vec<u8>,
+            crate::encoding::match_generator::MatchGeneratorDriver,
+        >::new(CompressionLevel::numeric(1));
+        c2.stream_start();
+        c2.stream_restart(Some(5)).unwrap();
+        assert_eq!(Some(5), c2.frame.remaining);
+        c2.stream_push(&[1, 2, 3]);
+        assert_eq!(3, c2.stream_buffered());
+        assert!(!c2.stream_not_started());
+        assert!(!c2.stream_finished());
+        assert!(c2.stream_mid_frame());
+
+        // Done is mid-frame only while bytes remain queued.
+        c2.frame.phase = FramePhase::Done;
+        c2.frame.output.clear();
+        c2.frame.stream_in.clear();
+        c2.frame.stream_pos = 0;
+        assert!(!c2.stream_mid_frame());
+        c2.frame.output = vec![1, 2];
+        assert!(c2.stream_mid_frame());
+        c2.frame.output.clear();
+        c2.compressed_data = Some(vec![1]);
+        c2.frame.queued_from = 0;
+        assert!(c2.stream_mid_frame());
+        c2.frame.queued_from = 1;
+        assert!(!c2.stream_mid_frame());
+    }
+
+    #[test]
+    fn debt_pre_split_creation_and_cut_conditions_are_observable() {
+        use super::super::match_generator::SLICE_SIZE as BLOCK;
+        use crate::encoding::match_generator::SLICE_SIZE;
+        use crate::encoding::presplit::PreSplitter;
+        // A block whose first half and second half differ enough to cut at 64 KiB.
+        let mut splitting = vec![0u8; BLOCK];
+        const FIRST: &[u8] = b"log line alpha";
+        const SECOND: &[u8] = b"COMPLETELY DIFFERENT";
+        for (index, byte) in splitting.iter_mut().enumerate() {
+            *byte = if index < BLOCK / 2 {
+                FIRST[index % FIRST.len()]
+            } else {
+                SECOND[index % SECOND.len()]
+            };
+        }
+        let make = |block_size: usize| {
+            let mut c = recording_compressor(CompressionLevel::numeric(1), 1 << 18, block_size);
+            c.frame.stream_mode = true;
+            c.frame.split_level = Some(0); // fromBorders
+            c.frame.savings = 3;
+            c
+        };
+        // Conditions all true: the splitter is built and the second block is carried.
+        let mut c = make(BLOCK);
+        c.frame.stream_in = splitting.clone();
+        let mut position = 0usize;
+        let (block, last) = c
+            .read_block_from(true, true, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert_eq!(BLOCK / 2, block.len());
+        assert_eq!(BLOCK / 2, c.frame.carried.len());
+        assert!(c.frame.splitter.is_some());
+        assert!(!last);
+
+        // A split level of None means no splitter even when every other condition holds.
+        let mut c = make(BLOCK);
+        c.frame.split_level = None;
+        c.frame.stream_in = splitting.clone();
+        let _ = c
+            .read_block_from(true, true, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert!(c.frame.splitter.is_none());
+        assert!(c.frame.carried.is_empty());
+
+        // savings < 3 does not build a splitter.
+        let mut c = make(BLOCK);
+        c.frame.savings = 2;
+        c.frame.stream_in = splitting.clone();
+        let _ = c
+            .read_block_from(true, true, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert!(c.frame.splitter.is_none());
+        assert!(c.frame.carried.is_empty());
+
+        // A block cap below SLICE_SIZE does not build or use a splitter.
+        let mut c = make(64);
+        c.frame.stream_in = vec![0u8; 64];
+        let _ = c
+            .read_block_from(true, true, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert!(c.frame.splitter.is_none());
+        assert!(c.frame.carried.is_empty());
+
+        // A short read (not a full block) does not build a splitter.
+        let mut c = make(BLOCK);
+        c.frame.stream_in = vec![0u8; 10];
+        let _ = c
+            .read_block_from(true, true, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert!(c.frame.splitter.is_none());
+        assert!(c.frame.carried.is_empty());
+
+        // With an existing splitter, savings < 3 must not call split_block.
+        let mut c = make(BLOCK);
+        c.frame.savings = 2;
+        c.frame.splitter = Some(PreSplitter::new());
+        c.frame.stream_in = splitting.clone();
+        let _ = c
+            .read_block_from(true, true, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert!(c.frame.carried.is_empty());
+
+        // Existing splitter but block cap != SLICE_SIZE must not split.
+        let mut c = make(64);
+        c.frame.splitter = Some(PreSplitter::new());
+        c.frame.stream_in = vec![0u8; 64];
+        let _ = c
+            .read_block_from(true, true, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert!(c.frame.carried.is_empty());
+
+        // Existing splitter and full block with savings >= 3 splits.
+        let mut c = make(BLOCK);
+        c.frame.splitter = Some(PreSplitter::new());
+        c.frame.stream_in = splitting;
+        let (block, _) = c
+            .read_block_from(true, true, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert_eq!(SLICE_SIZE / 2, block.len());
+        assert_eq!(SLICE_SIZE / 2, c.frame.carried.len());
+
+        // split_block returning exactly read_bytes is no split: a last block stays last.
+        let mut c = make(BLOCK);
+        c.frame.splitter = Some(PreSplitter::new());
+        c.frame.stream_in = vec![b'a'; BLOCK];
+        c.frame.remaining = Some(BLOCK as u64);
+        let (block, last) = c
+            .read_block_from(true, true, None, &mut position)
+            .unwrap()
+            .unwrap();
+        assert_eq!(BLOCK, block.len());
+        assert!(last, "no actual cut must leave the last flag set");
+        assert!(c.frame.carried.is_empty());
+    }
 }

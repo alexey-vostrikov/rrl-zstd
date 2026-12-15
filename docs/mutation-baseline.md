@@ -2640,3 +2640,21 @@ unit-тесты `--bin zstd`: 88 passed, 0 failed, 1 ignored; `cargo fmt --all -
 :118:29  < -> <=, < -> ==
 :141:47  > -> >=
 ```
+
+### Замер: `decoding/errors.rs` 0.913 (снимок `84695de`)
+
+52 сайта, 4 шарда, потолок 300 с:
+
+| caught | missed | timeout | unviable | score |
+|---:|---:|---:|---:|---:|
+| 42 | 4 | 0 | 6 | **0.913** |
+
+Выжившие (4):
+
+```
+:139:9   Display for FrameFormatError::fmt -> Ok(Default::default())
+:732:9   LegacyDecodeError::is_truncated -> false / true
+:798:13  delete match arm FrameDecoderError::LegacyDecodeError in StdError::source
+```
+
+`decoding/mod.rs` — SKIPPED-NO-SITES.

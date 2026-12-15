@@ -2540,3 +2540,29 @@ TIMEOUT :161:9  consume -> (), :161:28  += -> *=
 
 По арифметике вердиктов снимка это **47 caught / 3 missed (экв.) / 1 timeout / 2 unviable =
 0.922** (47/51); число не заявляется как измеренное до полного перезамера.
+
+### Замеры `cli/format.rs` 0.892 и `cli/list.rs` 0.542 (снимок `84695de`)
+
+Два следующих файла очереди (плюс `blocks/block.rs` — 1 сайт, 1.000; `blocks/mod.rs` и
+`bit_io/mod.rs` — SKIPPED-NO-SITES):
+
+| файл | caught | missed | timeout | unviable | score | sites |
+|---|---:|---:|---:|---:|---:|---:|
+| `cli/format.rs` | 58 | 7 | 0 | 1 | **0.892** | 66 |
+| `cli/list.rs` | 58 | 48 | 1 | 1 | **0.542** | 108 |
+
+`cli/format.rs` — все 7 выживших в двух функциях:
+
+```
+:33:36   / -> %, / -> *     human_size
+:33:44   << -> >>           human_size
+:123:38  - -> +             fmt_duration
+:134:16  > -> >=            fmt_duration
+:137:28  > -> >=            fmt_duration
+:140:28  > -> >=            fmt_duration
+```
+
+`cli/list.rs` — долг размазан по всему файлу: по логам (с дублями строк) `list_file` 16,
+`list_all` 15, `display` 12, `analyze` 7, `read_upto` 1; один таймаут — `analyze`
+`:161:26` `+ -> *`. Четвёртый худший результат после `cli/bench.rs` (0.353), `lzma` (0.421)
+и `dictionary/mod.rs` (0.375).

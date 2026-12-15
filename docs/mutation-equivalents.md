@@ -255,3 +255,18 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 | `decoding/frame_decoder.rs` | `decompress_chunk_inner` `:1040:86` | `>` -> `>=` в `can_collect() > 0` | при `can_collect() == 0` лишний `read` возвращает 0 байт и не меняет ни `written`, ни состояние; дальнейшие ветки те же |
 | `decoding/frame_decoder.rs` | `decode_all` `:1180:86` | `*` -> `+` в `UptoBytes(1024 * 1024)` (порог 2048) | `decode_all` повторяет `decode_blocks` + `read` до `is_finished` или `TargetTooSmall`; меньший порог меняет только число итераций внутреннего цикла, а не итог и не порядок ошибок |
 | `decoding/frame_decoder.rs` | `decode_all` `:1180:86` | `*` -> `/` в `UptoBytes(1024 * 1024)` (порог 1) | то же: порог 1 байт меняет только дробление работы между итерациями; вывод, счётчики и `TargetTooSmall` те же |
+
+## `decoding/inflate/mod.rs` (`cargo-mutants`, снимок `84695de`)
+
+После тестов `starts_with_frame` в `ruzstd/tests/gzip_decoder.rs` остаются 6 `MISS`, которые не
+различают входы. Строки — из снимка `84695de`. Три из них сводка замера назвала «константы
+(строка вне функции)»; это арифметика `Bits::stream_pos` (`:519`), а не константы.
+
+| файл | место | мутация | почему эквивалентна |
+|---|---|---|---|
+| `decoding/inflate/mod.rs` | `dynamic_tables` `:329:31` | `+` -> `*` в `[0u16; 286 + 30]` | длина массива 8580 вместо 316, но индексы не выходят за `total = nlen + ndist <= 316`: `lens[256]`, `lens[..19]`, `lens[..nlen]` и `lens[nlen..total]` читают те же нули/длины. Меняется только размер массива (`+ -> -` даёт 256 и отсеивается компилятором как выход за границы `lens[256]`) |
+| `decoding/inflate/mod.rs` | `inflate_codes` `:398:18` | `>` -> `>=` в `if extra > 0` (длина) | `extra = u32::from(entry.op & 15)` всегда `>= 0`; при `extra == 0` мутант вызывает `bits.take(0)`, который сразу возвращает `Ok(0)` до `need`, и прибавляет 0. Выход и позиция битов те же |
+| `decoding/inflate/mod.rs` | `inflate_codes` `:408:18` | `>` -> `>=` в `if extra > 0` (расстояние) | то же для расстояния: `take(0)` ничего не читает, `distance += 0` |
+| `decoding/inflate/mod.rs` | `Bits::stream_pos` `:519:18` | `-` -> `+` в `self.pos - (self.count / 8) as usize` | в каждом из трёх вызовов `stream_pos` значение `count` равно нулю. В `read_header` `start` берётся у нового читателя (`count = 0`), а `crc_position` — после полей, кратных 8 битам, которые при `count = 0` загружают ровно столько байт, сколько читают, и возвращают `count` к 0. В `decompress_member` вызов стоит после `take(32)` и `take(32)`: `align` оставляет `count` кратным 8 и не больше 16, а `need(32)` добирает ровно до 32, после `drop(32)` снова 0. Поэтому `pos - 0 == pos + 0` |
+| `decoding/inflate/mod.rs` | `Bits::stream_pos` `:519:32` | `/` -> `%` в `(self.count / 8)` | тот же инвариант `count == 0`: `0 / 8 == 0 % 8 == 0`, результат `pos` |
+| `decoding/inflate/mod.rs` | `Bits::stream_pos` `:519:32` | `/` -> `*` в `(self.count / 8)` | `0 / 8 == 0 * 8 == 0`, результат `pos` |

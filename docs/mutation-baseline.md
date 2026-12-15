@@ -1804,3 +1804,35 @@ XXH64 кадров сняты с `zstd 1.6.0` (`build-bullseye`), совпаде
 Ожидаемый итог после закрытия перечисленных мест: из 135 missed не-эквивалентными остаются
 единицы, а полный перезамер должен быть заметно выше 0.481; точное число не заявляется без
 перезапуска `cargo-mutants` на новом снимке.
+
+### Долг `encoding/lz4/mod.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 284 сайта, 209 caught / 61 missed / 2 timeout / 12 unviable, score 0.768.
+Полный `cargo-mutants` после правок не перезапускался (в это время шла очередь `ZSTD-2.2` по
+снимку `84695de`). Локальный replay 57 выживших токен-мутантов, которые остались в текущем
+дереве, даёт 29 caught / 28 эквивалентных; ещё 3 fn-level мутации `clamp_level` убиты новым
+тестом. Переход на `wrapping_sub` для `ds > start` в debug заменил три вычитания
+(`:134`, `:146` в `low_limit` и `wrap :372`), убрав 7 ранее пойманных и 1 выживший сайт; новая
+строка `current_offset += len` добавила 2 пойманных сайта. Записанная оценка остаётся 0.768 до
+полного перезамера; по арифметике вердиктов снимка это около 236 caught / 28 missed / 2 timeout
+= 0.887, но число не заявляется как измеренное.
+
+Новые golden-фикстуры и тесты в `ruzstd/tests/lz4_upstream.rs`:
+
+- `dictionary_prefix_and_budget_blocks_match_the_reference_bytes` читает
+  `tests/fixtures/lz4/dict_blocks.bin` — 111 записей от liblz4 1.10.0 (библиотека, которую
+  линкует zstd 1.6.0) через `LZ4_compress_fast_continue`: external-dictionary и prefix
+  последовательности, `ds < BLOCK_SIZE`, `ds == BLOCK_SIZE` (65536), `ds > start`, граница
+  `DISTANCE_MAX = 65535`, совпадения с кандидатом из словаря на `prefix_idx_limit`, устаревшие
+  записи ниже него (main loop и `next_match`), короткие/длинные входы, плюс sweep-записи по
+  всем cap от 0 до `len + 80` (точное равенство бюджета литералов, `lit/255` против `%`,
+  длинный матч, `last_literals`). Сверяются байты и `None`/`Some`, не длина.
+- `a_negative_level_matches_the_reference_frame` сверяет кадр `wrap(-5)` с кадром эталона
+  `--fast=5` (`b4k-p50-fast5-check.lz4`); `--fast=5` — это acceleration 6, и мутация
+  `1 - level` -> `1 + level` теперь роняет тест.
+- `clamp_level_matches_the_reference_range` убивает три fn-level замены `clamp_level`.
+- `Fast::compress` теперь сам двигает `current_offset` (как эталон до ранних выходов), а
+  словарные индексы считаются через `wrapping_sub`, чтобы `ds > start` совпадал с `U32`-арифметикой
+  эталона в debug-сборке.
+
+Остальные 28 выживших разобраны в `docs/mutation-equivalents.md`.

@@ -2566,3 +2566,30 @@ TIMEOUT :161:9  consume -> (), :161:28  += -> *=
 `list_all` 15, `display` 12, `analyze` 7, `read_upto` 1; один таймаут — `analyze`
 `:161:26` `+ -> *`. Четвёртый худший результат после `cli/bench.rs` (0.353), `lzma` (0.421)
 и `dictionary/mod.rs` (0.375).
+
+### Замер: `cli/mt_pool.rs` 0.691 (снимок `84695de`)
+
+73 сайта, 4 шарда, потолок 300 с:
+
+| caught | missed | timeout | unviable | score |
+|---:|---:|---:|---:|---:|
+| 47 | 14 | 7 | 5 | **0.691** |
+
+Выжившие (14): `read_into` 4, `read_next_job` 3, `compress_mt` 3, `encode_job` 2,
+`compress_inline` 2. Таймауты (7): `StopOnDrop::drop -> ()`, `compress_mt` `+= -> *=`
+(`:263`) и `< -> <=` (`:282`), `accept -> Ok(())` и `+= -> *=`, `read_into`
+`error.kind() == Interrupted` (guard и `== !=`). `cli/mt_pool/tests.rs` — без сайтов.
+
+### Долг `bit_io/bit_writer.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 124 сайта, 110 caught / 9 missed / 0 timeout / 5 unviable, score 0.924.
+Добавлены 7 unit-тестов в `ruzstd/src/bit_io/bit_writer.rs` (коммит `2f540c7`): `from`
+(существующий 2-байтный буфер, `bit_idx = 16`), `reset_to(16)` (усечение), `change_bits`
+(остаток 4 бит сохраняет старшую тетраду; точное 8-битное изменение), `append_bytes`
+(golden-байты, индекс 8 -> 24), `write_bits` cold/fast (перекрывающийся граничный бит).
+
+Агент проверил локальными мутациями 8 из 9 выживших — убиты; девятый, `write_bits_64_cold`
+`:162` `> -> >=`, эквивалентен (при `num_bits == 0` мутант присваивает то же состояние).
+Моя проверка: `index / 8` -> `index % 8` роняет `reset_to_truncates_to_byte_index`.
+По арифметике снимка: 118 caught / 1 missed (экв.) / 0 timeout / 5 unviable = 0.992
+(118/119), не измерено полным перезамером.

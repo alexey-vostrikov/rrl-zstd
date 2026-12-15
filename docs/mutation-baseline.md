@@ -2700,3 +2700,48 @@ skippable уводит `seek` назад и раньше давала TIMEOUT, �
 3 mt); `cargo fmt --all -- --check` чисто.
 По арифметике снимка: **106 caught / 1 missed (экв.) / 0 timeout / 1 unviable = 0.991**
 (106/107), не измерено полным перезамером.
+
+### Долг `cli/mt_pool.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 73 сайта, 47 caught / 14 missed / 7 timeout / 5 unviable, score 0.691.
+Добавлены девять unit-тестов в `ruzstd/src/cli/mt_pool/tests.rs` (они идут в том же
+surface `--bin=zstd`, который уже указан в `.cargo/mutants-cli.toml` рядом с `--test=cli`):
+
+- `read_into_fills_exact_slices_and_carries_the_lookahead_byte` — короткий вход, полный
+  job из частичных чтений с одним lookahead-байтом в `pending`, перенос `pending` в начало
+  следующего job и завершение однобайтного job на EOF; точные байты и счётчики, без записи
+  вне `start..start+want`;
+- `read_into_retries_interrupts_and_reports_other_errors` — `Interrupted` и `Other` в обоих
+  циклах: заполнение job и чтение lookahead; скриптованный reader заканчивается, поэтому
+  мутант, проглотивший ошибку, падает на результате, а не зацикливается;
+- `read_next_job_copies_prefix_and_updates_tail_exactly` — первый job без префикса,
+  не-первый job с копией `tail` в префикс и сдвигом `tail` на последние `overlap` байт,
+  короткий последний job не трогает `tail`; точные срезы и `pending`;
+- `stop_on_drop_sets_the_stop_flag` — `Drop for StopOnDrop` выставляет `WorkQueue::stop`;
+- `accept_writes_in_frame_order_recycles_buffers_and_propagates_errors` — job 1 ждёт, job 0
+  пишет оба по порядку и возвращает буферы, ошибка job 2 возвращается без сдвига `expected`
+  и без возврата буфера;
+- `encode_job_prefix_selection_is_golden` — последующий job получает `Some(prefix)`
+  (байты отличаются от `None`), нулевой префикс и первый job получают `None`;
+- `compress_inline_walks_every_job_with_checksum_and_matches_the_frame` — прямой вызов
+  `compress_inline` на одно- и многозадачном входе с checksum и без: точный кадр из job walk
+  и декодирование исходника;
+- `a_known_single_job_source_stays_inline_without_worker_threads` — известный источник
+  `size <= job_size` при одном worker идёт inline-путём: на первом write нет ни одного
+  `zstd-job-*` потока, байты совпадают с job walk (обе границы `JOB-1`/`JOB`, checksum
+  false/true);
+- `the_pipeline_completes_and_writes_the_expected_frame` — двухворкерный конвейер пишет
+  точный кадр с checksum; запускается в дочернем ignored-тесте `mt_pool_probe_child` с
+  дедлайном 5 с, поэтому мутация, оставляющая координатор ждать результат, роняет тест через
+  5 с, а не висит до таймаута `cargo-mutants`.
+
+Проверено локально на прогретом `target` с фильтрованными тестами (дерево возвращено, hash
+сверен): применён 51 сайт из `cargo mutants --list --file`, включая все 14 missed и 7 timeout;
+49 killed, два выживших эквивалентны (`docs/mutation-equivalents.md`): `read_next_job`
+`:380:25 > -> >=` и `compress_mt` `:172:28 + -> *` (число буферов). Скриптованные ошибки
+`read_into` и дочерний probe убирают все семь прежних таймаутов. Фильтрованные
+`mt_pool::tests`: 16 passed, 0 failed, 1 ignored; все unit-тесты `--bin zstd`: 105 passed,
+0 failed, 3 ignored; `--test cli`: 100 passed; `sh scripts/tests.sh`: 1060 passed, 0 failed,
+13 сравнений с эталоном (10 single + 3 mt); `cargo fmt --all -- --check` чисто.
+По арифметике снимка: **66 caught / 2 missed (экв.) / 0 timeout / 5 unviable = 0.971**
+(66/68), не измерено полным перезамером.

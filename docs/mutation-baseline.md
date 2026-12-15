@@ -2797,3 +2797,28 @@ TIMEOUT :43:9 len -> 0/1, :44:11 + -> *, :161:9 extend -> (),
 описаны в `docs/mutation-equivalents.md`. `cargo fmt --all -- --check` чисто.
 По арифметике снимка: **23 caught / 2 missed (экв.) / 0 timeout / 3 unviable = 0.920**
 (23/25), не измерено полным перезамером.
+
+### Долг `decoding/errors.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 52 сайта, 42 caught / 4 missed / 0 timeout / 6 unviable, score 0.913.
+Добавлены три unit-теста в `ruzstd/src/tests/errors_messages.rs` (surface `--lib` с фичами
+`dict_builder,fuzz_exports,zlib,lz4,lzma`):
+
+- `frame_format_error_display_is_exact_for_every_variant` — точный `to_string()` для всех
+  четырёх вариантов `FrameFormatError` (`TooShort`, `NotZstd`, `SkippableFrame`,
+  `UnsupportedLegacyVersion`), включая hex-формат magic;
+- `legacy_is_truncated_is_true_only_for_truncated_frame` — `is_truncated()` равен `true`
+  только для `TruncatedFrame` и `false` для остальных десяти вариантов `LegacyDecodeError`;
+- `frame_decoder_error_legacy_source_is_the_inner_error` — `source()` у
+  `FrameDecoderError::LegacyDecodeError` возвращает внутреннюю ошибку (не `None`) с точным
+  текстом.
+
+Проверено локально на прогретом `target` с фильтрованными тестами (временный worktree,
+рабочее дерево не менялось): применены все четыре выживших мутанта по одному —
+`:139:9` `Display for FrameFormatError::fmt -> Ok(Default::default())`, `:732:9`
+`is_truncated -> false`, `:732:9` `is_truncated -> true`, `:798:13` delete match arm
+`FrameDecoderError::LegacyDecodeError` в `StdError::source`; каждый убит своим новым тестом.
+`cargo fmt --all -- --check` чисто; `sh scripts/tests.sh`: 1064 passed, 0 failed,
+13 сравнений с эталоном (10 single + 3 mt).
+По арифметике снимка: **46 caught / 0 missed / 0 timeout / 6 unviable = 1.000**
+(46/46), не измерено полным перезамером.

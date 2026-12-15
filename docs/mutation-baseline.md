@@ -3212,7 +3212,9 @@ score 0.978; единственный `MISS` эквивалентен.
 Сумма по 49 файлам с `caught=...` в `results.tsv`: **3507 caught / 1362 missed /
 98 timeout / 233 unviable, 5200 сайтов, score 0.706** (`3507/(3507+1362+98)`).
 Из них 36 файлов с долгом (score < 1), 10 файлов уже 1.000, 3 — не поверхность
-замера.
+замера. На момент сводки очередь ещё шла по `decoding/legacy.rs` (54-й список),
+его результат в `results.tsv` не записан; ранее был замер на `eee7bd0` — 0.962
+(750 сайтов, 717/15/13/5), снимок устарел.
 
 #### Файлы с долгом (36): замер и что с ним
 
@@ -3284,7 +3286,7 @@ score 0.978; единственный `MISS` эквивалентен.
 `dictionary/reservoir.rs` (bash прочитал изменённый `mutshard.sh` со сдвигом),
 `tests/mod.rs` и `tests/dict_test.rs` (`ERROR xtask mutants report failed`: в `--list`
 4 и 13 сайтов, шарды нашли 0). `blocks/mod.rs`, `encoding/blocks/mod.rs`,
-`encoding/deflate/tables.rs`, `bit_io/mod.rs`, `decoding/mod.rs`,
+`encoding/deflate/tables.rs`, `bit_io/mod.rs`, `decoding/mod.rs`, `io_std.rs`, `lib.rs`,
 `encoding/levels/fastest_tests.rs`, `encoding/levels/mod.rs`, `cli/mt_pool/tests.rs`,
-`tests/decode_corpus.rs`, `tests/encode_corpus.rs`, `tests/errors_messages.rs`,
-`tests/fuzz_regressions.rs` — `SKIPPED-NO-SITES`.
+`tests/bit_reader.rs`, `tests/decode_corpus.rs`, `tests/encode_corpus.rs`,
+`tests/errors_messages.rs`, `tests/fuzz_regressions.rs` — `SKIPPED-NO-SITES` (15 файлов).

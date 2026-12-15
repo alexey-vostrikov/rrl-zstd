@@ -2452,3 +2452,45 @@ OR и XOR совпадают на любом входе. По арифметик
 32 точечные мутационные правки агента; проверено мной: `level_range` -> `(0, 0)` роняет
 `bench::tests::level_range_clamps_and_fills_the_interval`. Полного перезамера не было —
 новое число не заявляется.
+
+### Замер: `bit_io/bit_reader_reverse.rs` 0.945 и `bit_io/bit_reader.rs` 0.959 (снимок `84695de`)
+
+| файл | caught | missed | timeout | unviable | score | sites |
+|---|---:|---:|---:|---:|---:|---:|
+| `bit_io/bit_reader_reverse.rs` | 120 | 5 | 2 | 0 | **0.945** | 127 |
+| `bit_io/bit_reader.rs` | 70 | 3 | 0 | 0 | **0.959** | 73 |
+
+Выжившие `bit_reader_reverse.rs` (5) и таймауты (2):
+
+```
+:28:29   * -> /          bits_remaining
+:33:9    byte_idx -> 0 / 1
+:110:35  > -> >=         get_bits
+:172:16  <= -> >         get_bits_triple
+TIMEOUT :161:9  consume -> (), :161:28  += -> *=
+```
+
+Выжившие `bit_reader.rs` (3) — все на одной границе:
+
+```
+:22:14   > -> >=   return_bits
+:29:14   > -> >=   get_bits
+:80:41   > -> >=   get_bits
+```
+
+### Долг `decoding/literals_section_decoder.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 70 сайтов, 58 caught / 12 missed / 0 timeout / 0 unviable, score 0.829.
+Добавлены два unit-теста в `ruzstd/src/tests/mod.rs` (коммит `bd66da0`):
+
+- `literals_single_stream_huffman_output_and_padding_boundaries` — golden-декод
+  однопоточного потока `[1,2,0]` из весов `[2,1]`, граница 7/8 нулевых бит, точная ошибка
+  `ExtraPadding`;
+- `literals_four_stream_jump_header_and_padding_boundaries` — 6-байтный jump-заголовок без
+  байт потоков, `source.len() == jump3`, 8 нулей в четырёхпоточном цикле, знак в
+  `BitstreamReadMismatch` (-3 vs -2), golden-декод `[1,2,0]x4` с 10 прочитанными байтами.
+
+Все 12 выживших проверены локальными мутациями (каждый убит за 3–6 с), моя проверка:
+`skipped_bits > 8` -> `>= 8` роняет `literals_four_stream_jump_header_and_padding_boundaries`.
+По арифметике снимка: 70 caught / 0 missed / 0 timeout / 0 unviable = 1.000, не измерено
+полным перезамером.

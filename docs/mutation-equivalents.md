@@ -242,3 +242,16 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 | `decoding/lz4/mod.rs` | `decompress_block_inner` `:299:23` | `<` -> `<=` в `copied < match_length` | при `copied == match_length` дополнительный `copy_match` вызывается с `length = 0`: пустой `copy_within` не пишет ничего, а `match_end <= oend` уже гарантирован проверкой выше |
 | `decoding/lz4/mod.rs` | `decompress_block_inner` `:312:49` | `>` -> `>=` в `match_end + MATCH_SAFEGUARD_DISTANCE > oend` | выражение стоит в `&&` с более сильным `match_end + LASTLITERALS > oend`; при равенстве первого `oend = match_end + 12` второе ложно, поэтому обе формы дают `false` |
 | `decoding/lz4/mod.rs` | `decompress_block_inner` `:312:22` | `+` -> `*` в `match_end + MATCH_SAFEGUARD_DISTANCE > oend` | при `match_end >= MINMATCH = 4` выполняется `12 * match_end > match_end + 5`; если второе условие `&&` истинно, то `oend < match_end + 5 < 12 * match_end`, а если ложно, весь конъюнкт ложен в обеих формах |
+
+## `decoding/frame_decoder.rs` (`cargo-mutants`, снимок `84695de`)
+
+После unit-тестов из `ruzstd/src/tests/frame_decoder_edges.rs` остаются 5 `MISS`, которые не
+различают входы. Строки — из снимка `84695de`.
+
+| файл | место | мутация | почему эквивалентна |
+|---|---|---|---|
+| `decoding/frame_decoder.rs` | `decode_from_to` `:878:66` | `-` -> `+` в свежем legacy-init пути | на входе `self.state.is_none()`, а при отсутствии открытого legacy-кадра `bytes_read_from_source()` равен нулю, поэтому `len - 0 == len + 0`. Ненулевой старт здесь возможен только при уже открытом legacy-кадре, но тогда исходный `-` сам падает на underflow в debug; осмысленного пути, где `+` отличается, нет |
+| `decoding/frame_decoder.rs` | `decompress_chunk_inner` `:1040:64` | `&&` -> `||` в `(state.is_some() || legacy.is_some()) && can_collect() > 0` | при отсутствии и `state`, и `legacy` `can_collect()` возвращает 0, поэтому `false || (0 > 0)` ложно так же, как `false && ...`; при открытом кадре левая часть уже истинна |
+| `decoding/frame_decoder.rs` | `decompress_chunk_inner` `:1040:86` | `>` -> `>=` в `can_collect() > 0` | при `can_collect() == 0` лишний `read` возвращает 0 байт и не меняет ни `written`, ни состояние; дальнейшие ветки те же |
+| `decoding/frame_decoder.rs` | `decode_all` `:1180:86` | `*` -> `+` в `UptoBytes(1024 * 1024)` (порог 2048) | `decode_all` повторяет `decode_blocks` + `read` до `is_finished` или `TargetTooSmall`; меньший порог меняет только число итераций внутреннего цикла, а не итог и не порядок ошибок |
+| `decoding/frame_decoder.rs` | `decode_all` `:1180:86` | `*` -> `/` в `UptoBytes(1024 * 1024)` (порог 1) | то же: порог 1 байт меняет только дробление работы между итерациями; вывод, счётчики и `TargetTooSmall` те же |

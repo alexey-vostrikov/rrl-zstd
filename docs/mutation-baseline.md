@@ -1930,3 +1930,61 @@ XXH64 кадров сняты с `zstd 1.6.0` (`build-bullseye`), совпаде
 остальные 70 наблюдаемо убиваются новыми тестами либо уже убиты прежними. По арифметике
 вердиктов снимка это 253 caught / 4 missed / 6 timeout / 1 unviable = 0.962; число не
 заявляется как измеренное до полного перезамера.
+
+### Долг `decoding/frame_decoder.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 230 сайтов, 124 caught / 95 missed / 6 timeout / 5 unviable, score 0.551.
+Полный `cargo-mutants` после правок не перезапускался (в это время шла очередь `ZSTD-2.2` по
+снимку `84695de`). Локальный replay всех 230 мутантов против новых тестов и сверка с прежним
+вердиктом дают по арифметике вердиктов снимка 212 caught / 5 missed / 8 timeout / 5 unviable =
+0.942; число не заявляется как измеренное до полного перезамера.
+
+Новые unit-тесты лежат в `ruzstd/src/tests/frame_decoder_edges.rs` (lib-таргет, потому что
+`cargo-mutants` запускает `--lib`), 15 тестов:
+
+- `frame_decoder_constants_and_format_accessors_match_literals` — точные литералы
+  `DEFAULT_MAX_WINDOW_SIZE` (134 217 728), `decode_stream_in_size` (131 075) и
+  `decode_stream_out_size` (131 072), `format`/`set_format`, значения всех getter-ов на свежем
+  декодере, `buffered_chunk_input` и `drain_decoded`.
+- `legacy_frame_accessors_report_exact_header_fields` — все шесть фикстур v0.2–v0.7 и
+  синтетические v0.7-кадры: точные `detected_format`, `legacy_window_log/size/dictionary_id`,
+  `legacy_checksum_flag`, `content_checksum_flag`, дробное окно, direct mode, dict id 0/0x7B/
+  0x12345678 и флаг checksum.
+- `v1_getters_reset_dispatch_and_window_equality` — `detected_format` до/после reset, сброс
+  legacy-состояния, ошибка несовпадения запрошенной legacy-версии, `BadMagicNumber` для
+  legacy-запроса на v1.x и для мусора, равенство `window_size == max_window_size` и отказ на
+  `max_window_size - 1`.
+- `legacy_frame_partial_reads_track_exact_positions` — `remaining`, `read_into`,
+  `drain_decoded`, `read`, `collect_to_writer`, `can_collect` на точных позициях legacy-вывода.
+- `decode_blocks_strategies_and_counters_are_exact` — `All`, `UptoBlocks(2)` два вызова,
+  `UptoBytes(8)` два вызова с ненулевым `buffer_size_before`, точные счётчики байт/блоков/
+  checksum, no-op для legacy.
+- `decode_from_to_legacy_and_short_source_boundaries` — legacy fresh init и повторное чтение,
+  источники 0/1/2 байта, ровно 3 байта пустого последнего блока, короткое тело raw-блока.
+- `decode_from_to_complete_blocks_report_exact_counts` — fresh init, точное тело блока,
+  несколько блоков с хвостом, точные `read`/`written`/счётчики.
+- `decode_from_to_checksum_handoff_and_read_deltas` — checksum в одном вызове, отдельно и
+  пустым источником, точные `bytes_read_from_source` и дельта `read` при ненулевом старте.
+- `decode_all_accepts_empty_input_and_multiple_frames` — пустой вход (ветка `while
+  !input.is_empty()`) и два кадра подряд.
+- `decompress_chunk_drains_multiple_reads_and_reports_exact_result` — три raw-блока,
+  несколько чтений в одном вызове (`written += n`), ровно заполненный выход посреди потока,
+  `remaining`, `frame_finished`/`frames_finished`, пустой output.
+- `decompress_chunk_skippable_frames_split_across_chunks` — skippable-заголовок + часть
+  payload, затем остаток payload + следующий кадр в одном чанке.
+- `decompress_chunk_partial_headers_wait_and_malformed_headers_fail` — усечённые magic,
+  descriptor, window, dict-id, content-size и skippable length ждут; `BadMagicNumber` — ошибка.
+- `decompress_chunk_waits_for_partial_blocks_and_rejects_bad_headers` — все границы
+  `pending_has_full_block`: 0–2 байта, ровно 3 байта пустого блока, частичный raw/compressed,
+  RLE с одним байтом тела, reserved/oversized сразу ошибкой, ровно `MAX_BLOCK_SIZE` ждёт,
+  checksum последнего блока, non-last блок с checksum.
+- `decompress_chunk_checksum_handoff_from_decode_from_to` — декодер после `decode_from_to` с
+  недобранным checksum: 0/1 байт ждут, ровно 4 закрывают кадр и считают 4 байта, checksum +
+  следующий кадр в одном чанке.
+- `decompress_chunk_legacy_truncation_and_errors` — усечённый legacy ждёт, затем декодируется
+  и считается один кадр; ненулевой `ReservedWindowDescriptorBits` — ошибка.
+
+Каждый новый тест проверен локальной мутацией (правка роняет соответствующий тест, дерево
+возвращено). Пять выживших мутантов эквивалентны (`docs/mutation-equivalents.md`); остальные
+наблюдаемо убиваются новыми тестами либо уже убиты прежними. По арифметике вердиктов снимка
+это 212 caught / 5 missed / 8 timeout / 5 unviable = 0.942.

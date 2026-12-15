@@ -4319,3 +4319,6 @@ mod dictionary_is_searched {
         );
     }
 }
+
+#[cfg(test)]
+mod frame_decoder_edges;

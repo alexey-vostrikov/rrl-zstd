@@ -3148,3 +3148,20 @@ failed`. При этом `tests/decode_corpus.rs`, `encode_corpus.rs`, `errors_m
 Замечание: `assert!` в `fse_decoder.rs`/`fse_encoder.rs` — новые мутационные сайты этих
 файлов (их замеры шли отдельно: 136 и 814 сайтов); при полном перезамере учесть.
 
+### Долг `huff0/mod.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный замер: 21 сайт, 17 caught / 4 missed / 0 timeout / 0 unviable, score 0.810.
+Коммит `6480cf8` — правки только в `round_trip` (под `#[cfg(any(test, feature =
+"fuzz_exports"))]`) и тестах, продуктовый код не тронут:
+
+- `round_trip`: `skipped_bits: usize`, проверка `skipped_bits > 8` до `val == 1`, добавлен
+  `assert!(skipped_bits != 0)`;
+- тест `round_trip_padding_boundary_counts_and_bytes`: точные счётчики, golden-байты,
+  пропущенные биты (6/7/8) и декодированные байты.
+
+Число сайтов после правок: `cargo mutants --list` даёт 17 (было 21). Гейты: `tests.sh`
+1108 passed (+1), corpus 90/90; моя проверка `skipped_bits > 8 -> >= 8` роняет 3 теста
+(`huff0::roundtrip`, `huff0::round_trip_padding_boundary_counts_and_bytes`,
+`huff0::huff0_encoder::height_cap::a_capped_table_round_trips`). Ожидание после полного
+перезамера — 17/0/0/0 = 1.000, не измерено.
+

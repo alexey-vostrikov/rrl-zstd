@@ -531,3 +531,12 @@ fn/векторные ветви. Ниже — места, где выживши
 | файл | место | мутация | почему вне поверхности |
 |---|---|---|---|
 | `tests/mod.rs` | `impl crate::io_nostd::Read for std::fs::File` `:81:9` | `read -> Ok(0)`, `read -> Ok(1)` (2 сайта) | impl под `#[cfg(all(test, not(feature = "std")))]`. Измеряемая std-поверхность (`.cargo/mutants.toml`: `dict_builder`, `fuzz_exports`, `zlib`, `lz4`, `lzma`, default `std`) его не компилирует, поэтому мутация не меняет ни одного исполняемого теста — это фантомный `MISSED`, а не слабость тестов. Отдельная поверхность `.cargo/mutants-nostd.toml` исполняет `--test=checksum_integrity` (2 теста, без `--lib`), а `--lib --no-default-features` не собирается (67 ошибок: тестовые модули используют `std`); честно покрыть эти два сайта на существующей no_std-поверхности нельзя |
+
+## `io_nostd.rs` (`cargo-mutants`, снимок `84695de`)
+
+После добавления тестов в `ruzstd/tests/checksum_integrity.rs` (модуль `io_nostd_tests` под
+`#[cfg(not(feature = "std"))]`) все 29 бывших `MISSED` на поверхности
+`.cargo/mutants-nostd.toml` убиты локальными одиночными прогонами (таблица — в
+`docs/mutation-baseline.md`, раздел «Долг `io_nostd.rs`: закрыто тестами»). Эквивалентных
+или недостижимых сайтов среди них нет, поэтому в этот файл по `io_nostd.rs` ничего не
+вносится.

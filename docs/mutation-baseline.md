@@ -3371,7 +3371,7 @@ score 0.978; единственный `MISS` эквивалентен.
 | файл | сайтов | статус |
 |---|---:|---|
 | `decoding/decseqdump.rs` | 4 | **вне поставляемой поверхности**: модуль объявлен под `#[cfg(feature = "instrumentation")]` (`decoding/mod.rs:18-19`), фичи нет в `.cargo/mutants.toml`, `.cargo/mutants-cli.toml`, `.cargo/mutants-codecs.toml`, `.cargo/mutants-tables.toml` и `.cargo/mutants-nostd.toml`; `scripts/metrics.sh:50-51` исключает `instrumentation` из FEATURES. Включение измерено на `8e7eb09`: +33 реальных MISSED (счётчики, `print_block_sequences`, `debug_dump_tree`, `estimate_block_size`) и +1 фантом под `cfg(not(instrumentation))`, `--lib` покрывает только 19 из 52 сайтов; раздел «Фантомы `feature = "instrumentation"`» выше |
-| `io_nostd.rs` | 55 | **измерен в `ZSTD-2.2.38`** на отдельной поверхности `--no-default-features` (`.cargo/mutants-nostd.toml`, без `dict_builder`): **14 caught / 29 missed / 0 timeout / 12 unviable, score 0.326** (`9ed6124`). Это реальный долг тестов no_std, а не фантом |
+| `io_nostd.rs` | 55 | **измерен в `ZSTD-2.2.38`** на отдельной поверхности `--no-default-features` (`.cargo/mutants-nostd.toml`, без `dict_builder`): **14 caught / 29 missed / 0 timeout / 12 unviable, score 0.326** (`9ed6124`). Это реальный долг тестов no_std, а не фантом; **закрыто тестами** в `ruzstd/tests/checksum_integrity.rs`, ожидание после перезамера 43/0/0/12 = 1.000 (см. раздел «Долг `io_nostd.rs`: закрыто тестами» ниже) |
 | `xxhash32.rs` | 2 | на момент замера юнит-теста на `xxh32` не было, `--lib` функцию не исполнял; **закрыто `ZSTD-2.2.40`** (`c67faeb`, golden-тест в самом файле), ожидание после перезамера 2 caught = 1.000 |
 
 Поверхность `io_nostd.rs`: `no_default_features = true`, `features = []`,
@@ -3740,3 +3740,84 @@ score 0.000** (логи `~/.cache/rrl/mut-state-fix/logs/shard*_tests_mod.rs.log
 (фантомные, вне std-поверхности) / 0 timeout / 0 unviable, score 0.500; `tests/dict_test.rs` —
 10 caught / 0 missed / 0 timeout / 3 unviable, score 1.000 (10/10 жизнеспособных). В отчёт до
 прогона эти числа не подставляются.
+
+### Долг `io_nostd.rs`: закрыто тестами (снимок `84695de`)
+
+Исходный перезамер `ZSTD-2.2.38` (`STATE=mut-state-fix`, 4 шарда, снимок `84695de`,
+поверхность `.cargo/mutants-nostd.toml` с `--test=checksum_integrity`):
+**55 сайтов, 14 caught / 29 missed / 0 timeout / 12 unviable, score 0.326**. Продуктовый
+код не менялся — только тесты.
+
+Что изменено (только тесты):
+- `ruzstd/tests/checksum_integrity.rs`: добавлен модуль `io_nostd_tests` под
+  `#[cfg(not(feature = "std"))]` (11 новых `#[test]`, всего 13 в цели под
+  `--no-default-features`) с локальными `ScriptedReader`/`FillReader`/`ScriptedWriter`/
+  `CountingWriter`. Он проверяет:
+  - golden-строки `Display` всех пяти `ErrorKind` и `Error` (без вложенной ошибки и с ней,
+    включая отсутствие разделителя между текстом вида и вложенной ошибкой), golden
+    `Debug` для `Error` с полем `err` и без;
+  - `Error::{is_interrupted, kind, get_ref, into_inner}` для всех видов и для `new()` с
+    вложенной ошибкой;
+  - `Read::read_exact`: ретрай на `ErrorKind::Interrupted` (в том числе несколько раз),
+    проброс `Other`, `UnexpectedEof` на коротком чтении;
+  - `Read::read_to_end`: размер scratch-буфера ровно `1024 * 16` байт (читатель
+    фиксирует длины буферов и заполняет их целиком), добавление всех частичных чанков и
+    проброс ошибки;
+  - `Take`: `limit()`/`set_limit()` (включая сброс в 0), границы чтения по лимиту и
+    последовательное уменьшение лимита (`-=`), чтение при нулевом лимите и на пустом
+    внутреннем читателе;
+  - `Write::write_all`: ретрай на `Interrupted`, проброс `Other`, `WriteAllEof` при
+    `Ok(0)`;
+  - делегирование `write`/`flush` через `&mut T` (вызов через generic `W: Write`, чтобы
+    диспетчеризация шла именно в blanket-impl, а не авто-deref в конкретный тип), включая
+    проброс ошибки `flush`;
+  - `Write for &mut [u8]`: возврат фактически записанного числа, усечение по размеру
+    среза и продвижение среза.
+
+Локальная мутационная проверка в `rust:1.99.1-bullseye`
+(`cargo test --no-default-features --test checksum_integrity`, точечная правка
+`ruzstd/src/io_nostd.rs` с откатом из исходного текста, по одному сайту): проверены все
+29 выживших, **29 подтверждённо убиты**, ни один не эквивалентен:
+
+| сайт (снимок `84695de`) | мутация | убит тестом |
+|---|---|---|
+| `:17:9` | `ErrorKind::as_str -> ""` | `error_kind_display_is_golden`, `error_display_and_debug_are_golden` |
+| `:17:9` | `ErrorKind::as_str -> "xyzzy"` | там же |
+| `:30:9` | `Display for ErrorKind -> Ok(())` | `error_kind_display_is_golden` |
+| `:41:9` | `Debug for Error -> Ok(())` | `error_display_and_debug_are_golden` |
+| `:67:9` | `Error::is_interrupted -> true` | `error_accessors_distinguish_nested_errors`, `write_all_retries_interrupted_and_reports_other_errors_and_eof` |
+| `:67:9` | `Error::is_interrupted -> false` | там же |
+| `:71:9` | `Error::get_ref -> None` | `error_accessors_distinguish_nested_errors` |
+| `:75:9` | `Error::into_inner -> None` | `error_accessors_distinguish_nested_errors` |
+| `:81:9` | `Display for Error -> Ok(())` | `error_display_and_debug_are_golden` |
+| `:108:31` | match guard в `read_exact` -> `true` | `read_exact_retries_on_interrupted_and_propagates_other_errors` |
+| `:108:31` | match guard в `read_exact` -> `false` | там же |
+| `:108:40` | `==` -> `!=` в guard `read_exact` | там же |
+| `:120:9` | `Read::read_to_end -> Ok(())` | `read_to_end_handles_partial_reads_and_propagates_errors`, `read_to_end_uses_a_16384_byte_scratch_buffer_and_appends_all_chunks` |
+| `:120:34` | `*` -> `+` в `1024 * 16` | `read_to_end_uses_a_16384_byte_scratch_buffer_and_appends_all_chunks` |
+| `:120:34` | `*` -> `/` в `1024 * 16` | там же |
+| `:123:22` | `bytes == 0` -> `!=` в `read_to_end` | `read_to_end_handles_partial_reads_and_propagates_errors`, `read_to_end_uses_a_16384_byte_scratch_buffer_and_appends_all_chunks` |
+| `:171:9` | `Take::limit -> 0` | `take_limit_and_set_limit_bound_and_update_reads`, `take_read_returns_zero_when_the_inner_reader_is_empty` |
+| `:171:9` | `Take::limit -> 1` | там же |
+| `:175:9` | `Take::set_limit -> ()` | `take_limit_and_set_limit_bound_and_update_reads` |
+| `:193:9` | `<Take<R> as Read>::read -> Ok(0)` | `take_limit_and_set_limit_bound_and_update_reads` |
+| `:193:9` | `<Take<R> as Read>::read -> Ok(1)` | `take_limit_and_set_limit_bound_and_update_reads`, `take_read_returns_zero_when_the_inner_reader_is_empty` |
+| `:193:23` | `self.limit == 0` -> `!=` в `Take::read` | `take_limit_and_set_limit_bound_and_update_reads` |
+| `:199:20` | `self.limit -=` -> `+=` в `Take::read` | `take_limit_and_set_limit_bound_and_update_reads` |
+| `:199:20` | `self.limit -=` -> `/=` в `Take::read` | там же, а на пустом читателе — падение деления на ноль |
+| `:214:31` | match guard в `write_all` -> `true` | `write_all_retries_interrupted_and_reports_other_errors_and_eof` |
+| `:214:31` | match guard в `write_all` -> `false` | там же |
+| `:231:9` | `<&mut T as Write>::flush -> Ok(())` | `write_and_flush_through_mut_reference_delegate_to_inner` |
+| `:238:9` | `<&mut [u8] as Write>::write -> Ok(0)` | `mutable_byte_slice_write_fills_the_prefix_and_advances` |
+| `:238:9` | `<&mut [u8] as Write>::write -> Ok(1)` | `mutable_byte_slice_write_fills_the_prefix_and_advances` |
+
+Гейты: `cargo fmt --all -- --check` чисто; `sh scripts/tests.sh` — **1189 passed, 0 failed**
+(16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), пропущено 0, корпус
+`tests::decode_corpus::test_decode_corpus_files` зелёный (90/90). Под отдельной
+no_std-поверхностью `cargo test --no-default-features --test checksum_integrity` в
+`rust:1.99.1-bullseye`: **13 passed** (2 исходных + 11 новых).
+
+Ожидание после перезамера: **не измерено** — полный перезамер в `ZSTD-2.2.39` (на момент
+правок активна очередь на `q6`). Ожидаемые цифры: **43 caught / 0 missed / 0 timeout /
+12 unviable = 1.000** (43 из 43 жизнеспособных); 12 `UNVIABLE` — замены тел/ветвей,
+не компилирующиеся на типах (как и в исходном замере), в score не входят.

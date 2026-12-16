@@ -440,3 +440,19 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 
 Ожидание после `5d4cd03` (полный перезамер не запускался): 734 caught / 11 missed /
 0 timeout / 5 unviable = 0.985.
+
+## `encoding/match_generator.rs` (`cargo-mutants`, снимок `84695de`)
+
+Замер очереди `ZSTD-2.2` (`mut-state-q5`, 4 шарда): 4195 сайтов, 2522 caught / 1571 missed /
+69 timeout / 33 unviable, score 0.606. Новые 45 `--lib`-тестов в модуле `mutation_debt`
+подтвердили локальными прогонами 44 выживших сайта (по одному на тест) и закрыли быстрые
+fn/векторные ветви. Ниже — места, где выживший не различает входы. Строки — из снимка
+`84695de`.
+
+| файл | место | мутация | почему эквивалентна / ненаблюдаема |
+|---|---|---|---|
+| `encoding/match_generator.rs` | `BtTree::prepare` `:2143` | `2 * nodes + 1` условие: `*`→`+`, `*`→`/`, `+`→`*`, `+`→`-` | меняется только условие «переаллоцировать или занулить»; обе ветви дают нулевой `Vec` длины `2 * nodes + 1` (аллокация `:2144` не мутирует), `mask = nodes - 1` в обеих формах совпадает, наблюдаемое состояние таблицы то же; меняется лишь аллокация |
+| `encoding/match_generator.rs` | `MatchGenerator::short_eq` `:6432`–`:6442` | delete match arm `0`, `1`, `2`, `3`, `4`, `5..=8` (6 сайтов) | все удалённые армы — только ускоренные формы проверки равенства; fallback `_ => common_prefix_len(a, b) == a.len()` на тех же входах возвращает тот же `bool` (существующий `short_eq_agrees_with_bytewise_over_every_length` покрывает длины 0..16) |
+| `encoding/match_generator.rs` | `HashChain::trim_front` `:4193` | `<`→`<=`, `<`→`==` | при `next_to_update == dropped` ветка пишет `dropped`, то есть уже стоящее значение; для остальных значений сравнения совпадают со строгим `<` |
+| `encoding/match_generator.rs` | `BtTree::lowest_match_index` `:2105` | `>`→`>=` | при `curr - lowest_valid == reach` ветка `curr - reach` равна `lowest_valid`, то есть другому плечу; остальные значения не меняются |
+| `encoding/match_generator.rs` | `BtTree::best_match_within` `:2864` | `self.next_to_update - pos` → `+` (и `/` в соседнем мутанте) в аргументе `counters::tree_ahead` | счётчики — no-op на поставляемой поверхности (`instrumentation` не входит в замер), аргумент не читается и состояния не меняет |

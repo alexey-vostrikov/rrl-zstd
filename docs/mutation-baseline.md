@@ -3429,3 +3429,98 @@ score 0.978; единственный `MISS` эквивалентен.
 `encoding/levels/mod.rs`, `cli/mt_pool/tests.rs`, `tests/bit_reader.rs`,
 `tests/decode_corpus.rs`, `tests/encode_corpus.rs`, `tests/errors_messages.rs`,
 `tests/fuzz_regressions.rs` — `SKIPPED-NO-SITES` (15 файлов), без изменений.
+
+### Долг `encoding/match_generator.rs`: срез 2026-12-16 (снимок `84695de`, без полного перезамера)
+
+Исходный замер очереди `ZSTD-2.2` (`mut-state-q5`): **4195 сайтов, 2522 caught / 1571 missed /
+69 timeout / 33 unviable, score 0.606** (14 часов на 4 шардах; файл — худший домеренный
+результат очереди). Полный перезамер в этой задаче не запускался: на момент правок идёт
+`ZSTD-2.2.39` на `q6`, а `scripts/mutshard.sh`, `scripts/mutqueue.sh`, `.cargo/*.toml` и
+`~/.cache/rrl/mut-state*` трогать нельзя. Поэтому ниже — базовые числа q5 и локально
+подтверждённые убийства, а не новый score.
+
+Выжившие по функциям в q5 (missed + timeout):
+
+| функция | выжило |
+|---|---:|
+| `MatchGenerator::dfast_range_in` | 292 |
+| `MatchGenerator::dfast_dict_range_in` | 217 |
+| `MatchGenerator::fast_range_in` | 85 |
+| `MatchGenerator::fast_dict_range_in` | 81 |
+| `MatchGenerator::add_data` | 78 |
+| `MatchGenerator::opt_forward_pass` | 66 |
+| `MatchGenerator::ldm_over_flat` | 50 |
+| `BtTree::get_all_matches` | 45 |
+| `MatchGenerator::opt_pass` | 43 |
+| `MatchGenerator::commit_flat_window` | 43 |
+| `BtTree::best_match_within` | 34 |
+| `MatchGeneratorDriver::load_dictionary_content` | 31 |
+| `MatchGenerator::next_sequence_impl` | 31 |
+| `RowFinder::search` | 27 |
+| `OptLdm<'a>::process` | 26 |
+| `MatchGenerator::limit_table_update` | 26 |
+| `MatchGenerator::start_matching_with_ldm` | 25 |
+| `MatchGenerator::fast_fill_in` | 23 |
+| `MatchGenerator::dfast_fill_copy` | 18 |
+| `OptLdm<'a>::skip_bytes` | 17 |
+| `MatchGenerator::common_prefix_len_and_order` | 15 |
+| `BtTree::get_dict_matches` | 14 |
+| `MatchGenerator::dfast_fill_in` | 12 |
+| `HashChain::insert_range` | 12 |
+| `limited_cursor` | 11 |
+| `BtTree::descend` | 11 |
+| `MatchGenerator::short_eq` | 10 |
+| `MatchGenerator::fast_fill_dict` | 10 |
+| `BtTree::insert_and_find_first_index_hash3` | 9 |
+| `RowFinder::update_internal` | 8 |
+
+#### Что добавлено (только тесты)
+
+В `ruzstd/src/encoding/match_generator.rs` добавлен модуль `mutation_debt`: **45 тестов**,
+продуктовый код не менялся. Тесты бьют по группам задачи: `fast_range_in` /
+`fast_dict_range_in` — 1 тест; `dfast_range_in` / `dfast_dict_range_in` — 1; `add_data` +
+`commit_flat_window` + `limit_table_update` + `next_sequence_impl` — 4; `opt_forward_pass` +
+`opt_pass` — 1; `btree` (`prepare`, `hash3`, `descend`, `insert_bt1`, `update_dubt`,
+`insert_dubt1`, `get_all_matches`, `best_match_within`) — 8; `ldm` (`OptLdm` 3,
+`load_dictionary_content` ldm-fill 1, `ldm_over_flat` 1, `start_matching_with_ldm` 1) — 6;
+`load_dictionary_content` — 1; `RowFinder` — 4; `HashChain` — 2; fill-функции — 5;
+вспомогательные (`limited_cursor`, `highbit`, `salted_hash`, кандидаты словаря, префиксы,
+`count_forward_fast`, `combine`, `extend_backwards`, `gain`, `register_upto`, `store_match`,
+`dfast_dict_insert`) — 12. Итого 45 тестов.
+
+#### Локальные проверки (по одному сайту, в контейнере, с откатом)
+
+Каждый новый тест проверен одиночной мутацией в `rust:1.99.1-bullseye` (тёплый `/target`,
+индивидуальный запуск `cargo test --lib mutation_debt::<тест>`), правка после прогона
+возвращалась из резервной копии. Проверено 45 опорных мутаций: **44 сайта из q5-списка
+падают именно на своём тесте**, плюс одна контрольная мутация аллокации `BtTree::prepare`
+`:2144` (потому что все четыре выживших `:2143` эквивалентны, см.
+`docs/mutation-equivalents.md`). По группам:
+
+| группа | тестов | подтверждено убитыми (точечно) |
+|---|---:|---:|
+| `fast_range_in` / `fast_dict_range_in` | 1 | 1 (`:8056`) |
+| `dfast_range_in` / `dfast_dict_range_in` | 1 | 1 (`:8772`; словарный кандидат `:8250` — в misc) |
+| `add_data` / `commit_flat_window` / `limit_table_update` / `next_sequence_impl` | 4 | 4 (`:5919`, `:5927`, `:9450`, `:4909`) |
+| `opt_forward_pass` / `opt_pass` | 1 | 1 (`:7238`) |
+| `btree` | 8 | 7 выживших + 1 контрольная (`:2194`, `:2263`, `:2402`, `:2427`, `:2482`, `:2686`, `:2992`) |
+| `ldm` (`OptLdm`, `ldm_over_flat`, `start_matching_with_ldm`, ldm-fill) | 6 | 6 (`:1272`, `:1292`, `:1344`, `:3802`, `:6163`, `:6321`) |
+| `load_dictionary_content` | 1 | 1 (`:3760`) |
+| `RowFinder` + `HashChain` | 6 | 6 (`:954`, `:1142`, `:1071`, `:985`, `:4208`, `:4338`) |
+| fill-функции | 5 | 5 (`:5989`, `:5962`, `:6035`, `:6081`, `:6116`) |
+| вспомогательные | 12 | 12 (`:69`, `:636`, `:785`, `:706`, `:8250`, `:6480`, `:1460`, `:5371`, `:5726`, `:9356`, `:5283`, `:8642`) |
+
+#### Остаток и его статус
+
+В q5 было 1571 missed + 69 timeout = **1640 выживших**. Из них 44 подтверждённо убиты
+точечными прогонами, 15 отнесены к эквивалентным/ненаблюдаемым (`docs/mutation-equivalents.md`:
+4 в `BtTree::prepare :2143`, 6 delete-arm в `short_eq`, 2 в `HashChain::trim_front :4193`,
+1 в `BtTree::lowest_match_index :2105`, 2 в `BtTree::best_match_within :2864`).
+Оставшиеся **1581** сайт не перезамерялись и поштучно не классифицированы. Это не значит,
+что все они выживут после новых тестов: golden/диадные тесты с полным digest состояния
+таблиц задевают много сайтов в целевых функциях пачками; но без полного прогона число
+убитых в каждой группе не измерено и в отчёт не подставляется. Крупнейшие очаги по-прежнему
+`dfast_range_in` (292), `dfast_dict_range_in` (217), `fast_range_in` (85),
+`fast_dict_range_in` (81), `add_data` (78), `opt_forward_pass` (66), `ldm_over_flat` (50),
+`get_all_matches` (45) — их перезамер и добивание остатка остаются кандидатами на следующую
+итерацию после окончания `ZSTD-2.2.39`.

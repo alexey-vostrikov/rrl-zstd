@@ -1,0 +1,29 @@
+# Measurement surface for `ruzstd/src/io_nostd.rs`.
+#
+# WHY A SEPARATE CONFIG. `io_nostd.rs` is compiled only under
+# `#[cfg(not(feature = "std"))]` (lib.rs). The shipped library surface in `.cargo/mutants.toml`
+# enables `std` (the default) and `dict_builder`, which requires `std`, so those 55 listed mutant
+# sites never compile there and come back as phantom MISSED (0.000).
+#
+# `no_default_features = true` with no extra features is the actual no_std build. `dict_builder`
+# is absent on purpose (`dict_builder = ["std", ...]`); so are zlib/lz4/lzma, which are features
+# of the shipped surface and would not be enabled by a plain `--no-default-features` build.
+#
+# WHY `--test=checksum_integrity` AND NOT `--lib`. Measured on b190444:
+#   cargo test -p ruzstd --no-default-features --lib --no-run
+# fails with 67 errors because the in-crate test modules assume `std` (e.g. `tests/mod.rs`
+# declares `extern crate std` inside the `tests` module while other test modules resolve `std::`
+# at the crate root; `encoding/stream.rs` and `errors_messages.rs` use std-only items under
+# `cfg(test)`). Fixing tests is out of scope for the measurement contour. Most integration
+# targets either compile to 0 tests under no-default-features (`#![cfg(feature = ...)]`) or fail
+# to compile because they use `std::io::Read` against the crate's `io_nostd` traits;
+# `checksum_integrity` compiles and runs 2 tests with no features and exercises `FrameDecoder`
+# over `&[u8]` and `Vec<u8>`, i.e. `io_nostd::{Read, Write}` and its error paths.
+#
+# The features are not repeated in the test args: cargo-mutants passes `--no-default-features`
+# from this config to both the build and the test command (cargo.rs: `options.no_default_features`).
+no_default_features = true
+features = []
+additional_cargo_test_args = ["--test=checksum_integrity"]
+copy_target = true
+build_timeout_multiplier = 4.0

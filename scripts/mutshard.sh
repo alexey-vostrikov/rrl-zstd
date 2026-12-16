@@ -108,6 +108,47 @@ SNAPSHOT=${SNAPSHOT:-HEAD}
 TIMEOUT=${TIMEOUT:-300}
 mkdir -p "$STATE/logs"
 
+# A SECOND RUN OVERWRITES THE FIRST. The worktrees are per `SHARD_PREFIX`, not per pid: a run with
+# the default prefix removes and re-adds `~/.cache/rrl/wt-shard0..3` and then deletes their
+# `mutants.out`. Start a second run while the first is alive and the first's shards lose their
+# result files mid-flight; the report then fails its own consistency check. Measured twice:
+#
+#   mutants: site count mismatch — --list says 391, outcomes cover 2
+#   ruzstd/src/fse/fse_encoder.rs     ERROR xtask mutants report failed
+#
+# ...after three shards had produced 584 verdicts. The same collision at the CPU level (six shard
+# containers, load 24 on 18 cores) also inflates the timeout count, so the loss is not only the
+# summary: the verdicts themselves are polluted.
+#
+# `SHARD_PREFIX` is the supported way to run two at once (see line 92); without it, refuse. Exit 4
+# so the caller does not mark the file `done` — a measurement that was clobbered is not one.
+#
+# The filter carries the prefix: with SHARD_PREFIX=pr- the worktrees are wt-pr-shardN and the
+# containers mutshard-pr-N, so a prefixed run is genuinely isolated and must not be refused because
+# the unprefixed queue is busy. Measured need: re-measuring one file after a test commit while the
+# queue keeps working the rest.
+foreign=$(docker ps --filter "name=mutshard-${SHARD_PREFIX}" --format '{{.Names}}' 2>/dev/null \
+          | grep -v -- "-$$$" | head -1)
+if [ -n "$foreign" ]; then
+  printf 'ERROR: %s is running; the worktrees are shared, so this run would overwrite its results\n' \
+    "$foreign" >&2
+  printf '       wait for it to finish, or set SHARD_PREFIX=something- to get separate worktrees\n' >&2
+  exit 4
+fi
+
+# The LIST and PRE-FLIGHT steps must read the SAME tree the shards measure. `$REPO` is the live
+# checkout: a queue runs for hours while commits land, so listing from `$REPO` and sharding from a
+# worktree at `$SNAPSHOT` made the two disagree. Measured in the ZSTD-2.2 queue: tests/mod.rs and
+# tests/dict_test.rs were listed from HEAD (4 and 13 sites added after the snapshot), then every
+# shard at 84695de found 0 mutants under those line filters. One detached worktree at SNAPSHOT
+# keeps list, pre-flight and shards on one tree; it is per prefix, like the shard worktrees.
+LIST_WT="$HOME/.cache/rrl/wt-${SHARD_PREFIX}list"
+git -C "$REPO" worktree remove --force "$LIST_WT" >/dev/null 2>&1
+if ! git -C "$REPO" worktree add --detach "$LIST_WT" "$SNAPSHOT" >/dev/null 2>&1; then
+  printf 'ERROR: cannot create list worktree %s at %s\n' "$LIST_WT" "$SNAPSHOT" >&2
+  exit 2
+fi
+
 # The LIST and PRE-FLIGHT containers mount this directory before any shard has made it. Docker
 # creates a missing bind-mount source on the HOST as root, and every later build in it then dies on
 # `/target/debug: Permission denied` - so it is created here, as us, and checked by name.
@@ -158,21 +199,36 @@ case "$FILE" in
   ruzstd/src/decoding/inflate/tables.rs)
     CONFIG_OPT="--config .cargo/mutants-tables.toml"
     CONFIG_FILE=.cargo/mutants-tables.toml
-    TEST_ARGS="$(sed -n 's/^additional_cargo_test_args *= *\[\(.*\)\]/\1/p' "$CONFIG_FILE" | head -1 | tr -d '"')"
+    TEST_ARGS="$(sed -n 's/^additional_cargo_test_args *= *\[\(.*\)\]/\1/p' "$LIST_WT/$CONFIG_FILE" | head -1 | tr -d '"')"
     ;;
   ruzstd/src/encoding/deflate/*|ruzstd/src/decoding/inflate/*|\
   ruzstd/src/encoding/lz4/*|ruzstd/src/decoding/lz4/*|ruzstd/src/encoding/lzma*)
     CONFIG_OPT="--config .cargo/mutants-codecs.toml"
     CONFIG_FILE=.cargo/mutants-codecs.toml
-    TEST_ARGS="$(sed -n 's/^additional_cargo_test_args *= *\[\(.*\)\]/\1/p' "$CONFIG_FILE" | head -1 | tr -d '"')"
+    TEST_ARGS="$(sed -n 's/^additional_cargo_test_args *= *\[\(.*\)\]/\1/p' "$LIST_WT/$CONFIG_FILE" | head -1 | tr -d '"')"
+    ;;
+  # `io_nostd.rs` is compiled only under `#[cfg(not(feature = "std"))]`; the shipped surface
+  # enables `std` (default), so on the default config all 55 sites are phantom MISSED. It gets a
+  # separate `--no-default-features` surface without `dict_builder`, which requires `std`.
+  ruzstd/src/io_nostd.rs)
+    CONFIG_OPT="--config .cargo/mutants-nostd.toml"
+    CONFIG_FILE=.cargo/mutants-nostd.toml
+    TEST_ARGS="$(sed -n 's/^additional_cargo_test_args *= *\[\(.*\)\]/\1/p' "$LIST_WT/$CONFIG_FILE" | head -1 | tr -d '"')"
     ;;
   *)
     CONFIG_OPT=""
     CONFIG_FILE=.cargo/mutants.toml
-    TEST_ARGS="$(sed -n 's/^additional_cargo_test_args *= *\["\(.*\)"\]/\1/p' "$CONFIG_FILE" | head -1)"
+    TEST_ARGS="$(sed -n 's/^additional_cargo_test_args *= *\["\(.*\)"\]/\1/p' "$LIST_WT/$CONFIG_FILE" | head -1)"
     ;;
 esac
-SURFACE_FEATURES="$(sed -n 's/^features *= *\[\(.*\)\]/\1/p' "$CONFIG_FILE" | head -1 | tr -d '" ' )"
+if [ ! -f "$LIST_WT/$CONFIG_FILE" ]; then
+  printf 'ERROR: %s has no %s at snapshot %s\n' "$FILE" "$CONFIG_FILE" "$SNAPSHOT" >&2
+  exit 2
+fi
+SURFACE_FEATURES="$(sed -n 's/^features *= *\[\(.*\)\]/\1/p' "$LIST_WT/$CONFIG_FILE" | head -1 | tr -d '" ' )"
+if grep -q '^no_default_features *= *true' "$LIST_WT/$CONFIG_FILE"; then
+  SURFACE_FEATURES="none (--no-default-features)"
+fi
 SURFACE="$(basename "$CONFIG_FILE" .toml): features=$SURFACE_FEATURES, tests=${TEST_ARGS:-default}"
 printf 'surface: %s\n' "$SURFACE"
 
@@ -242,7 +298,7 @@ run_xtask() {   # run_xtask <args for xtask mutants ...>
 #    into four contiguous chunks gives chunk 0 = A[0:182] and chunk 2 = A[364:546] = A[0:182], and
 #    `round-robin` gives every shard the same set twice whenever the half-length divides by the
 #    shard count (364 = 4 x 91). Both "defects" were this duplication, not the shard modes.
-LIST_RAW=$(run_in_container "mutlist-$$" "$REPO" "$LIST_CACHE" \
+LIST_RAW=$(run_in_container "mutlist-$$" "$LIST_WT" "$LIST_CACHE" \
         "cd /w && cargo mutants $CONFIG_OPT --list --file $FILE" 2>&1)
 if ! grep -q '\.rs:[0-9]' <<<"$LIST_RAW"; then
   printf 'ERROR: could not list mutants for %s\n%s\n' "$FILE" "$LIST_RAW" >&2
@@ -263,11 +319,32 @@ printf 'sites: %s unique (%s listed, x%s from the doubled module tree)\n' "$SITE
 #    The port is deliberately literal, including the point where the line that crosses the
 #    threshold stays in the old group — that is what the published runs did.
 printf '%s\n' "$LIST" > "$STATE/list_$tag.txt"
-mapfile -t SHARD_RES < <(run_xtask mutants shard --shards "$SHARDS" --file "/state/list_$tag.txt")
-if [ "${#SHARD_RES[@]}" -ne "$SHARDS" ]; then
-  printf 'ERROR: xtask did not produce %s shards (got %s)\n' "$SHARDS" "${#SHARD_RES[@]}" >&2
+# Capture stdout and stderr of the sharding call instead of reading it through a process
+# substitution. If `cargo run -p xtask` fails, its stderr is the only explanation; in the
+# ZSTD-2.2 queue it went to the mutqueue tail and was lost, leaving "got 0" with no cause.
+xtask_out=$(mktemp)
+xtask_err=$(mktemp)
+xtask_rc=0
+run_xtask mutants shard --shards "$SHARDS" --file "/state/list_$tag.txt" \
+  >"$xtask_out" 2>"$xtask_err" || xtask_rc=$?
+mapfile -t SHARD_RES < "$xtask_out"
+if [ "$xtask_rc" -ne 0 ] || [ "${#SHARD_RES[@]}" -ne "$SHARDS" ]; then
+  xtask_log="$STATE/logs/xtask-shard_$tag.log"
+  {
+    printf 'command: cargo run -q -p xtask -- mutants shard --shards %s --file /state/list_%s.txt\n' "$SHARDS" "$tag"
+    printf 'exit: %s\n' "$xtask_rc"
+    printf '%s\n' '--- stdout ---'
+    cat "$xtask_out"
+    printf '%s\n' '--- stderr ---'
+    cat "$xtask_err"
+  } > "$xtask_log"
+  printf 'ERROR: xtask did not produce %s shards (got %s), rc=%s; full output in %s\n' \
+    "$SHARDS" "${#SHARD_RES[@]}" "$xtask_rc" "$xtask_log" >&2
+  cat "$xtask_log" >&2
+  rm -f "$xtask_out" "$xtask_err"
   exit 2
 fi
+rm -f "$xtask_out" "$xtask_err"
 
 # 3. Pre-flight: verify the split before spending an hour. Each shard's own `--list` with its filter
 #    must find the mutants assigned to it. This is cheap (a source parse, no build) and it is the
@@ -287,7 +364,7 @@ dup_list="$(mktemp)"
 for entry in "${SHARD_RES[@]}"; do
   i=${entry%%:*}; rx=${entry#*:}
   [ "$rx" = "-" ] && continue
-  run_in_container "mutcheck-$i-$$" "$REPO" "$LIST_CACHE" \
+  run_in_container "mutcheck-$i-$$" "$LIST_WT" "$LIST_CACHE" \
         "cd /w && cargo mutants $CONFIG_OPT --list --file $FILE --re '\\.rs:$rx:' 2>/dev/null" 2>&1 \
         | grep '\.rs:[0-9]' | sed 's/[[:space:]]*$//' | sort -u >> "$union_list"
 done
@@ -309,34 +386,6 @@ if [ "$DUPLICATES" -ne 0 ]; then
   printf ' (%s listed twice, deduplicated by the report)' "$DUPLICATES"
 fi
 printf '\n'
-
-# A SECOND RUN OVERWRITES THE FIRST. The worktrees are per `SHARD_PREFIX`, not per pid: a run with
-# the default prefix removes and re-adds `~/.cache/rrl/wt-shard0..3` and then deletes their
-# `mutants.out`. Start a second run while the first is alive and the first's shards lose their
-# result files mid-flight; the report then fails its own consistency check. Measured twice:
-#
-#   mutants: site count mismatch — --list says 391, outcomes cover 2
-#   ruzstd/src/fse/fse_encoder.rs     ERROR xtask mutants report failed
-#
-# ...after three shards had produced 584 verdicts. The same collision at the CPU level (six shard
-# containers, load 24 on 18 cores) also inflates the timeout count, so the loss is not only the
-# summary: the verdicts themselves are polluted.
-#
-# `SHARD_PREFIX` is the supported way to run two at once (see line 92); without it, refuse. Exit 4
-# so the caller does not mark the file `done` — a measurement that was clobbered is not one.
-#
-# The filter carries the prefix: with SHARD_PREFIX=pr- the worktrees are wt-pr-shardN and the
-# containers mutshard-pr-N, so a prefixed run is genuinely isolated and must not be refused because
-# the unprefixed queue is busy. Measured need: re-measuring one file after a test commit while the
-# queue keeps working the rest.
-foreign=$(docker ps --filter "name=mutshard-${SHARD_PREFIX}" --format '{{.Names}}' 2>/dev/null \
-          | grep -v -- "-$$$" | head -1)
-if [ -n "$foreign" ]; then
-  printf 'ERROR: %s is running; the worktrees are shared, so this run would overwrite its results\n' \
-    "$foreign" >&2
-  printf '       wait for it to finish, or set SHARD_PREFIX=something- to get separate worktrees\n' >&2
-  exit 4
-fi
 
 pids=(); idx=()
 for entry in "${SHARD_RES[@]}"; do
@@ -366,6 +415,23 @@ for entry in "${SHARD_RES[@]}"; do
 done
 
 for p in "${pids[@]}"; do wait "$p"; done
+
+# A shard whose filter matches nothing is a broken split, not a clean shard. cargo-mutants prints
+# "Found 0 mutants to test" and exits 0; letting that reach the report turned an empty shard into
+# a generic report error (tests/mod.rs and tests/dict_test.rs in ZSTD-2.2), and an older draft
+# skipped it silently. Fail here with the filter, the listed site count and the log.
+for entry in "${SHARD_RES[@]}"; do
+  i=${entry%%:*}; rx=${entry#*:}
+  [ "$rx" = "-" ] && continue
+  log="$STATE/logs/shard${i}_$tag.log"
+  if [ -f "$log" ] && grep -q 'Found 0 mutants to test' "$log"; then
+    printf 'ERROR: shard%s found 0 of %s listed sites (filter \\.rs:%s:); log %s\n' \
+      "$i" "$SITES" "$rx" "$log" >&2
+    printf '%s\tERROR shard%s found 0 of %s listed sites (filter \\.rs:%s:)\n' \
+      "$FILE" "$i" "$SITES" "$rx"
+    exit 2
+  fi
+done
 
 # Guard against a timeout that is too tight to be meaningful. `cargo-mutants` prints the baseline
 # as "Unmutated baseline in Xs build + Ys test"; a cap below three times that Y turns every mutant
@@ -421,8 +487,21 @@ if [ "${#report_args[@]}" -eq 0 ]; then
   exit 2
 fi
 
-if ! report=$(run_xtask mutants report --sites "$SITES" "${report_args[@]}"); then
-  printf '%s\tERROR xtask mutants report failed\n' "$FILE"
+report_err=$(mktemp)
+if ! report=$(run_xtask mutants report --sites "$SITES" "${report_args[@]}" 2>"$report_err"); then
+  report_log="$STATE/logs/xtask-report_$tag.log"
+  {
+    printf 'command: cargo run -q -p xtask -- mutants report --sites %s' "$SITES"
+    for i in "${idx[@]}"; do
+      printf ' --dir /state/out/%s/shard%s' "$tag" "$i"
+    done
+    printf '\nstderr:\n'
+    cat "$report_err"
+  } > "$report_log"
+  printf '%s\tERROR xtask mutants report failed (log %s)\n' "$FILE" "$report_log"
+  cat "$report_log" >&2
+  rm -f "$report_err"
   exit 2
 fi
+rm -f "$report_err"
 printf '%s\n' "$report"

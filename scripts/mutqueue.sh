@@ -46,6 +46,15 @@ export SNAPSHOT
 
 mkdir -p "$STATE/done" "$STATE/logs" "$STATE/tries"
 
+# Site counts come from the same detached snapshot the shards measure. Listing from `$REPO`
+# instead let a queue that ran for hours pair new HEAD line numbers with an older worktree.
+QUEUE_WT="$HOME/.cache/rrl/wt-queue-list"
+git -C "$REPO" worktree remove --force "$QUEUE_WT" >/dev/null 2>&1
+if ! git -C "$REPO" worktree add --detach "$QUEUE_WT" "$SNAPSHOT" >/dev/null 2>&1; then
+  printf 'ERROR: cannot create queue worktree %s at %s\n' "$QUEUE_WT" "$SNAPSHOT" >&2
+  exit 1
+fi
+
 # Files measured first, in the order they were worth measuring: the biggest and the least covered.
 # Everything else under ruzstd/src is appended by `queue()` below, unless it is in LISTED.
 LISTED='match_generator\.rs$|deflate/mod\.rs$|inflate/mod\.rs$|inflate/tables\.rs$|lz4/mod\.rs$|lzma\.rs$|huff0_encoder\.rs$|fse_encoder\.rs$|sequence_section_decoder\.rs$|blocks/compressed\.rs$|huff0_decoder\.rs$|block_decoder\.rs$|frame_decoder\.rs$|decode_buffer\.rs$|fse_decoder\.rs$|sequence_execution\.rs$|decoding/frame\.rs$|frame_compressor\.rs$|frame_header\.rs$|dictionary/mod\.rs$|dictionary/cover\.rs$|dictionary/reservoir\.rs$|blocks/literals_section\.rs$|blocks/sequence_section\.rs$|literals_section_decoder\.rs$|cli/args\.rs$|cli/main\.rs$|parameters\.rs$|ldm\.rs$|cli/bench\.rs$|decoding/legacy\.rs$'
@@ -109,9 +118,10 @@ site_count() {
   # finds their sites either way, but the queue must not pair a cli file with the library surface.
   case "$1" in
     ruzstd/src/cli/*|ruzstd/src/cli.rs) config_opt="--config .cargo/mutants-cli.toml" ;;
+    ruzstd/src/io_nostd.rs) config_opt="--config .cargo/mutants-nostd.toml" ;;
   esac
   out=$(docker run --rm \
-        -v "$REPO:/w" -v "$CARGO_VOLUME:/cargo" \
+        -v "$QUEUE_WT:/w" -v "$CARGO_VOLUME:/cargo" \
         -w /w -u 1000:1000 -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TERM_COLOR=never \
         -e PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
         "$IMAGE" sh -c "cd /w && cargo mutants $config_opt --list --file $1; echo __EXIT=\$?" 2>&1)
@@ -156,8 +166,21 @@ for file in $(queue); do
     continue
   fi
 
-  out=$("$SHARD_SCRIPT" "$file" "$SHARDS" 2>&1 | tail -1)
-  printf '%s\t%s\t%s\n' "$SNAPSHOT" "$file" "$out" >> "$STATE/results.tsv"
+  # Keep the WHOLE output of mutshard, not just the last line: when `cargo run -p xtask`
+  # failed on decoding/decode_buffer.rs, `2>&1 | tail -1` kept only the generic "got 0" line and
+  # threw away the error that explained it. Every run gets a log; a non-zero exit puts the log
+  # path in results.tsv so the failure is diagnosable without re-running.
+  shard_log="$STATE/logs/queue_$key.log"
+  "$SHARD_SCRIPT" "$file" "$SHARDS" >"$shard_log" 2>&1
+  shard_rc=$?
+  out=$(tail -n 1 "$shard_log")
+  if [ "$shard_rc" -ne 0 ] || [ -z "$out" ]; then
+    [ -n "$out" ] || out="ERROR empty output"
+    printf '%s\t%s\tERROR rc=%s log=logs/queue_%s.log: %s\n' \
+      "$SNAPSHOT" "$file" "$shard_rc" "$key" "$out" >> "$STATE/results.tsv"
+  else
+    printf '%s\t%s\t%s\n' "$SNAPSHOT" "$file" "$out" >> "$STATE/results.tsv"
+  fi
   # A shard run that produced no summary is retried, but only twice: a file that keeps failing has
   # to be recorded as failed and left behind, or the queue never converges - the same mistake as the
   # moving-HEAD rule, one layer down.

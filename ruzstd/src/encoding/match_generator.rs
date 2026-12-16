@@ -25131,4 +25131,886 @@ mod mutation_debt {
             assert_eq!(wval, *value, "btree extra {name}");
         }
     }
+
+    fn ofp_digest_ldm(acc: u64, ldm: &OptLdm<'_>) -> u64 {
+        let mut acc = fnv(acc, &(ldm.pos as u64).to_le_bytes());
+        acc = fnv(acc, &(ldm.pos_in_sequence as u64).to_le_bytes());
+        acc = fnv(acc, &ldm.start.to_le_bytes());
+        acc = fnv(acc, &ldm.end.to_le_bytes());
+        acc = fnv(acc, &ldm.offset.to_le_bytes());
+        acc
+    }
+
+    fn ofp_call(
+        block: &[u8],
+        data: &[u8],
+        ip: usize,
+        model: &crate::encoding::opt::PriceModel,
+        mut opt: alloc::vec::Vec<OptNode>,
+        last_pos: usize,
+        opt_level: u8,
+        min_match: u32,
+        sufficient_len: u32,
+        mut ldm: Option<&mut OptLdm<'_>>,
+        dict_tree: Option<&BtTree>,
+        mut tree: Option<&mut BtTree>,
+    ) -> (Option<(usize, OptNode)>, u64) {
+        let mut fallback = bt_ready(7, 7, 1 << 16, 16);
+        fallback.next_to_update = 1 << 20;
+        let tree_ref: &mut BtTree = match tree.as_deref_mut() {
+            Some(t) => t,
+            None => &mut fallback,
+        };
+        let mut matches = alloc::vec::Vec::new();
+        let res = MatchGenerator::opt_forward_pass(
+            tree_ref,
+            model,
+            data,
+            block,
+            ip,
+            &mut opt,
+            last_pos,
+            opt_level,
+            4,
+            min_match,
+            sufficient_len,
+            8,
+            0,
+            &mut matches,
+            ldm.as_deref_mut(),
+            dict_tree,
+        );
+        let mut acc = 0xcbf2_9ce4_8422_2325u64;
+        for node in opt.iter() {
+            acc = opt_node_digest_node(acc, node);
+        }
+        acc = fnv(acc, &(opt.len() as u64).to_le_bytes());
+        acc = match res {
+            Some((end, node)) => {
+                let mut a = fnv(acc, &(end as u64).to_le_bytes());
+                a = opt_node_digest_node(a, &node);
+                a
+            }
+            None => fnv(acc, &u64::MAX.to_le_bytes()),
+        };
+        if let Some(ldm) = ldm.as_deref() {
+            acc = ofp_digest_ldm(acc, ldm);
+        }
+        (res, acc)
+    }
+
+    fn ofp_ldm_of<'a>(seqs: &'a [RawSeq], start: u32, length: u32, offset: u32) -> OptLdm<'a> {
+        let mut ldm = OptLdm::new(seqs);
+        ldm.start = start;
+        ldm.end = start + length;
+        ldm.offset = offset;
+        ldm
+    }
+
+    #[test]
+    fn opt_forward_direct_branches_pins_table_and_result() {
+        let block: alloc::vec::Vec<u8> = (0..96u32).map(|i| b'A' + ((i * 7) % 26) as u8).collect();
+        let data = block.clone();
+        let mut got = alloc::vec::Vec::new();
+
+        // literal update + refinement: diff(1) < 0, with_one < with_more and room in opt[2].
+        let mut model_neg = crate::encoding::opt::PriceModel::new();
+        for _ in 0..200 {
+            model_neg.update_stats(1, b"", 4, 8);
+        }
+        model_neg.set_base_prices(2);
+        assert!(
+            (model_neg.lit_length_price(1, 2) as i32 - model_neg.lit_length_price(0, 2) as i32) < 0
+        );
+        {
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].litlen = 0;
+            opt[0].mlen = 0;
+            opt[0].rep = [1, 4, 8];
+            opt[1].price = 1000
+                + model_neg.literal_price(&block, 0, 2) as i32
+                + model_neg.lit_length_price(1, 2) as i32
+                - model_neg.lit_length_price(0, 2) as i32;
+            opt[1].mlen = 1;
+            opt[1].off_base = 4;
+            opt[1].offset = 1;
+            opt[1].rep = [1, 4, 8];
+            // last_pos = 1 -> refinement extends to 2 and sets last_pos = 2.
+            let (_, acc) = ofp_call(
+                &block, &data, 0, &model_neg, opt, 1, 2, 4, 4095, None, None, None,
+            );
+            got.push(("refine_extend", acc));
+        }
+        {
+            // opt[2] already cheap: with_one < opt[2].price fails, last_pos stays.
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].rep = [1, 4, 8];
+            opt[1].price = 1000
+                + model_neg.literal_price(&block, 0, 2) as i32
+                + model_neg.lit_length_price(1, 2) as i32
+                - model_neg.lit_length_price(0, 2) as i32;
+            opt[1].mlen = 1;
+            opt[1].off_base = 4;
+            opt[1].offset = 1;
+            opt[1].rep = [1, 4, 8];
+            opt[2].price = -1_000_000;
+            opt[2].litlen = 1;
+            opt[2].off_base = 1;
+            opt[2].rep = [1, 4, 8];
+            let (_, acc) = ofp_call(
+                &block, &data, 0, &model_neg, opt, 2, 2, 4, 4095, None, None, None,
+            );
+            got.push(("refine_blocked_price", acc));
+        }
+        {
+            // ip + cur == iend: the refinement guard ip + cur < iend is false.
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].rep = [1, 4, 8];
+            opt[1].price = 2000;
+            opt[1].mlen = 1;
+            opt[1].off_base = 4;
+            opt[1].offset = 1;
+            let (_, acc) = ofp_call(
+                &block, &data, 95, &model_neg, opt, 1, 2, 4, 4095, None, None, None,
+            );
+            got.push(("refine_at_end", acc));
+        }
+        {
+            // previous_match.litlen != 0 and opt_level == 0 both disable the refinement.
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].rep = [1, 4, 8];
+            opt[1].price = 2000;
+            opt[1].litlen = 5;
+            opt[1].mlen = 1;
+            opt[1].off_base = 4;
+            opt[1].offset = 1;
+            let (_, acc) = ofp_call(
+                &block, &data, 0, &model_neg, opt, 2, 2, 4, 4095, None, None, None,
+            );
+            got.push(("refine_prev_litlen", acc));
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].rep = [1, 4, 8];
+            opt[1].price = 2000;
+            let (_, acc) = ofp_call(
+                &block, &data, 0, &model_neg, opt, 2, 0, 4, 4095, None, None, None,
+            );
+            got.push(("refine_opt_level0", acc));
+        }
+        // with_more cheaper than with_one: train ll=2 heavily, ll=1 once.
+        let mut model_more = crate::encoding::opt::PriceModel::new();
+        model_more.update_stats(1, b"", 4, 8);
+        for _ in 0..200 {
+            model_more.update_stats(2, b"", 4, 8);
+        }
+        model_more.set_base_prices(2);
+        {
+            let diff1 =
+                model_more.lit_length_price(1, 2) as i32 - model_more.lit_length_price(0, 2) as i32;
+            assert!(diff1 < 0);
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].rep = [1, 4, 8];
+            opt[1].price = 1000 + model_more.literal_price(&block, 0, 2) as i32 + diff1;
+            opt[1].mlen = 1;
+            opt[1].off_base = 4;
+            opt[1].offset = 1;
+            let (_, acc) = ofp_call(
+                &block,
+                &data,
+                0,
+                &model_more,
+                opt,
+                2,
+                2,
+                4,
+                4095,
+                None,
+                None,
+                None,
+            );
+            got.push(("refine_with_more_cheaper", acc));
+        }
+        // diff(1) == 0: the strict `< 0` guard is false; `<=` and `==` would enter.
+        {
+            let mut model_zero = crate::encoding::opt::PriceModel::new();
+            for _ in 0..200 {
+                model_zero.update_stats(6, b"", 4, 8);
+            }
+            model_zero.set_base_prices(2);
+            assert_eq!(
+                model_zero.lit_length_price(1, 2),
+                model_zero.lit_length_price(0, 2)
+            );
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].litlen = 5;
+            opt[0].mlen = 0;
+            opt[0].rep = [1, 4, 8];
+            let p = 1000
+                + model_zero.literal_price(&block, 0, 2) as i32
+                + model_zero.lit_length_price(6, 2) as i32
+                - model_zero.lit_length_price(5, 2) as i32;
+            opt[1].price = p;
+            opt[1].mlen = 1;
+            opt[1].off_base = 4;
+            opt[1].offset = 1;
+            opt[1].rep = [1, 4, 8];
+            let (_, acc) = ofp_call(
+                &block,
+                &data,
+                0,
+                &model_zero,
+                opt,
+                2,
+                2,
+                4,
+                4095,
+                None,
+                None,
+                None,
+            );
+            got.push(("refine_zero_diff", acc));
+        }
+        // diff(1) > 0: the strict `< 0` guard is false; `>` would enter.
+        {
+            let mut model_pos = crate::encoding::opt::PriceModel::new();
+            model_pos.update_stats(0, b"", 4, 8);
+            for _ in 0..200 {
+                model_pos.update_stats(6, b"", 4, 8);
+            }
+            model_pos.set_base_prices(2);
+            assert!(
+                (model_pos.lit_length_price(1, 2) as i32 - model_pos.lit_length_price(0, 2) as i32)
+                    > 0
+            );
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].litlen = 5;
+            opt[0].mlen = 0;
+            opt[0].rep = [1, 4, 8];
+            let p = 1000
+                + model_pos.literal_price(&block, 0, 2) as i32
+                + model_pos.lit_length_price(6, 2) as i32
+                - model_pos.lit_length_price(5, 2) as i32;
+            opt[1].price = p;
+            opt[1].mlen = 1;
+            opt[1].off_base = 4;
+            opt[1].offset = 1;
+            opt[1].rep = [1, 4, 8];
+            let (_, acc) = ofp_call(
+                &block, &data, 0, &model_pos, opt, 2, 2, 4, 4095, None, None, None,
+            );
+            got.push(("refine_positive_diff", acc));
+        }
+        // with_one == with_more: `<=` at :6687:37 would enter the refinement where `<` does not.
+        {
+            let mut model_eq = crate::encoding::opt::PriceModel::new();
+            model_eq.update_stats(1, b"", 4, 8);
+            for _ in 0..3 {
+                model_eq.update_stats(2, b"", 4, 8);
+            }
+            model_eq.set_base_prices(2);
+            let diff1 =
+                model_eq.lit_length_price(1, 2) as i32 - model_eq.lit_length_price(0, 2) as i32;
+            let delta2 =
+                model_eq.lit_length_price(2, 2) as i32 - model_eq.lit_length_price(1, 2) as i32;
+            assert!(diff1 < 0);
+            assert_eq!(diff1, delta2);
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].litlen = 0;
+            opt[0].mlen = 0;
+            opt[0].rep = [1, 4, 8];
+            opt[1].price = 1000 + model_eq.literal_price(&block, 0, 2) as i32 + diff1;
+            opt[1].mlen = 1;
+            opt[1].off_base = 4;
+            opt[1].offset = 1;
+            opt[1].rep = [1, 4, 8];
+            let (_, acc) = ofp_call(
+                &block, &data, 0, &model_eq, opt, 1, 2, 4, 4095, None, None, None,
+            );
+            got.push(("refine_equal_with_more", acc));
+        }
+        // with_one exactly equals opt[2].price: the strict `<` at :6687:61 is false.
+        {
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].litlen = 0;
+            opt[0].mlen = 0;
+            opt[0].rep = [1, 4, 8];
+            let p = 1000
+                + model_neg.literal_price(&block, 0, 2) as i32
+                + model_neg.lit_length_price(1, 2) as i32
+                - model_neg.lit_length_price(0, 2) as i32;
+            opt[1].price = p;
+            opt[1].mlen = 1;
+            opt[1].off_base = 4;
+            opt[1].offset = 1;
+            opt[1].rep = [1, 4, 8];
+            let with_one = p
+                + model_neg.literal_price(&block, 1, 2) as i32
+                + model_neg.lit_length_price(1, 2) as i32
+                - model_neg.lit_length_price(0, 2) as i32;
+            opt[2].price = with_one;
+            opt[2].litlen = 1;
+            opt[2].off_base = 1;
+            opt[2].rep = [1, 4, 8];
+            let (_, acc) = ofp_call(
+                &block, &data, 0, &model_neg, opt, 2, 2, 4, 4095, None, None, None,
+            );
+            got.push(("refine_equal_opt2", acc));
+        }
+        // Two candidates from tree plus LDM: the second one starts the length loop at
+        // previous_length + 1, not at 1 or at previous_length.
+        {
+            let mut data2 = alloc::vec![b'.'; 80];
+            data2[6..10].copy_from_slice(b"ABCD");
+            data2[26..30].copy_from_slice(b"ABCD");
+            data2[10] = b'X';
+            data2[30] = b'Y';
+            let block2 = data2.clone();
+            let mut tree = bt_ready(7, 7, 1 << 16, 16);
+            tree.base = 0;
+            tree.next_to_update = 26;
+            let h = fast_hash(&data2, 26, 4, tree.hash_log);
+            tree.hash[h] = 6;
+            let node = 6 & tree.mask;
+            tree.nodes[2 * node] = 0;
+            tree.nodes[2 * node + 1] = 0;
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].litlen = 0;
+            opt[0].mlen = 0;
+            opt[0].rep = [0, 0, 0];
+            opt[1].price = crate::encoding::opt::MAX_PRICE;
+            let seqs = [RawSeq {
+                lit_length: 0,
+                match_length: 7,
+                offset: 5,
+            }];
+            let mut ldm = ofp_ldm_of(&seqs, 26, 7, 5);
+            let mut model_multi = crate::encoding::opt::PriceModel::new();
+            model_multi.set_base_prices(2);
+            let (_, acc) = ofp_call(
+                &block2,
+                &data2,
+                25,
+                &model_multi,
+                opt,
+                10,
+                2,
+                4,
+                4095,
+                Some(&mut ldm),
+                None,
+                Some(&mut tree),
+            );
+            got.push(("multi_candidate_second_start_ml", acc));
+        }
+        // price > opt[cur].price: literal update skipped.
+        {
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].rep = [1, 4, 8];
+            opt[1].price = 1;
+            opt[1].litlen = 1;
+            opt[1].off_base = 1;
+            opt[1].rep = [1, 4, 8];
+            let (_, acc) = ofp_call(
+                &block, &data, 0, &model_neg, opt, 2, 2, 4, 4095, None, None, None,
+            );
+            got.push(("literal_update_rejected", acc));
+        }
+        // Repeat-history update at a position that ends a match, both rep-code kinds and both
+        // preceding-litlen states.
+        for (rep, off_base, prev_litlen) in [
+            ([1u32, 4, 8], 4u32, 0u32),
+            ([1, 4, 8], 2, 0),
+            ([1, 4, 8], 7, 0),
+            ([1, 4, 8], 4, 1),
+            ([5, 4, 8], 7, 0),
+            ([5, 4, 8], 2, 3),
+        ] {
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].litlen = prev_litlen;
+            opt[0].mlen = 0;
+            opt[0].rep = rep;
+            opt[1].price = -10000;
+            opt[1].litlen = 0;
+            opt[1].mlen = 1;
+            opt[1].off_base = off_base;
+            opt[1].offset = 7;
+            opt[1].rep = [9, 9, 9];
+            let (_, acc) = ofp_call(
+                &block, &data, 0, &model_neg, opt, 1, 2, 4, 4095, None, None, None,
+            );
+            got.push(("repeat_update", acc));
+        }
+        // opt_level == 0 shortcut at the exact threshold and on both sides of it.
+        for (opt2_extra, use_ldm) in [
+            (128i32, true),
+            (0, true),
+            (1000, true),
+            (300, true),
+            (1, true),
+            (-500, true),
+        ] {
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].litlen = 0;
+            opt[0].mlen = 0;
+            opt[0].rep = [1, 4, 8];
+            let litlen = 1u32;
+            let price = 1000i32
+                .saturating_add(model_neg.literal_price(&block, 0, 0) as i32)
+                .saturating_add(
+                    model_neg.lit_length_price(litlen, 0) as i32
+                        - model_neg.lit_length_price(litlen - 1, 0) as i32,
+                );
+            opt[1].price = crate::encoding::opt::MAX_PRICE;
+            opt[2].price = price.saturating_add(opt2_extra);
+            opt[2].litlen = 1;
+            opt[2].off_base = 1;
+            opt[2].mlen = 0;
+            opt[2].rep = [1, 4, 8];
+            let seqs = [RawSeq {
+                lit_length: 1,
+                match_length: 4,
+                offset: 5,
+            }];
+            let mut ldm = ofp_ldm_of(&seqs, 1, 4, 5);
+            let ldm_opt = if use_ldm { Some(&mut ldm) } else { None };
+            let (_, acc) = ofp_call(
+                &block, &data, 0, &model_neg, opt, 2, 0, 4, 4095, ldm_opt, None, None,
+            );
+            got.push(("level0_shortcut", acc));
+        }
+        // ilimit boundary: ip + cur == ilimit (24) and ilimit + 1.
+        for ip in [23usize, 24, 22] {
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].rep = [1, 4, 8];
+            opt[1].price = crate::encoding::opt::MAX_PRICE;
+            let seqs = [RawSeq {
+                lit_length: 0,
+                match_length: 6,
+                offset: 4,
+            }];
+            let mut ldm = ofp_ldm_of(&seqs, (ip + 1) as u32, 6, 4);
+            let (_, acc) = ofp_call(
+                &block,
+                &data,
+                ip,
+                &model_neg,
+                opt,
+                8,
+                2,
+                4,
+                4095,
+                Some(&mut ldm),
+                None,
+                None,
+            );
+            got.push(("ilimit_boundary", acc));
+        }
+        // LDM argument arithmetic at :6768/:6769 and sufficiency boundaries.
+        {
+            for (ip, start, length, suff) in [
+                (6usize, 7u32, 4u32, 4095u32),
+                (6, 7, 5, 5),
+                (6, 7, 6, 5),
+                (5, 6, 8, 4095),
+            ] {
+                let mut opt = alloc::vec![OptNode::default(); 64];
+                opt[0].price = 1000;
+                opt[0].rep = [1, 4, 8];
+                opt[1].price = crate::encoding::opt::MAX_PRICE;
+                let seqs = [RawSeq {
+                    lit_length: 0,
+                    match_length: length,
+                    offset: 3,
+                }];
+                let mut ldm = ofp_ldm_of(&seqs, start, length, 3);
+                let (_, acc) = ofp_call(
+                    &block,
+                    &data,
+                    ip,
+                    &model_neg,
+                    opt,
+                    8,
+                    2,
+                    4,
+                    suff,
+                    Some(&mut ldm),
+                    None,
+                    None,
+                );
+                got.push(("ldm_args_or_suff", acc));
+            }
+        }
+        // LDM process advancing at curr >= end with a long match clamped by block_remaining.
+        {
+            let seqs = [
+                RawSeq {
+                    lit_length: 0,
+                    match_length: 95,
+                    offset: 5,
+                },
+                RawSeq {
+                    lit_length: 0,
+                    match_length: 0,
+                    offset: 1,
+                },
+            ];
+            let mut ldm = OptLdm::new(&seqs);
+            ldm.start = 7;
+            ldm.end = 7;
+            ldm.offset = 5;
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].rep = [1, 4, 8];
+            opt[1].price = crate::encoding::opt::MAX_PRICE;
+            let (_, acc) = ofp_call(
+                &block,
+                &data,
+                6,
+                &model_neg,
+                opt,
+                8,
+                2,
+                4,
+                4095,
+                Some(&mut ldm),
+                None,
+                None,
+            );
+            got.push(("ldm_block_remaining_clamp", acc));
+        }
+        let expected: [u64; 32] = [
+            16606288458713010033u64,
+            16916679606019953765,
+            4778268556013750960,
+            16745195155571355725,
+            6829138455903613355,
+            4668303349628496759,
+            1742803732940672775,
+            1742803732940672775,
+            12630656074229115168,
+            5357761649790231545,
+            10066900455079387134u64,
+            16745195155571355725,
+            16715752068554858432,
+            3595868940109665916,
+            5131366824956243052,
+            9999785064660678177,
+            4560137203040005328,
+            13617785315901420891,
+            6822217421689138270,
+            13676103446944628430,
+            10577462162072352946,
+            7416498176266486470,
+            3707068815142539946,
+            12225357805810252986,
+            5020523139879122889,
+            12732235076833526009,
+            11520062608081117789,
+            8216931310071614954,
+            16744473068086779643,
+            1659844774613026482,
+            13026567662914896888,
+            3990667934652686570u64,
+        ];
+        assert_eq!(expected.len(), got.len());
+        for (i, ((name, value), &want)) in got.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(want, *value, "ofp case {i} {name}");
+        }
+    }
+
+    fn opt_pass_commit(driver: &mut MatchGeneratorDriver, block: &[u8]) {
+        let mut space = driver.get_next_space();
+        space.clear();
+        space.extend_from_slice(block);
+        driver.commit_space(space);
+    }
+
+    fn opt_pass_record(
+        driver: &mut MatchGeneratorDriver,
+        ldm: Option<&[RawSeq]>,
+    ) -> (u64, alloc::vec::Vec<(usize, usize, usize, u32)>) {
+        let mut seqs = alloc::vec::Vec::new();
+        {
+            let mut cb = |seq: Sequence<'_>| match seq {
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    off_base,
+                } => seqs.push((literals.len(), offset, match_len, off_base.unwrap_or(0))),
+                Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0, 0)),
+            };
+            driver.match_generator.opt_pass(&mut cb, ldm);
+        }
+        let g = &driver.match_generator;
+        let mut acc = 0xcbf2_9ce4_8422_2325u64;
+        acc = fnv(acc, &digest_sequences(&seqs).to_le_bytes());
+        acc = digest_u32s(acc, &g.rep);
+        acc = fnv(acc, &(g.suffix_idx as u64).to_le_bytes());
+        acc = fnv(
+            acc,
+            &(g.bt.as_ref().map_or(0, |t| t.next_to_update) as u64).to_le_bytes(),
+        );
+        acc = fnv(
+            acc,
+            &(g.bt.as_ref().map_or(0, |t| t.next_to_update3) as u64).to_le_bytes(),
+        );
+        (acc, seqs)
+    }
+
+    fn opt_pass_opens_driver(
+        params: &CompressionParameters,
+        hist: &[u8],
+        block: &[u8],
+    ) -> MatchGeneratorDriver {
+        let mut driver = MatchGeneratorDriver::new(256, 1);
+        driver.reset_with(params);
+        opt_pass_commit(&mut driver, hist);
+        driver.match_generator.suffix_idx = hist.len();
+        opt_pass_commit(&mut driver, block);
+        driver
+    }
+
+    #[test]
+    fn opt_pass_direct_branches_pin_sequences_and_state() {
+        use crate::encoding::parameters::Strategy;
+        let params = opt_params(Strategy::BtUltra, 4, 4, 64, 10, 10);
+        let block = battery_xorshift(0x1234, 64);
+        let mut hist = battery_xorshift(0x5678, 128);
+        hist[10..18].copy_from_slice(&block[0..8]);
+        hist[18] ^= 0xff;
+        hist[9] ^= 0x55;
+        let mut got: alloc::vec::Vec<(&'static str, u64)> = alloc::vec::Vec::new();
+
+        // opens_segment condition: streaming slides, exact segments, source_start arithmetic.
+        let opens_cases: [(&str, bool, bool, Option<usize>, Option<usize>); 8] = [
+            ("base_slide_multiple", true, false, None, None),
+            ("slide_not_multiple", true, false, None, Some(30)),
+            ("slide_off", false, false, None, None),
+            ("exact_segment", true, true, None, None),
+            ("abs_equals_source", true, false, None, Some(130)),
+            ("abs_below_source", true, false, None, Some(140)),
+            ("dict_nonzero_diff_source", false, false, Some(10), None),
+            ("dict_zero_equal_source", false, false, Some(0), Some(130)),
+        ];
+        for &(name, slides, exact, dict_end, source_start) in &opens_cases {
+            let mut driver = opt_pass_opens_driver(&params, &hist, &block);
+            let g = &mut driver.match_generator;
+            let abs_start = g.bt.as_ref().unwrap().base + (g.bt_buf.len() - block.len());
+            g.max_window_size = 64;
+            g.streaming_slides = slides;
+            g.stream_segments_exact = exact;
+            if let Some(d) = dict_end {
+                g.dictionary_end = d;
+            }
+            g.source_start = match source_start {
+                Some(s) => s,
+                None => abs_start.saturating_sub(128),
+            };
+            let (acc, _seqs) = opt_pass_record(&mut driver, None);
+            got.push((name, acc));
+        }
+
+        // First block at WINDOW_START_INDEX with block_opens_segment forced on.
+        {
+            let mut driver = MatchGeneratorDriver::new(256, 1);
+            driver.reset_with(&params);
+            opt_pass_commit(&mut driver, &block);
+            let g = &mut driver.match_generator;
+            g.max_window_size = 64;
+            g.source_start = WINDOW_START_INDEX;
+            g.block_opens_segment = true;
+            let (acc, _seqs) = opt_pass_record(&mut driver, None);
+            got.push(("first_block_open", acc));
+        }
+
+        // Attached dictionary at the source's first byte: dictionary_opens covers both
+        // operands of its `&&`.
+        {
+            let marker = b"UNIQUE-MARKER-0123456789";
+            let mut dict = battery_xorshift(0x9999, 128);
+            dict[40..40 + marker.len()].copy_from_slice(marker);
+            let mut source = marker.to_vec();
+            source.extend_from_slice(&battery_xorshift(0xaaaa, 64 - marker.len()));
+            for (name, source_mode, dict_end) in [
+                ("dict_opens_default", 0u8, None),
+                ("dict_opens_diff_source", 1, None),
+                ("dict_opens_zero_end", 2, Some(0usize)),
+            ] {
+                let mut driver = MatchGeneratorDriver::new(256, 1);
+                driver.reset_with(&params);
+                driver.set_dictionary_parameters(params);
+                driver.load_dictionary_content(&dict, false, true, true);
+                opt_pass_commit(&mut driver, &source);
+                let g = &mut driver.match_generator;
+                let abs_start = g.bt.as_ref().unwrap().base + (g.bt_buf.len() - source.len());
+                g.max_window_size = 64;
+                g.streaming_slides = false;
+                g.stream_segments_exact = false;
+                if let Some(d) = dict_end {
+                    g.dictionary_end = d;
+                }
+                match source_mode {
+                    1 => g.source_start = WINDOW_START_INDEX,
+                    2 => g.source_start = abs_start,
+                    _ => {}
+                }
+                let (acc, _seqs) = opt_pass_record(&mut driver, None);
+                got.push((name, acc));
+            }
+        }
+
+        // Sufficient-length equality and above through the LDM candidate store.
+        {
+            let block32 = battery_xorshift(0x7777, 32);
+            for (name, target, mlen) in [
+                ("suff_equal", 5u32, 5u32),
+                ("suff_above", 5, 6),
+                ("suff_below", 5, 4),
+            ] {
+                let mut p = params;
+                p.target_length = Some(target);
+                let mut driver = MatchGeneratorDriver::new(256, 1);
+                driver.reset_with(&p);
+                opt_pass_commit(&mut driver, &block32);
+                let g = &mut driver.match_generator;
+                g.opt_target_length = target;
+                g.bt.as_mut().unwrap().next_to_update = 1 << 30;
+                let seqs = [
+                    RawSeq {
+                        lit_length: 0,
+                        match_length: mlen,
+                        offset: 4,
+                    },
+                    RawSeq {
+                        lit_length: 0,
+                        match_length: 0,
+                        offset: 1,
+                    },
+                ];
+                let (acc, _out) = opt_pass_record(&mut driver, Some(&seqs));
+                got.push((name, acc));
+            }
+        }
+
+        // suff equality with a cheaper tree match just after: jumping straight to the
+        // last stretch differs from letting the forward pass price the alternative.
+        {
+            let alt_block = battery_xorshift(0x7777, 64);
+            let mut alt_hist = battery_xorshift(0x8888, 128);
+            let phrase = alt_block[1..13].to_vec();
+            alt_hist[10..22].copy_from_slice(&phrase);
+            alt_hist[22] ^= 0xff;
+            alt_hist[9] ^= 0x55;
+            let mut p = params;
+            p.target_length = Some(5);
+            let mut driver = opt_pass_opens_driver(&p, &alt_hist, &alt_block);
+            let g = &mut driver.match_generator;
+            g.opt_target_length = 5;
+            let seqs = [
+                RawSeq {
+                    lit_length: 0,
+                    match_length: 5,
+                    offset: 1000,
+                },
+                RawSeq {
+                    lit_length: 0,
+                    match_length: 0,
+                    offset: 1,
+                },
+            ];
+            let (acc, _out) = opt_pass_record(&mut driver, Some(&seqs));
+            got.push(("suff_equal_tree_alt", acc));
+        }
+        // LDM match crossing the block end: block_remaining is the clamp budget.
+        {
+            let block32 = battery_xorshift(0x8888, 32);
+            let mut driver = MatchGeneratorDriver::new(256, 1);
+            driver.reset_with(&params);
+            opt_pass_commit(&mut driver, &block32);
+            let g = &mut driver.match_generator;
+            g.opt_target_length = 64;
+            g.bt.as_mut().unwrap().next_to_update = 1 << 30;
+            let seqs = [
+                RawSeq {
+                    lit_length: 0,
+                    match_length: 4,
+                    offset: 5,
+                },
+                RawSeq {
+                    lit_length: 0,
+                    match_length: 100,
+                    offset: 7,
+                },
+            ];
+            let (acc, _out) = opt_pass_record(&mut driver, Some(&seqs));
+            got.push(("ldm_block_remaining", acc));
+        }
+
+        // Long LDM match over 4096 with target_length above the cap.
+        {
+            let long_block = battery_periodic(0x2323, 5, 4200);
+            let mut p = params;
+            p.target_length = Some(10000);
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            driver.reset_with(&p);
+            opt_pass_commit(&mut driver, &long_block);
+            let g = &mut driver.match_generator;
+            g.opt_target_length = 10000;
+            g.bt.as_mut().unwrap().next_to_update = 1 << 30;
+            let seqs = [
+                RawSeq {
+                    lit_length: 0,
+                    match_length: 4096,
+                    offset: 5,
+                },
+                RawSeq {
+                    lit_length: 0,
+                    match_length: 0,
+                    offset: 1,
+                },
+            ];
+            let (acc, _out) = opt_pass_record(&mut driver, Some(&seqs));
+            got.push(("long_target_cap", acc));
+        }
+
+        let expected: [u64; 18] = [
+            4692037105933879478u64,
+            7429897814120402064u64,
+            7429897814120402064u64,
+            7429897814120402064u64,
+            7429897814120402064u64,
+            7429897814120402064u64,
+            7429897814120402064u64,
+            7429897814120402064u64,
+            8385088239217780887u64,
+            16049957832421926754u64,
+            3144244710384412711u64,
+            3144244710384412711u64,
+            9992833088089480383u64,
+            9615881635629673102u64,
+            11301597822291531104u64,
+            14480037235277813781u64,
+            16935483264553202177u64,
+            5687293040717098083u64,
+        ];
+        assert_eq!(expected.len(), got.len());
+        for (i, ((name, value), &want)) in got.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(want, *value, "opp case {i} {name}");
+        }
+    }
 }

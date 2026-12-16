@@ -3991,3 +3991,66 @@ dict_builder,fuzz_exports,zlib,lz4,lzma -- mutation_debt`) до добавлен
 (`dict_end != 0`, chase второго repeat) — они закрыты новыми батареями.
 
 Гейты: `cargo fmt --all -- --check` чисто; `sh scripts/tests.sh` — зелёный, corpus 90/90.
+
+### Седьмой заход в `match_generator.rs`: `opt_forward_pass`/`opt_pass`, `OptLdm`, `commit_flat_window` (снимок `84695de`, q5)
+
+Полный перезамер очереди не запускался (активна `ZSTD-2.2.39` на `q6`). Вместо него сделан
+локальный обход **299 уникальных q5-выживших записей** целевых групп в
+`rust:1.99.1-bullseye` (по одному сайту через точный diff, откат после каждого; тест-фильтр
+`cargo test --lib --no-default-features --features std --quiet -- mutation_debt`).
+Полностью пройдены `OptLdm` (74 записи), `opt_forward_pass` (67), `opt_pass` (37) и
+`commit_flat_window` (43); обход `add_data` был остановлен после 4 записей, потому что все
+78 записей `add_data` уже учтены четвёртым заходом (69 caught + 9 эквивалентных).
+
+| функция | q5 уникальных | уже ловилось текущими тестами | убито новыми тестами | эквивалентных (новых) | timeout (петли) |
+|---|---:|---:|---:|---:|---:|
+| `OptLdm::next_match` / `process` / `skip_bytes` / `exhausted` | 74 | 70 | 0 | 3 | 1 (`skip_bytes :1273`) |
+| `MatchGenerator::opt_forward_pass` | 67 | 49 | 8 | 1 | 9 |
+| `MatchGenerator::opt_pass` | 37 | 10 | 13 | 7 | 7 |
+| `MatchGenerator::commit_flat_window` | 43 | 41 | 0 | 2 (уже в 4-м заходе) | 0 |
+| `MatchGenerator::add_data` | 78 | (не переснимался; 4/78 в частичном обходе — KILLED) | 0 | 9 (уже в 4-м заходе) | 0 |
+| **итого по пройденным 221** | **221** | **170** | **21** | **11 новых + 2 ранее** | **17** |
+
+Подтверждённые убийства новыми тестами (24 уникальных q5-сайта проверены по одному в
+контейнере с откатом; все 21 ниже падают именно на своей правке):
+
+- `opt_forward_pass` (8): `:6665:37` (`<`→`<=` в `ip + cur < iend`), `:6668:29`
+  (`<`→`<=` в `diff < 0`), `:6687:37` (`<`→`<=` в `with_one < with_more`), `:6729:73`
+  (обе: `/`→`%`, `/`→`*` в `BITCOST_MULTIPLIER / 2`), `:6769:27` (`-`→`+` в
+  `iend - (ip + cur)`), `:6787:31` (`>`→`>=` в `last.length > sufficient_len`), `:6807:37`
+  (`+`→`*` в `previous_length + 1`).
+- `opt_pass` (13): `:6940:66` (обе: `-`→`+`, `-`→`/` в `OPT_NUM - 1`), `:7041:57`
+  (`&&`→`||` в `dictionary_opens`), `:7044:17` (удаление `!` в `stream_segments_exact`),
+  `:7046:36` (все три: `>`→`<`, `==`, `>=` в `abs_block_start > source_start`), `:7047:37`
+  (обе: `-`→`+`, `-`→`/`), `:7047:81` (обе: `+`→`*`, `+`→`-` в `window_bytes + block_bytes`),
+  `:7109:60` (`-`→`+` в `iend - ip`), `:7135:28` (`>`→`>=` в `last.length > sufficient_len`).
+
+Новые test-only тесты в `mod mutation_debt` (100 → 102 теста):
+
+- `opt_forward_direct_branches_pins_table_and_result` (32 случая): прямой вызов
+  `opt_forward_pass` с контролируемыми `PriceModel`, `OptNode`, LDM и деревом. Покрыты
+  ветки literal-обновления и refinement (`opt_level` 0/1/2, `previous_match.litlen`,
+  `ip+cur == iend`, `diff` ноль/отрицательный/положительный, равенство `with_one == with_more`,
+  равенство `with_one == opt[cur+1].price`, обновление `last_pos`), обновление повторов на
+  конце матча, shortcut `opt_level == 0` с точным порогом и обеими сторонами (в том числе
+  `%`/`*` на `BITCOST_MULTIPLIER / 2`), граница `ip+cur == ilimit` и `ilimit + 1`,
+  аргументы LDM-обработки `ip+cur` и `iend-(ip+cur)` с клампом по концу блока, граница
+  `longest.length == sufficient_len`, два кандидата (дерево + LDM) с проверкой
+  `previous_length + 1`.
+- `opt_pass_direct_branches_pin_sequences_and_state` (18 сценариев): `opens_segment` —
+  `streaming_slides`/`stream_segments_exact`, `abs_block_start == source_start`, `abs < source`,
+  неточное кратное `window_bytes + block_bytes`, оба операнда `dictionary_opens` при
+  прикреплённом словаре, первый блок с `block_opens_segment`; `last.length > sufficient_len`
+  при равенстве (LDM-кандидат) и с более дешёвым деревом-альтернативой сразу после;
+  граница `block_remaining` при LDM-матче через конец блока (`iend - ip`); матч 4096 при
+  `target_length = 10000` (cap `OPT_NUM - 1`).
+
+Эквивалентные/ненаблюдаемые новые места — 11 записей в `docs/mutation-equivalents.md`
+(раздел седьмого захода): 3 `OptLdm`, 1 `opt_forward_pass`, 7 `opt_pass`; ещё 2
+`commit_flat_window` (`:9443:36`, `:9528:37`) подтверждены локальным обходом как уже
+описанные в четвёртом заходе. Оставшиеся 17 timeout-записей — мутации-петли
+(`*=`, `-=`, `/=`, `!=` в условиях выхода циклов), они не убиваются утверждением без
+внешнего таймаута и в число убитых не включены.
+
+Гейты: `cargo fmt --all -- --check` чисто; `sh scripts/tests.sh` — зелёный (1203 passed,
++2 к `bfbf7da`), corpus 90/90.

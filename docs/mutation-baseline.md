@@ -4054,3 +4054,56 @@ dict_builder,fuzz_exports,zlib,lz4,lzma -- mutation_debt`) до добавлен
 
 Гейты: `cargo fmt --all -- --check` чисто; `sh scripts/tests.sh` — зелёный (1203 passed,
 +2 к `bfbf7da`), corpus 90/90.
+
+### Восьмой заход в `match_generator.rs`: диапазонные циклы fast/dfast (снимок `84695de`, q5)
+
+Полный перезамер очереди не запускался (активна `ZSTD-2.2.39` на `q6`). По q5-логам
+взяты все `MISSED`/`TIMEOUT` в четырёх диапазонных функциях — **675 записей**
+(`dfast_range_in` 292, `dfast_dict_range_in` 217, `fast_range_in` 85,
+`fast_dict_range_in` 81) — и сначала локально обойдены по одному в
+`rust:1.99.1-bullseye` с откатом после каждого сайта против тестов HEAD `beeeef9`
+(`cargo test --lib --no-default-features --features std --quiet -- mutation_debt`):
+472 записи уже ловились существующими тестами, 200 выживали, 3 были таймаутами.
+Затем по 200 выжившим и 3 таймаутам прогон повторён с новыми батареями восьмого
+захода; оставшиеся 16+1 записей добиты точечно после правки кейсов.
+
+| функция | q5 записей | уже ловилось до захода | выжило до новых тестов | убито новыми тестами | новых эквивалентных | timeout (петли) |
+|---|---:|---:|---:|---:|---:|---:|
+| `MatchGenerator::fast_dict_range_in` | 81 | 58 | 23 | 4 | 19 | 0 |
+| `MatchGenerator::fast_range_in` | 85 | 24 | 61 | 5 | 56 | 0 |
+| `MatchGenerator::dfast_dict_range_in` | 217 | 155 | 60 (+2 timeout) | 34 | 26 | 2 |
+| `MatchGenerator::dfast_range_in` | 292 | 235 | 56 (+1 timeout) | 24 | 32 | 1 |
+| **итого** | **675** | **472** | **200 + 3 timeout** | **67** | **133** | **3** |
+
+Итого по четырём функциям: **539** записей ловятся тестами (472 старыми + 67
+новыми), **133** классифицированы эквивалентными в `docs/mutation-equivalents.md`
+(раздел восьмого захода), **3** — мутанты-петли (`dfast_dict_range_in :8590:16`
+`ip *= ...`, `:8590:40` `ip += ... * 1`, `dfast_range_in :8946:28` `ip -= len`),
+которые не убиваются утверждением без внешнего таймаута.
+
+Новые test-only тесты в `mod mutation_debt` (102 → **105** тестов):
+- `fast_round8_pins_sequences_and_tables` (7 кейсов): extDict floor-гард
+  `dropped + m0 >= prefix` (первый и второй зонд, включая `prefix + dropped`),
+  повтор при `step == 1` и `ip2 == 3`, `cur_idx == 1` под `FOUND_CURR`-вставкой,
+  `at0 == 3` при `dict_end == 3`, малый `block_start` с повтором (переполнения
+  `found_curr - 6`, `ip0 - 16`, `ip0 - 10`).
+- `dfast_dict_round8_pins_sequences_and_tables` (17 кейсов): dropped > 0 для
+  повтора и chase, long source/dict, long3 source/dict, short source/dict;
+  границы `match_long_abs + 8`, `long3_abs ± 8`, `dict_long3` (`at dict_low`,
+  за буфером, `m3 < 8`, несовпадение), overlap-gap `source_start_abs - 1`,
+  chase с расширением и `rep_idx * 4 > buf.len()`, short `abs == dict_low` и
+  несовпадение данных.
+- `dfast_range_round8_pins_sequences_and_tables` (12 кейсов): малые extDict
+  вставки (`to_insert - 8`, `ip - 2*8`, `ip - 2 - 8`), short/long3 на границах
+  `dict_start`/`prefix_start`/`window_low`, обратный catch-up на long3/short,
+  noDict long3 с dropped > 0, граница `at3 == window_low`, noDict catch-up на
+  `window_low`, вставка при `ip == 9` возле `ilimit`, chase при `ip == 6`.
+
+Каждый новый тест проверен отдельными одиночными прогонами в контейнере: падения
+происходят именно в тесте своей батареи (`round8_pins` для
+`fast_round8_pins_sequences_and_tables`, `dfast_dict_round8_pins_sequences_and_tables`,
+`dfast_range_round8_pins_sequences_and_tables`). Продуктовый код не изменялся.
+
+Гейты: `cargo fmt --all -- --check` чисто; `sh scripts/tests.sh` — зелёный
+(1206 passed, +3 к `beeeef9`, 16 в `mt_pool::tests`), 13 сверок с эталоном
+(10 single + 3 mt), corpus 90/90.

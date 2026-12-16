@@ -570,3 +570,42 @@ fn/векторные ветви. Ниже — места, где выживши
 | `encoding/match_generator.rs` | `add_data` `:9647:26` | `keep_from_abs > self.flat_dropped` → `>=` | равенство даёт `excess == 0`: `drain(..0)`, `flat_dropped += 0`, `chain.trim_front(flat_dropped)` с тем же значением — no-op |
 | `encoding/match_generator.rs` | `add_data` `:9779:59` | `bt_buf.len() - WINDOW_START_INDEX` → `+` | для непустого блока `excess = bt_buf.len() - window - data.len()`; при `window >= 1`, `data.len() >= 1` имеем `excess <= bt_buf.len() - 2`, поэтому `min(excess, len-2) == min(excess, len+2) == excess` |
 | `encoding/match_generator.rs` | `add_data` `:9907:24`, `:9910:39`, `:9921:38`, `:9926:36`, `:9931:48` | `<`/`>` → `<=`/`>=` в присваиваниях курсоров и пределов окна | на границе равенства в поле записывается ровно уже стоящее значение (`low_limit = new_low`, `dict_limit = low`, `next_to_insert = low`, `next_to_update = low`), наблюдаемое состояние не меняется |
+
+## `encoding/match_generator.rs` — пятый заход (dfast range, снимок `84695de`, q5)
+
+Локальная проверка новых батарей и разбор выживших в `dfast_range_in` и
+`dfast_dict_range_in`/`dfast_dict_insert`. Строки — из снимка `84695de`. Ниже — места, где
+мутация не меняет наблюдаемого поведения на измеряемой поверхности (без
+`instrumentation`).
+
+| файл | место | мутация | почему эквивалентна / ненаблюдаема |
+|---|---|---|---|
+| `encoding/match_generator.rs` | `dfast_range_in` `:8905`, `:8910`, `:8915`, `:8919`, `:9201`, `:9221`, `:9226`, `:9231`, `:9235`, `:9257`, `:9261` | 21 арифметическая мутация внутри аргументов `ins_trace(...)` | `ins_trace` под `#[cfg(not(feature = "instrumentation"))]` — пустая функция (`let _ = (tag, table, idx);`), аргументы не читаются и состояние таблиц/последовательностей не меняют. В замере `instrumentation` выключен |
+| `encoding/match_generator.rs` | `dfast_range_in` `:8888`, `:9186` | 6 арифметических мутаций аргумента `counters::skipped(...)` (`step - 1`, `next_ip - ip - 1`) | в поверхности без `instrumentation` `counters::skipped` — пустая `#[inline(always)] fn skipped(_n: usize) {}`; аргумент не читается, на наблюдаемое состояние не влияет |
+| `encoding/match_generator.rs` | `dfast_dict_range_in` `:8342:27`, `:8342:31`, `:8342:35`, `:8342:39` | четыре мутации `+` в `ip + 1 + 4 <= iend`: `+`→`*` и `+`→`-` | в цикле `while ip < ilimit` с `ilimit = iend.saturating_sub(8)` при `iend >= 8` выполнено `ip <= iend - 9`, поэтому `ip + 1 + 4 <= iend - 4 < iend` всегда истинно. Формы `(ip * 1) + 4`, `(ip - 1) + 4`, `ip + (1 * 4)` и `ip + 1 - 4` при `ip >= 3` (блок идёт после словаря, `dict_end >= 3`) дают `ip+4`, `ip+3`, `ip+4`, `ip-3` — все `<= iend`, ветка не меняется. Мутация `<=`→`>` не эквивалентна и убивается (`dict_repeat_at_dict_low`) |
+| `encoding/match_generator.rs` | `dfast_range_in` `:9030:22` | `<`→`<=` в `while ip < ilimit` | при входе с `ip == ilimit` тело сразу вычисляет `ip1 = ip + step > ilimit` и делает `break` до любых записей в таблицы и в `found`/`rep`; наблюдение совпадает с невыполнением итерации |
+| `encoding/match_generator.rs` | `dfast_range_in` `:9084:31`, `:9119:31`, `:9136:33` | `>`→`>=` в `match_index_l > dropped`, `match_index_s > dropped`, `match_index_l1 > dropped` | при равенстве `match_index == dropped` соответствующий относительный индекс равен `0`, а следующая проверка `at > window_low` (`short_at > window_low`, `at3 > window_low`) строго отвергает `0`, поскольку `window_low` — `usize`-максимум из `saturating_sub`/`max`, всегда `>= 0`. Кандидат не принимается ни при каком входе; меняется только лишняя арифметика |
+| `encoding/match_generator.rs` | `dfast_range_in` `:9249:30`, `:9249:33`, `:9249:37` | `ip + 4 > iend` в chase-цикле: `+`→`-`, `>`→`==`, `>`→`>=` | цикл исполняется при `ip <= ilimit = iend - 8`, значит `ip + 4 <= iend - 4 < iend` и `ip - 4 <= iend - 4 < iend`; все три сравнения всегда ложны, как и исходное; разрыв цикла определяется только сравнением `read32` |
+
+## `encoding/match_generator.rs` — пятый заход: результаты локальных прогонов
+
+Подтверждённые убийства (48 уникальных q5-сайтов проверено по одному в
+`rust:1.99.1-bullseye`, откат после каждого; тест-команда
+`cargo test --lib --no-default-features --features std --quiet -- mutation_debt`):
+**47 убито**, **1 выжил и разобран как эквивалентный** (`dfast_dict_range_in :8342:31`,
+`+`→`*` в `ip + 1 + 4 <= iend`).
+
+- `dfast_range_in` (38 убито): `:8772` (`>`→`>=`), `:8773`, `:8774`, `:8788`, `:8790`,
+  `:8794`, `:8807`, `:8808`, `:8832`, `:8833`, `:8847`, `:8887`, `:8899`, `:8923` (`<=`→`>`),
+  `:8925` (`||`→`&&`), `:8928`, `:8931` (обе), `:8934`, `:8935`, `:8941`, `:8943`, `:8952`
+  (три: `<`→`<=`, `<`→`==`, `<`→`>`), `:8957`, `:9015`, `:9028`, `:9087`, `:9100`, `:9121`,
+  `:9143`, `:9178`, `:9182`, `:9183`, `:9198`, `:9270`, `:9275`.
+- `dfast_dict_range_in` (9 убито): `:8299`, `:8337`, `:8342` (`<=`→`>`), `:8343`, `:8344`,
+  `:8403` (обе: `+`→`*`, `-`→`+`), `:8423`, `:8595`.
+
+Новые батареи (2 теста в `mod mutation_debt`, всего 96 тестов): 36 кейсов
+`dfast_range_extra_battery` и 6 кейсов `dfast_dict_range_extra_battery`. Обе батареи
+проверены отдельно: каждая падает на своей правке (`:8957:32` для range-батареи и
+`:8299:37` для dict-батареи). Остальные q5-сайты целевых функций (517 всего = 292
+`dfast_range_in` + 217 `dfast_dict_range_in` + 8 `dfast_dict_insert`) в этом заходе
+поштучно не перепроверялись; полный перезамер отложен до очереди q6.

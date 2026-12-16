@@ -479,3 +479,32 @@ fn/векторные ветви. Ниже — места, где выживши
 | `encoding/match_generator.rs` | `BtTree::best_match_within` `:2978:33` | `>` → `>=` в том же присваивании `match_end_idx = match_index + match_length` | то же тождество; граница `match_length == match_end_idx - match_index` даёт `match_end_idx` без изменения, а `best_length`/`best_off_base`/`best` обновляются одинаково |
 | `encoding/match_generator.rs` | `BtTree::get_dict_matches` `:2554:35` | `<` → `<=` в `let bt_low = if self.mask < high.saturating_sub(low) { high - self.mask } else { low };` | при `self.mask == high.saturating_sub(low)` обе ветви дают одно и то же: `high - self.mask == low`; на остальных значениях сравнение совпадает со строгим `<` |
 | `encoding/match_generator.rs` | `BtTree::get_dict_matches` `:2598:28` | `<` → `<=` в `if data[m_rel] < data[c_rel]` | равенство байтов недостижимо: `match_length` получен `count_forward` как длина общего префикса, а выше стоит ранний выход `if curr + match_length >= iend { break; }`; значит сравнение идёт по позициям внутри `data`, где `count_forward` остановился именно на различии, поэтому `data[m_rel] != data[c_rel]` на любом входе |
+
+## `dictionary/reservoir.rs` (`cargo-mutants`, снимок `84695de`)
+
+Замер `ZSTD-2.2.38` (`mut-state-fix`, 4 шарда): 32 сайта, 9 caught / 21 missed / 2 timeout /
+0 unviable, score 0.281. Локальными одиночными прогонами подтверждено 5 убийств (`:51`, `:55`,
+`:71` обе мутации, `:100`); оставшиеся 18 мутантов не различают входы. Строки — из снимка
+`84695de`.
+
+Почему `:91`, `:92`, `:94` и `:103` недостижимы: после первичного заполнения
+`counter = ceil(n / 16) / 16 < n = next` для любого `n >= 1`; при `n == 0` ветка
+`counter == next` падает на `lake_chunks[fastrand::usize(0..0)]` ещё до вычисления `next`.
+Первую итерацию всегда исполняет `else`: `dumpster = Vec::with_capacity(k)` имеет `len == 0`,
+поэтому `source.read(&mut dumpster)` читает в пустой срез и возвращает `Ok(0)`, а `:100`
+(`num_bytes_read == 0`) выходит из цикла. До `next += ...` (`:91`), `next * k` (`:92`),
+`threshold *= ...` (`:94`) и `counter += ...` (`:103`) исполнение не доходит ни при каком
+входе. `threshold` из `:60` читается только в `:91`/`:94`, поэтому его мутации тоже
+ненаблюдаемы.
+
+| файл | место | мутация | почему эквивалентна / недостижима |
+|---|---|---|---|
+| `dictionary/reservoir.rs` | `Reservoir::fill` `:60:57` | `/` → `%`, `/` → `*` в `f64::from(self.k)` | `threshold` читается только в недостижимых `:91`/`:94`; на результат `fill` не влияет |
+| `dictionary/reservoir.rs` | `Reservoir::fill` `:91:22` | `next +=` → `next -=`, `next *=` | тело `if counter == next` недостижимо: до `:91` не доходит исполнение |
+| `dictionary/reservoir.rs` | `Reservoir::fill` `:91:93` | `+ 1` → `- 1`, `* 1` в скипе | та же недостижимая ветка |
+| `dictionary/reservoir.rs` | `Reservoir::fill` `:91:48` | `/` → `%`, `/` → `*` в отношении логарифмов | та же недостижимая ветка |
+| `dictionary/reservoir.rs` | `Reservoir::fill` `:91:62` | `1.0 - threshold` → `+`, `/` | та же недостижимая ветка |
+| `dictionary/reservoir.rs` | `Reservoir::fill` `:92:21` | `* self.k` → `+ self.k`, `/ self.k` | та же недостижимая ветка |
+| `dictionary/reservoir.rs` | `Reservoir::fill` `:94:27` | `threshold *=` → `+=`, `/=` | обновление порога внутри недостижимой ветки |
+| `dictionary/reservoir.rs` | `Reservoir::fill` `:94:58` | `/` → `%`, `/` → `*` в `end_of_lake` | то же: ветка недостижима |
+| `dictionary/reservoir.rs` | `Reservoir::fill` `:103:21` | `counter +=` → `-=`, `*=` | цикл всегда выходит на `:100` в первой итерации, до инкремента счётчика не доходит |

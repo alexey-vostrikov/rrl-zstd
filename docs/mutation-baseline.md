@@ -3613,3 +3613,67 @@ score 0.978; единственный `MISS` эквивалентен.
 правок активна очередь на `q6`). Если 18 недостижимых останутся `MISSED` в `cargo-mutants`,
 ожидаемые цифры — 14 caught / 18 missed / 0 timeout / 0 unviable, score 0.438; в отчёт до
 прогона эти числа не подставляются.
+
+### Долг `decoding/decode_buffer.rs`: срез 2026-12-16 (снимок `84695de`, без полного перезамера)
+
+Исходный перезамер `ZSTD-2.2.38` (`STATE=mut-state-fix`, 4 шарда, снимок `84695de`):
+**104 сайта, 86 caught / 7 missed / 5 timeout / 6 unviable, score 0.878**
+(логи `~/.cache/rrl/mut-state-fix/logs/shard*_decode_buffer.rs.log`).
+
+Продуктовый код не менялся; изменены только тесты.
+В `ruzstd/src/decoding/decode_buffer.rs` (`mod tests`) добавлено 6 тестов:
+- `total_output_and_repeat_boundaries_are_golden` — `total_output` до/после `push`, `repeat`,
+  `drain` и `reset`; `offset == buffer.len()` при счётчике выше окна; границы
+  `end_idx == buf_len`, `bytes_from_dict < match_length` и `bytes_from_dict == match_length`
+  в словарном повторе; убивает `:81` (обе подстановки), `:169`;
+- `drain_to_partial_first_slice_stops_before_second` — кольцо с двумя непустыми срезами и
+  частичная запись первого среза без ошибки; мутант `&& -> ||` проходит во второй срез и
+  меняет возврат, содержимое и остаток буфера (`:306`);
+- `write_all_bytes_does_not_probe_with_empty_slice` — писатель, отвергающий пустой `write`;
+  убивает `:327 < -> <=` на вызове `buf[len..]`;
+- `window_and_drain_return_values_are_exact` — точные возвраты
+  `can_drain_to_window_size`, `drain_to_window_size_writer`, `drain_to_writer`, `read_all`
+  и `Read::read` на пустом буфере (`:193`, `:224`, `:246`, `:251`);
+- `read_and_read_all_terminate_under_watchdog` — цикл чтения до `Ok(0)` под
+  `with_watchdog`; мутанты `can_drain_to_window_size -> Some(1)` и `read_all -> Ok(1)`
+  вечно сообщают прогресс без слива, watchdog завершает процесс с кодом 101, а не ждёт
+  300-секундный потолок;
+- `chunked_repeat_terminates_under_watchdog` — повтор частями под `with_watchdog`; мутант
+  `while copied_counter_left >= 0` (`:124`) зацикливается и падает по watchdog.
+
+Дополнительно, тоже только в тестах:
+- существующий `wouldblock_writer` ограничен 10 000 итерациями на цикл, чтобы
+  `drain_to_window_size_writer -> Ok(1)` и `drain_to_writer -> Ok(1)` (`:224`, `:246`)
+  падали на счётчике, а не висели;
+- существующий `decode_buffer_repeats_overlapping_matches` переведён под `with_watchdog`
+  (тот же `:124`);
+- `with_watchdog` при таймауте печатает сообщение и выходит из процесса с кодом 101:
+  зависшие соседние тесты не могут превратить падение в `TIMEOUT`.
+
+Локальные одиночные прогоны в `rust:1.99.1-bullseye` с откатом из резервной копии,
+фильтр `decode_buffer` (для таймаутов — весь `--lib`):
+
+| сайт | мутация | вердикт локальной проверки |
+|---|---|---|
+| `:81` | `total_output -> 0` | убит `total_output_and_repeat_boundaries_are_golden` |
+| `:81` | `total_output -> 1` | убит там же |
+| `:93` | `>` -> `>=` в `repeat` | **эквивалент**, описан в `docs/mutation-equivalents.md` |
+| `:124` | `>` -> `>=` в `repeat_in_chunks` | был timeout; теперь весь `--lib` завершается `FAILED` за 37 с |
+| `:165` | `<` -> `<=` в `repeat_from_dict` | **эквивалент**, описан в `docs/mutation-equivalents.md` |
+| `:169` | `+=` -> `*=` в `repeat_from_dict` | убит `total_output_and_repeat_boundaries_are_golden` |
+| `193` | `can_drain_to_window_size -> Some(1)` | был timeout; весь `--lib` `FAILED` за 37 с |
+| `:224` | `drain_to_window_size_writer -> Ok(1)` | был timeout; весь `--lib` `FAILED` за 53 с |
+| `:246` | `drain_to_writer -> Ok(1)` | был timeout; весь `--lib` `FAILED` за 67 с |
+| `:251` | `read_all -> Ok(1)` | был timeout; весь `--lib` `FAILED` за 38 с |
+| `:306` | `&&` -> `\|\|` в `drain_to` | убит `drain_to_partial_first_slice_stops_before_second` |
+| `:327` | `<` -> `<=` в `write_all_bytes` | убит `write_all_bytes_does_not_probe_with_empty_slice` |
+
+Гейты: `cargo fmt --all -- --check` чисто; `sh scripts/tests.sh`: **1187 passed, 0 failed**
+(16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), корпус `90/90`
+(`test_decode_corpus_files` зелёный).
+
+Ожидание после перезамера: **не измерено** — полный перезамер в `ZSTD-2.2.39` (на момент
+правок активна очередь на `q6`). Из 98 жизнеспособных сайтов 10 подтверждённо переводятся в
+`caught` (5 бывших `timeout` + 5 бывших `missed`); два (`:93`, `:165`) эквивалентны и останутся
+`MISSED` в `cargo-mutants`. Ожидаемые цифры — **96 caught / 2 missed (эквивалентные) /
+0 timeout / 6 unviable**, score 0.980 (96/98); по убиваемым сайтам 96/96 = 1.000.

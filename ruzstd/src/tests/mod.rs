@@ -32,7 +32,10 @@ where
         Ok(Ok(value)) => value,
         Ok(Err(payload)) => std::panic::resume_unwind(payload),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            panic!("{}: не завершилось за 30 с (watchdog)", what)
+            // The worker is detached and may be spinning forever; leave no chance for the
+            // harness to wait on other hung tests. A non-zero process exit is a test failure.
+            std::eprintln!("{}: не завершилось за 30 с (watchdog)", what);
+            std::process::exit(101);
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             panic!("{}: рабочий поток не отправил результат", what)
@@ -1631,35 +1634,37 @@ fn decode_buffer_window_accounting() {
 /// bytes at offset k is copied in k-byte pieces, and the last piece is shorter.
 #[test]
 fn decode_buffer_repeats_overlapping_matches() {
-    use crate::decoding::decode_buffer::DecodeBuffer;
+    crate::tests::with_watchdog("decode_buffer_repeats_overlapping_matches", || {
+        use crate::decoding::decode_buffer::DecodeBuffer;
 
-    let mut buf = DecodeBuffer::new(4096);
-    buf.push(b"ab");
+        let mut buf = DecodeBuffer::new(4096);
+        buf.push(b"ab");
 
-    // offset 2, length 8: the copy reads bytes it is itself writing.
-    buf.repeat(2, 8).expect("перекрывающееся копирование");
-    assert_eq!(10, buf.len());
-    assert_eq!(b"ababababab", &buf.drain()[..]);
+        // offset 2, length 8: the copy reads bytes it is itself writing.
+        buf.repeat(2, 8).expect("перекрывающееся копирование");
+        assert_eq!(10, buf.len());
+        assert_eq!(b"ababababab", &buf.drain()[..]);
 
-    // Offset 1 is the degenerate case: one byte repeated for the whole length.
-    let mut buf = DecodeBuffer::new(4096);
-    buf.push(b"Q");
-    buf.repeat(1, 32).expect("прогон из одного байта");
-    assert_eq!(33, buf.len());
-    assert!(
-        buf.drain().iter().all(|b| *b == b'Q'),
-        "прогон не из того байта"
-    );
+        // Offset 1 is the degenerate case: one byte repeated for the whole length.
+        let mut buf = DecodeBuffer::new(4096);
+        buf.push(b"Q");
+        buf.repeat(1, 32).expect("прогон из одного байта");
+        assert_eq!(33, buf.len());
+        assert!(
+            buf.drain().iter().all(|b| *b == b'Q'),
+            "прогон не из того байта"
+        );
 
-    // An offset larger than what the buffer holds is an error the caller can see, not a panic.
-    // It is the signature of a truncated frame or a corrupted dictionary id.
-    let mut buf = DecodeBuffer::new(4096);
-    buf.push(b"xy");
-    let err = buf.repeat(5, 3);
-    assert!(
-        err.is_err(),
-        "смещение за пределы буфера обязано быть ошибкой"
-    );
+        // An offset larger than what the buffer holds is an error the caller can see, not a panic.
+        // It is the signature of a truncated frame or a corrupted dictionary id.
+        let mut buf = DecodeBuffer::new(4096);
+        buf.push(b"xy");
+        let err = buf.repeat(5, 3);
+        assert!(
+            err.is_err(),
+            "смещение за пределы буфера обязано быть ошибкой"
+        );
+    });
 }
 
 /// The block decoder's state machine and its two size guards, driven directly.

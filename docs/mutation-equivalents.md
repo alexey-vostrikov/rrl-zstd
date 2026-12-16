@@ -508,3 +508,14 @@ fn/векторные ветви. Ниже — места, где выживши
 | `dictionary/reservoir.rs` | `Reservoir::fill` `:94:27` | `threshold *=` → `+=`, `/=` | обновление порога внутри недостижимой ветки |
 | `dictionary/reservoir.rs` | `Reservoir::fill` `:94:58` | `/` → `%`, `/` → `*` в `end_of_lake` | то же: ветка недостижима |
 | `dictionary/reservoir.rs` | `Reservoir::fill` `:103:21` | `counter +=` → `-=`, `*=` | цикл всегда выходит на `:100` в первой итерации, до инкремента счётчика не доходит |
+
+## `decoding/decode_buffer.rs` (`cargo-mutants`, снимок `84695de`)
+
+Замер `ZSTD-2.2.38` (`mut-state-fix`, 4 шарда): 104 сайта, 86 caught / 7 missed / 5 timeout /
+6 unviable, score 0.878. Два выживших сайта не различают входы (строки — из снимка
+`84695de`):
+
+| файл | место | мутация | почему эквивалентна |
+|---|---|---|---|
+| `decoding/decode_buffer.rs` | `DecodeBuffer::repeat` `:93:24` | `>` → `>=` в `if end_idx > buf_len` | равенство `end_idx == buf_len` означает `start_idx + match_length == buf_len`, а `start_idx = buf_len - offset`, значит `match_length == offset`. Альтернативная ветка `repeat_in_chunks` делает ровно одну итерацию с `chunksize = min(offset, match_length) = match_length` и вызывает `extend_from_within_unchecked(start_idx, match_length)` с теми же аргументами, что и прямая ветка; счётчик кадра и содержимое буфера совпадают. При `match_length == offset == 0` обе ветки — no-op |
+| `decoding/decode_buffer.rs` | `DecodeBuffer::repeat_from_dict` `:165:32` | `<` → `<=` в `if bytes_from_dict < match_length` | в `repeat_from_dict` всегда `offset > buffer.len()`, поэтому `bytes_from_dict = offset - buffer.len() >= 1`. При равенстве `bytes_from_dict == match_length` обе ветки расширяют буфер последними `bytes_from_dict` байтами словаря (`low..high` совпадает с `len - bytes_from_dict..`) и прибавляют к `total_output_counter` одно и то же число. Мутант дополнительно вызывает `repeat(buffer.len(), 0)`: это копирование нулевой длины в непустой уже выделенный буфер, которое не меняет ни длину, ни содержимое, ни счётчик (увеличение на 0) |

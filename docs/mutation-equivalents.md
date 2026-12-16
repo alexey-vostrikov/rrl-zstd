@@ -466,3 +466,16 @@ fn/векторные ветви. Ниже — места, где выживши
 | `encoding/match_generator.rs` | `MatchGenerator::fast_dict_range_in` `:7491:47` | `+` → `-` в `found_curr + 2 + FAST_HASH_READ <= dropped + buf.len()` | при `ip0 <= ilimit = iend - 8` имеем `found_curr + 10 <= dropped + buf.len() - 2`; обе формы всегда истинны (мутация `+`→`*` различается на матче у конца блока и убита) |
 | `encoding/match_generator.rs` | `MatchGenerator::fast_dict_range_in` `:7496:41` | `&&` → `||` в `ip0 >= 2 && ip0 - 2 + FAST_HASH_READ <= iend` | после любого матча `ip0 >= 4 >= 2`, а из `ip0 <= ilimit` следует `ip0 - 2 + 8 <= iend - 2 <= iend`; оба операнда всегда истинны, `&&` и `||` неразличимы |
 | `encoding/match_generator.rs` | `MatchGenerator::fast_dict_range_in` `:7513:37` | второй `||` в chase-условии → `&&` | в цикле `while ip0 <= ilimit` имеем `ip0 + 4 <= iend - 4 <= iend` и `rep_idx = ip0 - offset2 < ip0`, значит `rep_idx + 4 <= iend <= buf.len()`; оба операнда всегда ложны, `||` и `&&` дают `false` |
+
+## `encoding/match_generator.rs` — третий заход (снимок `84695de`, q5)
+
+После golden-батарей optimal-парсера, LDM и btree четыре выживших сайта не различают
+входы (строки — из снимка `84695de`):
+
+| файл | место | мутация | почему эквивалентна |
+|---|---|---|---|
+| `encoding/match_generator.rs` | `BtTree::descend` `:2326:33` | `>` → `>=` в `if match_length > match_end_idx - match_index { match_end_idx = match_index + match_length; }` | при равенстве `match_length == match_end_idx - match_index` присваивание записывает `match_index + (match_end_idx - match_index) == match_end_idx`, то есть уже стоящее значение; при `>` ветка не входит, при `>=` входит и получает то же состояние. Остальные поля и переходы не меняются |
+| `encoding/match_generator.rs` | `BtTree::get_all_matches` `:2780:33` | `>` → `>=` в том же присваивании `match_end_idx = match_index + match_length` | то же тождество: на границе равенства записывается то же значение `match_end_idx`, дальше исполняется общий код сравнения/перехода; наблюдаемое состояние узлов, кандидаты и `next_to_update` совпадают |
+| `encoding/match_generator.rs` | `BtTree::best_match_within` `:2978:33` | `>` → `>=` в том же присваивании `match_end_idx = match_index + match_length` | то же тождество; граница `match_length == match_end_idx - match_index` даёт `match_end_idx` без изменения, а `best_length`/`best_off_base`/`best` обновляются одинаково |
+| `encoding/match_generator.rs` | `BtTree::get_dict_matches` `:2554:35` | `<` → `<=` в `let bt_low = if self.mask < high.saturating_sub(low) { high - self.mask } else { low };` | при `self.mask == high.saturating_sub(low)` обе ветви дают одно и то же: `high - self.mask == low`; на остальных значениях сравнение совпадает со строгим `<` |
+| `encoding/match_generator.rs` | `BtTree::get_dict_matches` `:2598:28` | `<` → `<=` в `if data[m_rel] < data[c_rel]` | равенство байтов недостижимо: `match_length` получен `count_forward` как длина общего префикса, а выше стоит ранний выход `if curr + match_length >= iend { break; }`; значит сравнение идёт по позициям внутри `data`, где `count_forward` остановился именно на различии, поэтому `data[m_rel] != data[c_rel]` на любом входе |

@@ -20,10 +20,15 @@
 # `checksum_integrity` compiles and runs 2 tests with no features and exercises `FrameDecoder`
 # over `&[u8]` and `Vec<u8>`, i.e. `io_nostd::{Read, Write}` and its error paths.
 #
-# The features are not repeated in the test args: cargo-mutants passes `--no-default-features`
-# from this config to both the build and the test command (cargo.rs: `options.no_default_features`).
+# The target filter goes in `additional_cargo_args`, not only in `additional_cargo_test_args`:
+# cargo-mutants adds the latter only for the test phase (cargo.rs: `if phase == Phase::Test`).
+# Without the filter the baseline build (`cargo test --no-run --no-default-features`) compiles
+# EVERY test target and dies on `magicless`/`ldm` (they use std::io::Cursor / std::io::Read with
+# the no_std trait surface) before any mutant runs. Measured in the first fix- attempt: all four
+# shards failed the baseline in 8s with those errors and no outcomes.
+# `--no-default-features` itself is passed by cargo-mutants to every cargo invocation.
 no_default_features = true
 features = []
-additional_cargo_test_args = ["--test=checksum_integrity"]
+additional_cargo_args = ["--test=checksum_integrity"]
 copy_target = true
 build_timeout_multiplier = 4.0

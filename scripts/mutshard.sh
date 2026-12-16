@@ -213,7 +213,10 @@ case "$FILE" in
   ruzstd/src/io_nostd.rs)
     CONFIG_OPT="--config .cargo/mutants-nostd.toml"
     CONFIG_FILE=.cargo/mutants-nostd.toml
-    TEST_ARGS="$(sed -n 's/^additional_cargo_test_args *= *\[\(.*\)\]/\1/p' "$LIST_WT/$CONFIG_FILE" | head -1 | tr -d '"')"
+    # cargo-mutants passes `additional_cargo_test_args` only to the test phase, so the target
+    # filter that keeps the baseline build from compiling every no-std-incompatible integration
+    # test lives in `additional_cargo_args`; read that for the printed surface line.
+    TEST_ARGS="$(sed -n 's/^additional_cargo_args *= *\[\(.*\)\]/\1/p' "$LIST_WT/$CONFIG_FILE" | head -1 | tr -d '"')"
     ;;
   *)
     CONFIG_OPT=""

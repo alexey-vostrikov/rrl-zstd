@@ -519,3 +519,15 @@ fn/векторные ветви. Ниже — места, где выживши
 |---|---|---|---|
 | `decoding/decode_buffer.rs` | `DecodeBuffer::repeat` `:93:24` | `>` → `>=` в `if end_idx > buf_len` | равенство `end_idx == buf_len` означает `start_idx + match_length == buf_len`, а `start_idx = buf_len - offset`, значит `match_length == offset`. Альтернативная ветка `repeat_in_chunks` делает ровно одну итерацию с `chunksize = min(offset, match_length) = match_length` и вызывает `extend_from_within_unchecked(start_idx, match_length)` с теми же аргументами, что и прямая ветка; счётчик кадра и содержимое буфера совпадают. При `match_length == offset == 0` обе ветки — no-op |
 | `decoding/decode_buffer.rs` | `DecodeBuffer::repeat_from_dict` `:165:32` | `<` → `<=` в `if bytes_from_dict < match_length` | в `repeat_from_dict` всегда `offset > buffer.len()`, поэтому `bytes_from_dict = offset - buffer.len() >= 1`. При равенстве `bytes_from_dict == match_length` обе ветки расширяют буфер последними `bytes_from_dict` байтами словаря (`low..high` совпадает с `len - bytes_from_dict..`) и прибавляют к `total_output_counter` одно и то же число. Мутант дополнительно вызывает `repeat(buffer.len(), 0)`: это копирование нулевой длины в непустой уже выделенный буфер, которое не меняет ни длину, ни содержимое, ни счётчик (увеличение на 0) |
+
+## `tests/mod.rs` и `tests/dict_test.rs` (`cargo-mutants`, снимок `84695de`)
+
+После golden-теста генератора и runtime-проверки `assure_*` в `dict_test.rs` и `mod.rs` не
+осталось эквивалентных мутантов: 10 бывших `MISSED` в `raw_dict_source_5000` (`:460`–`:463`) и
+2 замены тел `assure_error_impl`/`assure_decoder_send_sync` (`:99`, `:108`) убиты локальными
+прогонами (таблица — в `docs/mutation-baseline.md`). Остаются только два фантомных сайта вне
+измеряемой поверхности:
+
+| файл | место | мутация | почему вне поверхности |
+|---|---|---|---|
+| `tests/mod.rs` | `impl crate::io_nostd::Read for std::fs::File` `:81:9` | `read -> Ok(0)`, `read -> Ok(1)` (2 сайта) | impl под `#[cfg(all(test, not(feature = "std")))]`. Измеряемая std-поверхность (`.cargo/mutants.toml`: `dict_builder`, `fuzz_exports`, `zlib`, `lz4`, `lzma`, default `std`) его не компилирует, поэтому мутация не меняет ни одного исполняемого теста — это фантомный `MISSED`, а не слабость тестов. Отдельная поверхность `.cargo/mutants-nostd.toml` исполняет `--test=checksum_integrity` (2 теста, без `--lib`), а `--lib --no-default-features` не собирается (67 ошибок: тестовые модули используют `std`); честно покрыть эти два сайта на существующей no_std-поверхности нельзя |

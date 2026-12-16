@@ -3677,3 +3677,66 @@ score 0.978; единственный `MISS` эквивалентен.
 `caught` (5 бывших `timeout` + 5 бывших `missed`); два (`:93`, `:165`) эквивалентны и останутся
 `MISSED` в `cargo-mutants`. Ожидаемые цифры — **96 caught / 2 missed (эквивалентные) /
 0 timeout / 6 unviable**, score 0.980 (96/98); по убиваемым сайтам 96/96 = 1.000.
+
+### Долг `tests/mod.rs` и `tests/dict_test.rs`: срез 2026-12-16 (снимок `84695de`, без полного перезамера)
+
+Исходный перезамер `ZSTD-2.2.38` (`STATE=mut-state-fix`, 4 шарда, снимок `84695de`):
+`ruzstd/src/tests/mod.rs` — **4 сайта, 0 caught / 4 missed / 0 timeout / 0 unviable, score 0.000**;
+`ruzstd/src/tests/dict_test.rs` — **13 сайтов, 0 caught / 10 missed / 0 timeout / 3 unviable,
+score 0.000** (логи `~/.cache/rrl/mut-state-fix/logs/shard*_tests_mod.rs.log` и
+`shard*_tests_dict_test.rs.log`). Оба файла — тестовый код, не поставляемая поверхность;
+продуктовый код не менялся.
+
+Что изменено (только тесты):
+- `ruzstd/src/tests/dict_test.rs`: добавлен отдельный `#[test]
+  raw_dict_source_5000_golden_output_is_pinned`, который пинует выход генератора
+  `raw_dict_source_5000`: длину 5000, первые 16 байт (`0b02e536a14ed61ab049b856add63ffc`),
+  скопированный маркер в `data[2048..2064]`, последние 8 байт и FNV-1a 64 по всем 5000 байтам
+  (`0xd186fba48767c0e2`). Раньше тест построителя считал из генератора и ожидание, и вход,
+  поэтому все 10 мутаций `^=`→`|=`/`&=`, `<<`/`>>` и `>> 24`→`<< 24` (`:460`–`:463`) проходили.
+- `ruzstd/src/tests/mod.rs`: мёртвые хелперы проверки компиляции `assure_error_impl` и
+  `assure_decoder_send_sync` теперь принимают `&mut bool` и выставляют его после проверки
+  coercion `FrameDecoderError -> &dyn std::error::Error`/вызовов трейта и после реальной передачи
+  `FrameDecoder` в рабочий поток (`Send + Sync`); добавлен `#[test]
+  compile_time_assurances_are_observed_at_runtime`, который вызывает оба и проверяет флаги.
+  Замена тела любого хелпера на `()` оставляет флаг `false` и роняет этот тест.
+- Два сайта `ruzstd/src/tests/mod.rs:81:9` в `impl crate::io_nostd::Read for std::fs::File`
+  (`read -> Ok(0)` и `Ok(1)`) остаются вне измеряемой поверхности: код под
+  `#[cfg(all(test, not(feature = "std")))]`, а std-поверхность `.cargo/mutants.toml` включает
+  `std` (и `dict_builder`, требующий `std`), поэтому impl не компилируется и вердикты —
+  фантомные `MISSED`. Отдельная no_std-поверхность `.cargo/mutants-nostd.toml` исполняет только
+  `--test=checksum_integrity`, а `--lib --no-default-features` не собирается (67 ошибок, см.
+  раздел про `io_nostd.rs` выше); обоснование — в `docs/mutation-equivalents.md`.
+
+Локальные одиночные прогоны в `rust:1.99.1-bullseye` с откатом из резервной копии
+(фильтры `compile_time_assurances_are_observed_at_runtime` и
+`raw_dict_source_5000_golden_output_is_pinned`): проверены все 12 убиваемых сайтов,
+**12 подтверждённо убиты**:
+
+| сайт (снимок `84695de`) | мутация | вердикт локальной проверки |
+|---|---|---|
+| `tests/mod.rs:99` | `assure_error_impl` -> `()` | убит `compile_time_assurances_are_observed_at_runtime` |
+| `tests/mod.rs:108` | `assure_decoder_send_sync` -> `()` | убит там же |
+| `tests/dict_test.rs:460:19` | `^=` -> `|=` | убит `raw_dict_source_5000_golden_output_is_pinned` |
+| `tests/dict_test.rs:460:19` | `^=` -> `&=` | убит там же |
+| `tests/dict_test.rs:460:28` | `<<` -> `>>` | убит там же |
+| `tests/dict_test.rs:461:19` | `^=` -> `|=` | убит там же |
+| `tests/dict_test.rs:461:19` | `^=` -> `&=` | убит там же |
+| `tests/dict_test.rs:461:28` | `>>` -> `<<` | убит там же |
+| `tests/dict_test.rs:462:19` | `^=` -> `|=` | убит там же |
+| `tests/dict_test.rs:462:19` | `^=` -> `&=` | убит там же |
+| `tests/dict_test.rs:462:28` | `<<` -> `>>` | убит там же |
+| `tests/dict_test.rs:463:20` | `>>` -> `<<` | убит там же |
+
+Три `UNVIABLE` в `dict_test.rs` — замены тела `raw_dict_source_5000` на `vec![]`/`vec![0]`/
+`vec![1]` (не компилируются), остаются `UNVIABLE` и в score не входят.
+
+Гейты: `cargo fmt --all -- --check` чисто; `sh scripts/tests.sh` — **1189 passed, 0 failed**
+(16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), пропущено 0,
+`tests::decode_corpus::test_decode_corpus_files` зелёный (корпус 90/90).
+
+Ожидание после перезамера: **не измерено** — полный перезамер в `ZSTD-2.2.39` (на момент
+правок активна очередь на `q6`). Ожидаемые цифры: `tests/mod.rs` — 2 caught / 2 missed
+(фантомные, вне std-поверхности) / 0 timeout / 0 unviable, score 0.500; `tests/dict_test.rs` —
+10 caught / 0 missed / 0 timeout / 3 unviable, score 1.000 (10/10 жизнеспособных). В отчёт до
+прогона эти числа не подставляются.

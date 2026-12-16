@@ -95,24 +95,54 @@ impl crate::io_nostd::Read for std::fs::File {
 }
 
 #[cfg(all(test, feature = "std"))]
-#[allow(dead_code)]
-fn assure_error_impl() {
-    // not a real test just there to throw an compiler error if Error is not derived correctly
+fn assure_error_impl(observed: &mut bool) {
+    // The coercion below is the compile-time check; the calls on the trait object make the body
+    // observable at runtime, so replacing the function with `()` cannot pass unnoticed.
 
     use crate::decoding::errors::FrameDecoderError;
-    let _err: &dyn std::error::Error = &FrameDecoderError::NotYetInitialized;
+    use alloc::string::ToString;
+    let error = FrameDecoderError::NotYetInitialized;
+    let dynamic: &dyn std::error::Error = &error;
+    *observed = dynamic.source().is_none() && !dynamic.to_string().is_empty();
 }
 
 #[cfg(all(test, feature = "std"))]
-#[allow(dead_code)]
-fn assure_decoder_send_sync() {
-    // not a real test just there to throw an compiler error if FrameDecoder is Send + Sync
+fn assure_decoder_send_sync(observed: &mut bool) {
+    // Compile-time check that FrameDecoder is Send + Sync, completed by an actual hand-off to a
+    // worker thread. `observed` is set only after the worker has finished, so a body replaced
+    // with `()` leaves it false and the caller's assertion fails.
 
     use crate::decoding::FrameDecoder;
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<FrameDecoder>();
+
+    let (sender, receiver) = std::sync::mpsc::channel();
     let decoder = FrameDecoder::new();
-    std::thread::spawn(move || {
+    let worker = std::thread::spawn(move || {
         drop(decoder);
+        sender.send(()).expect("worker must report completion");
     });
+    worker.join().expect("worker must not panic");
+    receiver.recv().expect("worker must send completion");
+    *observed = true;
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn compile_time_assurances_are_observed_at_runtime() {
+    let mut error_impl = false;
+    assure_error_impl(&mut error_impl);
+    assert!(
+        error_impl,
+        "FrameDecoderError must implement std::error::Error and report a usable Display/source"
+    );
+
+    let mut decoder_send_sync = false;
+    assure_decoder_send_sync(&mut decoder_send_sync);
+    assert!(
+        decoder_send_sync,
+        "FrameDecoder must be Send + Sync and survive being dropped in another thread"
+    );
 }
 
 #[test]

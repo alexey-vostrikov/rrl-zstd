@@ -473,6 +473,45 @@ fn raw_dict_source_5000() -> alloc::vec::Vec<u8> {
 
 #[cfg(all(feature = "dict_builder", feature = "std"))]
 #[test]
+fn raw_dict_source_5000_golden_output_is_pinned() {
+    // The source generator is an input to the expected dictionary bytes, so mutating its shifts
+    // or xors must fail here instead of silently changing both sides of the builder comparison.
+    let data = raw_dict_source_5000();
+    assert_eq!(5000, data.len(), "длина golden-источника");
+    assert_eq!(
+        &[
+            0x0b, 0x02, 0xe5, 0x36, 0xa1, 0x4e, 0xd6, 0x1a, 0xb0, 0x49, 0xb8, 0x56, 0xad, 0xd6,
+            0x3f, 0xfc
+        ][..],
+        &data[..16],
+        "первые 16 байт golden-источника"
+    );
+    assert_eq!(
+        &[
+            0x56, 0x48, 0x94, 0xe0, 0x2f, 0x9a, 0xc4, 0xed, 0x41, 0xa8, 0x1e, 0xe0, 0x38, 0x49,
+            0x2a, 0x4e
+        ][..],
+        &data[2048..2064],
+        "скопированный маркер в epoch 1"
+    );
+    assert_eq!(
+        &[0x0a, 0x93, 0x5c, 0x6e, 0x22, 0x09, 0x1d, 0x8c][..],
+        &data[4992..],
+        "последние 8 байт golden-источника"
+    );
+
+    // FNV-1a 64 over all 5000 bytes: catches any generator mutation that leaves the pinned
+    // slices untouched but changes the stream between them.
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in &data {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    assert_eq!(0xd186_fba4_8767_c0e2u64, hash, "FNV-1a 64 golden-источника");
+}
+
+#[cfg(all(feature = "dict_builder", feature = "std"))]
+#[test]
 fn create_raw_dict_from_source_pins_exact_bytes_and_size_boundaries() {
     use crate::dictionary::create_raw_dict_from_source;
     use alloc::vec::Vec;

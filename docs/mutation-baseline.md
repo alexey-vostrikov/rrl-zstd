@@ -1244,26 +1244,39 @@ Display>::fmt` -> `Ok(())`. Ещё 5 — fn-level замены возвраща�
 запустился, а не вернул нули. Это ошибка измерительного контура, не кода; файл требует
 отдельного перезамера.
 
-Причина по логам не восстанавливается: `mutqueue.sh` берёт от `mutshard.sh` только
-`2>&1 | tail -1` (строка 159), поэтому настоящий текст ошибки `cargo run -p xtask` потерян;
-на будущее — сохранять полный вывод шардинга при ненулевом коде.
+Причина по логам не восстанавливается: `mutqueue.sh` брал от `mutshard.sh` только
+`2>&1 | tail -1` (строка 159), поэтому настоящий текст ошибки `cargo run -p xtask` потерян.
 
-Что проверено 15.12 после сбоя:
+**Закрыто в `ZSTD-2.2.38` (снимок `9ed6124`, `STATE=mut-state-fix`, `SHARD_PREFIX=fix-`).**
+Что проверено после сбоя:
 - тот же список (`list_ruzstd_src_decoding_decode_buffer.rs.txt`, 104 сайта) через
   `docker run ... cargo run -q -p xtask -- mutants shard --shards 4 --file ...` даёт
-  ровно 4 шарда (`0:(17|23|42|...)`, `rc=0`) — содержимое списка не виновато;
+  ровно 4 шарда (`0:(17|23|42|...)`, `rc=0`) — содержимое списка не виновато, и
+  воспроизвести пустой вывод xtask не удалось;
 - версия «правка `mutshard.sh` посреди очереди» для этого файла не подходит: сбой был
   между `09:25` (логи `block_decoder.rs`) и `09:37` (логи `sequence_execution.rs`),
   а последняя правка скрипта — `cecb5fd` в `10:39`. Для `reservoir.rs` (сбой позже)
-  эта причина остаётся рабочей.
-Остаётся кандидат «разовый сбой `docker run` на шаге шардинга, чей stderr ушёл в
-отброшенный хвост вывода» — проверить при починке контура (`ZSTD-2.2.38`).
+  эта причина подтверждается текстом ошибки bash;
+- старый `mapfile` получил 0 строк, то есть процесс xtask не выдал stdout; конкретный
+  stderr того запуска не сохранён нигде (`tail -1` его отбросил), поэтому историческую
+  причину назвать нельзя. Новый контур сохраняет stdout и stderr xtask в
+  `$STATE/logs/xtask-shard_<tag>.log` вместе с `exit`, а `mutqueue.sh` пишет полный
+  вывод каждого `mutshard.sh` в `$STATE/logs/queue_<tag>.log` и при ненулевом коде
+  добавляет в `results.tsv` `ERROR rc=... log=logs/queue_<tag>.log: ...`. Проверено
+  принудительным сбоем (`SHARDS=0`): stderr `mutants: --shards must be at least 1`
+  попал в `xtask-shard` лог и в `results.tsv` через `queue_` лог.
 
-Замер на прежнем снимке всё же есть: `~/.cache/rrl/mut-state/results.tsv` даёт для
-`858fd89` — **100 сайтов, 79 caught / 6 missed / 9 timeout / 6 unviable, score 0.840**
-(четыре лога `shard*_decode_buffer.rs.log` на месте). На `84695de` сайтов 104, так что
-цифра ориентировочная и перезамер нужен, но «неизвестного» файла с нулём вместо замера
-нет.
+Перезамер `decoding/decode_buffer.rs` на 104 сайтах (4 шарда, потолок 300 с):
+
+| caught | missed | timeout | unviable | score |
+|---:|---:|---:|---:|---:|
+| 86 | 7 | 5 | 6 | **0.878** |
+
+Шарды нашли 27 + 26 + 25 + 26 = 104 мутанта; `5 timeout` — настоящие зависания
+(`:124 > -> >= in repeat_in_chunks`, `:193 can_drain_to_window_size -> Some(1)`,
+`:224 drain_to_window_size_writer -> Ok(1)`, `:246 drain_to_writer -> Ok(1)`,
+`:251 read_all -> Ok(1)`), а не обрезанный потолок (базовая линия ~33 с, потолок
+300 с). Прежний замер `858fd89` был 100 сайтов / 0.840.
 
 Второй сбой того же рода случился на `dictionary/reservoir.rs`:
 
@@ -1271,12 +1284,17 @@ Display>::fmt` -> `Ok(())`. Ещё 5 — fn-level замены возвраща�
 scripts/mutshard.sh: строка 382: `-l < "$HOME/.cache/rrl/wt-${SHARD_PREFIX}shard$i/...`
 ```
 
-Причина другая: пока очередь читала `mutshard.sh` (долгий цикл по файлам), агент 2.2.12
-добавил в скрипт 7 строк маршрута `tables.rs`. `bash` читает скрипт по смещениям, и после
-вставки строк начало разбирать текст с середины строки. Ошибка измерительного контура, а не
-кода; файл тоже требует отдельного перезамера. После этого случая правки в `mutshard.sh`
-во время активной очереди нужно откладывать до её конца (или запускать очередь с копией
-скрипта).
+Причина подтверждена текстом ошибки: пока очередь читала `mutshard.sh` (долгий цикл по
+файлам), агент 2.2.12 добавил в скрипт 7 строк маршрута `tables.rs`. `bash` читает
+скрипт по смещениям, и после вставки строк начало разбирать текст с середины строки.
+Ошибка измерительного контура, не кода. Правки в `mutshard.sh` во время активной
+очереди отложены до её конца; перезамер на 32 сайтах:
+
+| caught | missed | timeout | unviable | score |
+|---:|---:|---:|---:|---:|
+| 9 | 21 | 2 | 0 | **0.281** |
+
+(старый замер 0.250 был на другом снимке и другом наборе сайтов).
 
 ### Замер: `decoding/sequence_execution.rs` 0.902 (снимок `84695de`)
 
@@ -3139,12 +3157,26 @@ penalty -> -` роняет `too_different_matches_the_reference_threshold_arithm
 `ruzstd/src/tests/dict_test.rs` (13 сайтов): шарды записали `Found 0 mutants to test` и
 `WARN No mutants found under the active filters`, отчёт упал с `ERROR xtask mutants report
 failed`. При этом `tests/decode_corpus.rs`, `encode_corpus.rs`, `errors_messages.rs`,
-`fuzz_regressions.rs` прошли как «no mutation sites, skipped». Причина — список и шарды
-расходятся на этих двух файлах; сайты находятся в тестовом коде (`#[cfg(test)]`-модули),
-то есть мутации там всё равно ни на что не влияют. Это тот же класс, что сбой
-`decoding/decode_buffer.rs` (ошибка контура замера, не кода). Правку в `mutshard.sh` —
-считать «Found 0 mutants» пометкой SKIPPED, а не ERROR — нужно делать после конца очереди:
-правка скрипта во время очереди уже ломала `dictionary/reservoir.rs`.
+`fuzz_regressions.rs` прошли как «no mutation sites, skipped».
+
+**Причина найдена и закрыта в `ZSTD-2.2.38` (коммит `f4ccd1c`):** `mutshard.sh` строил
+`--list` и pre-flight в `$REPO` (живом HEAD), а шарды — в worktree на `SNAPSHOT=84695de`.
+На `84695de` в `tests/dict_test.rs` нет `raw_dict_source_5000` (файл 452 строки), а в
+`tests/mod.rs` номера строк другие; список же снимался с HEAD, где эти 4 и 13 сайтов уже
+появились. Фильтр `--re '\.rs:<line>:'` в worktree не находил ничего. Теперь list,
+pre-flight и `site_count` работают в отдельном worktree на `SNAPSHOT`, а шард, нашедший
+0 мутантов, падает строкой с фильтром, числом сайтов и логом (не тихое SKIPPED и не
+общий `report failed`).
+
+Перезамер на `f4ccd1c` (исходники те же, что в `b190444`):
+
+| файл | сайтов | caught/missed/timeout/unviable | score | где сайты |
+|---|---:|---|---:|---|
+| `tests/mod.rs` | 4 | 0 / 4 / 0 / 0 | 0.000 | 2 в `impl io_nostd::Read for File` под `cfg(all(test, not(feature = "std")))` (не компилируется на std-поверхности), 2 в `assure_error_impl`/`assure_decoder_send_sync` без вызовов |
+| `tests/dict_test.rs` | 13 | 0 / 10 / 0 / 3 | 0.000 | все в `raw_dict_source_5000`; мутации меняют генератор, от которого тест считает и ожидание, и факт |
+
+Оба файла — тестовый код, не поставляемая поверхность; числа записаны как есть, продукт не
+менялся.
 
 ### Замер `xxhash32.rs` 0.000 — не долг, а неверная поверхность
 
@@ -3334,25 +3366,66 @@ score 0.978; единственный `MISS` эквивалентен.
 `encoding/block_header.rs` (5), `encoding/gzip.rs` (53), `encoding/offset_history.rs` (31),
 `encoding/util.rs` (12). Долга нет.
 
-#### Три файла с 0.000 — не долг, а поверхность
+#### Файлы с 0.000 / вне поверхности
 
-| файл | сайтов | почему 0.000 |
+| файл | сайтов | статус |
 |---|---:|---|
-| `decoding/decseqdump.rs` | 4 | модуль под `#[cfg(feature = "instrumentation")]`, фичи нет в поверхности |
-| `io_nostd.rs` | 55 | модуль под `#[cfg(not(feature = "std"))]`, а поверхность замера включает `std` (`default = ["std"]`, `dict_builder` требует `std`) |
+| `decoding/decseqdump.rs` | 4 | **вне поставляемой поверхности**: модуль объявлен под `#[cfg(feature = "instrumentation")]` (`decoding/mod.rs:18-19`), фичи нет в `.cargo/mutants.toml`, `.cargo/mutants-cli.toml`, `.cargo/mutants-codecs.toml`, `.cargo/mutants-tables.toml` и `.cargo/mutants-nostd.toml`; `scripts/metrics.sh:50-51` исключает `instrumentation` из FEATURES. Включение измерено на `8e7eb09`: +33 реальных MISSED (счётчики, `print_block_sequences`, `debug_dump_tree`, `estimate_block_size`) и +1 фантом под `cfg(not(instrumentation))`, `--lib` покрывает только 19 из 52 сайтов; раздел «Фантомы `feature = "instrumentation"`» выше |
+| `io_nostd.rs` | 55 | **измерен в `ZSTD-2.2.38`** на отдельной поверхности `--no-default-features` (`.cargo/mutants-nostd.toml`, без `dict_builder`): **14 caught / 29 missed / 0 timeout / 12 unviable, score 0.326** (`9ed6124`). Это реальный долг тестов no_std, а не фантом |
 | `xxhash32.rs` | 2 | на момент замера юнит-теста на `xxh32` не было, `--lib` функцию не исполнял; **закрыто `ZSTD-2.2.40`** (`c67faeb`, golden-тест в самом файле), ожидание после перезамера 2 caught = 1.000 |
 
-`io_nostd.rs` требует отдельной поверхности `--no-default-features` (и отдельного
-конфига мутаций); `xxhash32.rs` закрыт тестом (маршрут не нужен); `decseqdump.rs` —
-включения `instrumentation`.
+Поверхность `io_nostd.rs`: `no_default_features = true`, `features = []`,
+`additional_cargo_args = ["--test=checksum_integrity"]`. `--lib` без фич не собирается
+(67 ошибок: тестовый код модулей рассчитывает на `std`), а большинство интеграционных
+целей либо пусты под `cfg(feature=...)`, либо требуют `std::io::Read`; `checksum_integrity`
+собирается и исполняет 2 теста, упражняя `FrameDecoder` над `&[u8]`/`Vec<u8>` и трейты
+`io_nostd::{Read, Write}`. Цель ограничена в `additional_cargo_args`, потому что
+`additional_cargo_test_args` применяется cargo-mutants только к фазе Test: иначе baseline
+собирает все тесты и падает на `magicless`/`ldm` (проверено, 4 шарда FAILED за 8 с).
 
-#### Сбои очереди (нет результата в `results.tsv`)
+#### Сбои очереди: закрыто в `ZSTD-2.2.38`
 
-`decoding/decode_buffer.rs` (`ERROR: xtask did not produce 4 shards (got 0)`),
-`dictionary/reservoir.rs` (bash прочитал изменённый `mutshard.sh` со сдвигом),
-`tests/mod.rs` и `tests/dict_test.rs` (`ERROR xtask mutants report failed`: в `--list`
-4 и 13 сайтов, шарды нашли 0). `blocks/mod.rs`, `encoding/blocks/mod.rs`,
-`encoding/deflate/tables.rs`, `bit_io/mod.rs`, `decoding/mod.rs`, `io_std.rs`, `lib.rs`,
-`encoding/levels/fastest_tests.rs`, `encoding/levels/mod.rs`, `cli/mt_pool/tests.rs`,
-`tests/bit_reader.rs`, `tests/decode_corpus.rs`, `tests/encode_corpus.rs`,
-`tests/errors_messages.rs`, `tests/fuzz_regressions.rs` — `SKIPPED-NO-SITES` (15 файлов).
+Снимок `84695de` дал 4 файла без замера и один фантом (`io_nostd.rs`, 55 сайтов,
+0.000 на std-поверхности). Все они перезамерены через `scripts/mutshard.sh` с
+`SHARD_PREFIX=fix-`, `STATE=~/.cache/rrl/mut-state-fix`; результаты —
+в `~/.cache/rrl/mut-state-fix/results.tsv` (полные логи —
+`~/.cache/rrl/mut-state-fix/logs/queue_*.log`):
+
+| файл | сайтов | caught/missed/timeout/unviable | score | снимок замера |
+|---|---:|---|---:|---|
+| `decoding/decode_buffer.rs` | 104 | 86 / 7 / 5 / 6 | **0.878** | `f4ccd1c` |
+| `dictionary/reservoir.rs` | 32 | 9 / 21 / 2 / 0 | **0.281** | `f4ccd1c` |
+| `tests/mod.rs` | 4 | 0 / 4 / 0 / 0 | **0.000** | `f4ccd1c` |
+| `tests/dict_test.rs` | 13 | 0 / 10 / 0 / 3 | **0.000** | `f4ccd1c` |
+| `io_nostd.rs` | 55 | 14 / 29 / 0 / 12 | **0.326** | `9ed6124`, no_std поверхность |
+
+Факты по каждому сбою:
+- `decoding/decode_buffer.rs`: тот же список 104 сайта через xtask даёт 4 шарда, `rc=0`;
+  старый stderr потерян `tail -1`, поэтому историческая причина «got 0» не
+  восстанавливается. Теперь `mutshard.sh` сохраняет stdout/stderr xtask в
+  `logs/xtask-shard_<tag>.log` и печатает `rc`, а `mutqueue.sh` сохраняет весь вывод в
+  `logs/queue_<tag>.log`; проверено на `SHARDS=0` (`mutants: --shards must be at least 1`
+  в логе и в строке `results.tsv` с путём к логу).
+- `dictionary/reservoir.rs`: подтверждено, что bash читал `mutshard.sh`, изменённый посреди
+  очереди (строка 382); больше скрипты во время активной очереди не правятся.
+- `tests/mod.rs` и `tests/dict_test.rs`: список снимался с живого HEAD, а шарды — в
+  worktree `84695de`; на `84695de` этих строк/кода нет. Теперь list/pre-flight/site_count
+  идут на worktree `SNAPSHOT`; шард с 0 мутантов падает с фильтром/числом сайтов/логом.
+  Перезамер на текущем дереве: все 4+13 сайтов — тестовый код (см. раздел выше), 0.000.
+- `io_nostd.rs`: на std-поверхности 55 фантомов; заведена отдельная поверхность
+  `.cargo/mutants-nostd.toml` (`no_default_features = true`, `features = []`,
+  `additional_cargo_args = ["--test=checksum_integrity"]`). Первая попытка зафиксировала,
+  что `additional_cargo_test_args` не влияет на фазу сборки: все 4 шарда упали на baseline
+  за 8 с на `magicless`/`ldm`; после переноса цели в `additional_cargo_args` получены
+  14/29/0/12.
+- `decoding/decseqdump.rs` (4 сайта, 0.000 в очереди) — **вне поставляемой поверхности**:
+  `#[cfg(feature = "instrumentation")]`, фичи нет ни в одном конфиге мутаций,
+  `scripts/metrics.sh` её исключает; доказательство и цена включения — в разделе
+  «Фантомы `feature = "instrumentation"`» (52 сайта, из них 33 останутся MISSED при
+  включении). Замера на поставляемой поверхности у файла нет и он не требуется.
+
+`blocks/mod.rs`, `encoding/blocks/mod.rs`, `encoding/deflate/tables.rs`, `bit_io/mod.rs`,
+`decoding/mod.rs`, `io_std.rs`, `lib.rs`, `encoding/levels/fastest_tests.rs`,
+`encoding/levels/mod.rs`, `cli/mt_pool/tests.rs`, `tests/bit_reader.rs`,
+`tests/decode_corpus.rs`, `tests/encode_corpus.rs`, `tests/errors_messages.rs`,
+`tests/fuzz_regressions.rs` — `SKIPPED-NO-SITES` (15 файлов), без изменений.

@@ -3925,3 +3925,69 @@ repeat-chase, длинные contiguous/non-contiguous прогоны с рос�
 
 Гейты: `cargo fmt --all -- --check` чисто; `sh scripts/tests.sh` — зелёный (см. отчёт в
 коммите), corpus 90/90.
+
+### Шестой заход в `match_generator.rs`: `fast_range_in`/`fast_dict_range_in`, `OptLdm`, `BtTree` (снимок `84695de`, q5)
+
+Полный перезамер очереди не запускался (активна `ZSTD-2.2.39` на `q6`). Локальные
+одиночные прогоны в `rust:1.99.1-bullseye` с откатом после каждого сайта, тест-фильтр по
+своей батарее или `mutation_debt`:
+
+| функция | q5 выжило | локально проверено (записей) | подтверждённо убито | новых эквивалентных | не перепроверено поштучно |
+|---|---:|---:|---:|---:|---:|
+| `MatchGenerator::fast_range_in` | 85 | 17 | 12 | 8 | 65 |
+| `MatchGenerator::fast_dict_range_in` | 81 | 4 | 3 | 8 | 70 |
+| `OptLdm::process` + `OptLdm::skip_bytes` | 45 (27 + 18) | 24 | 24 | 0 | 21 |
+| `BtTree::get_all_matches` + `best_match_within` | 79 (45 + 34) | 19 | 16 | 3 | 60 |
+| **итого** | **290** | **64** | **55** | **19** | **216** |
+
+Подтверждённые убийства (q5-строки `84695de`):
+
+- `fast_range_in`: `:7634` (`-`→`+` в сегменте), `:7635` (`+`→`-` в `prefix`), `:7648`
+  (`-`→`+` в `overlap_ok`), `:7766` (`+`→`-` в `max_rep` extDict), `:7935`, `:8011`
+  (`m0 > floor` → `>=` в catch-up), `:8104` (`delete !` в `overlap_ok`), `:8106` (обе:
+  `<`→`<=`, `<`→`==`), `:8108` (`||`→`&&`), `:8148` (`>`→`>=` в `else if iend > start`),
+  `:8175` (`-`→`+` в курсоре).
+- `fast_dict_range_in`: `:7377` (`+`→`*` в `next_step`), `:7512` (`||`→`&&`), `:7538`
+  (`>`→`>=` в нижнем `if ip1 > ilimit`). `:7513` (`||`→`&&`) подтверждён выжившим и уже
+  описан в пятом заходе.
+- `OptLdm`: 16 записей `exhausted`/`skip_bytes` из локального скана (`:1262`, `:1267`–`:1273`)
+  и 8 записей `process` (`:1340`, `:1343`, `:1344`, `:1350`, `:1353`, `:1354`, `:1358`,
+  `:1361`) убиты существующими тестами `opt_ldm_*`; новый тест
+  `opt_ldm_zero_span_and_boundary_edges` отдельно убивает `:1268` и `:1271`.
+- `BtTree::get_all_matches`: `:2650` (`curr + mls > iend` → `>=`), `:2694` (`rep_len >
+  sufficient_len` → `>=`), `:2733` (`mlen > sufficient_len` → `>=`), `:2734`
+  (`next_to_update = curr + 1` → `- 1`), `:2790` (`match_length > 4096` → `>=`, на матче ровно
+  4096), `:2795` (`match_length == iend - curr` → `!=`).
+- `BtTree::best_match_within`: `:2916` (`match_index > unsort_limit` → `>=`), `:2919`
+  (очистка хвоста unsorted-стека), `:2928` (`nb_candidates += 1` → `*= 1`), `:2977`
+  (`match_length > best_length` → `==`), `:2978` (`match_end_idx - match_index` → `+`),
+  `:2992` (обе: `4 * ...` → `4 + ...`, `match_length - best_length` → `+`), `:2993` (все три:
+  `>` → `>=`, `-` → `/`, `offset + 1` → `offset * 1`).
+
+Новые test-only тесты в `mod mutation_debt` (теперь 100 тестов в модуле, +4):
+- `fast_extra_edges_pin_sequences_and_tables` (12 кейсов): ветка `dict_end != 0` при пустой
+  `dict_table` и арифметика `window_low_abs`/`dropped`, extDict chase второго repeat с
+  границей `prefix - abs >= 4` (local 6), пересечение границы сегмента `(abs_start ± 2) /
+  in_buff` с переключением `ed_prefix` из `None` в `Some`, catch-up до `source_floor` в обоих
+  парах `ip0`/`ip1`.
+- `fast_dict_extra_edges_pin_sequences_and_tables` (2 кейса): нижний `if ip1 > ilimit` при
+  точном равенстве `ip1 == ilimit` (совпадение на повёрнутом `ip0` должно быть найдено).
+- `opt_ldm_zero_span_and_boundary_edges`: нулевые последовательности в `skip_bytes`, границы
+  `next_match` при точном конце блока и `process` с overshoot/равенством `curr == end` и
+  `min_match == 1`.
+- `btree_extra_edges_pin_tree_state_and_results` (37 кейсов): `curr + mls` за/на конце,
+  границы `rep_len`/`sufficient_len`/`length_to_beat`, repeat до конца, матч дерева >4096 и
+  ровно 4096, кандидат до конца ниже beat, HC3 (`mls == 3`) с дистанцией `1 << 18`, окном,
+  концом и `sufficient_len`, `best_match_within` с концом сегмента, обратной ссылкой, хвостом
+  unsorted-стека (budget 1), точной границей `unsortLimit`, стеком из трёх кандидатов с
+  проверкой бюджета сортировки, directed-gain с offset 1023 (`highbit(offset + 1)` vs
+  `highbit(offset * 1)`) и обновлением `matchEndIdx`.
+
+Новые эквивалентные сайты — 19 записей в `docs/mutation-equivalents.md` (раздел шестого
+захода). Покрытие `mutation_debt`-тестов (llvm-cov, `--lib --features
+dict_builder,fuzz_exports,zlib,lz4,lzma -- mutation_debt`) до добавления новых кейсов давало
+100 % регионов в `OptLdm` и показывало непокрытые строки `get_all_matches` (`:2651`, `:2796`),
+`best_match_within` (`:2960`–`:2961`, обратная ссылка/unsorted) и `fast_range_in`
+(`dict_end != 0`, chase второго repeat) — они закрыты новыми батареями.
+
+Гейты: `cargo fmt --all -- --check` чисто; `sh scripts/tests.sh` — зелёный, corpus 90/90.

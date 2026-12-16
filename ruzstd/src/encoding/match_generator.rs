@@ -27127,4 +27127,1132 @@ mod mutation_debt {
             assert_eq!(wval, *value, "dfast range round8 {name}");
         }
     }
+
+    #[test]
+    fn round9_row_and_flat_edges() {
+        // RowFinder::update_internal: exact threshold inserts every position, a long span keeps
+        // only the 96-position head and the 32-position tail.
+        let data: alloc::vec::Vec<u8> = (0..900u32)
+            .map(|i| (i as u8).wrapping_mul(41).wrapping_add(3))
+            .collect();
+        {
+            let mut finder = RowFinder::new(20, 4, 5, 1 << 20);
+            finder.prepare();
+            let target = WINDOW_START_INDEX + INSERT_SKIP_THRESHOLD;
+            finder.update_internal(&data, target, false);
+            assert_eq!(target, finder.next_to_insert);
+            let inserted = finder.slots.iter().filter(|&&s| s != 0).count();
+            assert!(
+                inserted >= INSERT_SKIP_THRESHOLD - 8,
+                "exact threshold inserted only {}",
+                inserted
+            );
+            assert!(finder.slots.contains(&((target - 1) as u32)));
+            assert!(finder.slots.contains(&200u32));
+        }
+        {
+            let mut finder = RowFinder::new(20, 4, 5, 1 << 20);
+            finder.prepare();
+            let target = WINDOW_START_INDEX + INSERT_SKIP_THRESHOLD + 100;
+            finder.update_internal(&data, target, false);
+            assert_eq!(target, finder.next_to_insert);
+            for pos in [
+                WINDOW_START_INDEX,
+                WINDOW_START_INDEX + 1,
+                WINDOW_START_INDEX + 50,
+                WINDOW_START_INDEX + ROW_MATCH_START_POSITIONS - 1,
+            ] {
+                assert!(
+                    finder.slots.contains(&(pos as u32)),
+                    "head position {} was not inserted",
+                    pos
+                );
+            }
+            assert!(!finder.slots.contains(&100u32), "middle position was kept");
+            for pos in [
+                target - ROW_MATCH_END_POSITIONS,
+                target - ROW_MATCH_END_POSITIONS + 1,
+                target - 1,
+            ] {
+                assert!(
+                    finder.slots.contains(&(pos as u32)),
+                    "tail position {} was not inserted",
+                    pos
+                );
+            }
+            let inserted = finder.slots.iter().filter(|&&s| s != 0).count();
+            assert!(
+                inserted <= ROW_MATCH_START_POSITIONS + ROW_MATCH_END_POSITIONS,
+                "long span inserted {} slots",
+                inserted
+            );
+        }
+
+        // FlatWindow::limit_cursor updates the cursor of whichever window it wraps.
+        {
+            let mut fast = FastWindow::with_hash_log_and_step(1 << 16, 5, 6, true, 2);
+            fast.buf = alloc::vec![0u8; 2000];
+            fast.cur_len = 100;
+            fast.next_to_update = 2;
+            {
+                let mut flat = FlatWindow::Fast(&mut fast);
+                flat.limit_cursor(1500);
+            }
+            let after_first = limited_cursor(2, 1500);
+            assert_ne!(2, after_first);
+            assert_eq!(after_first, fast.next_to_update);
+            {
+                let mut flat = FlatWindow::Fast(&mut fast);
+                flat.limit_cursor(3000);
+            }
+            assert_eq!(limited_cursor(after_first, 3000), fast.next_to_update);
+
+            let mut dfast = DFastWindow::with_hash_logs(1 << 16, 5, 6, 6);
+            dfast.buf = alloc::vec![0u8; 2000];
+            dfast.cur_len = 100;
+            dfast.next_to_update = 2;
+            {
+                let mut flat = FlatWindow::DFast(&mut dfast);
+                flat.limit_cursor(1500);
+            }
+            let after_first = limited_cursor(2, 1500);
+            assert_ne!(2, after_first);
+            assert_eq!(after_first, dfast.next_to_update);
+            {
+                let mut flat = FlatWindow::DFast(&mut dfast);
+                flat.limit_cursor(3000);
+            }
+            assert_eq!(limited_cursor(after_first, 3000), dfast.next_to_update);
+        }
+
+        // DFastWindow::begin_frame: the cursor moves to the end of the buffered history.
+        {
+            let mut dfast = DFastWindow::with_hash_logs(1 << 16, 5, 6, 6);
+            dfast.buf = alloc::vec![0u8; 100];
+            dfast.dropped = 7;
+            dfast.cur_len = 40;
+            dfast.begin_frame();
+            assert_eq!(107, dfast.next_to_update);
+            assert_eq!(0, dfast.cur_len);
+        }
+    }
+
+    #[test]
+    fn round9_btree_dict_matches_edges() {
+        // base != 0: the hash uses `curr - base`, and the child selection reads `curr + len - base`.
+        {
+            let base = 11usize;
+            let mut data = alloc::vec![0xAAu8; 100];
+            let cand_a = base + 20;
+            let cand_b = base + 34;
+            let curr = base + 60;
+            let iend = base + data.len();
+            let s: alloc::vec::Vec<u8> = (0..20u8).map(|i| b'A' + i).collect();
+            data[60..80].copy_from_slice(&s);
+            data[20..28].copy_from_slice(&s[..8]);
+            data[28] = 0x11;
+            data[34..48].copy_from_slice(&s[..14]);
+            data[48] = 0x22;
+            data[90] = 0x05;
+            let mut tree = bt_ready(12, 10, 1 << 16, 16);
+            tree.base = base;
+            let h = fast_hash(&data, curr - base, 4, tree.hash_log);
+            let h_mut = fast_hash(&data, curr + base, 4, tree.hash_log);
+            assert_ne!(h, h_mut, "base mutation must land in another bucket");
+            tree.hash[h] = cand_a as u32;
+            let node_a = cand_a & tree.mask;
+            tree.nodes[2 * node_a + 1] = cand_b as u32;
+            let mut out = alloc::vec::Vec::new();
+            tree.get_dict_matches(&data, curr, iend, 0, 16, 4, base + 2, base + 40, &mut out);
+            let triples: alloc::vec::Vec<(u32, u32, u32)> = out
+                .iter()
+                .map(|m| (m.off_base, m.offset, m.length))
+                .collect();
+            assert_eq!(
+                alloc::vec![
+                    ((curr - cand_a + 3) as u32, (curr - cand_a) as u32, 8u32),
+                    ((curr - cand_b + 3) as u32, (curr - cand_b) as u32, 14u32),
+                ],
+                triples
+            );
+        }
+
+        // bt_low from the mask: a candidate exactly at `high - mask` stops the descent there.
+        {
+            let mut data = alloc::vec![0xAAu8; 300];
+            let s: alloc::vec::Vec<u8> = (0..24u8).map(|i| b'A' + i).collect();
+            let curr = 120usize;
+            data[curr..curr + 24].copy_from_slice(&s);
+            data[66..71].copy_from_slice(&s[..5]);
+            data[71] = 0x01;
+            data[55..63].copy_from_slice(&s[..8]);
+            data[63] = 0x02;
+            data[20..32].copy_from_slice(&s[..12]);
+            data[32] = 0x03;
+            let mut tree = bt_ready(8, 5, 1 << 16, 16);
+            assert_eq!(15, tree.mask);
+            let h = fast_hash(&data, curr, 4, tree.hash_log);
+            tree.hash[h] = 66;
+            let n66 = 66 & tree.mask;
+            tree.nodes[2 * n66] = 55;
+            tree.nodes[2 * n66 + 1] = 55;
+            let n55 = 55 & tree.mask;
+            tree.nodes[2 * n55] = 20;
+            tree.nodes[2 * n55 + 1] = 20;
+            let mut out = alloc::vec::Vec::new();
+            tree.get_dict_matches(&data, curr, data.len(), 0, 16, 4, 2, 70, &mut out);
+            let lengths: alloc::vec::Vec<u32> = out.iter().map(|m| m.length).collect();
+            assert_eq!(alloc::vec![5u32, 8u32], lengths);
+        }
+
+        // A candidate sitting exactly at `low` is not visited (`dict_index > low` is strict).
+        {
+            let mut data = alloc::vec![0xAAu8; 200];
+            let s = b"ABCDEFGHIJKL";
+            let low = 2usize;
+            let curr = 100usize;
+            data[curr..curr + 12].copy_from_slice(s);
+            data[low..low + 12].copy_from_slice(s);
+            data[low + 12] = 0x33;
+            let mut tree = bt_ready(8, 5, 1 << 16, 16);
+            let h = fast_hash(&data, curr, 4, tree.hash_log);
+            tree.hash[h] = low as u32;
+            let mut out = alloc::vec::Vec::new();
+            tree.get_dict_matches(&data, curr, data.len(), 0, 16, 4, low, 40, &mut out);
+            assert!(out.is_empty());
+        }
+
+        // Match of exactly 4096: the early break is strict (`> 4096`).
+        {
+            let curr = 12000usize;
+            let iend = 17000usize;
+            let p = battery_xorshift(0x991, 4200);
+            let mut data = alloc::vec![0xAAu8; iend];
+            data[curr..curr + 4200].copy_from_slice(&p);
+            data[100..100 + 4096].copy_from_slice(&p[..4096]);
+            data[100 + 4096] = p[4096] ^ 0xff;
+            data[5000..5000 + 4100].copy_from_slice(&p[..4100]);
+            data[5000 + 4100] = p[4100] ^ 0xff;
+            let mut tree = bt_ready(10, 15, 1 << 16, 16);
+            let h = fast_hash(&data, curr, 4, tree.hash_log);
+            tree.hash[h] = 100;
+            let n100 = 100 & tree.mask;
+            tree.nodes[2 * n100] = 5000;
+            tree.nodes[2 * n100 + 1] = 5000;
+            let mut out = alloc::vec::Vec::new();
+            tree.get_dict_matches(&data, curr, iend, 0, 16, 4, 2, 5000, &mut out);
+            let lengths: alloc::vec::Vec<u32> = out.iter().map(|m| m.length).collect();
+            assert_eq!(alloc::vec![4096u32, 4100u32], lengths);
+        }
+
+        // Match longer than 4096: the break fires unless the source ends exactly with it.
+        {
+            let curr = 12000usize;
+            let iend = 17000usize;
+            let p = battery_xorshift(0x992, 4300);
+            let mut data = alloc::vec![0xAAu8; iend];
+            data[curr..curr + 4300].copy_from_slice(&p);
+            data[100..100 + 4100].copy_from_slice(&p[..4100]);
+            data[100 + 4100] = p[4100] ^ 0xff;
+            data[5000..5000 + 4200].copy_from_slice(&p[..4200]);
+            data[5000 + 4200] = p[4200] ^ 0xff;
+            let mut tree = bt_ready(10, 15, 1 << 16, 16);
+            let h = fast_hash(&data, curr, 4, tree.hash_log);
+            tree.hash[h] = 100;
+            let n100 = 100 & tree.mask;
+            tree.nodes[2 * n100] = 5000;
+            tree.nodes[2 * n100 + 1] = 5000;
+            let mut out = alloc::vec::Vec::new();
+            tree.get_dict_matches(&data, curr, iend, 0, 16, 4, 2, 5000, &mut out);
+            let lengths: alloc::vec::Vec<u32> = out.iter().map(|m| m.length).collect();
+            assert_eq!(alloc::vec![4100u32], lengths);
+        }
+
+        // `curr + match_length == iend`: the product mutation must break early on a two-byte head.
+        {
+            let curr = 120usize;
+            let iend = 240usize;
+            let s: alloc::vec::Vec<u8> = (0..30u8).map(|i| b'a' + i).collect();
+            let mut data = alloc::vec![0xAAu8; iend];
+            data[curr..curr + 30].copy_from_slice(&s);
+            data[30..32].copy_from_slice(&s[..2]);
+            data[32] = 0x55;
+            data[50..80].copy_from_slice(&s);
+            data[80] = 0x66;
+            let mut tree = bt_ready(8, 7, 1 << 16, 16);
+            assert_eq!(63, tree.mask);
+            let h = fast_hash(&data, curr, 4, tree.hash_log);
+            tree.hash[h] = 30;
+            let n30 = 30 & tree.mask;
+            tree.nodes[2 * n30] = 50;
+            tree.nodes[2 * n30 + 1] = 50;
+            let mut out = alloc::vec::Vec::new();
+            tree.get_dict_matches(&data, curr, iend, 0, 16, 4, 2, 80, &mut out);
+            let lengths: alloc::vec::Vec<u32> = out.iter().map(|m| m.length).collect();
+            assert_eq!(alloc::vec![2u32, 30u32], lengths);
+        }
+    }
+
+    #[test]
+    fn round9_get_all_matches_edges() {
+        // Repeat-offset bound uses `curr - base`: with base != 0 an offset just above it must be
+        // rejected instead of underflowing `curr - rep_offset`.
+        {
+            let base = 10usize;
+            let data = alloc::vec![0xAAu8; 100];
+            let curr = base + 90;
+            let mut tree = bt_ready(8, 8, 1 << 16, 16);
+            tree.base = base;
+            tree.next_to_update = curr;
+            let mut out = alloc::vec::Vec::new();
+            let n = tree.get_all_matches(&data, curr, 8, 4, [105, 0, 0], false, 0, 100, &mut out);
+            assert_eq!(0, n);
+            assert!(out.is_empty());
+        }
+
+        // HC3 distance bound: `curr - match_index3 < 1 << 18` is strict and uses subtraction.
+        for (curr, expect_push) in [(262_144usize, true), (262_145usize, false)] {
+            let mut data = alloc::vec![0xAAu8; curr + 8];
+            data[1..4].copy_from_slice(b"KLW");
+            data[curr..curr + 3].copy_from_slice(b"KLW");
+            data[curr + 3] = 0x55;
+            let mut tree = bt_ready(8, 8, 1 << 20, 20);
+            tree.next_to_update = curr;
+            tree.hash_log3 = 16;
+            tree.hash3 = alloc::vec![0u32; 1 << 16];
+            tree.next_to_update3 = curr;
+            let h3 = zstd_hash3(&data, curr, tree.hash_log3);
+            tree.hash3[h3] = 1;
+            let mut out = alloc::vec::Vec::new();
+            let n = tree.get_all_matches(&data, curr, 8, 3, [0, 0, 0], false, 0, 1000, &mut out);
+            assert_eq!(usize::from(expect_push), n, "HC3 boundary at curr={}", curr);
+            if expect_push {
+                assert_eq!(3, out[0].length);
+                assert_eq!((curr - 1) as u32, out[0].offset);
+            }
+        }
+    }
+
+    #[test]
+    fn round9_get_all_matches_4096_and_end_edges() {
+        // 4096 boundary in get_all_matches: a longer candidate behind the head must still be
+        // reached only when the head does not trigger the early break.
+        let build = |curr: usize, iend: usize, p: Vec<u8>, lengths: [usize; 3]| {
+            let mut data = alloc::vec![0xAAu8; iend];
+            data[curr..curr + p.len()].copy_from_slice(&p);
+            let positions = [100usize, 4500, 9000];
+            for (pos, len) in positions.iter().zip(lengths) {
+                data[*pos..*pos + len].copy_from_slice(&p[..len]);
+                data[*pos + len] = p[len] ^ 0xff;
+            }
+            let mut tree = bt_ready(10, 16, 1 << 20, 20);
+            tree.next_to_update = curr;
+            let h = fast_hash(&data, curr, 4, tree.hash_log);
+            tree.hash[h] = positions[0] as u32;
+            for i in 0..2 {
+                let node = positions[i] & tree.mask;
+                tree.nodes[2 * node] = positions[i + 1] as u32;
+                tree.nodes[2 * node + 1] = positions[i + 1] as u32;
+            }
+            (data, tree)
+        };
+
+        // > 4096 with a longer grandchild: `||`->`&&` and `>`->`==` both continue past 4096.
+        {
+            let curr = 20_000usize;
+            let iend = 26_000usize;
+            let p = battery_xorshift(0x9a1, 4400);
+            let (data, mut tree) = build(curr, iend, p, [4100, 4200, 4300]);
+            let mut out = alloc::vec::Vec::new();
+            let n =
+                tree.get_all_matches(&data, curr, 16, 4, [0, 0, 0], false, 0, 100_000, &mut out);
+            let lengths: alloc::vec::Vec<u32> = out.iter().map(|m| m.length).collect();
+            assert_eq!(1, n);
+            assert_eq!(alloc::vec![4100u32], lengths);
+        }
+
+        // Exactly 4096 with a longer child: the break is strict.
+        {
+            let curr = 20_000usize;
+            let iend = 26_000usize;
+            let p = battery_xorshift(0x9a2, 4400);
+            let (data, mut tree) = build(curr, iend, p, [4096, 4200, 4300]);
+            let mut out = alloc::vec::Vec::new();
+            let n =
+                tree.get_all_matches(&data, curr, 16, 4, [0, 0, 0], false, 0, 100_000, &mut out);
+            assert_eq!(2, n);
+            assert_eq!(
+                alloc::vec![4096u32, 4200u32],
+                out.iter().map(|m| m.length).collect::<Vec<_>>()
+            );
+        }
+
+        // `curr + match_length == iend` with the product mutation: a 2-byte head at curr=120,
+        // iend=240 must not break before the 30-byte child.
+        {
+            let curr = 120usize;
+            let iend = 240usize;
+            let s: alloc::vec::Vec<u8> = (0..30u8).map(|i| b'a' + i).collect();
+            let mut data = alloc::vec![0xAAu8; iend];
+            data[curr..curr + 30].copy_from_slice(&s);
+            data[30..32].copy_from_slice(&s[..2]);
+            data[32] = 0x55;
+            data[50..80].copy_from_slice(&s);
+            data[80] = 0x66;
+            let mut tree = bt_ready(8, 8, 1 << 20, 20);
+            tree.next_to_update = curr;
+            let h = fast_hash(&data, curr, 4, tree.hash_log);
+            tree.hash[h] = 30;
+            let n30 = 30 & tree.mask;
+            tree.nodes[2 * n30] = 50;
+            tree.nodes[2 * n30 + 1] = 50;
+            let mut out = alloc::vec::Vec::new();
+            let n =
+                tree.get_all_matches(&data, curr, 16, 4, [0, 0, 0], false, 0, 100_000, &mut out);
+            assert_eq!(2, n);
+            assert_eq!(
+                alloc::vec![2u32, 30u32],
+                out.iter().map(|m| m.length).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn round9_best_match_within_equal_length_edges() {
+        // Two candidates of the same length: the closer one must not replace the incumbent when
+        // the outer comparison is strict.
+        let pos = 120usize;
+        let mut data = alloc::vec![0xAAu8; 300];
+        let s = b"ABCDEFGH";
+        data[pos..pos + 8].copy_from_slice(s);
+        data[pos + 8] = 0x33;
+        data[30..38].copy_from_slice(s);
+        data[38] = 0x11;
+        data[60..68].copy_from_slice(s);
+        data[68] = 0x12;
+        let mut tree = bt_ready(8, 8, 1 << 20, 20);
+        tree.next_to_update = pos;
+        let h = fast_hash(&data, pos, 4, tree.hash_log);
+        tree.hash[h] = 30;
+        let n30 = 30 & tree.mask;
+        tree.nodes[2 * n30] = 60;
+        tree.nodes[2 * n30 + 1] = 60;
+        let got = tree.best_match_within(&data, pos, data.len(), 16, 4);
+        assert_eq!(Some((pos - 30, 8)), got);
+    }
+
+    #[test]
+    fn round9_driver_state_and_trait_edges() {
+        use crate::encoding::parameters::Strategy;
+        use crate::encoding::Matcher;
+
+        // set_compressed_literals reaches the driver, the matcher and the price model.
+        {
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            driver.set_compressed_literals(false);
+            assert!(!driver.compressed_literals);
+            assert!(!driver.match_generator.compressed_literals);
+            driver
+                .match_generator
+                .price_model
+                .rescale_freqs(b"etaoin", 1);
+            assert_eq!(0, driver.match_generator.price_model.sums().0);
+        }
+
+        // reset_for_frame keeps the dfast window only when every condition holds.
+        {
+            let params = test_params(Strategy::DFast, false, Some(10), Some(10), Some(4));
+            let level = CompressionLevel::numeric(1);
+            let marker = alloc::vec![0x5Au8; 24];
+            let make_ready = || {
+                let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+                driver.reset_with(&params);
+                let dfast = driver.match_generator.dfast.as_mut().unwrap();
+                dfast.buf.extend_from_slice(&marker);
+                dfast.dropped = 5;
+                driver
+            };
+            let mut driver = make_ready();
+            Matcher::reset_for_frame(&mut driver, &params, level, true);
+            let dfast = driver.match_generator.dfast.as_ref().unwrap();
+            assert_eq!(5, dfast.dropped, "window should have been kept");
+            assert_eq!(marker, &dfast.buf[dfast.buf.len() - marker.len()..]);
+            assert_eq!(5 + dfast.buf.len(), dfast.next_to_update);
+
+            let mut driver = make_ready();
+            Matcher::reset_for_frame(&mut driver, &params, level, false);
+            let dfast = driver.match_generator.dfast.as_ref().unwrap();
+            assert_eq!(0, dfast.dropped, "window should have been rebuilt");
+            assert!(dfast.buf.is_empty());
+        }
+
+        // reset_impl sizes dict_table_cap from both logs through the reference's formula.
+        {
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            let params = test_params(
+                Strategy::Lazy { depth: 2 },
+                false,
+                Some(10),
+                Some(5),
+                Some(4),
+            );
+            driver.reset_with(&params);
+            assert_eq!(1usize << 13, driver.match_generator.dict_table_cap);
+
+            let params = test_params(
+                Strategy::Lazy { depth: 2 },
+                false,
+                Some(5),
+                Some(10),
+                Some(4),
+            );
+            driver.reset_with(&params);
+            assert_eq!(1usize << 11, driver.match_generator.dict_table_cap);
+        }
+
+        // take_pooled picks the first buffer large enough and leaves smaller ones in the pool.
+        {
+            let mut driver = MatchGeneratorDriver::new(8, 1);
+            driver.vec_pool = alloc::vec![alloc::vec![0u8; 4], alloc::vec![0u8; 16]];
+            let got = driver.take_pooled(8);
+            assert_eq!(8, got.len());
+            assert_eq!(1, driver.vec_pool.len());
+            assert_eq!(4, driver.vec_pool[0].capacity());
+        }
+
+        // Matcher::set_rep_offsets forwards to the matcher.
+        {
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            driver.match_generator.rep = [1, 4, 8];
+            Matcher::set_rep_offsets(&mut driver, [7, 11, 13]);
+            assert_eq!([7, 11, 13], driver.match_generator.rep);
+        }
+
+        // Matcher::reset_with_parameters uses the explicit parameters, not the level.
+        {
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            let p1 = test_params(Strategy::Fast, false, Some(10), Some(10), Some(4));
+            driver.reset_with(&p1);
+            let p2 = test_params(Strategy::DFast, false, Some(9), Some(9), Some(4));
+            Matcher::reset_with_parameters(&mut driver, &p2, CompressionLevel::numeric(1));
+            assert!(driver.match_generator.dfast.is_some());
+            assert!(driver.match_generator.fast.is_none());
+            assert_eq!(Some(p2), driver.match_generator.dfast_parameters);
+        }
+
+        // job_ldm_applies is true only with an LDM state and a strategy below btopt.
+        {
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            let params = test_params(
+                Strategy::Lazy { depth: 2 },
+                false,
+                Some(10),
+                Some(10),
+                Some(4),
+            );
+            driver.reset_with(&params);
+            assert!(!Matcher::job_ldm_applies(&driver));
+            driver.set_ldm(Some(crate::encoding::ldm::LdmParams::new(16)));
+            assert!(Matcher::job_ldm_applies(&driver));
+        }
+
+        // precompute_job_ldm fills the job store from the buffered history plus the input.
+        {
+            let history = ldm_data(40);
+            let input = ldm_data(200);
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            let params = test_params(Strategy::DFast, false, Some(10), Some(10), Some(4));
+            driver.reset_with(&params);
+            driver.set_ldm(Some(dummy_ldm().params));
+            {
+                let dfast = driver.match_generator.dfast.as_mut().unwrap();
+                dfast.buf = history.clone();
+                dfast.dropped = 0;
+            }
+            Matcher::precompute_job_ldm(&mut driver, &input);
+            let mut store = driver.match_generator.job_ldm.take().expect("job store");
+            let got = store.take_block(240, 16);
+
+            let mut ldm = dummy_ldm();
+            let mut window = history.clone();
+            window.extend_from_slice(&input);
+            let want = ldm.generate_job(&window, 0, 40, 40 + input.len());
+            assert_eq!(want, got);
+        }
+
+        // set_dictionary_entropy_tables installs a seed only when all four tables are present.
+        {
+            let huff =
+                crate::huff0::huff0_encoder::HuffmanTable::build_from_data(&b"aaabbbccdddeee"[..]);
+            let counts_data: alloc::vec::Vec<u8> = (0..64u8).map(|i| i % 7).collect();
+            let fse = crate::fse::fse_encoder::build_table_from_data(
+                counts_data.iter().copied(),
+                5,
+                false,
+            );
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            Matcher::set_dictionary_entropy_tables(
+                &mut driver,
+                Some(&huff),
+                Some(&fse),
+                Some(&fse),
+                Some(&fse),
+            );
+            driver.match_generator.price_model.rescale_freqs(b"abab", 1);
+            assert!(!driver.match_generator.price_model.is_predef());
+        }
+
+        // seed_history appends the bytes to the flat window without marking a dictionary.
+        {
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            let params = test_params(Strategy::DFast, false, Some(10), Some(10), Some(4));
+            driver.reset_with(&params);
+            let content = b"rounded-history-content-1234567890";
+            Matcher::seed_history(&mut driver, content);
+            let dfast = driver.match_generator.dfast.as_ref().unwrap();
+            assert!(dfast.buf.ends_with(content));
+            assert_eq!(0, dfast.dict_end);
+        }
+
+        // set_streaming_slides, set_stream_segments_exact and reset_stream_segment touch state.
+        {
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            Matcher::set_streaming_slides(&mut driver, true);
+            assert!(driver.match_generator.streaming_slides);
+            Matcher::set_streaming_slides(&mut driver, false);
+            assert!(!driver.match_generator.streaming_slides);
+
+            driver.match_generator.stream_segment_pos = 77;
+            driver.match_generator.stream_segment_pending_opens = true;
+            Matcher::set_stream_segments_exact(&mut driver, true);
+            assert!(driver.match_generator.stream_segments_exact);
+            assert_eq!(0, driver.match_generator.stream_segment_pos);
+            assert!(!driver.match_generator.stream_segment_pending_opens);
+
+            driver.match_generator.stream_segment_pos = 55;
+            driver.match_generator.stream_segment_pending_opens = true;
+            Matcher::reset_stream_segment(&mut driver);
+            assert_eq!(0, driver.match_generator.stream_segment_pos);
+            assert!(!driver.match_generator.stream_segment_pending_opens);
+        }
+
+        // skip_matching resets the flat-window cursors through the Matcher impl.
+        {
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            let params = test_params(Strategy::DFast, false, Some(10), Some(10), Some(4));
+            driver.reset_with(&params);
+            driver.match_generator.suffix_idx = 7;
+            driver.match_generator.last_idx_in_sequence = 8;
+            driver.match_generator.insert_idx = 9;
+            driver.match_generator.lazy_skipping = true;
+            Matcher::skip_matching(&mut driver);
+            assert_eq!(0, driver.match_generator.suffix_idx);
+            assert_eq!(0, driver.match_generator.last_idx_in_sequence);
+            assert_eq!(0, driver.match_generator.insert_idx);
+            assert!(!driver.match_generator.lazy_skipping);
+        }
+
+        // ldm_params reports the installed parameters and job_ldm_exhausted tracks the store.
+        {
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            assert_eq!(None, driver.ldm_params());
+            let mut params = crate::encoding::ldm::LdmParams::new(16);
+            params.min_match_length = 16;
+            driver.set_ldm(Some(params));
+            assert_eq!(Some(params), driver.ldm_params());
+            assert!(!driver.job_ldm_exhausted());
+            driver.match_generator.job_ldm = Some(crate::encoding::ldm::RawSeqStore::new(
+                alloc::vec::Vec::new(),
+            ));
+            assert!(driver.job_ldm_exhausted());
+            driver.match_generator.job_ldm =
+                Some(crate::encoding::ldm::RawSeqStore::new(alloc::vec![
+                    RawSeq {
+                        lit_length: 4,
+                        match_length: 16,
+                        offset: 8,
+                    }
+                ]));
+            assert!(!driver.job_ldm_exhausted());
+        }
+
+        // block_size clamps the slice to the window.
+        {
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            driver.set_window_size(SLICE_SIZE);
+            assert_eq!(SLICE_SIZE, Matcher::block_size(&driver));
+            driver.set_window_size(4096);
+            assert_eq!(4096, Matcher::block_size(&driver));
+        }
+    }
+
+    #[test]
+    fn round9_hash_chain_find_best_edges() {
+        // Two candidates: a 5-byte head and an 8-byte older match. The probe offsets use
+        // `ip - base`, so the test runs with a non-zero base.
+        for (base, data_len, head_len) in [(10usize, 220usize, 5usize), (10, 430, 4)] {
+            let mut data = alloc::vec![0xAAu8; data_len];
+            let s: alloc::vec::Vec<u8> = (0..12u8).map(|i| b'a' + i).collect();
+            let curr = base + 100;
+            let head = base + 60;
+            let old = base + 30;
+            data[100..108].copy_from_slice(&s[..8]);
+            data[60..60 + head_len].copy_from_slice(&s[..head_len]);
+            data[60 + head_len] = s[head_len] ^ 0xff;
+            data[30..38].copy_from_slice(&s[..8]);
+            data[38] = s[8] ^ 0xff;
+            let mut hc = HashChain::new(8, 8, 4, 4, 16);
+            hc.next_to_update = curr as u32;
+            let hash_mask = hc.hash.len() - 1;
+            let h = HashChain::hash_ptr(&data, curr - base, hc.hash_log, hc.mls) & hash_mask;
+            hc.hash[h] = head as u32;
+            let chain_mask = hc.chain.len() - 1;
+            hc.chain[head & chain_mask] = old as u32;
+            let got = hc.find_best(&data, base, curr, base, false, false);
+            assert_eq!(Some((curr - old, 8)), got, "base={} len={}", base, data_len);
+        }
+    }
+
+    #[test]
+    fn round9_search_tail_and_candidate_edges() {
+        // search_tail adds the row hash cache only when a row finder is installed.
+        {
+            let mut g = MatchGenerator::new(1024);
+            assert_eq!(SEARCH_TAIL, g.search_tail());
+            let mut row = RowFinder::new(10, 4, 5, 1 << 16);
+            row.prepare();
+            g.row = Some(row);
+            assert_eq!(SEARCH_TAIL + ROW_HASH_CACHE_SIZE, g.search_tail());
+        }
+
+        // hash_candidate_at walks at most chain_depth + 1 candidates; the fourth one here is
+        // longer and must not be reached when chain_depth == 2.
+        {
+            let mut data = alloc::vec![0xAAu8; 120];
+            let s = b"ABCDEFGHIJ";
+            data[80..90].copy_from_slice(s);
+            data[40..44].copy_from_slice(&s[..4]);
+            data[44] = 0x11;
+            data[30..34].copy_from_slice(&s[..4]);
+            data[34] = 0x12;
+            data[20..24].copy_from_slice(&s[0..4]);
+            data[24] = 0x13;
+            data[10..20].copy_from_slice(s);
+            data[90] = 0xAA;
+            let mut g = extend_generator(&data, 80, 0);
+            g.min_match = 4;
+            g.chain_depth = 2;
+            {
+                let entry = &mut g.window[0];
+                let key = entry.suffixes.short_key(&data[80..]);
+                entry.suffixes.slots[key] = 41;
+                entry.suffixes.chain[40] = 31;
+                entry.suffixes.chain[30] = 21;
+                entry.suffixes.chain[20] = 11;
+            }
+            assert_eq!(Some((40, 4)), g.hash_candidate_at::<false>(80));
+        }
+
+        // first_repeat_candidate_at accepts a repeat that starts exactly four bytes before the
+        // segment end (`remaining < MATCH_ACCEPT_LEN` is strict).
+        {
+            let data: alloc::vec::Vec<u8> = (0..24).map(|i| b'a' + (i % 3)).collect();
+            let mut g = extend_generator(&data, 10, 0);
+            g.rep = [3, 0, 0];
+            g.segment_end = Some(14);
+            assert_eq!(Some((3, 4)), g.first_repeat_candidate_at(10, 1));
+            g.segment_end = None;
+            assert!(g.first_repeat_candidate_at(10, 1).is_some());
+        }
+
+        // hc_candidate_at keeps a loaded dictionary's low limit, so a candidate below it is not
+        // searched even when it would match.
+        {
+            let mut data = alloc::vec![0xAAu8; 100];
+            let pattern = b"ABCDEFGHIJ";
+            data[38..48].copy_from_slice(pattern);
+            data[80..90].copy_from_slice(pattern);
+            let mut g = extend_generator(&data, 80, 0);
+            let mut hc = HashChain::new(8, 8, 4, 4, 16);
+            let mut flat = alloc::vec![0u8, 0u8];
+            flat.extend_from_slice(&data);
+            let h = HashChain::hash_ptr(&flat, 82, hc.hash_log, hc.mls) & (hc.hash.len() - 1);
+            hc.hash[h] = 40;
+            hc.next_to_update = 82;
+            hc.dict_low = 50;
+            hc.dict_end = 60;
+            g.hc = Some(hc);
+            assert_eq!(None, g.hc_candidate_at(80));
+        }
+    }
+
+    #[test]
+    fn round9_evaluate_probe_and_dict_fill_edges() {
+        // probe_byte_matches answers false on a mismatching or missing byte.
+        {
+            assert!(MatchGenerator::probe_byte_matches(b"abcd", b"zabcd", 1, 3));
+            assert!(!MatchGenerator::probe_byte_matches(b"abcd", b"zabce", 1, 3));
+            assert!(!MatchGenerator::probe_byte_matches(b"abcd", b"zabc", 1, 3));
+        }
+
+        // evaluate_at accepts a four-byte match and rejects a three-byte one.
+        {
+            let mut data = alloc::vec![0xAAu8; 60];
+            let s = b"ABCDEFGH";
+            data[40..48].copy_from_slice(s);
+            data[30..34].copy_from_slice(&s[..4]);
+            data[34] = b'X';
+            data[20..23].copy_from_slice(&s[..3]);
+            data[23] = b'Y';
+            let g = extend_generator(&data, 40, 0);
+            assert_eq!(Some((10, 4)), g.evaluate_at(40, 10));
+            assert_eq!(None, g.evaluate_at(40, 20));
+        }
+
+        // fast_fill_dict's inner bounds check is strict: a position ending exactly at the
+        // buffer end is still inserted.
+        {
+            let data: alloc::vec::Vec<u8> = (0..40u32)
+                .map(|i| (i as u8).wrapping_mul(37).wrapping_add(9))
+                .collect();
+            let mut fast = FastWindow::with_hash_log_and_step(1 << 16, 5, 12, true, 2);
+            fast.buf = data.clone();
+            fast.dropped = 0;
+            fast.next_to_update = 0;
+            let (hlog, expected) = fill_oracle_fast_dict(&fast, 3, 42, 0);
+            MatchGenerator::fast_fill_dict(&mut fast, 3, 42, 0);
+            assert_eq!(hlog, fast.dict_hlog);
+            assert_eq!(expected, fast.dict_table);
+        }
+
+        // ldm_applies requires an LDM state with the ordinary (non-opt) parser.
+        {
+            let mut g = MatchGenerator::new(1024);
+            assert!(!g.ldm_applies());
+            g.ldm = Some(dummy_ldm());
+            assert!(g.ldm_applies());
+            g.bt_opt = true;
+            assert!(!g.ldm_applies());
+        }
+    }
+
+    #[test]
+    fn round9_ldm_start_boundary_edges() {
+        let run = |lit_length: u32| -> alloc::vec::Vec<(usize, usize, usize)> {
+            let data: alloc::vec::Vec<u8> = (0..12u8).map(|i| i.wrapping_mul(13) + 3).collect();
+            let mut g = MatchGenerator::new(1024);
+            g.add_data(data, SuffixStore::with_capacity(64), |_, _| {});
+            g.block_opens_frame = false;
+            g.block_opens_segment = false;
+            g.job_ldm = Some(crate::encoding::ldm::RawSeqStore::new(alloc::vec![
+                RawSeq {
+                    lit_length,
+                    match_length: 0,
+                    offset: 0,
+                }
+            ]));
+            let mut events = alloc::vec::Vec::new();
+            let mut cb = |seq: Sequence<'_>| match seq {
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    ..
+                } => events.push((literals.len(), offset, match_len)),
+                Sequence::Literals { literals } => events.push((literals.len(), 0, 0)),
+            };
+            g.start_matching_with_ldm(&mut cb);
+            events
+        };
+        let at_end = run(12);
+        let overrun = run(13);
+        assert_ne!(
+            at_end, overrun,
+            "lit_end == block_end must still run the literal segment"
+        );
+
+        // A long match that ends exactly at block_end is valid and must be emitted.
+        {
+            let data: alloc::vec::Vec<u8> = b"abcabcabcabc".to_vec();
+            let mut g = MatchGenerator::new(1024);
+            g.add_data(data, SuffixStore::with_capacity(64), |_, _| {});
+            g.block_opens_frame = false;
+            g.block_opens_segment = false;
+            g.job_ldm = Some(crate::encoding::ldm::RawSeqStore::new(alloc::vec![
+                RawSeq {
+                    lit_length: 6,
+                    match_length: 6,
+                    offset: 3,
+                }
+            ]));
+            let mut events = alloc::vec::Vec::new();
+            let mut cb = |seq: Sequence<'_>| match seq {
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    ..
+                } => events.push((literals.len(), offset, match_len)),
+                Sequence::Literals { literals } => events.push((literals.len(), 0, 0)),
+            };
+            g.start_matching_with_ldm(&mut cb);
+            assert!(
+                events
+                    .iter()
+                    .any(|&(_, offset, len)| offset == 3 && len == 6),
+                "long match at block_end missing: {:?}",
+                events
+            );
+        }
+    }
+
+    #[test]
+    fn round9_ldm_over_flat_literal_tail_edges() {
+        // A literal segment ending exactly at block_len is still compressed; an overrun breaks
+        // immediately and lets the tail range emit the whole block's literals.
+        let run = |lit_length: u32| -> alloc::vec::Vec<(usize, usize, usize)> {
+            let data: alloc::vec::Vec<u8> = (0..12u8).map(|i| i.wrapping_mul(13) + 3).collect();
+            let mut buf = alloc::vec![0u8, 0u8];
+            buf.extend_from_slice(&data);
+            let mut fast = fast_window_for(buf, 0, data.len(), 1 << 16);
+            let mut rep = [1u32, 4, 8];
+            let mut ldm = dummy_ldm();
+            let mut job = Some(crate::encoding::ldm::RawSeqStore::new(alloc::vec![
+                RawSeq {
+                    lit_length,
+                    match_length: 0,
+                    offset: 0,
+                }
+            ]));
+            let mut events = alloc::vec::Vec::new();
+            let mut cb = |seq: Sequence<'_>| match seq {
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    ..
+                } => events.push((literals.len(), offset, match_len)),
+                Sequence::Literals { literals } => events.push((literals.len(), 0, 0)),
+            };
+            {
+                let mut flat = FlatWindow::Fast(&mut fast);
+                MatchGenerator::ldm_over_flat(&mut flat, &mut ldm, &mut job, 4, &mut rep, &mut cb);
+            }
+            events
+        };
+        assert_ne!(
+            run(12),
+            run(13),
+            "lit_end == block_len must still run the literal segment"
+        );
+    }
+
+    #[test]
+    fn round9_prefix_count_and_mismatch_edges() {
+        // count_match_back_at: four remaining bytes are enough, three are not.
+        {
+            let data: alloc::vec::Vec<u8> = (0..21u8).map(|i| b'a' + (i % 3)).collect();
+            let g = extend_generator(&data, 17, 0);
+            assert_eq!(4, g.count_match_back_at(17, 3));
+            let g = extend_generator(&data, 18, 0);
+            assert_eq!(0, g.count_match_back_at(18, 3));
+        }
+
+        // common_prefix_len_from: short slices must take the slow branch, not read eight bytes.
+        {
+            assert_eq!(0, MatchGenerator::common_prefix_len_from(b"abcdefg", 1, 0));
+            assert_eq!(0, MatchGenerator::common_prefix_len_from(b"abcdefgh", 1, 0));
+            assert_eq!(
+                12,
+                MatchGenerator::common_prefix_len_from(b"aaaaaaaaaaaaaaaa", 4, 0)
+            );
+        }
+
+        // common_prefix_len_words accumulates the chunk offset by eight.
+        {
+            let a: alloc::vec::Vec<u8> = (0..24u8).map(|i| i.wrapping_mul(11)).collect();
+            let mut b = a.clone();
+            b[17] ^= 0x55;
+            assert_eq!(17, MatchGenerator::common_prefix_len_words(&a, &b));
+        }
+    }
+
+    #[test]
+    fn round9_probe_stats_roundtrip() {
+        let _ = probe_stats::take();
+        probe_stats::bump();
+        probe_stats::bump();
+        assert_eq!(2, probe_stats::take());
+        assert_eq!(0, probe_stats::take());
+    }
+
+    #[test]
+    fn round9_driver_commit_start_and_opt_edges() {
+        use crate::encoding::parameters::Strategy;
+        use crate::encoding::Matcher;
+
+        // commit_space prefers a pooled suffix store that is large enough.
+        {
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            let params = test_params(
+                Strategy::Lazy { depth: 2 },
+                false,
+                Some(10),
+                Some(10),
+                Some(4),
+            );
+            driver.reset_with(&params);
+            driver.suffix_pool = alloc::vec![
+                SuffixStore::with_capacity(2048),
+                SuffixStore::with_capacity(1024),
+            ];
+            Matcher::commit_space(&mut driver, alloc::vec![0u8; 1000]);
+            assert_eq!(1, driver.suffix_pool.len());
+        }
+
+        // start_matching takes the LDM path while the job store still has sequences.
+        {
+            let data: alloc::vec::Vec<u8> = (0..12u8)
+                .map(|i| i.wrapping_mul(17).wrapping_add(5))
+                .collect();
+            let params = test_params(Strategy::DFast, false, Some(10), Some(10), Some(4));
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            driver.reset_with(&params);
+            let mut space = driver.get_next_space_sized(data.len());
+            space.clear();
+            space.extend_from_slice(&data);
+            Matcher::commit_space(&mut driver, space);
+            driver.match_generator.ldm = Some(dummy_ldm());
+            driver.match_generator.job_ldm =
+                Some(crate::encoding::ldm::RawSeqStore::new(alloc::vec![
+                    RawSeq {
+                        lit_length: 2,
+                        match_length: 5,
+                        offset: 7,
+                    }
+                ]));
+            let mut events = alloc::vec::Vec::new();
+            let mut cb = |seq: Sequence<'_>| match seq {
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    ..
+                } => events.push((literals.len(), offset, match_len)),
+                Sequence::Literals { literals } => events.push((literals.len(), 0, 0)),
+            };
+            Matcher::start_matching(&mut driver, &mut cb);
+            assert!(
+                events
+                    .iter()
+                    .any(|&(_, offset, len)| offset == 7 && len == 5),
+                "job LDM sequence missing: {:?}",
+                events
+            );
+        }
+
+        // start_matching routes to the optimal parser when either opt_level > 0 or bt_opt is set.
+        {
+            let data = ldm_data(200);
+            let params = test_params(Strategy::BtOpt, false, Some(10), Some(10), Some(4));
+            let run = |opt_level: u8, bt_opt: bool| {
+                let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+                driver.reset_with(&params);
+                let mut space = driver.get_next_space_sized(data.len());
+                space.clear();
+                space.extend_from_slice(&data);
+                Matcher::commit_space(&mut driver, space);
+                driver.match_generator.opt_level = opt_level;
+                driver.match_generator.bt_opt = bt_opt;
+                let mut events = alloc::vec::Vec::new();
+                let mut cb = |seq: Sequence<'_>| match seq {
+                    Sequence::Triple {
+                        literals,
+                        offset,
+                        match_len,
+                        ..
+                    } => events.push((literals.len(), offset, match_len)),
+                    Sequence::Literals { literals } => events.push((literals.len(), 0, 0)),
+                };
+                Matcher::start_matching(&mut driver, &mut cb);
+                (events, driver.match_generator.price_model.sums())
+            };
+            let reference = run(2, true);
+            assert_eq!(reference, run(2, false));
+        }
+
+        // start_matching_opt seeds only when block_len is strictly above MIN_SRC_FOR_SEEDING.
+        {
+            let data: alloc::vec::Vec<u8> = b"aaaaaaaa".to_vec();
+            let params = opt_params(Strategy::BtUltra2, 4, 4, 64, 10, 10);
+            let run = |seed_stats: bool| {
+                let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+                driver.reset_with(&params);
+                driver.match_generator.seed_stats = seed_stats;
+                let mut space = driver.get_next_space_sized(data.len());
+                space.clear();
+                space.extend_from_slice(&data);
+                Matcher::commit_space(&mut driver, space);
+                let mut events = alloc::vec::Vec::new();
+                let mut cb = |seq: Sequence<'_>| match seq {
+                    Sequence::Triple {
+                        literals,
+                        offset,
+                        match_len,
+                        ..
+                    } => events.push((literals.len(), offset, match_len)),
+                    Sequence::Literals { literals } => events.push((literals.len(), 0, 0)),
+                };
+                driver.match_generator.start_matching_opt(&mut cb);
+                let tree = driver
+                    .match_generator
+                    .bt
+                    .as_ref()
+                    .map(|t| bt_digest(t, &[]))
+                    .unwrap_or(0);
+                (
+                    events,
+                    driver.match_generator.price_model.sums(),
+                    driver.match_generator.price_model.lit_length_sum(),
+                    tree,
+                )
+            };
+            assert_eq!(run(false), run(true));
+        }
+
+        // dfast_dict_insert's second guard requires eight readable bytes at ip.
+        {
+            let buf: alloc::vec::Vec<u8> = (0..20u8).map(|i| i.wrapping_mul(13) + 1).collect();
+            let mut long_a = alloc::vec![0u32; 1 << 10];
+            let mut short_a = alloc::vec![0u32; 1 << 10];
+            MatchGenerator::dfast_dict_insert(&mut long_a, &mut short_a, &buf, 0, 2, 18, 10, 10, 5);
+            let mut long_b = alloc::vec![0u32; 1 << 10];
+            let mut short_b = alloc::vec![0u32; 1 << 10];
+            MatchGenerator::dfast_dict_insert(&mut long_b, &mut short_b, &buf, 0, 2, 0, 10, 10, 5);
+            assert_eq!(long_b, long_a);
+            assert_eq!(short_b, short_a);
+        }
+
+        // slides_at requires a strictly positive offset.
+        {
+            assert!(!MatchGenerator::slides_at(10, 10, 100, 10));
+            assert!(MatchGenerator::slides_at(120, 10, 100, 10));
+        }
+    }
+
+    #[test]
+    fn round9_dfast_begin_frame_rebuild_edges() {
+        // dropped + buf.len() + SLICE_SIZE: both additions must not turn into a product that
+        // crosses the u32 rebuild threshold early.
+        for dropped in [u32::MAX as usize - 200_000, 1usize << 31] {
+            let mut dfast = DFastWindow::with_hash_logs(1 << 16, 5, 6, 6);
+            dfast.buf = alloc::vec![1u8, 2];
+            dfast.dropped = dropped;
+            dfast.cur_len = 2;
+            dfast.begin_frame();
+            assert_eq!(dropped, dfast.dropped, "dropped={}", dropped);
+            assert_eq!(2, dfast.buf.len());
+            assert_eq!(dropped + 2, dfast.next_to_update);
+        }
+    }
 }

@@ -686,3 +686,195 @@ fn/векторные ветви. Ниже — места, где выживши
 | `encoding/match_generator.rs` | `dfast_range_in` `:9084:53`, `:9119:53`, `:9136:43` | `match_index_l > dropped`, `match_index_s > dropped`, `match_index_l1 > dropped` → `>=` | при равенстве `match_index == dropped` соответствующий относительный индекс равен `0`, а следующая проверка `at > window_low` / `short_at > window_low` / `at3 > window_low` строго отвергает `0`, так как `window_low >= 0`; кандидат не принимается, меняется только лишняя арифметика |
 | `encoding/match_generator.rs` | `dfast_range_in` `:9249:31`, `:9249:35` (×2) | `if ip + 4 > iend \|\| read32(...) != read32(...)`: `+`→`-`, `>`→`==`/`>=` | chase-цикл идёт при `ip <= ilimit = iend - 8`, поэтому `ip - 4 <= iend - 12 < iend`, `ip + 4 <= iend - 4 < iend`: все три сравнения ложны, как исходное; выход по `read32` |
 | `encoding/match_generator.rs` | `dfast_range_in` `:9030:22` | `while ip < ilimit` → `<=` | при входе с `ip == ilimit` тело сразу считает `ip1 = ip + step > ilimit` и делает `break` до хеширования и записей; наблюдение совпадает с невыполнением итерации (уже отмечено в пятом заходе; локальный прогон восьмого захода подтвердил эквивалентность) |
+
+
+## `encoding/match_generator.rs` — девятый заход (снимок `84695de`, q5)
+
+Полный перезамер очереди не запускался (активна `ZSTD-2.2.39` на `q6`). Из q5-логов
+взяты все `MISSED`/`TIMEOUT`-записи файла вне уже пройденных групп — **444 записи**,
+не входившие в диапазоны fast/dfast, opt-проходы, OptLdm, add_data/commit_flat_window,
+RowFinder::search, load_dictionary_content, next_sequence_impl, limit_table_update,
+fast_fill_in/dfast_fill_in/dfast_fill_copy, short_eq, common_prefix_len_and_order,
+HashChain::insert_range, limited_cursor. Все 444 записи локально прогнаны по одной в
+`rust:1.99.1-bullseye` с откатом после каждого сайта против тестов HEAD `d285aa9`
+(`cargo test --lib --no-default-features --features std --quiet -- mutation_debt`):
+**277** уже ловились существующими тестами, **147** выживали, **20** были
+таймаутами-петлями. Затем новые тесты девятого захода прогнаны на 159 записях из
+выживших/таймаутов: **91** из 147 выживавших убит новыми тестами (ещё **2** сайта
+`HashChain::find_best` добиты после того, как тест был переведён на ненулевой `base`),
+**53** классифицированы эквивалентными/ненаблюдаемыми, **1** — мутант-петля
+(`HashChain::insert_and_find_first` `:4294:17`, в текущих тестах цикл не входит),
+**20** таймаутов оставлены отдельно. По каждой из 15 новых test-функций локально
+проверена своя характерная мутация (19 одиночных прогонов с фильтром только по этой
+функции): все 19 падают именно на своей правке.
+
+| функция | записей q5 | уже ловилось | убито новыми | эквивалент | timeout/петля |
+|---|---:|---:|---:|---:|---:|
+| `MatchGenerator::ldm_over_flat` | 52 | 50 | 2 | 0 | 0 |
+| `BtTree::get_all_matches` | 45 | 34 | 5 | 3 | 3 |
+| `BtTree::best_match_within` | 34 | 28 | 1 | 4 | 1 |
+| `MatchGenerator::start_matching_with_ldm` | 26 | 22 | 4 | 0 | 0 |
+| `BtTree::get_dict_matches` | 14 | 1 | 10 | 3 | 0 |
+| `BtTree::descend` | 11 | 8 | 0 | 2 | 1 |
+| `MatchGenerator::fast_fill_dict` | 10 | 7 | 1 | 2 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::debug_dump_tree` | 9 | 0 | 0 | 9 | 0 |
+| `BtTree::insert_and_find_first_index_hash3` | 9 | 8 | 0 | 0 | 1 |
+| `HashChain::find_best` | 9 | 4 | 3 | 2 | 0 |
+| `BtTree::insert_bt1` | 8 | 6 | 0 | 1 | 1 |
+| `MatchGenerator::combine` | 8 | 6 | 0 | 1 | 1 |
+| `MatchGenerator::dfast_dict_insert` | 8 | 7 | 1 | 0 | 0 |
+| `MatchGeneratorDriver::reset_impl` | 8 | 3 | 5 | 0 | 0 |
+| `RowFinder::update_internal` | 8 | 2 | 4 | 0 | 2 |
+| `MatchGenerator::dfast_fill_dict` | 7 | 4 | 0 | 3 | 0 |
+| `MatchGenerator::extend_backwards` | 7 | 6 | 0 | 0 | 1 |
+| `MatchGenerator::store_match` | 6 | 4 | 0 | 0 | 2 |
+| `MatchGeneratorDriver::reset_for_frame` | 6 | 0 | 6 | 0 | 0 |
+| `HashChain::hash_ptr` | 5 | 5 | 0 | 0 | 0 |
+| `MatchGenerator::count_match_back_at` | 5 | 0 | 1 | 4 | 0 |
+| `MatchGenerator::dfast_dict_candidate` | 5 | 5 | 0 | 0 | 0 |
+| `fast_dict_candidate` | 5 | 5 | 0 | 0 | 0 |
+| `BtTree::prepare` | 4 | 0 | 0 | 4 | 0 |
+| `DFastWindow::begin_frame` | 4 | 0 | 4 | 0 | 0 |
+| `FlatWindow<'_>::block_start` | 4 | 4 | 0 | 0 | 0 |
+| `HashChain::hash_tail_word` | 4 | 4 | 0 | 0 | 0 |
+| `HashChain::trim_front` | 4 | 3 | 0 | 1 | 0 |
+| `MatchGenerator::candidate_at` | 4 | 4 | 0 | 0 | 0 |
+| `MatchGenerator::register_upto` | 4 | 3 | 0 | 0 | 1 |
+| `MatchGenerator::search_tail` | 4 | 3 | 1 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::start_matching` | 3 | 0 | 3 | 0 | 0 |
+| `BtTree::lowest_match_index` | 3 | 2 | 0 | 1 | 0 |
+| `BtTree::update_dubt` | 3 | 2 | 0 | 0 | 1 |
+| `MatchGenerator::common_prefix_len_from` | 3 | 3 | 0 | 0 | 0 |
+| `MatchGenerator::ldm_applies` | 3 | 0 | 3 | 0 | 0 |
+| `MatchGenerator::start_matching_opt` | 3 | 2 | 1 | 0 | 0 |
+| `MatchGeneratorDriver::precompute_job_ldm` | 3 | 0 | 3 | 0 | 0 |
+| `RowFinder::insert` | 3 | 3 | 0 | 0 | 0 |
+| `RowFinder::trim_front` | 3 | 3 | 0 | 0 | 0 |
+| `count_forward_fast` | 3 | 3 | 0 | 0 | 0 |
+| `counters::trace_pos` | 3 | 0 | 0 | 3 | 0 |
+| `salted_hash` | 3 | 3 | 0 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::block_size` | 2 | 1 | 0 | 0 | 1 |
+| `<impl Matcher for MatchGeneratorDriver>::job_ldm_applies` | 2 | 0 | 2 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::set_dictionary_entropy_tables` | 2 | 0 | 2 | 0 | 0 |
+| `BtTree::insert_dubt1` | 2 | 2 | 0 | 0 | 0 |
+| `DFastWindow::append` | 2 | 1 | 0 | 1 | 0 |
+| `FlatWindow<'_>::base` | 2 | 2 | 0 | 0 | 0 |
+| `FlatWindow<'_>::cur_len` | 2 | 2 | 0 | 0 | 0 |
+| `MatchGenerator::evaluate_at` | 2 | 0 | 2 | 0 | 0 |
+| `MatchGenerator::first_repeat_candidate_at` | 2 | 0 | 2 | 0 | 0 |
+| `MatchGenerator::next_sequence` | 2 | 1 | 0 | 0 | 1 |
+| `MatchGeneratorDriver::job_ldm_applies` | 2 | 0 | 2 | 0 | 0 |
+| `MatchGeneratorDriver::job_ldm_exhausted` | 2 | 0 | 2 | 0 | 0 |
+| `RowFinder::update_full` | 2 | 1 | 0 | 0 | 1 |
+| `counters::snapshot` | 2 | 0 | 0 | 2 | 0 |
+| `counters::trace` | 2 | 0 | 0 | 2 | 0 |
+| `highbit` | 2 | 2 | 0 | 0 | 0 |
+| `probe_stats::bump` | 2 | 0 | 2 | 0 | 0 |
+| `probe_stats::take` | 2 | 0 | 2 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::commit_space` | 1 | 0 | 1 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::precompute_job_ldm` | 1 | 0 | 1 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::reset_stream_segment` | 1 | 0 | 1 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::reset_with_parameters` | 1 | 0 | 1 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::seed_history` | 1 | 0 | 1 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::set_rep_offsets` | 1 | 0 | 1 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::set_stream_segments_exact` | 1 | 0 | 1 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::set_streaming_slides` | 1 | 0 | 1 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::skip_matching` | 1 | 0 | 1 | 0 | 0 |
+| `BtTree::update_tree` | 1 | 0 | 0 | 0 | 1 |
+| `FlatWindow<'_>::buf` | 1 | 1 | 0 | 0 | 0 |
+| `FlatWindow<'_>::fill` | 1 | 1 | 0 | 0 | 0 |
+| `FlatWindow<'_>::limit_cursor` | 1 | 0 | 1 | 0 | 0 |
+| `FlatWindow<'_>::range` | 1 | 1 | 0 | 0 | 0 |
+| `HashChain::insert_and_find_first` | 1 | 0 | 0 | 0 | 1 |
+| `MatchGenerator::bt_candidate_at` | 1 | 0 | 0 | 0 | 1 |
+| `MatchGenerator::common_prefix_len_words` | 1 | 1 | 0 | 0 | 0 |
+| `MatchGenerator::gain` | 1 | 1 | 0 | 0 | 0 |
+| `MatchGenerator::hash_candidate_at` | 1 | 0 | 1 | 0 | 0 |
+| `MatchGenerator::hc_candidate_at` | 1 | 0 | 1 | 0 | 0 |
+| `MatchGenerator::mismatch_chunks` | 1 | 0 | 0 | 1 | 0 |
+| `MatchGenerator::probe_byte_matches` | 1 | 0 | 1 | 0 | 0 |
+| `MatchGenerator::row_candidate_at` | 1 | 1 | 0 | 0 | 0 |
+| `MatchGenerator::set_rep_offsets` | 1 | 0 | 1 | 0 | 0 |
+| `MatchGenerator::slides_at` | 1 | 0 | 0 | 1 | 0 |
+| `MatchGenerator::start_matching_with_ldm_flat` | 1 | 1 | 0 | 0 | 0 |
+| `MatchGeneratorDriver::ldm_params` | 1 | 0 | 1 | 0 | 0 |
+| `MatchGeneratorDriver::reset_stream_segment` | 1 | 0 | 1 | 0 | 0 |
+| `MatchGeneratorDriver::set_compressed_literals` | 1 | 0 | 1 | 0 | 0 |
+| `MatchGeneratorDriver::set_ldm` | 1 | 1 | 0 | 0 | 0 |
+| `MatchGeneratorDriver::set_stream_segments_exact` | 1 | 0 | 1 | 0 | 0 |
+| `MatchGeneratorDriver::take_pooled` | 1 | 0 | 1 | 0 | 0 |
+| `counters::reset` | 1 | 0 | 0 | 1 | 0 |
+| `ins_trace` | 1 | 0 | 0 | 1 | 0 |
+| `seq_trace` | 1 | 0 | 0 | 1 | 0 |
+| **итого** | **444** | **277** | **93** | **53** | **21** |
+
+Подтверждённые убийства новыми тестами (сгруппировано; все сайты — из q5-логов
+`84695de` и подтверждены одиночным локальным прогоном):
+
+- `BtTree::get_dict_matches` (10): `:2553:44` (base в хеше), `:2554:35` (`==`),
+  `:2555:18` (`/`), `:2562:40` (`>=`), `:2581:33` (`==`, `>=`), `:2581:40` (`&&`),
+  `:2581:48` (`*`), `:2596:51`, `:2597:45` (base в m_rel/c_rel).
+- `BtTree::get_all_matches` (5): `:2669:57`, `:2713:51`, `:2713:66`, `:2790:40`,
+  `:2790:48`.
+- `BtTree::best_match_within` (1): `:2977:29`.
+- `RowFinder::update_internal` (4): `:1018:17`, `:1020:23` (×2), `:1026:19`.
+- `DFastWindow::begin_frame` (4): `:1854:25` (×2), `:1854:42` (×2), плюс `:1859:44`.
+- `FlatWindow::limit_cursor` (1): `:1702:9`.
+- `HashChain::find_best` (3): `:4354:29`, `:4395:29`, `:4403:23`.
+- `MatchGeneratorDriver::reset_for_frame` (6), `reset_impl` (5):
+  `:3199:13`, `:3199:36`, `:3200:13`, `:3201:13`, `:3201:63`, `:3202:13`;
+  `:3291:13`, `:3292:37` (×2), `:3292:56` (×2).
+- `MatchGeneratorDriver`/`Matcher`-обёртки (18): `set_compressed_literals`,
+  `take_pooled`, `set_rep_offsets` (trait+inherent), `reset_with_parameters`,
+  `job_ldm_applies` (trait+inherent), `job_ldm_exhausted`, `precompute_job_ldm`
+  (trait+inherent, включая `:3724:65` `+`→`*`/`-`), `set_dictionary_entropy_tables`
+  (обе), `seed_history`, `set_streaming_slides`, `set_stream_segments_exact`
+  (trait+inherent), `reset_stream_segment` (trait+inherent), `commit_space`,
+  `skip_matching`, `ldm_params`, `start_matching` (три сайта: `:3614:50`,
+  `:3618:43`, `:3618:47`).
+- `MatchGenerator::start_matching_opt` (1): `:6908:26` (граница
+  `block_len == MIN_SRC_FOR_SEEDING`).
+- LDM: `ldm_applies` (3: `:6144:9`, `:6144:46`, `:6144:54`),
+  `start_matching_with_ldm` (4: `:6181:24` ×2, `:6204:69` ×2),
+  `ldm_over_flat` (2: `:6307:24` ×2).
+- Прочее: `probe_stats::bump`/`take` (4), `search_tail` (`:5464:25`),
+  `hc_candidate_at` (`:5499:85`), `hash_candidate_at` (`:5607:24`),
+  `first_repeat_candidate_at` (`:5683:49` `<=`), `probe_byte_matches` (`:5790:9`),
+  `evaluate_at` (`:5816:22` ×2), `fast_fill_dict` (`:5972:43`),
+  `count_match_back_at` (`:6386:18`), `dfast_dict_insert` (`:8647:36`).
+
+Все 53 эквивалентных/ненаблюдаемых сайта (строки — из `84695de`):
+
+| файл | место | мутация | почему эквивалентна / ненаблюдаема |
+|---|---|---|---|
+| `encoding/match_generator.rs` | `counters` `:205:9` (×3), `:215:9`, `:215:24`, `:279:9`, `:307:9` | `trace_pos` → `None`/`Some(0)`/`Some(1)`, `trace` → `()`, `==`→`!=`, `snapshot`/`reset` | весь модуль `counters` объявлен под `#[cfg(feature = "instrumentation")]`; в тестовой сборке без этой фичи компилируется только заглушка (`#[cfg(not(feature = "instrumentation"))]`, строки 440+), а её `trace` пуст, `snapshot` возвращает `Default::default()`, `reset` пуст — мутации в некомпилируемом модуле не меняют бинарник |
+| `encoding/match_generator.rs` | `counters` `:470:9` | `snapshot` → `Snapshot::default()` | это и так заглушка без `instrumentation`, возвращает `Snapshot::default()`; замена тождественна |
+| `encoding/match_generator.rs` | `ins_trace` `:590:5`, `seq_trace` `:610:5` | замена функции на `()` | при `not(feature = "instrumentation")` тело — `let _ = (...)` без побочных эффектов; замена на `()` не меняет наблюдаемое состояние |
+| `encoding/match_generator.rs` | `debug_dump_tree` `:3406:9`, `:3410:75` (×2), `:3411:29` (×2), `:3411:40` (×2), `:3411:44` (×2) | замена/арифметика внутри `debug_dump_tree` | метод целиком под `#[cfg(feature = "instrumentation")]`; без фичи его нет в трейте и он не компилируется |
+| `encoding/match_generator.rs` | `DFastWindow::append` `:1906:27` | `self.buf.len() > limit` → `>=` | при равенстве `excess = len - limit = 0`, `drain(..0)` и `dropped += 0` — no-op, совпадает с невходом в ветку |
+| `encoding/match_generator.rs` | `BtTree::lowest_match_index` `:2105:46` | `>` → `>=` | при `curr.saturating_sub(lowest_valid) == reach` в исходной `else`-ветке возвращается `lowest_valid`, а мутант возвращает `curr - reach == lowest_valid`; значения совпадают |
+| `encoding/match_generator.rs` | `BtTree::prepare` `:2143:34` (`*`→`+`, `*`→`/`), `:2143:42` (`+`→`*`, `+`→`-`) | условие `self.nodes.len() != 2 * nodes + 1` | условие лишь выбирает между переаллокацией `alloc::vec![0; 2*nodes+1]` с `mask = nodes - 1` и `nodes.fill(0)` с уже установленным `mask == nodes - 1`; итоговое состояние (`nodes` из нулей, тот же `mask`) одинаково |
+| `encoding/match_generator.rs` | `BtTree::descend` `:2326:33` | `match_length > match_end_idx - match_index` → `>=` | при равенстве присваивание `match_end_idx = match_index + match_length` записывает существующее значение; состояние не меняется |
+| `encoding/match_generator.rs` | `BtTree::descend` `:2336:53` | `<` → `<=` при сравнении байт | до этой строки `common_prefix_len_from` остановился на несовпадающем байте (равенство до конца `iend` отсечено `break` выше), поэтому байты различны и `<`/`<=` выбирают одну ветку |
+| `encoding/match_generator.rs` | `BtTree::insert_bt1` `:2401:40` | `best_length > 384` → `>=` | при `best_length == 384` исходно `positions = 0`, а мутант даёт `192.min(384 - 384) = 0`; результат тот же |
+| `encoding/match_generator.rs` | `BtTree::get_dict_matches` `:2554:35` | `self.mask < high - low` → `<=` | при `mask == high - low` исходная `else` даёт `low`, мутант даёт `high - mask == low`; то же значение |
+| `encoding/match_generator.rs` | `BtTree::get_dict_matches` `:2581:48` | `curr + match_length == iend` → `curr - match_length == iend` | `curr < iend`, поэтому `curr - match_length < iend` и мутантное равенство ложно; если исходное равенство истинно, сразу ниже стоит `if curr + match_length >= iend { break; }`, который ломает цикл в обоих вариантах; между строками нет наблюдаемых изменений |
+| `encoding/match_generator.rs` | `BtTree::get_dict_matches` `:2598:28` | `data[m_rel] < data[c_rel]` → `<=` | `count_forward` перед строкой останавливается на несовпадении (случай `curr + match_length == iend` отсечён строкой `:2593`), поэтому байты различны; ветки совпадают |
+| `encoding/match_generator.rs` | `BtTree::get_all_matches` `:2643:54` (×2) | `next_to_update - curr` → `+`/`/` в аргументе `counters::tree_ahead` | без `instrumentation` `counters::tree_ahead(_n: usize)` — пустая inline-функция, аргумент не читается |
+| `encoding/match_generator.rs` | `BtTree::get_all_matches` `:2780:33` | `match_length > match_end_idx - match_index` → `>=` | при равенстве присваивается то же значение `match_end_idx` |
+| `encoding/match_generator.rs` | `BtTree::best_match_within` `:2864:54` (×2) | `next_to_update - pos` → `+`/`/` в аргументе `counters::tree_ahead` | аргумент пустой заглушки `counters::tree_ahead` без `instrumentation` |
+| `encoding/match_generator.rs` | `BtTree::best_match_within` `:2978:33` | `match_length > match_end_idx - match_index` → `>=` | при равенстве присваивается то же значение |
+| `encoding/match_generator.rs` | `BtTree::best_match_within` `:3004:61` | `<` → `<=` при сравнении байт | на достижимом входе `pos + match_length < iend` (иначе предыдущий `break`/выход за блок), а `count_forward` остановился на несовпадении; байты различны |
+| `encoding/match_generator.rs` | `HashChain::trim_front` `:4193:43` | `next_to_update < dropped` → `<=` | при равенстве `next_to_update == dropped` исходная ветка ничего не делает, мутант присваивает `dropped` — то же значение |
+| `encoding/match_generator.rs` | `HashChain::find_best` `:4337:53` | `curr - lowest_valid > max_distance` → `>=` | при равенстве исходная `else` возвращает `lowest_valid`, а мутант `curr - max_distance == lowest_valid`; значение одинаково |
+| `encoding/match_generator.rs` | `HashChain::find_best` `:4393:27` | `current_ml > ml` → `>=` | `current_ml` после проверки 4-байтного слова (`probe`) либо `0`, либо строго `> ml` (при длине ровно `ml` байт на позиции `ml` различается, слово не совпадает); равенство невозможно |
+| `encoding/match_generator.rs` | `MatchGenerator::combine` `:5371:54` | `repeat.1 + REP_MATCH_SLACK` → `-` | `REP_MATCH_SLACK == 0`, поэтому `+ 0` и `- 0` тождественны |
+| `encoding/match_generator.rs` | `MatchGenerator::first_repeat_candidate_at` `:5683:49` | `block_end - pos < 4` → `==` | при `remaining < 4` мутант идёт дальше, но `count_match_back_at` в конце имеет тот же порог `limit < 4` и вернёт 0, после чего `len >= 4` ложно; результат `None` в обоих вариантах |
+| `encoding/match_generator.rs` | `MatchGenerator::fast_fill_dict` `:5969:43`, `:5978:61` | `\|` → `^` в упаковке `(pos << 8) \| (hash & 0xff)` | младшие 8 бит сдвинутой позиции нулевые, а тег занимает ровно младшие 8 бит; множества бит не пересекаются, `\|` и `^` дают одинаковое слово |
+| `encoding/match_generator.rs` | `MatchGenerator::dfast_fill_dict` `:6090:31` | `(at + i)` → `(at - i)` | присваивание внутри `if i == 0`, где `i` всегда 0; `at + 0 == at - 0` |
+| `encoding/match_generator.rs` | `MatchGenerator::dfast_fill_dict` `:6090:57`, `:6095:57` | `\|` → `^` в упаковке `((at + i) << 8) \| (hash & 0xff)` | те же непересекающиеся биты, что и в `fast_fill_dict` |
+| `encoding/match_generator.rs` | `MatchGenerator::count_match_back_at` `:6401:28` | `self.flat.len() - source_idx < 4` → `+` | на достижимом входе `limit = block_end - pos >= 4`, `cursor_idx = flat.len() - (last.data.len() - pos)`, `source_idx = cursor_idx - offset`, поэтому `flat.len() - source_idx = (last.data.len() - pos) + offset >= limit + 1 >= 5`; исходное условие всегда ложно. Сумма `flat.len() + source_idx` тоже `>= 4` при `flat.len() >= 4` (из `limit >= 4`), поэтому мутант тоже ложен |
+| `encoding/match_generator.rs` | `MatchGenerator::count_match_back_at` `:6401:41` | `< 4` → `<=` / `==` | то же значение `flat.len() - source_idx >= 5`: ни `<= 4`, ни `== 4` не выполняется; обе формы всегда ложны, как и исходное `< 4` |
+| `encoding/match_generator.rs` | `MatchGenerator::count_match_back_at` `:6413:16` | `pre > 0` → `>=` | `offset == 0` отсечён выше, `limit >= 4`, значит `pre = min(offset, 4, limit) >= 1`; `pre > 0` и `pre >= 0` обе истинны |
+| `encoding/match_generator.rs` | `MatchGenerator::mismatch_chunks` `:6589:13` | `count * N` → `/ N` | обе формы возвращают позицию первого несовпадения/конца: исходная `off = k*N` и хвост с `off`, мутант начинает хвост с меньшего `off' = k/N`, но все байты до первого несовпадения равны, и `off' + (m - off') == m == off + (m - off)` |
+| `encoding/match_generator.rs` | `MatchGenerator::slides_at` `:9416:30` | `period > 0` → `>=` | при `period == 0` и `offset > 0` `offset.is_multiple_of(0)` в Rust возвращает `false` (для `offset != 0`), поэтому мутант всё равно возвращает `false`; при `offset == 0` оба варианта короткозамыкаются в `false` |

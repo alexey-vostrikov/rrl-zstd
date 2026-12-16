@@ -4107,3 +4107,144 @@ dict_builder,fuzz_exports,zlib,lz4,lzma -- mutation_debt`) до добавлен
 Гейты: `cargo fmt --all -- --check` чисто; `sh scripts/tests.sh` — зелёный
 (1206 passed, +3 к `beeeef9`, 16 в `mt_pool::tests`), 13 сверок с эталоном
 (10 single + 3 mt), corpus 90/90.
+
+
+### Девятый заход в `match_generator.rs`: все оставшиеся q5-записи файла вне пройденных групп (снимок `84695de`, q5)
+
+Полный перезамер очереди не запускался (активна `ZSTD-2.2.39` на `q6`). Локально в
+`rust:1.99.1-bullseye` с откатом после каждого сайта прогнаны все **444** q5-записи
+`MISSED`/`TIMEOUT` файла, не входившие в уже пройденные группы (диапазоны fast/dfast,
+opt-проходы, OptLdm, add_data/commit_flat_window, RowFinder::search,
+load_dictionary_content, next_sequence_impl, limit_table_update,
+fast_fill_in/dfast_fill_in/dfast_fill_copy, short_eq, common_prefix_len_and_order,
+HashChain::insert_range, limited_cursor). До новых тестов: **277** записей уже ловились
+существующими тестами, **147** выживали, **20** — таймауты-петли. После новых тестов:
+**91** из 147 выживавших убито (плюс 2 сайта `HashChain::find_best` добиты после
+перевода теста на ненулевой `base`), **53** классифицированы эквивалентными в
+`docs/mutation-equivalents.md` (раздел девятого захода), **1** сайт-петля
+(`HashChain::insert_and_find_first` `:4294:17`) не входит в цикл в текущих тестах,
+**20** таймаутов оставлены отдельно (не считаются убитыми: существующие тесты на этих
+мутантах уходят в бесконечный цикл, и общий прогон не завершается).
+
+| функция | записей q5 | уже ловилось | убито новыми | эквивалент | timeout/петля |
+|---|---:|---:|---:|---:|---:|
+| `MatchGenerator::ldm_over_flat` | 52 | 50 | 2 | 0 | 0 |
+| `BtTree::get_all_matches` | 45 | 34 | 5 | 3 | 3 |
+| `BtTree::best_match_within` | 34 | 28 | 1 | 4 | 1 |
+| `MatchGenerator::start_matching_with_ldm` | 26 | 22 | 4 | 0 | 0 |
+| `BtTree::get_dict_matches` | 14 | 1 | 10 | 3 | 0 |
+| `BtTree::descend` | 11 | 8 | 0 | 2 | 1 |
+| `MatchGenerator::fast_fill_dict` | 10 | 7 | 1 | 2 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::debug_dump_tree` | 9 | 0 | 0 | 9 | 0 |
+| `BtTree::insert_and_find_first_index_hash3` | 9 | 8 | 0 | 0 | 1 |
+| `HashChain::find_best` | 9 | 4 | 3 | 2 | 0 |
+| `BtTree::insert_bt1` | 8 | 6 | 0 | 1 | 1 |
+| `MatchGenerator::combine` | 8 | 6 | 0 | 1 | 1 |
+| `MatchGenerator::dfast_dict_insert` | 8 | 7 | 1 | 0 | 0 |
+| `MatchGeneratorDriver::reset_impl` | 8 | 3 | 5 | 0 | 0 |
+| `RowFinder::update_internal` | 8 | 2 | 4 | 0 | 2 |
+| `MatchGenerator::dfast_fill_dict` | 7 | 4 | 0 | 3 | 0 |
+| `MatchGenerator::extend_backwards` | 7 | 6 | 0 | 0 | 1 |
+| `MatchGenerator::store_match` | 6 | 4 | 0 | 0 | 2 |
+| `MatchGeneratorDriver::reset_for_frame` | 6 | 0 | 6 | 0 | 0 |
+| `HashChain::hash_ptr` | 5 | 5 | 0 | 0 | 0 |
+| `MatchGenerator::count_match_back_at` | 5 | 0 | 1 | 4 | 0 |
+| `MatchGenerator::dfast_dict_candidate` | 5 | 5 | 0 | 0 | 0 |
+| `fast_dict_candidate` | 5 | 5 | 0 | 0 | 0 |
+| `BtTree::prepare` | 4 | 0 | 0 | 4 | 0 |
+| `DFastWindow::begin_frame` | 4 | 0 | 4 | 0 | 0 |
+| `FlatWindow<'_>::block_start` | 4 | 4 | 0 | 0 | 0 |
+| `HashChain::hash_tail_word` | 4 | 4 | 0 | 0 | 0 |
+| `HashChain::trim_front` | 4 | 3 | 0 | 1 | 0 |
+| `MatchGenerator::candidate_at` | 4 | 4 | 0 | 0 | 0 |
+| `MatchGenerator::register_upto` | 4 | 3 | 0 | 0 | 1 |
+| `MatchGenerator::search_tail` | 4 | 3 | 1 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::start_matching` | 3 | 0 | 3 | 0 | 0 |
+| `BtTree::lowest_match_index` | 3 | 2 | 0 | 1 | 0 |
+| `BtTree::update_dubt` | 3 | 2 | 0 | 0 | 1 |
+| `MatchGenerator::common_prefix_len_from` | 3 | 3 | 0 | 0 | 0 |
+| `MatchGenerator::ldm_applies` | 3 | 0 | 3 | 0 | 0 |
+| `MatchGenerator::start_matching_opt` | 3 | 2 | 1 | 0 | 0 |
+| `MatchGeneratorDriver::precompute_job_ldm` | 3 | 0 | 3 | 0 | 0 |
+| `RowFinder::insert` | 3 | 3 | 0 | 0 | 0 |
+| `RowFinder::trim_front` | 3 | 3 | 0 | 0 | 0 |
+| `count_forward_fast` | 3 | 3 | 0 | 0 | 0 |
+| `counters::trace_pos` | 3 | 0 | 0 | 3 | 0 |
+| `salted_hash` | 3 | 3 | 0 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::block_size` | 2 | 1 | 0 | 0 | 1 |
+| `<impl Matcher for MatchGeneratorDriver>::job_ldm_applies` | 2 | 0 | 2 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::set_dictionary_entropy_tables` | 2 | 0 | 2 | 0 | 0 |
+| `BtTree::insert_dubt1` | 2 | 2 | 0 | 0 | 0 |
+| `DFastWindow::append` | 2 | 1 | 0 | 1 | 0 |
+| `FlatWindow<'_>::base` | 2 | 2 | 0 | 0 | 0 |
+| `FlatWindow<'_>::cur_len` | 2 | 2 | 0 | 0 | 0 |
+| `MatchGenerator::evaluate_at` | 2 | 0 | 2 | 0 | 0 |
+| `MatchGenerator::first_repeat_candidate_at` | 2 | 0 | 2 | 0 | 0 |
+| `MatchGenerator::next_sequence` | 2 | 1 | 0 | 0 | 1 |
+| `MatchGeneratorDriver::job_ldm_applies` | 2 | 0 | 2 | 0 | 0 |
+| `MatchGeneratorDriver::job_ldm_exhausted` | 2 | 0 | 2 | 0 | 0 |
+| `RowFinder::update_full` | 2 | 1 | 0 | 0 | 1 |
+| `counters::snapshot` | 2 | 0 | 0 | 2 | 0 |
+| `counters::trace` | 2 | 0 | 0 | 2 | 0 |
+| `highbit` | 2 | 2 | 0 | 0 | 0 |
+| `probe_stats::bump` | 2 | 0 | 2 | 0 | 0 |
+| `probe_stats::take` | 2 | 0 | 2 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::commit_space` | 1 | 0 | 1 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::precompute_job_ldm` | 1 | 0 | 1 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::reset_stream_segment` | 1 | 0 | 1 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::reset_with_parameters` | 1 | 0 | 1 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::seed_history` | 1 | 0 | 1 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::set_rep_offsets` | 1 | 0 | 1 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::set_stream_segments_exact` | 1 | 0 | 1 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::set_streaming_slides` | 1 | 0 | 1 | 0 | 0 |
+| `<impl Matcher for MatchGeneratorDriver>::skip_matching` | 1 | 0 | 1 | 0 | 0 |
+| `BtTree::update_tree` | 1 | 0 | 0 | 0 | 1 |
+| `FlatWindow<'_>::buf` | 1 | 1 | 0 | 0 | 0 |
+| `FlatWindow<'_>::fill` | 1 | 1 | 0 | 0 | 0 |
+| `FlatWindow<'_>::limit_cursor` | 1 | 0 | 1 | 0 | 0 |
+| `FlatWindow<'_>::range` | 1 | 1 | 0 | 0 | 0 |
+| `HashChain::insert_and_find_first` | 1 | 0 | 0 | 0 | 1 |
+| `MatchGenerator::bt_candidate_at` | 1 | 0 | 0 | 0 | 1 |
+| `MatchGenerator::common_prefix_len_words` | 1 | 1 | 0 | 0 | 0 |
+| `MatchGenerator::gain` | 1 | 1 | 0 | 0 | 0 |
+| `MatchGenerator::hash_candidate_at` | 1 | 0 | 1 | 0 | 0 |
+| `MatchGenerator::hc_candidate_at` | 1 | 0 | 1 | 0 | 0 |
+| `MatchGenerator::mismatch_chunks` | 1 | 0 | 0 | 1 | 0 |
+| `MatchGenerator::probe_byte_matches` | 1 | 0 | 1 | 0 | 0 |
+| `MatchGenerator::row_candidate_at` | 1 | 1 | 0 | 0 | 0 |
+| `MatchGenerator::set_rep_offsets` | 1 | 0 | 1 | 0 | 0 |
+| `MatchGenerator::slides_at` | 1 | 0 | 0 | 1 | 0 |
+| `MatchGenerator::start_matching_with_ldm_flat` | 1 | 1 | 0 | 0 | 0 |
+| `MatchGeneratorDriver::ldm_params` | 1 | 0 | 1 | 0 | 0 |
+| `MatchGeneratorDriver::reset_stream_segment` | 1 | 0 | 1 | 0 | 0 |
+| `MatchGeneratorDriver::set_compressed_literals` | 1 | 0 | 1 | 0 | 0 |
+| `MatchGeneratorDriver::set_ldm` | 1 | 1 | 0 | 0 | 0 |
+| `MatchGeneratorDriver::set_stream_segments_exact` | 1 | 0 | 1 | 0 | 0 |
+| `MatchGeneratorDriver::take_pooled` | 1 | 0 | 1 | 0 | 0 |
+| `counters::reset` | 1 | 0 | 0 | 1 | 0 |
+| `ins_trace` | 1 | 0 | 0 | 1 | 0 |
+| `seq_trace` | 1 | 0 | 0 | 1 | 0 |
+| **итого** | **444** | **277** | **93** | **53** | **21** |
+
+Итого по девятому заходу: **93** новых убийства, **53** эквивалентных/ненаблюдаемых,
+**20** таймаутов-петель (плюс 1 не задействованный тестами мутант-петля), **277**
+записей уже ловились до захода. Из 444 записей: 277 + 93 + 53 + 1 + 20 = 444.
+
+Все 15 новых test-функций в `mod mutation_debt` проверены одиночными прогонами в
+контейнере с фильтром только по своей функции на характерной мутации (19 прогонов:
+`probe_stats`, `RowFinder::update_internal`, `DFastWindow::begin_frame` ×2,
+`BtTree::get_dict_matches`, `BtTree::get_all_matches` ×2,
+`BtTree::best_match_within`, `set_compressed_literals`, `commit_space`,
+`HashChain::find_best` ×2, `search_tail`, `probe_byte_matches`,
+`start_matching_with_ldm`, `ldm_over_flat`, `count_match_back_at`,
+`start_matching_opt`, `dfast_dict_insert`): все 19 падают именно на своей правке.
+
+Новые test-only тесты (в `mod mutation_debt`, теперь 89 тестов в модуле, +15):
+`round9_row_and_flat_edges`, `round9_btree_dict_matches_edges`,
+`round9_get_all_matches_edges`, `round9_get_all_matches_4096_and_end_edges`,
+`round9_best_match_within_equal_length_edges`, `round9_driver_state_and_trait_edges`,
+`round9_hash_chain_find_best_edges`, `round9_search_tail_and_candidate_edges`,
+`round9_evaluate_probe_and_dict_fill_edges`, `round9_ldm_start_boundary_edges`,
+`round9_ldm_over_flat_literal_tail_edges`, `round9_prefix_count_and_mismatch_edges`,
+`round9_probe_stats_roundtrip`, `round9_driver_commit_start_and_opt_edges`,
+`round9_dfast_begin_frame_rebuild_edges`.

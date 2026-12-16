@@ -22205,4 +22205,826 @@ mod mutation_debt {
         let expected: [u64; 2] = [9114492443627859565, 17492452185925147246];
         assert_eq!(expected.as_slice(), digests.as_slice());
     }
+
+    #[test]
+    fn row_finder_search_pins_base_bits_rotation_and_edges() {
+        // Non-zero base: the hash, the four-byte pre-check and the count all subtract the base.
+        // `pos - base` -> `+` changes the hash and the cursor index; the candidate would vanish.
+        let base = 10usize;
+        let pos = 60usize;
+        let candidate = 30usize;
+        let mut data = alloc::vec![0u8; 128];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37).wrapping_add(9);
+        }
+        let pattern: alloc::vec::Vec<u8> = (0..32u8)
+            .map(|i| i.wrapping_mul(11).wrapping_add(5))
+            .collect();
+        let local_pos = pos - base;
+        let local_candidate = candidate - base;
+        data[local_pos..local_pos + 16].copy_from_slice(&pattern[..16]);
+        data[local_candidate..local_candidate + 12].copy_from_slice(&pattern[..12]);
+        let mut finder = RowFinder::new(10, 4, 5, 1 << 20);
+        finder.prepare();
+        finder.base = base;
+        let cursor = 3usize;
+        seed_row(&mut finder, &data, pos, cursor, &[(cursor, candidate)], &[]);
+        assert_eq!(
+            Some((pos - candidate, 12)),
+            finder.search(&data, pos, 80, 16, true),
+            "base-relative search"
+        );
+        assert_eq!(
+            pos + 1,
+            finder.next_to_insert,
+            "search advances cursor by one"
+        );
+
+        // `local + mls > data.len()` is the only early exit. At equality the search must still
+        // insert `pos`; one byte short it must return before hashing or inserting.
+        for (extra, inserted) in [(0isize, true), (-2isize, false)] {
+            let len = (pos + 5) as isize + extra;
+            let buf: alloc::vec::Vec<u8> = (0..len as usize)
+                .map(|i| (i as u8).wrapping_mul(29).wrapping_add(3))
+                .collect();
+            let mut finder = RowFinder::new(10, 4, 5, 1 << 20);
+            finder.prepare();
+            let before = finder.slots.clone();
+            assert_eq!(None, finder.search(&buf, pos, pos + 20, 16, true));
+            if inserted {
+                assert_eq!(pos + 1, finder.next_to_insert, "exact fit searches");
+                assert_ne!(before, finder.slots, "exact fit inserts the position");
+            } else {
+                assert_eq!(pos, finder.next_to_insert, "short tail returns early");
+                assert_eq!(before, finder.slots, "short tail inserts nothing");
+            }
+        }
+
+        // Every byte of the tag word matters. The decoys sit at the freshest slot and one after
+        // it with tags `tag ^ 0x81` and `tag ^ 0x80`: their difference word has exactly the
+        // patterns where the zero-byte carry formula (`|` -> `&` or `^`, `zero & high` ->
+        // `|`) misclassifies a non-match as a hit. A real candidate sits behind them.
+        let pos = 200usize;
+        let candidates = [(40usize, 14usize), (60, 12), (80, 8)];
+        let data = search_data(pos, &candidates);
+        let mut finder = RowFinder::new(10, 4, 5, 1 << 20);
+        finder.prepare();
+        let cursor = 3usize;
+        let (row, tag) = seed_row(&mut finder, &data, pos, cursor, &[], &[]);
+        // High bits in the cursor byte are masked off; `&` -> `^` would take them as the cursor.
+        finder.tags[row] = 0x13;
+        finder.tags[row + cursor] = tag ^ 0x81;
+        finder.slots[row + cursor] = 40;
+        finder.tags[row + cursor + 1] = tag ^ 0x80;
+        finder.slots[row + cursor + 1] = 60;
+        finder.tags[row + cursor + 2] = tag;
+        finder.slots[row + cursor + 2] = 80;
+        assert_eq!(
+            Some((pos - 80, 8)),
+            finder.search(&data, pos, 240, 16, true),
+            "decoy tags must not become matches"
+        );
+        assert_eq!(pos + 1, finder.next_to_insert);
+
+        // A match at a slot older than the cursor wraps through the `<< (entries - cursor)`
+        // half of the rotation. Replacing `<<` with `>>`, or `entries - cursor` with
+        // `entries / cursor`, drops the wrapped bit and returns no match.
+        let candidates = [(80usize, 8usize)];
+        let data = search_data(pos, &candidates);
+        let mut finder = RowFinder::new(10, 4, 5, 1 << 20);
+        finder.prepare();
+        let cursor = 3usize;
+        let (row, tag) = seed_row(&mut finder, &data, pos, cursor, &[(2, 80)], &[]);
+        finder.tags[row] = cursor as u8;
+        finder.tags[row + 2] = tag;
+        assert_eq!(
+            Some((pos - 80, 8)),
+            finder.search(&data, pos, 240, 16, true),
+            "wrapped rotation bit"
+        );
+
+        // Equal lengths: the freshest candidate wins because the length comparison is strict.
+        let candidates = [(124usize, 7usize), (148, 7)];
+        let data = search_data(pos, &candidates);
+        let mut finder = RowFinder::new(10, 4, 5, 1 << 20);
+        finder.prepare();
+        let cursor = 3usize;
+        seed_row(
+            &mut finder,
+            &data,
+            pos,
+            cursor,
+            &[(cursor, 148), (cursor + 1, 124)],
+            &[],
+        );
+        assert_eq!(
+            Some((pos - 148, 7)),
+            finder.search(&data, pos, 240, 16, true),
+            "a tie keeps the newer candidate"
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lazy_gen(
+        data: &[u8],
+        pos: usize,
+        last_idx: usize,
+        rep: [u32; 3],
+        lazy_depth: u8,
+        greedy: bool,
+        chain_depth: u8,
+        seeds: &[(usize, usize)],
+        segment_end: Option<usize>,
+    ) -> MatchGenerator {
+        let mut row_buf = alloc::vec![0u8; WINDOW_START_INDEX];
+        row_buf.extend_from_slice(data);
+        let mut row = RowFinder::new(16, 6, 5, 1 << 20);
+        row.prepare();
+        let mut seen_rows: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
+        for &(data_pos, data_cand) in seeds {
+            let (row_base, _) = seed_row(
+                &mut row,
+                &row_buf,
+                WINDOW_START_INDEX + data_pos,
+                3,
+                &[(3, WINDOW_START_INDEX + data_cand)],
+                &[],
+            );
+            assert!(
+                !seen_rows.contains(&row_base),
+                "test seeds collided in row {}",
+                row_base
+            );
+            seen_rows.push(row_base);
+        }
+        let mut g = MatchGenerator::new(1 << 20);
+        g.window.push(WindowEntry {
+            data: data.to_vec(),
+            suffixes: SuffixStore::with_capacity(4096),
+            base_offset: 0,
+        });
+        g.flat = alloc::vec![0u8; WINDOW_START_INDEX];
+        g.flat.extend_from_slice(data);
+        g.flat_dropped = 0;
+        g.row_buf = row_buf;
+        g.row = Some(row);
+        g.last_entry_len = data.len();
+        g.min_match = 5;
+        g.lazy_depth = lazy_depth;
+        g.chain_depth = chain_depth;
+        g.greedy = greedy;
+        g.suffix_store_searched = false;
+        g.block_opens_frame = false;
+        g.block_opens_segment = false;
+        g.suffix_idx = pos;
+        g.last_idx_in_sequence = last_idx;
+        g.insert_idx = pos;
+        g.segment_end = segment_end;
+        g.rep = rep;
+        g.lazy_skipping = true;
+        g
+    }
+
+    fn plant_length(data: &mut [u8], cursor: usize, offset: usize, len: usize) {
+        let source = cursor - offset;
+        let copy = data[cursor..cursor + len].to_vec();
+        data[source..source + len].copy_from_slice(&copy);
+        data[source + len] = data[cursor + len] ^ 0x5a;
+    }
+
+    fn seq_list(
+        g: &mut MatchGenerator,
+        simple_call: bool,
+    ) -> alloc::vec::Vec<(usize, usize, usize)> {
+        let mut seqs = alloc::vec::Vec::new();
+        {
+            let mut cb = |seq: Sequence<'_>| match seq {
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    ..
+                } => seqs.push((literals.len(), offset, match_len)),
+                Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0)),
+            };
+            let more = if simple_call {
+                g.next_sequence_impl::<true>(&mut cb)
+            } else {
+                g.next_sequence(&mut cb)
+            };
+            assert!(more);
+        }
+        seqs
+    }
+
+    #[test]
+    fn next_sequence_impl_lazy_lookahead_rep_and_hashed_gains() {
+        // ---- First repeat comparison: a repeat of length L-1 at offset 20 (hb=4) ties the
+        // hashed L=8 match once gain1's `+1` becomes `*1` (3*8-4*1=20), and `>` -> `>=`
+        // takes the exact tie. Both mutations adopt the repeat instead of the hashed match.
+        {
+            let mut data = battery_xorshift(11, 480);
+            let pos = 300usize;
+            let offset = 20usize;
+            let len = 8usize;
+            let pat = battery_xorshift(12, len + 2);
+            data[pos..pos + len].copy_from_slice(&pat[..len]);
+            data[pos - offset..pos - offset + len].copy_from_slice(&pat[..len]);
+            data[pos + len] = pat[len];
+            data[pos - offset + len] = pat[len] ^ 0x5a;
+            // Repeat at pos+1 with rep[0]=64 has length 7 (one less than the hashed match).
+            let rep_off = 64usize;
+            plant_length(&mut data, pos + 1, rep_off, 7);
+            let mut g = lazy_gen(
+                &data,
+                pos,
+                pos,
+                [rep_off as u32, 4, 8],
+                1,
+                false,
+                0,
+                &[(pos, pos - offset)],
+                None,
+            );
+            assert_eq!(
+                alloc::vec![(0, offset, len)],
+                seq_list(&mut g, false),
+                "repeat tie must be rejected by strict >"
+            );
+        }
+
+        // ---- First-level hashed lookahead: current hashed L=16 at offset 20, lookahead hashed
+        // (offset 40, len 8) has gain2 = 8*4 - 5 = 27 against original gain1 = 16*4 - 4 + 4 = 64.
+        // Mutations of `len * 4` accept it (20 or 4), `&&` -> `||` accepts because hl>=4, and
+        // `>` -> `<` accepts a strictly worse candidate.
+        {
+            let mut data = battery_xorshift(21, 520);
+            let pos = 340usize;
+            let off1 = 20usize;
+            let len1 = 16usize;
+            let pat = battery_xorshift(22, len1 + 2);
+            data[pos..pos + len1].copy_from_slice(&pat[..len1]);
+            data[pos - off1..pos - off1 + len1].copy_from_slice(&pat[..len1]);
+            data[pos + len1] = pat[len1];
+            data[pos - off1 + len1] = pat[len1] ^ 0x5a;
+            // Lookahead hashed candidate at pos+1: offset 40, length 8.
+            let off2 = 40usize;
+            plant_length(&mut data, pos + 1, off2, 8);
+            let rep_off = 160usize;
+            data[pos + 1 - rep_off] = data[pos + 1] ^ 0x5a;
+            let mut g = lazy_gen(
+                &data,
+                pos,
+                pos,
+                [rep_off as u32, 4, 8],
+                1,
+                false,
+                0,
+                &[(pos, pos - off1), (pos + 1, pos + 1 - off2)],
+                None,
+            );
+            assert_eq!(
+                alloc::vec![(0, off1, len1)],
+                seq_list(&mut g, false),
+                "a worse lookahead hashed candidate must be rejected"
+            );
+        }
+
+        // ---- Second-level lazy2 repeat: current hashed L=10 at offset 20 (hb=4); at ip+2 a
+        // repeat of length 10 has gain2=40 against gain1=4*10-4+1=37. Negating `cur_hb` in
+        // gain1 raises it to 45 and rejects the repeat.
+        {
+            let mut data = battery_xorshift(31, 560);
+            let pos = 340usize;
+            let off1 = 20usize;
+            let len1 = 10usize;
+            let pat = battery_xorshift(32, len1 + 2);
+            data[pos..pos + len1].copy_from_slice(&pat[..len1]);
+            data[pos - off1..pos - off1 + len1].copy_from_slice(&pat[..len1]);
+            data[pos + len1] = pat[len1];
+            data[pos - off1 + len1] = pat[len1] ^ 0x5a;
+            let rep_off = 120usize;
+            plant_length(&mut data, pos + 2, rep_off, 10);
+            // First level at pos+1 must not match the repeat offset.
+            data[pos + 1 - rep_off] = data[pos + 1] ^ 0x5a;
+            let mut g = lazy_gen(
+                &data,
+                pos,
+                pos,
+                [rep_off as u32, 4, 8],
+                2,
+                false,
+                0,
+                &[(pos, pos - off1)],
+                None,
+            );
+            assert_eq!(
+                alloc::vec![(2, rep_off, 10)],
+                seq_list(&mut g, false),
+                "lazy2 second-level repeat must win"
+            );
+        }
+
+        // ---- Second-level lazy2 hashed: current hashed L=10 at offset 20 (hb=4), ip+2 hashed
+        // (offset 40, len 8) has gain2=27 against original gain1=4*10-4+7=43. The same four
+        // mutations of `len*4`, `&&` and `>` accept this worse candidate.
+        {
+            let mut data = battery_xorshift(41, 600);
+            let pos = 360usize;
+            let off1 = 20usize;
+            let len1 = 10usize;
+            let pat = battery_xorshift(42, len1 + 2);
+            data[pos..pos + len1].copy_from_slice(&pat[..len1]);
+            data[pos - off1..pos - off1 + len1].copy_from_slice(&pat[..len1]);
+            data[pos + len1] = pat[len1];
+            data[pos - off1 + len1] = pat[len1] ^ 0x5a;
+            let off2 = 40usize;
+            plant_length(&mut data, pos + 2, off2, 8);
+            let rep_off = 200usize;
+            data[pos + 1 - rep_off] = data[pos + 1] ^ 0x5a;
+            data[pos + 2 - rep_off] = data[pos + 2] ^ 0x5a;
+            let mut g = lazy_gen(
+                &data,
+                pos,
+                pos,
+                [rep_off as u32, 4, 8],
+                2,
+                false,
+                0,
+                &[(pos, pos - off1), (pos + 2, pos + 2 - off2)],
+                None,
+            );
+            assert_eq!(
+                alloc::vec![(0, off1, len1)],
+                seq_list(&mut g, false),
+                "a worse second-level hashed candidate must be rejected"
+            );
+        }
+
+        // ---- lazy2 second-level bound: at the exact equality ip + tail == segment_end the
+        // strict `<` skips the second probe; `<=` and `&&` -> `||` enter it. The probe at
+        // pos+2 finds a repeat that changes the emitted match. The second case puts the
+        // segment end before the bound altogether.
+        {
+            let seg = pos_boundary(280);
+            let mut data = battery_xorshift(51, 480);
+            let pos = 280usize;
+            let off1 = 20usize;
+            let len1 = 8usize;
+            let pat = battery_xorshift(52, len1 + 2);
+            data[pos..pos + len1].copy_from_slice(&pat[..len1]);
+            data[pos - off1..pos - off1 + len1].copy_from_slice(&pat[..len1]);
+            data[pos + len1] = pat[len1];
+            data[pos - off1 + len1] = pat[len1] ^ 0x5a;
+            let rep_off = 120usize;
+            plant_length(&mut data, pos + 2, rep_off, 8);
+            data[pos + 1 - rep_off] = data[pos + 1] ^ 0x5a;
+            let mut g = lazy_gen(
+                &data,
+                pos,
+                pos,
+                [rep_off as u32, 4, 8],
+                2,
+                false,
+                0,
+                &[(pos, pos - off1)],
+                Some(seg),
+            );
+            // seg is measured in the same block coordinates: pos+1+tail = 280+1+16 = 297.
+            let got = seq_list(&mut g, false);
+            assert_eq!(
+                alloc::vec![(0, off1, len1)],
+                got,
+                "equality seg {seg} must skip the second-level probe"
+            );
+        }
+
+        // ---- Chase reps: lazy_depth == 0 and greedy == false gives chase_reps false; `>` ->
+        // `>=` turns it on and appends a zero-literal repeat at rep[1]. Likewise SIMPLE=true
+        // with lazy_depth>0 stays false under `&&` but `||` turns it on.
+        for (simple, lazy_depth, rep0) in [(false, 0u8, 64usize), (true, 1u8, 64usize)] {
+            let mut data = battery_xorshift(61, 480);
+            let pos = 220usize;
+            let off1 = 20usize;
+            let len1 = 8usize;
+            let pat = battery_xorshift(62, len1 + 2);
+            data[pos..pos + len1].copy_from_slice(&pat[..len1]);
+            data[pos - off1..pos - off1 + len1].copy_from_slice(&pat[..len1]);
+            data[pos + len1] = pat[len1];
+            data[pos - off1 + len1] = pat[len1] ^ 0x5a;
+            // After the stored match the chase uses rep[1] = old rep[0] = 64.
+            plant_length(&mut data, pos + len1, rep0, 6);
+            // No repeat at pos+1 for offset rep[0].
+            data[pos + 1 - rep0] = data[pos + 1] ^ 0x5a;
+            // Leave the next chase offset without a match.
+            let next_chase = pos + len1 + 6;
+            if next_chase >= off1 && next_chase - off1 + 1 < data.len() {
+                data[next_chase - off1] = data[next_chase] ^ 0x5a;
+            }
+            let mut g = lazy_gen(
+                &data,
+                pos,
+                pos,
+                [rep0 as u32, 4, 8],
+                lazy_depth,
+                false,
+                1,
+                &[(pos, pos - off1)],
+                None,
+            );
+            let got = seq_list(&mut g, simple);
+            assert_eq!(
+                alloc::vec![(0, off1, len1)],
+                got,
+                "chase_reps must stay off for simple={simple} lazy={lazy_depth}"
+            );
+        }
+    }
+
+    fn pos_boundary(base: usize) -> usize {
+        // row finder present -> search tail 16; first lookahead probes base+1.
+        base + 1 + SEARCH_TAIL + ROW_HASH_CACHE_SIZE
+    }
+
+    #[test]
+    fn next_sequence_impl_marks_lazy_skipping_on_large_step() {
+        let len = 5000usize;
+        let data = battery_xorshift(71, len);
+        let mut g = lazy_gen(&data, 3000, 0, [0, 0, 0], 1, false, 0, &[], None);
+        g.row = None;
+        let mut seqs = 0usize;
+        {
+            let mut cb = |seq: Sequence<'_>| match seq {
+                Sequence::Triple { .. } => seqs += 1,
+                Sequence::Literals { .. } => seqs += 1,
+            };
+            assert!(g.next_sequence(&mut cb));
+        }
+        assert!(seqs >= 1);
+        assert!(g.lazy_skipping, "a step of 12 must set lazy_skipping");
+
+        // A step of exactly eight must leave lazy_skipping false; `>` -> `>=` would set it,
+        // and `>` -> `==` would set it here while clearing it on the 12-byte step above.
+        let boundary_len = 2024usize;
+        let data = battery_xorshift(72, boundary_len);
+        let mut g = lazy_gen(&data, 2000, 0, [0, 0, 0], 1, false, 0, &[], None);
+        g.row = None;
+        let mut cb = |_seq: Sequence<'_>| {};
+        assert!(g.next_sequence(&mut cb));
+        assert!(!g.lazy_skipping, "step 8 must not set lazy_skipping");
+    }
+
+    #[test]
+    fn load_dictionary_content_pins_fill_flags_and_keeps_large_dictionaries() {
+        use crate::encoding::parameters::Strategy;
+        let content = battery_xorshift(97, 260);
+
+        // Fast: the plain dictionary indexes the two bytes between step positions; a prefix does
+        // not. Compare each table to the oracle of the exact fill shape, so both `&&` -> `||`
+        // and deleting `!` are visible.
+        let params = test_params(Strategy::Fast, false, Some(10), Some(10), Some(4));
+        let mut plain = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+        plain.reset_with(&params);
+        plain.load_dictionary_content(&content, false, true, false);
+        let mut prefix = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+        prefix.reset_with(&params);
+        prefix.load_dictionary_content(&content, true, true, false);
+        let make_fast_oracle = |driver: &MatchGeneratorDriver| {
+            let fast = driver.match_generator.fast.as_ref().unwrap();
+            let end_abs = fast.dropped + fast.buf.len();
+            let mut oracle =
+                FastWindow::with_hash_log_and_step(1 << 20, fast.mls, fast.hlog, true, 2);
+            oracle.buf = fast.buf.clone();
+            oracle.dropped = fast.dropped;
+            oracle.mls = fast.mls;
+            oracle.hlog = fast.hlog;
+            (oracle, end_abs)
+        };
+        let end_abs = plain.match_generator.fast.as_ref().unwrap().dropped
+            + plain.match_generator.fast.as_ref().unwrap().buf.len();
+        let start = end_abs
+            .saturating_sub(plain.match_generator.dict_table_cap)
+            .max(plain.match_generator.fast.as_ref().unwrap().dropped + WINDOW_START_INDEX);
+        let (oracle, _) = make_fast_oracle(&plain);
+        let expected_plain = fill_oracle_fast(&oracle, start, end_abs, true);
+        let expected_prefix = fill_oracle_fast(&oracle, start, end_abs, false);
+        assert_ne!(expected_plain, expected_prefix);
+        assert_eq!(
+            expected_plain,
+            plain.match_generator.fast.as_ref().unwrap().table
+        );
+        assert_eq!(
+            expected_prefix,
+            prefix.match_generator.fast.as_ref().unwrap().table
+        );
+
+        // DFast: plain dictionary uses the copy shape (long table gets the two bytes between
+        // steps where empty); a prefix uses the step-only fill.
+        let params = test_params(Strategy::DFast, false, Some(10), Some(10), Some(4));
+        let mut plain = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+        plain.reset_with(&params);
+        plain.load_dictionary_content(&content, false, true, false);
+        let mut prefix = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+        prefix.reset_with(&params);
+        prefix.load_dictionary_content(&content, true, true, false);
+        let end_abs = plain.match_generator.dfast.as_ref().unwrap().dropped
+            + plain.match_generator.dfast.as_ref().unwrap().buf.len();
+        let start = end_abs
+            .saturating_sub(plain.match_generator.dict_table_cap)
+            .max(plain.match_generator.dfast.as_ref().unwrap().dropped + WINDOW_START_INDEX);
+        let make_dfast_oracle = |driver: &MatchGeneratorDriver| {
+            let dfast = driver.match_generator.dfast.as_ref().unwrap();
+            let mut oracle =
+                DFastWindow::with_hash_logs(1 << 20, dfast.mls, dfast.hbits_l, dfast.hbits_s);
+            oracle.buf = dfast.buf.clone();
+            oracle.dropped = dfast.dropped;
+            oracle.mls = dfast.mls;
+            oracle.hbits_l = dfast.hbits_l;
+            oracle.hbits_s = dfast.hbits_s;
+            oracle.next_to_update = dfast
+                .next_to_update
+                .min(dfast.dropped + WINDOW_START_INDEX + dfast.buf.len());
+            oracle
+        };
+        let mut oracle = make_dfast_oracle(&plain);
+        oracle.next_to_update = start;
+        let expected_plain = fill_oracle_dfast_copy(&oracle, end_abs);
+        let mut oracle_in = oracle;
+        oracle_in.table_long.fill(0);
+        oracle_in.table_short.fill(0);
+        let expected_prefix = fill_oracle_dfast(&oracle_in, end_abs);
+        assert_ne!(expected_plain, expected_prefix);
+        assert_eq!(
+            expected_plain,
+            (
+                plain
+                    .match_generator
+                    .dfast
+                    .as_ref()
+                    .unwrap()
+                    .table_long
+                    .clone(),
+                plain
+                    .match_generator
+                    .dfast
+                    .as_ref()
+                    .unwrap()
+                    .table_short
+                    .clone()
+            )
+        );
+        assert_eq!(
+            expected_prefix,
+            (
+                prefix
+                    .match_generator
+                    .dfast
+                    .as_ref()
+                    .unwrap()
+                    .table_long
+                    .clone(),
+                prefix
+                    .match_generator
+                    .dfast
+                    .as_ref()
+                    .unwrap()
+                    .table_short
+                    .clone()
+            )
+        );
+
+        // A dictionary larger than the window must keep the earlier history intact while it is
+        // loaded: the pre-commit `dict_end` marker is what stops `append` from trimming. If the
+        // marker is zeroed by the `dropped + end` -> `dropped * end` mutation (dropped is zero),
+        // the second load trims the history and moves `dropped`.
+        for strategy in [Strategy::Fast, Strategy::DFast] {
+            let params = test_params(strategy, false, Some(10), Some(10), Some(4));
+            let history = battery_xorshift(95, 2500);
+            let dict = battery_xorshift(96, 600);
+            let mut driver = MatchGeneratorDriver::new(1024, 1);
+            driver.reset_with(&params);
+            driver.load_dictionary_content(&history, false, false, false);
+            driver.load_dictionary_content(&dict, false, true, false);
+            let g = &driver.match_generator;
+            if let Some(fast) = g.fast.as_ref() {
+                assert_eq!(0, fast.dropped, "fast dictionary history was trimmed");
+                assert_eq!(
+                    WINDOW_START_INDEX + history.len() + dict.len(),
+                    fast.buf.len()
+                );
+                assert_ne!(0, fast.dict_end);
+            } else if let Some(dfast) = g.dfast.as_ref() {
+                assert_eq!(0, dfast.dropped, "dfast dictionary history was trimmed");
+                assert_eq!(
+                    WINDOW_START_INDEX + history.len() + dict.len(),
+                    dfast.buf.len()
+                );
+                assert_ne!(0, dfast.dict_end);
+            } else {
+                panic!("flat window missing");
+            }
+        }
+    }
+
+    #[test]
+    fn load_dictionary_content_ldm_fill_uses_the_dictionary_span() {
+        use crate::encoding::ldm::LdmParams;
+        use crate::encoding::parameters::Strategy;
+        let content = battery_xorshift(26, 20);
+        let mut digests = alloc::vec::Vec::new();
+        for (strategy, id) in [
+            (Strategy::Fast, 1u8),
+            (Strategy::DFast, 2),
+            (Strategy::Lazy { depth: 1 }, 4),
+        ] {
+            let params = test_params(strategy, false, Some(10), Some(10), Some(4));
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            driver.reset_with(&params);
+            let mut ldm_params = LdmParams::new(16);
+            ldm_params.adjust(id);
+            ldm_params.hash_log = 10;
+            ldm_params.hash_rate_log = 4;
+            ldm_params.min_match_length = 16;
+            ldm_params.bucket_size_log = 2;
+            driver.set_ldm(Some(ldm_params.clone()));
+            driver.load_dictionary_content(&content, false, true, false);
+            let generator = &mut driver.match_generator;
+            let (buf, base, start) = if let Some(fast) = generator.fast.as_ref() {
+                (fast.buf.clone(), fast.dropped, fast.buf.len())
+            } else if let Some(dfast) = generator.dfast.as_ref() {
+                (dfast.buf.clone(), dfast.dropped, dfast.buf.len())
+            } else {
+                (
+                    generator.flat.clone(),
+                    generator.flat_dropped,
+                    generator.flat.len(),
+                )
+            };
+            let mut ext = buf;
+            // One byte of padding puts the dictionary content at `block_start + 1`, where the
+            // generator's first split point can land; without the entry at offset 2 from the fill
+            // the original table yields no match, while the mutated `start` accepts that entry.
+            ext.push(0xff);
+            ext.extend_from_slice(&content);
+            ext.extend_from_slice(&[0u8; 64]);
+            let end = ext.len();
+            let mut ldm = generator.ldm.take().expect("ldm installed");
+            let seqs = ldm.generate(&ext, base, start, end);
+            generator.ldm = Some(ldm);
+            let mut acc = 0xcbf2_9ce4_8422_2325u64;
+            for seq in &seqs {
+                acc = fnv(acc, &seq.lit_length.to_le_bytes());
+                acc = fnv(acc, &seq.match_length.to_le_bytes());
+                acc = fnv(acc, &seq.offset.to_le_bytes());
+            }
+            digests.push(acc);
+        }
+        assert_eq!(
+            alloc::vec![
+                14695981039346656037u64,
+                14695981039346656037,
+                14695981039346656037
+            ],
+            digests
+        );
+    }
+
+    #[test]
+    fn add_data_pins_dictionary_start_trims_and_cursor_catch_up() {
+        // A zero dictionary_end must not clear dictionary_start, even when the block passes a
+        // window boundary (`!= 0` -> `== 0` would clear it).
+        {
+            let mut g = MatchGenerator::new(64);
+            g.source_start = WINDOW_START_INDEX;
+            g.dictionary_start = 5;
+            g.dictionary_end = 0;
+            g.flat = alloc::vec![0u8; 100];
+            add_block(&mut g, 1, 16);
+            assert_eq!(5, g.dictionary_start);
+        }
+
+        // Row and tree buffers at exactly `2 * window + data.len()`: the trim comparison is
+        // strict, so equality keeps the buffer; `>` -> `>=` would drain one window.
+        {
+            let mut g = MatchGenerator::new(64);
+            g.source_start = WINDOW_START_INDEX;
+            g.row = Some(RowFinder::new(8, 4, 5, 64));
+            g.row_buf = alloc::vec![0u8; 128];
+            add_block(&mut g, 2, 16);
+            assert_eq!(0, g.row.as_ref().unwrap().base);
+            assert_eq!(144, g.row_buf.len());
+
+            let mut g = MatchGenerator::new(64);
+            g.source_start = WINDOW_START_INDEX;
+            let mut tree = BtTree::new(8, 8, 64, 9);
+            tree.prepare();
+            g.bt = Some(tree);
+            g.bt_buf = alloc::vec![0u8; 128];
+            add_block(&mut g, 3, 16);
+            assert_eq!(0, g.bt.as_ref().unwrap().base);
+            assert_eq!(144, g.bt_buf.len());
+        }
+
+        // A large tree buffer trim must drain the whole calculated excess, whichever cap form
+        // is used; `bt_buf.len() - WINDOW_START_INDEX` -> `/` caps it at half the buffer.
+        {
+            let mut g = MatchGenerator::new(64);
+            g.source_start = WINDOW_START_INDEX;
+            let mut tree = BtTree::new(8, 8, 64, 9);
+            tree.prepare();
+            g.bt = Some(tree);
+            g.bt_buf = alloc::vec![0u8; 1000];
+            add_block(&mut g, 4, 16);
+            assert_eq!(80, g.bt_buf.len());
+            assert_eq!(936, g.bt.as_ref().unwrap().base);
+        }
+
+        // Row and tree catch-up at exactly `INSERT_SKIP_THRESHOLD`: the strict `>` keeps the
+        // old cursor; `>=` would jump it to the block start.
+        {
+            let threshold = INSERT_SKIP_THRESHOLD;
+            let mut g = MatchGenerator::new(512);
+            g.source_start = 1002;
+            let mut row = RowFinder::new(8, 4, 5, 512);
+            row.prepare();
+            row.next_to_insert = 1002 - threshold;
+            g.row = Some(row);
+            g.row_buf = alloc::vec![0u8; 1002];
+            add_block(&mut g, 5, 64);
+            assert_eq!(1002 - threshold, g.row.as_ref().unwrap().next_to_insert);
+
+            let mut g = MatchGenerator::new(512);
+            g.source_start = 1002;
+            let mut tree = BtTree::new(8, 8, 512, 9);
+            tree.prepare();
+            tree.next_to_update = 1002 - threshold;
+            g.bt = Some(tree);
+            g.bt_buf = alloc::vec![0u8; 1002];
+            add_block(&mut g, 6, 64);
+            assert_eq!(1002 - threshold, g.bt.as_ref().unwrap().next_to_update);
+        }
+
+        // A cursor above the new window low limit must not be clamped down (`<` -> `>`).
+        {
+            let mut g = MatchGenerator::new(512);
+            g.source_start = 1002;
+            let mut row = RowFinder::new(8, 4, 5, 512);
+            row.prepare();
+            row.next_to_insert = 700;
+            g.row = Some(row);
+            g.row_buf = alloc::vec![0u8; 1002];
+            add_block(&mut g, 7, 64);
+            assert_eq!(700, g.row.as_ref().unwrap().next_to_insert);
+
+            let mut g = MatchGenerator::new(512);
+            g.source_start = 1002;
+            let mut chain = HashChain::new(8, 8, 5, 4, 9);
+            chain.next_to_update = 700;
+            g.hc = Some(chain);
+            g.flat = alloc::vec![0u8; 1002];
+            add_block(&mut g, 8, 64);
+            assert_eq!(700, g.hc.as_ref().unwrap().next_to_update);
+        }
+
+        // `block_opens_segment` requires an actual segment/prefix open, not merely a wider
+        // dict limit (`&&` -> `||` would set it on every ordinary block).
+        {
+            let mut g = MatchGenerator::new(512);
+            g.source_start = WINDOW_START_INDEX;
+            add_block(&mut g, 9, 300);
+            add_block(&mut g, 10, 300);
+            g.prefix_segment_start = Some(602);
+            add_block(&mut g, 11, 300);
+            assert!(g.block_opens_segment);
+            add_block(&mut g, 12, 64);
+            assert!(
+                !g.block_opens_segment,
+                "ordinary block must clear block_opens_segment"
+            );
+
+            // A prefix opening on the first block has low == dict == WINDOW_START_INDEX: the
+            // strict `<` keeps block_opens_segment false; `<=` would set it.
+            let mut g = MatchGenerator::new(512);
+            g.source_start = WINDOW_START_INDEX;
+            g.prefix_segment_start = Some(WINDOW_START_INDEX);
+            add_block(&mut g, 13, 64);
+            assert!(
+                !g.block_opens_segment,
+                "equal window limits must not open a segment"
+            );
+
+            // A window wider than one slice makes `window > SLICE_SIZE.min(window)` true; `<`
+            // would block the forced segment open from moving `segment_start`.
+            let big = 2 * SLICE_SIZE;
+            let mut g = MatchGenerator::new(big);
+            g.source_start = WINDOW_START_INDEX;
+            g.stream_segments_exact = true;
+            g.stream_segment_pending_opens = true;
+            let mut dfast = DFastWindow::with_hash_logs(big, 5, 6, 6);
+            dfast.segment_start = 999;
+            g.dfast = Some(dfast);
+            add_block(&mut g, 14, 64);
+            assert_eq!(2, g.dfast.as_ref().unwrap().segment_start);
+        }
+    }
 }

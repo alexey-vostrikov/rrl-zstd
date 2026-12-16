@@ -3821,3 +3821,71 @@ no_std-поверхностью `cargo test --no-default-features --test checksu
 правок активна очередь на `q6`). Ожидаемые цифры: **43 caught / 0 missed / 0 timeout /
 12 unviable = 1.000** (43 из 43 жизнеспособных); 12 `UNVIABLE` — замены тел/ветвей,
 не компилирующиеся на типах (как и в исходном замере), в score не входят.
+
+### Четвёртый заход в `match_generator.rs` (снимок `84695de`, q5)
+
+Полный перезамер очереди не запускался (активна `ZSTD-2.2.39` на `q6`, ограничение задачи).
+Вместо него сделан локальный обход q5-списка выживших по целевым функциям: 343 сайта
+(`limited_cursor` 13 + 330 остальных) применялись по одному через точные diffs
+`cargo-mutants --list --json --diff` в четырёх временных копиях дерева с тёплыми target-
+каталогами, после каждого прогона файл откатывался из исходного текста; тестовая команда —
+`cargo test --lib --features dict_builder,fuzz_exports,zlib,lz4,lzma -- mutation_debt`.
+Локальная проверка `limited_cursor` (13 сайтов, cargo-mutants в тёплом контейнере) дала 13/13
+caught. Для остальных 330 сайтов текущие (до этого захода) тесты дали:
+**232 caught / 91 missed / 7 timeout**; итого по 343 сайтам с учётом `limited_cursor`:
+**245 caught / 91 missed / 7 timeout** (плюс 2 `short_eq`-сайта, которые в q5 были timeout на
+полном `--lib`, а в фильтре `mutation_debt` проходят, потому что исходный тест `short_eq`
+лежит вне модуля).
+
+Добавлено 6 test-only тестов в `mutation_debt` (продуктовый код не менялся; в модуле теперь
+94 теста):
+`row_finder_search_pins_base_bits_rotation_and_edges`,
+`next_sequence_impl_lazy_lookahead_rep_and_hashed_gains`,
+`next_sequence_impl_marks_lazy_skipping_on_large_step`,
+`load_dictionary_content_pins_fill_flags_and_keeps_large_dictionaries`,
+`load_dictionary_content_ldm_fill_uses_the_dictionary_span`,
+`add_data_pins_dictionary_start_trims_and_cursor_catch_up`.
+
+Локальная проверка новых тестов (по одному сайту, контейнер `rust:1.99.1-bullseye` с
+откатом; для каждого сайта запускался только новый тест своей группы): **50 сайтов
+подтверждённо падают**. Ещё **33** новых выживших не различают входы и внесены в
+`docs/mutation-equivalents.md` (плюс 6 ранее описанных delete-arm в `short_eq`). Оставшиеся
+9 — зацикливающиеся мутанты (timeout, не эквивалентность).
+
+| функция | q5 выжило | caught до захода | убито новыми тестами | эквивалентных (новых / ранее) | timeout |
+|---|---:|---:|---:|---:|---:|
+| `limited_cursor` | 13 | 13 | 0 | 0 | 0 |
+| `RowFinder::search` | 27 | 6 | 15 | 5 | 1 (`:1102`) |
+| `MatchGeneratorDriver::load_dictionary_content` | 31 | 20 | 8 | 3 | 0 |
+| `MatchGenerator::next_sequence_impl` | 32 | 3 | 17 | 8 | 4 (`:4900`, `:4930`, `:5188`, `:5194`) |
+| `MatchGenerator::add_data` | 78 | 60 | 9 | 9 | 0 |
+| `MatchGenerator::commit_flat_window` | 43 | 40 | 1 (`:9514`) | 2 | 0 |
+| `HashChain::insert_range` | 13 | 12 | 0 | 0 | 1 (`:4210`) |
+| `MatchGenerator::limit_table_update` | 27 | 27 | 0 | 0 | 0 |
+| `MatchGenerator::fast_fill_in` | 23 | 22 | 0 | 0 | 1 (`:6016`) |
+| `MatchGenerator::dfast_fill_in` | 13 | 13 | 0 | 0 | 0 |
+| `MatchGenerator::dfast_fill_copy` | 18 | 17 | 0 | 1 | 0 |
+| `MatchGenerator::short_eq` | 10 | 0 | 0 | 2 / 6 | 2 (в q5) |
+| `MatchGenerator::common_prefix_len_and_order` | 15 | 12 | 0 | 3 | 0 |
+| **итого** | **343** | **245** | **50** | **33 / 6** | **9** |
+
+Подтверждённые убийства по сайтам (q5-строки `84695de`):
+
+- `RowFinder::search` (15): `:1061`, `:1062` (обе), `:1081`, `:1096` (обе), `:1097`, `:1100`,
+  `:1107`, `:1120` (`<<→>>`, `-→/`), `:1121`, `:1160`, `:1161`, `:1188`.
+- `load_dictionary_content` (8): `:3777`, `:3780`, `:3802`, `:3805`, `:3856` (обе), `:3885`
+  (обе).
+- `next_sequence_impl` (17): `:4967` (обе), `:5062`, `:5063`, `:5076` (обе), `:5077` (обе),
+  `:5086` (обе), `:5094`, `:5106` (обе), `:5107` (обе), `:5192` (обе).
+- `add_data` (9): `:9662`, `:9707`, `:9741`, `:9775`, `:9779` (`-→/`), `:9820`, `:9931`
+  (`<→>`), `:9936` (обе).
+- `commit_flat_window` (1): `:9514` (`>` → `<` при окне шире `SLICE_SIZE`, проверяется в
+  `add_data_pins_dictionary_start_trims_and_cursor_catch_up`).
+
+Гейты: `cargo fmt --all -- --check` чисто; `sh scripts/tests.sh` — **1195 passed, 0 failed**
+(16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), пропущено 0; тесты
+корпуса (`test_decode_corpus_files`, `encode_corpus_*`, `the_reference_frames_decode_to_their_corpus`)
+зелёные. В `--lib` фильтр `mutation_debt` — 94 теста. Полный перезамер `ZSTD-2.2.39` покажет,
+сколько ещё из 245 «caught» и 50 убитых сайтов реально закрыто на полной поверхности;
+неполный заход этого не подставляет. Остаток по файлу вне целевых групп по-прежнему не
+перезамерялся.

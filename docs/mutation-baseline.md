@@ -4275,3 +4275,24 @@ HashChain::insert_range, limited_cursor). До новых тестов: **277** 
   шарды 0 и 2 прервались на `Failure(101)` — под мутацией упал тест
   `an_interrupt_removes_the_created_output_and_exits_two` (`cli.rs:3587`);
 - `encoding/match_generator.rs` — не мерился: очередь остановлена перед ним.
+
+### Перезамер q7 на `693bddf` (`STATE=mut-state-q7`, 4 шарда, `SHARD_PREFIX=q7-`): 7 из 8 файлов
+
+| файл | сайтов | caught / missed / timeout / unviable | score | было в q5/q6 |
+|---|---:|---|---:|---:|
+| `decoding/decode_buffer.rs` | 104 | 96 / 2 / 0 / 6 | **0.980** | 0.878 (q6, до тестов) |
+| `dictionary/reservoir.rs` | 32 | 12 / 18 / 2 / 0 | 0.375 | 0.281 (q5/q6) |
+| `tests/mod.rs` | 6 | 3 / 3 / 0 / 0 | 0.500 | 0.000 (4 сайта) |
+| `tests/dict_test.rs` | 13 | 10 / 0 / 0 / 3 | **1.000** | 0.000 |
+| `io_nostd.rs` | 55 | 43 / 0 / 0 / 12 | **1.000** | 0.326 |
+| `decoding/sequence_section_decoder.rs` | 181 | 166 / 11 / 1 / 3 | **0.933** | 0.826 (q5) |
+| `cli/format.rs` | 66 | 64 / 1 / 0 / 1 | **0.985** | 0.892 (q5) |
+| `encoding/match_generator.rs` | 4195 | идёт | — | 0.606 (q5) |
+
+Расхождения с локальными ожиданиями агентов:
+- `reservoir.rs`: ожидалось 14 caught / 0 timeout, получено 12 caught / 18 missed / 2 timeout —
+  два таймаута остались (PoisonReader не снял их в полном прогоне);
+- `tests/mod.rs`: сайтов стало 6 (было 4) — новый тест добавил два сайта; 3 caught / 3 missed,
+  из выживших два `impl io_nostd::Read for File` вне std-поверхности.
+
+`match_generator.rs` — последний файл q7, идёт с 11:21 (4195 сайтов, тесты заходов 1–9).

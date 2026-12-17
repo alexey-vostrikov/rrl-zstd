@@ -4248,3 +4248,30 @@ HashChain::insert_range, limited_cursor). До новых тестов: **277** 
 `round9_ldm_over_flat_literal_tail_edges`, `round9_prefix_count_and_mismatch_edges`,
 `round9_probe_stats_roundtrip`, `round9_driver_commit_start_and_opt_edges`,
 `round9_dfast_begin_frame_rebuild_edges`.
+
+### Очередь `ZSTD-2.2.39` на снимке `edcc11a` (q6): 47 валидных файлов из 51
+
+Очередь `STATE=mut-state-q6`, `SNAPSHOT=edcc11a`, 4 шарда, потолок 300 с. Прошла 50 файлов и была
+остановлена перед `encoding/match_generator.rs` (последний в очереди; на снимке `edcc11a` он ещё
+без тестов девяти заходов, мерить его на устаревшем снимке бессмысленно). Итог по 47 файлам, не
+затронутым правками после снимка:
+
+| | caught | missed | timeout | unviable | sites | score |
+|---|---:|---:|---:|---:|---:|---:|
+| q6 (`edcc11a`) | 5076 | 247 | 73 | 235 | 5631 | **0.941** |
+| q5 (`84695de`), те же файлы | 4030 | 1286 | 98 | — | 5648 | 0.744 |
+
+35 файлов выросли, ни один не ухудшился, 12 без изменений; 22 файла на 1.000 (в q5 было 10),
+25 с долгом. `decoding/legacy.rs` — 734/11/0/5 = 0.985 (было 0.977). Сайтов стало на 17 меньше:
+`encoding/lz4/mod.rs` 284 -> 278, `fse/mod.rs` 37 -> 30, `huff0/mod.rs` 21 -> 17 (правки
+сайтов после `84695de`).
+
+Файлы без валидного результата q6 (перезамер q7 на `693bddf`, `STATE=mut-state-q7`):
+- изменённые после снимка: `decoding/decode_buffer.rs`, `dictionary/reservoir.rs`, `tests/mod.rs`,
+  `tests/dict_test.rs`, `io_nostd.rs` (тесты добавлены позже, q6 на `edcc11a` их не видит);
+- `decoding/sequence_section_decoder.rs` — ERROR rc=3: `shard0 timeout 300s is under 3x its 125s
+  baseline` (базовая линия выросла до 125 с; в q7 timeout 600 с);
+- `cli/format.rs` — ERROR rc=2: `mutants: site count mismatch — --list says 66, outcomes cover 30`;
+  шарды 0 и 2 прервались на `Failure(101)` — под мутацией упал тест
+  `an_interrupt_removes_the_created_output_and_exits_two` (`cli.rs:3587`);
+- `encoding/match_generator.rs` — не мерился: очередь остановлена перед ним.

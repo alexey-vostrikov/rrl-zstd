@@ -4296,3 +4296,17 @@ HashChain::insert_range, limited_cursor). До новых тестов: **277** 
   из выживших два `impl io_nostd::Read for File` вне std-поверхности.
 
 `match_generator.rs` — последний файл q7, идёт с 11:21 (4195 сайтов, тесты заходов 1–9).
+
+### Инцидент q7 на `encoding/match_generator.rs`: шард 2 убит OOM в 16:30 17.12
+
+4 шарда, `SNAPSHOT=693bddf`, `TIMEOUT=300`. Шард 2 (диапазон строк 6526…, 1052 мутанта) погиб в
+16:30 с `Killed`: `journalctl -k` — `Memory cgroup out of memory: Killed process ... (ruzstd-...)`
+в контейнере `mutshard-q7-2` (лимит 6g, тестовый бинарник вырос до 6.1 GB anon-rss на мутанте
+`opt_pass :7243:35` `+ -> -`/`+ -> *`). Хост цел (это лимит cgroup).
+
+На момент гибели шард 2 прошёл ~340 вердиктов из 1052. Шард перезапущен в 16:35 скриптом
+`~/.hermes/cache/scratch/q7_shard2.sh` в тот же ворктри/кэш, с лимитом 12g+4g swap, чтобы
+успеть записать runaway-мутант как TIMEOUT и не ронять шард. Ожидаемый финиш шарда 2 ~07:00
+18.12 (остальные три — ~02:30). `mutshard.sh` в 02:30 посчитает отчёт с неполным шардом 2 и
+вернёт ERROR; после завершения перезапуска нужно перекопировать `wt-q7-shard2/mutants.out` в
+`mut-state-q7/out/ruzstd_src_encoding_match_generator.rs/shard2` и повторить `xtask mutants report`.

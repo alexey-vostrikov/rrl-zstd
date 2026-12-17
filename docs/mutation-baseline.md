@@ -4310,3 +4310,13 @@ HashChain::insert_range, limited_cursor). До новых тестов: **277** 
 18.12 (остальные три — ~02:30). `mutshard.sh` в 02:30 посчитает отчёт с неполным шардом 2 и
 вернёт ERROR; после завершения перезапуска нужно перекопировать `wt-q7-shard2/mutants.out` в
 `mut-state-q7/out/ruzstd_src_encoding_match_generator.rs/shard2` и повторить `xtask mutants report`.
+
+Второй OOM, 19:59:55: тем же механизмом убит шард 1 (`mutshard-q7-1`, лимит 6g): тестовый
+бинарник `ruzstd` вырос до 6.18 GB anon-rss (журнал: `Memory cgroup out of memory ... (ruzstd-...)`
+cgroup шарда 1), oom-killer добил `cargo-mutants`, `cargo` и `sh`. Шард 1 прошёл ~550 вердиктов
+из 1053. Перезапущен в 20:01 (`~/.hermes/cache/scratch/q7_shard1.sh`, лимит 10g+6g swap, тот же
+ворктри). Хост при этом не в давлении (занято 11 из 30 GB): виноват именно 6g-лимит контейнера,
+а не общая память. Шарды 0 и 3 продолжают (у них такого мутанта в диапазоне не было).
+Итог: шарды 0 и 3 ждут `q7.sh` ~02:00–02:30, шарды 1 и 2-restart — отдельными контейнерами;
+после их завершения нужно перекопировать их `mutants.out` в `out/<tag>/shard{1,2}` и повторить
+`xtask mutants report` (`~/.hermes/cache/scratch/q7_report.sh`).

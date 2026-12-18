@@ -207,6 +207,32 @@ mod tests {
         }
     }
 
+    /// Deadline wrapper for mutations that turn a progress loop into a spin. A timeout exits the
+    /// test process instead of hanging the suite until cargo-mutants' 300 s cap, exactly as in
+    /// `encoding/frame_compressor.rs` and `encoding/ldm.rs`.
+    fn with_deadline<T, F>(what: &'static str, seconds: u64, f: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            let _ = sender.send(result);
+        });
+        match receiver.recv_timeout(std::time::Duration::from_secs(seconds)) {
+            Ok(Ok(value)) => value,
+            Ok(Err(payload)) => std::panic::resume_unwind(payload),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                std::eprintln!("{what}: не завершилось за {seconds} с (deadline)");
+                std::process::exit(101);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("{}: рабочий поток не отправил результат", what)
+            }
+        }
+    }
+
     fn pattern(len: usize) -> Vec<u8> {
         (0..len)
             .map(|i| ((i * 73 + (i >> 3) * 19 + 11) & 0xff) as u8)
@@ -272,6 +298,22 @@ mod tests {
         let mut reader = StutterReader::new();
         let output = Reservoir::new(16).fill(&mut reader);
         assert_eq!(output, [0xAA]);
+    }
+
+    #[test]
+    fn slice_reader_at_exact_lake_size_terminates() {
+        // A plain slice reader returns `Ok(0)` forever once the slice is exhausted. With an
+        // input exactly as long as the lake, both loops in `fill` stop only on equality:
+        // `total_bytes_read == self.lake.len()` while filling and `num_bytes_read == 0` while
+        // sampling. Inverting either comparison spins on `Ok(0)` forever; this test hits that
+        // path (the dictionary builder test at size 16 does too) and the deadline fails the
+        // process within 30 s instead of hanging until cargo-mutants' 300 s cap.
+        with_deadline("create_sample slice EOF", 30, || {
+            let data = pattern(16);
+            let mut reader: &[u8] = &data;
+            let output = super::create_sample(&mut reader, 16);
+            assert_eq!(output, data);
+        });
     }
 
     #[test]

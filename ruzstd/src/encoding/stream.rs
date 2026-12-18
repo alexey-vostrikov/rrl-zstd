@@ -639,6 +639,35 @@ mod tests {
     use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// Run a test body in a worker thread and fail the process if it does not finish in 30 s.
+    ///
+    /// A mutation that breaks progress in `compress_chunk` would otherwise spin until
+    /// cargo-mutants' 300 s timeout and be reported as TIMEOUT instead of CAUGHT. A panic in the
+    /// worker is re-raised unchanged in the test thread; a timeout prints and exits 101 so the
+    /// harness stops without waiting on other stuck tests.
+    fn with_deadline<T, F>(what: &'static str, f: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            let _ = sender.send(result);
+        });
+        match receiver.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(Ok(value)) => value,
+            Ok(Err(payload)) => std::panic::resume_unwind(payload),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                std::eprintln!("{}: не завершилось за 30 с (deadline)", what);
+                std::process::exit(101);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("{}: рабочий поток не отправил результат", what)
+            }
+        }
+    }
+
     /// Feed one directive call and take every byte it releases, looping only while the encoder
     /// reports output that did not fit. The output slice in these tests is deliberately generous,
     /// so the loop is for `End`'s `remaining` report rather than a real full slice.
@@ -1251,44 +1280,46 @@ mod tests {
     /// rerunning the test, and the schedule can be pasted into `streamseq` to compare frames.
     #[test]
     fn random_splits_and_flushes_decode_to_the_source() {
-        const SEED: u64 = 0x5EED_5EED_1F6E_0B0B;
-        const LAYOUTS: usize = 100;
-        // Two blocks and a remainder, but smaller than the buffer-size test's 3 MiB: 200 layouts
-        // over a multi-megabyte source would spend the whole suite budget on level 5. The point is
-        // the schedule, not the source size, and 300 000 bytes still crosses two block boundaries.
-        let data = source(300_000);
-        for level_number in [1i32, 5] {
-            let level = CompressionLevel::numeric(level_number);
-            for layout_index in 0..LAYOUTS {
-                let seed = SEED ^ (layout_index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                let mut rng = SplitMix64::new(seed);
-                let layout = random_layout(&mut rng, data.len());
-                let out_size = [4096usize, 16_384, 65_536, 131_591][rng.below(4)];
-                let frame = random_frame(level, &data, &layout, out_size);
-                let describe = || {
-                    alloc::format!(
-                        "seed {SEED:#018x} (раскладка засеяна {seed:#018x}), уровень {level_number}, раскладка {layout_index}, выход {out_size}: {}",
-                        layout_text(&layout)
-                    )
-                };
+        with_deadline("random_splits_and_flushes_decode_to_the_source", || {
+            const SEED: u64 = 0x5EED_5EED_1F6E_0B0B;
+            const LAYOUTS: usize = 100;
+            // Two blocks and a remainder, but smaller than the buffer-size test's 3 MiB: 200 layouts
+            // over a multi-megabyte source would spend the whole suite budget on level 5. The point is
+            // the schedule, not the source size, and 300 000 bytes still crosses two block boundaries.
+            let data = source(300_000);
+            for level_number in [1i32, 5] {
+                let level = CompressionLevel::numeric(level_number);
+                for layout_index in 0..LAYOUTS {
+                    let seed = SEED ^ (layout_index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    let mut rng = SplitMix64::new(seed);
+                    let layout = random_layout(&mut rng, data.len());
+                    let out_size = [4096usize, 16_384, 65_536, 131_591][rng.below(4)];
+                    let frame = random_frame(level, &data, &layout, out_size);
+                    let describe = || {
+                        alloc::format!(
+                            "seed {SEED:#018x} (раскладка засеяна {seed:#018x}), уровень {level_number}, раскладка {layout_index}, выход {out_size}: {}",
+                            layout_text(&layout)
+                        )
+                    };
 
-                // The closed frame: every byte, through our own decoder.
-                let decoded = crate::tests::decode_streaming_guarded(frame.clone());
-                if decoded != data {
-                    let at = decoded
-                        .iter()
-                        .zip(&data)
-                        .position(|(a, b)| a != b)
-                        .unwrap_or(decoded.len().min(data.len()));
-                    panic!(
-                        "{}: кадр декодировался в {} байт из {}, первое расхождение на байте {at}",
-                        describe(),
-                        decoded.len(),
-                        data.len()
-                    );
+                    // The closed frame: every byte, through our own decoder.
+                    let decoded = crate::tests::decode_streaming_guarded(frame.clone());
+                    if decoded != data {
+                        let at = decoded
+                            .iter()
+                            .zip(&data)
+                            .position(|(a, b)| a != b)
+                            .unwrap_or(decoded.len().min(data.len()));
+                        panic!(
+                            "{}: кадр декодировался в {} байт из {}, первое расхождение на байте {at}",
+                            describe(),
+                            decoded.len(),
+                            data.len()
+                        );
+                    }
                 }
             }
-        }
+        });
     }
 
     /// The frame does not depend on how the caller cut its input or its output.
@@ -1298,7 +1329,7 @@ mod tests {
     /// matches the reference's, and that failure only shows up as a size difference.
     #[test]
     fn the_frame_does_not_depend_on_chunk_or_buffer_size() {
-        crate::tests::with_watchdog("the_frame_does_not_depend_on_chunk_or_buffer_size", || {
+        with_deadline("the_frame_does_not_depend_on_chunk_or_buffer_size", || {
             // Three blocks and a remainder, so the boundary cases all occur: a full block, a split
             // block, and a partial last one.
             let data = source(3 * 128 * 1024 + 4321);
@@ -1332,75 +1363,79 @@ mod tests {
     /// An empty output slice is refused, not spun on.
     #[test]
     fn an_empty_output_slice_is_refused() {
-        let mut encoder = CompressStream::new(CompressionLevel::Default);
-        let error = encoder
-            .compress_chunk(b"data", &mut [], EndDirective::Continue)
-            .expect_err("пустой выход обязан дать ошибку");
-        let message = alloc::format!("{error}");
-        assert!(
-            message.contains("would block") || message.contains("output"),
-            "ошибка обязана назвать причину: {}",
-            message
-        );
+        with_deadline("an_empty_output_slice_is_refused", || {
+            let mut encoder = CompressStream::new(CompressionLevel::Default);
+            let error = encoder
+                .compress_chunk(b"data", &mut [], EndDirective::Continue)
+                .expect_err("пустой выход обязан дать ошибку");
+            let message = alloc::format!("{error}");
+            assert!(
+                message.contains("would block") || message.contains("output"),
+                "ошибка обязана назвать причину: {}",
+                message
+            );
+        });
     }
 
     /// `Flush` makes the bytes so far decodable without closing the frame.
     #[test]
     fn a_flush_is_decodable_before_the_frame_ends() {
-        let data = source(300_000);
-        // Numeric 5 is the level whose greedy row exposed the segment-boundary bug this test now
-        // pins; `Default`'s named row has no numeric oracle to name.
-        let level = CompressionLevel::numeric(5);
-        let mut encoder = CompressStream::new(level);
-        let mut out = alloc::vec![0u8; 4096];
-        let mut frame = Vec::new();
-        let mut pos = 0;
-        while pos < data.len() {
-            let end = (pos + 50_000).min(data.len());
-            let mut progress = encoder
-                .compress_chunk(&data[pos..end], &mut out, EndDirective::Flush)
-                .expect("flush");
-            frame.extend_from_slice(&out[..progress.written]);
-            let mut drains = 0usize;
-            while progress.written == out.len() {
-                drains += 1;
-                assert!(
-                    drains < 10_000,
-                    "дренаж Flush не завершился за 10 000 вызовов"
-                );
-                progress = encoder
-                    .compress_chunk(&[], &mut out, EndDirective::Flush)
-                    .expect("drain");
+        with_deadline("a_flush_is_decodable_before_the_frame_ends", || {
+            let data = source(300_000);
+            // Numeric 5 is the level whose greedy row exposed the segment-boundary bug this test now
+            // pins; `Default`'s named row has no numeric oracle to name.
+            let level = CompressionLevel::numeric(5);
+            let mut encoder = CompressStream::new(level);
+            let mut out = alloc::vec![0u8; 4096];
+            let mut frame = Vec::new();
+            let mut pos = 0;
+            while pos < data.len() {
+                let end = (pos + 50_000).min(data.len());
+                let mut progress = encoder
+                    .compress_chunk(&data[pos..end], &mut out, EndDirective::Flush)
+                    .expect("flush");
                 frame.extend_from_slice(&out[..progress.written]);
+                let mut drains = 0usize;
+                while progress.written == out.len() {
+                    drains += 1;
+                    assert!(
+                        drains < 10_000,
+                        "дренаж Flush не завершился за 10 000 вызовов"
+                    );
+                    progress = encoder
+                        .compress_chunk(&[], &mut out, EndDirective::Flush)
+                        .expect("drain");
+                    frame.extend_from_slice(&out[..progress.written]);
+                }
+                pos = end;
             }
-            pos = end;
-        }
 
-        // A truncated frame is exactly what a flush leaves behind, so the decoder is expected to
-        // complain - what it must not do is fail before returning the bytes it has.
-        let (read, decoded) = crate::tests::decode_streaming_capture(frame.clone());
-        assert!(
-            read.is_err() || decoded == data[..decoded.len()],
-            "то, что декодер успел отдать, обязано быть началом источника"
-        );
-        assert!(decoded.len() < data.len(), "кадр ещё не закрыт");
+            // A truncated frame is exactly what a flush leaves behind, so the decoder is expected to
+            // complain - what it must not do is fail before returning the bytes it has.
+            let (read, decoded) = crate::tests::decode_streaming_capture(frame.clone());
+            assert!(
+                read.is_err() || decoded == data[..decoded.len()],
+                "то, что декодер успел отдать, обязано быть началом источника"
+            );
+            assert!(decoded.len() < data.len(), "кадр ещё не закрыт");
 
-        // Close the frame now that the prefix has been checked.
-        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut frame);
+            // Close the frame now that the prefix has been checked.
+            feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut frame);
 
-        // The prefix check above is deliberately weak - a frame that closes on the first flush
-        // and starts another frame still yields a correct prefix. Compare the whole frame with
-        // the reference: the flush must create one non-last block inside one frame, and every
-        // later chunk must land in that same frame.
-        let oracle = streamseq_oracle();
-        let reference = oracle_frame(&oracle, 5, &data, 50_000, "flush", None);
-        assert_eq!(
-            reference,
-            frame,
-            "кадр с flush-блоками разошёлся с эталоном ({} против {})",
-            frame.len(),
-            reference.len()
-        );
+            // The prefix check above is deliberately weak - a frame that closes on the first flush
+            // and starts another frame still yields a correct prefix. Compare the whole frame with
+            // the reference: the flush must create one non-last block inside one frame, and every
+            // later chunk must land in that same frame.
+            let oracle = streamseq_oracle();
+            let reference = oracle_frame(&oracle, 5, &data, 50_000, "flush", None);
+            assert_eq!(
+                reference,
+                frame,
+                "кадр с flush-блоками разошёлся с эталоном ({} против {})",
+                frame.len(),
+                reference.len()
+            );
+        });
     }
 
     /// Every directive profile the stream API offers, compared with the reference byte for byte.
@@ -1410,53 +1445,55 @@ mod tests {
     /// for the last group, what it does after `End` has closed the frame.
     #[test]
     fn stream_directive_profiles_match_the_reference() {
-        let oracle = streamseq_oracle();
-        let data = source(300_000);
-        let profiles: [(&str, usize); 6] = [
-            ("continue", 50_000),
-            ("flush", 50_000),
-            ("continue-flush", 50_000),
-            ("flush", 1_013),
-            ("flush-empty", 128 * 1024),
-            ("flush-boundary", 65_536),
-        ];
-        for (level, oracle_level) in [
-            (CompressionLevel::numeric(1), 1),
-            (CompressionLevel::numeric(5), 5),
-        ] {
-            for (mode, chunk) in profiles {
-                let ours = profile_frame(level, &data, chunk, mode, None);
-                let reference = oracle_frame(&oracle, oracle_level, &data, chunk, mode, None);
+        with_deadline("stream_directive_profiles_match_the_reference", || {
+            let oracle = streamseq_oracle();
+            let data = source(300_000);
+            let profiles: [(&str, usize); 6] = [
+                ("continue", 50_000),
+                ("flush", 50_000),
+                ("continue-flush", 50_000),
+                ("flush", 1_013),
+                ("flush-empty", 128 * 1024),
+                ("flush-boundary", 65_536),
+            ];
+            for (level, oracle_level) in [
+                (CompressionLevel::numeric(1), 1),
+                (CompressionLevel::numeric(5), 5),
+            ] {
+                for (mode, chunk) in profiles {
+                    let ours = profile_frame(level, &data, chunk, mode, None);
+                    let reference = oracle_frame(&oracle, oracle_level, &data, chunk, mode, None);
+                    assert_eq!(
+                        reference,
+                        ours,
+                        "{level:?} {mode} chunk {chunk}: кадр разошёлся ({} против {})",
+                        ours.len(),
+                        reference.len()
+                    );
+                }
+            }
+
+            // `End` closes the frame; the reference then resets its session and the next directive
+            // starts a new one. Ours must do the same, including the empty `End` whose new frame
+            // pledges size zero and therefore uses a single-segment header.
+            for after in ["continue", "flush", "flush-data", "end"] {
+                let ours = profile_frame(
+                    CompressionLevel::numeric(1),
+                    &data,
+                    50_000,
+                    "continue",
+                    Some(after),
+                );
+                let reference = oracle_frame(&oracle, 1, &data, 50_000, "continue", Some(after));
                 assert_eq!(
                     reference,
                     ours,
-                    "{level:?} {mode} chunk {chunk}: кадр разошёлся ({} против {})",
+                    "директива {after} после End разошлась ({} против {})",
                     ours.len(),
                     reference.len()
                 );
             }
-        }
-
-        // `End` closes the frame; the reference then resets its session and the next directive
-        // starts a new one. Ours must do the same, including the empty `End` whose new frame
-        // pledges size zero and therefore uses a single-segment header.
-        for after in ["continue", "flush", "flush-data", "end"] {
-            let ours = profile_frame(
-                CompressionLevel::numeric(1),
-                &data,
-                50_000,
-                "continue",
-                Some(after),
-            );
-            let reference = oracle_frame(&oracle, 1, &data, 50_000, "continue", Some(after));
-            assert_eq!(
-                reference,
-                ours,
-                "директива {after} после End разошлась ({} против {})",
-                ours.len(),
-                reference.len()
-            );
-        }
+        });
     }
 
     /// The return value is the reference's unflushed output, not the source the encoder holds.
@@ -1478,194 +1515,200 @@ mod tests {
     /// the same assertion.
     #[test]
     fn stream_return_values_match_the_reference() {
-        let oracle = streamreturn_oracle();
-        let small = source(10_003);
-        let big = source(300_000);
-        let continues = "c:50000;c:50000;c:50000;c:50000;c:50000;c:50000;e:0";
-        let flushes = "f:50000;f:50000;f:50000;f:50000;f:50000;f:50000;e:0";
-        let profiles: [(&str, &[u8], usize, &str); 6] = [
-            (
-                "short continue, empty continue, end, new frame",
-                &small,
-                65_536,
-                "c:10000;c:0;e:0;c:3;e:0",
-            ),
-            ("six 50k continues", &big, 65_536, continues),
-            ("six 50k flushes", &big, 65_536, flushes),
-            (
-                "six 50k continues then a flush",
-                &big,
-                65_536,
-                "c:50000;c:50000;c:50000;c:50000;c:50000;c:50000;f:0;e:0",
-            ),
-            ("continues under 7-byte output pressure", &big, 7, continues),
-            (
-                "whole-block continues",
-                &big,
-                65_536,
-                "c:131072;c:131072;c:37856;e:0",
-            ),
-        ];
+        with_deadline("stream_return_values_match_the_reference", || {
+            let oracle = streamreturn_oracle();
+            let small = source(10_003);
+            let big = source(300_000);
+            let continues = "c:50000;c:50000;c:50000;c:50000;c:50000;c:50000;e:0";
+            let flushes = "f:50000;f:50000;f:50000;f:50000;f:50000;f:50000;e:0";
+            let profiles: [(&str, &[u8], usize, &str); 6] = [
+                (
+                    "short continue, empty continue, end, new frame",
+                    &small,
+                    65_536,
+                    "c:10000;c:0;e:0;c:3;e:0",
+                ),
+                ("six 50k continues", &big, 65_536, continues),
+                ("six 50k flushes", &big, 65_536, flushes),
+                (
+                    "six 50k continues then a flush",
+                    &big,
+                    65_536,
+                    "c:50000;c:50000;c:50000;c:50000;c:50000;c:50000;f:0;e:0",
+                ),
+                ("continues under 7-byte output pressure", &big, 7, continues),
+                (
+                    "whole-block continues",
+                    &big,
+                    65_536,
+                    "c:131072;c:131072;c:37856;e:0",
+                ),
+            ];
 
-        for (name, data, outcap, script) in profiles {
-            let reference = oracle_return_trace(&oracle, 1, data, outcap, script);
-            let ours = our_return_trace(CompressionLevel::numeric(1), data, outcap, script);
-            assert_eq!(
-                reference.len(),
-                ours.len(),
-                "{name}: число вызовов разошлось"
-            );
-            eprintln!(
-                "stream returns: {name} (вход {}, выход {outcap})",
-                data.len()
-            );
-            eprintln!("  шаг  дир  эталон  мы  (in.pos эталона / наш read)");
-            for (i, (r, o)) in reference.iter().zip(&ours).enumerate() {
-                eprintln!(
-                    "  {i:>3}  {}    {:>6}  {:>6}  ({:>6} / {:>6})",
-                    r.dir, r.returned, o.returned, r.read, o.read
-                );
+            for (name, data, outcap, script) in profiles {
+                let reference = oracle_return_trace(&oracle, 1, data, outcap, script);
+                let ours = our_return_trace(CompressionLevel::numeric(1), data, outcap, script);
                 assert_eq!(
-                    r.returned, o.returned,
-                    "{name}: шаг {i} ({}) — эталон вернул {}, мы {}",
-                    r.dir, r.returned, o.returned
+                    reference.len(),
+                    ours.len(),
+                    "{name}: число вызовов разошлось"
                 );
+                eprintln!(
+                    "stream returns: {name} (вход {}, выход {outcap})",
+                    data.len()
+                );
+                eprintln!("  шаг  дир  эталон  мы  (in.pos эталона / наш read)");
+                for (i, (r, o)) in reference.iter().zip(&ours).enumerate() {
+                    eprintln!(
+                        "  {i:>3}  {}    {:>6}  {:>6}  ({:>6} / {:>6})",
+                        r.dir, r.returned, o.returned, r.read, o.read
+                    );
+                    assert_eq!(
+                        r.returned, o.returned,
+                        "{name}: шаг {i} ({}) — эталон вернул {}, мы {}",
+                        r.dir, r.returned, o.returned
+                    );
+                }
             }
-        }
+        });
     }
 
     /// `Continue` after `End` while the tail is still buffered is refused, with that reason.
     #[test]
     fn continue_after_end_with_a_buffered_tail_is_refused() {
-        let data = source(10_000);
-        let mut encoder = CompressStream::new(CompressionLevel::Default);
-        let mut out = [0u8; 1];
+        with_deadline("continue_after_end_with_a_buffered_tail_is_refused", || {
+            let data = source(10_000);
+            let mut encoder = CompressStream::new(CompressionLevel::Default);
+            let mut out = [0u8; 1];
 
-        let progress = encoder
-            .compress_chunk(&data, &mut out, EndDirective::Continue)
-            .expect("короткий continue");
-        assert_eq!(progress.remaining, 0, "буферизованный вход ещё не должен");
+            let progress = encoder
+                .compress_chunk(&data, &mut out, EndDirective::Continue)
+                .expect("короткий continue");
+            assert_eq!(progress.remaining, 0, "буферизованный вход ещё не должен");
 
-        let progress = encoder
-            .compress_chunk(&[], &mut out, EndDirective::End)
-            .expect("end при одном байте выхода");
-        assert_eq!(progress.written, 1);
-        assert!(
-            progress.remaining > 0,
-            "хвост кадра обязан остаться в буфере"
-        );
-
-        let error = encoder
-            .compress_chunk(b"XYZ", &mut out, EndDirective::Continue)
-            .expect_err("Continue при непустом хвосте обязан быть отвергнут");
-        let message = alloc::format!("{error}");
-        assert!(
-            message.contains(
-                "Continue after End while the frame's tail is still buffered; call End or Flush until remaining == 0"
-            ),
-            "сообщение обязано назвать правило: {}", message
-        );
-
-        // End may still drain the tail; the refused call must not have consumed the input.
-        let mut drained = 0usize;
-        loop {
             let progress = encoder
                 .compress_chunk(&[], &mut out, EndDirective::End)
-                .expect("end по-прежнему разрешён");
-            drained += progress.written;
-            if progress.remaining == 0 {
-                break;
+                .expect("end при одном байте выхода");
+            assert_eq!(progress.written, 1);
+            assert!(
+                progress.remaining > 0,
+                "хвост кадра обязан остаться в буфере"
+            );
+
+            let error = encoder
+                .compress_chunk(b"XYZ", &mut out, EndDirective::Continue)
+                .expect_err("Continue при непустом хвосте обязан быть отвергнут");
+            let message = alloc::format!("{error}");
+            assert!(
+                message.contains(
+                    "Continue after End while the frame's tail is still buffered; call End or Flush until remaining == 0"
+                ),
+                "сообщение обязано назвать правило: {}", message
+            );
+
+            // End may still drain the tail; the refused call must not have consumed the input.
+            let mut drained = 0usize;
+            loop {
+                let progress = encoder
+                    .compress_chunk(&[], &mut out, EndDirective::End)
+                    .expect("end по-прежнему разрешён");
+                drained += progress.written;
+                if progress.remaining == 0 {
+                    break;
+                }
+                assert!(drained < 1024, "дренаж обязан завершиться");
             }
-            assert!(drained < 1024, "дренаж обязан завершиться");
-        }
-        assert!(drained > 0);
+            assert!(drained > 0);
+        });
     }
 
     /// `Continue` after `End` once the tail is out starts a new frame, decodable by the reference.
     #[test]
     fn continue_after_a_complete_end_starts_a_new_frame() {
-        let data = source(10_000);
-        let mut encoder = CompressStream::new(CompressionLevel::Default);
-        let mut out = alloc::vec![0u8; 65_536];
-        let mut frame = Vec::new();
+        with_deadline("continue_after_a_complete_end_starts_a_new_frame", || {
+            let data = source(10_000);
+            let mut encoder = CompressStream::new(CompressionLevel::Default);
+            let mut out = alloc::vec![0u8; 65_536];
+            let mut frame = Vec::new();
 
-        let mut progress = encoder
-            .compress_chunk(&data, &mut out, EndDirective::Continue)
-            .expect("continue");
-        frame.extend_from_slice(&out[..progress.written]);
-        assert_eq!(progress.remaining, 0);
-        let mut first_ends = 0usize;
-        loop {
-            first_ends += 1;
-            assert!(first_ends < 1024, "первый End не завершился за 1024 вызова");
-            progress = encoder
-                .compress_chunk(&[], &mut out, EndDirective::End)
-                .expect("end");
+            let mut progress = encoder
+                .compress_chunk(&data, &mut out, EndDirective::Continue)
+                .expect("continue");
             frame.extend_from_slice(&out[..progress.written]);
-            if progress.remaining == 0 {
-                break;
+            assert_eq!(progress.remaining, 0);
+            let mut first_ends = 0usize;
+            loop {
+                first_ends += 1;
+                assert!(first_ends < 1024, "первый End не завершился за 1024 вызова");
+                progress = encoder
+                    .compress_chunk(&[], &mut out, EndDirective::End)
+                    .expect("end");
+                frame.extend_from_slice(&out[..progress.written]);
+                if progress.remaining == 0 {
+                    break;
+                }
             }
-        }
 
-        // Closed frame: the same encoder now writes a second one.
-        progress = encoder
-            .compress_chunk(b"XYZ", &mut out, EndDirective::Continue)
-            .expect("continue после закрытого кадра");
-        frame.extend_from_slice(&out[..progress.written]);
-        let mut second_ends = 0usize;
-        loop {
-            second_ends += 1;
+            // Closed frame: the same encoder now writes a second one.
+            progress = encoder
+                .compress_chunk(b"XYZ", &mut out, EndDirective::Continue)
+                .expect("continue после закрытого кадра");
+            frame.extend_from_slice(&out[..progress.written]);
+            let mut second_ends = 0usize;
+            loop {
+                second_ends += 1;
+                assert!(
+                    second_ends < 1024,
+                    "второй End не завершился за 1024 вызова"
+                );
+                progress = encoder
+                    .compress_chunk(&[], &mut out, EndDirective::End)
+                    .expect("end второго кадра");
+                frame.extend_from_slice(&out[..progress.written]);
+                if progress.remaining == 0 {
+                    break;
+                }
+            }
+
+            let reference = PathBuf::from(std::env::var("RRL_ZSTD_REF").unwrap_or_else(|_| {
+                alloc::format!(
+                    "{}/.cache/rrl-zstd-ref/1.6.0/zstd",
+                    std::env::var("HOME").unwrap_or_default()
+                )
+            }));
             assert!(
-                second_ends < 1024,
-                "второй End не завершился за 1024 вызова"
+                reference.is_file(),
+                "эталонный zstd {} нужен для проверки двух кадров",
+                reference.display()
             );
-            progress = encoder
-                .compress_chunk(&[], &mut out, EndDirective::End)
-                .expect("end второго кадра");
-            frame.extend_from_slice(&out[..progress.written]);
-            if progress.remaining == 0 {
-                break;
-            }
-        }
-
-        let reference = PathBuf::from(std::env::var("RRL_ZSTD_REF").unwrap_or_else(|_| {
-            alloc::format!(
-                "{}/.cache/rrl-zstd-ref/1.6.0/zstd",
-                std::env::var("HOME").unwrap_or_default()
-            )
-        }));
-        assert!(
-            reference.is_file(),
-            "эталонный zstd {} нужен для проверки двух кадров",
-            reference.display()
-        );
-        let dir = std::env::temp_dir().join(alloc::format!(
-            "ruzstd-two-frames-{}-{}",
-            std::process::id(),
-            PROFILE_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("каталог двух кадров");
-        let file = dir.join("two.zst");
-        std::fs::write(&file, &frame).expect("запись двух кадров");
-        let output = Command::new(&reference)
-            .arg("-d")
-            .arg("-c")
-            .arg(&file)
-            .output()
-            .expect("запуск эталонного zstd -d");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(
-            output.status.success(),
-            "zstd -d отверг два кадра: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let mut expected = data;
-        expected.extend_from_slice(b"XYZ");
-        assert_eq!(
-            expected, output.stdout,
-            "два кадра подряд обязаны декодироваться в источник плюс XYZ"
-        );
+            let dir = std::env::temp_dir().join(alloc::format!(
+                "ruzstd-two-frames-{}-{}",
+                std::process::id(),
+                PROFILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("каталог двух кадров");
+            let file = dir.join("two.zst");
+            std::fs::write(&file, &frame).expect("запись двух кадров");
+            let output = Command::new(&reference)
+                .arg("-d")
+                .arg("-c")
+                .arg(&file)
+                .output()
+                .expect("запуск эталонного zstd -d");
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                output.status.success(),
+                "zstd -d отверг два кадра: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let mut expected = data;
+            expected.extend_from_slice(b"XYZ");
+            assert_eq!(
+                expected, output.stdout,
+                "два кадра подряд обязаны декодироваться в источник плюс XYZ"
+            );
+        });
     }
 
     /// The documented loop terminates for every combination of small/large input and output.
@@ -1675,7 +1718,7 @@ mod tests {
     /// otherwise hang the suite instead of failing it.
     #[test]
     fn the_documented_loop_terminates_for_all_buffer_sizes() {
-        crate::tests::with_watchdog(
+        with_deadline(
             "the_documented_loop_terminates_for_all_buffer_sizes",
             || {
                 let oracle = streamseq_oracle();
@@ -1789,14 +1832,16 @@ mod tests {
     /// The recommended buffer sizes are the reference's numbers, written as literals.
     #[test]
     fn stream_buffer_sizes_match_the_reference() {
-        // `lib/zstd.h`: ZSTD_CStreamInSize() and ZSTD_CStreamOutSize(); measured against
-        // libzstd.a 1.6.0 on this machine, not taken from the task text. InSize is one block;
-        // OutSize is compressBound(131072) + 3 + 4 = 131584 + 7.
-        assert_eq!(stream_in_size(), 131_072);
-        assert_eq!(stream_out_size(), 131_591);
-        // Item 2 of the task: compare the bound instead of bending OutSize to it. For a source at
-        // or above one block the reference's formula is src + (src >> 8), so 131072 + 512.
-        assert_eq!(compress_bound(stream_in_size()), 131_584);
+        with_deadline("stream_buffer_sizes_match_the_reference", || {
+            // `lib/zstd.h`: ZSTD_CStreamInSize() and ZSTD_CStreamOutSize(); measured against
+            // libzstd.a 1.6.0 on this machine, not taken from the task text. InSize is one block;
+            // OutSize is compressBound(131072) + 3 + 4 = 131584 + 7.
+            assert_eq!(stream_in_size(), 131_072);
+            assert_eq!(stream_out_size(), 131_591);
+            // Item 2 of the task: compare the bound instead of bending OutSize to it. For a source at
+            // or above one block the reference's formula is src + (src >> 8), so 131072 + 512.
+            assert_eq!(compress_bound(stream_in_size()), 131_584);
+        });
     }
 
     /// A full incompressible block leaves in one `Continue` with one `stream_out_size()` slice of
@@ -1807,147 +1852,155 @@ mod tests {
     /// raise the constant.
     #[test]
     fn one_incompressible_block_fits_in_one_stream_out_size_call() {
-        let data = incompressible(stream_in_size());
-        let (frame, first, continues, ends) = one_incompressible_block(stream_out_size());
+        with_deadline(
+            "one_incompressible_block_fits_in_one_stream_out_size_call",
+            || {
+                let data = incompressible(stream_in_size());
+                let (frame, first, continues, ends) = one_incompressible_block(stream_out_size());
 
-        assert_eq!(continues, 1, "полный блок обязан выйти за один Continue");
-        assert_eq!(ends, 1, "End обязан уложиться в один вызов");
-        assert_eq!(
-            first.remaining, 0,
-            "после Continue очередь обязана быть пуста"
-        );
-        assert!(
-            first.written < stream_out_size(),
-            "срез не заполнен: блок вытолкнут, а не спрятан за полным срезом"
-        );
+                assert_eq!(continues, 1, "полный блок обязан выйти за один Continue");
+                assert_eq!(ends, 1, "End обязан уложиться в один вызов");
+                assert_eq!(
+                    first.remaining, 0,
+                    "после Continue очередь обязана быть пуста"
+                );
+                assert!(
+                    first.written < stream_out_size(),
+                    "срез не заполнен: блок вытолкнут, а не спрятан за полным срезом"
+                );
 
-        // `CompressStream::new` writes a 6-byte frame header here: magic, frame header descriptor
-        // and window descriptor (the content size is unknown on `Continue`). The block header
-        // follows at 6: bit 0 is "last", bits 1-2 the block type (0 = raw/stored), bits 3-23 the
-        // block size.
-        let header = u32::from(frame[6]) | (u32::from(frame[7]) << 8) | (u32::from(frame[8]) << 16);
-        assert_eq!(
-            (header >> 1) & 3,
-            0,
-            "вход обязан уйти raw-блоком: иначе это не худший случай"
-        );
-        assert_eq!(
-            header >> 3,
-            stream_in_size() as u32,
-            "блок обязан быть ровно один и полный"
-        );
-        assert_eq!(
-            first.written,
-            6 + 3 + data.len(),
-            "Continue обязан вытолкнуть заголовок кадра и блок целиком"
-        );
-        assert_eq!(
-            frame.len() - first.written,
-            3 + 4,
-            "End добавляет пустой последний блок и 4-байтный checksum"
-        );
+                // `CompressStream::new` writes a 6-byte frame header here: magic, frame header descriptor
+                // and window descriptor (the content size is unknown on `Continue`). The block header
+                // follows at 6: bit 0 is "last", bits 1-2 the block type (0 = raw/stored), bits 3-23 the
+                // block size.
+                let header =
+                    u32::from(frame[6]) | (u32::from(frame[7]) << 8) | (u32::from(frame[8]) << 16);
+                assert_eq!(
+                    (header >> 1) & 3,
+                    0,
+                    "вход обязан уйти raw-блоком: иначе это не худший случай"
+                );
+                assert_eq!(
+                    header >> 3,
+                    stream_in_size() as u32,
+                    "блок обязан быть ровно один и полный"
+                );
+                assert_eq!(
+                    first.written,
+                    6 + 3 + data.len(),
+                    "Continue обязан вытолкнуть заголовок кадра и блок целиком"
+                );
+                assert_eq!(
+                    frame.len() - first.written,
+                    3 + 4,
+                    "End добавляет пустой последний блок и 4-байтный checksum"
+                );
 
-        eprintln!(
-            "stream sizes: Continue wrote {} bytes, remaining {}; End wrote {} bytes; frame {} bytes",
-            first.written,
-            first.remaining,
-            frame.len() - first.written,
-            frame.len()
-        );
+                eprintln!(
+                "stream sizes: Continue wrote {} bytes, remaining {}; End wrote {} bytes; frame {} bytes",
+                first.written,
+                first.remaining,
+                frame.len() - first.written,
+                frame.len()
+            );
 
-        let decoded = crate::tests::decode_streaming_guarded(frame.clone());
-        assert_eq!(decoded, data, "кадр обязан декодироваться в исходник");
+                let decoded = crate::tests::decode_streaming_guarded(frame.clone());
+                assert_eq!(decoded, data, "кадр обязан декодироваться в исходник");
+            },
+        );
     }
 
     /// Below `stream_out_size()` the same block leaves over several calls, and the frame is the
     /// same byte for byte - not merely the same length.
     #[test]
     fn a_slice_below_stream_out_size_gives_the_same_frame_byte_for_byte() {
-        // `stream_out_size() - 1` would still swallow this frame in one `Continue`, because the
-        // bound is conservative (the measured frame is 131 088 bytes). A 1 000-byte slice is the
-        // size that actually exercises the multi-call path.
-        let small = 1_000usize;
-        let (full, full_first, full_continues, _) = one_incompressible_block(stream_out_size());
-        let (split, split_first, split_continues, _) = one_incompressible_block(small);
+        with_deadline(
+            "a_slice_below_stream_out_size_gives_the_same_frame_byte_for_byte",
+            || {
+                // `stream_out_size() - 1` would still swallow this frame in one `Continue`, because the
+                // bound is conservative (the measured frame is 131 088 bytes). A 1 000-byte slice is the
+                // size that actually exercises the multi-call path.
+                let small = 1_000usize;
+                let (full, full_first, full_continues, _) =
+                    one_incompressible_block(stream_out_size());
+                let (split, split_first, split_continues, _) = one_incompressible_block(small);
 
-        assert_eq!(
-            full_continues, 1,
-            "большой срез обязан взять блок за один Continue"
-        );
-        assert_eq!(full_first.remaining, 0);
-        assert!(
-            split_continues > 1,
-            "выход {} обязан заставить блок выходить за несколько вызовов, а вышел за {}",
-            small,
-            split_continues
-        );
-        assert_eq!(
-            split_first.written, small,
-            "первый Continue обязан заполнить срез"
-        );
-        assert!(
-            split_first.remaining > 0,
-            "невытолкнутый остаток блока обязан быть в очереди"
-        );
+                assert_eq!(
+                    full_continues, 1,
+                    "большой срез обязан взять блок за один Continue"
+                );
+                assert_eq!(full_first.remaining, 0);
+                assert!(
+                    split_continues > 1,
+                    "выход {} обязан заставить блок выходить за несколько вызовов, а вышел за {}",
+                    small,
+                    split_continues
+                );
+                assert_eq!(
+                    split_first.written, small,
+                    "первый Continue обязан заполнить срез"
+                );
+                assert!(
+                    split_first.remaining > 0,
+                    "невытолкнутый остаток блока обязан быть в очереди"
+                );
 
-        assert_eq!(
-            full,
-            split,
-            "кадры обязаны совпасть побайтно, а не только длиной ({} против {})",
-            full.len(),
-            split.len()
-        );
+                assert_eq!(
+                    full,
+                    split,
+                    "кадры обязаны совпасть побайтно, а не только длиной ({} против {})",
+                    full.len(),
+                    split.len()
+                );
 
-        let decoded = crate::tests::decode_streaming_guarded(split.clone());
-        assert_eq!(
-            decoded,
-            incompressible(stream_in_size()),
-            "маленький выход обязан дать тот же исходник"
+                let decoded = crate::tests::decode_streaming_guarded(split.clone());
+                assert_eq!(
+                    decoded,
+                    incompressible(stream_in_size()),
+                    "маленький выход обязан дать тот же исходник"
+                );
+            },
         );
     }
 
     /// An empty input with zero output capacity returns at once instead of spinning.
     ///
-    /// The call itself is synchronous, so a watchdog thread turns a hang into a test failure in
-    /// five seconds rather than into a stuck suite.
+    /// The call itself is synchronous, so the deadline wrapper turns a hang into a test failure
+    /// in thirty seconds rather than into a stuck suite.
     #[test]
     fn empty_input_and_zero_output_do_not_hang() {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
+        with_deadline("empty_input_and_zero_output_do_not_hang", || {
             let mut encoder = CompressStream::new(CompressionLevel::Default);
             let mut out: [u8; 0] = [];
             let empty_continue = encoder.compress_chunk(&[], &mut out, EndDirective::Continue);
-            sender.send(empty_continue.is_err()).expect("канал сторожа");
-        });
-        match receiver.recv_timeout(std::time::Duration::from_secs(5)) {
-            Ok(true) => {}
-            Ok(false) => panic!("пустой выход обязан быть отвергнут"),
-            Err(error) => panic!("пустой вход при нулевом выходе завис: {}", error),
-        }
-        worker.join().expect("поток сторожа");
+            assert!(
+                empty_continue.is_err(),
+                "пустой выход обязан быть отвергнут"
+            );
 
-        // With one byte of room an empty Continue is a no-op that reports nothing owed, and an
-        // empty End still finishes under a bounded number of calls.
-        let mut encoder = CompressStream::new(CompressionLevel::Default);
-        let mut out = [0u8; 1];
-        for _ in 0..4 {
-            let progress = encoder
-                .compress_chunk(&[], &mut out, EndDirective::Continue)
-                .expect("пустой continue");
-            assert_eq!(progress.read, 0);
-            assert_eq!(progress.remaining, 0);
-        }
-        let mut calls = 0usize;
-        loop {
-            let progress = encoder
-                .compress_chunk(&[], &mut out, EndDirective::End)
-                .expect("пустой end");
-            calls += 1;
-            if progress.remaining == 0 {
-                break;
+            // With one byte of room an empty Continue is a no-op that reports nothing owed, and an
+            // empty End still finishes under a bounded number of calls.
+            let mut encoder = CompressStream::new(CompressionLevel::Default);
+            let mut out = [0u8; 1];
+            for _ in 0..4 {
+                let progress = encoder
+                    .compress_chunk(&[], &mut out, EndDirective::Continue)
+                    .expect("пустой continue");
+                assert_eq!(progress.read, 0);
+                assert_eq!(progress.remaining, 0);
             }
-            assert!(calls < 1024, "пустой end не завершился за 1024 вызова");
-        }
+            let mut calls = 0usize;
+            loop {
+                let progress = encoder
+                    .compress_chunk(&[], &mut out, EndDirective::End)
+                    .expect("пустой end");
+                calls += 1;
+                if progress.remaining == 0 {
+                    break;
+                }
+                assert!(calls < 1024, "пустой end не завершился за 1024 вызова");
+            }
+        });
     }
 
     fn pledge_oracle() -> PathBuf {
@@ -2091,35 +2144,39 @@ mod tests {
     /// still return `Ok`. The frame must decode to every byte, and it must be the reference's.
     #[test]
     fn a_pledge_never_silently_truncates_the_source() {
-        let oracle = pledge_oracle();
-        let level = CompressionLevel::numeric(3);
-        for (pledged, actual) in [(90u64, 100usize), (0, 10), (100, 90), (0, 0)] {
-            let data = pledged_payload(actual);
-            for mt in [false, true] {
-                let ours = our_oneshot_pledged(level, pledged, &data, mt).unwrap_or_else(|error| {
-                    panic!("pledged={} actual={}: {}", pledged, actual, error)
-                });
-                assert_eq!(
-                    data,
-                    decode_fully(&ours),
-                    "pledged={} actual={} mt={}: кадр потерял вход",
-                    pledged,
-                    actual,
-                    mt
-                );
-                let (reference, report) = oracle_pledge(&oracle, 3, "end", Some(pledged), &data);
-                assert!(
-                    report.ends_with("error none"),
-                    "эталон неожиданно отказал: {}",
-                    report
-                );
-                assert_eq!(
-                    reference, ours,
-                    "pledged={} actual={} mt={}: кадр не равен эталону ({})",
-                    pledged, actual, mt, report
-                );
+        with_deadline("a_pledge_never_silently_truncates_the_source", || {
+            let oracle = pledge_oracle();
+            let level = CompressionLevel::numeric(3);
+            for (pledged, actual) in [(90u64, 100usize), (0, 10), (100, 90), (0, 0)] {
+                let data = pledged_payload(actual);
+                for mt in [false, true] {
+                    let ours =
+                        our_oneshot_pledged(level, pledged, &data, mt).unwrap_or_else(|error| {
+                            panic!("pledged={} actual={}: {}", pledged, actual, error)
+                        });
+                    assert_eq!(
+                        data,
+                        decode_fully(&ours),
+                        "pledged={} actual={} mt={}: кадр потерял вход",
+                        pledged,
+                        actual,
+                        mt
+                    );
+                    let (reference, report) =
+                        oracle_pledge(&oracle, 3, "end", Some(pledged), &data);
+                    assert!(
+                        report.ends_with("error none"),
+                        "эталон неожиданно отказал: {}",
+                        report
+                    );
+                    assert_eq!(
+                        reference, ours,
+                        "pledged={} actual={} mt={}: кадр не равен эталону ({})",
+                        pledged, actual, mt, report
+                    );
+                }
             }
-        }
+        });
     }
 
     /// Byte-for-byte parity with `pledge.c` on a set of good and broken pledges, in both layouts.
@@ -2129,167 +2186,180 @@ mod tests {
     /// error belongs to this shape alone.
     #[test]
     fn pledged_frames_match_the_reference_in_both_layouts() {
-        let oracle = pledge_oracle();
-        let level = CompressionLevel::numeric(3);
-        let pairs = [
-            (100u64, 90usize),
-            (90, 100),
-            (0, 0),
-            (0, 10),
-            (1000, 1000),
-            (1000, 999),
-            (1000, 1001),
-            (100, 100),
-        ];
-        let mut compared = 0usize;
-        for (pledged, actual) in pairs {
-            let data = pledged_payload(actual);
-            for mt in [false, true] {
-                // One `End`: the reference overwrites the pledge, so every pair writes a frame.
-                let ours = our_oneshot_pledged(level, pledged, &data, mt).unwrap_or_else(|error| {
-                    panic!("end {}/{} mt={}: {}", pledged, actual, mt, error)
-                });
-                let (reference, report) = oracle_pledge(&oracle, 3, "end", Some(pledged), &data);
-                assert!(
-                    report.ends_with("error none"),
-                    "один End обязан перетереть заявку: {}",
-                    report
-                );
-                assert_eq!(
-                    reference, ours,
-                    "end {}/{} mt={}: {}",
-                    pledged, actual, mt, report
-                );
-                compared += 1;
-
-                // The same one-shot through `CompressStream`, with the same pledge.
-                let streamed = our_stream_pledged(level, Some(pledged), &data, mt, "end")
-                    .unwrap_or_else(|error| panic!("stream end {}/{}: {}", pledged, actual, error));
-                assert_eq!(
-                    ours, streamed,
-                    "CompressStream с заявкой обязан дать тот же кадр, что one-shot, {}/{} mt={}",
-                    pledged, actual, mt
-                );
-
-                // `Continue` then an empty `End`: the pledge is kept.
-                let (reference, report) =
-                    oracle_pledge(&oracle, 3, "continue-end", Some(pledged), &data);
-                let ours = our_stream_pledged(level, Some(pledged), &data, mt, "continue-end");
-                if report.ends_with("error none") {
-                    let ours = ours.unwrap_or_else(|error| {
-                        panic!("continue-end {}/{} mt={}: {}", pledged, actual, mt, error)
-                    });
+        with_deadline("pledged_frames_match_the_reference_in_both_layouts", || {
+            let oracle = pledge_oracle();
+            let level = CompressionLevel::numeric(3);
+            let pairs = [
+                (100u64, 90usize),
+                (90, 100),
+                (0, 0),
+                (0, 10),
+                (1000, 1000),
+                (1000, 999),
+                (1000, 1001),
+                (100, 100),
+            ];
+            let mut compared = 0usize;
+            for (pledged, actual) in pairs {
+                let data = pledged_payload(actual);
+                for mt in [false, true] {
+                    // One `End`: the reference overwrites the pledge, so every pair writes a frame.
+                    let ours =
+                        our_oneshot_pledged(level, pledged, &data, mt).unwrap_or_else(|error| {
+                            panic!("end {}/{} mt={}: {}", pledged, actual, mt, error)
+                        });
+                    let (reference, report) =
+                        oracle_pledge(&oracle, 3, "end", Some(pledged), &data);
+                    assert!(
+                        report.ends_with("error none"),
+                        "один End обязан перетереть заявку: {}",
+                        report
+                    );
                     assert_eq!(
                         reference, ours,
-                        "continue-end {}/{} mt={}: {}",
+                        "end {}/{} mt={}: {}",
                         pledged, actual, mt, report
                     );
                     compared += 1;
-                } else {
+
+                    // The same one-shot through `CompressStream`, with the same pledge.
+                    let streamed = our_stream_pledged(level, Some(pledged), &data, mt, "end")
+                        .unwrap_or_else(|error| {
+                            panic!("stream end {}/{}: {}", pledged, actual, error)
+                        });
                     assert_eq!(
-                        "Src size is incorrect",
-                        report.rsplit("error ").next().expect("поле error"),
-                        "текст ошибки эталона: {}",
-                        report
+                        ours, streamed,
+                        "CompressStream с заявкой обязан дать тот же кадр, что one-shot, {}/{} mt={}",
+                        pledged, actual, mt
                     );
-                    match ours {
-                        Err(EncodingError::SourceSize(message)) => {
-                            assert_eq!("Src size is incorrect", message, "текст ошибки библиотеки")
+
+                    // `Continue` then an empty `End`: the pledge is kept.
+                    let (reference, report) =
+                        oracle_pledge(&oracle, 3, "continue-end", Some(pledged), &data);
+                    let ours = our_stream_pledged(level, Some(pledged), &data, mt, "continue-end");
+                    if report.ends_with("error none") {
+                        let ours = ours.unwrap_or_else(|error| {
+                            panic!("continue-end {}/{} mt={}: {}", pledged, actual, mt, error)
+                        });
+                        assert_eq!(
+                            reference, ours,
+                            "continue-end {}/{} mt={}: {}",
+                            pledged, actual, mt, report
+                        );
+                        compared += 1;
+                    } else {
+                        assert_eq!(
+                            "Src size is incorrect",
+                            report.rsplit("error ").next().expect("поле error"),
+                            "текст ошибки эталона: {}",
+                            report
+                        );
+                        match ours {
+                            Err(EncodingError::SourceSize(message)) => {
+                                assert_eq!(
+                                    "Src size is incorrect", message,
+                                    "текст ошибки библиотеки"
+                                )
+                            }
+                            other => panic!(
+                                "continue-end {}/{} mt={} обязан ошибиться, а дал {:?}",
+                                pledged, actual, mt, other
+                            ),
                         }
-                        other => panic!(
-                            "continue-end {}/{} mt={} обязан ошибиться, а дал {:?}",
-                            pledged, actual, mt, other
-                        ),
                     }
                 }
             }
-        }
-        assert!(
-            compared >= 12,
-            "сверок с эталоном по заявке слишком мало: {}",
-            compared
-        );
+            assert!(
+                compared >= 12,
+                "сверок с эталоном по заявке слишком мало: {}",
+                compared
+            );
+        });
     }
 
     /// `pledged = 0` is a real size, not "unknown": an empty frame with a content-size-zero
     /// header. `ZSTD_CONTENTSIZE_UNKNOWN` stays a frame without a size field.
     #[test]
     fn pledged_zero_and_unknown_are_different_frames() {
-        let oracle = pledge_oracle();
-        let level = CompressionLevel::numeric(3);
-        let data = pledged_payload(1000);
+        with_deadline("pledged_zero_and_unknown_are_different_frames", || {
+            let oracle = pledge_oracle();
+            let level = CompressionLevel::numeric(3);
+            let data = pledged_payload(1000);
 
-        let empty = our_oneshot_pledged(level, 0, &[], false).expect("пустой кадр с заявкой 0");
-        let (reference, report) = oracle_pledge(&oracle, 3, "end", Some(0), &[]);
-        assert!(report.ends_with("error none"), "{}", report);
-        assert_eq!(reference, empty, "пустой кадр с заявкой 0: {}", report);
-        assert_eq!(0, decode_fully(&empty).len());
-        assert_eq!(
-            0x24, empty[4],
-            "заявка 0 обязана дать single-segment content-size-zero заголовок"
-        );
+            let empty = our_oneshot_pledged(level, 0, &[], false).expect("пустой кадр с заявкой 0");
+            let (reference, report) = oracle_pledge(&oracle, 3, "end", Some(0), &[]);
+            assert!(report.ends_with("error none"), "{}", report);
+            assert_eq!(reference, empty, "пустой кадр с заявкой 0: {}", report);
+            assert_eq!(0, decode_fully(&empty).len());
+            assert_eq!(
+                0x24, empty[4],
+                "заявка 0 обязана дать single-segment content-size-zero заголовок"
+            );
 
-        // Unknown is not zero: with `Continue` the header has no content size at all.
-        let unknown = our_stream_pledged(level, None, &data, false, "continue-end")
-            .expect("поток без заявки");
-        let (reference, report) = oracle_pledge(&oracle, 3, "continue-end", None, &data);
-        assert!(report.ends_with("error none"), "{}", report);
-        assert_eq!(reference, unknown, "неизвестный размер: {}", report);
-        assert_ne!(
-            empty[4], unknown[4],
-            "заявка 0 и неизвестный размер обязаны различаться в заголовке"
-        );
-        assert_eq!(data, decode_fully(&unknown));
+            // Unknown is not zero: with `Continue` the header has no content size at all.
+            let unknown = our_stream_pledged(level, None, &data, false, "continue-end")
+                .expect("поток без заявки");
+            let (reference, report) = oracle_pledge(&oracle, 3, "continue-end", None, &data);
+            assert!(report.ends_with("error none"), "{}", report);
+            assert_eq!(reference, unknown, "неизвестный размер: {}", report);
+            assert_ne!(
+                empty[4], unknown[4],
+                "заявка 0 и неизвестный размер обязаны различаться в заголовке"
+            );
+            assert_eq!(data, decode_fully(&unknown));
 
-        // The default one-shot constructor is the other unknown path: it must not silently turn
-        // "unknown" into a content-size-zero frame either.
-        let mut default_frame = Vec::new();
-        let mut compressor = FrameCompressor::new(level);
-        compressor.set_source(&[][..]);
-        compressor.set_drain(&mut default_frame);
-        compressor.try_compress().expect("пустой кадр без заявки");
-        assert_eq!(
-            0,
-            default_frame[4] & 0x20,
-            "неизвестный размер не должен притворяться нулём"
-        );
-        assert_ne!(empty, default_frame, "0 и unknown — разные кадры");
+            // The default one-shot constructor is the other unknown path: it must not silently turn
+            // "unknown" into a content-size-zero frame either.
+            let mut default_frame = Vec::new();
+            let mut compressor = FrameCompressor::new(level);
+            compressor.set_source(&[][..]);
+            compressor.set_drain(&mut default_frame);
+            compressor.try_compress().expect("пустой кадр без заявки");
+            assert_eq!(
+                0,
+                default_frame[4] & 0x20,
+                "неизвестный размер не должен притворяться нулём"
+            );
+            assert_ne!(empty, default_frame, "0 и unknown — разные кадры");
+        });
     }
 
     /// `End` clears the session's pledge: the next frame must not inherit it.
     #[test]
     fn a_pledge_lives_for_one_frame_only() {
-        let level = CompressionLevel::numeric(3);
-        let first = pledged_payload(100);
-        let second = pledged_payload(37);
+        with_deadline("a_pledge_lives_for_one_frame_only", || {
+            let level = CompressionLevel::numeric(3);
+            let first = pledged_payload(100);
+            let second = pledged_payload(37);
 
-        let mut encoder = CompressStream::with_pledged_size(level, first.len() as u64);
-        let first_frame =
-            feed_pledged_frame(&mut encoder, &first, "continue-end").expect("первый кадр");
-        assert_ne!(
-            0,
-            first_frame[4] & 0x20,
-            "первый кадр обязан заявить размер"
-        );
+            let mut encoder = CompressStream::with_pledged_size(level, first.len() as u64);
+            let first_frame =
+                feed_pledged_frame(&mut encoder, &first, "continue-end").expect("первый кадр");
+            assert_ne!(
+                0,
+                first_frame[4] & 0x20,
+                "первый кадр обязан заявить размер"
+            );
 
-        let second_frame =
-            feed_pledged_frame(&mut encoder, &second, "continue-end").expect("второй кадр");
-        // The first frame resolved the parameter row for 100 bytes; the reference keeps the
-        // requested parameters across a session reset, so the comparison uses the same row and
-        // changes only the pledge. The frame header must not inherit the 100.
-        let parameters = *encoder.parameters();
-        let mut fresh = CompressStream::with_parameters(parameters, None);
-        let fresh_frame =
-            feed_pledged_frame(&mut fresh, &second, "continue-end").expect("свежий кадр");
-        assert_eq!(
-            fresh_frame, second_frame,
-            "заявка первого кадра протекла во второй"
-        );
-        assert_eq!(
-            0,
-            second_frame[4] & 0x20,
-            "второй кадр не должен заявлять размер"
-        );
+            let second_frame =
+                feed_pledged_frame(&mut encoder, &second, "continue-end").expect("второй кадр");
+            // The first frame resolved the parameter row for 100 bytes; the reference keeps the
+            // requested parameters across a session reset, so the comparison uses the same row and
+            // changes only the pledge. The frame header must not inherit the 100.
+            let parameters = *encoder.parameters();
+            let mut fresh = CompressStream::with_parameters(parameters, None);
+            let fresh_frame =
+                feed_pledged_frame(&mut fresh, &second, "continue-end").expect("свежий кадр");
+            assert_eq!(
+                fresh_frame, second_frame,
+                "заявка первого кадра протекла во второй"
+            );
+            assert_eq!(
+                0,
+                second_frame[4] & 0x20,
+                "второй кадр не должен заявлять размер"
+            );
+        });
     }
 
     /// Run a `streamreturn` script against the reference and keep both its stdout and its frame.
@@ -2361,46 +2431,51 @@ mod tests {
     /// (`scripts/reference/streamreturn.c`, script `c:100000;r:s;c:1000;e:0`).
     #[test]
     fn session_reset_drops_unflushed_input_without_a_junk_frame() {
-        let level = CompressionLevel::numeric(3);
-        let first = source(100_000);
-        let second = pledged_payload(7_000);
-        let mut encoder = CompressStream::new(level);
-        let mut out = alloc::vec![0u8; 1 << 20];
-        let mut frame = Vec::new();
-        feed_profile(
-            &mut encoder,
-            &first,
-            &mut out,
-            EndDirective::Continue,
-            &mut frame,
-        );
-        assert!(
-            frame.is_empty(),
-            "100 000 байт обязаны остаться в буфере, а не выйти кадром"
-        );
+        with_deadline(
+            "session_reset_drops_unflushed_input_without_a_junk_frame",
+            || {
+                let level = CompressionLevel::numeric(3);
+                let first = source(100_000);
+                let second = pledged_payload(7_000);
+                let mut encoder = CompressStream::new(level);
+                let mut out = alloc::vec![0u8; 1 << 20];
+                let mut frame = Vec::new();
+                feed_profile(
+                    &mut encoder,
+                    &first,
+                    &mut out,
+                    EndDirective::Continue,
+                    &mut frame,
+                );
+                assert!(
+                    frame.is_empty(),
+                    "100 000 байт обязаны остаться в буфере, а не выйти кадром"
+                );
 
-        encoder
-            .reset(ResetDirective::SessionOnly)
-            .expect("сброс сессии посреди кадра не ошибается");
+                encoder
+                    .reset(ResetDirective::SessionOnly)
+                    .expect("сброс сессии посреди кадра не ошибается");
 
-        feed_profile(
-            &mut encoder,
-            &second,
-            &mut out,
-            EndDirective::Continue,
-            &mut frame,
-        );
-        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut frame);
+                feed_profile(
+                    &mut encoder,
+                    &second,
+                    &mut out,
+                    EndDirective::Continue,
+                    &mut frame,
+                );
+                feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut frame);
 
-        assert_eq!(
-            reset_fresh_frame(level, &second),
-            frame,
-            "кадр после reset(SessionOnly) обязан совпасть с кадром свежего контекста"
-        );
-        assert_eq!(
-            second,
-            decode_fully(&frame),
-            "из вывода обязан декодироваться только второй кусок"
+                assert_eq!(
+                    reset_fresh_frame(level, &second),
+                    frame,
+                    "кадр после reset(SessionOnly) обязан совпасть с кадром свежего контекста"
+                );
+                assert_eq!(
+                    second,
+                    decode_fully(&frame),
+                    "из вывода обязан декодироваться только второй кусок"
+                );
+            },
         );
     }
 
@@ -2412,63 +2487,68 @@ mod tests {
     /// what lets the decoder be the judge of each side.
     #[test]
     fn session_reset_mid_frame_leaves_a_truncated_prefix_and_a_clean_next_frame() {
-        let level = CompressionLevel::numeric(3);
-        // The decoder keeps one window of an open frame's history before it releases bytes, and
-        // this level's unknown-size window is 2 MiB. Three megabytes therefore leave about a
-        // megabyte of the truncated frame that it can hand back before it reports the missing end.
-        let first = source(3_000_000);
-        let second = pledged_payload(50_000);
-        let mut encoder = CompressStream::new(level);
-        let mut out = alloc::vec![0u8; 1 << 20];
-        let mut abandoned = Vec::new();
-        feed_profile(
-            &mut encoder,
-            &first,
-            &mut out,
-            EndDirective::Continue,
-            &mut abandoned,
-        );
-        assert!(!abandoned.is_empty(), "полные блоки обязаны были выйти");
-        let boundary = abandoned.len();
+        with_deadline(
+            "session_reset_mid_frame_leaves_a_truncated_prefix_and_a_clean_next_frame",
+            || {
+                let level = CompressionLevel::numeric(3);
+                // The decoder keeps one window of an open frame's history before it releases bytes, and
+                // this level's unknown-size window is 2 MiB. Three megabytes therefore leave about a
+                // megabyte of the truncated frame that it can hand back before it reports the missing end.
+                let first = source(3_000_000);
+                let second = pledged_payload(50_000);
+                let mut encoder = CompressStream::new(level);
+                let mut out = alloc::vec![0u8; 1 << 20];
+                let mut abandoned = Vec::new();
+                feed_profile(
+                    &mut encoder,
+                    &first,
+                    &mut out,
+                    EndDirective::Continue,
+                    &mut abandoned,
+                );
+                assert!(!abandoned.is_empty(), "полные блоки обязаны были выйти");
+                let boundary = abandoned.len();
 
-        encoder
-            .reset(ResetDirective::SessionOnly)
-            .expect("сброс сессии посреди кадра не ошибается");
-        let mut next = Vec::new();
-        feed_profile(
-            &mut encoder,
-            &second,
-            &mut out,
-            EndDirective::Continue,
-            &mut next,
-        );
-        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut next);
+                encoder
+                    .reset(ResetDirective::SessionOnly)
+                    .expect("сброс сессии посреди кадра не ошибается");
+                let mut next = Vec::new();
+                feed_profile(
+                    &mut encoder,
+                    &second,
+                    &mut out,
+                    EndDirective::Continue,
+                    &mut next,
+                );
+                feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut next);
 
-        assert_eq!(
-            reset_fresh_frame(level, &second),
-            next,
-            "второй кадр обязан быть кадром свежего контекста того же уровня"
-        );
-        assert_eq!(
-            second,
-            decode_fully(&next),
-            "второй кадр декодируется целиком"
-        );
+                assert_eq!(
+                    reset_fresh_frame(level, &second),
+                    next,
+                    "второй кадр обязан быть кадром свежего контекста того же уровня"
+                );
+                assert_eq!(
+                    second,
+                    decode_fully(&next),
+                    "второй кадр декодируется целиком"
+                );
 
-        // The abandoned prefix is a frame with no end: the decoder yields a prefix of the first
-        // piece and then reports the truncation. What it must not do is yield bytes of the second
-        // frame - the boundary is a frame boundary, not an arbitrary cut.
-        let (read, decoded) =
-            crate::tests::decode_streaming_capture(abandoned[..boundary].to_vec());
-        assert!(read.is_err(), "оборванный кадр обязан дать ошибку в конце");
-        assert!(
-            !decoded.is_empty(),
-            "оборванный кадр обязан отдать хотя бы начало первого куска"
-        );
-        assert!(
-            decoded.len() < first.len() && first.starts_with(&decoded),
-            "оборванный кадр обязан отдать начало первого куска, получено {} байт",
-            decoded.len()
+                // The abandoned prefix is a frame with no end: the decoder yields a prefix of the first
+                // piece and then reports the truncation. What it must not do is yield bytes of the second
+                // frame - the boundary is a frame boundary, not an arbitrary cut.
+                let (read, decoded) =
+                    crate::tests::decode_streaming_capture(abandoned[..boundary].to_vec());
+                assert!(read.is_err(), "оборванный кадр обязан дать ошибку в конце");
+                assert!(
+                    !decoded.is_empty(),
+                    "оборванный кадр обязан отдать хотя бы начало первого куска"
+                );
+                assert!(
+                    decoded.len() < first.len() && first.starts_with(&decoded),
+                    "оборванный кадр обязан отдать начало первого куска, получено {} байт",
+                    decoded.len()
+                );
+            },
         );
     }
 
@@ -2479,217 +2559,229 @@ mod tests {
     /// able to abandon it. Both are the task's "the context stays usable" requirement.
     #[test]
     fn reset_parameters_mid_frame_is_refused_and_leaves_the_context_usable() {
-        let level = CompressionLevel::numeric(5);
-        let data = source(101_000);
-        let split = 100_000;
+        with_deadline(
+            "reset_parameters_mid_frame_is_refused_and_leaves_the_context_usable",
+            || {
+                let level = CompressionLevel::numeric(5);
+                let data = source(101_000);
+                let split = 100_000;
 
-        let control = {
-            let mut encoder = CompressStream::new(level);
-            let mut out = alloc::vec![0u8; 1 << 20];
-            let mut frame = Vec::new();
-            feed_profile(
-                &mut encoder,
-                &data,
-                &mut out,
-                EndDirective::Continue,
-                &mut frame,
-            );
-            feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut frame);
-            frame
-        };
+                let control = {
+                    let mut encoder = CompressStream::new(level);
+                    let mut out = alloc::vec![0u8; 1 << 20];
+                    let mut frame = Vec::new();
+                    feed_profile(
+                        &mut encoder,
+                        &data,
+                        &mut out,
+                        EndDirective::Continue,
+                        &mut frame,
+                    );
+                    feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut frame);
+                    frame
+                };
 
-        let mut encoder = CompressStream::new(level);
-        let mut out = alloc::vec![0u8; 1 << 20];
-        let mut frame = Vec::new();
-        feed_profile(
-            &mut encoder,
-            &data[..split],
-            &mut out,
-            EndDirective::Continue,
-            &mut frame,
-        );
-        let error = encoder
-            .reset(ResetDirective::Parameters)
-            .expect_err("reset(Parameters) посреди кадра обязан быть отвергнут");
-        match &error {
-            EncodingError::InvalidDirective(message) => assert_eq!(
-                RESET_PARAMETERS_ERROR, *message,
-                "литерал отказа обязан совпасть с эталонным"
-            ),
-            other => panic!("ожидалась InvalidDirective, получено {:?}", other),
-        }
-        assert!(
-            alloc::format!("{error}").contains(RESET_PARAMETERS_ERROR),
-            "текст ошибки обязан нести эталонный литерал: {}",
-            error
-        );
+                let mut encoder = CompressStream::new(level);
+                let mut out = alloc::vec![0u8; 1 << 20];
+                let mut frame = Vec::new();
+                feed_profile(
+                    &mut encoder,
+                    &data[..split],
+                    &mut out,
+                    EndDirective::Continue,
+                    &mut frame,
+                );
+                let error = encoder
+                    .reset(ResetDirective::Parameters)
+                    .expect_err("reset(Parameters) посреди кадра обязан быть отвергнут");
+                match &error {
+                    EncodingError::InvalidDirective(message) => assert_eq!(
+                        RESET_PARAMETERS_ERROR, *message,
+                        "литерал отказа обязан совпасть с эталонным"
+                    ),
+                    other => panic!("ожидалась InvalidDirective, получено {:?}", other),
+                }
+                assert!(
+                    alloc::format!("{error}").contains(RESET_PARAMETERS_ERROR),
+                    "текст ошибки обязан нести эталонный литерал: {}",
+                    error
+                );
 
-        // Path one: keep the frame. The refused reset must not have moved a byte.
-        feed_profile(
-            &mut encoder,
-            &data[split..],
-            &mut out,
-            EndDirective::Continue,
-            &mut frame,
-        );
-        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut frame);
-        assert_eq!(control, frame, "отказ не имеет права менять кадр");
+                // Path one: keep the frame. The refused reset must not have moved a byte.
+                feed_profile(
+                    &mut encoder,
+                    &data[split..],
+                    &mut out,
+                    EndDirective::Continue,
+                    &mut frame,
+                );
+                feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut frame);
+                assert_eq!(control, frame, "отказ не имеет права менять кадр");
 
-        // Path two: abandon the frame after the refusal. The next frame must be fresh.
-        let mut encoder = CompressStream::new(level);
-        let mut out = alloc::vec![0u8; 1 << 20];
-        let mut frame = Vec::new();
-        feed_profile(
-            &mut encoder,
-            &data[..split],
-            &mut out,
-            EndDirective::Continue,
-            &mut frame,
-        );
-        assert!(encoder.reset(ResetDirective::Parameters).is_err());
-        encoder
-            .reset(ResetDirective::SessionOnly)
-            .expect("сброс сессии после отказа обязан работать");
-        let second = pledged_payload(9_000);
-        let mut next = Vec::new();
-        feed_profile(
-            &mut encoder,
-            &second,
-            &mut out,
-            EndDirective::Continue,
-            &mut next,
-        );
-        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut next);
-        assert_eq!(
-            reset_fresh_frame(level, &second),
-            next,
-            "после отказа и сброса сессии новый кадр обязан быть свежим"
+                // Path two: abandon the frame after the refusal. The next frame must be fresh.
+                let mut encoder = CompressStream::new(level);
+                let mut out = alloc::vec![0u8; 1 << 20];
+                let mut frame = Vec::new();
+                feed_profile(
+                    &mut encoder,
+                    &data[..split],
+                    &mut out,
+                    EndDirective::Continue,
+                    &mut frame,
+                );
+                assert!(encoder.reset(ResetDirective::Parameters).is_err());
+                encoder
+                    .reset(ResetDirective::SessionOnly)
+                    .expect("сброс сессии после отказа обязан работать");
+                let second = pledged_payload(9_000);
+                let mut next = Vec::new();
+                feed_profile(
+                    &mut encoder,
+                    &second,
+                    &mut out,
+                    EndDirective::Continue,
+                    &mut next,
+                );
+                feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut next);
+                assert_eq!(
+                    reset_fresh_frame(level, &second),
+                    next,
+                    "после отказа и сброса сессии новый кадр обязан быть свежим"
+                );
+            },
         );
     }
 
     /// `reset(Parameters)` is accepted once no frame is in progress, including after `End`.
     #[test]
     fn reset_parameters_after_end_resets_to_the_default_context() {
-        let original = CompressionLevel::numeric(5);
-        let first = source(40_000);
-        let second = pledged_payload(12_000);
+        with_deadline(
+            "reset_parameters_after_end_resets_to_the_default_context",
+            || {
+                let original = CompressionLevel::numeric(5);
+                let first = source(40_000);
+                let second = pledged_payload(12_000);
 
-        // Before any frame, the parameter reset is allowed and leaves the default context.
-        let mut untouched = CompressStream::new(CompressionLevel::numeric(9));
-        untouched
-            .reset(ResetDirective::Parameters)
-            .expect("сброс параметров до кадра");
-        let mut fresh_frame = Vec::new();
-        let mut out = alloc::vec![0u8; 1 << 20];
-        feed_profile(
-            &mut untouched,
-            &second,
-            &mut out,
-            EndDirective::Continue,
-            &mut fresh_frame,
-        );
-        feed_profile(
-            &mut untouched,
-            &[],
-            &mut out,
-            EndDirective::End,
-            &mut fresh_frame,
-        );
-        assert_eq!(
-            reset_fresh_frame(CompressionLevel::Default, &second),
-            fresh_frame,
-            "сброс параметров до кадра обязан дать дефолтный контекст"
-        );
+                // Before any frame, the parameter reset is allowed and leaves the default context.
+                let mut untouched = CompressStream::new(CompressionLevel::numeric(9));
+                untouched
+                    .reset(ResetDirective::Parameters)
+                    .expect("сброс параметров до кадра");
+                let mut fresh_frame = Vec::new();
+                let mut out = alloc::vec![0u8; 1 << 20];
+                feed_profile(
+                    &mut untouched,
+                    &second,
+                    &mut out,
+                    EndDirective::Continue,
+                    &mut fresh_frame,
+                );
+                feed_profile(
+                    &mut untouched,
+                    &[],
+                    &mut out,
+                    EndDirective::End,
+                    &mut fresh_frame,
+                );
+                assert_eq!(
+                    reset_fresh_frame(CompressionLevel::Default, &second),
+                    fresh_frame,
+                    "сброс параметров до кадра обязан дать дефолтный контекст"
+                );
 
-        let mut encoder = CompressStream::new(original);
-        let mut out = alloc::vec![0u8; 1 << 20];
-        let mut frame = Vec::new();
-        feed_profile(
-            &mut encoder,
-            &first,
-            &mut out,
-            EndDirective::Continue,
-            &mut frame,
-        );
-        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut frame);
-        assert_eq!(first, decode_fully(&frame), "первый кадр закрылся");
+                let mut encoder = CompressStream::new(original);
+                let mut out = alloc::vec![0u8; 1 << 20];
+                let mut frame = Vec::new();
+                feed_profile(
+                    &mut encoder,
+                    &first,
+                    &mut out,
+                    EndDirective::Continue,
+                    &mut frame,
+                );
+                feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut frame);
+                assert_eq!(first, decode_fully(&frame), "первый кадр закрылся");
 
-        encoder
-            .reset(ResetDirective::Parameters)
-            .expect("после закрытого кадра параметры сбрасываются");
+                encoder
+                    .reset(ResetDirective::Parameters)
+                    .expect("после закрытого кадра параметры сбрасываются");
 
-        let mut next = Vec::new();
-        feed_profile(
-            &mut encoder,
-            &second,
-            &mut out,
-            EndDirective::Continue,
-            &mut next,
-        );
-        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut next);
-        assert_eq!(
-            reset_fresh_frame(CompressionLevel::Default, &second),
-            next,
-            "reset(Parameters) обязан вернуть контекст к дефолтному уровню"
-        );
-        assert_eq!(second, decode_fully(&next));
+                let mut next = Vec::new();
+                feed_profile(
+                    &mut encoder,
+                    &second,
+                    &mut out,
+                    EndDirective::Continue,
+                    &mut next,
+                );
+                feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut next);
+                assert_eq!(
+                    reset_fresh_frame(CompressionLevel::Default, &second),
+                    next,
+                    "reset(Parameters) обязан вернуть контекст к дефолтному уровню"
+                );
+                assert_eq!(second, decode_fully(&next));
 
-        // A closed frame whose tail has not left the encoder yet is still "in progress": the
-        // reference is in its flush stage and refuses the parameter reset (measured with
-        // `streamreturn` and a 64-byte output slice).
-        let mut encoder = CompressStream::new(original);
-        let mut small = alloc::vec![0u8; 64];
-        let mut progress = encoder
-            .compress_chunk(&first, &mut small, EndDirective::Continue)
-            .expect("вход принят");
-        assert_eq!(0, progress.written, "маленький выход скрывает блок");
-        progress = encoder
-            .compress_chunk(&[], &mut small, EndDirective::End)
-            .expect("End принят");
-        assert_ne!(0, progress.remaining, "хвост кадра ещё не вышел");
-        let error = encoder
-            .reset(ResetDirective::Parameters)
-            .expect_err("незакрытый хвост — всё ещё идущий кадр");
-        assert_eq!(RESET_PARAMETERS_ERROR, alloc::format!("{error}"));
-        encoder
-            .reset(ResetDirective::SessionOnly)
-            .expect("сессию можно сбросить и в этом состоянии");
+                // A closed frame whose tail has not left the encoder yet is still "in progress": the
+                // reference is in its flush stage and refuses the parameter reset (measured with
+                // `streamreturn` and a 64-byte output slice).
+                let mut encoder = CompressStream::new(original);
+                let mut small = alloc::vec![0u8; 64];
+                let mut progress = encoder
+                    .compress_chunk(&first, &mut small, EndDirective::Continue)
+                    .expect("вход принят");
+                assert_eq!(0, progress.written, "маленький выход скрывает блок");
+                progress = encoder
+                    .compress_chunk(&[], &mut small, EndDirective::End)
+                    .expect("End принят");
+                assert_ne!(0, progress.remaining, "хвост кадра ещё не вышел");
+                let error = encoder
+                    .reset(ResetDirective::Parameters)
+                    .expect_err("незакрытый хвост — всё ещё идущий кадр");
+                assert_eq!(RESET_PARAMETERS_ERROR, alloc::format!("{error}"));
+                encoder
+                    .reset(ResetDirective::SessionOnly)
+                    .expect("сессию можно сбросить и в этом состоянии");
+            },
+        );
     }
 
     /// `reset(SessionAndParameters)` is never refused: the session reset reaches init first.
     #[test]
     fn reset_session_and_parameters_mid_frame_is_accepted() {
-        let level = CompressionLevel::numeric(5);
-        let first = source(60_000);
-        let second = pledged_payload(8_000);
-        let mut encoder = CompressStream::new(level);
-        let mut out = alloc::vec![0u8; 1 << 20];
-        let mut frame = Vec::new();
-        feed_profile(
-            &mut encoder,
-            &first,
-            &mut out,
-            EndDirective::Continue,
-            &mut frame,
-        );
-        encoder
-            .reset(ResetDirective::SessionAndParameters)
-            .expect("session+parameters посреди кадра не ошибается");
-        let mut next = Vec::new();
-        feed_profile(
-            &mut encoder,
-            &second,
-            &mut out,
-            EndDirective::Continue,
-            &mut next,
-        );
-        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut next);
-        assert_eq!(
-            reset_fresh_frame(CompressionLevel::Default, &second),
-            next,
-            "session+parameters обязан дать кадр дефолтного контекста"
-        );
-        assert_eq!(second, decode_fully(&next));
+        with_deadline("reset_session_and_parameters_mid_frame_is_accepted", || {
+            let level = CompressionLevel::numeric(5);
+            let first = source(60_000);
+            let second = pledged_payload(8_000);
+            let mut encoder = CompressStream::new(level);
+            let mut out = alloc::vec![0u8; 1 << 20];
+            let mut frame = Vec::new();
+            feed_profile(
+                &mut encoder,
+                &first,
+                &mut out,
+                EndDirective::Continue,
+                &mut frame,
+            );
+            encoder
+                .reset(ResetDirective::SessionAndParameters)
+                .expect("session+parameters посреди кадра не ошибается");
+            let mut next = Vec::new();
+            feed_profile(
+                &mut encoder,
+                &second,
+                &mut out,
+                EndDirective::Continue,
+                &mut next,
+            );
+            feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut next);
+            assert_eq!(
+                reset_fresh_frame(CompressionLevel::Default, &second),
+                next,
+                "session+parameters обязан дать кадр дефолтного контекста"
+            );
+            assert_eq!(second, decode_fully(&next));
+        });
     }
 
     /// A rejected `compress_chunk` leaves a context that `reset(SessionOnly)` makes workable again.
@@ -2700,85 +2792,90 @@ mod tests {
     /// the operation the task names for recovering from them.
     #[test]
     fn session_reset_after_a_failed_chunk_restores_a_working_context() {
-        let level = CompressionLevel::numeric(5);
-        let second = pledged_payload(5_000);
+        with_deadline(
+            "session_reset_after_a_failed_chunk_restores_a_working_context",
+            || {
+                let level = CompressionLevel::numeric(5);
+                let second = pledged_payload(5_000);
 
-        for failure in 0..2 {
-            let mut encoder = if failure == 0 {
-                CompressStream::new(level)
-            } else {
-                CompressStream::with_pledged_size(level, 10)
-            };
-            let mut out = alloc::vec![0u8; 1 << 20];
-            match failure {
-                0 => {
-                    let error = encoder
-                        .compress_chunk(b"data", &mut [], EndDirective::Continue)
-                        .expect_err("пустой выход обязан быть отвергнут");
-                    assert!(
-                        matches!(
-                            &error,
-                            EncodingError::Destination(io) if io.kind() == ErrorKind::WouldBlock
-                        ),
-                        "ожидался WouldBlock, получено {}",
-                        error
-                    );
-                }
-                _ => {
-                    // Pledge ten, feed five, then end with zero: the total is not the pledge, so
-                    // the reference's `Src size is incorrect` check rejects the `End`.
+                for failure in 0..2 {
+                    let mut encoder = if failure == 0 {
+                        CompressStream::new(level)
+                    } else {
+                        CompressStream::with_pledged_size(level, 10)
+                    };
+                    let mut out = alloc::vec![0u8; 1 << 20];
+                    match failure {
+                        0 => {
+                            let error = encoder
+                                .compress_chunk(b"data", &mut [], EndDirective::Continue)
+                                .expect_err("пустой выход обязан быть отвергнут");
+                            assert!(
+                                matches!(
+                                    &error,
+                                    EncodingError::Destination(io) if io.kind() == ErrorKind::WouldBlock
+                                ),
+                                "ожидался WouldBlock, получено {}",
+                                error
+                            );
+                        }
+                        _ => {
+                            // Pledge ten, feed five, then end with zero: the total is not the pledge, so
+                            // the reference's `Src size is incorrect` check rejects the `End`.
+                            encoder
+                                .compress_chunk(b"12345", &mut out, EndDirective::Continue)
+                                .expect("вход в пределах заявки");
+                            let error = encoder
+                                .compress_chunk(&[], &mut out, EndDirective::End)
+                                .expect_err("End на неверном итоге обязан быть отвергнут");
+                            assert!(
+                                alloc::format!("{error}").contains("Src size is incorrect"),
+                                "ожидался Src size is incorrect, получено {}",
+                                error
+                            );
+                        }
+                    }
+
                     encoder
-                        .compress_chunk(b"12345", &mut out, EndDirective::Continue)
-                        .expect("вход в пределах заявки");
-                    let error = encoder
-                        .compress_chunk(&[], &mut out, EndDirective::End)
-                        .expect_err("End на неверном итоге обязан быть отвергнут");
-                    assert!(
-                        alloc::format!("{error}").contains("Src size is incorrect"),
-                        "ожидался Src size is incorrect, получено {}",
-                        error
+                        .reset(ResetDirective::SessionOnly)
+                        .expect("сброс сессии обязан вернуть контекст в работу");
+                    let mut frame = Vec::new();
+                    feed_profile(
+                        &mut encoder,
+                        &second,
+                        &mut out,
+                        EndDirective::Continue,
+                        &mut frame,
                     );
+                    feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut frame);
+                    // `with_pledged_size` chose a parameter row for 10 bytes, and `SessionOnly` keeps
+                    // parameters: the fresh side is the same row with no pledge, not a level-resolved one.
+                    let expected = if failure == 0 {
+                        reset_fresh_frame(level, &second)
+                    } else {
+                        let parameters = *encoder.parameters();
+                        let mut fresh = CompressStream::with_parameters(parameters, None);
+                        let mut out = alloc::vec![0u8; 1 << 20];
+                        let mut frame = Vec::new();
+                        feed_profile(
+                            &mut fresh,
+                            &second,
+                            &mut out,
+                            EndDirective::Continue,
+                            &mut frame,
+                        );
+                        feed_profile(&mut fresh, &[], &mut out, EndDirective::End, &mut frame);
+                        frame
+                    };
+                    assert_eq!(
+                        expected, frame,
+                        "после ошибки ввода (вариант {}) кадр обязан быть свежим",
+                        failure
+                    );
+                    assert_eq!(second, decode_fully(&frame));
                 }
-            }
-
-            encoder
-                .reset(ResetDirective::SessionOnly)
-                .expect("сброс сессии обязан вернуть контекст в работу");
-            let mut frame = Vec::new();
-            feed_profile(
-                &mut encoder,
-                &second,
-                &mut out,
-                EndDirective::Continue,
-                &mut frame,
-            );
-            feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut frame);
-            // `with_pledged_size` chose a parameter row for 10 bytes, and `SessionOnly` keeps
-            // parameters: the fresh side is the same row with no pledge, not a level-resolved one.
-            let expected = if failure == 0 {
-                reset_fresh_frame(level, &second)
-            } else {
-                let parameters = *encoder.parameters();
-                let mut fresh = CompressStream::with_parameters(parameters, None);
-                let mut out = alloc::vec![0u8; 1 << 20];
-                let mut frame = Vec::new();
-                feed_profile(
-                    &mut fresh,
-                    &second,
-                    &mut out,
-                    EndDirective::Continue,
-                    &mut frame,
-                );
-                feed_profile(&mut fresh, &[], &mut out, EndDirective::End, &mut frame);
-                frame
-            };
-            assert_eq!(
-                expected, frame,
-                "после ошибки ввода (вариант {}) кадр обязан быть свежим",
-                failure
-            );
-            assert_eq!(second, decode_fully(&frame));
-        }
+            },
+        );
     }
 
     /// The reset modes are measured against `ZSTD_CCtx_reset`, not inferred.
@@ -2791,164 +2888,170 @@ mod tests {
     /// The oracle still proves the reference accepts it there and writes a frame.
     #[test]
     fn reset_directives_match_the_reference() {
-        let oracle = streamreturn_oracle();
-        let level = CompressionLevel::numeric(3);
-        let data = source(200_000);
-        // The script consumes the source strictly in order: after `c:100000` the next step takes
-        // data[100000..101000], not data[0..1000].
-        let piece = &data[100_000..101_000];
-        let outcap = 400_000;
+        with_deadline("reset_directives_match_the_reference", || {
+            let oracle = streamreturn_oracle();
+            let level = CompressionLevel::numeric(3);
+            let data = source(200_000);
+            // The script consumes the source strictly in order: after `c:100000` the next step takes
+            // data[100000..101000], not data[0..1000].
+            let piece = &data[100_000..101_000];
+            let outcap = 400_000;
 
-        // session_only in the middle of a frame that has emitted nothing.
-        let (text, reference) = oracle_script(&oracle, 3, &data, outcap, "c:100000;r:s;c:1000;e:0");
-        assert!(text.contains("reset s ret ok"), "эталон: {}", text);
-        let mut encoder = CompressStream::new(level);
-        let mut out = alloc::vec![0u8; outcap];
-        let mut ours = Vec::new();
-        feed_profile(
-            &mut encoder,
-            &data[..100_000],
-            &mut out,
-            EndDirective::Continue,
-            &mut ours,
-        );
-        assert!(ours.is_empty(), "до сброса ничего не должно было выйти");
-        encoder
-            .reset(ResetDirective::SessionOnly)
-            .expect("session_only");
-        feed_profile(
-            &mut encoder,
-            piece,
-            &mut out,
-            EndDirective::Continue,
-            &mut ours,
-        );
-        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut ours);
-        assert_eq!(
-            reference,
-            ours,
-            "кадр после reset(session_only) разошёлся с эталоном ({} против {})",
-            ours.len(),
-            reference.len()
-        );
+            // session_only in the middle of a frame that has emitted nothing.
+            let (text, reference) =
+                oracle_script(&oracle, 3, &data, outcap, "c:100000;r:s;c:1000;e:0");
+            assert!(text.contains("reset s ret ok"), "эталон: {}", text);
+            let mut encoder = CompressStream::new(level);
+            let mut out = alloc::vec![0u8; outcap];
+            let mut ours = Vec::new();
+            feed_profile(
+                &mut encoder,
+                &data[..100_000],
+                &mut out,
+                EndDirective::Continue,
+                &mut ours,
+            );
+            assert!(ours.is_empty(), "до сброса ничего не должно было выйти");
+            encoder
+                .reset(ResetDirective::SessionOnly)
+                .expect("session_only");
+            feed_profile(
+                &mut encoder,
+                piece,
+                &mut out,
+                EndDirective::Continue,
+                &mut ours,
+            );
+            feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut ours);
+            assert_eq!(
+                reference,
+                ours,
+                "кадр после reset(session_only) разошёлся с эталоном ({} против {})",
+                ours.len(),
+                reference.len()
+            );
 
-        // parameters mid-frame: the reference's exact error, and the same frame afterwards.
-        let (text, reference) = oracle_script(&oracle, 3, &data, outcap, "c:100000;r:p;c:1000;e:0");
-        assert!(
-            text.contains("reset p ret err:Operation not authorized at current processing stage"),
-            "эталон не подтвердил текст отказа: {}",
-            text
-        );
-        assert!(
-            text.lines()
-                .any(|line| line.starts_with("call ") && line.contains(" dir e ")),
-            "эталон обязан продолжить кадр после отказа: {}",
-            text
-        );
-        let mut encoder = CompressStream::new(level);
-        let mut ours = Vec::new();
-        feed_profile(
-            &mut encoder,
-            &data[..100_000],
-            &mut out,
-            EndDirective::Continue,
-            &mut ours,
-        );
-        let error = encoder
-            .reset(ResetDirective::Parameters)
-            .expect_err("эталон отвергает этот сброс");
-        assert_eq!(RESET_PARAMETERS_ERROR, alloc::format!("{error}"));
-        feed_profile(
-            &mut encoder,
-            piece,
-            &mut out,
-            EndDirective::Continue,
-            &mut ours,
-        );
-        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut ours);
-        assert_eq!(
-            reference,
-            ours,
-            "кадр после отказа reset(parameters) разошёлся с эталоном ({} против {})",
-            ours.len(),
-            reference.len()
-        );
+            // parameters mid-frame: the reference's exact error, and the same frame afterwards.
+            let (text, reference) =
+                oracle_script(&oracle, 3, &data, outcap, "c:100000;r:p;c:1000;e:0");
+            assert!(
+                text.contains(
+                    "reset p ret err:Operation not authorized at current processing stage"
+                ),
+                "эталон не подтвердил текст отказа: {}",
+                text
+            );
+            assert!(
+                text.lines()
+                    .any(|line| line.starts_with("call ") && line.contains(" dir e ")),
+                "эталон обязан продолжить кадр после отказа: {}",
+                text
+            );
+            let mut encoder = CompressStream::new(level);
+            let mut ours = Vec::new();
+            feed_profile(
+                &mut encoder,
+                &data[..100_000],
+                &mut out,
+                EndDirective::Continue,
+                &mut ours,
+            );
+            let error = encoder
+                .reset(ResetDirective::Parameters)
+                .expect_err("эталон отвергает этот сброс");
+            assert_eq!(RESET_PARAMETERS_ERROR, alloc::format!("{error}"));
+            feed_profile(
+                &mut encoder,
+                piece,
+                &mut out,
+                EndDirective::Continue,
+                &mut ours,
+            );
+            feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut ours);
+            assert_eq!(
+                reference,
+                ours,
+                "кадр после отказа reset(parameters) разошёлся с эталоном ({} против {})",
+                ours.len(),
+                reference.len()
+            );
 
-        // session_and_parameters mid-frame is accepted; the next frame is the fresh default one.
-        let (text, _) = oracle_script(&oracle, 3, &data, outcap, "c:100000;r:a;c:1000;e:0");
-        assert!(text.contains("reset a ret ok"), "эталон: {}", text);
-        let mut encoder = CompressStream::new(level);
-        let mut ours = Vec::new();
-        feed_profile(
-            &mut encoder,
-            &data[..100_000],
-            &mut out,
-            EndDirective::Continue,
-            &mut ours,
-        );
-        encoder
-            .reset(ResetDirective::SessionAndParameters)
-            .expect("session_and_parameters");
-        feed_profile(
-            &mut encoder,
-            piece,
-            &mut out,
-            EndDirective::Continue,
-            &mut ours,
-        );
-        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut ours);
-        assert_eq!(
-            reset_fresh_frame(CompressionLevel::Default, piece),
-            ours,
-            "session+parameters обязан дать кадр дефолтного контекста"
-        );
+            // session_and_parameters mid-frame is accepted; the next frame is the fresh default one.
+            let (text, _) = oracle_script(&oracle, 3, &data, outcap, "c:100000;r:a;c:1000;e:0");
+            assert!(text.contains("reset a ret ok"), "эталон: {}", text);
+            let mut encoder = CompressStream::new(level);
+            let mut ours = Vec::new();
+            feed_profile(
+                &mut encoder,
+                &data[..100_000],
+                &mut out,
+                EndDirective::Continue,
+                &mut ours,
+            );
+            encoder
+                .reset(ResetDirective::SessionAndParameters)
+                .expect("session_and_parameters");
+            feed_profile(
+                &mut encoder,
+                piece,
+                &mut out,
+                EndDirective::Continue,
+                &mut ours,
+            );
+            feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut ours);
+            assert_eq!(
+                reset_fresh_frame(CompressionLevel::Default, piece),
+                ours,
+                "session+parameters обязан дать кадр дефолтного контекста"
+            );
 
-        // parameters after a complete frame: the reference accepts it and writes a frame.
-        let (text, reference) =
-            oracle_script(&oracle, 3, &data, outcap, "c:100000;e:0;r:p;c:1000;e:0");
-        assert!(text.contains("reset p ret ok"), "эталон: {}", text);
-        assert_eq!(
-            2,
-            text.lines()
-                .filter(|line| line.starts_with("call ") && line.contains(" dir e "))
-                .count(),
-            "эталон обязан написать второй кадр после reset(parameters): {}",
-            text
-        );
-        assert!(!reference.is_empty(), "эталон обязан был что-то записать");
-        let mut encoder = CompressStream::new(level);
-        let mut ours = Vec::new();
-        feed_profile(
-            &mut encoder,
-            &data[..100_000],
-            &mut out,
-            EndDirective::Continue,
-            &mut ours,
-        );
-        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut ours);
-        encoder
-            .reset(ResetDirective::Parameters)
-            .expect("после закрытого кадра параметры сбрасываются");
-        feed_profile(
-            &mut encoder,
-            piece,
-            &mut out,
-            EndDirective::Continue,
-            &mut ours,
-        );
-        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut ours);
-        let fresh = reset_fresh_frame(CompressionLevel::Default, piece);
-        let first_frame = reset_fresh_frame(level, &data[..100_000]);
-        assert_eq!(
-            first_frame.as_slice(),
-            &ours[..first_frame.len()],
-            "первый кадр обязан остаться в выводе без изменений"
-        );
-        assert_eq!(
-            fresh.as_slice(),
-            &ours[first_frame.len()..],
-            "второй кадр обязан быть кадром дефолтного контекста и идти сразу за первым"
-        );
+            // parameters after a complete frame: the reference accepts it and writes a frame.
+            let (text, reference) =
+                oracle_script(&oracle, 3, &data, outcap, "c:100000;e:0;r:p;c:1000;e:0");
+            assert!(text.contains("reset p ret ok"), "эталон: {}", text);
+            assert_eq!(
+                2,
+                text.lines()
+                    .filter(|line| line.starts_with("call ") && line.contains(" dir e "))
+                    .count(),
+                "эталон обязан написать второй кадр после reset(parameters): {}",
+                text
+            );
+            assert!(!reference.is_empty(), "эталон обязан был что-то записать");
+            let mut encoder = CompressStream::new(level);
+            let mut ours = Vec::new();
+            feed_profile(
+                &mut encoder,
+                &data[..100_000],
+                &mut out,
+                EndDirective::Continue,
+                &mut ours,
+            );
+            feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut ours);
+            encoder
+                .reset(ResetDirective::Parameters)
+                .expect("после закрытого кадра параметры сбрасываются");
+            feed_profile(
+                &mut encoder,
+                piece,
+                &mut out,
+                EndDirective::Continue,
+                &mut ours,
+            );
+            feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut ours);
+            let fresh = reset_fresh_frame(CompressionLevel::Default, piece);
+            let first_frame = reset_fresh_frame(level, &data[..100_000]);
+            assert_eq!(
+                first_frame.as_slice(),
+                &ours[..first_frame.len()],
+                "первый кадр обязан остаться в выводе без изменений"
+            );
+            assert_eq!(
+                fresh.as_slice(),
+                &ours[first_frame.len()..],
+                "второй кадр обязан быть кадром дефолтного контекста и идти сразу за первым"
+            );
+        });
     }
 
     /// Golden table for `compress_bound` across its whole domain: below one block (including the
@@ -2957,142 +3060,146 @@ mod tests {
     /// every comparison and every arithmetic/shift operator is observable.
     #[test]
     fn compress_bound_matches_the_reference_golden_table() {
-        let block = stream_in_size();
-        let cases: &[(usize, usize)] = &[
-            (0, 64),
-            (1, 64),
-            (2, 65),
-            (255, 318),
-            (256, 320),
-            (2047, 2117),
-            (2048, 2119),
-            (4096, 4174),
-            (65_535, 65_822),
-            (129_023, 129_527),
-            (block - 2048, 129_529),
-            (block - 2047, 129_529),
-            (block - 1, 131_582),
-            (block, 131_584),
-            (block + 1, 131_585),
-            (block + 255, 131_839),
-            (block + 256, 131_841),
-            (1_048_576, 1_052_672),
-            (1_048_577, 1_052_673),
-        ];
-        for &(src, expected) in cases {
-            assert_eq!(
-                compress_bound(src),
-                expected,
-                "compress_bound({src}) обязан равняться {expected}"
-            );
-        }
+        with_deadline("compress_bound_matches_the_reference_golden_table", || {
+            let block = stream_in_size();
+            let cases: &[(usize, usize)] = &[
+                (0, 64),
+                (1, 64),
+                (2, 65),
+                (255, 318),
+                (256, 320),
+                (2047, 2117),
+                (2048, 2119),
+                (4096, 4174),
+                (65_535, 65_822),
+                (129_023, 129_527),
+                (block - 2048, 129_529),
+                (block - 2047, 129_529),
+                (block - 1, 131_582),
+                (block, 131_584),
+                (block + 1, 131_585),
+                (block + 255, 131_839),
+                (block + 256, 131_841),
+                (1_048_576, 1_052_672),
+                (1_048_577, 1_052_673),
+            ];
+            for &(src, expected) in cases {
+                assert_eq!(
+                    compress_bound(src),
+                    expected,
+                    "compress_bound({src}) обязан равняться {expected}"
+                );
+            }
 
-        // One below the cutoff still bounds; at and above it the reference gives up with zero.
-        if cfg!(target_pointer_width = "64") {
-            const MAX: usize = 0xFF00_FF00_FF00_FF00;
-            assert_eq!(compress_bound(MAX - 2), 18_446_744_073_709_551_612);
-            assert_eq!(compress_bound(MAX - 1), 18_446_744_073_709_551_613);
-            assert_eq!(compress_bound(MAX), 0);
-            assert_eq!(compress_bound(MAX + 1), 0);
-        } else {
-            const MAX: usize = 0xFF00_FF00;
-            assert_eq!(compress_bound(MAX - 1), 4_294_967_293);
-            assert_eq!(compress_bound(MAX), 0);
-            assert_eq!(compress_bound(MAX + 1), 0);
-        }
+            // One below the cutoff still bounds; at and above it the reference gives up with zero.
+            if cfg!(target_pointer_width = "64") {
+                const MAX: usize = 0xFF00_FF00_FF00_FF00;
+                assert_eq!(compress_bound(MAX - 2), 18_446_744_073_709_551_612);
+                assert_eq!(compress_bound(MAX - 1), 18_446_744_073_709_551_613);
+                assert_eq!(compress_bound(MAX), 0);
+                assert_eq!(compress_bound(MAX + 1), 0);
+            } else {
+                const MAX: usize = 0xFF00_FF00;
+                assert_eq!(compress_bound(MAX - 1), 4_294_967_293);
+                assert_eq!(compress_bound(MAX), 0);
+                assert_eq!(compress_bound(MAX + 1), 0);
+            }
+        });
     }
 
     /// Both fn-level setters on `CompressStream` must reach the encoder: overrides show up in
     /// `parameters()`, and the MT layout changes the streamed frame for a source with misses.
     #[test]
     fn stream_setters_change_parameters_and_mt_frame() {
-        use crate::encoding::parameters::CompressionParameterOverrides;
+        with_deadline("stream_setters_change_parameters_and_mt_frame", || {
+            use crate::encoding::parameters::CompressionParameterOverrides;
 
-        let level = CompressionLevel::numeric(1);
-        let mut encoder = CompressStream::new(level);
-        let before = *encoder.parameters();
-        let overrides = CompressionParameterOverrides {
-            window_log: Some(18),
-            hash_log: Some(14),
-            strategy: Some(2),
-            ..Default::default()
-        };
-        encoder.set_compression_parameter_overrides(&overrides);
-        let expected = before.with_overrides(&overrides, None);
-        assert_eq!(
-            encoder.parameters(),
-            &expected,
-            "set_compression_parameter_overrides обязан применить переопределения"
-        );
-        assert_ne!(
-            encoder.parameters(),
-            &before,
-            "переопределения обязаны изменить параметры"
-        );
-
-        // The frame under the MT layout must differ from the single-threaded frame for a source
-        // that reaches `DoubleFast`'s contiguous-vs-sliding miss step. Random bytes with occasional
-        // repeated spans (from a fixed seed) produce misses and matches on both sides of that
-        // branch; the two layouts then write different frames.
-        let mut rng = SplitMix64::new(0x1234_5678_9abc_def0);
-        let mut data = Vec::with_capacity(500_000);
-        while data.len() < 500_000 {
-            if rng.below(5) == 0 {
-                let start = rng.below(data.len().max(1));
-                let len = 8 + rng.below(5000);
-                for i in 0..len {
-                    let byte = if start + i < data.len() {
-                        data[start + i]
-                    } else {
-                        0
-                    };
-                    data.push(byte);
-                }
-            } else {
-                data.push(rng.next() as u8);
-            }
-        }
-        data.truncate(500_000);
-        let frame = |mt: bool| {
-            let mut encoder = CompressStream::new(CompressionLevel::DoubleFast);
-            encoder.set_mt_layout(mt);
-            let mut out = alloc::vec![0u8; data.len() * 6 + (1 << 20)];
-            let mut frame = Vec::new();
-            feed_profile(
-                &mut encoder,
-                &data,
-                &mut out,
-                EndDirective::Continue,
-                &mut frame,
+            let level = CompressionLevel::numeric(1);
+            let mut encoder = CompressStream::new(level);
+            let before = *encoder.parameters();
+            let overrides = CompressionParameterOverrides {
+                window_log: Some(18),
+                hash_log: Some(14),
+                strategy: Some(2),
+                ..Default::default()
+            };
+            encoder.set_compression_parameter_overrides(&overrides);
+            let expected = before.with_overrides(&overrides, None);
+            assert_eq!(
+                encoder.parameters(),
+                &expected,
+                "set_compression_parameter_overrides обязан применить переопределения"
             );
-            feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut frame);
-            frame
-        };
-        let single = frame(false);
-        let mt = frame(true);
-        assert_ne!(
-            single,
-            mt,
-            "set_mt_layout(true) обязан изменить кадр потока ({} байт)",
-            single.len()
-        );
-        assert_eq!(
-            data,
-            decode_fully(&mt),
-            "MT-кадр потока обязан декодироваться"
-        );
-        assert_eq!(
-            data,
-            decode_fully(&single),
-            "single-кадр потока обязан декодироваться"
-        );
+            assert_ne!(
+                encoder.parameters(),
+                &before,
+                "переопределения обязаны изменить параметры"
+            );
+
+            // The frame under the MT layout must differ from the single-threaded frame for a source
+            // that reaches `DoubleFast`'s contiguous-vs-sliding miss step. Random bytes with occasional
+            // repeated spans (from a fixed seed) produce misses and matches on both sides of that
+            // branch; the two layouts then write different frames.
+            let mut rng = SplitMix64::new(0x1234_5678_9abc_def0);
+            let mut data = Vec::with_capacity(500_000);
+            while data.len() < 500_000 {
+                if rng.below(5) == 0 {
+                    let start = rng.below(data.len().max(1));
+                    let len = 8 + rng.below(5000);
+                    for i in 0..len {
+                        let byte = if start + i < data.len() {
+                            data[start + i]
+                        } else {
+                            0
+                        };
+                        data.push(byte);
+                    }
+                } else {
+                    data.push(rng.next() as u8);
+                }
+            }
+            data.truncate(500_000);
+            let frame = |mt: bool| {
+                let mut encoder = CompressStream::new(CompressionLevel::DoubleFast);
+                encoder.set_mt_layout(mt);
+                let mut out = alloc::vec![0u8; data.len() * 6 + (1 << 20)];
+                let mut frame = Vec::new();
+                feed_profile(
+                    &mut encoder,
+                    &data,
+                    &mut out,
+                    EndDirective::Continue,
+                    &mut frame,
+                );
+                feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut frame);
+                frame
+            };
+            let single = frame(false);
+            let mt = frame(true);
+            assert_ne!(
+                single,
+                mt,
+                "set_mt_layout(true) обязан изменить кадр потока ({} байт)",
+                single.len()
+            );
+            assert_eq!(
+                data,
+                decode_fully(&mt),
+                "MT-кадр потока обязан декодироваться"
+            );
+            assert_eq!(
+                data,
+                decode_fully(&single),
+                "single-кадр потока обязан декодироваться"
+            );
+        });
     }
 
     /// An empty `End` must emit the header, empty last block and checksum in one call when the
     /// slice has room. A stall here would make the documented `remaining` loop spin forever.
     #[test]
     fn empty_end_emits_the_epilogue_in_one_call_without_looping() {
-        crate::tests::with_watchdog("empty_end_emits_the_epilogue_in_one_call", || {
+        with_deadline("empty_end_emits_the_epilogue_in_one_call", || {
             let mut encoder = CompressStream::new(CompressionLevel::numeric(1));
             let mut out = alloc::vec![0u8; 256];
             let progress = encoder
@@ -3117,7 +3224,7 @@ mod tests {
     /// the block-making loop for both directives.
     #[test]
     fn continue_buffers_a_partial_block_and_flush_emits_it() {
-        crate::tests::with_watchdog("continue_buffers_and_flush_emits", || {
+        with_deadline("continue_buffers_and_flush_emits", || {
             let data = incompressible(20_000);
             let mut encoder = CompressStream::new(CompressionLevel::numeric(1));
             let mut out = alloc::vec![0u8; data.len() * 2 + 1024];
@@ -3158,7 +3265,7 @@ mod tests {
     /// `queued` is observable.
     #[test]
     fn flush_remaining_reports_queued_output_before_buffered_source() {
-        crate::tests::with_watchdog("flush_remaining_reports_queued_output", || {
+        with_deadline("flush_remaining_reports_queued_output", || {
             let data = incompressible(60_000);
 
             // Queued output: a 16-byte slice leaves most of the block in the queue.

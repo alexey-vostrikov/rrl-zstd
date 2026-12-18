@@ -5169,3 +5169,46 @@ score 0.985** (259/263; все 4 оставшихся `missed` эквивале�
 Гейты: `cargo fmt --all -- --check` — чисто; `bash scripts/tests.sh` — **1258 passed,
 0 failed** (16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено;
 corpus 90/90 (`corpus-parity: 90 of 90 byte-identical`).
+
+## `encoding/stream.rs` — q6 (снимок `edcc11a`): 4 timeout закрыты deadline-обёрткой, floor 0.922
+
+Перезамер q6 на `edcc11a`: **69 сайтов, 55 caught / 5 missed / 4 timeout / 5 unviable,
+score 0.859** (`docs/mutation-baseline.md:4362`). Продуктовый код файла в этом заходе не
+менялся, только тесты.
+
+Все 4 `timeout` — мутанты-петли прогресса в `CompressStream::compress_chunk`, вешавшие
+lib-тесты до 300-секундного потолка cargo-mutants:
+
+- `:527:25` `let end_input = !matches!(end, EndDirective::Continue)` — delete `!`;
+- `:528:23` `while written < output.len()` — `<` → `==` и `<` → `>`;
+- `:538:16` `if !make_block` — delete `!`.
+
+Все 5 `missed` — эквивалентные сайты из `docs/mutation-equivalents.md`
+(`compress_bound` `:258:24` `<` → `<=`; `CompressStream::compress_chunk` `:536:47`
+`buffered > 0` → `==`, `<`, `>=` — 3 сайта; `:556:25` `||` → `&&`), уже описанные на
+снимке `84695de`; номера строк не сдвинулись, аргументы подтверждены повторно.
+
+Что сделано (только тесты):
+
+- в `ruzstd/src/encoding/stream.rs` (в `mod tests`) добавлен test-only helper `with_deadline`
+  (30 с, `std::thread::spawn` + `catch_unwind` + `recv_timeout`; паника из потока
+  пробрасывается через `resume_unwind`, по таймауту `eprintln!` и `exit(101)`);
+- им обёрнуты тела **всех 29 тестов** файла: 24 теста обёрнуты впервые, 5 ранее обёрнутых
+  через `crate::tests::with_watchdog` переведены на локальный `with_deadline`; в
+  `empty_input_and_zero_output_do_not_hang` убран внутренний 5-секундный поток-сторож —
+  теперь его покрывает общий 30-секундный дедлайн.
+
+Локальная проверка в контейнере `rust:1.99.1-bullseye` с обязательными монтированиями
+эталона (`--lib --features dict_builder,fuzz_exports,zlib,lz4,lzma`): база — **805 passed,
+0 failed**. Пять эквивалентных мутантов применены поодиночке с откатом файла: **5/5 —
+`rc=0`, 805 passed, 0 failed**. Четыре timeout-мутанта применены поодиночке: полный `--lib`
+каждый раз **`FAILED`** (`error: test failed`, мутант ловится тестами, внешнего
+300-секундного таймаута/`RC=124` нет).
+
+Ожидаемый итог после закрытия: **59 caught / 5 missed / 0 timeout / 5 unviable,
+score 0.922** (59/64; все 5 оставшихся `missed` эквивалентны). Полный перезамер не
+запускался (очередей нет), не измерено.
+
+Гейты: `cargo fmt --all -- --check` — чисто; `bash scripts/tests.sh` — **1258 passed,
+0 failed** (16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено;
+corpus 90/90 (`corpus-parity: 90 of 90 byte-identical`).

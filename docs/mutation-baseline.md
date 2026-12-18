@@ -5596,6 +5596,7 @@ byte-identical**.
 |---|---|---|---|---|---|---|---|
 | `ruzstd/src/encoding/blocks/compressed.rs` | 642 | 597 | 31 | 0 | 14 | 0.951 | 596/32/0/14 = 0.949 |
 | `ruzstd/src/encoding/parameters.rs` | 355 | 300 | 41 | 0 | 14 | 0.880 | 300/41/0/14 = 0.880 |
+| `ruzstd/src/encoding/frame_compressor.rs` | 354 | 301 | 13 | 0 | 40 | 0.959 | 301/13/0/40 = 0.959 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5608,3 +5609,8 @@ byte-identical**.
 `docs/mutation-equivalents.md` (строки 166, 769, 775, 784, 789, 816 ×2, 819, 823, 832 ×4,
 834, 835 ×2, 1058 ×2, 1069, 1176, 1181, 1184, 1188 ×2, 1199, 1307, 1320, 1326, 1329,
 1333 ×2, 1349, 1371, 1386 ×2, 1392 ×2, 1408 ×2, 1503, 1519).
+
+`frame_compressor.rs` (354 сайта): **301/13/0/40 = 0.959** — точно совпало с прогнозом
+`2.2.49` (301/13/0/40 = 0.959): все 20 бывших timeout-петель стали caught через
+`with_deadline` 30 с, 13 остатка — эквивалентные (`FormattedDictionary::parse` 4, фантомы
+`instrumentation` 2, `cfg(not(std))` 1 и др.).

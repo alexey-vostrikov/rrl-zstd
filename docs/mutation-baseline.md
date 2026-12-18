@@ -5081,3 +5081,52 @@ score 0.971** (199/205; все 6 оставшихся `missed` эквивале�
 Гейты: `cargo fmt --all -- --check` — чисто; `bash scripts/tests.sh` — **1257 passed,
 0 failed** (16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено;
 corpus 90/90 (`corpus-parity: 90 of 90 byte-identical`).
+
+## `decoding/frame_decoder.rs` — q6 (снимок `edcc11a`): 9 timeout и 2 missed закрыты, floor 0.982
+
+Перезамер q6 на `edcc11a`: **230 сайтов, 210 caught / 6 missed / 9 timeout / 5 unviable,
+score 0.933**. Продуктовый код файла в этом заходе не менялся, только тесты.
+
+Все 9 `timeout` — мутанты-петли прогресса, вешавшие lib-тесты до 300-секундного потолка
+cargo-mutants:
+
+- `FrameDecoder::reset` `:435:9` (fn-level): → `Ok(())`;
+- `FrameDecoder::is_finished` `:677:9` (fn-level): → `false`;
+- `FrameDecoder::decode_blocks` `:712:9` (fn-level): → `Ok(true)` и `Ok(false)`;
+- `decompress_chunk_inner` `:1051:42` `chunk_skip_remaining > 0` → `==` и `>=`;
+- `decompress_chunk_inner` `:1055:46` `chunk_skip_remaining > 0` → `==` и `<`;
+- `<impl Read for FrameDecoder>::read` `:1299:9` (fn-level): → `Ok(1)`.
+
+Из 6 `missed` два мутанта `decode_all` `:1180:86` (`1024 * 1024` → `1024 + 1024` и
+`→ 1024 / 1024`) убиты новым тестом; оставшиеся 4 — эквивалентные: `decode_from_to` `:878:66`,
+`decompress_chunk_inner` `:1040:64` и `:1040:86`, `<impl Read for PrefixedRead<R>>::read`
+`:1245:44` (аргументы — в `docs/mutation-equivalents.md`).
+
+Что сделано (только тесты):
+
+- в `ruzstd/src/tests/frame_decoder_edges.rs` добавлен test-only helper `with_deadline`
+  (30 с, `std::thread::spawn` + `catch_unwind` + `recv_timeout`; паника из потока
+  пробрасывается через `resume_unwind`, по таймауту `eprintln!` и `exit(101)`) и им обёрнуты
+  тела **всех 15** существующих тестов файла (плюс новый — итого 16);
+- добавлен тест `decode_all_errors_before_draining_a_partial_block_to_output`: кадр с
+  окном 1 KiB, тремя не-последними raw-блоками по 900 байт (2700 всего) и зарезервированным
+  четвёртым блоком. При порогах 2048 и 1 `decode_blocks` останавливается между блоками и
+  `decode_all` дренирует 1676 байт в буфер вызывающего до ошибки на четвёртом блоке, тогда как
+  исходный порог 1 MiB доходит до зарезервированного блока до дренажа и оставляет буфер нулевым;
+  на мутантах тест падает.
+
+Локальная проверка в контейнере `rust:1.99.1-bullseye` с обязательными монтированиями
+эталона (`--lib --features dict_builder,fuzz_exports,zlib,lz4,lzma`): база — **805 passed,
+0 failed**. Четыре эквивалентных мутанта применены поодиночке с откатом файла: **4/4 —
+`rc=0`, 805 passed, 0 failed**. Два мутанта `:1180:86` — полный `--lib` **`FAILED`**
+(804 passed, 1 failed), `rc=101` за ~25–26 с. Все 9 timeout-мутантов применены поодиночке и
+прогнаны полным `--lib`: **9/9 — `rc=101` за 31–48 с** (сборка + 30-секундный дедлайн), без
+внешнего 300-секундного таймаута/`RC=124`.
+
+Ожидаемый итог после закрытия: **221 caught / 4 missed / 0 timeout / 5 unviable,
+score 0.982** (221/225; все 4 оставшихся `missed` эквивалентны). Полный перезамер не
+запускался (очередей нет), не измерено.
+
+Гейты: `cargo fmt --all -- --check` — чисто; `bash scripts/tests.sh` — **1258 passed,
+0 failed** (16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено;
+corpus 90/90 (`corpus-parity: 90 of 90 byte-identical`).

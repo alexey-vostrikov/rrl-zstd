@@ -256,18 +256,28 @@ score 0.887). После закрытия тестами q7 остаются 27 
 | `decoding/lz4/mod.rs` | `decompress_block_inner` `:312:49` | `>` -> `>=` в `match_end + MATCH_SAFEGUARD_DISTANCE > oend` | выражение стоит в `&&` с более сильным `match_end + LASTLITERALS > oend`; при равенстве первого `oend = match_end + 12` второе ложно, поэтому обе формы дают `false` |
 | `decoding/lz4/mod.rs` | `decompress_block_inner` `:312:22` | `+` -> `*` в `match_end + MATCH_SAFEGUARD_DISTANCE > oend` | при `match_end >= MINMATCH = 4` выполняется `12 * match_end > match_end + 5`; если второе условие `&&` истинно, то `oend < match_end + 5 < 12 * match_end`, а если ложно, весь конъюнкт ложен в обеих формах |
 
-## `decoding/frame_decoder.rs` (`cargo-mutants`, снимок `84695de`)
+## `decoding/frame_decoder.rs` (`cargo-mutants`, снимок `edcc11a`)
 
-После unit-тестов из `ruzstd/src/tests/frame_decoder_edges.rs` остаются 5 `MISS`, которые не
-различают входы. Строки — из снимка `84695de`.
+В q6 на снимке `edcc11a` (230 сайтов, 210 caught / 6 missed / 9 timeout / 5 unviable)
+оставшиеся 6 `MISS` распались на две части. Два мутанта `decode_all` `:1180:86`
+(`1024 * 1024` -> `1024 + 1024` и `-> 1024 / 1024`) оказались различимы на ошибочном кадре:
+при порогах 2048 и 1 `decode_blocks` останавливается между блоками, и `decode_all` успевает
+сдренировать часть вывода в буфер вызывающего до ошибки на следующем блоке; они убиты тестом
+`decode_all_errors_before_draining_a_partial_block_to_output` (полный `--lib` под каждым:
+`FAILED`, `rc=101`). Прежние строки этой таблицы про `:1180:86` сняты. Остальные 4 `MISS`
+не различают входы; строки — из снимка `edcc11a`:
 
 | файл | место | мутация | почему эквивалентна |
 |---|---|---|---|
-| `decoding/frame_decoder.rs` | `decode_from_to` `:878:66` | `-` -> `+` в свежем legacy-init пути | на входе `self.state.is_none()`, а при отсутствии открытого legacy-кадра `bytes_read_from_source()` равен нулю, поэтому `len - 0 == len + 0`. Ненулевой старт здесь возможен только при уже открытом legacy-кадре, но тогда исходный `-` сам падает на underflow в debug; осмысленного пути, где `+` отличается, нет |
-| `decoding/frame_decoder.rs` | `decompress_chunk_inner` `:1040:64` | `&&` -> `||` в `(state.is_some() || legacy.is_some()) && can_collect() > 0` | при отсутствии и `state`, и `legacy` `can_collect()` возвращает 0, поэтому `false || (0 > 0)` ложно так же, как `false && ...`; при открытом кадре левая часть уже истинна |
-| `decoding/frame_decoder.rs` | `decompress_chunk_inner` `:1040:86` | `>` -> `>=` в `can_collect() > 0` | при `can_collect() == 0` лишний `read` возвращает 0 байт и не меняет ни `written`, ни состояние; дальнейшие ветки те же |
-| `decoding/frame_decoder.rs` | `decode_all` `:1180:86` | `*` -> `+` в `UptoBytes(1024 * 1024)` (порог 2048) | `decode_all` повторяет `decode_blocks` + `read` до `is_finished` или `TargetTooSmall`; меньший порог меняет только число итераций внутреннего цикла, а не итог и не порядок ошибок |
-| `decoding/frame_decoder.rs` | `decode_all` `:1180:86` | `*` -> `/` в `UptoBytes(1024 * 1024)` (порог 1) | то же: порог 1 байт меняет только дробление работы между итерациями; вывод, счётчики и `TargetTooSmall` те же |
+| `decoding/frame_decoder.rs` | `decode_from_to` `:878:66` | `-` -> `+` в свежем legacy-init пути | до этой строки доходим только при `self.state.is_none()`: если `self.legacy` уже `Some`, функция возвращается раньше (ветка `if let Some(legacy) = &mut self.legacy` до `init`). При `state.is_none()` и `legacy.is_none()` `bytes_read_from_source()` возвращает 0, поэтому старт всегда 0. После `init` открытый legacy-кадр даёт `bytes_read_from_source() == len`, и `len - 0 == len + 0` |
+| `decoding/frame_decoder.rs` | `decompress_chunk_inner` `:1040:64` | `&&` -> `||` в `(state.is_some() \|\| legacy.is_some()) && can_collect() > 0` | мутант раскрывается в `state.is_some() \|\| legacy.is_some() \|\| can_collect() > 0`. При отсутствии `state` и `legacy` `can_collect()` возвращает 0, и обе формы ложны. При открытом кадре и `can_collect() == 0` лишний `read` возвращает `Ok(0)` без побочных эффектов во всех трёх состояниях (`legacy` с `remaining() == 0` даёт `read_into` нуля байт, `state.frame_finished` вызывает `read_all` при пустом буфере, незаконченный кадр — `buffer.read` с `can_drain_to_window_size() == None/0`); `written` и состояние те же, поэтому ветка no-op |
+| `decoding/frame_decoder.rs` | `decompress_chunk_inner` `:1040:86` | `>` -> `>=` в `can_collect() > 0` | `can_collect() >= 0` всегда истинно, поэтому условие сводится к `state.is_some() \|\| legacy.is_some()`; при `can_collect() == 0` лишний `read` — тот же no-op, что и в строке `:1040:64`, а при `> 0` формы совпадают буквально |
+| `decoding/frame_decoder.rs` | `<impl Read for PrefixedRead<R>>::read` `:1245:44` | `-` -> `+` в `(prefix.len() - position).min(target.len())` | `PrefixedRead` создаётся только в `reset` для v1.x magic (4 байта) и передаётся в `read_frame_header_with_format`, который первым же `read_exact(&mut [u8; 4])` вызывает `read` при `position == 0` и `target.len() == 4`. Тогда `(4 - 0).min(4) == (4 + 0).min(4) == 4`; после вызова `position == 4`, ветка `position < prefix.len()` больше не входит, и все чтения делегируются `inner`. Другого места создания `PrefixedRead` нет |
+
+Все четыре мутанта применены поодиночке в контейнере `rust:1.99.1-bullseye` с монтированием
+эталона и прогнаны полным `--lib --features dict_builder,fuzz_exports,zlib,lz4,lzma`:
+**4/4 — `rc=0`, 805 passed, 0 failed** (база до мутаций зелёная), эквивалентность
+подтверждена прогоном.
 
 ## `decoding/inflate/mod.rs` (`cargo-mutants`, снимки `84695de` / `edcc11a`)
 

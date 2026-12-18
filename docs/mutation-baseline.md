@@ -5597,6 +5597,7 @@ byte-identical**.
 | `ruzstd/src/encoding/blocks/compressed.rs` | 642 | 597 | 31 | 0 | 14 | 0.951 | 596/32/0/14 = 0.949 |
 | `ruzstd/src/encoding/parameters.rs` | 355 | 300 | 41 | 0 | 14 | 0.880 | 300/41/0/14 = 0.880 |
 | `ruzstd/src/encoding/frame_compressor.rs` | 354 | 301 | 13 | 0 | 40 | 0.959 | 301/13/0/40 = 0.959 |
+| `ruzstd/src/encoding/ldm.rs` | 306 | 278 | 18 | 0 | 10 | 0.939 | 278/18/0/10 = 0.939 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5614,3 +5615,13 @@ byte-identical**.
 `2.2.49` (301/13/0/40 = 0.959): все 20 бывших timeout-петель стали caught через
 `with_deadline` 30 с, 13 остатка — эквивалентные (`FormattedDictionary::parse` 4, фантомы
 `instrumentation` 2, `cfg(not(std))` 1 и др.).
+
+`ldm.rs` (306 сайтов): **278/18/0/10 = 0.939** — все 12 бывших timeout-петель (`GearHash::feed`
+×5, `skip_sequences`, `fill_hash_table`, `generate_job` ×2, `generate_chunk`,
+`common_length`, `backwards_length`) перешли в caught через `with_deadline` 30 с (в q7 было
+266 caught / 18 missed / 12 timeout / 10 unviable = 0.899). Все 18 missed разобраны ранее
+(`2.2.50`): 4 эквивалентных (`LdmParams::adjust :338:36`, `skip_sequences :514:24`,
+`generate_chunk :698:50` и `:810:53`) + 14 фантомов `print_block_sequences` под
+`#[cfg(feature = "instrumentation")]` (строки 863–887). Прогноз `2.2.50` «266/4/0/10 = 0.985»
+был сформулирован неверно (считал фантомы вне знаменателя и 4 missed вместо 18); фактический
+floor файла — **0.939**.

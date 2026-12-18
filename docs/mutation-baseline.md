@@ -5602,6 +5602,7 @@ byte-identical**.
 | `ruzstd/src/decoding/lz4/mod.rs` | 264 | 259 | 4 | 0 | 1 | 0.985 | 259/4/0/1 = 0.985 |
 | `ruzstd/src/decoding/frame_decoder.rs` | 230 | 221 | 4 | 0 | 5 | 0.982 | 221/4/0/5 = 0.982 |
 | `ruzstd/src/decoding/inflate/mod.rs` | 208 | 199 | 6 | 0 | 3 | 0.971 | 199/6/0/3 = 0.971 |
+| `ruzstd/src/decoding/sequence_section_decoder.rs` | 181 | 169 | 9 | 0 | 3 | 0.949 | 169/9/0/3 = 0.949 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5653,3 +5654,8 @@ caught, 4 missed — эквивалентные (`:287:19`, `:299:23`, `:312:49`
 :519:9`) стали caught через `with_deadline` 30 с, 6 missed — эквивалентные
 (`dynamic_tables :329:31`, `inflate_codes :398:18` и `:408:18`, `Bits::stream_pos :519:18`
 и `:519:32`).
+
+`decoding/sequence_section_decoder.rs` (181 сайт): **169/9/0/3 = 0.949** — точно совпало с
+прогнозом `2.2.54` (`1ff0c77`): бывший timeout `decode_sequences :32:22` и 2 missed
+`without_rle` `:193:73 > -> ==`/`>=` стали caught, 9 missed — эквивалентные
+(`:185:39`, `:185:44`, `:187:75` ×2, `:192:30` ×2, `:193:23` ×2, `:193:47`).

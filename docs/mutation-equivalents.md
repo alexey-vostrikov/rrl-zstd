@@ -470,10 +470,15 @@ dict_builder,fuzz_exports,zlib,lz4,lzma`, откат файла после ка�
 |---|---|---|---|
 | `decoding/dictionary.rs` | `Dictionary::decode_dict` `:118:29` | `<` -> `<=`, `==` в `if raw_tables.len() < ll_size` | `FSETable::build_decoder` возвращает `ceil(bits_read / 8)`, а `BitReader` не читает дальше длины среза, поэтому `ll_size <= raw_tables.len()` всегда: `<` и `<=`/`==` различаются только при равенстве. При равенстве исходный код срезает остаток в пустой срез и на следующей проверке `raw_tables.len() < 12` возвращает `DictionaryDecodeError::NotEnoughBytes`; мутант возвращает ровно тот же `NotEnoughBytes` строкой раньше. Для `len > ll_size` оба условия ложны, для `len < ll_size` входов нет. Golden-тест `dictionary_table_boundaries_are_golden` фиксирует `NotEnoughBytes` на срезе 130 (ровно конец всех четырёх таблиц) |
 
-## `encoding/opt.rs` (`cargo-mutants`, снимок `84695de`)
+## `encoding/opt.rs` (`cargo-mutants`, снимок `84695de`; q6 — `edcc11a`)
 
 После golden- и boundary-тестов в `ruzstd/src/encoding/opt.rs` остаются три `MISS`, которые не
-различают входы. Строки — из снимка `84695de`.
+различают входы. Строки — из снимка `84695de` и совпадают с `edcc11a` (q6: 146 сайтов,
+114 caught / 3 missed / 0 timeout / 29 unviable, score 0.974). В заходе 10 все три применены
+поодиночке с откатом файла в контейнере `rust:1.99.1-bullseye` (`--lib --features
+dict_builder,fuzz_exports,zlib,lz4,lzma`, `RUST_TEST_THREADS=2`): база — **806 passed,
+0 failed**; **3/3 — `rc=0`, 806 passed, 0 failed** (`:77:14` `>`→`>=`, `:208:33` `<`→`<=`,
+`:423:26` `>`→`>=`). Аргументы перепроверены по свежему коду.
 
 | файл | место | мутация | почему эквивалентна |
 |---|---|---|---|
@@ -481,11 +486,25 @@ dict_builder,fuzz_exports,zlib,lz4,lzma`, откат файла после ка�
 | `encoding/opt.rs` | `freq_from_bit_cost` `:208:33` | `bit_cost < scale_log` -> `<=` | при `bit_cost == scale_log` исходное условие ложно и возвращает `1`; мутант входит в ветку и вычисляет `1u32 << (scale_log - scale_log) = 1u32 << 0 = 1`. При `bit_cost == 0` и `bit_cost > scale_log` ветку по-прежнему отсекает первый конъюнкт `bit_cost > 0` или ложность второго; на остальных значениях сравнение не меняется |
 | `encoding/opt.rs` | `raw_literals_cost` `:423:26` | `lit_price > lit_price_max` -> `>=` | при `lit_price == lit_price_max` исходный код пропускает присваивание, мутант присваивает `lit_price = lit_price_max`, то есть то же самое значение; ветка `lit_price > lit_price_max` остаётся одинаковой. На любом входе итоговая цена литерала совпадает |
 
-## `encoding/presplit.rs` (`cargo-mutants`, снимок `84695de`)
+## `encoding/presplit.rs` (`cargo-mutants`, снимок `84695de`; q6 — `edcc11a`)
 
 После golden- и boundary-тестов остаются два `MISS` в `split_from_borders`, которые не
-различают ни один вход. Строки — из снимка `84695de`; разбор — `docs/mutation-baseline.md`,
-раздел «Замер: `encoding/presplit.rs` 0.819».
+различают ни один вход. Строки — из снимка `84695de` и совпадают с `edcc11a` (q6: 107 сайтов,
+101 caught / 2 missed / 1 timeout / 3 unviable, score 0.971); разбор —
+`docs/mutation-baseline.md`, раздел «Замер: `encoding/presplit.rs` 0.819» и «Заход 10».
+Таймаут `add_events` `:85:11` (`n += rate` → `n *= rate`) в заходе 10 снят
+`with_watchdog`: шесть тестов, исполняющих `add_events` через `split_block`/`by_chunks`
+(`a_uniform_block_is_not_split`, `a_content_change_splits_in_the_middle_at_every_level`,
+`a_split_lands_on_a_chunk_boundary_inside_the_block`,
+`the_chunk_walk_decrements_the_penalty_and_stops_it_at_zero`,
+`the_chunk_walk_cuts_around_chunk_boundaries_like_the_reference`,
+`the_chunk_walk_handles_chunk_size_boundaries_and_odd_lengths`), обёрнуты в
+`crate::tests::with_watchdog` (30 с, таймаут — `eprintln!` и `exit(101)`, паника через
+`resume_unwind`); одиночный прогон мутанта: **`rc=101` за 34 с** (процесс завершён
+дедлайном, без внешнего 300-секундного таймаута), то есть мутант теперь ловится. Оба `MISS`
+применены поодиночке с откатом файла в контейнере `rust:1.99.1-bullseye` (`--lib --features
+dict_builder,fuzz_exports,zlib,lz4,lzma`): база — **806 passed, 0 failed**; **2/2 — `rc=0`,
+806 passed, 0 failed** (`:258:52` `<`→`<=`, `:261:28` `>`→`>=`).
 
 | файл | место | мутация | почему эквивалентна |
 |---|---|---|---|
@@ -670,17 +689,35 @@ q7.
 | `decoding/decode_buffer.rs` | `DecodeBuffer::repeat` `:93:24` | `>` → `>=` в `if end_idx > buf_len` | равенство `end_idx == buf_len` означает `start_idx + match_length == buf_len`, а `start_idx = buf_len - offset`, значит `match_length == offset`. Альтернативная ветка `repeat_in_chunks` делает ровно одну итерацию с `chunksize = min(offset, match_length) = match_length` и вызывает `extend_from_within_unchecked(start_idx, match_length)` с теми же аргументами, что и прямая ветка; счётчик кадра и содержимое буфера совпадают. При `match_length == offset == 0` обе ветки — no-op |
 | `decoding/decode_buffer.rs` | `DecodeBuffer::repeat_from_dict` `:165:32` | `<` → `<=` в `if bytes_from_dict < match_length` | в `repeat_from_dict` всегда `offset > buffer.len()`, поэтому `bytes_from_dict = offset - buffer.len() >= 1`. При равенстве `bytes_from_dict == match_length` обе ветки расширяют буфер последними `bytes_from_dict` байтами словаря (`low..high` совпадает с `len - bytes_from_dict..`) и прибавляют к `total_output_counter` одно и то же число. Мутант дополнительно вызывает `repeat(buffer.len(), 0)`: это копирование нулевой длины в непустой уже выделенный буфер, которое не меняет ни длину, ни содержимое, ни счётчик (увеличение на 0) |
 
-## `tests/mod.rs` и `tests/dict_test.rs` (`cargo-mutants`, снимок `84695de`)
+## `tests/mod.rs` и `tests/dict_test.rs` (`cargo-mutants`, снимки `84695de`, `edcc11a`, `693bddf`)
 
-После golden-теста генератора и runtime-проверки `assure_*` в `dict_test.rs` и `mod.rs` не
-осталось эквивалентных мутантов: 10 бывших `MISSED` в `raw_dict_source_5000` (`:460`–`:463`) и
-2 замены тел `assure_error_impl`/`assure_decoder_send_sync` (`:99`, `:108`) убиты локальными
-прогонами (таблица — в `docs/mutation-baseline.md`). Остаются только два фантомных сайта вне
-измеряемой поверхности:
+После golden-теста генератора в `dict_test.rs` не осталось эквивалентных мутантов: 10 бывших
+`MISSED` в `raw_dict_source_5000` (`:460`–`:463`) убиты локальным прогоном (таблица — в
+`docs/mutation-baseline.md`).
 
-| файл | место | мутация | почему вне поверхности |
+В `tests/mod.rs` на q6 (`edcc11a`) было 4 `MISSED`: два сайта `impl io_nostd::Read for
+std::fs::File` (`:81:9` в снимке, `:84:9` в текущем коде) и замены тел
+`assure_error_impl`/`assure_decoder_send_sync` на `()` (`:99:5`, `:108:5` в снимке;
+`:102:5`, `:115:5` в текущем коде). В заходе 10 проверено поодиночке в контейнере
+`rust:1.99.1-bullseye` (`--lib --features dict_builder,fuzz_exports,zlib,lz4,lzma`):
+- обе замены тел `assure_*` на `()` уже убиты существующим тестом
+  `compile_time_assurances_are_observed_at_runtime` (добавлен в `5fe3eaf`): каждая даёт
+  **805 passed, 1 failed, `rc=101`** — это не `MISSED`, а `CAUGHT`;
+- два сайта `impl crate::io_nostd::Read for std::fs::File` (`read -> Ok(0)` и `Ok(1)`)
+  по-прежнему дают **806 passed, 0 failed, `rc=0`** — фантомные `MISSED` вне измеряемой
+  поверхности, потому что impl под `#[cfg(all(test, not(feature = "std")))]`.
+
+На q7 (`693bddf`, текущий код) у файла 6 сайтов, 3 caught / 3 missed (score 0.500): два
+фантомных `read` и `replace && with || in assure_error_impl` `:106:44` (одиночный прогон
+— `rc=0`, 806 passed, 0 failed). Последний эквивалентен на этом коде: `assure_error_impl`
+вызывается только с `FrameDecoderError::NotYetInitialized`, у которого `source()` — `None`
+(истина), а `Display` непуст (истина), поэтому `true && true` и `true || true` дают одно и
+то же `true`; `delete !` в той же строке (`:106:47`) этим тестом убит (caught в q7).
+
+| файл | место | мутация | почему эквивалентна / вне поверхности |
 |---|---|---|---|
-| `tests/mod.rs` | `impl crate::io_nostd::Read for std::fs::File` `:81:9` | `read -> Ok(0)`, `read -> Ok(1)` (2 сайта) | impl под `#[cfg(all(test, not(feature = "std")))]`. Измеряемая std-поверхность (`.cargo/mutants.toml`: `dict_builder`, `fuzz_exports`, `zlib`, `lz4`, `lzma`, default `std`) его не компилирует, поэтому мутация не меняет ни одного исполняемого теста — это фантомный `MISSED`, а не слабость тестов. Отдельная поверхность `.cargo/mutants-nostd.toml` исполняет `--test=checksum_integrity` (2 теста, без `--lib`), а `--lib --no-default-features` не собирается (67 ошибок: тестовые модули используют `std`); честно покрыть эти два сайта на существующей no_std-поверхности нельзя |
+| `tests/mod.rs` | `impl crate::io_nostd::Read for std::fs::File` `:81:9` (q6; сейчас `:84:9`) | `read -> Ok(0)`, `read -> Ok(1)` (2 сайта) | impl под `#[cfg(all(test, not(feature = "std")))]`. Измеряемая std-поверхность (`.cargo/mutants.toml`: `dict_builder`, `fuzz_exports`, `zlib`, `lz4`, `lzma`, default `std`) его не компилирует, поэтому мутация не меняет ни одного исполняемого теста — это фантомный `MISSED`, а не слабость тестов. Отдельная поверхность `.cargo/mutants-nostd.toml` исполняет `--test=checksum_integrity` (2 теста, без `--lib`), а `--lib --no-default-features` не собирается (67 ошибок: тестовые модули используют `std`); честно покрыть эти два сайта на существующей no_std-поверхности нельзя |
+| `tests/mod.rs` | `assure_error_impl` `:106:44` (q7 `693bddf`) | `&&` -> `||` | вызывается только с `FrameDecoderError::NotYetInitialized`: `source().is_none()` истинно и `!to_string().is_empty()` истинно, поэтому обе формы возвращают `true`; другого входа у хелпера нет |
 
 ## `io_nostd.rs` (`cargo-mutants`, снимок `84695de`)
 

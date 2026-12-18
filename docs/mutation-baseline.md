@@ -5440,3 +5440,74 @@ block_decoder добавлены впервые; остальные записи
 Гейты: `cargo fmt --all -- --check` — чисто; `bash scripts/tests.sh` — **1261 passed, 0 failed**
 (16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено; corpus 90/90
 (`corpus-parity: 90 of 90 byte-identical`).
+
+## Заход 10 — `encoding/opt.rs`, `encoding/presplit.rs`, `tests/mod.rs` (снимки `edcc11a` / `693bddf`): 1 timeout закрыт, 5 missed эквивалентны или фантомные
+
+Пачка из трёх файлов, поверхность `.cargo/mutants.toml` (`--lib`, features
+`dict_builder,fuzz_exports,zlib,lz4,lzma`). Продуктовый код не менялся; изменены только тесты
+в `ruzstd/src/encoding/presplit.rs` (обёртки `with_watchdog`, новых тестов нет) и
+документация. Исходные замеры — q6 на `edcc11a` (логи `~/.cache/rrl/mut-state-q6`) и q7 на
+`693bddf` для `tests/mod.rs` (логи `~/.cache/rrl/mut-state-q7`).
+
+| файл | снимок | сайтов | caught / missed / timeout / unviable | score | закрыто в заходе 10 | осталось | floor / ожидание после перезамера |
+|---|---|---:|---|---:|---|---|---|
+| `encoding/opt.rs` | `edcc11a` (q6) | 146 | 114 / 3 / 0 / 29 | 0.974 | 0 (3 missed перепроверены и подтверждены эквивалентными) | 3 missed — `:77:14`, `:208:33`, `:423:26`, все экв. | 114 / 3 / 0 / 29, **0.974** |
+| `encoding/presplit.rs` | `edcc11a` (q6) | 107 | 101 / 2 / 1 / 3 | 0.971 | 1 timeout — `add_events` `:85:11` `+=`→`*=` снят watchdog-обёртками | 2 missed — `:258:52`, `:261:28`, оба экв. | 102 / 2 / 0 / 3, **0.981** |
+| `tests/mod.rs` | `edcc11a` (q6) → `693bddf` (q7, текущий код) | 4 → 6 | 0 / 4 / 0 / 0 → 3 / 3 / 0 / 0 | 0.000 → 0.500 | 2 missed q6 (`assure_error_impl`, `assure_decoder_send_sync` -> `()`) уже убиты тестом `compile_time_assurances_are_observed_at_runtime` (добавлен в `5fe3eaf`) | 2 фантомных `io_nostd::Read for File` вне std-поверхности + 1 экв. `&&`→`||` (`:106:44`) в q7 | 3 / 3 / 0 / 0, **0.500** (2 фантомных вне поверхности + 1 экв.) |
+
+Пояснения по файлам:
+
+- `encoding/opt.rs`: в q6 остались те же три эквивалентных места, что и на `84695de`
+  (`docs/mutation-equivalents.md`, раздел `encoding/opt.rs`); золотые и boundary-тесты из
+  прошлых заходов уже дали 114 caught (было 100 на `84695de`). Новых тестов нет: все три
+  мутанта применены поодиночке с откатом файла в контейнере `rust:1.99.1-bullseye` с
+  монтированием эталона (`--lib --features dict_builder,fuzz_exports,zlib,lz4,lzma`):
+  база — **806 passed, 0 failed**; **3/3 — `rc=0`, 806 passed, 0 failed**. Floor файла —
+  114/117 = 0.974.
+- `encoding/presplit.rs`: в q6 единственный `TIMEOUT` — `add_events` `:85:11`
+  `n += rate` → `n *= rate` (на `n == 0` произведение остаётся нулём и цикл не
+  продвигается). Функция вызывается из `record`/`by_chunks`; прямой тест
+  `add_events_counts_exact_positions_and_nb_events` уже был обёрнут в
+  `crate::tests::with_watchdog`, но шесть тестов, исполняющих `add_events` через
+  `split_block` уровней 1..4, — нет. В заходе 10 обёрнуты в `with_watchdog` (30 с,
+  `std::thread::spawn` + `catch_unwind`, паника через `resume_unwind`, по таймауту
+  `eprintln!` и `exit(101)`) все шесть: `a_uniform_block_is_not_split`,
+  `a_content_change_splits_in_the_middle_at_every_level`,
+  `a_split_lands_on_a_chunk_boundary_inside_the_block`,
+  `the_chunk_walk_decrements_the_penalty_and_stops_it_at_zero`,
+  `the_chunk_walk_cuts_around_chunk_boundaries_like_the_reference`,
+  `the_chunk_walk_handles_chunk_size_boundaries_and_odd_lengths`. Новых тестов нет.
+  Одиночный прогон мутанта `:85:11` после правки: **`rc=101` за 34 с**, процесс завершён
+  дедлайном, а не внешним 300-секундным таймаутом — `TIMEOUT` стал `CAUGHT`. Два `MISSED`
+  (`:258:52` `<`→`<=`, `:261:28` `>`→`>=`) применены поодиночке: база — **806 passed,
+  0 failed**; **2/2 — `rc=0`, 806 passed, 0 failed**; оба эквивалентны
+  (`docs/mutation-equivalents.md`). Ожидание после перезамера — **102 caught / 2 missed /
+  0 timeout / 3 unviable, score 0.981** (102/104), floor файла 0.981.
+- `tests/mod.rs`: на q6 (`edcc11a`) было 4 `MISSED` — два `impl io_nostd::Read for
+  std::fs::File` (`read -> Ok(0)`/`Ok(1)`) и замены тел `assure_error_impl`/
+  `assure_decoder_send_sync` на `()`. На текущем коде (`693bddf`, q7) последние два уже
+  убиты тестом `compile_time_assurances_are_observed_at_runtime` (введён в `5fe3eaf`):
+  одиночные прогоны на текущем коде дают **805 passed, 1 failed, `rc=101`** каждый — это
+  `CAUGHT`, а не `MISSED`. Два сайта `Read for File` остаются фантомными `MISSED`: impl
+  под `#[cfg(all(test, not(feature = "std")))]`, на std-поверхности не компилируется;
+  одиночные прогоны на текущем коде — **806 passed, 0 failed, `rc=0`** каждый. Шесть
+  q7-сайтов дают 3 caught / 3 missed (score 0.500): два фантомных `read` и `&&`→`||`
+  `:106:44` в `assure_error_impl`; последний эквивалентен (хелпер вызывается только с
+  `FrameDecoderError::NotYetInitialized`, где обе стороны `&&` истинны, поэтому `&&` и
+  `||` дают `true`), одиночный прогон — `rc=0`, 806 passed, 0 failed. Ожидание — **3 caught /
+  3 missed / 0 timeout / 0 unviable, score 0.500** (2 фантомных вне поверхности + 1 экв.).
+  Полный перезамер не запускался (очередей нет), не измерено.
+
+Локальная проверка (контейнер `rust:1.99.1-bullseye`, обязательные монтирования эталона,
+`--lib --features dict_builder,fuzz_exports,zlib,lz4,lzma`, `RUST_TEST_THREADS=2`, откат
+файла из `/tmp` после каждого опыта): база — **806 passed, 0 failed**. Все одиннадцать
+применённых поодиночке мутантов (3 `opt.rs`, 3 `presplit.rs`, 4 `tests/mod.rs` из q6 и
+1 q7 `&&`→`||`) дали ожидаемый вердикт: 8 зелёных `rc=0` (806 passed, 0 failed), 2
+`rc=101` (`assure_*` -> `()`: 805 passed, 1 failed), 1 `rc=101` за 34 с (watchdog,
+`add_events += -> *=`). После каждого прогона файл возвращался побайтно из резервной
+копии, мутантов в дереве не осталось.
+
+Гейты: `cargo fmt --all -- --check` — чисто; `bash scripts/tests.sh` — **1261 passed,
+0 failed** (16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено;
+`OUR=$HOME/.cache/rrl/target-cli/release/zstd sh scripts/corpus-parity.sh` — **90 of 90
+byte-identical**.

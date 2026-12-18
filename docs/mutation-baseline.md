@@ -4947,3 +4947,46 @@ dict_builder,fuzz_exports,zlib,lz4,lzma`, откат файла после ка�
 
 Гейты: `cargo fmt --all -- --check` — чисто; `bash scripts/tests.sh` — **1255 passed, 0 failed**
 (16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено.
+
+## `decoding/sequence_section_decoder.rs` — q7 (снимок `693bddf`): timeout и 2 missed закрыты, floor 0.949
+
+Перезамер q7 на `693bddf`: **181 сайт, 166 caught / 11 missed / 1 timeout / 3 unviable,
+score 0.933** (q5 на `84695de`: 147 caught / 29 missed / 2 timeout / 3 unviable, score 0.826).
+Продуктовый код файла с `84695de` не менялся — только тесты `mutation_debt`.
+
+Два из 11 `missed` — `:193:73 > -> ==` и `> -> >=` — не эквивалентны. Старые строки
+`docs/mutation-equivalents.md` про «не более 21 байта на пакет» опирались на
+`max_bits_read_per_loop`, где `UNROLL` умножает только `max_bits_read_per_update`
+(`63 + 26 * 4 = 167`), но не четыре triple дополнительных битов (`4 * 57 = 228`): пакет
+читает до 332 бит = 41.5 байта. Новый тест
+`without_rle_truncated_stream_at_the_32_byte_guard_returns_error` подаёт 40-байтный срез
+потока (после первого refill `byte_idx() == 32`) с таблицами 9/9/8 и кодами 35/25/52 на 5
+последовательностей: исходный `> 32` остаётся в хвостовом цикле и возвращает
+`NotEnoughBytesForNumSequences` после 4 последовательностей, а мутанты `>= 32` и `== 32`
+входят в быстрый цикл и падают в `refill_unchecked` (`attempt to subtract with overflow`).
+Оба мутанта локально убиты (`FAILED`) целенаправленным прогоном в контейнере; строка
+`:193:73` удалена из `docs/mutation-equivalents.md`.
+
+Оставшиеся 9 `missed` — те же эквивалентные места (`:185:39`, `:185:44`, `:187:75` ×2,
+`:192:30` ×2, `:193:23` ×2, `:193:47`): путь `debug_assert`-бюджета и выбор fast/tail-цикла,
+который на всех непаникующих входах декодирует те же последовательности в том же порядке.
+Каждый прогнан по одному в контейнере `rust:1.99.1-bullseye` (эталон смонтирован, `--lib
+--features dict_builder,fuzz_exports,zlib,lz4,lzma`): **9/9 — `804 passed; 0 failed`**
+(базовая линия — 804).
+
+Единственный `timeout` — `decode_sequences :32:22 skipped_bits += 1 -> *= 1`: петля пропуска
+padding не выходит на потоке без маркера. В `sequence_section_decoder.rs` добавлен helper
+`with_deadline` (30 с, `std::thread` + `recv_timeout`, `exit(101)`, как в
+`frame_compressor.rs`/`ldm.rs`), им обёрнут `rle_sequence_tables_decode_without_state_updates`;
+`sequence_tables_cover_every_compression_mode` в `tests/mod.rs` обёрнут существующим
+`with_watchdog` с той же семантикой. Добавлен тест
+`extra_padding_past_seven_zero_bits_reports_the_count`: 8 нулевых padding-бит и маркер дают
+`ExtraPadding { skipped_bits: 9 }` в оригинале, а на мутанте `skipped_bits *= 1` цикл выходит
+по маркеру с `skipped_bits == 0` и тест падает по `ExtraBits { bits_remaining: 7 }`. Полный
+`--lib` под этим мутантом: `FAILED`, `RC=101` (без 300-секундного внешнего таймаута).
+
+Ожидаемый итог после закрытия: **169 caught / 9 missed / 0 timeout / 3 unviable,
+score 0.949** (169/178). Полный перезамер не запускался (очередей нет).
+
+Гейты: `cargo fmt --all -- --check` — чисто; `bash scripts/tests.sh` — **1257 passed, 0 failed**
+(16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено.

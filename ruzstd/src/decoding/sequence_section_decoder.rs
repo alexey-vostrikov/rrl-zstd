@@ -541,6 +541,36 @@ fn test_ll_default() {
     assert!(table.decode[59].base_line == 32);
 }
 
+/// Run a test body in a worker thread and fail if it does not finish within thirty seconds.
+///
+/// The padding-skip loop in `decode_sequences` becomes a spin under a mutation of
+/// `skipped_bits += 1`: a stream with no marker then never reaches the `> 8` exit. Without a
+/// deadline the test binary hangs until cargo-mutants' timeout and the verdict is TIMEOUT instead
+/// of CAUGHT. A panic in the worker is re-raised unchanged in the test thread.
+#[cfg(test)]
+fn with_deadline<T, F>(what: &'static str, seconds: u64, f: F) -> T
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        let _ = sender.send(result);
+    });
+    match receiver.recv_timeout(std::time::Duration::from_secs(seconds)) {
+        Ok(Ok(value)) => value,
+        Ok(Err(payload)) => std::panic::resume_unwind(payload),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            std::eprintln!("{what}: не завершилось за {seconds} с (deadline)");
+            std::process::exit(101);
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("{}: рабочий поток не отправил результат", what)
+        }
+    }
+}
+
 /// The RLE mode of the sequence tables, which our own encoder never emits.
 ///
 /// When a table holds a single symbol the format lets the block say so in one byte instead of
@@ -564,116 +594,122 @@ fn test_ll_default() {
 /// | 16 \| 3 \| 0 \| `0x12` | `(16, 3, 9)` - the extra offset bit adds one to `1 << 3` |
 #[test]
 fn rle_sequence_tables_decode_without_state_updates() {
-    use crate::blocks::sequence_section::SequencesHeader;
-    use crate::decoding::scratch::FSEScratch;
+    with_deadline(
+        "rle_sequence_tables_decode_without_state_updates",
+        30,
+        || {
+            use crate::blocks::sequence_section::SequencesHeader;
+            use crate::decoding::scratch::FSEScratch;
 
-    // Both low bits of the modes byte are reserved, then ml, of and ll take two bits each:
-    // `0b01_01_01_00` is RLE for all three tables.
-    const ALL_RLE: u8 = 0b01_01_01_00;
+            // Both low bits of the modes byte are reserved, then ml, of and ll take two bits each:
+            // `0b01_01_01_00` is RLE for all three tables.
+            const ALL_RLE: u8 = 0b01_01_01_00;
 
-    let decode = |num_sequences: u8, source: &[u8]| {
-        let mut header = SequencesHeader::new();
-        header
-            .parse_from_header(&[num_sequences, ALL_RLE])
-            .expect("заголовок последовательностей");
-        let mut scratch = FSEScratch::new();
-        let mut target = alloc::vec::Vec::new();
-        let result = decode_sequences(&header, source, &mut scratch, &mut target);
-        let sequences: alloc::vec::Vec<(u32, u32, u32)> =
-            target.iter().map(|s| (s.ll, s.ml, s.of)).collect();
-        (result, sequences)
-    };
+            let decode = |num_sequences: u8, source: &[u8]| {
+                let mut header = SequencesHeader::new();
+                header
+                    .parse_from_header(&[num_sequences, ALL_RLE])
+                    .expect("заголовок последовательностей");
+                let mut scratch = FSEScratch::new();
+                let mut target = alloc::vec::Vec::new();
+                let result = decode_sequences(&header, source, &mut scratch, &mut target);
+                let sequences: alloc::vec::Vec<(u32, u32, u32)> =
+                    target.iter().map(|s| (s.ll, s.ml, s.of)).collect();
+                (result, sequences)
+            };
 
-    // One sequence, all codes zero: the shortest possible stream.
-    let (result, sequences) = decode(1, &[0, 0, 0, 0x01]);
-    assert!(
-        result.is_ok(),
-        "минимальный RLE-поток обязан читаться: {:?}",
-        result
-    );
-    assert_eq!(
-        alloc::vec![(0, 3, 1)],
-        sequences,
-        "коды 0 дают длину 3 и смещение 1"
-    );
+            // One sequence, all codes zero: the shortest possible stream.
+            let (result, sequences) = decode(1, &[0, 0, 0, 0x01]);
+            assert!(
+                result.is_ok(),
+                "минимальный RLE-поток обязан читаться: {:?}",
+                result
+            );
+            assert_eq!(
+                alloc::vec![(0, 3, 1)],
+                sequences,
+                "коды 0 дают длину 3 и смещение 1"
+            );
 
-    // The same table bytes, one and two bits set: the additional bits are added, not
-    // subtracted, and the offset is `extra + (1 << code)`.
-    for (stream, expected) in [
-        (0x10u8, (16u32, 3u32, 8u32)),
-        (0x11, (17, 3, 8)),
-        (0x12, (16, 3, 9)),
-        (0x1C, (16, 3, 14)),
-    ] {
-        let (result, sequences) = decode(1, &[16, 3, 0, stream]);
-        assert!(
-            result.is_ok(),
-            "поток {:02x} обязан читаться: {:?}",
-            stream,
-            result
-        );
-        assert_eq!(alloc::vec![expected], sequences, "поток {:02x}", stream);
-    }
+            // The same table bytes, one and two bits set: the additional bits are added, not
+            // subtracted, and the offset is `extra + (1 << code)`.
+            for (stream, expected) in [
+                (0x10u8, (16u32, 3u32, 8u32)),
+                (0x11, (17, 3, 8)),
+                (0x12, (16, 3, 9)),
+                (0x1C, (16, 3, 14)),
+            ] {
+                let (result, sequences) = decode(1, &[16, 3, 0, stream]);
+                assert!(
+                    result.is_ok(),
+                    "поток {:02x} обязан читаться: {:?}",
+                    stream,
+                    result
+                );
+                assert_eq!(alloc::vec![expected], sequences, "поток {:02x}", stream);
+            }
 
-    // A match-length code with one extra bit, set: `ml_value + ml_add`, and this byte is one of
-    // the two streams that consume exactly one data bit (`0x02` is "one zero bit, then the
-    // marker"; `0x03` sets that bit).
-    for (stream, expected) in [(0x02u8, (0u32, 35u32, 1u32)), (0x03, (0, 36, 1))] {
-        let (result, sequences) = decode(1, &[0, 0, 32, stream]);
-        assert!(
-            result.is_ok(),
-            "поток {:02x} обязан читаться: {:?}",
-            stream,
-            result
-        );
-        assert_eq!(alloc::vec![expected], sequences, "поток {:02x}", stream);
-    }
+            // A match-length code with one extra bit, set: `ml_value + ml_add`, and this byte is one of
+            // the two streams that consume exactly one data bit (`0x02` is "one zero bit, then the
+            // marker"; `0x03` sets that bit).
+            for (stream, expected) in [(0x02u8, (0u32, 35u32, 1u32)), (0x03, (0, 36, 1))] {
+                let (result, sequences) = decode(1, &[0, 0, 32, stream]);
+                assert!(
+                    result.is_ok(),
+                    "поток {:02x} обязан читаться: {:?}",
+                    stream,
+                    result
+                );
+                assert_eq!(alloc::vec![expected], sequences, "поток {:02x}", stream);
+            }
 
-    // Two sequences: the loop runs twice and no state is carried between them, because every
-    // table is RLE. A loop bound that runs once, or one that runs three times, changes the
-    // count.
-    let (result, sequences) = decode(2, &[0, 0, 0, 0x01]);
-    assert!(
-        result.is_ok(),
-        "две последовательности обязаны читаться: {:?}",
-        result
-    );
-    assert_eq!(
-        alloc::vec![(0, 3, 1), (0, 3, 1)],
-        sequences,
-        "две последовательности из одной таблицы"
-    );
+            // Two sequences: the loop runs twice and no state is carried between them, because every
+            // table is RLE. A loop bound that runs once, or one that runs three times, changes the
+            // count.
+            let (result, sequences) = decode(2, &[0, 0, 0, 0x01]);
+            assert!(
+                result.is_ok(),
+                "две последовательности обязаны читаться: {:?}",
+                result
+            );
+            assert_eq!(
+                alloc::vec![(0, 3, 1), (0, 3, 1)],
+                sequences,
+                "две последовательности из одной таблицы"
+            );
 
-    // A code above the format's maximum is refused rather than used. The variant is
-    // `MissingByteForRleMlTable`, which says the wrong thing - the byte is present, its value
-    // is too large - and the same wrong variant is returned for an oversized literal-length
-    // code. Recorded here so a change to the variant shows up, and noted in
-    // `docs/mutation-baseline.md` as a defect rather than frozen as correct.
-    let (result, sequences) = decode(1, &[0, 32, 0, 0x01]);
-    assert!(
-        matches!(result, Err(DecodeSequenceError::MissingByteForRleMlTable)),
-        "слишком большой код смещения обязан отвергаться, получено: {:?}",
-        result
-    );
-    assert!(
-        sequences.is_empty(),
-        "отвергнутый блок не даёт последовательностей"
-    );
+            // A code above the format's maximum is refused rather than used. The variant is
+            // `MissingByteForRleMlTable`, which says the wrong thing - the byte is present, its value
+            // is too large - and the same wrong variant is returned for an oversized literal-length
+            // code. Recorded here so a change to the variant shows up, and noted in
+            // `docs/mutation-baseline.md` as a defect rather than frozen as correct.
+            let (result, sequences) = decode(1, &[0, 32, 0, 0x01]);
+            assert!(
+                matches!(result, Err(DecodeSequenceError::MissingByteForRleMlTable)),
+                "слишком большой код смещения обязан отвергаться, получено: {:?}",
+                result
+            );
+            assert!(
+                sequences.is_empty(),
+                "отвергнутый блок не даёт последовательностей"
+            );
 
-    // Missing the byte for a table is also refused, and that variant does name the table.
-    let (result, _) = decode(1, &[0, 0]);
-    assert!(
-        matches!(result, Err(DecodeSequenceError::MissingByteForRleMlTable)),
-        "без байта ml-таблицы обязан быть отказ, получено: {:?}",
-        result
-    );
+            // Missing the byte for a table is also refused, and that variant does name the table.
+            let (result, _) = decode(1, &[0, 0]);
+            assert!(
+                matches!(result, Err(DecodeSequenceError::MissingByteForRleMlTable)),
+                "без байта ml-таблицы обязан быть отказ, получено: {:?}",
+                result
+            );
 
-    // The padding guard: more than eight zero bits before the marker is not a valid end.
-    let (result, _) = decode(1, &[0, 0, 0, 0x00]);
-    assert!(
-        matches!(result, Err(DecodeSequenceError::ExtraPadding { .. })),
-        "поток без маркера обязан отвергаться, получено: {:?}",
-        result
+            // The padding guard: more than eight zero bits before the marker is not a valid end.
+            let (result, _) = decode(1, &[0, 0, 0, 0x00]);
+            assert!(
+                matches!(result, Err(DecodeSequenceError::ExtraPadding { .. })),
+                "поток без маркера обязан отвергаться, получено: {:?}",
+                result
+            );
+        },
     );
 }
 
@@ -1559,6 +1595,62 @@ mod mutation_debt {
     }
 
     #[test]
+    fn without_rle_truncated_stream_at_the_32_byte_guard_returns_error() {
+        // A 40-byte stream puts `byte_idx()` exactly at the fast-loop guard boundary: after the
+        // first refill during table-state initialization the reader window starts at 40 - 8 = 32.
+        // These tables make every decoded sequence read 16 + 25 + 16 extra bits and every state
+        // update 9 + 9 + 8 bits, so the four-sequence batch would need 332 bits while only 320
+        // exist. The original `> 32` keeps the batch in the checked tail loop, which pads the
+        // missing bits and reports NotEnoughBytesForNumSequences after four sequences; a `>= 32`
+        // or `== 32` guard enters the unchecked loop and underflows in `refill_unchecked`.
+        let (ll_table, ll_init, ll_add) = rare_symbol_table(35, 9);
+        let (of_table, of_init, of_add) = rare_symbol_table(25, 8);
+        let (ml_table, ml_init, ml_add) = rare_symbol_table(52, 9);
+        let sources = [
+            Source::Fse {
+                table: &ll_table,
+                init_state: ll_init,
+                update_add: ll_add,
+            },
+            Source::Fse {
+                table: &of_table,
+                init_state: of_init,
+                update_add: of_add,
+            },
+            Source::Fse {
+                table: &ml_table,
+                init_state: ml_init,
+                update_add: ml_add,
+            },
+        ];
+        let mut extras = Vec::new();
+        for idx in 0..5u64 {
+            extras.push((idx + 1, idx + 3, idx + 5));
+        }
+        let (stream, _) = plan_sequences(sources, 5, &extras);
+        assert!(stream.len() > 40, "полный поток обязан быть длиннее среза");
+        let truncated = stream[stream.len() - 40..].to_vec();
+        let mut scratch = FSEScratch::new();
+        scratch.literal_lengths = ll_table;
+        scratch.offsets = of_table;
+        scratch.match_lengths = ml_table;
+        let (result, sequences) = decode(&header(5, mode(3, 3, 3)), &truncated, &mut scratch);
+        assert!(
+            matches!(
+                result,
+                Err(DecodeSequenceError::NotEnoughBytesForNumSequences)
+            ),
+            "усечённый поток на границе 32 байт обязан дать NotEnoughBytes, получено: {:?}",
+            result
+        );
+        assert_eq!(
+            4,
+            sequences.len(),
+            "до ошибки успевают декодироваться 4 последовательности"
+        );
+    }
+
+    #[test]
     fn without_rle_low_accuracy_logs_do_not_break_the_bit_budget() {
         // A literal-length table with a smaller accuracy log than the match-length table: the
         // three logs are added, and a subtraction here underflows.
@@ -1625,5 +1717,35 @@ mod mutation_debt {
             result
         );
         assert_eq!(expected, sequences);
+    }
+
+    #[test]
+    fn extra_padding_past_seven_zero_bits_reports_the_count() {
+        with_deadline(
+            "extra_padding_past_seven_zero_bits_reports_the_count",
+            30,
+            || {
+                // Eight zero padding bits followed by the marker: the loop counts nine before it
+                // sees the `1`, which is one past the format limit of seven zero bits.
+                let stream = pack_stream(&[], 8);
+                assert_eq!(vec![0x80, 0x00], stream, "восемь нулей и маркер");
+                let mut source = vec![0u8, 0, 0];
+                source.extend_from_slice(&stream);
+                let mut scratch = FSEScratch::new();
+                let (result, sequences) = decode(&header(1, mode(1, 1, 1)), &source, &mut scratch);
+                assert!(
+                    matches!(
+                        result,
+                        Err(DecodeSequenceError::ExtraPadding { skipped_bits: 9 })
+                    ),
+                    "девять нулей перед маркером обязаны дать ExtraPadding(9), получено: {:?}",
+                    result
+                );
+                assert!(
+                    sequences.is_empty(),
+                    "отвергнутый поток не даёт последовательностей"
+                );
+            },
+        );
     }
 }

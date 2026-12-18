@@ -4714,3 +4714,69 @@ score 0.887** (в q5 было 0.768: 209 caught / 61 missed / 2 timeout / 12 unv
 
 Ожидаемый итог после закрытия: **239 caught / 27 missed / 0 timeout / 12 unviable,
 score 0.899** (239/266). Полный перезамер не запускался (очередей нет).
+
+## `encoding/frame_compressor.rs` — q7 (снимок `edcc11a`): 9 missed и 20 timeout закрыты тестами
+
+Перезамер q7 на `edcc11a`: **354 сайта, 272 caught / 22 missed / 20 timeout / 40 unviable,
+score 0.866** (в q5 было 0.481: 151 caught / 135 missed / 28 timeout / 40 unviable). Из 22
+`missed` и 20 `timeout` q7:
+
+- **13 `missed`** — эквивалентные/недостижимые и фантомы из `docs/mutation-equivalents.md`:
+  `FormattedDictionary::parse` `:380:62` ×2 и `:380:68` ×2 (порог около 4 ГиБ),
+  `set_long_distance_matching` `:963:39`, `mt_plan` `:1392:21`, `begin_job` `:1836:79` и
+  `:1852:40`, `read_block_from` `:2073:38` и `:2090:48`, `encode_block` `:2266:36` ×2
+  (фантомы `instrumentation`), `FseTables::defaults` `:266:9` (версия
+  `cfg(not(feature = "std"))` не компилируется на поверхности замера);
+- **9 `missed`** — убиты 7 новыми тестами в `encoding::frame_compressor::tests`:
+  - `debt_set_prefix_replaces_the_dictionary_and_clears_its_identity` — `set_prefix`
+    `:1169:9` (замена тела на `()`), история-префикс и очистка id/табличных полей;
+  - `debt_set_window_log_sets_the_matcher_window_parameters_and_ldm` — `set_window_log`
+    `:1189:9` (тело на `()`) и `:1190:51` (`<<` -> `>>`), кламп, словарь и LDM-параметры;
+  - `debt_set_literal_compression_writes_the_state_flag` — `set_literal_compression`
+    `:1228:9` (тело на `()`);
+  - `debt_set_source_size_sets_and_clears_the_pledge` — `set_source_size` `:1249:9`
+    (тело на `()`);
+  - `debt_content_checksum_enabled_follows_the_flag` — `content_checksum_enabled`
+    `:1335:9` (тело на `true` и на `false`);
+  - `debt_pledged_source_shorter_than_pledge_after_a_block_is_refused` —
+    `try_compress_pledged` `:1704:31` (`||` -> `&&`): короткий источник после полного
+    блока обязан вернуть `SourceSize`, а не `Ok`;
+  - `debt_drain_mut_exposes_the_drain_for_writing` — `drain_mut` `:2308:9` (тело на
+    `None`).
+- **20 `timeout`** — мутанты-петли; убиты 7 deadline-тестами (watchdog выходит из
+  процесса через 5 с, так что вердикт `CAUGHT`, а не 300-секундный `TIMEOUT`) и
+  ограниченными счётчиками в существующих циклах:
+  - `debt_mt_job_plan_always_advances_under_deadline` — `mt_job_plan` `:1345:9` и
+    `mt_plan` `:1350:9` (тела на `(0, 0)`); плюс счётчик в цикле сборки джобов
+    `debt_mt_layout_frame_matches_the_reference_golden_and_assembles_from_jobs`;
+  - `debt_try_compress_mt_terminates_under_deadline` — `try_compress_mt` `:1426:35`
+    (`+` -> `*` в `last_job`);
+  - `debt_stream_end_loop_terminates_under_deadline` — `read_block_stream` `:2017:9`
+    (тело на `Ok(None)`), `read_block_from` `:2044:30`, `:2059:12`, `:2066:30`,
+    `:2066:33`, `:2086:30`, `:2086:46`, `stream_finished` `:2473:9` (тело на `false`),
+    `stream_output_pending` `:2483:9` (тело на `1`), `stream_drain_into` `:2501:9`
+    (тело на `0` и на `1`), `stream_drain_queued_into` `:2518:9` (тело на `0` и на `1`);
+  - `debt_stream_block_position_advances_under_deadline` — `read_block_from` `:2099:34`
+    (`+=` -> `*=`);
+  - `debt_non_stream_read_block_loop_terminates_under_deadline` — `read_block_from`
+    `:2117:31` (`==` -> `!=` в цикле чтения блока);
+  - `debt_non_stream_partial_final_read_terminates_under_deadline` — `read_block_from`
+    `:2121:30` (`==` -> `!=` на `new_bytes == 0`, пустой источник на EOF);
+  - `debt_pledge_last_block_terminates_under_deadline` — `read_block_from` `:2136:22`
+    (`==` -> `!=` в `*left == 0 && mark_last`).
+  Дополнительно ограничены счётчиками циклы в существующих тестах
+  `a_pre_split_remainder_is_its_own_block` (read_block), `tests::dict_test::
+  formatted_dictionary_loads_its_entropy_tables` (End-дренаж потока); deadline-помощник
+  `with_deadline` живёт в `mod tests` файла.
+
+Все 29 оставшихся сайтов проверены поодиночке в контейнере `rust:1.99.1-bullseye` с
+откатом файла: 9 `missed` — фильтром своего нового теста (**KILLED**), 20 `timeout` —
+полным `--lib` прогоном под внешним `timeout 45`/`70` (**CAUGHT**, каждый завершился
+кодом 101 за 7–10 с: сборка плюс 5-секундный deadline, без 300-секундного зависания).
+Остальные 13 `missed` остаются эквивалентными/недостижимыми.
+
+Ожидаемый итог после закрытия: **301 caught / 13 missed / 0 timeout / 40 unviable,
+score 0.959** (301/314). Полный перезамер не запускался (очередей нет).
+
+Гейты: `cargo fmt --all -- --check` чисто; `bash scripts/tests.sh` — 1254 passed,
+0 failed (16 в `mt_pool::tests`), 13 сравнений (10 single + 3 mt), 0 пропущено.

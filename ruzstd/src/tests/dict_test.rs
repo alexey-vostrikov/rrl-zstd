@@ -434,7 +434,10 @@ fn formatted_dictionary_loads_its_entropy_tables() {
             .expect("продолжение потока");
         frame.extend_from_slice(&out[..progress.written]);
     }
+    let mut end_calls = 0usize;
     loop {
+        end_calls += 1;
+        assert!(end_calls < 10_000, "End-дренаж потока обязан завершиться");
         let mut out = [0u8; 4096];
         let progress = stream
             .compress_chunk(&[], &mut out, EndDirective::End)

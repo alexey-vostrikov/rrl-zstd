@@ -204,12 +204,17 @@ score 0.887). После закрытия тестами q7 остаются 27 
 | `encoding/parameters.rs` | `for_named_level` `:1503:13` | delete match arm `(Best, _)` | `panic!` для `Best` в `min_match` выше срабатывает раньше; удалённый арм недостижим |
 | `encoding/parameters.rs` | `for_named_level` `:1519:27` | `>` -> `>=` в `needed > window_cap` | при равенстве `needed = window_cap` присваивает то же значение |
 
-## `encoding/frame_compressor.rs` (`cargo-mutants`, снимок `84695de`)
+## `encoding/frame_compressor.rs` (`cargo-mutants`, снимки `84695de` и `edcc11a`)
 
-Разбор замера — `docs/mutation-baseline.md`, раздел «Долг `encoding/frame_compressor.rs`:
-закрыто тестами». После новых тестов в прогретом `target` прогнано 218 токен-мутантов
-затронутых функций; ниже — оставшиеся выжившие, которые не различает ни один вход (кроме
-двух фантомов `instrumentation`, уже учтённых в таблице фантомов).
+Разбор замеров — `docs/mutation-baseline.md`, разделы «Долг `encoding/frame_compressor.rs`:
+закрыто тестами» и «`encoding/frame_compressor.rs` — q7 (снимок `edcc11a`): 9 missed и
+20 timeout закрыты тестами». После новых тестов в прогретом `target` прогнано 218
+токен-мутантов затронутых функций; ниже — оставшиеся выжившие, которые не различает ни
+один вход (кроме двух фантомов `instrumentation`, уже учтённых в таблице фантомов).
+Перезамер q7 на `edcc11a` оставил ровно 13 `missed` — это строки таблицы ниже
+(`FormattedDictionary::parse` ×4, `set_long_distance_matching`, `mt_plan`, `begin_job` ×2,
+`read_block_from` ×2, `encode_block` ×2, `FseTables::defaults`); 9 неэквивалентных
+`missed` и 20 `timeout` закрыты тестами в q7.
 
 | файл | место | мутация | почему эквивалентна / ненаблюдаема |
 |---|---|---|---|

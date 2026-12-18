@@ -4783,3 +4783,38 @@ score 0.959** (301/314). Полный перезамер не запускалс
 
 Гейты: `cargo fmt --all -- --check` чисто; `bash scripts/tests.sh` — 1254 passed,
 0 failed (16 в `mt_pool::tests`), 13 сравнений (10 single + 3 mt), 0 пропущено.
+
+## `encoding/ldm.rs` — q7 (снимок `edcc11a`): 12 timeout закрыты deadline-обёрткой
+
+Перезамер q7 на `edcc11a`: **306 сайтов, 266 caught / 18 missed / 12 timeout / 10 unviable,
+score 0.899** (в q5 было 0.537: 159 caught / 129 missed / 8 timeout / 10 unviable). Из 18
+`missed`:
+
+- **4** — эквивалентные/недостижимые из `docs/mutation-equivalents.md`:
+  `LdmParams::adjust` `:338:36`, `RawSeqStore::skip_sequences` `:514:24`,
+  `LdmState::generate_chunk` `:698:50` и `:810:53`;
+- **14** — фантомы `#[cfg(feature = "instrumentation")]` в `print_block_sequences`
+  (`:863` 1, `:871` 3, `:872` 2, `:873` 2, `:885` 4, `:887` 2 = 13 по-строчных + 1 замена тела
+  функции); в `.cargo/mutants.toml` фича не компилируется, см. таблицу фантомов.
+
+Все 12 `timeout` — мутанты-петли прогресса: `GearHash::feed` (замена тела на `(0, 0)` и
+`(0, 1)`, `while n < data.len()` -> `==`/`>`, `n += 1` -> `*= 1`), `RawSeqStore::skip_sequences`
+`:535` `self.pos += 1` -> `*= 1`, `LdmState::fill_hash_table` `:608` `<` -> `<=`,
+`LdmState::generate_job` `:662` `<<` -> `>>` и `:666` `<` -> `<=`,
+`LdmState::generate_chunk` `:708` `<` -> `<=`, `common_length` `:839` `len += 1` -> `*= 1`,
+`backwards_length` `:850` `len += 1` -> `*= 1`. Новые тесты не нужны: существующие 24 теста
+`encoding::ldm::tests` покрывают эти пути, но под мутацией зависали. В `mod tests` добавлен
+helper `with_deadline` (как в `encoding/frame_compressor.rs`, 30 с, `exit(101)`) и им обёрнуто
+тело каждого из 24 тестов; провал из потока-исполнителя пробрасывается как обычная паника.
+
+Spot-check в контейнере `rust:1.99.1-bullseye` (`cargo test --lib --features
+dict_builder,fuzz_exports,zlib,lz4,lzma --quiet -- encoding::ldm::tests`), по одному мутанту с
+откатом файла: **12/12 KILLED**, каждый завершился кодом 101 (у `feed`-мутантов часть тестов
+падает на ассертах, остальные ловит deadline; у остальных — deadline через 30 с, без
+300-секундного внешнего таймаута).
+
+Ожидаемый итог после закрытия: **278 caught / 18 missed / 0 timeout / 10 unviable,
+score 0.939** (278/296). Полный перезамер не запускался (очередей нет).
+
+Гейты: `cargo fmt --all -- --check` чисто; `bash scripts/tests.sh` — 1254 passed, 0 failed
+(16 в `mt_pool::tests`), 13 сравнений (10 single + 3 mt), 0 пропущено.

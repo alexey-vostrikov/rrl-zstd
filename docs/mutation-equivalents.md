@@ -228,11 +228,14 @@ score 0.887). После закрытия тестами q7 остаются 27 
 | `encoding/frame_compressor.rs` | `encode_block` `:2266:36` | `+=` -> `-=`, `*=` в `block_index` | внутри `#[cfg(feature = "instrumentation")]`, в `.cargo/mutants.toml` фича не компилируется — 2 фантома (см. таблицу фантомов) |
 | `encoding/frame_compressor.rs` | `FseTables::defaults` `:266:9` | замена тела `[Arc::new(Default::default()); 3]` | версия под `#[cfg(not(feature = "std"))]` не компилируется на поверхности замера (`std` включён); std-версия `:246` не собирается, потому что у `FSETable` нет `Default` |
 
-## `encoding/ldm.rs` (`cargo-mutants`, снимок `84695de`)
+## `encoding/ldm.rs` (`cargo-mutants`, снимки `84695de` и `edcc11a`)
 
-Локальный replay после 20 новых тестов `debt_*` (разбор — `docs/mutation-baseline.md`, раздел
-«Результат: `encoding/ldm.rs` 0.537»). Оставшиеся 4 `MISS` не различают входы; 14 фантомов
-`print_block_sequences` уже в таблице фантомов, 5 бесконечных циклов — `TIMEOUT`, не `MISS`.
+Локальный replay после 20 новых тестов `debt_*` (разбор — `docs/mutation-baseline.md`, разделы
+«Результат: `encoding/ldm.rs` 0.537» и «`encoding/ldm.rs` — q7 (снимок `edcc11a`)»). На q7
+(`edcc11a`): 18 `MISSED` = 4 сайта ниже, не различающие входы, + 14 фантомов
+`print_block_sequences` из таблицы фантомов (`instrumentation` в поверхность не входит). Все
+12 `TIMEOUT` q7 (петли прогресса) закрыты deadline-обёрткой тестов; строка `:338` и остальные
+номера совпадают с текущим деревом.
 
 | файл | место | мутация | почему эквивалентна |
 |---|---|---|---|

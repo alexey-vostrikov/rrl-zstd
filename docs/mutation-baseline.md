@@ -5212,3 +5212,65 @@ score 0.922** (59/64; все 5 оставшихся `missed` эквивален�
 Гейты: `cargo fmt --all -- --check` — чисто; `bash scripts/tests.sh` — **1258 passed,
 0 failed** (16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено;
 corpus 90/90 (`corpus-parity: 90 of 90 byte-identical`).
+
+## `cli/mt_pool.rs` — q6 (снимок `edcc11a`): 5 timeout закрыты, floor 0.971
+
+Перезамер q6 на `edcc11a`: **73 сайта, 61 caught / 2 missed / 5 timeout / 5 unviable,
+score 0.897** (`docs/mutation-baseline.md:4367`). Продуктовый код файла не менялся, только
+тесты.
+
+Все 2 `missed` — эквивалентные сайты из `docs/mutation-equivalents.md`:
+`read_next_job` `:380:25` `overlap > 0` → `>=` и `compress_mt` `:172:28` `workers + 2` →
+`workers * 2`. Аргументы переподтверждены одиночным прогоном полного surface
+`--test=cli --bin=zstd` в контейнере: оба мутанта — `rc=0`, зелёные.
+
+Все 5 `timeout` — мутанты-петли пула, вешавшие тесты до 300-секундного потолка:
+
+- `StopOnDrop::drop` `:82:9` → `()`;
+- `compress_mt` `:263:27` `index += 1` → `*= 1`;
+- `compress_mt` `:282:24` `while expected < sent` → `<=`;
+- `accept` `:303:5` → `Ok(())`;
+- `accept` `:309:19` `*expected += 1` → `*= 1`.
+
+Причина: unit-тест `an_absurd_worker_count_is_clamped_not_a_panic` в
+`ruzstd/src/cli/mt_pool/tests.rs` вызывал первый `compress_mt` с пулом (workers=1,
+4 задания) напрямую, вне `within(...)`, поэтому под любым мутантом, вешающим пул, бинарный
+target `--bin=zstd` повисал навсегда и `cargo test` не доходил до остальных тестов; кроме
+того, CLI-тесты запускали бинарь через `wait_with_output` без дедлайна.
+
+Что сделано (только тесты):
+
+- в `ruzstd/src/cli/mt_pool/tests.rs` первый `compress` в
+  `an_absurd_worker_count_is_clamped_not_a_panic` обёрнут в `within(..., 30, ...)` — ни один
+  тест бинарного target больше не ждёт пул без дедлайна;
+- в `ruzstd/tests/cli.rs` добавлен `run_bounded(program, dir, args, stdin, seconds)` и общий
+  `run_command_bounded` (spawn, запись stdin отдельным потоком, дренаж stdout/stderr,
+  `try_wait` каждые 20 мс; по истечении срока — `kill` + `wait`, `eprintln!` и
+  `std::process::exit(101)`), а также `run_bounded_stdin_file` для stdin из файла/каталога.
+  Через него идут все обычные `run`/`run_in` (`RUN_DEADLINE_SECS = 20`), старые вызовы
+  `run_bounded` для `-l` переведены на новый хелпер с 10 с, а stdin-хелпер
+  `progress_is_printed...` заменён на `run_in`;
+- два новых CLI-теста с дедлайном 20 с:
+  `the_multithreaded_pool_writes_file_and_pipe_jobs_under_a_deadline` — 1.5 MiB + 123 Б,
+  `-1 -B512K` (4 задания, последнее короткое), файл и stdin при `-T1/-T2/-T4`: одинаковый
+  кадр и декодирование обратно;
+  `the_multithreaded_pool_stops_workers_on_output_and_input_errors` — ошибка записи в
+  `/dev/full` внутри пула (`-T2 -B512K -1`) и ошибка чтения каталога как stdin
+  (`-T2 -B512K -q -c -`), обе через `StopOnDrop`.
+
+Локальная проверка в контейнере `rust:1.99.1-bullseye` с обязательными монтированиями
+эталона и features `cli,dict_builder,zlib,lz4,lzma,fuzz_exports`: база — **102 cli passed,
+0 failed** (+ bin target зелёный, `rc=0`). Пять timeout-мутантов применены поодиночке с
+откатом файла: полный surface `--test=cli --bin=zstd` каждый раз **`FAILED` (`rc=101`)** без
+300-секундного таймаута — 157 с / 157 с / 127 с / 157 с / 157 с (бинарный target падает на
+`within`-дедлайнах: 97–99 passed, 6–8 failed); отдельно каждый мутант на `--test=cli` тоже
+падает за 21–26 с (bounded `exit(101)`). Два missed-мутанта — **2/2 зелёные, `rc=0`**.
+
+Ожидаемый итог после закрытия: **66 caught / 2 missed / 0 timeout / 5 unviable,
+score 0.971** (66/68; оба оставшихся `missed` эквивалентны). Полный перезамер не
+запускался (очередей нет), не измерено.
+
+Гейты: `cargo fmt --all -- --check` — чисто; `bash scripts/tests.sh` — **1260 passed,
+0 failed** (16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено
+(первый прогон дал одиночный флап `the_pool_has_exactly_the_requested_workers`, перезапуск
+зелёный); corpus 90/90 (`corpus-parity: 90 of 90 byte-identical`).

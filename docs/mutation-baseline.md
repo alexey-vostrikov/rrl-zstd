@@ -4990,3 +4990,46 @@ score 0.949** (169/178). Полный перезамер не запускалс
 
 Гейты: `cargo fmt --all -- --check` — чисто; `bash scripts/tests.sh` — **1257 passed, 0 failed**
 (16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено.
+
+## `encoding/match_generator.rs` — q7 (снимок `693bddf`): 85 timeout закрыты deadline-обёрткой
+
+Перезамер q7 на `693bddf`: **4195 сайтов, 3838 caught / 239 missed / 85 timeout / 33 unviable,
+score 0.922** (в q5 было 0.606: 2522/1571/69/33). После тестов десятого захода (2.2.41,
+`34371b3`): 5 из 239 `missed` убиты, 234 — эквивалентные из
+`docs/mutation-equivalents.md`. В логах шардов — 86 уникальных строк `TIMEOUT`, но
+`MatchGenerator::combine :5370:9 -> None` в финальном отчёте q7 уже `CaughtMutant` (строка
+осталась от убитого OOM шарда 2 / перезапуска); реальных `timeout` в отчёте 85. Все они —
+мутанты-петли прогресса, которые вешали существующие lib-тесты до 300-секундного потолка
+cargo-mutants.
+
+Что сделано (только тесты):
+
+- в `ruzstd/src/encoding/match_generator.rs` добавлен test-only helper `with_deadline`
+  (30 с, `std::thread::spawn` + `catch_unwind` + `recv_timeout`; паника из потока
+  пробрасывается через `resume_unwind`, по таймауту `eprintln!` и `exit(101)`) и им обёрнуты
+  тела **всех 153 тестов** файла. Четыре top-level теста (`matches`,
+  `short_eq_agrees_with_bytewise_over_every_length`, `mismatch_chunks_agrees_with_bytewise`,
+  `a_match_longer_than_the_length_code_is_split_and_round_trips`) получили `#[cfg(test)]`,
+  helper тоже `#[cfg(test)]`, 15 вложенных тест-модулей импортируют `super::with_deadline`;
+- в `ruzstd/src/encoding/frame_compressor.rs` тем же существующим `with_deadline` в
+  `mod tests` обёрнуты **48 тестов** из 56 (7 `debt_*` уже были обёрнуты, `fuzz_targets`
+  декодирует через `decode_streaming_guarded` с watchdog): под мутантом
+  `MatchGenerator::next_sequence_impl -> bool with true` (`:4900:9`) виснет не тест
+  `match_generator.rs`, а `encoding::frame_compressor::tests::every_numeric_level_compresses_and_round_trips`.
+
+Локальная проверка в контейнере `rust:1.99.1-bullseye` с обязательными монтированиями
+эталона (`--lib --features dict_builder,fuzz_exports,zlib,lz4,lzma`): база — **804 passed,
+0 failed**. Все 86 строк из списка применены по одной с откатом файла: **86/86 `FAILED`,
+RC=101** (в пакетном прогоне для ускорения deadline в локальной копии был ограничен 2 с;
+дополнительно два представителя прогнаны с боевыми 30 с: `:1022:21` и `:4900:9` — оба
+`FAILED`, RC=101 за ~39–43 с, без внешнего 300-секундного таймаута). Не снимаемых обёрткой
+зависаний нет: все 86 завершились `error: test failed`, ни одного внешнего timeout/`RC=124`.
+
+Ожидаемый итог после перезамера: **3838+85=3923 caught / 239 missed / 0 timeout / 33 unviable,
+score 0.942** (3923/4162). С учётом 5 `missed`, убитых тестами 2.2.41, — **3928 caught /
+234 missed / 0 timeout / 33 unviable, 0.944**. Полный перезамер не запускался (очередей нет),
+не измерено.
+
+Гейты: `cargo fmt --all -- --check` — чисто; `bash scripts/tests.sh` — **1257 passed, 0 failed**
+(16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено; corpus 90/90
+(`tests::decode_corpus::test_decode_corpus_files` зелёный).

@@ -4344,3 +4344,69 @@ mutants report` дедуплицирует 6 повторов описания.
 51 missed, `encoding/parameters.rs` 46, `encoding/lz4/mod.rs` 28, `encoding/frame_compressor.rs`
 22 missed + 20 timeout, `dictionary/reservoir.rs` 18 missed + 2 timeout, `encoding/ldm.rs`
 18 missed + 12 timeout, `decoding/inflate/tables.rs` 16 missed.
+
+### Итоговая таблица по `ruzstd/src` (снимки `edcc11a` и `693bddf`, 18.12)
+
+55 файлов с вердиктами q6/q7; суммы: 10283 сайта, 9308 caught / 521 missed / 161 timeout /
+293 unviable, score **0.932**. Ещё 8 файлов измерены на более ранних снимках (см. разделы выше:
+`deflate/mod.rs`, `lzma.rs`, `huff0_encoder.rs`, `fse_encoder.rs`, `huff0_decoder.rs`, `fse_decoder.rs`,
+`cli/args.rs`, `cli/main.rs`); 18 оставшихся файлов — без мутационных сайтов либо новые тестовые файлы
+(`tests/frame_decoder_edges.rs`, `tests/frame_format.rs`, не измерялись).
+
+| снимок | файл | сайтов | поймано | выжило | таймаут | unviable | score |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `edcc11a` | `ruzstd/src/decoding/decseqdump.rs` | 4 | 0 | 4 | 0 | 0 | 0.000 |
+| `693bddf` | `ruzstd/src/dictionary/reservoir.rs` | 32 | 12 | 18 | 2 | 0 | 0.375 |
+| `693bddf` | `ruzstd/src/tests/mod.rs` | 6 | 3 | 3 | 0 | 0 | 0.500 |
+| `edcc11a` | `ruzstd/src/dictionary/mod.rs` | 41 | 33 | 7 | 0 | 1 | 0.825 |
+| `edcc11a` | `ruzstd/src/encoding/stream.rs` | 69 | 55 | 5 | 4 | 5 | 0.859 |
+| `edcc11a` | `ruzstd/src/encoding/parameters.rs` | 355 | 295 | 46 | 0 | 14 | 0.865 |
+| `edcc11a` | `ruzstd/src/encoding/frame_compressor.rs` | 354 | 272 | 22 | 20 | 40 | 0.866 |
+| `edcc11a` | `ruzstd/src/encoding/lz4/mod.rs` | 278 | 236 | 28 | 2 | 12 | 0.887 |
+| `edcc11a` | `ruzstd/src/decoding/inflate/tables.rs` | 155 | 135 | 16 | 0 | 4 | 0.894 |
+| `edcc11a` | `ruzstd/src/cli/mt_pool.rs` | 73 | 61 | 2 | 5 | 5 | 0.897 |
+| `edcc11a` | `ruzstd/src/encoding/ldm.rs` | 306 | 266 | 18 | 12 | 10 | 0.899 |
+| `edcc11a` | `ruzstd/src/decoding/inflate/mod.rs` | 208 | 188 | 6 | 11 | 3 | 0.917 |
+| `edcc11a` | `ruzstd/src/encoding/blocks/compressed.rs` | 642 | 577 | 51 | 0 | 14 | 0.919 |
+| `edcc11a` | `ruzstd/src/decoding/dictionary.rs` | 28 | 23 | 2 | 0 | 3 | 0.920 |
+| `693bddf` | `ruzstd/src/encoding/match_generator.rs` | 4195 | 3838 | 239 | 85 | 33 | 0.922 |
+| `edcc11a` | `ruzstd/src/decoding/sequence_execution.rs` | 53 | 47 | 3 | 1 | 2 | 0.922 |
+| `693bddf` | `ruzstd/src/decoding/sequence_section_decoder.rs` | 181 | 166 | 11 | 1 | 3 | 0.933 |
+| `edcc11a` | `ruzstd/src/decoding/frame_decoder.rs` | 230 | 210 | 6 | 9 | 5 | 0.933 |
+| `edcc11a` | `ruzstd/src/decoding/block_decoder.rs` | 43 | 37 | 2 | 0 | 4 | 0.949 |
+| `edcc11a` | `ruzstd/src/decoding/lz4/mod.rs` | 264 | 253 | 4 | 6 | 1 | 0.962 |
+| `edcc11a` | `ruzstd/src/encoding/frame_header.rs` | 35 | 31 | 1 | 0 | 3 | 0.969 |
+| `edcc11a` | `ruzstd/src/encoding/presplit.rs` | 107 | 101 | 2 | 1 | 3 | 0.971 |
+| `edcc11a` | `ruzstd/src/encoding/opt.rs` | 146 | 114 | 3 | 0 | 29 | 0.974 |
+| `edcc11a` | `ruzstd/src/cli/bench.rs` | 175 | 166 | 2 | 2 | 5 | 0.976 |
+| `edcc11a` | `ruzstd/src/decoding/ringbuffer.rs` | 133 | 121 | 3 | 0 | 9 | 0.976 |
+| `edcc11a` | `ruzstd/src/xxhash64.rs` | 46 | 44 | 1 | 0 | 1 | 0.978 |
+| `693bddf` | `ruzstd/src/decoding/decode_buffer.rs` | 104 | 96 | 2 | 0 | 6 | 0.980 |
+| `693bddf` | `ruzstd/src/cli/format.rs` | 66 | 64 | 1 | 0 | 1 | 0.985 |
+| `edcc11a` | `ruzstd/src/decoding/legacy.rs` | 750 | 734 | 11 | 0 | 5 | 0.985 |
+| `edcc11a` | `ruzstd/src/cli/list.rs` | 108 | 106 | 1 | 0 | 1 | 0.991 |
+| `edcc11a` | `ruzstd/src/bit_io/bit_writer.rs` | 124 | 118 | 1 | 0 | 5 | 0.992 |
+| `693bddf` | `ruzstd/src/io_nostd.rs` | 55 | 43 | 0 | 0 | 12 | 1.000 |
+| `693bddf` | `ruzstd/src/tests/dict_test.rs` | 13 | 10 | 0 | 0 | 3 | 1.000 |
+| `edcc11a` | `ruzstd/src/bit_io/bit_reader.rs` | 73 | 73 | 0 | 0 | 0 | 1.000 |
+| `edcc11a` | `ruzstd/src/bit_io/bit_reader_reverse.rs` | 127 | 127 | 0 | 0 | 0 | 1.000 |
+| `edcc11a` | `ruzstd/src/blocks/block.rs` | 1 | 1 | 0 | 0 | 0 | 1.000 |
+| `edcc11a` | `ruzstd/src/blocks/literals_section.rs` | 78 | 77 | 0 | 0 | 1 | 1.000 |
+| `edcc11a` | `ruzstd/src/blocks/sequence_section.rs` | 55 | 50 | 0 | 0 | 5 | 1.000 |
+| `edcc11a` | `ruzstd/src/common/mod.rs` | 15 | 13 | 0 | 0 | 2 | 1.000 |
+| `edcc11a` | `ruzstd/src/decoding/errors.rs` | 52 | 46 | 0 | 0 | 6 | 1.000 |
+| `edcc11a` | `ruzstd/src/decoding/frame.rs` | 106 | 102 | 0 | 0 | 4 | 1.000 |
+| `edcc11a` | `ruzstd/src/decoding/literals_section_decoder.rs` | 70 | 70 | 0 | 0 | 0 | 1.000 |
+| `edcc11a` | `ruzstd/src/decoding/scratch.rs` | 3 | 3 | 0 | 0 | 0 | 1.000 |
+| `edcc11a` | `ruzstd/src/decoding/streaming_decoder.rs` | 39 | 31 | 0 | 0 | 8 | 1.000 |
+| `edcc11a` | `ruzstd/src/dictionary/cover.rs` | 25 | 22 | 0 | 0 | 3 | 1.000 |
+| `edcc11a` | `ruzstd/src/dictionary/frequency.rs` | 49 | 49 | 0 | 0 | 0 | 1.000 |
+| `edcc11a` | `ruzstd/src/encoding/block_header.rs` | 5 | 5 | 0 | 0 | 0 | 1.000 |
+| `edcc11a` | `ruzstd/src/encoding/gzip.rs` | 53 | 45 | 0 | 0 | 8 | 1.000 |
+| `edcc11a` | `ruzstd/src/encoding/levels/fastest.rs` | 24 | 24 | 0 | 0 | 0 | 1.000 |
+| `edcc11a` | `ruzstd/src/encoding/mod.rs` | 37 | 26 | 0 | 0 | 11 | 1.000 |
+| `edcc11a` | `ruzstd/src/encoding/offset_history.rs` | 31 | 31 | 0 | 0 | 0 | 1.000 |
+| `edcc11a` | `ruzstd/src/encoding/util.rs` | 12 | 9 | 0 | 0 | 3 | 1.000 |
+| `edcc11a` | `ruzstd/src/fse/mod.rs` | 30 | 30 | 0 | 0 | 0 | 1.000 |
+| `edcc11a` | `ruzstd/src/huff0/mod.rs` | 17 | 17 | 0 | 0 | 0 | 1.000 |
+| `edcc11a` | `ruzstd/src/xxhash32.rs` | 2 | 2 | 0 | 0 | 0 | 1.000 |

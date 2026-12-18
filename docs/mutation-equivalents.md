@@ -1027,3 +1027,17 @@ HashChain::insert_range, limited_cursor. Все 444 записи локальн�
 | `encoding/blocks/compressed.rs` | `encode_seqnum` `:1256:40` | `\|` → `^` в `((seqnum >> 8) \| 0x80)` | ветка `128..=0x7FFF`: `seqnum >> 8` лежит в `0..=0x7F`, бит `0x80` в нём всегда нулевой; OR и XOR с `0x80` дают ту же константу |
 | `encoding/blocks/compressed.rs` | `compress_block_split` `:621:42` | удаление `!` в `!src_slice.is_empty()` | каждая партиция содержит хотя бы одну последовательность, а `encode_match_len` для `0..=2` уходит в `unreachable!`, поэтому `src_offsets[seq_end] - src_offsets[seq_start] >= 3`; последняя партиция заканчивается на `block_src.len()`, который по контракту матчера содержит все байты последовательностей. Значит `src_slice` непуст на любом непаникующем входе, и условие совпадает с исходным |
 | `encoding/blocks/compressed.rs` | `estimate_literals` `:1847:25` | `<` → `<=` в `old_size < lit_size` | равенство `old_size == lit_size` может изменить ветку только при `h_size + 12 >= lit_size`; но раньше уже отобрано `h_size + new_size < lit_size`, а каждая встречающаяся буква имеет код шириной ≥ 1 бит, поэтому `new_size >= lit_size / 8` и `lit_size < 96`. В оставшемся окне `64..=95` перебор распределений (сетка по поддержке/`max_symbol` и 260 тыс. случайных) ни разу не дал `h_size >= lit_size - 12`: максимум `h_size + 12 - lit_size = -26` |
+
+## `decoding/sequence_execution.rs` — q6 (снимок `edcc11a`)
+
+Перезамер q6 на `edcc11a`: **53 сайта, 47 caught / 3 missed / 1 timeout / 2 unviable,
+score 0.922**. Три `missed` — эквивалентные места; каждое подтверждено одиночным прогоном
+полного `--lib` в контейнере `rust:1.99.1-bullseye` с монтированием эталона
+(`--features dict_builder,fuzz_exports,zlib,lz4,lzma`): **3/3 — `rc=0`, 806 passed,
+0 failed**.
+
+| файл | место | мутация | почему эквивалентна / недостижима |
+|---|---|---|---|
+| `decoding/sequence_execution.rs` | `execute_sequences` `:25:19` | `seq.ll > 0` → `>=` | при `ll == 0` ветка вычисляет `high = literals_copy_counter`; инвариант `literals_copy_counter <= literals_buffer.len()` (поддерживается проверкой перед срезом на каждом шаге) делает `high > len` ложным, срез `[counter..counter]` пуст, `literals_copy_counter += 0`, а `DecodeBuffer::push` пустого среза — no-op (`RingBuffer::extend` выходит на `len == 0`, `total_output_counter += 0`). Наблюдаемое состояние совпадает с пропуском ветки |
+| `decoding/sequence_execution.rs` | `execute_sequences` `:61:30` | `literals_copy_counter < scratch.literals_buffer.len()` → `<=` | при равенстве хвост пуст: `rest_literals` — пустой срез, `push` — no-op, `seq_sum += 0`, проверка `max_block_decoded_len` и финальный `assert` не меняются. При `instrumentation` появилась бы лишняя запись `record_tail` с нулевой длиной, но в поверхности без `instrumentation` её нет |
+| `decoding/sequence_execution.rs` | `do_offset_history` `:140:13` | delete match arm `2` в ветке `lit_len == 0` | тело `2 =>` текстуально совпадает с телом `_ =>` (`scratch[2] = scratch[1]; scratch[1] = scratch[0]; scratch[0] = actual_offset;`), поэтому после удаления `offset_value == 2` попадает в `_` с тем же результатом; `actual_offset` для `2` вычисляется раньше в отдельном match (`1..=2 => scratch[2]`) и не затронут |

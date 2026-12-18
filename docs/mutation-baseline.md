@@ -5274,3 +5274,48 @@ score 0.971** (66/68; оба оставшихся `missed` эквивалент�
 0 failed** (16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено
 (первый прогон дал одиночный флап `the_pool_has_exactly_the_requested_workers`, перезапуск
 зелёный); corpus 90/90 (`corpus-parity: 90 of 90 byte-identical`).
+
+## `decoding/sequence_execution.rs` — q6 (снимок `edcc11a`): 1 timeout закрыт deadline-обёрткой, floor 0.941
+
+Перезамер q6 на `edcc11a`: **53 сайта, 47 caught / 3 missed / 1 timeout / 2 unviable,
+score 0.922** (`docs/mutation-baseline.md:4375`). Продуктовый код файла в этом заходе не
+менялся, только тесты.
+
+Единственный `timeout` — `execute_sequences` `:40:26` `if actual_offset == 0` → `!=`: при
+`actual_offset == 0` (битый словарь сеет `offset_hist[0] = 0`, `of == 3`, `ll == 0`) мутант
+пропускает `ZeroOffset` и вызывает `repeat(0, ml)`, чей `repeat_in_chunks` крутится вечно
+(`chunksize = min(0, left) == 0`). Без дедлайна существующий
+`tests::sequence_execution_guards_and_offset_history` (там `ml = 4`) вешал lib-тесты до
+300-секундного потолка cargo-mutants.
+
+Все 3 `missed` — эквивалентные сайты из `docs/mutation-equivalents.md` (`execute_sequences`
+`:25:19` `>`→`>=`, `:61:30` `<`→`<=`, `do_offset_history` `:140:13` delete match arm 2);
+каждый применён поодиночке с откатом файла в контейнере `rust:1.99.1-bullseye`: **3/3 —
+`rc=0`, 806 passed, 0 failed**.
+
+Что сделано (только тесты):
+
+- в `ruzstd/src/decoding/sequence_execution.rs` (`mod tests`) добавлен test-only helper
+  `with_deadline` (30 с, `std::thread::spawn` + `catch_unwind` + `recv_timeout`; паника из
+  потока пробрасывается через `resume_unwind`, по таймауту `eprintln!` и `exit(101)`);
+- добавлен тест `zero_offset_with_a_match_is_rejected_before_repeating`: `offset_hist =
+  [0, 4, 8]`, `Sequence { ll: 0, ml: 3, of: 3 }`; `execute_sequences` обязан вернуть
+  `ExecuteSequencesError::ZeroOffset` и оставить буфер пустым. Под мутантом `:40:26` тест
+  уходит в `repeat(0, 3)` и срабатывает 30-секундный дедлайн;
+- в `ruzstd/src/tests/mod.rs` существующий `sequence_execution_guards_and_offset_history`
+  (тоже доходит до нулевого смещения с `ml = 4`) обёрнут в общий `with_watchdog` (30 с),
+  чтобы под тем же мутантом он не вешал процесс до 300-секундного потолка.
+
+Локальная проверка в контейнере `rust:1.99.1-bullseye` с обязательными монтированиями
+эталона (`--lib --features dict_builder,fuzz_exports,zlib,lz4,lzma`): база — **806 passed,
+0 failed**. Мутант `:40:26` применён поодиночке: полный `--lib` **`FAILED`** за 32 с
+(`error: test failed`, процесс завершён дедлайном с кодом 101), без внешнего
+300-секундного таймаута/`RC=124`.
+
+Ожидаемый итог после закрытия: **48 caught / 3 missed / 0 timeout / 2 unviable,
+score 0.941** (48/51; все 3 оставшихся `missed` эквивалентны). Полный перезамер не
+запускался (очередей нет), не измерено.
+
+Гейты: `cargo fmt --all -- --check` — чисто; `bash scripts/tests.sh` — **1261 passed,
+0 failed** (16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено;
+corpus 90/90 (`corpus-parity: 90 of 90 byte-identical`).

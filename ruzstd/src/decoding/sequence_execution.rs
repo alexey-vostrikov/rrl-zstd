@@ -155,7 +155,39 @@ pub(crate) fn do_offset_history(offset_value: u32, lit_len: u32, scratch: &mut [
 
 #[cfg(test)]
 mod tests {
-    use super::do_offset_history;
+    use super::{do_offset_history, execute_sequences};
+    use crate::blocks::sequence_section::Sequence;
+    use crate::decoding::errors::ExecuteSequencesError;
+    use crate::decoding::scratch::DecoderScratch;
+
+    /// Run a test body in a worker thread and fail the process if it does not finish in 30 s.
+    ///
+    /// With `actual_offset == 0` accepted by a mutated guard, `DecodeBuffer::repeat(0, ml)` spins
+    /// in `repeat_in_chunks` forever (`chunksize = min(0, left) == 0`). Without a deadline the
+    /// test binary would hang until cargo-mutants' 300 s timeout and be reported as TIMEOUT
+    /// instead of CAUGHT. A panic in the worker is re-raised unchanged in the test thread.
+    fn with_deadline<T, F>(what: &'static str, f: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            let _ = sender.send(result);
+        });
+        match receiver.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(Ok(value)) => value,
+            Ok(Err(payload)) => std::panic::resume_unwind(payload),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                std::eprintln!("{what}: не завершилось за 30 с (deadline)");
+                std::process::exit(101);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("{}: рабочий поток не отправил результат", what)
+            }
+        }
+    }
 
     #[test]
     fn repeat_offset_minus_one_with_zero_history_does_not_underflow() {
@@ -166,5 +198,31 @@ mod tests {
         // than panicking (debug) or wrapping to u32::MAX (release). See #115.
         let mut scratch = [0u32, 4, 8];
         assert_eq!(do_offset_history(3, 0, &mut scratch), 0);
+    }
+
+    #[test]
+    fn zero_offset_with_a_match_is_rejected_before_repeating() {
+        with_deadline(
+            "zero_offset_with_a_match_is_rejected_before_repeating",
+            || {
+                // Same malformed-dictionary shape as above, but through `execute_sequences`: the
+                // resolved offset is 0 while the match length is nonzero. The guard must return
+                // ZeroOffset instead of calling `repeat(0, ml)`, which cannot make progress.
+                let mut scratch = DecoderScratch::new(1 << 10);
+                scratch.offset_hist = [0, 4, 8];
+                scratch.sequences.push(Sequence {
+                    ll: 0,
+                    ml: 3,
+                    of: 3,
+                });
+
+                let result = execute_sequences(&mut scratch, 1 << 10);
+                assert!(
+                    matches!(result, Err(ExecuteSequencesError::ZeroOffset)),
+                    "expected ZeroOffset, got {result:?}"
+                );
+                assert_eq!(scratch.buffer.len(), 0);
+            },
+        );
     }
 }

@@ -5363,3 +5363,26 @@ floor файла на этом коде. Ожидаемый итог после 
 Гейты: `cargo fmt --all -- --check` — чисто; `bash scripts/tests.sh` — **1261 passed, 0 failed**
 (16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено; corpus 90/90
 (`corpus-parity: 90 of 90 byte-identical`).
+
+## `decoding/ringbuffer.rs` — q6 (снимок `edcc11a`): 3 missed эквивалентны, floor 0.976
+
+Замер q6 на `edcc11a` (`~/.cache/rrl/mut-state-q6`): **133 сайта, 121 caught / 3 missed /
+0 timeout / 9 unviable, score 0.976** (`docs/mutation-baseline.md:4384`). Относительно
+`84695de` (105/10/9/9) закрыто тестами 7 из 10 прежних `missed` и все 9 `timeout` (watchdog
+и новые unit-тесты, раздел «Долг `decoding/ringbuffer.rs`: закрыто тестами»). Осталось
+3 `missed` — `extend :184:22`, `extend :187:22`, `extend_and_fill :478:18`; все три
+подтверждены эквивалентными в `docs/mutation-equivalents.md` (раздел q6): каждое применено
+поодиночке в контейнере `rust:1.99.1-bullseye` с монтированием эталона (`--lib
+--features dict_builder,fuzz_exports,zlib,lz4,lzma`): база 806 passed, **3/3 — применено
+поодиночке, rc=0, 806 passed, 0 failed**. Проба подтвердила исполнение веток: `in_f2 == 0`
+— 1 542 260 раз, `fill1 == fill_length` — 793 раза; `in_f1 == 0` недостижимо (первая
+свободная часть всегда непуста при `cap > 0`).
+
+Новых тестов нет: сайты не различают ни один достижимый вход, поэтому 121/124 = 0.976 —
+floor файла на этом коде. Ожидаемый итог после закрытия: **121 caught / 3 missed /
+0 timeout / 9 unviable, score 0.976** (все 3 оставшихся `missed` эквивалентны). Полный
+перезамер не запускался (очередей нет), не измерено.
+
+Гейты: `cargo fmt --all -- --check` — чисто; `bash scripts/tests.sh` — **1261 passed, 0 failed**
+(16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено; corpus 90/90
+(`corpus-parity: 90 of 90 byte-identical`).

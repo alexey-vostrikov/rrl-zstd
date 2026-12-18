@@ -44,9 +44,9 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 | `decoding/dictionary.rs` | `Dictionary::new` | `id: 0` → `1` | идентификатор присваивается до первого чтения; слишком короткий вход возвращает ошибку раньше |
 | `decoding/ringbuffer.rs` | `copy_bytes_overshooting` | `if after_tail < len` → `<=` | при равенстве первая копия уже покрывает диапазон, второй передаётся длина 0 |
 | `decoding/ringbuffer.rs` | `copy_bytes_overshooting` | арифметика `src.1`/`dst.1` | функция копирует «не меньше» запрошенного; длины выбирают только последовательность инструкций |
-| `decoding/ringbuffer.rs` | `extend` | `if in_f1 > 0` → `>=` | при `in_f1 == 0` вызывается `copy_from_nonoverlapping` с длиной 0: `f1_ptr` указывает внутрь аллокации (`buf + tail`, `tail < cap`), источник — непустой срез (`len > 0`), нулевая копия ничего не читает и не пишет |
-| `decoding/ringbuffer.rs` | `extend` | `if in_f2 > 0` → `>=` | при `in_f2 == 0` копируется 0 байт из `ptr.add(len)` (валидный one-past-end) в `buf`; ни чтения, ни записи не происходит |
-| `decoding/ringbuffer.rs` | `extend_and_fill` | `if fill1 < fill_length` → `<=` | при `fill1 == fill_length` во вторую ветку передаётся `fill2 = 0`; `ptr2.write_bytes(..., 0)` в начало уже зарезервированной непустой аллокации ничего не меняет |
+| `decoding/ringbuffer.rs` | `extend` `:184:22` | `if in_f1 > 0` → `>=` | `in_f1 == min(len, f1_len)`, где `f1_len = len_after_tail > 0` на любом достигающем копирования входе (`len > 0`, после `reserve` `cap > 0`): при `tail < head` это `head - tail > 0`, иначе `cap - tail > 0` по инварианту `tail < cap`. Значит `in_f1 >= 1`, и обе формы условия всегда истинны; проба по 806 lib-тестам ни разу не увидела `in_f1 == 0` |
+| `decoding/ringbuffer.rs` | `extend` `:187:22` | `if in_f2 > 0` → `>=` | при `in_f2 == 0` (непрерывный хвост) копируется 0 байт из `ptr.add(len)` (валидный one-past-end непустого среза) в `buf` (валидный указатель аллокации); нулевая длина — no-op, указатели при count=0 не читаются и не пишутся. Проба по 806 lib-тестам: 1 542 260 попаданий `in_f2 == 0` |
+| `decoding/ringbuffer.rs` | `extend_and_fill` `:478:18` | `if fill1 < fill_length` → `<=` | при `fill1 == fill_length` во вторую ветку передаётся `fill2 = 0`; `ptr2.write_bytes(fill_with, 0)` в начало уже зарезервированной непустой аллокации ничего не читает и не пишет, `debug_assert_eq!` и `tail` те же. Проба по 806 lib-тестам: 793 попадания `fill1 == fill_length` |
 | `decoding/sequence_section_decoder.rs` | `update_state_triple` | `<true>` → `<false>` | проверенный и непроверенный refill дают одинаковый результат |
 | `bit_io/bit_writer.rs` | `write_bits_64_cold` | `if num_bits > 0` → `>=` | при `num_bits == 0` маска `(1 << 0) - 1` равна 0, поэтому мутант записывает `partial = 0`, `bits_in_partial = 0` — ровно то состояние, которое уже установлено до цикла |
 
@@ -1069,3 +1069,25 @@ score 0.922**. Три `missed` — эквивалентные места; каж
 | `decoding/sequence_execution.rs` | `execute_sequences` `:25:19` | `seq.ll > 0` → `>=` | при `ll == 0` ветка вычисляет `high = literals_copy_counter`; инвариант `literals_copy_counter <= literals_buffer.len()` (поддерживается проверкой перед срезом на каждом шаге) делает `high > len` ложным, срез `[counter..counter]` пуст, `literals_copy_counter += 0`, а `DecodeBuffer::push` пустого среза — no-op (`RingBuffer::extend` выходит на `len == 0`, `total_output_counter += 0`). Наблюдаемое состояние совпадает с пропуском ветки |
 | `decoding/sequence_execution.rs` | `execute_sequences` `:61:30` | `literals_copy_counter < scratch.literals_buffer.len()` → `<=` | при равенстве хвост пуст: `rest_literals` — пустой срез, `push` — no-op, `seq_sum += 0`, проверка `max_block_decoded_len` и финальный `assert` не меняются. При `instrumentation` появилась бы лишняя запись `record_tail` с нулевой длиной, но в поверхности без `instrumentation` её нет |
 | `decoding/sequence_execution.rs` | `do_offset_history` `:140:13` | delete match arm `2` в ветке `lit_len == 0` | тело `2 =>` текстуально совпадает с телом `_ =>` (`scratch[2] = scratch[1]; scratch[1] = scratch[0]; scratch[0] = actual_offset;`), поэтому после удаления `offset_value == 2` попадает в `_` с тем же результатом; `actual_offset` для `2` вычисляется раньше в отдельном match (`1..=2 => scratch[2]`) и не затронут |
+
+## `decoding/ringbuffer.rs` — q6 (снимок `edcc11a`)
+
+Перезамер q6 на `edcc11a`: **133 сайта, 121 caught / 3 missed / 0 timeout / 9 unviable,
+score 0.976**. Все три `missed` (`:184:22`, `:187:22`, `:478:18`) — эквивалентные места
+из таблицы выше. Каждое применено поодиночке в контейнере `rust:1.99.1-bullseye` с
+обязательными монтированиями эталона (`--lib --features dict_builder,fuzz_exports,zlib,lz4,lzma`):
+база — **806 passed, 0 failed**; **3/3 — применено поодиночке, rc=0, 806 passed, 0 failed**,
+после каждого отката `git status --short` чист.
+
+Достижимость изменённых путей отдельно проверена временной пробой (вставки `eprintln!` в
+`extend`/`extend_and_fill`, затем откат файла): по полному `--lib` с `--nocapture`
+`in_f2 == 0` сработало **1 542 260** раз, `fill1 == fill_length` — **793** раза,
+`in_f1 == 0` — **0** раз. Последнее согласуется с инвариантом: после раннего возврата
+`len == 0` и `reserve(len)` ёмкость `cap > 0`, а первая свободная часть (`buf + tail`,
+длина `len_after_tail`) непуста всегда (`head - tail` при `tail < head`, иначе `cap - tail`
+при `tail < cap`), поэтому `in_f1 >= 1` и мутация `> 0` → `>=` не меняет ни одного условия.
+
+При нулевой длине копирование/заполнение — семантический no-op: `copy_from_nonoverlapping`
+и `write_bytes` с count=0 не читают и не пишут байты; все задействованные указатели
+(`buf`, `buf + tail`, `ptr.add(len)` как one-past-end) валидны и не нулевые, так что ни
+`debug_assert`, ни тесты не ловят нулевой указатель.

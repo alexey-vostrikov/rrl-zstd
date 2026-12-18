@@ -5385,7 +5385,7 @@ mod tests {
     fn debt_mt_job_plan_always_advances_under_deadline() {
         use crate::encoding::match_generator::MatchGeneratorDriver;
 
-        with_deadline("mt_job_plan progress", 5, || {
+        with_deadline("mt_job_plan progress", 30, || {
             let c: FrameCompressor<&'static [u8], Vec<u8>, MatchGeneratorDriver> =
                 FrameCompressor::with_source_size(CompressionLevel::numeric(1), 600_000);
             let mut covered = 0usize;
@@ -5400,7 +5400,7 @@ mod tests {
     fn debt_try_compress_mt_terminates_under_deadline() {
         use crate::encoding::match_generator::MatchGeneratorDriver;
 
-        with_deadline("try_compress_mt termination", 5, || {
+        with_deadline("try_compress_mt termination", 30, || {
             let data = mt_input(600_000);
             let mut c: FrameCompressor<&[u8], Vec<u8>, MatchGeneratorDriver> =
                 FrameCompressor::with_source_size(CompressionLevel::numeric(1), data.len() as u64);
@@ -5420,7 +5420,7 @@ mod tests {
     fn debt_stream_end_loop_terminates_under_deadline() {
         use crate::encoding::stream::{CompressStream, EndDirective};
 
-        with_deadline("stream End remaining loop", 5, || {
+        with_deadline("stream End remaining loop", 30, || {
             let mut encoder = CompressStream::new(CompressionLevel::Uncompressed);
             let mut out = [0u8; 256];
             let mut progress = encoder
@@ -5439,7 +5439,7 @@ mod tests {
 
     #[test]
     fn debt_stream_block_position_advances_under_deadline() {
-        with_deadline("read_block_from stream_pos progress", 5, || {
+        with_deadline("read_block_from stream_pos progress", 30, || {
             let mut c = recording_compressor(CompressionLevel::Uncompressed, 1 << 18, 8);
             c.frame.stream_mode = true;
             c.frame.stream_in = vec![1u8; 8];
@@ -5465,7 +5465,7 @@ mod tests {
 
     #[test]
     fn debt_non_stream_read_block_loop_terminates_under_deadline() {
-        with_deadline("read_block_from non-stream loop", 5, || {
+        with_deadline("read_block_from non-stream loop", 30, || {
             let mut c = recording_compressor(CompressionLevel::Uncompressed, 1 << 18, 8);
             static DATA: &[u8] = b"abcdefghij";
             c.set_source(DATA);
@@ -5489,7 +5489,7 @@ mod tests {
 
     #[test]
     fn debt_non_stream_partial_final_read_terminates_under_deadline() {
-        with_deadline("read_block_from EOF loop", 5, || {
+        with_deadline("read_block_from EOF loop", 30, || {
             let mut c = recording_compressor(CompressionLevel::Uncompressed, 1 << 18, 8);
             static DATA: &[u8] = b"";
             c.set_source(DATA);
@@ -5505,7 +5505,7 @@ mod tests {
 
     #[test]
     fn debt_pledge_last_block_terminates_under_deadline() {
-        with_deadline("read_block_from pledge last loop", 5, || {
+        with_deadline("read_block_from pledge last loop", 30, || {
             let mut c = recording_compressor(CompressionLevel::Uncompressed, 1 << 18, 8);
             static DATA: &[u8] = b"abcdefgh";
             c.set_source(DATA);

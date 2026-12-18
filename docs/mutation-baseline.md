@@ -5603,7 +5603,7 @@ byte-identical**.
 | `ruzstd/src/decoding/frame_decoder.rs` | 230 | 221 | 4 | 0 | 5 | 0.982 | 221/4/0/5 = 0.982 |
 | `ruzstd/src/decoding/inflate/mod.rs` | 208 | 199 | 6 | 0 | 3 | 0.971 | 199/6/0/3 = 0.971 |
 | `ruzstd/src/decoding/sequence_section_decoder.rs` | 181 | 169 | 9 | 0 | 3 | 0.949 | 169/9/0/3 = 0.949 |
-| `ruzstd/src/cli/bench.rs` | 175 | 166 | 2 | 2 | 5 | 0.976 | 168/2/0/5 = 0.988 — НЕ сошлось |
+| `ruzstd/src/cli/bench.rs` | 175 | 166 | 2 | 2 | 5 | 0.976 | 168/2/0/5 = 0.988 — НЕ сошлось; после `ZSTD-2.2.58` ожидание 168/2/0/5 = 0.988, локально оба timeout -> caught (перезамер очереди не запускался) |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5672,3 +5672,52 @@ Ok(0)`), каждый повис на 600 с (`shard1`: `2 timeouts` за 25 м�
 (`while position < len` с `position *= frame_size`), и дедлайнового хелпера в `bench.rs` нет.
 Открыта задача `ZSTD-2.2.58` на эти 2 сайта (обернуть `mod tests` в bench.rs в deadline-
 хелпер и проверять на ПОЛНОЙ поверхности `--test=cli --bin=zstd`, а не только на `--test=cli`).
+
+### `ZSTD-2.2.58`: 2 timeout `cli/bench.rs` закрыты на полной поверхности (тесты + docs)
+
+Исправлено ожидание строки `cli/bench.rs`: после закрытия — **168 caught / 2 missed /
+0 timeout / 5 unviable, score 0.988** (в q8 измерено 166/2/2/5 = 0.976; полный перезамер
+очередью не запускался, локально оба сайта проверены на обеих целях поверхности).
+В `#[cfg(test)] mod tests` файла `ruzstd/src/cli/bench.rs` добавлен локальный
+`with_deadline` (30 с, `std::thread::spawn` + `catch_unwind` + `recv_timeout`, паника
+перебрасывается `resume_unwind`, по таймауту `std::process::exit(101)`) и обёрнуты 14
+тестов, достигающих `find_decompressed_size`/`frame_size`:
+`frame_sizes_sum_and_skippables_contribute_zero`, `a_frame_without_a_size_is_refused`,
+`truncated_input_is_an_assessment_error`,
+`a_decoded_size_sum_overflow_is_refused_before_it_is_added`,
+`zero_output_capacity_is_a_decompression_error`,
+`a_known_size_decodes_into_exactly_that_much`,
+`find_decompressed_size_walks_and_rejects_boundaries`,
+`frame_size_walks_raw_rle_multi_block_and_checksum_frames`,
+`decoded_size_equal_to_remaining_capacity_falls_through_to_the_zero_check`,
+`run_reports_errors_from_decode_only_benchmarks`,
+`run_without_files_benchmarks_synthetic_and_separate_does_not_skip_it`,
+`decode_only_reports_exact_sizes_and_plausible_speeds`,
+`synthetic_is_deterministic_and_honours_block_size`,
+`synthetic_guard_chooses_block_size_or_ten_megabytes`. Продуктовый код не менялся, все
+хунки — внутри `mod tests`.
+
+Локальная проверка в контейнере `rust:1.99.1-bullseye` с обязательными монтированиями
+эталона, фичами `cli,dict_builder,zlib,lz4,lzma,fuzz_exports`, откатом файла из `/tmp`
+после каждого опыта (мутация печаталась `sed -n 'Np'` до запуска, `git diff --stat` до
+опыта непуст, после отката файл совпадал с исправленной версией, мутантов в дереве не
+осталось):
+
+- база без мутации на полной поверхности `--test=cli --bin=zstd`: **`rc=0`**, `--bin=zstd`
+  — 105 passed, 0 failed, 3 ignored; `--test=cli` — 103 passed, 0 failed.
+- `:382:18` `position += frame_size` -> `*=`: на `--test=cli` — **`rc=101` за 20 с**
+  (дедлайн CLI-теста захода 11), на `--bin=zstd` — **`rc=101` за 30 с** (сработал
+  `with_deadline` в `bench::tests`), полная команда `--test=cli --bin=zstd` — **`rc=101`
+  за 31 с**; 600-секундного зависания нет.
+- `:397:5` `frame_size` -> `Ok(0)`: на `--test=cli` — **`rc=101` за 21 с**, на `--bin=zstd`
+  — **`rc=101` за 31 с** (`with_deadline` и падения `frame_size_walks_*`), полная команда —
+  **`rc=101`**.
+- оставшиеся missed `:122:12` (`level_range` `<` -> `<=`) и `:480:20` (`measure`
+  `<` -> `<=`), каждый поодиночке на полной поверхности `--test=cli --bin=zstd`:
+  **`rc=0`**, 105 bin + 103 cli passed, 0 failed — по-прежнему эквивалентны
+  (`docs/mutation-equivalents.md`, раздел `cli/bench.rs`).
+
+Гейты: `cargo fmt --all -- --check` в контейнере — чисто; `bash scripts/tests.sh` —
+**1262 passed, 0 failed** (16 в `mt_pool::tests`), 13 сравнений с эталоном
+(10 single + 3 mt), 0 пропущено; `OUR=$HOME/.cache/rrl/target-cli/release/zstd sh
+scripts/corpus-parity.sh` — **90 of 90 byte-identical**.

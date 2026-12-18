@@ -431,12 +431,15 @@ dict_builder,fuzz_exports,zlib,lz4,lzma`, откат файла после ка�
 В q6 на `edcc11a` — **175 сайтов, 166 caught / 2 missed / 2 timeout / 5 unviable, score
 0.976**. Оба `timeout` (`find_decompressed_size :382:18` `+=` -> `*=` и `frame_size :397:5`
 fn-level -> `Ok(0)`) закрыты в заходе 11 CLI-тестом
-`bench_walks_frame_sizes_and_measures_under_a_deadline` с дедлайном 20 с (см.
-`docs/mutation-baseline.md`). Оба `missed` не различают входы; каждый применён поодиночке с
-откатом файла в контейнере `rust:1.99.1-bullseye` на поверхности
-`--test=cli` с фичами `cli,dict_builder,zlib,lz4,lzma,fuzz_exports`: база — **103 passed,
-0 failed**; **2/2 — `rc=0`, 103 passed, 0 failed**. Строки — из `edcc11a` (совпадают с
-текущим кодом).
+`bench_walks_frame_sizes_and_measures_under_a_deadline` с дедлайном 20 с (поверхность
+`--test=cli`), а в `ZSTD-2.2.58` — также юнит-тестами `mod tests` в `cli/bench.rs` под
+`with_deadline` 30 с (поверхность `--bin=zstd`); на полной поверхности `--test=cli
+--bin=zstd` оба дают `rc=101` за 20–31 с (см. `docs/mutation-baseline.md`). Оба `missed` не
+различают входы; каждый применён поодиночке с откатом файла в контейнере
+`rust:1.99.1-bullseye` на полной поверхности `--test=cli --bin=zstd` с фичами
+`cli,dict_builder,zlib,lz4,lzma,fuzz_exports`: база — **105 passed в `--bin=zstd` +
+103 passed в `--test=cli`, 0 failed**; **2/2 — `rc=0`, 105 + 103 passed, 0 failed**. Строки —
+из `edcc11a` (совпадают с текущим кодом).
 
 | файл | место | мутация | почему эквивалентна |
 |---|---|---|---|

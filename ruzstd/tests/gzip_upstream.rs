@@ -13,6 +13,8 @@
 //! What cannot be carried over is stated in `docs/tests-from-upstream.md`: the resumable states,
 //! `inflateSync`, `inflateBack`, preset dictionaries, the zlib wrapper and the 256-byte window.
 
+mod common;
+
 use ruzstd::decoding::inflate::{decompress, Error};
 use ruzstd::encoding::gzip::crc32;
 
@@ -84,20 +86,26 @@ const REJECTED: &[(&str, &str)] = &[
 
 #[test]
 fn the_crafted_streams_infcover_rejects_fail_the_same_way() {
-    for (raw, message) in REJECTED {
-        let bytes = member(&hex(raw), &[]);
-        let error = decompress(&bytes)
-            .err()
-            .unwrap_or_else(|| panic!("{} decoded, expected {message}", raw));
-        let text = error.to_string();
-        assert!(
-            text.contains(message),
-            "{}: expected zlib's {:?}, got {:?}",
-            raw,
-            message,
-            text
-        );
-    }
+    common::with_deadline(
+        "the_crafted_streams_infcover_rejects_fail_the_same_way",
+        30,
+        move || {
+            for (raw, message) in REJECTED {
+                let bytes = member(&hex(raw), &[]);
+                let error = decompress(&bytes)
+                    .err()
+                    .unwrap_or_else(|| panic!("{} decoded, expected {message}", raw));
+                let text = error.to_string();
+                assert!(
+                    text.contains(message),
+                    "{}: expected zlib's {:?}, got {:?}",
+                    raw,
+                    message,
+                    text
+                );
+            }
+        },
+    );
 }
 
 /// The `try()` and `inf()` vectors zlib accepts, with the decoded length and CRC32 zlib produced.
@@ -159,38 +167,51 @@ const ACCEPTED: &[(&str, &str, usize, u32)] = &[
 
 #[test]
 fn the_crafted_streams_infcover_accepts_decode_the_bytes_zlib_did() {
-    for (raw, name, length, check) in ACCEPTED {
-        let bytes = member_with(&hex(raw), *check, *length as u32);
-        let decoded = decompress(&bytes).unwrap_or_else(|error| panic!("{}: {}", name, error));
-        assert_eq!(*length, decoded.len(), "{name}: decoded length");
-        assert_eq!(
-            *check,
-            crc32(&decoded),
-            "{name}: decoded bytes differ from zlib's"
-        );
-    }
+    common::with_deadline(
+        "the_crafted_streams_infcover_accepts_decode_the_bytes_zlib_did",
+        30,
+        move || {
+            for (raw, name, length, check) in ACCEPTED {
+                let bytes = member_with(&hex(raw), *check, *length as u32);
+                let decoded =
+                    decompress(&bytes).unwrap_or_else(|error| panic!("{}: {}", name, error));
+                assert_eq!(*length, decoded.len(), "{name}: decoded length");
+                assert_eq!(
+                    *check,
+                    crc32(&decoded),
+                    "{name}: decoded bytes differ from zlib's"
+                );
+            }
+        },
+    );
 }
 
 /// `cover_wrap`'s gzip header cases: a method that is not deflate, reserved FLG bits, a broken
 /// header CRC, and a valid header with FHCRC (the `check gzip length` vector).
 #[test]
 fn the_gzip_header_cases_from_infcover_are_checked() {
-    assert!(matches!(
-        decompress(&hex("1f 8b 0 0")),
-        Err(Error::UnknownMethod { method: 0 })
-    ));
-    assert!(matches!(
-        decompress(&hex("1f 8b 8 80")),
-        Err(Error::UnknownFlags { .. })
-    ));
-    assert!(matches!(
-        decompress(&hex("1f 8b 8 1e 0 0 0 0 0 0 1 0 0 0 0 0 0")),
-        Err(Error::HeaderCrc { .. })
-    ));
-    // `check gzip length`: a valid member with FHCRC, whose deflate stream is the empty block.
-    assert_eq!(
-        decompress(&hex("1f 8b 8 2 0 0 0 0 0 0 1d 26 3 0 0 0 0 0 0 0 0 0")).unwrap(),
-        Vec::<u8>::new()
+    common::with_deadline(
+        "the_gzip_header_cases_from_infcover_are_checked",
+        30,
+        move || {
+            assert!(matches!(
+                decompress(&hex("1f 8b 0 0")),
+                Err(Error::UnknownMethod { method: 0 })
+            ));
+            assert!(matches!(
+                decompress(&hex("1f 8b 8 80")),
+                Err(Error::UnknownFlags { .. })
+            ));
+            assert!(matches!(
+                decompress(&hex("1f 8b 8 1e 0 0 0 0 0 0 1 0 0 0 0 0 0")),
+                Err(Error::HeaderCrc { .. })
+            ));
+            // `check gzip length`: a valid member with FHCRC, whose deflate stream is the empty block.
+            assert_eq!(
+                decompress(&hex("1f 8b 8 2 0 0 0 0 0 0 1d 26 3 0 0 0 0 0 0 0 0 0")).unwrap(),
+                Vec::<u8>::new()
+            );
+        },
     );
 }
 
@@ -199,25 +220,27 @@ fn the_gzip_header_cases_from_infcover_are_checked() {
 /// header would take the extra field for the deflate stream.
 #[test]
 fn optional_header_fields_are_skipped() {
-    let flags = 0b0001_1110u8; // FEXTRA | FNAME | FCOMMENT | FHCRC
-    let mut header = vec![0x1f, 0x8b, 8, flags, 0, 0, 0, 0, 0, 3];
-    header.extend_from_slice(&4u16.to_le_bytes()); // XLEN
-    header.extend_from_slice(&[0x41, 0x42, 0x02, 0x00]); // one subfield, not interpreted
-    header.extend_from_slice(b"name\0");
-    header.extend_from_slice(b"comment\0");
-    let header_crc = (crc32(&header) & 0xffff) as u16;
-    header.extend_from_slice(&header_crc.to_le_bytes());
-    let header_crc_at = header.len() - 2;
+    common::with_deadline("optional_header_fields_are_skipped", 30, move || {
+        let flags = 0b0001_1110u8; // FEXTRA | FNAME | FCOMMENT | FHCRC
+        let mut header = vec![0x1f, 0x8b, 8, flags, 0, 0, 0, 0, 0, 3];
+        header.extend_from_slice(&4u16.to_le_bytes()); // XLEN
+        header.extend_from_slice(&[0x41, 0x42, 0x02, 0x00]); // one subfield, not interpreted
+        header.extend_from_slice(b"name\0");
+        header.extend_from_slice(b"comment\0");
+        let header_crc = (crc32(&header) & 0xffff) as u16;
+        header.extend_from_slice(&header_crc.to_le_bytes());
+        let header_crc_at = header.len() - 2;
 
-    let mut member = header;
-    member.extend_from_slice(&[0x03, 0x00]); // final fixed block, no data
-    member.extend_from_slice(&crc32(b"").to_le_bytes());
-    member.extend_from_slice(&0u32.to_le_bytes());
-    assert_eq!(decompress(&member).unwrap(), Vec::<u8>::new());
+        let mut member = header;
+        member.extend_from_slice(&[0x03, 0x00]); // final fixed block, no data
+        member.extend_from_slice(&crc32(b"").to_le_bytes());
+        member.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(decompress(&member).unwrap(), Vec::<u8>::new());
 
-    // The same member with the header CRC flipped must be refused, not decoded.
-    member[header_crc_at] ^= 0xff;
-    assert!(matches!(decompress(&member), Err(Error::HeaderCrc { .. })));
+        // The same member with the header CRC flipped must be refused, not decoded.
+        member[header_crc_at] ^= 0xff;
+        assert!(matches!(decompress(&member), Err(Error::HeaderCrc { .. })));
+    });
 }
 
 /// Every proper prefix of a valid member is an error. `frametest.c`'s small-chunk test drives
@@ -225,37 +248,41 @@ fn optional_header_fields_are_skipped() {
 /// is that truncation never passes as success (`-t` would otherwise accept a broken file).
 #[test]
 fn every_prefix_of_a_member_is_refused() {
-    // An empty member is the case where a reader that invents zero bytes for a missing trailer
-    // would accept a cut inside the CRC/ISIZE pair: both checks are zero and so is the output.
-    let payloads: [&[u8]; 2] = [
-        &b"a member long enough to be cut in many places".repeat(4),
-        b"",
-    ];
-    for payload in payloads {
-        let compressed = ruzstd::encoding::deflate::Deflater::new(6)
-            .unwrap()
-            .compress(payload);
-        let bytes = ruzstd::encoding::gzip::wrap(6, &compressed, payload);
-        for cut in 0..bytes.len() {
-            assert!(
-                decompress(&bytes[..cut]).is_err(),
-                "a {} byte member cut to {} of {} bytes decoded",
-                payload.len(),
-                cut,
-                bytes.len()
-            );
+    common::with_deadline("every_prefix_of_a_member_is_refused", 30, move || {
+        // An empty member is the case where a reader that invents zero bytes for a missing trailer
+        // would accept a cut inside the CRC/ISIZE pair: both checks are zero and so is the output.
+        let payloads: [&[u8]; 2] = [
+            &b"a member long enough to be cut in many places".repeat(4),
+            b"",
+        ];
+        for payload in payloads {
+            let compressed = ruzstd::encoding::deflate::Deflater::new(6)
+                .unwrap()
+                .compress(payload);
+            let bytes = ruzstd::encoding::gzip::wrap(6, &compressed, payload);
+            for cut in 0..bytes.len() {
+                assert!(
+                    decompress(&bytes[..cut]).is_err(),
+                    "a {} byte member cut to {} of {} bytes decoded",
+                    payload.len(),
+                    cut,
+                    bytes.len()
+                );
+            }
         }
-    }
+    });
 }
 
 /// `example.c`'s `hello, hello!` through the gzip container, which is this crate's surface; the
 /// zlib wrapper the original uses is not implemented because the reference never asks for it.
 #[test]
 fn example_cs_hello_round_trips() {
-    let payload = b"hello, hello!";
-    let compressed = ruzstd::encoding::deflate::Deflater::new(6)
-        .unwrap()
-        .compress(payload);
-    let bytes = ruzstd::encoding::gzip::wrap(6, &compressed, payload);
-    assert_eq!(decompress(&bytes).unwrap(), payload);
+    common::with_deadline("example_cs_hello_round_trips", 30, move || {
+        let payload = b"hello, hello!";
+        let compressed = ruzstd::encoding::deflate::Deflater::new(6)
+            .unwrap()
+            .compress(payload);
+        let bytes = ruzstd::encoding::gzip::wrap(6, &compressed, payload);
+        assert_eq!(decompress(&bytes).unwrap(), payload);
+    });
 }

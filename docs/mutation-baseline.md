@@ -2283,6 +2283,8 @@ XXH64 кадров сняты с `zstd 1.6.0` (`build-bullseye`), совпаде
 арифметики `Bits::stream_pos` (сводка называла их «константы (строка вне функции)»; на деле
 это `:519:18` и `:519:32`). Таймауты не менялись.
 
+Продолжение по q6 (`edcc11a`) — раздел «`decoding/inflate/mod.rs` — q6» в конце документа.
+
 ### Долг `decoding/sequence_section_decoder.rs`: закрыто тестами (снимок `84695de`)
 
 Исходный замер: 181 сайт, 147 caught / 29 missed / 2 timeout / 3 unviable, score 0.826
@@ -5033,3 +5035,49 @@ score 0.942** (3923/4162). С учётом 5 `missed`, убитых тестам
 Гейты: `cargo fmt --all -- --check` — чисто; `bash scripts/tests.sh` — **1257 passed, 0 failed**
 (16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено; corpus 90/90
 (`tests::decode_corpus::test_decode_corpus_files` зелёный).
+
+## `decoding/inflate/mod.rs` — q6 (снимок `edcc11a`): 11 timeout закрыты deadline-обёрткой, floor 0.971
+
+Перезамер q6 на `edcc11a`: **208 сайтов, 188 caught / 6 missed / 11 timeout / 3 unviable,
+score 0.917** (в q5 на `84695de` было 186 / 11 / 8 / 3, 0.907; тесты `starts_with_frame` уже
+в снимке). Продуктовый код файла между `84695de` и `edcc11a` не менялся — только тесты.
+
+Все 11 `timeout` — мутанты-петли прогресса, вешавшие `gzip_decoder.rs` / `gzip_upstream.rs`
+до 300-секундного потолка cargo-mutants (оба таргета в поверхности
+`.cargo/mutants-codecs.toml`):
+
+- `decompress` `:165:16`: `offset += consumed` → `offset *= consumed`;
+- `decompress_member` `:172:5` (fn-level): → `Ok((vec![], 0))`, `Ok((vec![0], 0))`,
+  `Ok((vec![1], 0))`;
+- `copy_match`: `:435:18` `filled < length` → `==` / `<=`; `:436:39` `-` → `/`;
+  `:436:57` `-` → `+` / `/`; `:439:16` `filled += chunk` → `*=`;
+- `Bits::stream_pos` `:519:9` (fn-level): → `0`.
+
+Что сделано (только тесты):
+
+- в `ruzstd/tests/common/mod.rs` добавлен helper `with_deadline` (30 с, `std::thread::spawn`
+  + `catch_unwind` + `recv_timeout`; паника из потока пробрасывается через `resume_unwind`,
+  по таймауту `eprintln!` и `exit(101)`);
+- им обёрнуты все тесты обоих inflate-таргетов: **12** в `ruzstd/tests/gzip_decoder.rs` и
+  **6** в `ruzstd/tests/gzip_upstream.rs` (18 тестов; `gzip_zlib.rs` только пишет кадры и
+  inflate не вызывает). Тела перенесены в `move ||`-замыкания, свои данные у каждого теста.
+
+Шесть `missed` q6 — те же эквивалентные сайты, что и в q5: `dynamic_tables` `:329:31`
+(`286 + 30` → `*`), `inflate_codes` `:398:18` и `:408:18` (`extra > 0` → `>=`),
+`Bits::stream_pos` `:519:18` (`-` → `+`), `:519:32` (`/` → `%`, `/` → `*`). Аргументы — в
+`docs/mutation-equivalents.md`; каждый применён поодиночке в контейнере
+`rust:1.99.1-bullseye` с монтированием эталона и прогнан по всей поверхности кодеков (7
+таргетов): **6/6 — `rc=0`, все тесты зелёные** (база до мутаций зелёная).
+
+Локальная проверка timeout-мутантов там же, по одному с откатом файла: **11/11 — `rc=101`
+за ~31 с** каждый (`error: test failed`, срабатывает 30-секундный дедлайн), без внешнего
+300-секундного таймаута/`RC=124`. В логах q6 те же строки давали `TIMEOUT`; других
+не-воспроизводимых зависаний нет.
+
+Ожидаемый итог после закрытия: **199 caught / 6 missed / 0 timeout / 3 unviable,
+score 0.971** (199/205; все 6 оставшихся `missed` эквивалентны). Полный перезамер не
+запускался (очередей нет), не измерено.
+
+Гейты: `cargo fmt --all -- --check` — чисто; `bash scripts/tests.sh` — **1257 passed,
+0 failed** (16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено;
+corpus 90/90 (`corpus-parity: 90 of 90 byte-identical`).

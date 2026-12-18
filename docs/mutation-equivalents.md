@@ -269,7 +269,7 @@ score 0.887). После закрытия тестами q7 остаются 27 
 | `decoding/frame_decoder.rs` | `decode_all` `:1180:86` | `*` -> `+` в `UptoBytes(1024 * 1024)` (порог 2048) | `decode_all` повторяет `decode_blocks` + `read` до `is_finished` или `TargetTooSmall`; меньший порог меняет только число итераций внутреннего цикла, а не итог и не порядок ошибок |
 | `decoding/frame_decoder.rs` | `decode_all` `:1180:86` | `*` -> `/` в `UptoBytes(1024 * 1024)` (порог 1) | то же: порог 1 байт меняет только дробление работы между итерациями; вывод, счётчики и `TargetTooSmall` те же |
 
-## `decoding/inflate/mod.rs` (`cargo-mutants`, снимок `84695de`)
+## `decoding/inflate/mod.rs` (`cargo-mutants`, снимки `84695de` / `edcc11a`)
 
 После тестов `starts_with_frame` в `ruzstd/tests/gzip_decoder.rs` остаются 6 `MISS`, которые не
 различают входы. Строки — из снимка `84695de`. Три из них сводка замера назвала «константы
@@ -283,6 +283,16 @@ score 0.887). После закрытия тестами q7 остаются 27 
 | `decoding/inflate/mod.rs` | `Bits::stream_pos` `:519:18` | `-` -> `+` в `self.pos - (self.count / 8) as usize` | в каждом из трёх вызовов `stream_pos` значение `count` равно нулю. В `read_header` `start` берётся у нового читателя (`count = 0`), а `crc_position` — после полей, кратных 8 битам, которые при `count = 0` загружают ровно столько байт, сколько читают, и возвращают `count` к 0. В `decompress_member` вызов стоит после `take(32)` и `take(32)`: `align` оставляет `count` кратным 8 и не больше 16, а `need(32)` добирает ровно до 32, после `drop(32)` снова 0. Поэтому `pos - 0 == pos + 0` |
 | `decoding/inflate/mod.rs` | `Bits::stream_pos` `:519:32` | `/` -> `%` в `(self.count / 8)` | тот же инвариант `count == 0`: `0 / 8 == 0 % 8 == 0`, результат `pos` |
 | `decoding/inflate/mod.rs` | `Bits::stream_pos` `:519:32` | `/` -> `*` в `(self.count / 8)` | `0 / 8 == 0 * 8 == 0`, результат `pos` |
+
+В q6 на снимке `edcc11a` (208 сайтов, 188 caught / 6 missed / 11 timeout / 3 unviable)
+выжившие `missed` — ровно эти шесть строк; продуктовый код файла между `84695de` и `edcc11a`
+не менялся. Каждый из шести мутантов применён поодиночке в контейнере
+`rust:1.99.1-bullseye` (эталон смонтирован) и прогнан по всей поверхности
+`.cargo/mutants-codecs.toml` (7 таргетов) с deadline-обёрткой: **6/6 — `rc=0`, все тесты
+зелёные** (база до мутаций зелёная), эквивалентность подтверждена прогоном. Одиннадцать
+`timeout` q6 — петли прогресса (`decompress` `:165:16`, `decompress_member` `:172:5` ×3,
+`copy_match` `:435:18` ×2, `:436:39`, `:436:57` ×2, `:439:16`, `Bits::stream_pos` `:519:9`);
+они закрыты deadline-обёрткой, см. `docs/mutation-baseline.md`.
 
 ## `decoding/sequence_section_decoder.rs` (`cargo-mutants`, снимки `84695de` / `693bddf`)
 

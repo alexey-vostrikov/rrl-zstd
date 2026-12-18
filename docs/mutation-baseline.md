@@ -5598,6 +5598,7 @@ byte-identical**.
 | `ruzstd/src/encoding/parameters.rs` | 355 | 300 | 41 | 0 | 14 | 0.880 | 300/41/0/14 = 0.880 |
 | `ruzstd/src/encoding/frame_compressor.rs` | 354 | 301 | 13 | 0 | 40 | 0.959 | 301/13/0/40 = 0.959 |
 | `ruzstd/src/encoding/ldm.rs` | 306 | 278 | 18 | 0 | 10 | 0.939 | 278/18/0/10 = 0.939 |
+| `ruzstd/src/encoding/lz4/mod.rs` | 278 | 239 | 27 | 0 | 12 | 0.898 | 239/27/0/12 = 0.899 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5625,3 +5626,10 @@ byte-identical**.
 `#[cfg(feature = "instrumentation")]` (строки 863–887). Прогноз `2.2.50` «266/4/0/10 = 0.985»
 был сформулирован неверно (считал фантомы вне знаменателя и 4 missed вместо 18); фактический
 floor файла — **0.939**.
+
+`encoding/lz4/mod.rs` (278 сайтов, поверхность `mutants-codecs`): **239/27/0/12 = 0.898**
+(239/266) — оба бывших timeout-петли (`Fast::compress :242:32`, `wrap :380:13`) и ещё два
+сайта перешли в caught; 27 missed — 4 `Fast::hash_at` (ветка big-endian на x86_64 не
+исполняется) + 23 арифметических эквивалентных в `Fast::compress`/`wrap`, все описаны в
+`docs/mutation-equivalents.md` (раздел `encoding/lz4`). Прогноза `2.2.48` по этому файлу не
+было (был вывод «остальные 27 эквивалентны»), факт его подтверждает.

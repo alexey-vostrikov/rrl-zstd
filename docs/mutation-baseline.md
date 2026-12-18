@@ -4643,3 +4643,36 @@ score 0.919** (в q5 было 0.639). Из 51 `missed`:
 Ожидаемый итог после закрытия: **596 caught / 32 missed / 0 timeout / 14 unviable,
 score 0.949** (596/628). Полный перезамер не запускался (очередей нет); тесты добавляют
 11 функций в `mod mutation_debt` (`ruzstd/src/encoding/blocks/compressed.rs`).
+
+## `encoding/parameters.rs` — q7 (снимок `edcc11a`): 5 сайтов закрыты тестом
+
+Перезамер q7 на `edcc11a`: **355 сайтов, 295 caught / 46 missed / 0 timeout / 14 unviable,
+score 0.865** (в q5 было 0.625: 213 caught / 128 missed). Из 46 `missed`:
+
+- **41** — эквивалентные/недостижимые из `docs/mutation-equivalents.md`: `default_parameters`
+  15 (было 20), `for_numeric_level` 14, `adjusted_to_source` 6, `with_window_log_and_dict` 3,
+  `for_named_level` 2, `Strategy::opt_level` 1;
+- **5** — не эквивалентны на границе с обёрткой `u64` в `default_parameters`:
+  `:795:43` (`dict == 0` -> `!=`), `:802:53` (`1 << 31` -> `1 >> 31`), `:805:49`
+  (`- 1` -> `+ 1` и `- 1` -> `/ 1`) и `:805:62` (`+ 1` -> `* 1`). Прежние объяснения
+  эквивалентности считали, что `dictAndWindowSize` не меньше `windowLog`; это верно только
+  пока `dict <= MAX_WINDOW_RESIZE` или первая половина `adjust` не пропущена. При
+  `dict = 2^64 - 2^W + k` (W — `windowLog` строки, `dict > MAX_WINDOW_RESIZE`) первая половина
+  пропускается, `dict + window_size` в `u64` оборачивается в малое `k`, и `else`-ветка
+  `highbit32(d - 1) + 1` даёт `D = ceil(log2 k)`. Каждая из пяти мутаций меняет этот `D` или
+  его ветку и тем самым `chainLog`/`hashLog` — кроме `:805:49` `/ 1`, где различие только при
+  степенях двойки (`k = 2, 4, 16`), но оно тоже есть.
+
+Новый тест `default_parameters_wrapped_dictionary_matches_the_reference` — 30 строк
+`(level, window_log, k)` для уровней 1/3/5/9/19 и `k` 2/3/4/5/16/17; ожидаемые семь полей
+сняты с zstd 1.6.0 (`build-bullseye`, `ZSTD_getCParams(level, 1, dict)`). Каждый из пяти
+сайтов проверен поодиночке в контейнере `rust:1.99.1-bullseye` с откатом файла и фильтром
+только нового теста — все **KILLED**. Остальные 41 сайт q7 прогнаны на расширенной сетке
+входов (включая `dict` около `u64::MAX` с `catch_unwind`) — выводы не меняют, 41 остаётся
+эквивалентным.
+
+Ожидаемый итог после закрытия: **300 caught / 41 missed / 0 timeout / 14 unviable,
+score ~0.880** (300/341). Полный перезамер не запускался (очередей нет).
+
+Гейты: `cargo fmt --all -- --check` чисто; `bash scripts/tests.sh` — 1237 passed,
+0 failed (16 в `mt_pool`), 13 сравнений (10 single + 3 mt), 0 пропущено.

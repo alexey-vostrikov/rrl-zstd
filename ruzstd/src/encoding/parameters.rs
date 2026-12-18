@@ -3302,4 +3302,74 @@ mod tests {
             CompressionParameters::for_size(CompressionLevel::Default, Some(1 << 30))
         );
     }
+
+    /// A dictionary whose size wraps `dict + window_size` around `u64` reaches the reference's
+    /// `ZSTD_adjustCParams_internal` `else` branch with a small `dictAndWindowSize`. The
+    /// reference still caps `hashLog` at `D + 1` and `chainLog` at `D` (`D = highbit32(d - 1) + 1`),
+    /// even when `d` is only a few bytes. All rows below were read from zstd 1.6.0
+    /// (`build-bullseye`, `ZSTD_getCParams(level, 1, dict)`); the dictionary is
+    /// `2^64 - 2^window_log + k`, so adding the row's window leaves exactly `k`.
+    #[test]
+    fn default_parameters_wrapped_dictionary_matches_the_reference() {
+        const fn p(
+            window_log: u32,
+            chain_log: u32,
+            hash_log: u32,
+            search_log: u32,
+            min_match: u32,
+            target_length: u32,
+            strategy: u8,
+        ) -> DefaultParameters {
+            DefaultParameters {
+                window_log,
+                chain_log,
+                hash_log,
+                search_log,
+                min_match,
+                target_length,
+                strategy,
+            }
+        }
+        // (level, window_log whose block is subtracted, wrapped remainder k, expected)
+        let cases = [
+            (1, 19, 2, p(19, 1, 2, 1, 7, 0, 1)),
+            (1, 19, 3, p(19, 2, 3, 1, 7, 0, 1)),
+            (1, 19, 4, p(19, 2, 3, 1, 7, 0, 1)),
+            (1, 19, 5, p(19, 3, 4, 1, 7, 0, 1)),
+            (1, 19, 16, p(19, 4, 5, 1, 7, 0, 1)),
+            (1, 19, 17, p(19, 5, 6, 1, 7, 0, 1)),
+            (3, 21, 2, p(21, 1, 2, 1, 5, 0, 2)),
+            (3, 21, 3, p(21, 2, 3, 1, 5, 0, 2)),
+            (3, 21, 4, p(21, 2, 3, 1, 5, 0, 2)),
+            (3, 21, 5, p(21, 3, 4, 1, 5, 0, 2)),
+            (3, 21, 16, p(21, 4, 5, 1, 5, 0, 2)),
+            (3, 21, 17, p(21, 5, 6, 1, 5, 0, 2)),
+            (5, 21, 2, p(21, 1, 2, 3, 5, 2, 3)),
+            (5, 21, 3, p(21, 2, 3, 3, 5, 2, 3)),
+            (5, 21, 4, p(21, 2, 3, 3, 5, 2, 3)),
+            (5, 21, 5, p(21, 3, 4, 3, 5, 2, 3)),
+            (5, 21, 16, p(21, 4, 5, 3, 5, 2, 3)),
+            (5, 21, 17, p(21, 5, 6, 3, 5, 2, 3)),
+            (9, 22, 2, p(22, 1, 2, 4, 5, 16, 5)),
+            (9, 22, 3, p(22, 2, 3, 4, 5, 16, 5)),
+            (9, 22, 4, p(22, 2, 3, 4, 5, 16, 5)),
+            (9, 22, 5, p(22, 3, 4, 4, 5, 16, 5)),
+            (9, 22, 16, p(22, 4, 5, 4, 5, 16, 5)),
+            (9, 22, 17, p(22, 5, 6, 4, 5, 16, 5)),
+            (19, 23, 2, p(23, 2, 2, 7, 3, 256, 9)),
+            (19, 23, 3, p(23, 3, 3, 7, 3, 256, 9)),
+            (19, 23, 4, p(23, 3, 3, 7, 3, 256, 9)),
+            (19, 23, 5, p(23, 4, 4, 7, 3, 256, 9)),
+            (19, 23, 16, p(23, 5, 5, 7, 3, 256, 9)),
+            (19, 23, 17, p(23, 6, 6, 7, 3, 256, 9)),
+        ];
+        for (level, window_log, k, expected) in cases {
+            let dict = 0usize.wrapping_sub(1usize << window_log).wrapping_add(k);
+            assert_eq!(
+                expected,
+                default_parameters(level, Some(1), dict),
+                "level {level}, dict {dict} wraps a {window_log}-bit window to {k}"
+            );
+        }
+    }
 }

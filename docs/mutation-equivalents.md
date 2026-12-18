@@ -452,7 +452,7 @@ fn/векторные ветви. Ниже — места, где выживши
 | файл | место | мутация | почему эквивалентна / ненаблюдаема |
 |---|---|---|---|
 | `encoding/match_generator.rs` | `BtTree::prepare` `:2143` | `2 * nodes + 1` условие: `*`→`+`, `*`→`/`, `+`→`*`, `+`→`-` | меняется только условие «переаллоцировать или занулить»; обе ветви дают нулевой `Vec` длины `2 * nodes + 1` (аллокация `:2144` не мутирует), `mask = nodes - 1` в обеих формах совпадает, наблюдаемое состояние таблицы то же; меняется лишь аллокация |
-| `encoding/match_generator.rs` | `MatchGenerator::short_eq` `:6432`–`:6442` | delete match arm `0`, `1`, `2`, `3`, `4`, `5..=8` (6 сайтов) | все удалённые армы — только ускоренные формы проверки равенства; fallback `_ => common_prefix_len(a, b) == a.len()` на тех же входах возвращает тот же `bool` (существующий `short_eq_agrees_with_bytewise_over_every_length` покрывает длины 0..16) |
+| `encoding/match_generator.rs` | `MatchGenerator::short_eq` `:6432:13`, `:6433:13`, `:6434:13`, `:6435:13`, `:6438:13`, `:6442:13` | delete match arm `0`, `1`, `2`, `3`, `4`, `5..=8` (6 сайтов) | все удалённые армы — только ускоренные формы проверки равенства; fallback `_ => common_prefix_len(a, b) == a.len()` на тех же входах возвращает тот же `bool` (существующий `short_eq_agrees_with_bytewise_over_every_length` покрывает длины 0..16) |
 | `encoding/match_generator.rs` | `HashChain::trim_front` `:4193` | `<`→`<=`, `<`→`==` | при `next_to_update == dropped` ветка пишет `dropped`, то есть уже стоящее значение; для остальных значений сравнения совпадают со строгим `<` |
 | `encoding/match_generator.rs` | `BtTree::lowest_match_index` `:2105` | `>`→`>=` | при `curr - lowest_valid == reach` ветка `curr - reach` равна `lowest_valid`, то есть другому плечу; остальные значения не меняются |
 | `encoding/match_generator.rs` | `BtTree::best_match_within` `:2864` | `self.next_to_update - pos` → `+` (и `/` в соседнем мутанте) в аргументе `counters::tree_ahead` | счётчики — no-op на поставляемой поверхности (`instrumentation` не входит в замер), аргумент не читается и состояния не меняет |
@@ -669,7 +669,7 @@ fn/векторные ветви. Ниже — места, где выживши
 | `encoding/match_generator.rs` | `fast_dict_range_in` `:7491:43` | `found_curr + 2 + FAST_HASH_READ` → `found_curr - 2 + ...` | исходное условие всегда истинно: матч заканчивается на `ip0 = at + len >= found_curr + 4`, а `ip0 <= ilimit = iend - 8 <= buf.len - 8`, значит `found_curr + 10 <= dropped + buf.len`; мутант `found_curr + 6` тоже истинен и не переполняется при `found_curr >= 2` |
 | `encoding/match_generator.rs` | `fast_dict_range_in` `:7496:41`, `:7496:48` | `ip0 >= 2 && ip0 - 2 + 8 <= iend`: `&&`→`\|\|`; `-`→`/` | оба операнда истинны на каждом входе: `ip0` после матча ≥ 4 ≥ 2, `ip0 - 2 + 8 = ip0 + 6 <= iend - 2`; `ip0 / 2 + 8 <= (iend - 8)/2 + 8 = iend/2 + 4 <= iend` при `iend >= 8`. Запись тела не меняется |
 | `encoding/match_generator.rs` | `fast_dict_range_in` `:7512:44`, `:7512:48` (×2), `:7513:37`, `:7513:52` (×2) | chase-цикл: `ip0 + 4 > iend` (`+`→`-`, `>`→`==`/`>=`) и `rep_idx + 4 > buf.len()` (`\|\|`→`&&`, `>`→`==`/`>=`) | цикл идёт под `while ip0 <= ilimit = iend - 8`, `rep_idx = ip0 - offset2 < ip0`; поэтому `ip0 ± 4 < iend <= buf.len` и `rep_idx + 4 < ip0 + 4 <= iend - 4 < buf.len`. Все сравнения ложны, `false && false == false`; выход определяют `overlap`/`read32` |
-| `encoding/match_generator.rs` | `fast_range_in` `:7654:17`, `:7654:25` | `iend - start > FAST_HASH_READ`: `-`→`+`, `>`→`>=` | при `iend - start <= 8` имеем `ilimit = iend - 8 <= start`, пара `ip3 = start + step + 1 > ilimit` ломается до хеширования и записей; `anchor = start`, хвост литералов совпадает с ветвью `else if iend > start` |
+| `encoding/match_generator.rs` | `fast_range_in` `:7654:25` | `iend - start > FAST_HASH_READ`: `>`→`>=` | при `iend - start == 8` (и `iend >= 8`) имеем `ilimit = iend - 8 <= start`, пара `ip3 = start + step + 1 > ilimit` ломается до хеширования и записей; `anchor = start`, хвост литералов совпадает с ветвью `else if iend > start`. Мутация `:7654:17` (`-`→`+`) не эквивалентна при `iend < 8`: в этом случае `ilimit = iend - 8` переполняется, и она убита тестом `fast_range_in_segment_below_hash_read_stays_literals` десятого захода |
 | `encoding/match_generator.rs` | `fast_range_in` `:7699:59`, `:7700:26` (×2), `:7889:32`, `:7890:33`, `:7890:39`, `:7890:43`, `:7891:33`, `:7891:53`, `:7893:28`, `:7893:39`, `:7900:40` (×3), `:7901:37`, `:7901:43` (×2), `:7901:47`, `:7902:37`, `:7902:57`, `:7911:42` (×2), `:7928:42` (×2), `:7973:32`, `:7974:33`, `:7974:39`, `:7974:43`, `:7975:33`, `:7975:53`, `:7977:28`, `:7977:39`, `:7982:40` (×3), `:7983:37`, `:7983:43` (×2), `:7983:47`, `:7984:37`, `:7984:57`, `:7993:42` (×2), `:8004:42` (×2) | 45 мутаций мёртвой ветки прикреплённого словаря (`source_floor`, `source_ok`, `attach_dict`, `from_dict`, `dict_low` ternary) | `fast_range_in` начинается с `if !fast.dict_table.is_empty() { return fast_dict_range_in(...) }`, поэтому `attach_dict = !dict_table.is_empty()` в остатке функции всегда `false`; блок `if !source_ok && attach_dict` и ветка `dict_low - dropped` недостижимы, `dict_table` пуст (`fast_dict_candidate` → `None`), а `source_ok` читается только в этой мёртвой ветке — окончательная приёмка кандидата ниже повторно вычисляет условия `at >= source_floor`, `at + 4 <= iend`, `read32(...) == read32(...)` |
 | `encoding/match_generator.rs` | `fast_range_in` `:7863:37` (×2), `:7938:37`, `:8014:37` | `len += 1` в catch-up (`*=1`, `-=1` в одиночном `if`) | тот же пересчёт уже подтверждённых равных байт в `count_forward_fast`: сдвиг старта назад на 1–2 байта внутри `read32`/catch-up не меняет итоговую длину и конец матча |
 | `encoding/match_generator.rs` | `fast_range_in` `:8087:37`, `:8087:44` | `ip0 >= 2 && ip0 - 2 + 8 <= iend`: `&&`→`\|\|`, `-`→`/` | после матча `ip0 >= 4 >= 2` и `ip0 + 6 <= iend - 2 < iend`; `ip0/2 + 8 <= iend/2 + 4 <= iend` при `iend >= 8`; оба операнда всегда истинны, тело выполняется одинаково |
@@ -858,7 +858,6 @@ HashChain::insert_range, limited_cursor. Все 444 записи локальн�
 | `encoding/match_generator.rs` | `BtTree::descend` `:2336:53` | `<` → `<=` при сравнении байт | до этой строки `common_prefix_len_from` остановился на несовпадающем байте (равенство до конца `iend` отсечено `break` выше), поэтому байты различны и `<`/`<=` выбирают одну ветку |
 | `encoding/match_generator.rs` | `BtTree::insert_bt1` `:2401:40` | `best_length > 384` → `>=` | при `best_length == 384` исходно `positions = 0`, а мутант даёт `192.min(384 - 384) = 0`; результат тот же |
 | `encoding/match_generator.rs` | `BtTree::get_dict_matches` `:2554:35` | `self.mask < high - low` → `<=` | при `mask == high - low` исходная `else` даёт `low`, мутант даёт `high - mask == low`; то же значение |
-| `encoding/match_generator.rs` | `BtTree::get_dict_matches` `:2581:48` | `curr + match_length == iend` → `curr - match_length == iend` | `curr < iend`, поэтому `curr - match_length < iend` и мутантное равенство ложно; если исходное равенство истинно, сразу ниже стоит `if curr + match_length >= iend { break; }`, который ломает цикл в обоих вариантах; между строками нет наблюдаемых изменений |
 | `encoding/match_generator.rs` | `BtTree::get_dict_matches` `:2598:28` | `data[m_rel] < data[c_rel]` → `<=` | `count_forward` перед строкой останавливается на несовпадении (случай `curr + match_length == iend` отсечён строкой `:2593`), поэтому байты различны; ветки совпадают |
 | `encoding/match_generator.rs` | `BtTree::get_all_matches` `:2643:54` (×2) | `next_to_update - curr` → `+`/`/` в аргументе `counters::tree_ahead` | без `instrumentation` `counters::tree_ahead(_n: usize)` — пустая inline-функция, аргумент не читается |
 | `encoding/match_generator.rs` | `BtTree::get_all_matches` `:2780:33` | `match_length > match_end_idx - match_index` → `>=` | при равенстве присваивается то же значение `match_end_idx` |
@@ -878,3 +877,31 @@ HashChain::insert_range, limited_cursor. Все 444 записи локальн�
 | `encoding/match_generator.rs` | `MatchGenerator::count_match_back_at` `:6413:16` | `pre > 0` → `>=` | `offset == 0` отсечён выше, `limit >= 4`, значит `pre = min(offset, 4, limit) >= 1`; `pre > 0` и `pre >= 0` обе истинны |
 | `encoding/match_generator.rs` | `MatchGenerator::mismatch_chunks` `:6589:13` | `count * N` → `/ N` | обе формы возвращают позицию первого несовпадения/конца: исходная `off = k*N` и хвост с `off`, мутант начинает хвост с меньшего `off' = k/N`, но все байты до первого несовпадения равны, и `off' + (m - off') == m == off + (m - off)` |
 | `encoding/match_generator.rs` | `MatchGenerator::slides_at` `:9416:30` | `period > 0` → `>=` | при `period == 0` и `offset > 0` `offset.is_multiple_of(0)` в Rust возвращает `false` (для `offset != 0`), поэтому мутант всё равно возвращает `false`; при `offset == 0` оба варианта короткозамыкаются в `false` |
+
+
+## `encoding/match_generator.rs` — десятый заход (снимок q7, `693bddf`)
+
+Перезамер q7 на `693bddf` (4 шарда, `TIMEOUT=300`, `STATE=mut-state-q7`) дал для файла
+**4195 сайтов, 3838 caught / 239 missed / 85 timeout / 33 unviable, score 0.922**.
+Из 239 `missed`:
+- **234** уже описаны эквивалентными/ненаблюдаемыми в таблицах выше (строки q5/q6;
+  `short_eq` delete-arm сайты `:6433`–`:6438` покрыты строкой `:6432:13`–`:6442:13`);
+- **5** сайтов убиты тестами этого захода (по одному локальному прогону в контейнере
+  `rust:1.99.1-bullseye`, с откатом):
+  `fast_range_in :7654:17` (`-`→`+`, `iend < 8` переполняет `iend - 8`),
+  `fast_range_in :8007:53` (guard `dropped + m0 >= prefix` → `false`),
+  `fast_range_in :8007:86` (`prefix - dropped` → `prefix + dropped`),
+  `dfast_range_in :8868:47` (`match_start > anchor` → `>=`),
+  `BtTree::get_dict_matches :2581:48` (`curr + match_length == iend` →
+  `curr - match_length == iend`, переполняется при `curr < match_length`).
+  Первый (`:7654:17`) и последний (`:2581:48`) пункты снимают прежние записи об
+  эквивалентности `:7654` и `:2581:48`, которые не учитывали переполнение в `debug`-сборке;
+- **85 timeout** — мутанты-петли/зависания существующих lib-тестов; они не считаются
+  ни убитыми, ни эквивалентными и перечислены по функциям в `docs/mutation-baseline.md`
+  (раздел «Десятый заход»).
+
+Новые тесты десятого захода (`mod mutation_debt`, 120 → 124 теста):
+`fast_range_in_segment_below_hash_read_stays_literals`,
+`fast_range_ext_second_probe_floor_guards`,
+`dfast_ext_short_match_at_anchor_does_not_catch_up`,
+`btree_get_dict_matches_small_curr_end_check_does_not_underflow`.

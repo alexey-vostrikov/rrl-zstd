@@ -28255,4 +28255,110 @@ mod mutation_debt {
             assert_eq!(dropped + 2, dfast.next_to_update);
         }
     }
+
+    // --- Tenth pass: q7 residual missed sites with reachable edge guards ----------------------
+
+    #[test]
+    fn fast_range_in_segment_below_hash_read_stays_literals() {
+        // The first flat block can be shorter than the eight-byte key read: positions start at
+        // WINDOW_START_INDEX (2), so a five-byte block ends at iend = 7 < 8. The original skips
+        // the loop and returns one literal run; `iend - start` -> `iend + start` enters the block
+        // and underflows `ilimit = iend - FAST_HASH_READ`.
+        let mut fast = FastWindow::with_hash_log_and_step(1 << 16, 5, 10, true, 2);
+        fast.buf = alloc::vec![0u8, 0u8, b'a', b'b', b'c', b'd', b'e'];
+        fast.cur_len = 5;
+        fast.mls = 5;
+        fast.min_emit = 5;
+        let (_digest, seqs) = collect_fast_range(fast, [1, 4, 8], 2, 7, false);
+        assert_eq!(alloc::vec![(5usize, 0usize, 0usize, 0u32)], seqs);
+    }
+
+    #[test]
+    fn fast_range_ext_second_probe_floor_guards() {
+        // Second hash probe (ip0 = start + 1) in a streaming extDict segment: the working-table
+        // candidate sits in the prefix (`dropped + m0 >= prefix`). The floor is the prefix's
+        // first byte (`prefix - dropped`), and a candidate exactly there must not catch up
+        // backwards, while one further in may absorb exactly one byte up to `anchor`.
+        let dropped = 1001usize;
+        let start = 38usize;
+        let window = 500usize;
+        let query = start + 1;
+        let mut results = alloc::vec::Vec::new();
+        for cand_local in [1usize, 10usize] {
+            let mut buf = battery_xorshift(0x7a11 + cand_local as u64, 210);
+            battery_plant_buf(&mut buf, query, cand_local, 16);
+            buf[query + 16] = buf[cand_local + 16] ^ 0x33;
+            buf[query - 1] = buf[cand_local - 1];
+            // Keep the two probe positions in different hash slots, preserving the planted run.
+            let mut tweak = 0u8;
+            while fast_hash(&buf, start, 5, 10) == fast_hash(&buf, query, 5, 10) {
+                tweak = tweak.wrapping_add(1);
+                buf[start + 8] = tweak;
+                buf[cand_local + 7] = tweak;
+            }
+            let mut fast = FastWindow::with_hash_log_and_step(window, 5, 10, true, 2);
+            fast.buf = buf;
+            fast.dropped = dropped;
+            fast.cur_len = 172;
+            fast.mls = 5;
+            fast.min_emit = 5;
+            let h = fast_hash(&fast.buf, query, fast.mls, fast.hlog);
+            fast.table[h] = (dropped + cand_local + 1) as u32;
+            let (_digest, seqs) = collect_fast_range(fast, [0, 0, 0], start, 210, false);
+            assert!(!seqs.is_empty(), "cand={}", cand_local);
+            results.push((seqs[0].0, seqs[0].1, seqs[0].2, seqs[0].3));
+        }
+        // cand at `prefix - dropped == 1`: no backward catch-up (strict `m0 > floor`).
+        assert_eq!((1usize, 38usize, 16usize, 41u32), results[0]);
+        // cand at 10: one byte absorbed; `prefix - dropped` -> `prefix + dropped` would drop it.
+        assert_eq!((0usize, 29usize, 17usize, 32u32), results[1]);
+    }
+
+    #[test]
+    fn dfast_ext_short_match_at_anchor_does_not_catch_up() {
+        // In the extDict short-table branch, a match starting exactly at `anchor` must not run
+        // the backward catch-up even when the byte before it matches: `match_start > anchor`,
+        // not `>=` (the `>=` form produces a slice before the anchor and panics).
+        let cand = 201usize;
+        let ip = 250usize;
+        let mut buf = battery_xorshift(0x7a12, 300);
+        let four = [buf[ip], buf[ip + 1], buf[ip + 2], buf[ip + 3]];
+        buf[cand..cand + 4].copy_from_slice(&four);
+        buf[cand + 4] = buf[ip + 4] ^ 0xff;
+        buf[cand - 1] = buf[ip - 1];
+        let mut dfast = dfast_window_for(buf, 0, 50, 100, (10, 10));
+        dfast.mls = 5;
+        dfast.frame_start = 2;
+        dfast.segment_start = ip;
+        dfast.contiguous = false;
+        dfast.frame_opens = false;
+        dfast.dict_low = 0;
+        dfast.dict_end = 0;
+        let h = fast_hash(&dfast.buf, ip, dfast.mls, dfast.hbits_s);
+        dfast.table_short[h] = cand as u32;
+        let (_digest, seqs) = collect_dfast_range(dfast, [0, 0, 0], ip, 300, false);
+        assert!(!seqs.is_empty());
+        assert_eq!((0usize, 49usize, 4usize, 52u32), seqs[0]);
+    }
+
+    #[test]
+    fn btree_get_dict_matches_small_curr_end_check_does_not_underflow() {
+        // A two-byte dictionary at absolute 2..4 and the source starting at 4: a dictionary
+        // match can be longer than `curr`, so the end check must be `curr + match_length == iend`.
+        // `curr - match_length` underflows on this valid tiny-dictionary state.
+        let data = alloc::vec![0x41u8; 98];
+        let mut tree = bt_ready(8, 7, 1 << 16, 16);
+        tree.base = 2;
+        let curr = 4usize;
+        let iend = 2 + data.len();
+        let h = fast_hash(&data, curr - tree.base, 4, tree.hash_log);
+        tree.hash[h] = 3u32;
+        let mut out = alloc::vec::Vec::new();
+        tree.get_dict_matches(&data, curr, iend, 0, 16, 4, 2, 4, &mut out);
+        let triples: alloc::vec::Vec<(u32, u32, u32)> = out
+            .iter()
+            .map(|m| (m.off_base, m.offset, m.length))
+            .collect();
+        assert_eq!(alloc::vec![(4u32, 1u32, 96u32)], triples);
+    }
 }

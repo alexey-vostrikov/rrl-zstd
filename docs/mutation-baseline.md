@@ -4410,3 +4410,200 @@ mutants report` дедуплицирует 6 повторов описания.
 | `edcc11a` | `ruzstd/src/fse/mod.rs` | 30 | 30 | 0 | 0 | 0 | 1.000 |
 | `edcc11a` | `ruzstd/src/huff0/mod.rs` | 17 | 17 | 0 | 0 | 0 | 1.000 |
 | `edcc11a` | `ruzstd/src/xxhash32.rs` | 2 | 2 | 0 | 0 | 0 | 1.000 |
+
+
+## Десятый заход в `match_generator.rs`: разбор q7-остатка (снимок `693bddf`, q7)
+
+Полный перезамер не запускался (новых очередей нет; снимок q7 на `693bddf` уже после заходов
+1–9). Числа ниже — из `STATE=mut-state-q7`, 4 шарда, `TIMEOUT=300`:
+**4195 сайтов, 3838 caught / 239 missed / 85 timeout / 33 unviable, score 0.922**
+(в q5 было 0.606: 2522/1571/69/33). Дедупликация: 6 повторов описания в логах
+перезапущенных шардов.
+
+Разбор 239 `missed` (локально по списку `~/.cache/rrl/mut-state-q7/logs/shard*_match_generator.rs.log`):
+- **234** — уже классифицированы эквивалентными/ненаблюдаемыми в `docs/mutation-equivalents.md`
+  (строки q5/q6; все 234 проверены сопоставлением места и описания мутации, включая
+  диапазон `short_eq` `:6432`–`:6442`);
+- **5** — убиты тестами десятого захода (по одному локальному прогону в контейнере
+  `rust:1.99.1-bullseye`, с откатом после каждого сайта; каждый новый тест падает на своей
+  мутации при запуске только его фильтром):
+  - `MatchGenerator::fast_range_in :7654:17` (`iend - start > 8` → `iend + start > 8`;
+    новый тест `fast_range_in_segment_below_hash_read_stays_literals`, `iend=7` переполняет
+    `iend - FAST_HASH_READ`);
+  - `MatchGenerator::fast_range_in :8007:53` (guard `dropped + m0 >= prefix` → `false`;
+    `fast_range_ext_second_probe_floor_guards`);
+  - `MatchGenerator::fast_range_in :8007:86` (`prefix - dropped` → `prefix + dropped`;
+    `fast_range_ext_second_probe_floor_guards`);
+  - `MatchGenerator::dfast_range_in :8868:47` (`match_start > anchor` → `>=`;
+    `dfast_ext_short_match_at_anchor_does_not_catch_up`);
+  - `BtTree::get_dict_matches :2581:48` (`curr + match_length == iend` →
+    `curr - match_length == iend`; `btree_get_dict_matches_small_curr_end_check_does_not_underflow`,
+    `curr=4 < match_length=96` переполняет вычитание).
+  Первый (`:7654:17`) и последний (`:2581:48`) до этого стояли в таблице эквивалентных — их
+  аргументы не учитывали переполнение в debug-сборке; записи исправлены.
+- **85** — timeout: мутанты-петли/зависания существующих lib-тестов. Не убиты и не
+  эквивалентны; по функциям ниже.
+
+Ожидаемое состояние после тестов десятого захода (без перезамера): caught 3843,
+missed 234, timeout 85, unviable 33, score ~0.923 (3843/4162).
+
+| функция | q7 missed | из них убито | эквивалент | q7 timeout |
+|---|---:|---:|---:|---:|
+| `MatchGenerator::fast_range_in` | 58 | 3 | 55 | 1 |
+| `MatchGenerator::dfast_range_in` | 33 | 1 | 32 | 0 |
+| `MatchGenerator::dfast_dict_range_in` | 26 | 0 | 26 | 2 |
+| `MatchGenerator::next_sequence_impl` | 8 | 0 | 8 | 13 |
+| `MatchGenerator::fast_dict_range_in` | 19 | 0 | 19 | 1 |
+| `MatchGenerator::opt_pass` | 7 | 0 | 7 | 9 |
+| `BtTree::best_match_within` | 4 | 0 | 4 | 7 |
+| `MatchGenerator::opt_forward_pass` | 1 | 0 | 1 | 10 |
+| `MatchGenerator::short_eq` | 8 | 0 | 8 | 2 |
+| `<impl Matcher for MatchGeneratorDriver>::debug_dump_tree` | 9 | 0 | 9 | 0 |
+| `MatchGenerator::add_data` | 9 | 0 | 9 | 0 |
+| `BtTree::get_all_matches` | 3 | 0 | 3 | 5 |
+| `RowFinder::search` | 5 | 0 | 5 | 1 |
+| `BtTree::prepare` | 4 | 0 | 4 | 0 |
+| `MatchGenerator::combine` | 1 | 0 | 1 | 3 |
+| `MatchGenerator::count_match_back_at` | 4 | 0 | 4 | 0 |
+| `BtTree::descend` | 2 | 0 | 2 | 1 |
+| `BtTree::get_dict_matches` | 3 | 1 | 2 | 0 |
+| `HashChain::find_best` | 2 | 0 | 2 | 1 |
+| `MatchGenerator::common_prefix_len_and_order` | 3 | 0 | 3 | 0 |
+| `MatchGenerator::dfast_fill_dict` | 3 | 0 | 3 | 0 |
+| `MatchGeneratorDriver::load_dictionary_content` | 3 | 0 | 3 | 0 |
+| `counters::trace_pos` | 3 | 0 | 3 | 0 |
+| `BtTree::insert_bt1` | 1 | 0 | 1 | 1 |
+| `MatchGenerator::commit_flat_window` | 2 | 0 | 2 | 0 |
+| `MatchGenerator::fast_fill_dict` | 2 | 0 | 2 | 0 |
+| `OptLdm<'a>::next_match` | 2 | 0 | 2 | 0 |
+| `counters::snapshot` | 2 | 0 | 2 | 0 |
+| `counters::trace` | 2 | 0 | 2 | 0 |
+| `BtTree::lowest_match_index` | 1 | 0 | 1 | 0 |
+| `DFastWindow::append` | 1 | 0 | 1 | 0 |
+| `HashChain::trim_front` | 1 | 0 | 1 | 0 |
+| `MatchGenerator::dfast_fill_copy` | 1 | 0 | 1 | 0 |
+| `MatchGenerator::mismatch_chunks` | 1 | 0 | 1 | 0 |
+| `MatchGenerator::slides_at` | 1 | 0 | 1 | 0 |
+| `OptLdm<'a>::process` | 1 | 0 | 1 | 0 |
+| `counters::reset` | 1 | 0 | 1 | 0 |
+| `ins_trace` | 1 | 0 | 1 | 0 |
+| `seq_trace` | 1 | 0 | 1 | 0 |
+| **итого** | **239** | **5** | **234** | **85** |
+
+Новые test-only тесты в `mod mutation_debt` (120 → **124** теста):
+
+- `fast_range_in_segment_below_hash_read_stays_literals` — первый блок короче 8 байт
+  (`iend=7`), ветка `iend - start > FAST_HASH_READ` не должна входить в цикл;
+- `fast_range_ext_second_probe_floor_guards` — второй hash-probe в extDict-сегменте:
+  кандидат в префиксе на границе `prefix - dropped` и глубже, backward catch-up;
+- `dfast_ext_short_match_at_anchor_does_not_catch_up` — short-матч extDict, начинающийся
+  ровно на `anchor`, не должен делать backward catch-up;
+- `btree_get_dict_matches_small_curr_end_check_does_not_underflow` — крошечный словарь
+  (`dict_low=2, high=4, curr=4, match_length=96`), проверка конца матча без переполнения.
+
+Локальные spot-check'и (по одному сайту, `cargo test --lib --no-default-features --features std
+--quiet -- mutation_debt`, контейнер `rust:1.99.1-bullseye`, откат файла после каждого):
+`:7654:17:+`, `:8007:53:false`, `:8007:86:+`, `:8868:47:>=`, `:2581:48:-` — все **KILLED**;
+дополнительно каждый из 5 сайтов прогнан с фильтром только своего нового теста и упал именно
+на нём.
+
+Таймауты q7 (85 сайтов) — отдельный класс, не входящий в эквивалентные. Все они — правки
+шага/условия цикла (`+=` → `*=`, `-=`, `+` → `*`, `*` → `/`, сравнения границ), на которых
+существующий lib-тест уходит в бесконечный цикл/зависание (потолок 300 с); новый тест не
+может перевести такой вердикт в caught, пока тот же прогон зависает в старом тесте.
+
+Сводка timeout по функциям: `next_sequence_impl` 13, `opt_forward_pass` 10, `opt_pass` 9,
+`best_match_within` 7, `get_all_matches` 5, `candidate_at` 4, `update_internal` 3,
+`store_match` 3, `combine` 3, `block_size` 2, `short_eq` 2, `dfast_dict_range_in` 2,
+остальные 22 функции — по 1 (см. список сайтов ниже).
+
+<details>
+<summary>Полный список 85 timeout-сайтов q7</summary>
+
+- `<impl Matcher for MatchGeneratorDriver>::block_size` :3464:9 — replace <impl Matcher for MatchGeneratorDriver>::block_size -> usize with 0
+- `<impl Matcher for MatchGeneratorDriver>::block_size` :3464:9 — replace <impl Matcher for MatchGeneratorDriver>::block_size -> usize with 1
+- `BtTree::best_match_within` :2862:9 — replace BtTree::best_match_within -> Option<(usize, usize)> with Some((1, 0))
+- `BtTree::best_match_within` :2924:27 — replace != with == in BtTree::best_match_within
+- `BtTree::best_match_within` :2925:47 — replace * with + in BtTree::best_match_within
+- `BtTree::best_match_within` :2925:47 — replace * with / in BtTree::best_match_within
+- `BtTree::best_match_within` :2925:62 — replace & with | in BtTree::best_match_within
+- `BtTree::best_match_within` :2925:62 — replace & with ^ in BtTree::best_match_within
+- `BtTree::best_match_within` :2925:75 — replace + with - in BtTree::best_match_within
+- `BtTree::descend` :2263:42 — replace + with * in BtTree::descend
+- `BtTree::get_all_matches` :2670:30 — replace += with -= in BtTree::get_all_matches
+- `BtTree::get_all_matches` :2670:30 — replace += with *= in BtTree::get_all_matches
+- `BtTree::get_all_matches` :2699:26 — replace += with -= in BtTree::get_all_matches
+- `BtTree::get_all_matches` :2699:26 — replace += with *= in BtTree::get_all_matches
+- `BtTree::get_all_matches` :2780:33 — replace > with < in BtTree::get_all_matches
+- `BtTree::insert_and_find_first_index_hash3` :2191:17 — replace += with *= in BtTree::insert_and_find_first_index_hash3
+- `BtTree::insert_bt1` :2385:9 — replace BtTree::insert_bt1 -> usize with 0
+- `BtTree::update_dubt` :2440:17 — replace += with *= in BtTree::update_dubt
+- `BtTree::update_tree` :2528:17 — replace += with *= in BtTree::update_tree
+- `HashChain::find_best` :4323:9 — replace HashChain::find_best -> Option<(usize, usize)> with Some((1, 0))
+- `HashChain::insert_and_find_first` :4294:17 — replace += with *= in HashChain::insert_and_find_first
+- `HashChain::insert_range` :4210:17 — replace += with *= in HashChain::insert_range
+- `MatchGenerator::bt_candidate_at` :5427:9 — replace MatchGenerator::bt_candidate_at -> Option<(usize, usize)> with Some((1, 0))
+- `MatchGenerator::candidate_at` :5345:9 — replace MatchGenerator::candidate_at -> Option<(usize, usize, usize, bool)> with Some((0, 1, 0, true))
+- `MatchGenerator::candidate_at` :5345:9 — replace MatchGenerator::candidate_at -> Option<(usize, usize, usize, bool)> with Some((0, 1, 0, false))
+- `MatchGenerator::candidate_at` :5345:9 — replace MatchGenerator::candidate_at -> Option<(usize, usize, usize, bool)> with Some((1, 1, 0, true))
+- `MatchGenerator::candidate_at` :5345:9 — replace MatchGenerator::candidate_at -> Option<(usize, usize, usize, bool)> with Some((1, 1, 0, false))
+- `MatchGenerator::combine` :5370:9 — replace MatchGenerator::combine -> Option<(usize, usize, bool)> with Some((1, 0, true))
+- `MatchGenerator::combine` :5370:9 — replace MatchGenerator::combine -> Option<(usize, usize, bool)> with Some((1, 0, false))
+- `MatchGenerator::combine` :5370:9 — replace MatchGenerator::combine -> Option<(usize, usize, bool)> with Some((1, 1, true))
+- `MatchGenerator::common_prefix_len_words` :6573:20 — replace += with *= in MatchGenerator::common_prefix_len_words
+- `MatchGenerator::dfast_dict_range_in` :8590:16 — replace += with *= in MatchGenerator::dfast_dict_range_in
+- `MatchGenerator::dfast_dict_range_in` :8590:40 — replace + with * in MatchGenerator::dfast_dict_range_in
+- `MatchGenerator::extend_backwards` :5763:18 — replace += with *= in MatchGenerator::extend_backwards
+- `MatchGenerator::fast_dict_range_in` :7485:34 — replace + with - in MatchGenerator::fast_dict_range_in
+- `MatchGenerator::fast_fill_in` :6016:16 — replace += with *= in MatchGenerator::fast_fill_in
+- `MatchGenerator::fast_range_in` :8056:30 — replace + with - in MatchGenerator::fast_range_in
+- `MatchGenerator::hash_candidate_at` :5530:9 — replace MatchGenerator::hash_candidate_at -> Option<(usize, usize)> with Some((1, 0))
+- `MatchGenerator::hc_candidate_at` :5492:9 — replace MatchGenerator::hc_candidate_at -> Option<(usize, usize)> with Some((1, 0))
+- `MatchGenerator::next_sequence` :4870:9 — replace MatchGenerator::next_sequence -> bool with true
+- `MatchGenerator::next_sequence_impl` :4900:9 — replace MatchGenerator::next_sequence_impl -> bool with true
+- `MatchGenerator::next_sequence_impl` :4909:26 — replace < with <= in MatchGenerator::next_sequence_impl
+- `MatchGenerator::next_sequence_impl` :4930:46 — replace != with == in MatchGenerator::next_sequence_impl
+- `MatchGenerator::next_sequence_impl` :5076:51 — replace * with + in MatchGenerator::next_sequence_impl
+- `MatchGenerator::next_sequence_impl` :5076:51 — replace * with / in MatchGenerator::next_sequence_impl
+- `MatchGenerator::next_sequence_impl` :5077:40 — replace && with || in MatchGenerator::next_sequence_impl
+- `MatchGenerator::next_sequence_impl` :5077:49 — replace > with < in MatchGenerator::next_sequence_impl
+- `MatchGenerator::next_sequence_impl` :5106:55 — replace * with + in MatchGenerator::next_sequence_impl
+- `MatchGenerator::next_sequence_impl` :5106:55 — replace * with / in MatchGenerator::next_sequence_impl
+- `MatchGenerator::next_sequence_impl` :5107:44 — replace && with || in MatchGenerator::next_sequence_impl
+- `MatchGenerator::next_sequence_impl` :5107:53 — replace > with < in MatchGenerator::next_sequence_impl
+- `MatchGenerator::next_sequence_impl` :5188:77 — replace + with * in MatchGenerator::next_sequence_impl
+- `MatchGenerator::next_sequence_impl` :5194:48 — replace + with * in MatchGenerator::next_sequence_impl
+- `MatchGenerator::opt_forward_pass` :6638:9 — replace MatchGenerator::opt_forward_pass -> Option<(usize, OptNode)> with Some((0, Default::default()))
+- `MatchGenerator::opt_forward_pass` :6721:21 — replace += with -= in MatchGenerator::opt_forward_pass
+- `MatchGenerator::opt_forward_pass` :6721:21 — replace += with *= in MatchGenerator::opt_forward_pass
+- `MatchGenerator::opt_forward_pass` :6731:21 — replace += with -= in MatchGenerator::opt_forward_pass
+- `MatchGenerator::opt_forward_pass` :6731:21 — replace += with *= in MatchGenerator::opt_forward_pass
+- `MatchGenerator::opt_forward_pass` :6782:21 — replace += with -= in MatchGenerator::opt_forward_pass
+- `MatchGenerator::opt_forward_pass` :6782:21 — replace += with *= in MatchGenerator::opt_forward_pass
+- `MatchGenerator::opt_forward_pass` :6816:38 — replace += with *= in MatchGenerator::opt_forward_pass
+- `MatchGenerator::opt_forward_pass` :6837:26 — replace -= with /= in MatchGenerator::opt_forward_pass
+- `MatchGenerator::opt_forward_pass` :6842:17 — replace += with *= in MatchGenerator::opt_forward_pass
+- `MatchGenerator::opt_pass` :7113:20 — replace += with *= in MatchGenerator::opt_pass
+- `MatchGenerator::opt_pass` :7149:25 — replace += with *= in MatchGenerator::opt_pass
+- `MatchGenerator::opt_pass` :7163:29 — replace += with *= in MatchGenerator::opt_pass
+- `MatchGenerator::opt_pass` :7232:29 — replace -= with += in MatchGenerator::opt_pass
+- `MatchGenerator::opt_pass` :7238:23 — replace <= with > in MatchGenerator::opt_pass
+- `MatchGenerator::opt_pass` :7243:35 — replace + with - in MatchGenerator::opt_pass
+- `MatchGenerator::opt_pass` :7243:35 — replace + with * in MatchGenerator::opt_pass
+- `MatchGenerator::opt_pass` :7244:23 — replace == with != in MatchGenerator::opt_pass
+- `MatchGenerator::opt_pass` :7268:24 — replace += with *= in MatchGenerator::opt_pass
+- `MatchGenerator::register_upto` :9361:19 — replace += with *= in MatchGenerator::register_upto
+- `MatchGenerator::row_candidate_at` :5397:9 — replace MatchGenerator::row_candidate_at -> Option<(usize, usize)> with Some((1, 0))
+- `MatchGenerator::short_eq` :6450:23 — replace += with *= in MatchGenerator::short_eq
+- `MatchGenerator::short_eq` :6456:23 — replace += with *= in MatchGenerator::short_eq
+- `MatchGenerator::store_match` :5226:9 — replace MatchGenerator::store_match with ()
+- `MatchGenerator::store_match` :5236:39 — replace + with - in MatchGenerator::store_match
+- `MatchGenerator::store_match` :5292:29 — replace += with -= in MatchGenerator::store_match
+- `OptLdm<'a>::skip_bytes` :1273:26 — replace += with *= in OptLdm<'a>::skip_bytes
+- `RowFinder::search` :1102:18 — replace += with *= in RowFinder::search
+- `RowFinder::update_full` :1043:17 — replace += with *= in RowFinder::update_full
+- `RowFinder::update_internal` :1022:21 — replace += with *= in RowFinder::update_internal
+- `RowFinder::update_internal` :1026:19 — replace < with > in RowFinder::update_internal
+- `RowFinder::update_internal` :1028:17 — replace += with *= in RowFinder::update_internal
+
+</details>

@@ -5603,6 +5603,7 @@ byte-identical**.
 | `ruzstd/src/decoding/frame_decoder.rs` | 230 | 221 | 4 | 0 | 5 | 0.982 | 221/4/0/5 = 0.982 |
 | `ruzstd/src/decoding/inflate/mod.rs` | 208 | 199 | 6 | 0 | 3 | 0.971 | 199/6/0/3 = 0.971 |
 | `ruzstd/src/decoding/sequence_section_decoder.rs` | 181 | 169 | 9 | 0 | 3 | 0.949 | 169/9/0/3 = 0.949 |
+| `ruzstd/src/cli/bench.rs` | 175 | 166 | 2 | 2 | 5 | 0.976 | 168/2/0/5 = 0.988 — НЕ сошлось |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5659,3 +5660,15 @@ caught, 4 missed — эквивалентные (`:287:19`, `:299:23`, `:312:49`
 прогнозом `2.2.54` (`1ff0c77`): бывший timeout `decode_sequences :32:22` и 2 missed
 `without_rle` `:193:73 > -> ==`/`>=` стали caught, 9 missed — эквивалентные
 (`:185:39`, `:185:44`, `:187:75` ×2, `:192:30` ×2, `:193:23` ×2, `:193:47`).
+
+`cli/bench.rs` (175 сайтов, поверхность `mutants-cli` = `--test=cli` + `--bin=zstd`):
+**166/2/2/5 = 0.976** — прогноз захода 11 (`5cd6fe1`, 168/2/0/5 = 0.988) НЕ подтвердился:
+оба timeout остались (`:382:18 += -> *=` в `find_decompressed_size`, `:397:5 frame_size ->
+Ok(0)`), каждый повис на 600 с (`shard1`: `2 timeouts` за 25 минут). Причина: агент захода 11
+проверял мутантов только на `--test=cli` (интеграционном таргете, как был написан в
+постановке), а в поверхность входит и `--bin=zstd`, где в самом `cli/bench.rs` есть
+`#[cfg(test)] mod tests` (строка 596) с тестами `frame_sizes_sum_and_skippables_contribute_zero`
+и др., напрямую вызывающими `find_decompressed_size` — под мутацией этот цикл спиннит
+(`while position < len` с `position *= frame_size`), и дедлайнового хелпера в `bench.rs` нет.
+Открыта задача `ZSTD-2.2.58` на эти 2 сайта (обернуть `mod tests` в bench.rs в deadline-
+хелпер и проверять на ПОЛНОЙ поверхности `--test=cli --bin=zstd`, а не только на `--test=cli`).

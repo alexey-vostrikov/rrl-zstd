@@ -5130,3 +5130,42 @@ score 0.982** (221/225; все 4 оставшихся `missed` эквивале�
 Гейты: `cargo fmt --all -- --check` — чисто; `bash scripts/tests.sh` — **1258 passed,
 0 failed** (16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено;
 corpus 90/90 (`corpus-parity: 90 of 90 byte-identical`).
+
+## `decoding/lz4/mod.rs` — q6 (снимок `edcc11a`): 6 timeout закрыты deadline-обёрткой, floor 0.985
+
+Перезамер q6 на `edcc11a`: **264 сайта, 253 caught / 4 missed / 6 timeout / 1 unviable,
+score 0.962**. Продуктовый код файла в этом заходе не менялся, только тесты.
+
+Все 6 `timeout` — мутанты-петли прогресса, вешавшие `lz4_decoder` до 300-секундного потолка
+cargo-mutants (таргет `lz4_decoder` в поверхности `.cargo/mutants-codecs.toml`):
+
+- `copy_match` `:336:18`: `filled < length` → `==` и `<=`;
+- `copy_match` `:339:16`: `filled += chunk` → `-=` и `*=`;
+- `read_length` `:361:13`: `*ip += 1` → `*=`;
+- `decode_frame` `:412:5` (fn-level): → `Ok(0)`.
+
+Все 4 `missed` — эквивалентные сайты из `docs/mutation-equivalents.md`
+(`decompress_block_inner` `:287:19`, `:299:23`, `:312:49`, `:312:22`), уже описанные на
+снимке `84695de`; номера строк не сдвинулись, аргументы подтверждены повторно.
+
+Что сделано (только тесты):
+
+- в `ruzstd/tests/lz4_decoder.rs` удалены локальный `with_timeout` (3 с, паника) и
+  `decompress_guarded`; подключён общий `common::with_deadline` (30 с, `std::thread::spawn`
+  + `catch_unwind` + `recv_timeout`; паника из потока пробрасывается через `resume_unwind`,
+  по таймауту `eprintln!` и `exit(101)`) и им обёрнуты тела **всех 27 тестов** файла.
+
+Локальная проверка в контейнере `rust:1.99.1-bullseye` с обязательными монтированиями
+эталона и таргетами `lz4_decoder` + `lz4_upstream`: база — **27 passed** и **14 passed,
+1 ignored**. Четыре эквивалентных мутанта применены поодиночке с откатом файла: **4/4 —
+`rc=0`, все тесты зелёные**. Все 6 timeout-мутантов применены поодиночке: **6/6 —
+`rc=101` за 31–32 с** (`error: test failed`, срабатывает 30-секундный дедлайн), без внешнего
+300-секундного таймаута/`RC=124`.
+
+Ожидаемый итог после закрытия: **259 caught / 4 missed / 0 timeout / 1 unviable,
+score 0.985** (259/263; все 4 оставшихся `missed` эквивалентны). Полный перезамер не
+запускался (очередей нет), не измерено.
+
+Гейты: `cargo fmt --all -- --check` — чисто; `bash scripts/tests.sh` — **1258 passed,
+0 failed** (16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено;
+corpus 90/90 (`corpus-parity: 90 of 90 byte-identical`).

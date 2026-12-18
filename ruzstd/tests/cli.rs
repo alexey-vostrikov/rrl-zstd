@@ -4522,6 +4522,53 @@ fn bench_error_levels_and_multi_file_summaries_are_exact() {
     );
 }
 
+/// `-b -d` walks each frame's header and block headers to find the decoded size before timing a
+/// decode; the compression `-b` path benches the level range through `measure`.
+///
+/// A mutation that never advances the size walk (`position += frame_size` -> `*=`, or `frame_size`
+/// -> `Ok(0)`) turns this into an endless loop, so both runs carry the shared 20 s deadline. The
+/// `-i1` decode benchmark executes the positive-budget `measure` loop, and `-b1 -e1` hits the
+/// equality boundary of `level_range`.
+#[test]
+fn bench_walks_frame_sizes_and_measures_under_a_deadline() {
+    let scratch = Scratch::new("bench-walk");
+    scratch.input("src", 20_000);
+    let compressed = run(&scratch, &["-q", "-f", "src", "-o", "src.zst"]);
+    assert_eq!(0, code(&compressed), "{}", stderr(&compressed));
+
+    let decoded = run_bounded(
+        Path::new(zstd()),
+        &scratch.path,
+        &["-b", "-d", "-i1", "-q", "src.zst"],
+        None,
+        20,
+    );
+    assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+    let text = String::from_utf8_lossy(&decoded.stdout);
+    assert!(
+        text.contains("bench 1.6.0 : input ")
+            && text.contains(" 1 seconds")
+            && text.contains("-0 "),
+        "decode benchmark row: {:?}",
+        text
+    );
+
+    let level = run_bounded(
+        Path::new(zstd()),
+        &scratch.path,
+        &["-b1", "-e1", "-i0", "-q", "src"],
+        None,
+        20,
+    );
+    assert_eq!(0, code(&level), "{}", stderr(&level));
+    let row = String::from_utf8_lossy(&level.stdout);
+    assert!(
+        row.contains("bench 1.6.0 : input 20000 bytes, 0 seconds") && row.contains("-1 "),
+        "compression benchmark row: {:?}",
+        row
+    );
+}
+
 /// `--train`'s chunk arithmetic and warning boundaries: exact multiples, last partial chunks,
 /// `--split=0`, the `total < max*8` equality, the level-3 sample warnings, and the dictionary cap.
 #[test]

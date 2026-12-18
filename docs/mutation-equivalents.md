@@ -426,19 +426,44 @@ dict_builder,fuzz_exports,zlib,lz4,lzma`, откат файла после ка�
 | `decoding/sequence_execution.rs` | `execute_sequences` `:61:30` | `<` -> `<=` в `if literals_copy_counter < scratch.literals_buffer.len()` | при равенстве `literals_copy_counter == len` мутант берёт `&literals_buffer[len..]` — пустой срез; `push` пустого среза ничего не пишет и не двигает `total_output_counter`, `seq_sum += 0`, проверка предела блока и финальный `assert` те же. Отличие видно только в `record_tail` под `#[cfg(feature = "instrumentation")]`, а эта фича в поверхность замера (`--lib` с фичами из `.cargo/mutants.toml`) не входит |
 | `decoding/sequence_execution.rs` | `do_offset_history` `:140:13` | delete match arm `2` в ветке `lit_len == 0` | тело удалённого арма `2` текстуально совпадает с `_`-армом (`scratch[2] = scratch[1]; scratch[1] = scratch[0]; scratch[0] = actual_offset`), поэтому `offset_value == 2` после удаления исполняет те же три присваивания и возвращает тот же `actual_offset` |
 
-## `cli/format.rs` (`cargo-mutants`, снимок `84695de`)
+## `cli/bench.rs` (`cargo-mutants`, снимок `edcc11a`; q6)
+
+В q6 на `edcc11a` — **175 сайтов, 166 caught / 2 missed / 2 timeout / 5 unviable, score
+0.976**. Оба `timeout` (`find_decompressed_size :382:18` `+=` -> `*=` и `frame_size :397:5`
+fn-level -> `Ok(0)`) закрыты в заходе 11 CLI-тестом
+`bench_walks_frame_sizes_and_measures_under_a_deadline` с дедлайном 20 с (см.
+`docs/mutation-baseline.md`). Оба `missed` не различают входы; каждый применён поодиночке с
+откатом файла в контейнере `rust:1.99.1-bullseye` на поверхности
+`--test=cli` с фичами `cli,dict_builder,zlib,lz4,lzma,fuzz_exports`: база — **103 passed,
+0 failed**; **2/2 — `rc=0`, 103 passed, 0 failed**. Строки — из `edcc11a` (совпадают с
+текущим кодом).
+
+| файл | место | мутация | почему эквивалентна |
+|---|---|---|---|
+| `cli/bench.rs` | `level_range` `:122:12` | `<` -> `<=` в `if end < start { end = start; }` | при `end == start` мутант присваивает `end = start`, то есть то же самое значение, что уже лежит в `end`; при `end < start` обе формы присваивают `start`, при `end > start` обе не входят в ветку. Возвращаемая пара `(start, end)` совпадает на любом входе. Тест `-b1 -e1` проходит через равенство |
+| `cli/bench.rs` | `measure` `:480:20` | `<` -> `<=` в `if elapsed < best { best = elapsed; }` | `best` стартует с `Duration::MAX`; при равенстве `elapsed == best` мутант записывает в `best` то же значение, что уже там лежит. Для любого другого сравнения `<` и `<=` дают одну ветку, а `best` используется только как возвращаемое время. `-b -d -i1` в CLI-тесте исполняет положительный бюджет `measure` |
+
+## `cli/format.rs` (`cargo-mutants`, снимок `84695de`; q7 — `693bddf`)
 
 После golden-тестов границ в `human_size` и `fmt_duration` остаётся один `MISS`, который не
-различает входы. Строка — из снимка `84695de`.
+различает входы. Строка — из снимка `84695de`. В q7 на `693bddf` (текущий код, номера строк
+те же) — **66 сайтов, 64 caught / 1 missed / 0 timeout / 1 unviable, score 0.985**.
+`fmt_duration` не вызывается из CLI (`ruzstd/src/cli/format.rs:8`: «used by nothing yet»),
+поэтому для поверхности `--test=cli` сайт вне достижимого CLI-пути; мутация при этом
+эквивалентна и подтверждена одиночным прогоном полного `--test=cli` (мутация применена, файл
+возвращён): **`rc=0`, 103 passed, 0 failed**.
 
 | файл | место | мутация | почему эквивалентна |
 |---|---|---|---|
 | `cli/format.rs` | `fmt_duration` `:134:16` | `as_secs > 60.0` -> `>=` в `if as_secs > 60.0 && secs_portion != 0.0` | при `as_secs == 60.0` `secs_portion = as_secs % 60.0 = 0.0`, поэтому второй конъюнкт `secs_portion != 0.0` ложен в обеих формах и ветка не исполняется; для любого `as_secs != 60.0` строгий и нестрогий знак дают одинаковый результат. Golden-тест `duration_thresholds_are_golden_strings` с `Duration::from_secs(60) == "1m"` остаётся зелёным под мутантом |
 
-## `cli/list.rs` (`cargo-mutants`, снимок `84695de`)
+## `cli/list.rs` (`cargo-mutants`, снимок `84695de`; q6 — `edcc11a`)
 
 После golden-тестов `analyze`/`display`/`list_file`/`list_all` остаётся один `MISS`, который не
-различает входы. Строка — из снимка `84695de`.
+различает входы. Строка — из снимка `84695de`. В q6 на `edcc11a` (текущий код, номера строк
+те же) — **108 сайтов, 106 caught / 1 missed / 0 timeout / 1 unviable, score 0.991**.
+`read_upto` исполняется CLI-листингом (`-l`); мутация применена поодиночке на полном
+`--test=cli` с откатом файла: **`rc=0`, 103 passed, 0 failed**.
 
 | файл | место | мутация | почему эквивалентна |
 |---|---|---|---|

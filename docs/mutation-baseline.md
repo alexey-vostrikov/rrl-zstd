@@ -5511,3 +5511,75 @@ block_decoder добавлены впервые; остальные записи
 0 failed** (16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено;
 `OUR=$HOME/.cache/rrl/target-cli/release/zstd sh scripts/corpus-parity.sh` — **90 of 90
 byte-identical**.
+
+## Заход 11 — `cli/bench.rs`, `cli/format.rs`, `cli/list.rs` (снимки `edcc11a` / `693bddf`): 2 timeout закрыты, 4 missed эквивалентны
+
+Последний остаток задачи `ZSTD-2.2.55`; поверхность `.cargo/mutants-cli.toml`
+(`cli,dict_builder,zlib,lz4,lzma,fuzz_exports`, цели `--test=cli` и `--bin=zstd`). Исходные
+замеры — q6 на `edcc11a` для `cli/bench.rs` и `cli/list.rs` и q7 на `693bddf` для
+`cli/format.rs`; продуктовый код этих трёх файлов между снимками и текущим HEAD не менялся,
+номера строк совпадают. Изменена только тестовая часть: один интеграционный тест в
+`ruzstd/tests/cli.rs` и документация.
+
+| файл | снимок | сайтов | caught / missed / timeout / unviable | score | закрыто в заходе 11 | осталось | floor / ожидание после перезамера |
+|---|---|---:|---|---:|---|---|---|
+| `cli/bench.rs` | `edcc11a` (q6) | 175 | 166 / 2 / 2 / 5 | 0.976 | 2 timeout (`find_decompressed_size :382:18` `+=` -> `*=`, `frame_size :397:5` -> `Ok(0)`) сняты CLI-тестом под дедлайном 20 с | 2 missed — `level_range :122:12` `<` -> `<=`, `measure :480:20` `<` -> `<=`, оба экв. | 168 / 2 / 0 / 5, **0.988** — не измерено, очередей нет |
+| `cli/format.rs` | `693bddf` (q7) | 66 | 64 / 1 / 0 / 1 | 0.985 | 0 (единственный missed перепроверен) | 1 missed — `fmt_duration :134:16` `>` -> `>=`, экв.; `fmt_duration` вне CLI-пути (не вызывается из бинаря) | 64 / 1 / 0 / 1, **0.985** — не измерено, очередей нет |
+| `cli/list.rs` | `edcc11a` (q6) | 108 | 106 / 1 / 0 / 1 | 0.991 | 0 (единственный missed перепроверен) | 1 missed — `read_upto :179:18` `<` -> `<=`, экв. | 106 / 1 / 0 / 1, **0.991** — не измерено, очередей нет |
+| **итого** | | **349** | **336 / 4 / 2 / 7** | **0.982** | **2 timeout** | **4 missed, все эквивалентны** | **338 / 4 / 0 / 7, 0.988** — не измерено, очередей нет |
+
+Что сделано и как проверено (контейнер `rust:1.99.1-bullseye`, обязательные монтирования
+эталона, `--no-default-features --features cli,dict_builder,zlib,lz4,lzma,fuzz_exports
+--test=cli`, `RUST_TEST_THREADS=2`, откат файла из `/tmp` после каждого опыта):
+
+- добавлен CLI-тест `bench_walks_frame_sizes_and_measures_under_a_deadline` в
+  `ruzstd/tests/cli.rs`: сжимает 20 000-байтный вход и запускает через `run_bounded`
+  (дедлайн 20 с, по истечении kill + `exit(101)`) две команды — `-b -d -i1 -q src.zst`
+  (проходит `find_decompressed_size`/`frame_size` и положительный бюджет `measure`) и
+  `-b1 -e1 -i0 -q src` (граница равенства `level_range`). На здоровом коде обе печатают
+  ожидаемые строки и завершаются с кодом 0. База до мутаций: **103 passed, 0 failed**.
+- оба timeout-мутанта применены поодиночке на полном `--test=cli`: **`rc=101`**, полный
+  набор падает (`error: test failed`), а фильтрованный прогон
+  `--exact bench_walks_frame_sizes_and_measures_under_a_deadline --nocapture` печатает
+  `child did not finish within 20s: ["-b", "-d", "-i1", "-q", "src.zst"]` и завершается
+  кодом 101 за 20–21 с — это `CAUGHT`, а не 300-секундный `TIMEOUT`.
+- четыре `missed` применены поодиночке на полном `--test=cli` с откатом файла: **4/4 —
+  `rc=0`, 103 passed, 0 failed**; после каждого `git status --short` чист. Аргументы
+  эквивалентности — в `docs/mutation-equivalents.md` (разделы `cli/bench.rs`,
+  `cli/format.rs`, `cli/list.rs`). Для `cli/format.rs` отдельно зафиксировано, что
+  `fmt_duration` не вызывается CLI вообще (`format.rs:8`: «used by nothing yet»), то есть
+  сайт вне достижимого CLI-пути; мутация при этом и семантически эквивалентна
+  (`as_secs == 60.0` даёт `secs_portion == 0.0`, второй конъюнкт ложен в обеих формах).
+
+Ожидаемый итог после закрытия: **338 caught / 4 missed / 0 timeout / 7 unviable,
+score 0.988** (338/342; все 4 оставшихся `missed` эквивалентны). Полный перезамер не
+запускался (очередей нет), **не измерено**.
+
+Гейты: `cargo fmt --all -- --check` — чисто; `bash scripts/tests.sh` — **1262 passed,
+0 failed** (16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено;
+`OUR=$HOME/.cache/rrl/target-cli/release/zstd sh scripts/corpus-parity.sh` — **90 of 90
+byte-identical**.
+
+### Итог задачи `ZSTD-2.2.55` («Мелкие долги `ruzstd/src`»)
+
+Закрыто **11 заходов**, всего **30 файлов** (18 файлов — разделами q6/q7 до захода 9,
+6 — заход 9, 3 — заход 10, 3 — заход 11). Все timeout-сайты этих файлов переведены в
+`caught` дедлайн-обёртками или ограниченными CLI-прогонами; новых продуктовых правок в
+задачах закрытия долга не было — только тесты и документация. После закрытия
+выжившими остаются только:
+
+- **эквивалентные/недостижимые `missed`** — каждый разобран в
+  `docs/mutation-equivalents.md` и подтверждён одиночным прогоном (зелёные тесты под
+  мутацией): включая 18 в `dictionary/reservoir.rs` (измеренный floor 0.375),
+  234 в `encoding/match_generator.rs` (включая `debug_dump_tree` вне
+  `instrumentation`-поверхности), 11 в `decoding/legacy.rs`, 16 в `inflate/tables.rs`
+  и по одному-два в остальных файлах;
+- **фантомные `missed` вне поверхности** — `tests/mod.rs` (`impl io_nostd::Read for File`
+  под `not(feature = "std")`, 2 сайта) и `decoding/decseqdump.rs` (`instrumentation`,
+  4 сайта);
+- **`unviable`** — по определению cargo-mutants не компилируются, в счёт score не входят.
+
+Полный перезамер после заходов 9–11 не запускался (очередей нет); поэтому итоговые числа
+по 30 файлам в разделах заходов 9–11 помечены «не измерено, очередей нет», а последний
+измеренный общий срез остаётся q6+q7: 55 файлов, 9308 caught / 521 missed / 161 timeout /
+293 unviable, score 0.932 до закрытия этих остатков.

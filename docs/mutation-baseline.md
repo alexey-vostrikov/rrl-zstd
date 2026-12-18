@@ -4908,3 +4908,42 @@ score 0.894** (в q5 на `84695de` было 0.801: 121 caught / 25 missed / 5 t
 
 Гейты: `cargo fmt --all -- --check` чисто; `bash scripts/tests.sh` — 1255 passed, 0 failed
 (16 в `mt_pool::tests`), 13 сравнений (10 single + 3 mt), 0 пропущено.
+
+## `decoding/legacy.rs` — q7 (снимок `edcc11a`): 11 missed эквивалентны, floor 0.985 подтверждён
+
+Перезамер q7 на `edcc11a` (`STATE=mut-state-q6`, 4 шарда): **750 сайтов, 734 caught /
+11 missed / 0 timeout / 5 unviable, score 0.985** (в q5 на `84695de` было 0.977:
+728 caught / 15 missed / 2 timeout / 5 unviable). Коммит `5d4cd03` (test-only) до замера
+закрыл 6 из 17; ожидание 0.985 теперь подтверждено измерением. Продуктовый код между
+`84695de`, `edcc11a` и `a9ab40c` не менялся (только тесты).
+
+**Floor 0.985 зафиксирован явно.** Все 11 `missed` — те же сайты из
+`docs/mutation-equivalents.md`, каждый проверен по коду и отдельным прогоном в контейнере
+`rust:1.99.1-bullseye` (с монтированием эталона, `--lib --features
+dict_builder,fuzz_exports,zlib,lz4,lzma`, откат файла после каждого): **11/11 мутантов —
+`802 passed; 0 failed`** (базовая линия — 802 passed). Проверки:
+
+- `:1193:9` delete match arm 1 (`read_content_size`): `[0u8; 8]` + `read_exact(&mut bytes[..1])`
+  оставляет `bytes[1..]` нулевыми; `u64::from_le_bytes(bytes) == bytes[0] as u64`;
+- `:1579:21` `>` -> `==`, `>=` (`decode_repeated_literals`): максимум `literal_size`
+  `((body[0] & 15) << 6) + (body[1] >> 2) = 1023`, `LEGACY_BLOCK_SIZE = 128 * 1024 = 131072`
+  (в старой записи `mutation-equivalents.md` было ошибочно «8 MiB», исправлено): ни равенства,
+  ни превышения нет;
+- `:2009:50` `|` -> `^` (`decode_nb_sequences`): `(first - 0x80) << 8` имеет младшие 8 бит
+  нулевыми, `source[1]` — только младшие 8; биты не пересекаются;
+- `:2198:45` `>` -> `>=` (`decode_sequences`): `V06_ML_BITS[31] == 0` (как и все `0..=31`),
+  `get_bits(0)` возвращает 0 без refill/consume (`bits_consumed <= 64`);
+- `:2204:49` `>` -> `>=` (`decode_sequences`): `V06_LL_BITS[15] == 0` (как и все `0..=15`),
+  `get_bits(0)` возвращает 0 без побочных эффектов;
+- `:2384:25`, `:2385:25`, `:2392:51` `|` -> `^` (`extend_length`): сдвиги 0/8/16 и 0/8 —
+  непересекающиеся битовые поля;
+- `:2584:44` `+` -> `*`, `+` -> `-` (`read_symbol_table`): `used == 0` недостижим, поскольку
+  `build_decoder` при `Ok` всегда читает ≥ 4 бит первым `br.get_bits(4)?` (и далее до
+  `probability_sum`), то есть возвращает ≥ 1 байт; выражение с `+` живёт только в мёртвой
+  ветке.
+
+Новых тестов нет: эти 11 сайтов неразличимы на любом входе, поэтому 734/745 (0.985) — floor
+файла.
+
+Гейты: `cargo fmt --all -- --check` — чисто; `bash scripts/tests.sh` — **1255 passed, 0 failed**
+(16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено.

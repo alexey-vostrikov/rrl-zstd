@@ -449,15 +449,58 @@ score 0.894) даёт те же 16 `MISSED` в тех же строках. Пе�
 | файл | место | мутация | почему эквивалентна |
 |---|---|---|---|
 | `decoding/legacy.rs` | `read_content_size` `:1193:9` | `delete match arm 1` | ветка `_ => u64::from_le_bytes(bytes)` на zero-padded `[u8; 8]` даёт то же значение, что `bytes[0] as u64` |
-| `decoding/legacy.rs` | `decode_repeated_literals` `:1579:21` | `> -> ==`, `> -> >=` | `literal_size` — 10-битное поле (`((body[0]&15)<<6) + (body[1]>>2)`, максимум 1023), `LEGACY_BLOCK_SIZE` = 8 MiB: ни равенства, ни превышения не бывает |
+| `decoding/legacy.rs` | `decode_repeated_literals` `:1579:21` | `> -> ==`, `> -> >=` | `literal_size` — 10-битное поле (`((body[0]&15)<<6) + (body[1]>>2)`, максимум 1023), `LEGACY_BLOCK_SIZE` = `128 * 1024` = 131072 (128 KiB): ни равенства, ни превышения не бывает |
 | `decoding/legacy.rs` | `decode_nb_sequences` `:2009:50` | `\| -> ^` | `(first - 0x80) << 8` имеет младшие 8 бит нулевыми, `source[1] as usize` — только младшие: операнды не пересекаются |
-| `decoding/legacy.rs` | `decode_sequences` `:2198:45` | `> -> >=` | `match_code == 31`: `V06_ML_BITS[31] == 0`, `get_bits(0) == 0` — тот же результат, что без входа в ветку |
-| `decoding/legacy.rs` | `decode_sequences` `:2204:49` | `> -> >=` | `literal_code == 15`: `V06_LL_BITS[15] == 0`, `get_bits(0) == 0` |
+| `decoding/legacy.rs` | `decode_sequences` `:2198:45` | `> -> >=` | `match_code == 31`: `V06_ML_BITS[31] == 0`, `get_bits(0) == 0` без refill/consume (`bits_consumed <= 64`, `peek_bits(0)` сразу 0, `consume(0)` — no-op) — тот же результат, что без входа в ветку |
+| `decoding/legacy.rs` | `decode_sequences` `:2204:49` | `> -> >=` | `literal_code == 15`: `V06_LL_BITS[15] == 0`, `get_bits(0) == 0` без refill/consume (те же условия) |
 | `decoding/legacy.rs` | `extend_length` `:2384:25`, `:2385:25`, `:2392:51` | `\| -> ^` | склейка байтов со сдвигами 0/8/16 — битовые поля не пересекаются |
 | `decoding/legacy.rs` | `read_symbol_table` `:2584:44` | `+ -> *`, `+ -> -` | ветка `used == 0` недостижима: `build_decoder` Ok всегда читает ≥ 4 бит, то есть ≥ 1 байт |
 
 Ожидание после `5d4cd03` (полный перезамер не запускался): 734 caught / 11 missed /
 0 timeout / 5 unviable = 0.985.
+
+### Подтверждение q7 (снимок `edcc11a`): 11 missed эквивалентны, floor 0.985
+
+Перезамер q7 (`STATE=mut-state-q6`, 4 шарда) на `edcc11a`: **750 сайтов, 734 caught /
+11 missed / 0 timeout / 5 unviable, score 0.985** (в q5 на `84695de` было 728/15/2/5 =
+0.977). Продуктовый код `legacy.rs` между `84695de` и `edcc11a` не менялся, менялись только
+тесты (`5d4cd03`); на `a9ab40c` файл побайтно тот же, что на `edcc11a`.
+
+Все 11 `missed` перепроверены по свежему коду и прогнаны по одному в контейнере
+`rust:1.99.1-bullseye` (обязательные монтирования эталона, `--features
+dict_builder,fuzz_exports,zlib,lz4,lzma`, `--lib`, откат файла после каждого сайта):
+**каждый мутант даёт `802 passed; 0 failed`** (базовая линия там же — 802 passed).
+Проверенные аргументы:
+
+- `read_content_size :1193:9` `delete match arm 1` — `bytes = [0u8; 8]`,
+  `read_exact(&mut bytes[..1])` заполняет только `bytes[0]`, `bytes[1..]` остаются нулями;
+  arm `_ => u64::from_le_bytes(bytes)` даёт ровно `bytes[0] as u64`;
+- `decode_repeated_literals :1579:21` `>` -> `==`, `>=` — `literal_size =
+  ((body[0] & 15) << 6) + (body[1] >> 2)` максимум `15 * 64 + 63 = 1023`, а
+  `LEGACY_BLOCK_SIZE = 128 * 1024 = 131072` (в прежней таблице было ошибочно «8 MiB»,
+  исправлено): ни равенства, ни превышения нет;
+- `decode_nb_sequences :2009:50` `|` -> `^` — после отсева `first <= 0x7F` (и `0xFF` в
+  `EscapedMarker`) `first >= 0x80`, поэтому `(first - 0x80) << 8` имеет младшие 8 бит
+  нулевыми, а `source[1] as usize` занимает только младшие 8 бит; `|` и `^` совпадают;
+- `decode_sequences :2198:45` `>` -> `>=` — при `match_code == 31`
+  `V06_ML_BITS[31] == 0` (все `V06_ML_BITS[0..=31]` равны 0), а `get_bits(0)` возвращает 0
+  без побочных эффектов: `bits_consumed <= 64` (проверка `> 64` ложна, refill не нужен),
+  `peek_bits(0)` сразу возвращает 0, `consume(0)` не меняет состояние; результат равен
+  `else`-ветке `0`;
+- `decode_sequences :2204:49` `>` -> `>=` — при `literal_code == 15`
+  `V06_LL_BITS[15] == 0` (все `V06_LL_BITS[0..=15]` равны 0), `get_bits(0) == 0` по той же
+  причине; результат равен `else`-ветке `0`;
+- `extend_length :2384:25`, `:2385:25`, `:2392:51` `|` -> `^` — склейка байтов со сдвигами
+  0/8/16 (`LittleEndian24`) и 0/8 (`ShiftedU16`): байты занимают непересекающиеся битовые
+  поля, `|` и `^` дают одно значение;
+- `read_symbol_table :2584:44` `+` -> `*`, `+` -> `-` — ветка `if used == 0` недостижима:
+  `FSETable::build_decoder` при `Ok` возвращает `bytes_read` из `read_probabilities`, который
+  первым же `br.get_bits(4)?` читает 4 бита (и далее крутится до `probability_sum`), поэтому
+  `bytes_read = ceil(bits_read / 8) >= 1`; арифметика `section_offset + *position as u64`
+  исполняется только внутри мёртвой ветки.
+
+Новых тестов нет: все 11 не различают входы, поэтому 734/745 (без 5 unviable) = 0.985 —
+floor файла на этом коде.
 
 ## `encoding/match_generator.rs` (`cargo-mutants`, снимок `84695de`)
 

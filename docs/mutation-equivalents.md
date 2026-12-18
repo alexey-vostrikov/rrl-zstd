@@ -41,6 +41,8 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 | `blocks/sequence_section.rs` | `:130` | `1..=127` → `0..=127` | ветка `0 =>` стоит раньше |
 | `decoding/block_decoder.rs` | `reset_buffer` | обнуление трёх байт | следующий `read_exact` перезаписывает их целиком |
 | `decoding/block_decoder.rs` | RLE-ветка | `content_size = 1` → `0` | RLE-ветка читает ровно один байт явно, поле на этом пути не читается |
+| `decoding/block_decoder.rs` | `block_content_size_unchecked` `:299:13` | `\|` → `^` (слагаемое байта 1) | слагаемые занимают непересекающиеся биты: `header_buffer[0] >> 3` — биты 0..=4, `header_buffer[1] << 5` — 5..=12, `header_buffer[2] << 13` — 13..=20; OR и XOR совпадают на любом 21-битном значении. Снимок `edcc11a` (q6); одиночный прогон с откатом файла — **806 passed, 0 failed, `rc=0`** |
+| `decoding/block_decoder.rs` | `block_content_size_unchecked` `:300:13` | `\|` → `^` (слагаемое байта 2) | то же: слагаемые 0..=4, 5..=12 и 13..=20 не пересекаются, поэтому OR и XOR дают одно и то же 21-битное значение на любом входе. Снимок `edcc11a` (q6); одиночный прогон с откатом файла — **806 passed, 0 failed, `rc=0`** |
 | `decoding/dictionary.rs` | `Dictionary::new` | `id: 0` → `1` | идентификатор присваивается до первого чтения; слишком короткий вход возвращает ошибку раньше |
 | `decoding/ringbuffer.rs` | `copy_bytes_overshooting` | `if after_tail < len` → `<=` | при равенстве первая копия уже покрывает диапазон, второй передаётся длина 0 |
 | `decoding/ringbuffer.rs` | `copy_bytes_overshooting` | арифметика `src.1`/`dst.1` | функция копирует «не меньше» запрошенного; длины выбирают только последовательность инструкций |
@@ -48,7 +50,7 @@ scripts/mutshard.sh ruzstd/src/fse/fse_encoder.rs 4  # один файл, чет
 | `decoding/ringbuffer.rs` | `extend` `:187:22` | `if in_f2 > 0` → `>=` | при `in_f2 == 0` (непрерывный хвост) копируется 0 байт из `ptr.add(len)` (валидный one-past-end непустого среза) в `buf` (валидный указатель аллокации); нулевая длина — no-op, указатели при count=0 не читаются и не пишутся. Проба по 806 lib-тестам: 1 542 260 попаданий `in_f2 == 0` |
 | `decoding/ringbuffer.rs` | `extend_and_fill` `:478:18` | `if fill1 < fill_length` → `<=` | при `fill1 == fill_length` во вторую ветку передаётся `fill2 = 0`; `ptr2.write_bytes(fill_with, 0)` в начало уже зарезервированной непустой аллокации ничего не читает и не пишет, `debug_assert_eq!` и `tail` те же. Проба по 806 lib-тестам: 793 попадания `fill1 == fill_length` |
 | `decoding/sequence_section_decoder.rs` | `update_state_triple` | `<true>` → `<false>` | проверенный и непроверенный refill дают одинаковый результат |
-| `bit_io/bit_writer.rs` | `write_bits_64_cold` | `if num_bits > 0` → `>=` | при `num_bits == 0` маска `(1 << 0) - 1` равна 0, поэтому мутант записывает `partial = 0`, `bits_in_partial = 0` — ровно то состояние, которое уже установлено до цикла |
+| `bit_io/bit_writer.rs` | `write_bits_64_cold` `:162:21` | `if num_bits > 0` → `>=` | при `num_bits == 0` маска `(1 << 0) - 1` равна 0, поэтому мутант записывает `partial = 0`, `bits_in_partial = 0` — ровно то состояние, которое уже установлено до цикла. Строка из снимка `edcc11a` (q6); мутант применён поодиночке в контейнере с откатом файла из `/tmp`: **806 passed, 0 failed, `rc=0`** |
 
 Список не применяется автоматически: `cargo-mutants` не знает об этих местах, а слепое
 `--exclude-re` спрячет и настоящий дефект, если строка сдвинется. Порядок такой:
@@ -359,10 +361,13 @@ score 0.894) даёт те же 16 `MISSED` в тех же строках. Пе�
 | `decoding/inflate/tables.rs` | `build` `:276:34` | `resize(index + 1)` -> `-`, `*` (2 сайта) | условие на строке 275 для допустимых входов ложно (см. выше), поэтому тело строки 276 не исполняется ни в одной форме |
 | `decoding/inflate/tables.rs` | `build` `:280:24` | `len - drop` -> `+` в `bits` финальной невалидной записи | блок исполняется только для одиночного one-bit кода, где `len == 1` и `drop == 0` (подтаблицы нет), поэтому `1 - 0 == 1 + 0 == 1` |
 
-## `encoding/frame_header.rs` (`cargo-mutants`, снимок `84695de`)
+## `encoding/frame_header.rs` (`cargo-mutants`, снимок `84695de`; q6 — `edcc11a`)
 
 После golden-теста границ FCS остаётся один `MISS`, который не различает входы. Строка — из
-снимка `84695de`.
+снимка `84695de` и совпадает с `edcc11a` (q6: 35 сайтов, 31 caught / 1 missed / 0 timeout /
+3 unviable, score 0.969). Мутант применён поодиночке с откатом файла в контейнере
+`rust:1.99.1-bullseye` (`--lib --features dict_builder,fuzz_exports,zlib,lz4,lzma`):
+**806 passed, 0 failed, `rc=0`**.
 
 | файл | место | мутация | почему эквивалентна |
 |---|---|---|---|
@@ -452,11 +457,14 @@ dict_builder,fuzz_exports,zlib,lz4,lzma`, откат файла после ка�
 | `cli/mt_pool.rs` | `read_next_job` `:380:25` | `overlap > 0` -> `>=` в `if !last && overlap > 0` | при `overlap > 0` обе формы истинны; при `overlap == 0` `tail` пуст, и мутант копирует пустой срез `prefix_len + len .. prefix_len + len` в пустой `tail`, то есть `copy_from_slice` пустого в пустой ничего не меняет — состояние после вызова совпадает |
 | `cli/mt_pool.rs` | `compress_mt` `:172:28` | `workers + 2` -> `workers * 2` в `capacity` | `capacity` задаёт только число заранее выделенных буферов источника (для `workers == 1` 3 -> 2, для `workers == 2` 4 -> 4, для `workers > 2` больше). При любом `workers >= 1` `capacity >= 2`, поэтому читатель всегда получает буфер обратно после записи очередного job и конвейер завершается; порядок, байты кадра, ошибки и число потоков не меняются, а число живых буферов через API не наблюдаемо — меняется только потребление памяти |
 
-## `decoding/dictionary.rs` (`cargo-mutants`, снимок `84695de`)
+## `decoding/dictionary.rs` (`cargo-mutants`, снимок `84695de`; q6 — `edcc11a`)
 
 После golden-тестов границ таблиц остаются два `MISS` в одной строке; входы их не различают.
-Строки — из снимка `84695de`; разбор — `docs/mutation-baseline.md`, раздел «Долг
-`decoding/dictionary.rs`: закрыто тестами».
+Строки — из снимка `84695de` и совпадают с `edcc11a` (q6: 28 сайтов, 23 caught / 2 missed /
+0 timeout / 3 unviable, score 0.920); разбор — `docs/mutation-baseline.md`, раздел «Долг
+`decoding/dictionary.rs`: закрыто тестами». Оба мутанта применены поодиночке с откатом файла
+в контейнере `rust:1.99.1-bullseye` (`--lib --features dict_builder,fuzz_exports,zlib,lz4,lzma`):
+**806 passed, 0 failed, `rc=0`**.
 
 | файл | место | мутация | почему эквивалентна |
 |---|---|---|---|
@@ -498,10 +506,12 @@ dict_builder,fuzz_exports,zlib,lz4,lzma`, откат файла после ка�
 | `encoding/stream.rs` | `CompressStream::compress_chunk` `:536:47` | `buffered > 0` -> `==`, `<`, `>=` в ветке `End` (3 сайта) | внутри цикла блока `self.inner.stream_finished()` всегда false: `FramePhase::Done` либо разбирается ранней веткой `:452`, либо снимается `stream_restart` на `:469` до входа в цикл, а `finish_frame` выставляет `Done` только вместе с `finished == true`, после чего цикл сразу выходит на `:556`. Поэтому `!stream_finished()` — всегда true, дизъюнкция с любым сравнением `buffered` всегда true и все три мутанта возвращают то же истинное `make_block` |
 | `encoding/stream.rs` | `CompressStream::compress_chunk` `:556:25` | `finished \|\| written == output.len()` -> `&&` | второй дизъюнкт дублирует условие самого `while written < output.len()`: при `written == output.len()` цикл всё равно не войдёт в следующую итерацию. Если `finished` истинно при `written < output.len()`, исходный код выходит сразу, а мутант делает ещё одну итерацию; последний блок потока уже израсходовал буфер, поэтому `End`-ветка `:536` ложна и мутант выходит на `:538` без изменения кадра, счётчиков и возвращаемого `StreamProgress`. Для `End` с пустым буфером `finished` достигается только на последнем (пустом) блоке, после чего буфер пуст |
 
-## `xxhash64.rs` (`cargo-mutants`, снимок `84695de`)
+## `xxhash64.rs` (`cargo-mutants`, снимок `84695de`; q6 — `edcc11a`)
 
 После golden-теста границ остаётся один `MISS`, который не различает входы. Строка — из снимка
-`84695de`.
+`84695de` и совпадает с `edcc11a` (q6: 46 сайтов, 44 caught / 1 missed / 0 timeout / 1 unviable,
+score 0.978). Мутант применён поодиночке с откатом файла в контейнере `rust:1.99.1-bullseye`
+(`--lib --features dict_builder,fuzz_exports,zlib,lz4,lzma`): **806 passed, 0 failed, `rc=0`**.
 
 | файл | место | мутация | почему эквивалентна |
 |---|---|---|---|
@@ -645,10 +655,14 @@ q7.
 | `dictionary/reservoir.rs` | `Reservoir::fill` `:94:58` | `/` → `%`, `/` → `*` в `end_of_lake` | то же: ветка недостижима |
 | `dictionary/reservoir.rs` | `Reservoir::fill` `:103:21` | `counter +=` → `-=`, `*=` | цикл всегда выходит на `:100` в первой итерации, до инкремента счётчика не доходит |
 
-## `decoding/decode_buffer.rs` (`cargo-mutants`, снимок `84695de`)
+## `decoding/decode_buffer.rs` (`cargo-mutants`, снимок `84695de`; q7 — `693bddf`)
 
-Замер `ZSTD-2.2.38` (`mut-state-fix`, 4 шарда): 104 сайта, 86 caught / 7 missed / 5 timeout /
-6 unviable, score 0.878. Два выживших сайта не различают входы (строки — из снимка
+Замер `ZSTD-2.2.38` (`mut-state-fix`, 4 шарда, снимок `84695de`): 104 сайта, 86 caught /
+7 missed / 5 timeout / 6 unviable, score 0.878. Свежий перезамер q7 на `693bddf`: **104 сайта,
+96 caught / 2 missed / 0 timeout / 6 unviable, score 0.980**; оба оставшихся `missed` — эти
+два сайта (строки в `693bddf` не сдвинулись). Каждый применён поодиночке с откатом файла в
+контейнере `rust:1.99.1-bullseye` (`--lib --features dict_builder,fuzz_exports,zlib,lz4,lzma`):
+**806 passed, 0 failed, `rc=0`**. Два выживших сайта не различают входы (строки — из снимка
 `84695de`):
 
 | файл | место | мутация | почему эквивалентна |

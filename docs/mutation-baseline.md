@@ -4320,3 +4320,27 @@ cgroup шарда 1), oom-killer добил `cargo-mutants`, `cargo` и `sh`. Ш
 Итог: шарды 0 и 3 ждут `q7.sh` ~02:00–02:30, шарды 1 и 2-restart — отдельными контейнерами;
 после их завершения нужно перекопировать их `mutants.out` в `out/<tag>/shard{1,2}` и повторить
 `xtask mutants report` (`~/.hermes/cache/scratch/q7_report.sh`).
+
+### Итог перезамера q7 на `693bddf` (`STATE=mut-state-q7`, `SHARD_PREFIX=q7-`, 4 шарда, `TIMEOUT=300`)
+
+`encoding/match_generator.rs` — последний файл q7 (4 шарда; два из них перезапускались после
+OOM, см. выше): **4195 сайтов, 3838 caught / 239 missed / 85 timeout / 33 unviable,
+score 0.922** (в q5 было 0.606: 2522/1571/69/33). Шарды: 0 — 1051 (966/48/23/14),
+1 — 1053 (967/37/37/12), 2 — 1052 (930/97/22/3), 3 — 1045 (975/63/3/4); отчёт `xtask
+mutants report` дедуплицирует 6 повторов описания.
+
+Итог по всему `ruzstd/src` после q6 + q7 (55 файлов с сайтами, все кроме 15 файлов без
+мутационных сайтов):
+
+| | caught | missed | timeout | unviable | sites | score |
+|---|---:|---:|---:|---:|---:|---:|
+| q5 (`84695de`), 51 файл | 6757 | 2948 | 169 | 271 | 10145 | 0.684 |
+| q6+q7 (`edcc11a` / `693bddf`), 55 файлов | **9308** | **521** | **161** | 293 | 10283 | **0.932** |
+
+31 файл с долгом, 24 на 1.000, ни один не ухудшился против q5. Сайтов стало на 138 больше
+(10145 -> 10283): `tests/mod.rs` (6), `tests/dict_test.rs` (13), плюс `+2` у `sequence_section_decoder`
+(181), `-17` у codecs, пересчёт описаний.
+Крупнейшие остатки: `match_generator.rs` 239 missed + 85 timeout, `encoding/blocks/compressed.rs`
+51 missed, `encoding/parameters.rs` 46, `encoding/lz4/mod.rs` 28, `encoding/frame_compressor.rs`
+22 missed + 20 timeout, `dictionary/reservoir.rs` 18 missed + 2 timeout, `encoding/ldm.rs`
+18 missed + 12 timeout, `decoding/inflate/tables.rs` 16 missed.

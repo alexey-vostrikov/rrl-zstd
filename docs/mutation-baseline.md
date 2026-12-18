@@ -4607,3 +4607,39 @@ missed 234, timeout 85, unviable 33, score ~0.923 (3843/4162).
 - `RowFinder::update_internal` :1028:17 — replace += with *= in RowFinder::update_internal
 
 </details>
+
+## `encoding/blocks/compressed.rs` — q7 (снимок `edcc11a`): остаток закрыт тестами
+
+Перезамер q7 на `edcc11a`: **642 сайта, 577 caught / 51 missed / 0 timeout / 14 unviable,
+score 0.919** (в q5 было 0.639). Из 51 `missed`:
+
+- **20** — фантомы `feature = "instrumentation"` (18 `seqdump` + `collect_sequences` `:174` +
+  `estimate_block_size` `:2020`), не компилируются на поверхности замера;
+- **9** — уже описанные эквивалентные из `docs/mutation-equivalents.md`
+  (`extend_match_literals` `:58` ×3, `encode_fse_table_modes` `:1153` ×2,
+  `choose_table` `:1016`, `estimate_stream` `:1867`, `derive_target_splits` `:2052`,
+  `encode_sequences` `:1181`);
+- **3** — новые эквивалентные/недостижимые (там же): `compress_block_split` `:621:42`
+  (удаление `!` перед `src_slice.is_empty()`), `encode_seqnum` `:1256:40` (`|`→`^`),
+  `estimate_literals` `:1847:25` (`<`→`<=`);
+- **19** — убиты 11 новыми тестами в `mod mutation_debt`; каждый сайт проверен поодиночке
+  в контейнере `rust:1.99.1-bullseye` с откатом:
+  - `single_block_payload_at_max_c_size_stays_raw`: `compress_block_split` `:513:30` (`<`→`<=`);
+  - `single_block_rle_boundary_size_25_is_a_compressed_block`: `:522:73` (`<`→`<=`),
+    `:522:81` (удаление `!`);
+  - `partition_source_length_subtracts_the_partition_start`: `:581:33` (`-`→`+`);
+  - `partition_payload_at_max_c_size_stays_raw`: `:613:30` (`<`→`<=`);
+  - `partition_rle_boundary_matches_the_single_block_rule`: `:621:82` (`<`→`==`/`>`/`<=`),
+    `:621:87` (`||`→`&&`), `:621:90` (удаление `!`);
+  - `cross_entropy_cost_prices_a_missing_symbol_at_zero`: `:925:35` (`<`→`<=`);
+  - `fse_bit_cost_prices_a_full_table_probability`: `:961:62` (`-`→`/`; различается при
+    `probability == table_size`);
+  - `encode_seqnum_rejects_values_above_the_upper_limit`: `:1252:39` (`+`→`*`);
+  - `compress_literals_table_choice_and_min_gain_boundaries_are_exact`: `:1653:70` (`+`→`*`),
+    `:1728:36` (`-`→`+`, `/`), `:1732:47` (`+`→`*`);
+  - `estimate_literals_reuse_margin_uses_addition_of_twelve`: `:1847:80` (`+`→`*`);
+  - `derive_block_splits_keeps_the_whole_block_when_halves_tie`: `:2140:16` (`<`→`<=`).
+
+Ожидаемый итог после закрытия: **596 caught / 32 missed / 0 timeout / 14 unviable,
+score 0.949** (596/628). Полный перезамер не запускался (очередей нет); тесты добавляют
+11 функций в `mod mutation_debt` (`ruzstd/src/encoding/blocks/compressed.rs`).

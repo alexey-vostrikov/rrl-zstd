@@ -905,3 +905,17 @@ HashChain::insert_range, limited_cursor. Все 444 записи локальн�
 `fast_range_ext_second_probe_floor_guards`,
 `dfast_ext_short_match_at_anchor_does_not_catch_up`,
 `btree_get_dict_matches_small_curr_end_check_does_not_underflow`.
+
+## Кодек блоков — q7 (снимок `edcc11a`)
+
+Перезамер q7 (`~/.cache/rrl/mut-state-q6`, 642 сайта: 577 caught / 51 missed / 0 timeout /
+14 unviable) оставил после закрытия тестами три новых неразличаемых места в
+`encoding/blocks/compressed.rs`. Остальные `missed` — 20 фантомов `instrumentation` и 9 мест
+из таблицы «Кодек блоков» выше (`extend_match_literals` ×3, `encode_fse_table_modes` ×2,
+`choose_table`, `estimate_stream`, `derive_target_splits`, `encode_sequences`).
+
+| файл | место | мутация | почему эквивалентна / недостижима |
+|---|---|---|---|
+| `encoding/blocks/compressed.rs` | `encode_seqnum` `:1256:40` | `\|` → `^` в `((seqnum >> 8) \| 0x80)` | ветка `128..=0x7FFF`: `seqnum >> 8` лежит в `0..=0x7F`, бит `0x80` в нём всегда нулевой; OR и XOR с `0x80` дают ту же константу |
+| `encoding/blocks/compressed.rs` | `compress_block_split` `:621:42` | удаление `!` в `!src_slice.is_empty()` | каждая партиция содержит хотя бы одну последовательность, а `encode_match_len` для `0..=2` уходит в `unreachable!`, поэтому `src_offsets[seq_end] - src_offsets[seq_start] >= 3`; последняя партиция заканчивается на `block_src.len()`, который по контракту матчера содержит все байты последовательностей. Значит `src_slice` непуст на любом непаникующем входе, и условие совпадает с исходным |
+| `encoding/blocks/compressed.rs` | `estimate_literals` `:1847:25` | `<` → `<=` в `old_size < lit_size` | равенство `old_size == lit_size` может изменить ветку только при `h_size + 12 >= lit_size`; но раньше уже отобрано `h_size + new_size < lit_size`, а каждая встречающаяся буква имеет код шириной ≥ 1 бит, поэтому `new_size >= lit_size / 8` и `lit_size < 96`. В оставшемся окне `64..=95` перебор распределений (сетка по поддержке/`max_symbol` и 260 тыс. случайных) ни разу не дал `h_size >= lit_size - 12`: максимум `h_size + 12 - lit_size = -26` |

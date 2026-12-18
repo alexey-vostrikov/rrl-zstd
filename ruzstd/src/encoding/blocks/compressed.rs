@@ -4952,6 +4952,281 @@ mod mutation_debt {
         }
     }
 
+    #[test]
+    fn single_block_payload_at_max_c_size_stays_raw() {
+        let space = alloc::vec![0x63, 0x88, 0xad, 0xd2, 0xf7, 0x1c, 0x41, 0x66];
+        let m = MockMatcher {
+            space: space.clone(),
+            lits: Vec::new(),
+            seqs: alloc::vec![(0, 8, 4)],
+            tail: 0,
+        };
+        let mut st = mock_state(1, m, 0);
+        let mut out = Vec::new();
+        assert_eq!(compress_block_split(&mut st, true, &mut out), None);
+        let mut expected = alloc::vec![0x41, 0x00, 0x00];
+        expected.extend_from_slice(&space);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn single_block_rle_boundary_size_25_is_a_compressed_block() {
+        let lits = alloc::vec![0u8; 4 * 3 + 4];
+        let seqs: Vec<(usize, usize, u32)> = (0..4).map(|_| (3usize, 50usize, 4u32)).collect();
+        let m = MockMatcher {
+            space: alloc::vec![0u8; 216],
+            lits,
+            seqs,
+            tail: 4,
+        };
+        let mut st = mock_state(1, m, 1);
+        let mut out = Vec::new();
+        assert_eq!(compress_block_split(&mut st, true, &mut out), None);
+        assert_eq!(out.len(), 28);
+        assert_eq!(&out[..3], &[0xcd, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn partition_source_length_subtracts_the_partition_start() {
+        let mut space = alloc::vec![b'A'; 50];
+        space.extend_from_slice(&[0x9b, b'C', b'C', b'C']);
+        let lits = alloc::vec![b'A', 0x9b];
+        let seqs = alloc::vec![(1usize, 49usize, 4u32), (1usize, 3usize, 4u32)];
+        let m = MockMatcher {
+            space,
+            lits,
+            seqs,
+            tail: 0,
+        };
+        let mut st = mock_state(1, m, 1);
+        st.target_c_block_size = 1;
+        let mut out = Vec::new();
+        assert_eq!(compress_block_split(&mut st, true, &mut out), Some(11));
+        assert_eq!(
+            out,
+            alloc::vec![0x92, 0x01, 0x00, 0x41, 0x21, 0x00, 0x00, 0x9b, 0x43, 0x43, 0x43]
+        );
+    }
+
+    #[test]
+    fn partition_payload_at_max_c_size_stays_raw() {
+        let mut x = 85u32;
+        let rng: Vec<u8> = (0..54usize)
+            .map(|_| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                (x >> 16) as u8
+            })
+            .collect();
+        let mut space = alloc::vec![b'A'; 50];
+        space.extend_from_slice(&rng);
+        space.extend(core::iter::repeat_n(b'C', 10));
+        let mut lits = alloc::vec![b'A'];
+        lits.extend_from_slice(&rng);
+        let seqs = alloc::vec![(1usize, 49usize, 4u32), (54usize, 10usize, 4u32)];
+        let m = MockMatcher {
+            space: space.clone(),
+            lits,
+            seqs,
+            tail: 0,
+        };
+        let mut st = mock_state(1, m, 1);
+        st.target_c_block_size = 1;
+        let mut out = Vec::new();
+        assert_eq!(compress_block_split(&mut st, true, &mut out), Some(71));
+        assert_eq!(&out[..7], &[0x92, 0x01, 0x00, 0x41, 0x01, 0x02, 0x00]);
+        assert_eq!(&out[7..], &space[50..]);
+    }
+
+    #[test]
+    fn partition_rle_boundary_matches_the_single_block_rule() {
+        // Exactly 25 payload bytes is not RLE even though the partition is all equal.
+        let mut space = alloc::vec![b'A'; 30];
+        space.extend(core::iter::repeat_n(b'B', 29));
+        let mut lits = alloc::vec![b'A'];
+        lits.extend(core::iter::repeat_n(b'B', 19));
+        let seqs = alloc::vec![(1usize, 29usize, 4u32), (19usize, 10usize, 4u32)];
+        let m = MockMatcher {
+            space,
+            lits,
+            seqs,
+            tail: 0,
+        };
+        let mut st = mock_state(1, m, 1);
+        st.compressed_literals = false;
+        st.target_c_block_size = 1;
+        let mut out = Vec::new();
+        assert_eq!(compress_block_split(&mut st, true, &mut out), Some(32));
+        let mut expected = alloc::vec![0xf2, 0x00, 0x00, 0x41, 0xcd, 0x00, 0x00, 0x98];
+        expected.extend(core::iter::repeat_n(0x42, 19));
+        expected.extend_from_slice(&[0x01, 0x00, 0xd9, 0x5c, 0x18]);
+        assert_eq!(out, expected);
+
+        // Below 25 and usable is RLE: both equal-source partitions become RLE blocks.
+        let mut space = alloc::vec![b'A'; 50];
+        space.extend(core::iter::repeat_n(b'C', 50));
+        let m = MockMatcher {
+            space,
+            lits: alloc::vec![b'A'],
+            seqs: alloc::vec![(1usize, 49usize, 4u32), (0usize, 50usize, 4u32)],
+            tail: 0,
+        };
+        let mut st = mock_state(1, m, 1);
+        st.target_c_block_size = 1;
+        let mut out = Vec::new();
+        assert_eq!(compress_block_split(&mut st, true, &mut out), Some(8));
+        assert_eq!(
+            out,
+            alloc::vec![0x92, 0x01, 0x00, 0x41, 0x93, 0x01, 0x00, 0x43]
+        );
+    }
+
+    #[test]
+    fn cross_entropy_cost_prices_a_missing_symbol_at_zero() {
+        let t2 = build_table_from_probabilities(&[1, 2, 4, 25], 5);
+        let mut counts = [0u32; 256];
+        counts[0] = 10;
+        counts[4] = 3;
+        assert_eq!(t2.probability(4), 0);
+        assert_eq!(cross_entropy_cost(&t2, 5, &counts, 4), 50);
+    }
+
+    #[test]
+    fn fse_bit_cost_prices_a_full_table_probability() {
+        let table = build_table_from_probabilities(&[32], 5);
+        assert_eq!(table.probability(0), 32);
+        let mut counts = [0u32; 256];
+        counts[0] = 5;
+        assert_eq!(fse_bit_cost(&table, &counts, 0), Some(0));
+    }
+
+    #[test]
+    fn estimate_literals_reuse_margin_uses_addition_of_twelve() {
+        let lazy = Strategy::Lazy { depth: 2 };
+        let data: Vec<u8> = (0..64usize)
+            .map(|i| if i % 4 == 0 { (i / 4) as u8 } else { 0 })
+            .collect();
+        let prev = HuffmanTable::build_from_data(
+            &(0..1000usize).map(|i| (i % 16) as u8).collect::<Vec<_>>(),
+        );
+        assert_eq!(estimate_literals(&data, Some(&prev), lazy, true), 27);
+    }
+
+    #[test]
+    fn derive_block_splits_keeps_the_whole_block_when_halves_tie() {
+        let n = 300usize;
+        let mid = n / 2;
+        let mut codes = Vec::new();
+        let mut lits = Vec::new();
+        let mut offs = alloc::vec![0usize];
+        for i in 0..n {
+            let ll = if i < mid { 1usize } else { 17 };
+            let sym = if i < mid {
+                (i % 4) as u8
+            } else {
+                (i % 8) as u8
+            };
+            codes.push(code(((i % 5) as u8) + 1, 0, ((i % 3) as u8) + 1, 0, 4, 0));
+            lits.extend(core::iter::repeat_n(sym, ll));
+            offs.push(lits.len());
+        }
+        let tables = crate::encoding::frame_compressor::FseTables::new();
+        let lazy = Strategy::Lazy { depth: 2 };
+        assert_eq!(
+            estimate_chunk(0, n, &offs, &lits, &codes, &tables, None, lazy, true),
+            1194
+        );
+        assert_eq!(
+            estimate_chunk(0, mid, &offs, &lits, &codes, &tables, None, lazy, true),
+            133
+        );
+        assert_eq!(
+            estimate_chunk(mid, n, &offs, &lits, &codes, &tables, None, lazy, true),
+            1061
+        );
+        assert!(derive_block_splits(&lits, &codes, &tables, None, lazy, &offs, true).is_empty());
+    }
+
+    #[test]
+    fn compress_literals_table_choice_and_min_gain_boundaries_are_exact() {
+        let lazy = Strategy::Lazy { depth: 2 };
+        let table_data: Vec<u8> = (0..80usize).map(|i| (i % 16) as u8).collect();
+        let prev = HuffmanTable::build_from_data(
+            &(0..500usize).map(|i| (i % 32) as u8).collect::<Vec<_>>(),
+        );
+        let mut cache = None;
+        let (table, out) = run_literals(
+            &table_data,
+            1000,
+            Some(&prev),
+            HufRepeat::Check,
+            &mut cache,
+            lazy,
+            0,
+            true,
+        );
+        assert!(table.is_some());
+        assert_eq!(out.len(), 53);
+        assert_eq!(out[0], 0x02);
+
+        let mk = |n: usize, k: usize, top: usize| -> Vec<u8> {
+            let rem = n - top;
+            let mut data = alloc::vec![0u8; top];
+            for s in 1..=k {
+                let count = rem / k + usize::from(s <= rem % k);
+                data.extend(core::iter::repeat_n((s % 255) as u8, count));
+            }
+            assert_eq!(data.len(), n);
+            data
+        };
+        // BtUltra: the original minGain (9) rolls this run back to raw; both narrowed
+        // `reference_index() - 1` mutants (to `+ 1` and `/ 1`) let it compress.
+        let raw_at_ultra = mk(1000, 192, 12);
+        let mut cache = None;
+        let (table, out) = run_literals(
+            &raw_at_ultra,
+            1000,
+            None,
+            HufRepeat::None,
+            &mut cache,
+            Strategy::BtUltra,
+            0,
+            true,
+        );
+        assert!(table.is_none());
+        assert_eq!(out.len(), 1002);
+        assert_eq!(out[0] & 3, 0);
+
+        // Here the original minGain (6) compresses; doubling the +2 term in minGain (to *2)
+        // pushes the run back to raw.
+        let compress_at_ultra = mk(512, 192, 48);
+        let mut cache = None;
+        let (table, out) = run_literals(
+            &compress_at_ultra,
+            1000,
+            None,
+            HufRepeat::None,
+            &mut cache,
+            Strategy::BtUltra,
+            0,
+            true,
+        );
+        assert!(table.is_some());
+        assert_eq!(out.len(), 507);
+        assert_eq!(out[0] & 3, 2);
+    }
+
+    #[test]
+    fn encode_seqnum_rejects_values_above_the_upper_limit() {
+        let mut writer = BitWriter::new();
+        encode_seqnum(0x17EFF, &mut writer);
+        assert_eq!(writer.dump(), alloc::vec![0xff, 0xff, 0xff]);
+        assert!(std::panic::catch_unwind(|| {
+            let mut writer = BitWriter::new();
+            encode_seqnum(0x17F00, &mut writer);
+        })
+        .is_err());
+    }
+
     #[cfg(feature = "instrumentation")]
     #[test]
     fn seqdump_push_and_take_are_a_drainable_log() {

@@ -5319,3 +5319,47 @@ score 0.941** (48/51; все 3 оставшихся `missed` эквивален�
 Гейты: `cargo fmt --all -- --check` — чисто; `bash scripts/tests.sh` — **1261 passed,
 0 failed** (16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено;
 corpus 90/90 (`corpus-parity: 90 of 90 byte-identical`).
+
+## `dictionary/mod.rs` — q6 (снимок `edcc11a`): 7 missed эквивалентны, floor 0.825 подтверждён
+
+Перезамер q6 на `edcc11a`: **41 сайт, 33 caught / 7 missed / 0 timeout / 1 unviable,
+score 0.825** (`docs/mutation-baseline.md:4363`; в q5 на `84695de` было 15 caught /
+25 missed / 0 timeout / 1 unviable, score 0.375). Ожидание после тестов из раздела «Долг
+`dictionary/mod.rs`: закрыто тестами (снимок `84695de`)» — 33/7/0/1, 0.825 — подтверждено
+измерением; продуктовый код файла между `84695de` и `edcc11a` не менялся (только тесты).
+
+Все 7 `missed` — те же эквивалентные места из `docs/mutation-equivalents.md`, каждый
+перепроверен по свежему коду и применён поодиночке с откатом файла в контейнере
+`rust:1.99.1-bullseye` с обязательными монтированиями эталона (`--lib --features
+dict_builder,fuzz_exports,zlib,lz4,lzma`): база — **806 passed, 0 failed**; **7/7 мутантов —
+`rc=0`, 806 passed, 0 failed**. Проверки:
+
+- `:170:46` `source_size / (2 * num_segments)` -> `*`: при `L >= 16` `sample_size` совпадает
+  (для `source_size >= 2048` `min` равен 256 с обеих сторон, для `16 <= L < 2048` обе формы
+  дают 16 после `max(16, ...)`); при `1 <= L < 16` (оценка `source_size >= 16`, поток короче)
+  обе формы падают делением на ноль с одинаковым сообщением, при `L == 0` — раньше на
+  `segment_size == 0`;
+- `:170:51` `2 * num_segments` -> `2 + num_segments`: при `L >= 16` `min` снова 256
+  (`L / (N + 2) >= 2048N / (N + 2) >= 682`) либо обе формы дают 16; при `L < 16` обе формы
+  падают делением на ноль с одинаковым payload;
+- `:186:34` `source_size / epoch_size` -> `%` и `*` (2 сайта): `num_epochs` читается только в
+  `vprintln!` при `const VERBOSE = false`; `compute_epoch_info` при `num_kmers == 0` падает
+  внутри себя (`cover.rs:137`) до возврата, а при `num_kmers >= 1` возвращает `epoch_size >= 1`,
+  поэтому деление/остаток/произведение не падают и на вывод не влияют;
+- `:205:23` `epoch_counter += 1` -> `-=`, `*=` (2 сайта): мёртвое присваивание при
+  `VERBOSE = false`; `epoch_counter` наследует тип `i32` по умолчанию, поэтому `-= 1` на нуле
+  даёт `-1` без отладочной паники, а `*= 1` — `0`;
+- `:307:28` `header.reserve(padding + content.len())` -> `padding * content.len()`: `reserve`
+  — только подсказка ёмкости; для `content.len() >= 8` `padding == 0` и следующий
+  `extend_from_slice` резервирует тот же объём, для `content.len() == 0` его покрывает
+  `resize`, для `1..7` может отличаться только ёмкость `Vec`, байты и разбор
+  `Dictionary::decode_dict` те же.
+
+Новых тестов нет: эти сайты не различают ни один допустимый вход, поэтому 33/40 = 0.825 —
+floor файла на этом коде. Ожидаемый итог после закрытия: **33 caught / 7 missed / 0 timeout /
+1 unviable, score 0.825** (33/40; все 7 оставшихся `missed` эквивалентны). Полный перезамер
+не запускался (очередей нет), не измерено.
+
+Гейты: `cargo fmt --all -- --check` — чисто; `bash scripts/tests.sh` — **1261 passed, 0 failed**
+(16 в `mt_pool::tests`), 13 сравнений с эталоном (10 single + 3 mt), 0 пропущено; corpus 90/90
+(`corpus-parity: 90 of 90 byte-identical`).

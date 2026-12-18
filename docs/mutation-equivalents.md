@@ -368,18 +368,46 @@ score 0.894) даёт те же 16 `MISSED` в тех же строках. Пе�
 |---|---|---|---|
 | `encoding/frame_header.rs` | `FrameHeader::descriptor` `:127:17` | delete match arm `0 => 0` в `match find_min_size(id)` | `find_min_size` (`encoding/util.rs`) возвращает только `1`, `2`, `4` или `8`: `0` явно отображён в `1` первой проверкой (`if val == 0 { return 1; }`). Ветка `0` недостижима ни при одном `u64`, поэтому её удаление не меняет ни один вход: значение 0 идёт в арм `1 => 1`, а `_ => panic!()` не становится достижимым |
 
-## `dictionary/mod.rs` (`cargo-mutants`, снимок `84695de`)
+## `dictionary/mod.rs` (`cargo-mutants`, снимки `84695de` / `edcc11a`)
 
 После новых тестов в `ruzstd/src/tests/dict_test.rs` остаются 7 `MISS`, которые не различают
-поведение словаря. Строки — из снимка `84695de`.
+поведение словаря. Строки — из снимка `84695de`; продуктовый код `dictionary/mod.rs` в
+`edcc11a` совпадает с `84695de` (менялись только тесты), поэтому q6-перезамер на `edcc11a`
+(41 сайт: 33 caught / 7 missed / 0 timeout / 1 unviable, score 0.825) даёт те же 7 `MISSED`
+в тех же строках. Каждый из 7 мутантов перепроверен по свежему коду и прогнан поодиночке в
+контейнере `rust:1.99.1-bullseye` (обязательные монтирования эталона, `--lib --features
+dict_builder,fuzz_exports,zlib,lz4,lzma`, откат файла после каждого): **7/7 — `rc=0`,
+806 passed, 0 failed** (базовая линия — 806 passed).
 
 | файл | место | мутация | почему эквивалентна / ненаблюдаема |
 |---|---|---|---|
-| `dictionary/mod.rs` | `create_raw_dict_from_source` `:170:46` | `source_size / (2 * num_segments)` -> `*` | знаменатель внутри `usize::min(..., 256)`: при `source_size >= 2048` `num_segments = source_size / 2048`, произведение `source_size * 2 * num_segments >= 4096`, поэтому `min` равен 256 — как и у исходного деления (`source_size / (2 * num_segments) >= 1024`); при `16 <= source_size < 2048` `num_segments == 1`, исходное `min(source_size / 2, 256)` и мутантное `min(2 * source_size, 256)` оба дают `sample_size == 16` после `usize::max(16, ...)`. Значение `sample_size` совпадает на всех входах |
-| `dictionary/mod.rs` | `create_raw_dict_from_source` `:170:51` | `2 * num_segments` -> `2 + num_segments` | при `source_size >= 2048` `source_size / (num_segments + 2) >= 2048N / (N + 2) >= 682 > 256`, значит `min` снова 256; при `16 <= source_size < 2048` `num_segments == 1`, и `max(16, source_size / min(source_size / 3, 256))` равно 16 так же, как исходные 16 (для `source_size < 512` частное 2, для `512..2048` частное не больше 7). `sample_size` совпадает на всех входах |
-| `dictionary/mod.rs` | `create_raw_dict_from_source` `:186:34` | `source_size / epoch_size` -> `%`, `*` (2 сайта) | `num_epochs` нигде не читается, кроме двух `vprintln!` (расчёт эпох и печать номера эпохи), а макрос раскрывается в `if crate::VERBOSE`, где `VERBOSE` — `const false`; значение не влияет ни на байты, ни на ошибки (`epoch_size >= 1` всегда) |
-| `dictionary/mod.rs` | `create_raw_dict_from_source` `:205:23` | `epoch_counter += 1` -> `-=`, `*=` (2 сайта) | `epoch_counter` читается только в `vprintln!` при `VERBOSE = false`; присваивание мёртвое (мутация `-=` на счётчике с нуля проходит тесты: проверка переполнения в мёртвом локальном присваивании не наблюдается) |
+| `dictionary/mod.rs` | `create_raw_dict_from_source` `:170:46` | `source_size / (2 * num_segments)` -> `*` | знаменатель внутри `usize::min(..., 256)`: при `source_size >= 2048` `num_segments = source_size / 2048`, произведение `source_size * 2 * num_segments >= 4096`, поэтому `min` равен 256 — как и у исходного деления (`source_size / (2 * num_segments) >= 1024`); при `16 <= source_size < 2048` `num_segments == 1`, исходное `min(source_size / 2, 256)` и мутантное `min(2 * source_size, 256)` оба дают `sample_size == 16` после `usize::max(16, ...)`. Значение `sample_size` совпадает на всех входах с `L >= 16` (после чтения `source_size` — это фактическая длина коллекции); при `1 <= L < 16` (оценка `source_size >= 16`, поток короче) обе формы падают с тем же сообщением «attempt to divide by zero» (для `L == 1` оригинал падает на `:170`, мутант — в `cover.rs:137`; для `2 <= L <= 15` оба — в `cover.rs:137`), а при `L == 0` обе падают раньше на `segment_size == 0`. Переполнение `source_size * 2 * num_segments` в debug требует коллекции порядка 2^34 байт |
+| `dictionary/mod.rs` | `create_raw_dict_from_source` `:170:51` | `2 * num_segments` -> `2 + num_segments` | при `source_size >= 2048` `source_size / (num_segments + 2) >= 2048N / (N + 2) >= 682 > 256`, значит `min` снова 256; при `16 <= source_size < 2048` `num_segments == 1`, и `max(16, source_size / min(source_size / 3, 256))` равно 16 так же, как исходные 16 (для `source_size < 512` частное 2, для `512..2048` частное не больше 7). `sample_size` совпадает на всех входах с `L >= 16`; при `1 <= L < 16` обе формы падают с тем же сообщением «attempt to divide by zero» (у мутанта `:170` для `L <= 2`, у оригинала `:170` для `L == 1` или `cover.rs:137` иначе), вывода не появляется |
+| `dictionary/mod.rs` | `create_raw_dict_from_source` `:186:34` | `source_size / epoch_size` -> `%`, `*` (2 сайта) | `num_epochs` нигде не читается, кроме двух `vprintln!` (расчёт эпох и печать номера эпохи), а макрос раскрывается в `if crate::VERBOSE`, где `VERBOSE` — `const false`. `compute_epoch_info` при `num_kmers == 0` (`L < 16` после чтения) падает в `num_kmers / epoch_size` внутри себя (`cover.rs:137`) до возврата, а при `num_kmers >= 1` всегда возвращает `epoch_size >= 1`, поэтому `/`, `%` и `*` не падают и не меняют ни байты, ни ошибки; значение не наблюдаемо |
+| `dictionary/mod.rs` | `create_raw_dict_from_source` `:205:23` | `epoch_counter += 1` -> `-=`, `*=` (2 сайта) | `epoch_counter` читается только в `vprintln!` при `VERBOSE = false`; присваивание мёртвое. Тип переменной — `i32` по умолчанию (только литерал `0`, `+= 1` и вывод в `vprintln!`), поэтому `-= 1` даёт `-1` без отладочной паники, а `*= 1` оставляет `0`; обе формы не наблюдаемы |
 | `dictionary/mod.rs` | `finalize_dictionary` `:307:28` | `header.reserve(padding + content.len())` -> `padding * content.len()` | `reserve` — только подсказка ёмкости; для `content.len() >= 8` `padding == 0`, и следующий `extend_from_slice` резервирует те же `content.len()` при той же длине; для `content.len() == 0` `resize` резервирует те же 8 байт; для `1..7` меняется только итоговая ёмкость, байты результата те же |
+
+### Подтверждение q6 (снимок `edcc11a`): 7 missed эквивалентны, floor 0.825
+
+Логи q6 (`~/.cache/rrl/mut-state-q6/logs/shard*_ruzstd_src_dictionary_mod.rs.log`) содержат
+те же 7 `MISSED` в тех же строках. Повторный одиночный прогон полного `--lib` в контейнере
+`rust:1.99.1-bullseye` с монтированием эталона: база — **806 passed, 0 failed**; семь
+мутантов применены поодиночке с откатом файла и проверкой `git status --short == 0`:
+**7/7 — `rc=0`, 806 passed, 0 failed**:
+
+- `:170:46` `source_size / (2 * num_segments)` -> `*` — `sample_size` совпадает для `L >= 16`;
+  при `L < 16` обе формы падают делением на ноль с одинаковым payload;
+- `:170:51` `2 * num_segments` -> `2 + num_segments` — то же;
+- `:186:34` `/` -> `%` и `/` -> `*` (2 сайта) — `compute_epoch_info` либо падает внутри себя
+  при `num_kmers == 0`, либо возвращает `epoch_size >= 1`; `num_epochs` читается только в
+  `vprintln!` при `const VERBOSE = false`;
+- `:205:23` `epoch_counter += 1` -> `-=`, `*=` (2 сайта) — мёртвое присваивание при
+  `VERBOSE = false`; `i32` не переполняется на счётчике с нуля;
+- `:307:28` `padding + content.len()` -> `padding * content.len()` в `reserve` — подсказка
+  ёмкости, байты результата и разбор `Dictionary::decode_dict` не меняются.
+
+Новых тестов нет: аргументы эквивалентности подтверждены одиночными прогонами, поэтому
+33/40 = 0.825 — floor файла на этом коде.
 
 ## `decoding/sequence_execution.rs` (`cargo-mutants`, снимок `84695de`)
 

@@ -5609,6 +5609,7 @@ byte-identical**.
 | `ruzstd/src/decoding/decode_buffer.rs` | 104 | 96 | 2 | 0 | 6 | 0.980 | 96/2/0/6 = 0.980 |
 | `ruzstd/src/decoding/frame.rs` | 106 | 102 | 0 | 0 | 4 | 1.000 | 102/0/0/4 = 1.000 |
 | `ruzstd/src/decoding/sequence_execution.rs` | 53 | 48 | 3 | 0 | 2 | 0.941 | 48/3/0/2 = 0.941 |
+| `ruzstd/src/encoding/frame_header.rs` | 35 | 31 | 1 | 0 | 3 | 0.969 | 31/1/0/3 = 0.969 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5754,3 +5755,10 @@ cargo-mutants.
 попытка q8 в 03:37 дала `site count mismatch — --list says 53, outcomes cover 34`
 из-за прерванного прогона (неполные `outcomes.json` шардов); перезапуск очереди
 в 23:38 прошёл все 53 сайта заново.
+
+`encoding/frame_header.rs` (35 сайтов): **31/1/0/3 = 0.969** — точно совпало с
+ожиданием `2.2.15` (в q6 было 31/1/0/3 = 0.969); единственный missed —
+`FrameHeader::descriptor :127:17` delete match arm `0 => 0`, эквивалентный
+(`docs/mutation-equivalents.md`, раздел `encoding/frame_header.rs`): `find_min_size`
+возвращает только 1/2/4/8, ветка 0 недостижима. 3 unviable — замена `fcs_bytes` на
+пустой/нулевой `Vec` (`:198:5`).

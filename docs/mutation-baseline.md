@@ -5608,6 +5608,7 @@ byte-identical**.
 | `ruzstd/src/decoding/block_decoder.rs` | 43 | 37 | 2 | 0 | 4 | 0.949 | 37/2/0/4 = 0.949 |
 | `ruzstd/src/decoding/decode_buffer.rs` | 104 | 96 | 2 | 0 | 6 | 0.980 | 96/2/0/6 = 0.980 |
 | `ruzstd/src/decoding/frame.rs` | 106 | 102 | 0 | 0 | 4 | 1.000 | 102/0/0/4 = 1.000 |
+| `ruzstd/src/decoding/sequence_execution.rs` | 53 | 48 | 3 | 0 | 2 | 0.941 | 48/3/0/2 = 0.941 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5744,3 +5745,12 @@ floor `2.2.52` (в q6 было 16 missed, все эквивалентные: `:1
 `2.2.14` (в q6 было 90/12/0/4 = 0.882, после закрытия 12 missed — 102/0/0/4 = 1.000);
 в q8 все 102 caught, missed и timeout отсутствуют, 4 unviable по определению
 cargo-mutants.
+
+`decoding/sequence_execution.rs` (53 сайта): **48/3/0/2 = 0.941** — точно совпало с
+ожиданием `2.2.19` после закрытия deadline-обёрткой единственного timeout `:40:26`
+(в q6 было 47/3/1/2 = 0.922); все 3 missed — эквивалентные из
+`docs/mutation-equivalents.md`: `execute_sequences :25:19` `>` -> `>=`,
+`:61:30` `<` -> `<=`, `do_offset_history :140:13` delete match arm `2`. Предыдущая
+попытка q8 в 03:37 дала `site count mismatch — --list says 53, outcomes cover 34`
+из-за прерванного прогона (неполные `outcomes.json` шардов); перезапуск очереди
+в 23:38 прошёл все 53 сайта заново.

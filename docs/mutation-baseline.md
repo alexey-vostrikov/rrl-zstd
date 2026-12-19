@@ -5614,6 +5614,7 @@ byte-identical**.
 | `ruzstd/src/blocks/sequence_section.rs` | 55 | 50 | 0 | 0 | 5 | 1.000 | 50/0/0/5 = 1.000 |
 | `ruzstd/src/decoding/literals_section_decoder.rs` | 70 | 70 | 0 | 0 | 0 | 1.000 | 70/0/0/0 = 1.000 |
 | `ruzstd/src/bit_io/bit_reader_reverse.rs` | 127 | 127 | 0 | 0 | 0 | 1.000 | 127/0/0/0 = 1.000 |
+| `ruzstd/src/bit_io/bit_reader.rs` | 73 | 73 | 0 | 0 | 0 | 1.000 | 73/0/0/0 = 1.000 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5779,3 +5780,6 @@ cargo-mutants.
 `bit_io/bit_reader_reverse.rs` (127 сайтов): **127/0/0/0 = 1.000** — точно совпало с
 ожиданием `2.2.18` (в q6 было 127/0/0/0 = 1.000: все 11 бывших timeout и 5 missed
 закрыты тестами).
+
+`bit_io/bit_reader.rs` (73 сайта): **73/0/0/0 = 1.000** — точно совпало с ожиданием
+`2.2.18` (в q6 было 73/0/0/0 = 1.000).

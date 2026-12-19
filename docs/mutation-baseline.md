@@ -5617,6 +5617,8 @@ byte-identical**.
 | `ruzstd/src/bit_io/bit_reader.rs` | 73 | 73 | 0 | 0 | 0 | 1.000 | 73/0/0/0 = 1.000 |
 | `ruzstd/src/bit_io/bit_writer.rs` | 124 | 118 | 1 | 0 | 5 | 0.992 | 118/1/0/5 = 0.992 |
 | `ruzstd/src/blocks/block.rs` | 1 | 1 | 0 | 0 | 0 | 1.000 | 1/0/0/0 = 1.000 |
+| `ruzstd/src/cli/format.rs` | 66 | 64 | 1 | 0 | 1 | 0.985 | 64/1/0/1 = 0.985 |
+| `ruzstd/src/cli/list.rs` | 108 | 106 | 1 | 0 | 1 | 0.991 | 106/1/0/1 = 0.991 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5791,3 +5793,11 @@ cargo-mutants.
 эквивалентный (`docs/mutation-equivalents.md`, раздел `bit_io/bit_writer.rs`).
 
 `blocks/block.rs` (1 сайт): **1/0/0/0 = 1.000** — совпало с q6 (`edcc11a`).
+
+`cli/format.rs` (66 сайтов): **64/1/0/1 = 0.985** — точно совпало с ожиданием `2.2.22`
+(q7 `693bddf`: 64/1/0/1 = 0.985); единственный missed — `fmt_duration :134:16`
+`>` -> `>=`, эквивалентный (`docs/mutation-equivalents.md`, раздел `cli/format.rs`).
+
+`cli/list.rs` (108 сайтов): **106/1/0/1 = 0.991** — точно совпало с ожиданием `2.2.23`
+и q6 (`edcc11a`: 106/1/0/1 = 0.991); единственный missed — `read_upto :179:18`
+`<` -> `<=`, эквивалентный (`docs/mutation-equivalents.md`, раздел `cli/list.rs`).

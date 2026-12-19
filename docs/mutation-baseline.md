@@ -5607,6 +5607,7 @@ byte-identical**.
 | `ruzstd/src/decoding/inflate/tables.rs` | 155 | 135 | 16 | 0 | 4 | 0.894 | 135/16/0/4 = 0.894 |
 | `ruzstd/src/decoding/block_decoder.rs` | 43 | 37 | 2 | 0 | 4 | 0.949 | 37/2/0/4 = 0.949 |
 | `ruzstd/src/decoding/decode_buffer.rs` | 104 | 96 | 2 | 0 | 6 | 0.980 | 96/2/0/6 = 0.980 |
+| `ruzstd/src/decoding/frame.rs` | 106 | 102 | 0 | 0 | 4 | 1.000 | 102/0/0/4 = 1.000 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5738,3 +5739,8 @@ floor `2.2.52` (в q6 было 16 missed, все эквивалентные: `:1
 (`693bddf`): оба missed — эквивалентные `:93:24 > -> >=` в `DecodeBuffer::repeat` и
 `:165:32 < -> <=` в `repeat_from_dict`; все бывшие q6-таймауты (`:124:35`, `:193:9`,
 `:224:9`, `:246:9`, `:251:9`) стали caught.
+
+`decoding/frame.rs` (106 сайтов): **102/0/0/4 = 1.000** — точно совпало с ожиданием
+`2.2.14` (в q6 было 90/12/0/4 = 0.882, после закрытия 12 missed — 102/0/0/4 = 1.000);
+в q8 все 102 caught, missed и timeout отсутствуют, 4 unviable по определению
+cargo-mutants.

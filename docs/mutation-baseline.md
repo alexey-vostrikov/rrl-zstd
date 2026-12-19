@@ -5610,6 +5610,7 @@ byte-identical**.
 | `ruzstd/src/decoding/frame.rs` | 106 | 102 | 0 | 0 | 4 | 1.000 | 102/0/0/4 = 1.000 |
 | `ruzstd/src/decoding/sequence_execution.rs` | 53 | 48 | 3 | 0 | 2 | 0.941 | 48/3/0/2 = 0.941 |
 | `ruzstd/src/encoding/frame_header.rs` | 35 | 31 | 1 | 0 | 3 | 0.969 | 31/1/0/3 = 0.969 |
+| `ruzstd/src/blocks/literals_section.rs` | 78 | 77 | 0 | 0 | 1 | 1.000 | 77/0/0/1 = 1.000 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5762,3 +5763,6 @@ cargo-mutants.
 (`docs/mutation-equivalents.md`, раздел `encoding/frame_header.rs`): `find_min_size`
 возвращает только 1/2/4/8, ветка 0 недостижима. 3 unviable — замена `fcs_bytes` на
 пустой/нулевой `Vec` (`:198:5`).
+
+`blocks/literals_section.rs` (78 сайтов): **77/0/0/1 = 1.000** — точно совпало с q6
+(`edcc11a`) и ожиданием `84695de`: 77 caught, missed и timeout отсутствуют, 1 unviable.

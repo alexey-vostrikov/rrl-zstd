@@ -5604,6 +5604,7 @@ byte-identical**.
 | `ruzstd/src/decoding/inflate/mod.rs` | 208 | 199 | 6 | 0 | 3 | 0.971 | 199/6/0/3 = 0.971 |
 | `ruzstd/src/decoding/sequence_section_decoder.rs` | 181 | 169 | 9 | 0 | 3 | 0.949 | 169/9/0/3 = 0.949 |
 | `ruzstd/src/cli/bench.rs` | 175 | 166 | 2 | 2 | 5 | 0.976 | 168/2/0/5 = 0.988 — НЕ сошлось; после `ZSTD-2.2.58` ожидание 168/2/0/5 = 0.988, локально оба timeout -> caught (перезамер очереди не запускался) |
+| `ruzstd/src/decoding/inflate/tables.rs` | 155 | 135 | 16 | 0 | 4 | 0.894 | 135/16/0/4 = 0.894 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5721,3 +5722,8 @@ Ok(0)`), каждый повис на 600 с (`shard1`: `2 timeouts` за 25 м�
 **1262 passed, 0 failed** (16 в `mt_pool::tests`), 13 сравнений с эталоном
 (10 single + 3 mt), 0 пропущено; `OUR=$HOME/.cache/rrl/target-cli/release/zstd sh
 scripts/corpus-parity.sh` — **90 of 90 byte-identical**.
+
+`decoding/inflate/tables.rs` (155 сайтов): **135/16/0/4 = 0.894** — точно совпало с
+floor `2.2.52` (в q6 было 16 missed, все эквивалентные: `:100:13`, `:112:15`, `:115:24`,
+`:168:13`, `:207:38` ×2, `:244:31`, `:259:41`, `:260:21`, `:260:38` ×3, `:275:18`,
+`:276:34` ×2, `:280:24`; проверял каждый поодиночке с эталоном — 16/16 survived).

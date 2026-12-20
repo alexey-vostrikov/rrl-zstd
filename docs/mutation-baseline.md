@@ -5619,6 +5619,7 @@ byte-identical**.
 | `ruzstd/src/blocks/block.rs` | 1 | 1 | 0 | 0 | 0 | 1.000 | 1/0/0/0 = 1.000 |
 | `ruzstd/src/cli/format.rs` | 66 | 64 | 1 | 0 | 1 | 0.985 | 64/1/0/1 = 0.985 |
 | `ruzstd/src/cli/list.rs` | 108 | 106 | 1 | 0 | 1 | 0.991 | 106/1/0/1 = 0.991 |
+| `ruzstd/src/cli/mt_pool.rs` | 73 | 66 | 2 | 0 | 5 | 0.971 | 66/2/0/5 = 0.971 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5801,3 +5802,8 @@ cargo-mutants.
 `cli/list.rs` (108 сайтов): **106/1/0/1 = 0.991** — точно совпало с ожиданием `2.2.23`
 и q6 (`edcc11a`: 106/1/0/1 = 0.991); единственный missed — `read_upto :179:18`
 `<` -> `<=`, эквивалентный (`docs/mutation-equivalents.md`, раздел `cli/list.rs`).
+
+`cli/mt_pool.rs` (73 сайта): **66/2/0/5 = 0.971** — точно совпало с ожиданием `2.2.24`
+(q6 `edcc11a`: 61/2/5/5 = 0.897; все 5 timeout закрыты deadline-обёртками); оба missed —
+эквивалентные `compress_mt :172:28` `workers + 2` -> `* 2` и `read_next_job :380:25`
+`overlap > 0` -> `>=` (`docs/mutation-equivalents.md`, раздел `cli/mt_pool.rs`).

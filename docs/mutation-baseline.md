@@ -5636,6 +5636,8 @@ byte-identical**.
 | `ruzstd/src/dictionary/mod.rs` | 41 | 33 | 7 | 0 | 1 | 0.825 | 33/7/0/1 = 0.825 |
 | `ruzstd/src/encoding/stream.rs` | 69 | 59 | 5 | 0 | 5 | 0.922 | 59/5/0/5 = 0.922 |
 | `ruzstd/src/encoding/util.rs` | 12 | 9 | 0 | 0 | 3 | 1.000 | 9/0/0/3 = 1.000 |
+| `ruzstd/src/dictionary/reservoir.rs` | 32 | 14 | 18 | 0 | 0 | 0.438 | 14/18/0/0 = 0.438 |
+| `ruzstd/src/encoding/block_header.rs` | 5 | 5 | 0 | 0 | 0 | 1.000 | 5/0/0/0 = 1.000 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5894,3 +5896,13 @@ mismatch 41 vs 25`), шард 0 перемерян отдельно
 
 `encoding/util.rs` (12 сайтов): **9/0/0/3 = 1.000** — совпало с q6 (`edcc11a`):
 9 caught, missed и timeout отсутствуют, 3 unviable.
+
+`dictionary/reservoir.rs` (32 сайта): **14/18/0/0 = 0.438** — точно совпало с ожиданием q7
+(`693bddf`: после закрытия 2 timeout — 14/18/0/0 = 0.438); все 18 missed — эквивалентные
+из `docs/mutation-equivalents.md` (раздел `dictionary/reservoir.rs`). Первый прогон упал
+на baseline шардов 0 и 2 (`site count mismatch 32 vs 11`), оба шарда перемеряны отдельно
+(`logs/recover_*_shard0.log`, `_shard2.log`).
+
+`encoding/block_header.rs` (5 сайтов): **5/0/0/0 = 1.000** — совпало с q6 (`edcc11a`).
+Первый прогон упал на baseline одного шарда (`site count mismatch 5 vs 3`), шард 0
+перемерян отдельно (`logs/recover_ruzstd_src_encoding_block_header.rs_shard0.log`).

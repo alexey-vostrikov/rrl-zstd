@@ -5622,6 +5622,7 @@ byte-identical**.
 | `ruzstd/src/cli/mt_pool.rs` | 73 | 66 | 2 | 0 | 5 | 0.971 | 66/2/0/5 = 0.971 |
 | `ruzstd/src/decoding/decseqdump.rs` | 4 | 0 | 4 | 0 | 0 | 0.000 | 0/4/0/0 = 0.000 |
 | `ruzstd/src/decoding/errors.rs` | 52 | 46 | 0 | 0 | 6 | 1.000 | 46/0/0/6 = 1.000 |
+| `ruzstd/src/decoding/ringbuffer.rs` | 133 | 121 | 3 | 0 | 9 | 0.976 | 121/3/0/9 = 0.976 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5817,3 +5818,8 @@ cargo-mutants.
 
 `decoding/errors.rs` (52 сайта): **46/0/0/6 = 1.000** — точно совпало с q6 (`edcc11a`):
 46 caught, missed и timeout отсутствуют, 6 unviable.
+
+`decoding/ringbuffer.rs` (133 сайта): **121/3/0/9 = 0.976** — точно совпало с ожиданием
+`2.2.27` и q6 (`edcc11a`: 121/3/0/9 = 0.976); все 3 missed — эквивалентные из
+`docs/mutation-equivalents.md`: `RingBuffer::extend :184:22` `>` -> `>=`,
+`:187:22` `>` -> `>=` и `extend_and_fill :478:18` `<` -> `<=`.

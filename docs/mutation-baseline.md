@@ -5627,6 +5627,8 @@ byte-identical**.
 | `ruzstd/src/dictionary/frequency.rs` | 49 | 49 | 0 | 0 | 0 | 1.000 | 49/0/0/0 = 1.000 |
 | `ruzstd/src/encoding/levels/fastest.rs` | 24 | 24 | 0 | 0 | 0 | 1.000 | 24/0/0/0 = 1.000 |
 | `ruzstd/src/encoding/mod.rs` | 37 | 26 | 0 | 0 | 11 | 1.000 | 26/0/0/11 = 1.000 |
+| `ruzstd/src/encoding/opt.rs` | 146 | 114 | 3 | 0 | 29 | 0.974 | 114/3/0/29 = 0.974 |
+| `ruzstd/src/decoding/scratch.rs` | 3 | 3 | 0 | 0 | 0 | 1.000 | 3/0/0/0 = 1.000 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5839,3 +5841,14 @@ cargo-mutants.
 
 `encoding/mod.rs` (37 сайтов): **26/0/0/11 = 1.000** — точно совпало с q6 (`edcc11a`):
 26 caught, missed и timeout отсутствуют, 11 unviable.
+
+`encoding/opt.rs` (146 сайтов): **114/3/0/29 = 0.974** — точно совпало с ожиданием
+`2.2.31` и q6 (`edcc11a`: 114/3/0/29 = 0.974); все 3 missed — эквивалентные из
+`docs/mutation-equivalents.md`: `code :77:14` `>` -> `>=`, `freq_from_bit_cost :208:33`
+`<` -> `<=`, `raw_literals_cost :423:26` `>` -> `>=`.
+
+`decoding/scratch.rs` (3 сайта): **3/0/0/0 = 1.000** — совпало с q6 (`edcc11a`).
+Первый прогон упал на baseline одного шарда (`site count mismatch 3 vs 2`), затем
+недостающий шард перемерян отдельно (`logs/recover_ruzstd_src_decoding_scratch.rs_shard1.log`,
+1 caught), итог 3/0/0/0; строка в results.tsv записана без повторённого поля пути
+(`5cd6fe1<TAB>path<TAB>caught=...`), цифры совпадают с ожиданием.

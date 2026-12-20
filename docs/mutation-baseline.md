@@ -5626,6 +5626,7 @@ byte-identical**.
 | `ruzstd/src/decoding/streaming_decoder.rs` | 39 | 31 | 0 | 0 | 8 | 1.000 | 31/0/0/8 = 1.000 |
 | `ruzstd/src/dictionary/frequency.rs` | 49 | 49 | 0 | 0 | 0 | 1.000 | 49/0/0/0 = 1.000 |
 | `ruzstd/src/encoding/levels/fastest.rs` | 24 | 24 | 0 | 0 | 0 | 1.000 | 24/0/0/0 = 1.000 |
+| `ruzstd/src/encoding/mod.rs` | 37 | 26 | 0 | 0 | 11 | 1.000 | 26/0/0/11 = 1.000 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5835,3 +5836,6 @@ cargo-mutants.
 
 `encoding/levels/fastest.rs` (24 сайта): **24/0/0/0 = 1.000** — точно совпало с q6
 (`edcc11a`): все 24 сайта caught.
+
+`encoding/mod.rs` (37 сайтов): **26/0/0/11 = 1.000** — точно совпало с q6 (`edcc11a`):
+26 caught, missed и timeout отсутствуют, 11 unviable.

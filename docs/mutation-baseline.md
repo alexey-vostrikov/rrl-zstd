@@ -5629,6 +5629,7 @@ byte-identical**.
 | `ruzstd/src/encoding/mod.rs` | 37 | 26 | 0 | 0 | 11 | 1.000 | 26/0/0/11 = 1.000 |
 | `ruzstd/src/encoding/opt.rs` | 146 | 114 | 3 | 0 | 29 | 0.974 | 114/3/0/29 = 0.974 |
 | `ruzstd/src/decoding/scratch.rs` | 3 | 3 | 0 | 0 | 0 | 1.000 | 3/0/0/0 = 1.000 |
+| `ruzstd/src/common/mod.rs` | 15 | 13 | 0 | 0 | 2 | 1.000 | 13/0/0/2 = 1.000 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5852,3 +5853,8 @@ cargo-mutants.
 недостающий шард перемерян отдельно (`logs/recover_ruzstd_src_decoding_scratch.rs_shard1.log`,
 1 caught), итог 3/0/0/0; строка в results.tsv записана без повторённого поля пути
 (`5cd6fe1<TAB>path<TAB>caught=...`), цифры совпадают с ожиданием.
+
+`common/mod.rs` (15 сайтов): **13/0/0/2 = 1.000** — совпало с q6 (`edcc11a`).
+Первый прогон упал на baseline шарда 0 (`site count mismatch 15 vs 9`), недостающий
+шард перемерян отдельно (`logs/recover_ruzstd_src_common_mod.rs_shard0.log`), итог
+13/0/0/2 = 1.000.

@@ -5638,6 +5638,8 @@ byte-identical**.
 | `ruzstd/src/encoding/util.rs` | 12 | 9 | 0 | 0 | 3 | 1.000 | 9/0/0/3 = 1.000 |
 | `ruzstd/src/dictionary/reservoir.rs` | 32 | 14 | 18 | 0 | 0 | 0.438 | 14/18/0/0 = 0.438 |
 | `ruzstd/src/encoding/block_header.rs` | 5 | 5 | 0 | 0 | 0 | 1.000 | 5/0/0/0 = 1.000 |
+| `ruzstd/src/fse/mod.rs` | 30 | 30 | 0 | 0 | 0 | 1.000 | 30/0/0/0 = 1.000 |
+| `ruzstd/src/encoding/gzip.rs` | 53 | 45 | 0 | 0 | 8 | 1.000 | 45/0/0/8 = 1.000 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5906,3 +5908,9 @@ mismatch 41 vs 25`), шард 0 перемерян отдельно
 `encoding/block_header.rs` (5 сайтов): **5/0/0/0 = 1.000** — совпало с q6 (`edcc11a`).
 Первый прогон упал на baseline одного шарда (`site count mismatch 5 vs 3`), шард 0
 перемерян отдельно (`logs/recover_ruzstd_src_encoding_block_header.rs_shard0.log`).
+
+`fse/mod.rs` (30 сайтов): **30/0/0/0 = 1.000** — совпало с q6 (`edcc11a`: 30/0/0/0 = 1.000).
+
+`encoding/gzip.rs` (53 сайта): **45/0/0/8 = 1.000** — совпало с q6 (`edcc11a`:
+45/0/0/8 = 1.000). Первый прогон упал на baseline шарда 0 (`site count mismatch 53 vs 33`),
+шард 0 перемерян отдельно (`logs/recover_ruzstd_src_encoding_gzip.rs_shard0.log`).

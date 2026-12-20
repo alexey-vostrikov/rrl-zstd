@@ -5647,6 +5647,7 @@ byte-identical**.
 | `ruzstd/src/tests/mod.rs` | 6 | 3 | 3 | 0 | 0 | 0.500 | 3/3/0/0 = 0.500 |
 | `ruzstd/src/xxhash32.rs` | 2 | 2 | 0 | 0 | 0 | 1.000 | 2/0/0/0 = 1.000 |
 | `ruzstd/src/xxhash64.rs` | 46 | 44 | 1 | 0 | 1 | 0.978 | 44/1/0/1 = 0.978 |
+| `ruzstd/src/decoding/legacy.rs` | 750 | 734 | 11 | 0 | 5 | 0.985 | 734/11/0/5 = 0.985 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5945,3 +5946,7 @@ mismatch 41 vs 25`), шард 0 перемерян отдельно
 `xxhash64.rs` (46 сайтов): **44/1/0/1 = 0.978** — точно совпало с ожиданием `2.2.36` и q6
 (`edcc11a`: 44/1/0/1 = 0.978); единственный missed — эквивалентный `XxHash64::write
 :79:26` `>` -> `>=` (`docs/mutation-equivalents.md`).
+
+`decoding/legacy.rs` (750 сайтов): **734/11/0/5 = 0.985** — точно совпало с ожиданием
+`2.2.37` и q7 (`edcc11a`: 734/11/0/5 = 0.985); все 11 missed — эквивалентные из
+`docs/mutation-equivalents.md` (раздел `decoding/legacy.rs`).

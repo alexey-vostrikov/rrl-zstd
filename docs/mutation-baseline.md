@@ -5634,6 +5634,8 @@ byte-identical**.
 | `ruzstd/src/dictionary/cover.rs` | 25 | 22 | 0 | 0 | 3 | 1.000 | 22/0/0/3 = 1.000 |
 | `ruzstd/src/encoding/presplit.rs` | 107 | 102 | 2 | 0 | 3 | 0.981 | 102/2/0/3 = 0.981 |
 | `ruzstd/src/dictionary/mod.rs` | 41 | 33 | 7 | 0 | 1 | 0.825 | 33/7/0/1 = 0.825 |
+| `ruzstd/src/encoding/stream.rs` | 69 | 59 | 5 | 0 | 5 | 0.922 | 59/5/0/5 = 0.922 |
+| `ruzstd/src/encoding/util.rs` | 12 | 9 | 0 | 0 | 3 | 1.000 | 9/0/0/3 = 1.000 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5884,3 +5886,11 @@ cargo-mutants.
 (раздел `dictionary/mod.rs`). Первый прогон упал на baseline шарда 0 (`site count
 mismatch 41 vs 25`), шард 0 перемерян отдельно
 (`logs/recover_ruzstd_src_dictionary_mod.rs_shard0.log`).
+
+`encoding/stream.rs` (69 сайтов): **59/5/0/5 = 0.922** — точно совпало с ожиданием
+`2.2.33` (q6 `edcc11a` floor 0.922 после снятия 4 timeout); все 5 missed — эквивалентные
+из `docs/mutation-equivalents.md`: `compress_bound :258:24` и `CompressStream::compress_chunk
+:536:47` ×3, `:556:25`.
+
+`encoding/util.rs` (12 сайтов): **9/0/0/3 = 1.000** — совпало с q6 (`edcc11a`):
+9 caught, missed и timeout отсутствуют, 3 unviable.

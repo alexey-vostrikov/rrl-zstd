@@ -5630,6 +5630,8 @@ byte-identical**.
 | `ruzstd/src/encoding/opt.rs` | 146 | 114 | 3 | 0 | 29 | 0.974 | 114/3/0/29 = 0.974 |
 | `ruzstd/src/decoding/scratch.rs` | 3 | 3 | 0 | 0 | 0 | 1.000 | 3/0/0/0 = 1.000 |
 | `ruzstd/src/common/mod.rs` | 15 | 13 | 0 | 0 | 2 | 1.000 | 13/0/0/2 = 1.000 |
+| `ruzstd/src/decoding/dictionary.rs` | 28 | 23 | 2 | 0 | 3 | 0.920 | 23/2/0/3 = 0.920 |
+| `ruzstd/src/dictionary/cover.rs` | 25 | 22 | 0 | 0 | 3 | 1.000 | 22/0/0/3 = 1.000 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5858,3 +5860,14 @@ cargo-mutants.
 Первый прогон упал на baseline шарда 0 (`site count mismatch 15 vs 9`), недостающий
 шард перемерян отдельно (`logs/recover_ruzstd_src_common_mod.rs_shard0.log`), итог
 13/0/0/2 = 1.000.
+
+`decoding/dictionary.rs` (28 сайтов): **23/2/0/3 = 0.920** — совпало с ожиданием `2.2.25`
+(0.920); оба missed — эквивалентные `Dictionary::decode_dict :118:29` `<` -> `<=` и
+`<` -> `==` (`docs/mutation-equivalents.md`, раздел `decoding/dictionary.rs`). Первый
+прогон упал на baseline шарда 0 (`site count mismatch 28 vs 16`), шард 0 перемерян
+отдельно (`logs/recover_ruzstd_src_decoding_dictionary.rs_shard0.log`).
+
+`dictionary/cover.rs` (25 сайтов): **22/0/0/3 = 1.000** — совпало с ожиданием `2.2.20`
+и q6 (`edcc11a`: 22/0/0/3 = 1.000). Первый прогон упал на baseline шарда 1
+(`site count mismatch 25 vs 17`), шард 1 перемерян отдельно
+(`logs/recover_ruzstd_src_dictionary_cover.rs_shard1.log`).

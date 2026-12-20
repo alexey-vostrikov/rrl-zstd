@@ -5620,6 +5620,7 @@ byte-identical**.
 | `ruzstd/src/cli/format.rs` | 66 | 64 | 1 | 0 | 1 | 0.985 | 64/1/0/1 = 0.985 |
 | `ruzstd/src/cli/list.rs` | 108 | 106 | 1 | 0 | 1 | 0.991 | 106/1/0/1 = 0.991 |
 | `ruzstd/src/cli/mt_pool.rs` | 73 | 66 | 2 | 0 | 5 | 0.971 | 66/2/0/5 = 0.971 |
+| `ruzstd/src/decoding/decseqdump.rs` | 4 | 0 | 4 | 0 | 0 | 0.000 | 0/4/0/0 = 0.000 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5807,3 +5808,8 @@ cargo-mutants.
 (q6 `edcc11a`: 61/2/5/5 = 0.897; все 5 timeout закрыты deadline-обёртками); оба missed —
 эквивалентные `compress_mt :172:28` `workers + 2` -> `* 2` и `read_next_job :380:25`
 `overlap > 0` -> `>=` (`docs/mutation-equivalents.md`, раздел `cli/mt_pool.rs`).
+
+`decoding/decseqdump.rs` (4 сайта): **0/4/0/0 = 0.000** — подтверждает прежний вывод:
+все 4 missed — фантом вне поставляемой поверхности, модуль объявлен под
+`#[cfg(feature = "instrumentation")]` (`decoding/mod.rs:18-19`), фичи нет в конфигах
+мутаций (см. `docs/mutation-equivalents.md`, раздел «Фантомы `feature = "instrumentation"`»).

@@ -5632,6 +5632,7 @@ byte-identical**.
 | `ruzstd/src/common/mod.rs` | 15 | 13 | 0 | 0 | 2 | 1.000 | 13/0/0/2 = 1.000 |
 | `ruzstd/src/decoding/dictionary.rs` | 28 | 23 | 2 | 0 | 3 | 0.920 | 23/2/0/3 = 0.920 |
 | `ruzstd/src/dictionary/cover.rs` | 25 | 22 | 0 | 0 | 3 | 1.000 | 22/0/0/3 = 1.000 |
+| `ruzstd/src/encoding/presplit.rs` | 107 | 102 | 2 | 0 | 3 | 0.981 | 102/2/0/3 = 0.981 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5871,3 +5872,8 @@ cargo-mutants.
 и q6 (`edcc11a`: 22/0/0/3 = 1.000). Первый прогон упал на baseline шарда 1
 (`site count mismatch 25 vs 17`), шард 1 перемерян отдельно
 (`logs/recover_ruzstd_src_dictionary_cover.rs_shard1.log`).
+
+`encoding/presplit.rs` (107 сайтов): **102/2/0/3 = 0.981** — точно совпало с ожиданием
+`2.2.32` и q6 (`edcc11a`, после снятия timeout `add_events :85:11`); оба missed —
+эквивалентные `PreSplitter::split_from_borders :258:52` `<` -> `<=` и `:261:28`
+`>` -> `>=` (`docs/mutation-equivalents.md`, раздел `encoding/presplit.rs`).

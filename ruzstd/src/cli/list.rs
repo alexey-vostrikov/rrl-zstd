@@ -558,6 +558,10 @@ mod tests {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Test fixture builder mirrors FileInfo's nine fields in declaration order at each assertion."
+    )]
     fn file_info(
         actual: u32,
         skips: u32,
@@ -595,8 +599,10 @@ mod tests {
                 let run = |name: &str, bytes: &[u8]| {
                     fs::write(name, bytes).unwrap();
                     let mut file = File::open(name).unwrap();
-                    let mut info = FileInfo::default();
-                    info.compressed_size = file.metadata().unwrap().len();
+                    let mut info = FileInfo {
+                        compressed_size: file.metadata().unwrap().len(),
+                        ..FileInfo::default()
+                    };
                     let status = analyze(&mut info, &mut file);
                     println!(
                         "{name} {} actual={} skip={} compressed={} decompressed={} unavailable={} uses_check={} checksum={:02x?} dict={} window={}",
@@ -651,8 +657,10 @@ mod tests {
                 let run = |name: &str, bytes: &[u8]| {
                     fs::write(name, bytes).unwrap();
                     let mut file = File::open(name).unwrap();
-                    let mut info = FileInfo::default();
-                    info.compressed_size = file.metadata().unwrap().len();
+                    let mut info = FileInfo {
+                        compressed_size: file.metadata().unwrap().len(),
+                        ..FileInfo::default()
+                    };
                     let status = analyze(&mut info, &mut file);
                     println!(
                         "{name} {} actual={} skip={} compressed={} decompressed={} unavailable={} uses_check={} checksum={:02x?} dict={} window={}",
@@ -784,14 +792,14 @@ mod tests {
             }
             "list_multi_one_error" => {
                 fs::write("ok.zst", raw_frame(b"ABCD")).unwrap();
-                fs::write("bad.txt", &[0u8; 18]).unwrap();
+                fs::write("bad.txt", [0u8; 18]).unwrap();
                 let names = vec!["ok.zst".to_string(), "bad.txt".to_string()];
                 let ok = list_all(&names, 2);
                 println!("RET:{ok}");
             }
             "list_multi_zero_total" => {
-                fs::write("z1.txt", &[0u8; 18]).unwrap();
-                fs::write("z2.txt", &[0u8; 18]).unwrap();
+                fs::write("z1.txt", [0u8; 18]).unwrap();
+                fs::write("z2.txt", [0u8; 18]).unwrap();
                 let names = vec!["z1.txt".to_string(), "z2.txt".to_string()];
                 let ok = list_all(&names, 2);
                 println!("RET:{ok}");
@@ -829,7 +837,7 @@ mod tests {
             }
             "list_notzstd_2" | "list_notzstd_3" => {
                 let level = if scenario.ends_with('3') { 3 } else { 2 };
-                fs::write("plain.txt", &[0u8; 18]).unwrap();
+                fs::write("plain.txt", [0u8; 18]).unwrap();
                 let mut total = FileInfo::default();
                 let ok = list_file(&mut total, "plain.txt", level);
                 println!("RET:{ok}");

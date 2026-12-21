@@ -13783,6 +13783,8 @@ mod mutation_debt {
     use super::*;
     use crate::encoding::ldm::RawSeq;
 
+    type OpensCase = (&'static str, bool, bool, Option<usize>, Option<usize>);
+
     #[test]
     fn limited_cursor_keeps_the_first_sliding_edge() {
         with_deadline(
@@ -13868,10 +13870,9 @@ mod mutation_debt {
                 let expect_six =
                     ((((u64::from_le_bytes(value) << 16).wrapping_mul(227_718_039_650_203)) ^ salt)
                         >> (64 - 18)) as usize;
-                let expect_eight = ((((u64::from_le_bytes(value) << 0)
-                    .wrapping_mul(0xCF1B_BCDC_B7A5_6463))
-                    ^ salt)
-                    >> (64 - 18)) as usize;
+                let expect_eight =
+                    (((u64::from_le_bytes(value).wrapping_mul(0xCF1B_BCDC_B7A5_6463)) ^ salt)
+                        >> (64 - 18)) as usize;
                 let expect_seven = ((((u64::from_le_bytes(value) << 8)
                     .wrapping_mul(58_295_818_150_454_627))
                     ^ salt)
@@ -15094,13 +15095,9 @@ mod mutation_debt {
         for (i, b) in data.iter_mut().enumerate() {
             *b = (i as u8).wrapping_mul(53).wrapping_add(19);
         }
-        for k in 0..16 {
-            data[pos + k] = base[k];
-        }
+        data[pos..pos + 16].copy_from_slice(&base[..16]);
         for &(candidate, len) in candidates {
-            for k in 0..len {
-                data[candidate + k] = base[k];
-            }
+            data[candidate..candidate + len].copy_from_slice(&base[..len]);
             if len < 32 {
                 data[candidate + len] = base[len] ^ 0x80;
             }
@@ -15270,7 +15267,7 @@ mod mutation_debt {
             let mut b = RowFinder::new(10, 4, 5, 1 << 20);
             b.prepare();
             b.base = 10;
-            b.insert(&data[..20], 15 + 0);
+            b.insert(&data[..20], 15);
             // Check that the recorded position is the absolute one.
             let mut recorded = None;
             for (i, &slot) in a.slots.iter().enumerate() {
@@ -15545,7 +15542,7 @@ mod mutation_debt {
             tree.update_dubt(&data, 64, MIN_MATCH_LEN);
             assert_eq!(56, tree.hash[h], "eight bytes left is enough to insert");
             assert_eq!(64, tree.next_to_update);
-            let any57 = tree.hash.iter().any(|&p| p == 57);
+            let any57 = tree.hash.contains(&57);
             assert!(
                 !any57,
                 "positions with fewer than eight bytes left are skipped"
@@ -15778,7 +15775,7 @@ mod mutation_debt {
                 // would accept it.
                 let mut data2: alloc::vec::Vec<u8> =
                     (0..130u32).map(|i| ((i * 19 + 23) % 97) as u8).collect();
-                for (_i, b) in data2.iter_mut().enumerate() {
+                for b in data2.iter_mut() {
                     *b = b.wrapping_add(1);
                 }
                 data2[95] = b'a';
@@ -17996,8 +17993,8 @@ mod mutation_debt {
             buf.extend_from_slice(&battery_xorshift(0x62, 160));
             let n = 2 + 160;
             let mut data2 = battery_xorshift(0x62, 160);
-            for i in 0..data2.len() {
-                data2[i] = data2[i].wrapping_mul(3).wrapping_add(1);
+            for value in data2.iter_mut() {
+                *value = value.wrapping_mul(3).wrapping_add(1);
             }
             let mut clean = alloc::vec![0u8, 0u8];
             clean.extend_from_slice(&data2);
@@ -18078,9 +18075,9 @@ mod mutation_debt {
             let mut buf = alloc::vec![0u8, 0u8];
             let mut data = battery_xorshift(0x71, 240);
             // Make positions around the match periodic enough to trigger both chases.
-            for i in 0..240 {
+            for (i, value) in data.iter_mut().enumerate() {
                 if i % 17 < 12 {
-                    data[i] = (i % 17) as u8;
+                    *value = (i % 17) as u8;
                 }
             }
             let phrase = b"ABCDEFGHIJKLMNOP";
@@ -19371,9 +19368,6 @@ mod mutation_debt {
                     buf[5] = buf[151];
                     buf[6] = buf[152] ^ 0x55;
                 }
-                if rep0 == 147 {
-                    buf[141] = buf[141];
-                }
                 let _ = (A, B, C, D);
                 buf
             };
@@ -19390,9 +19384,6 @@ mod mutation_debt {
                 if rep0 == 10 && !chain {
                     battery_plant_buf(&mut buf, 144, 134, 4);
                     buf[148] = buf[138] ^ 0x55;
-                }
-                if rep0 == 85 {
-                    buf[146] = buf[146];
                 }
                 out.push((
                     name,
@@ -19592,8 +19583,8 @@ mod mutation_debt {
             let small_dict = battery_xorshift(0xb6, 4);
             buf.extend_from_slice(&small_dict);
             let mut block = battery_xorshift(0xb7, 150);
-            for i in 4..8 {
-                block[i] = 0x41;
+            for value in &mut block[4..8] {
+                *value = 0x41;
             }
             buf.extend_from_slice(&block);
             // buf[2..6] and buf[4..8] equal on four bytes (overlapping equality).
@@ -20740,9 +20731,6 @@ mod mutation_debt {
                 if rep0 == 10 && !chain {
                     battery_plant_buf(&mut buf, 144, 134, 4);
                     buf[148] = buf[138] ^ 0x55;
-                }
-                if rep0 == 81 {
-                    buf[146] = buf[146];
                 }
                 out.push((
                     name,
@@ -21898,6 +21886,10 @@ mod mutation_debt {
         tree
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Test digest helper keeps get_all_matches' eight parameters visible at each battery call site."
+    )]
     fn gall_run(
         data: &[u8],
         tree: &mut BtTree,
@@ -23601,7 +23593,7 @@ mod mutation_debt {
                     ldm_params.hash_rate_log = 4;
                     ldm_params.min_match_length = 16;
                     ldm_params.bucket_size_log = 2;
-                    driver.set_ldm(Some(ldm_params.clone()));
+                    driver.set_ldm(Some(ldm_params));
                     driver.load_dictionary_content(&content, false, true, false);
                     let generator = &mut driver.match_generator;
                     let (buf, base, start) = if let Some(fast) = generator.fast.as_ref() {
@@ -25932,6 +25924,10 @@ mod mutation_debt {
         acc
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Test digest helper wraps opt_forward_pass, whose twelve parameters vary independently across its call sites."
+    )]
     fn ofp_call(
         block: &[u8],
         data: &[u8],
@@ -25944,11 +25940,11 @@ mod mutation_debt {
         sufficient_len: u32,
         mut ldm: Option<&mut OptLdm<'_>>,
         dict_tree: Option<&BtTree>,
-        mut tree: Option<&mut BtTree>,
+        tree: Option<&mut BtTree>,
     ) -> (Option<(usize, OptNode)>, u64) {
         let mut fallback = bt_ready(7, 7, 1 << 16, 16);
         fallback.next_to_update = 1 << 20;
-        let tree_ref: &mut BtTree = match tree.as_deref_mut() {
+        let tree_ref: &mut BtTree = match tree {
             Some(t) => t,
             None => &mut fallback,
         };
@@ -26602,7 +26598,7 @@ mod mutation_debt {
                 let mut got: alloc::vec::Vec<(&'static str, u64)> = alloc::vec::Vec::new();
 
                 // opens_segment condition: streaming slides, exact segments, source_start arithmetic.
-                let opens_cases: [(&str, bool, bool, Option<usize>, Option<usize>); 8] = [
+                let opens_cases: [OpensCase; 8] = [
                     ("base_slide_multiple", true, false, None, None),
                     ("slide_not_multiple", true, false, None, Some(30)),
                     ("slide_off", false, false, None, None),

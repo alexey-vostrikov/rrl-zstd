@@ -148,7 +148,7 @@ mod tests {
             if buf.is_empty() {
                 self.empty_reads += 1;
                 if self.empty_reads > 64 {
-                    return Err(io::Error::new(io::ErrorKind::Other, "empty read loop"));
+                    return Err(io::Error::other("empty read loop"));
                 }
                 return Ok(0);
             }
@@ -157,7 +157,7 @@ mod tests {
                     self.zero_budget -= 1;
                     return Ok(0);
                 }
-                return Err(io::Error::new(io::ErrorKind::Other, "read past EOF"));
+                return Err(io::Error::other("read past EOF"));
             }
             let n = (self.data.len() - self.pos).min(buf.len()).min(self.chunk);
             buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
@@ -187,7 +187,7 @@ mod tests {
             if buf.is_empty() {
                 self.empty_reads += 1;
                 if self.empty_reads > 64 {
-                    return Err(io::Error::new(io::ErrorKind::Other, "empty read loop"));
+                    return Err(io::Error::other("empty read loop"));
                 }
                 return Ok(0);
             }

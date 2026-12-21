@@ -859,7 +859,7 @@ mod mutation_debt {
         }
 
         let mut sequences = Vec::with_capacity(num_sequences);
-        for seq_idx in 0..num_sequences {
+        for (seq_idx, &(obits, ml_add, ll_add)) in extras.iter().enumerate() {
             let mut codes = [0u8; 3];
             for idx in 0..3 {
                 codes[idx] = match sources[idx] {
@@ -872,7 +872,6 @@ mod mutation_debt {
             let (ml_value, ml_num_bits) = lookup_ml_code(ml_code);
             assert!(of_code <= MAX_OFFSET_CODE);
 
-            let (obits, ml_add, ll_add) = extras[seq_idx];
             let obits = mask(obits, of_code);
             let ml_add = mask(ml_add, ml_num_bits);
             let ll_add = mask(ll_add, ll_num_bits);
@@ -908,11 +907,9 @@ mod mutation_debt {
         header
     }
 
-    fn decode(
-        section: &SequencesHeader,
-        source: &[u8],
-        scratch: &mut FSEScratch,
-    ) -> (Result<(), DecodeSequenceError>, Vec<(u32, u32, u32)>) {
+    type DecodeOutcome = (Result<(), DecodeSequenceError>, Vec<(u32, u32, u32)>);
+
+    fn decode(section: &SequencesHeader, source: &[u8], scratch: &mut FSEScratch) -> DecodeOutcome {
         let mut target = Vec::new();
         let result = decode_sequences(section, source, scratch, &mut target);
         let sequences = target.iter().map(|s| (s.ll, s.ml, s.of)).collect();

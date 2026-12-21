@@ -30,11 +30,13 @@ fn every_framed_magic_maps_to_its_exact_format() {
     }
 }
 
+type FrameFormatCase = (FrameFormat, Option<u32>, Option<u8>, bool, bool);
+
 /// Exact values of every `FrameFormat` accessor for all eight variants: a normal frame, the six
 /// legacy versions (2 through 7, not enum discriminants) and the magicless v1.x format.
 #[test]
 fn frame_format_accessors_report_exact_values_for_every_variant() {
-    let table: [(FrameFormat, Option<u32>, Option<u8>, bool, bool); 8] = [
+    let table: [FrameFormatCase; 8] = [
         (FrameFormat::V1, Some(0xFD2F_B528), None, false, false),
         (FrameFormat::V07, Some(0xFD2F_B527), Some(7), true, false),
         (FrameFormat::V06, Some(0xFD2F_B526), Some(6), true, false),

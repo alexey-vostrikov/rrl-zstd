@@ -5704,18 +5704,13 @@ mod tests {
             c.frame.stream_pos = 0;
             let mut position = 0usize;
             let mut blocks = 0usize;
-            loop {
-                match c
-                    .read_block_from(false, false, None, &mut position)
-                    .expect("read_block_from")
-                {
-                    Some((block, last)) => {
-                        assert_eq!(8, block.len());
-                        assert!(!last);
-                        blocks += 1;
-                    }
-                    None => break,
-                }
+            while let Some((block, last)) = c
+                .read_block_from(false, false, None, &mut position)
+                .expect("read_block_from")
+            {
+                assert_eq!(8, block.len());
+                assert!(!last);
+                blocks += 1;
             }
             assert_eq!(1, blocks);
         });

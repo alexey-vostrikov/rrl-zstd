@@ -762,7 +762,7 @@ mod tests {
         let raw = (u32::from(len) << 3) | 1;
         let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x20, len];
         frame.extend_from_slice(&raw.to_le_bytes()[..3]);
-        frame.extend(std::iter::repeat(b'A').take(usize::from(len)));
+        frame.extend(std::iter::repeat_n(b'A', usize::from(len)));
         frame
     }
 
@@ -1575,8 +1575,8 @@ mod tests {
     #[test]
     fn bench_files_prints_the_level_one_header_and_uses_file_names() {
         let scratch = Scratch::new("bench-files");
-        let a = scratch.write("a", &vec![b'A'; 50]);
-        let b = scratch.write("b", &vec![b'B'; 70]);
+        let a = scratch.write("a", &[b'A'; 50]);
+        let b = scratch.write("b", &[b'B'; 70]);
         let env = [("P_A", a.to_str().unwrap()), ("P_B", b.to_str().unwrap())];
 
         let options = probe_section("bench_files_options", &env, None);

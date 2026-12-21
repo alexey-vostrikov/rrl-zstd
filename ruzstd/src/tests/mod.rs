@@ -7,16 +7,17 @@ use alloc::vec::Vec;
 #[cfg(test)]
 extern crate std;
 
-/// Run a test body in a worker thread and fail if it does not finish within thirty seconds.
+/// Run a test body in a worker thread and fail if it does not finish within ninety seconds.
 ///
 /// Several `RingBuffer` mutations break progress inside `StreamingDecoder::read_to_end` (the
 /// chunk loop keeps draining a buffer that reports one byte forever). Without a watchdog the
 /// test binary hangs until cargo-mutants' 300 s timeout and the verdict is TIMEOUT instead of
 /// CAUGHT. A panic in the worker is re-raised unchanged in the test thread.
 ///
-/// The deadline is thirty rather than five seconds: a five-second cap tripped on a host loaded
-/// by four mutshard containers (load average 23.8 on 18 cores) and turned a green run red. Thirty
-/// seconds still catches a hanged mutant well inside the 300 s cap.
+/// The deadline is ninety seconds rather than thirty, for the same reason as `with_deadline` in
+/// ef9003a: on a host loaded by three queue shards (12 of 18 cores) healthy heavy tests approach
+/// the old 30 s cap and a false timeout exits 101, losing the file's baseline verdict. Ninety
+/// seconds leaves ample headroom while still catching a hanged mutant well inside the 300 s cap.
 #[cfg(test)]
 pub(crate) fn with_watchdog<T, F>(what: &'static str, f: F) -> T
 where
@@ -28,13 +29,13 @@ where
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
         let _ = sender.send(result);
     });
-    match receiver.recv_timeout(std::time::Duration::from_secs(30)) {
+    match receiver.recv_timeout(std::time::Duration::from_secs(90)) {
         Ok(Ok(value)) => value,
         Ok(Err(payload)) => std::panic::resume_unwind(payload),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             // The worker is detached and may be spinning forever; leave no chance for the
             // harness to wait on other hung tests. A non-zero process exit is a test failure.
-            std::eprintln!("{}: не завершилось за 30 с (watchdog)", what);
+            std::eprintln!("{}: не завершилось за 90 с (watchdog)", what);
             std::process::exit(101);
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {

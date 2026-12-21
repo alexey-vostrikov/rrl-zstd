@@ -5593,62 +5593,64 @@ byte-identical**.
 Первые вердикты (по мере прохождения очереди):
 
 | файл | сайтов | caught | missed | timeout | unviable | score | ожидалось |
-|---|---|---|---|---|---|---|---|
-| `ruzstd/src/encoding/blocks/compressed.rs` | 642 | 597 | 31 | 0 | 14 | 0.951 | 596/32/0/14 = 0.949 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `ruzstd/src/decoding/decseqdump.rs` | 4 | 0 | 4 | 0 | 0 | 0.000 | 0/4/0/0 = 0.000 |
+| `ruzstd/src/dictionary/reservoir.rs` | 32 | 14 | 18 | 0 | 0 | 0.438 | 14/18/0/0 = 0.438 |
+| `ruzstd/src/tests/mod.rs` | 6 | 3 | 3 | 0 | 0 | 0.500 | 3/3/0/0 = 0.500 |
+| `ruzstd/src/dictionary/mod.rs` | 41 | 33 | 7 | 0 | 1 | 0.825 | 33/7/0/1 = 0.825 |
 | `ruzstd/src/encoding/parameters.rs` | 355 | 300 | 41 | 0 | 14 | 0.880 | 300/41/0/14 = 0.880 |
-| `ruzstd/src/encoding/frame_compressor.rs` | 354 | 301 | 13 | 0 | 40 | 0.959 | 301/13/0/40 = 0.959 |
-| `ruzstd/src/encoding/ldm.rs` | 306 | 278 | 18 | 0 | 10 | 0.939 | 278/18/0/10 = 0.939 |
-| `ruzstd/src/encoding/lz4/mod.rs` | 278 | 239 | 27 | 0 | 12 | 0.898 | 239/27/0/12 = 0.899 |
-| `ruzstd/src/decoding/lz4/mod.rs` | 264 | 259 | 4 | 0 | 1 | 0.985 | 259/4/0/1 = 0.985 |
-| `ruzstd/src/decoding/frame_decoder.rs` | 230 | 221 | 4 | 0 | 5 | 0.982 | 221/4/0/5 = 0.982 |
-| `ruzstd/src/decoding/inflate/mod.rs` | 208 | 199 | 6 | 0 | 3 | 0.971 | 199/6/0/3 = 0.971 |
-| `ruzstd/src/decoding/sequence_section_decoder.rs` | 181 | 169 | 9 | 0 | 3 | 0.949 | 169/9/0/3 = 0.949 |
-| `ruzstd/src/cli/bench.rs` | 175 | 166 | 2 | 2 | 5 | 0.976 | 168/2/0/5 = 0.988 — НЕ сошлось; после `ZSTD-2.2.58` ожидание 168/2/0/5 = 0.988, локально оба timeout -> caught (перезамер очереди не запускался) |
 | `ruzstd/src/decoding/inflate/tables.rs` | 155 | 135 | 16 | 0 | 4 | 0.894 | 135/16/0/4 = 0.894 |
-| `ruzstd/src/decoding/block_decoder.rs` | 43 | 37 | 2 | 0 | 4 | 0.949 | 37/2/0/4 = 0.949 |
-| `ruzstd/src/decoding/decode_buffer.rs` | 104 | 96 | 2 | 0 | 6 | 0.980 | 96/2/0/6 = 0.980 |
-| `ruzstd/src/decoding/frame.rs` | 106 | 102 | 0 | 0 | 4 | 1.000 | 102/0/0/4 = 1.000 |
+| `ruzstd/src/encoding/lz4/mod.rs` | 278 | 239 | 27 | 0 | 12 | 0.898 | 239/27/0/12 = 0.898 |
+| `ruzstd/src/decoding/dictionary.rs` | 28 | 23 | 2 | 0 | 3 | 0.920 | 23/2/0/3 = 0.920 |
+| `ruzstd/src/encoding/stream.rs` | 69 | 59 | 5 | 0 | 5 | 0.922 | 59/5/0/5 = 0.922 |
+| `ruzstd/src/encoding/ldm.rs` | 306 | 278 | 18 | 0 | 10 | 0.939 | 278/18/0/10 = 0.939 |
 | `ruzstd/src/decoding/sequence_execution.rs` | 53 | 48 | 3 | 0 | 2 | 0.941 | 48/3/0/2 = 0.941 |
+| `ruzstd/src/encoding/match_generator.rs` | 4195 | 3928 | 234 | 0 | 33 | 0.944 | 3928/234/0/33 = 0.944 |
+| `ruzstd/src/decoding/block_decoder.rs` | 43 | 37 | 2 | 0 | 4 | 0.949 | 37/2/0/4 = 0.949 |
+| `ruzstd/src/decoding/sequence_section_decoder.rs` | 181 | 169 | 9 | 0 | 3 | 0.949 | 169/9/0/3 = 0.949 |
+| `ruzstd/src/encoding/blocks/compressed.rs` | 642 | 597 | 31 | 0 | 14 | 0.951 | 596/32/0/14 = 0.949 |
+| `ruzstd/src/encoding/frame_compressor.rs` | 354 | 301 | 13 | 0 | 40 | 0.959 | 301/13/0/40 = 0.959 |
 | `ruzstd/src/encoding/frame_header.rs` | 35 | 31 | 1 | 0 | 3 | 0.969 | 31/1/0/3 = 0.969 |
+| `ruzstd/src/cli/mt_pool.rs` | 73 | 66 | 2 | 0 | 5 | 0.971 | 66/2/0/5 = 0.971 |
+| `ruzstd/src/decoding/inflate/mod.rs` | 208 | 199 | 6 | 0 | 3 | 0.971 | 199/6/0/3 = 0.971 |
+| `ruzstd/src/encoding/opt.rs` | 146 | 114 | 3 | 0 | 29 | 0.974 | 114/3/0/29 = 0.974 |
+| `ruzstd/src/cli/bench.rs` | 175 | 166 | 2 | 2 | 5 | 0.976 | 168/2/0/5 = 0.988 (не перемерялось после 2.2.58) |
+| `ruzstd/src/decoding/ringbuffer.rs` | 133 | 121 | 3 | 0 | 9 | 0.976 | 121/3/0/9 = 0.976 |
+| `ruzstd/src/xxhash64.rs` | 46 | 44 | 1 | 0 | 1 | 0.978 | 44/1/0/1 = 0.978 |
+| `ruzstd/src/decoding/decode_buffer.rs` | 104 | 96 | 2 | 0 | 6 | 0.980 | 96/2/0/6 = 0.980 |
+| `ruzstd/src/encoding/presplit.rs` | 107 | 102 | 2 | 0 | 3 | 0.981 | 102/2/0/3 = 0.981 |
+| `ruzstd/src/decoding/frame_decoder.rs` | 230 | 221 | 4 | 0 | 5 | 0.982 | 221/4/0/5 = 0.982 |
+| `ruzstd/src/cli/format.rs` | 66 | 64 | 1 | 0 | 1 | 0.985 | 64/1/0/1 = 0.985 |
+| `ruzstd/src/decoding/legacy.rs` | 750 | 734 | 11 | 0 | 5 | 0.985 | 734/11/0/5 = 0.985 |
+| `ruzstd/src/decoding/lz4/mod.rs` | 264 | 259 | 4 | 0 | 1 | 0.985 | 259/4/0/1 = 0.985 |
+| `ruzstd/src/cli/list.rs` | 108 | 106 | 1 | 0 | 1 | 0.991 | 106/1/0/1 = 0.991 |
+| `ruzstd/src/bit_io/bit_writer.rs` | 124 | 118 | 1 | 0 | 5 | 0.992 | 118/1/0/5 = 0.992 |
+| `ruzstd/src/bit_io/bit_reader.rs` | 73 | 73 | 0 | 0 | 0 | 1.000 | 73/0/0/0 = 1.000 |
+| `ruzstd/src/bit_io/bit_reader_reverse.rs` | 127 | 127 | 0 | 0 | 0 | 1.000 | 127/0/0/0 = 1.000 |
+| `ruzstd/src/blocks/block.rs` | 1 | 1 | 0 | 0 | 0 | 1.000 | 1/0/0/0 = 1.000 |
 | `ruzstd/src/blocks/literals_section.rs` | 78 | 77 | 0 | 0 | 1 | 1.000 | 77/0/0/1 = 1.000 |
 | `ruzstd/src/blocks/sequence_section.rs` | 55 | 50 | 0 | 0 | 5 | 1.000 | 50/0/0/5 = 1.000 |
-| `ruzstd/src/decoding/literals_section_decoder.rs` | 70 | 70 | 0 | 0 | 0 | 1.000 | 70/0/0/0 = 1.000 |
-| `ruzstd/src/bit_io/bit_reader_reverse.rs` | 127 | 127 | 0 | 0 | 0 | 1.000 | 127/0/0/0 = 1.000 |
-| `ruzstd/src/bit_io/bit_reader.rs` | 73 | 73 | 0 | 0 | 0 | 1.000 | 73/0/0/0 = 1.000 |
-| `ruzstd/src/bit_io/bit_writer.rs` | 124 | 118 | 1 | 0 | 5 | 0.992 | 118/1/0/5 = 0.992 |
-| `ruzstd/src/blocks/block.rs` | 1 | 1 | 0 | 0 | 0 | 1.000 | 1/0/0/0 = 1.000 |
-| `ruzstd/src/cli/format.rs` | 66 | 64 | 1 | 0 | 1 | 0.985 | 64/1/0/1 = 0.985 |
-| `ruzstd/src/cli/list.rs` | 108 | 106 | 1 | 0 | 1 | 0.991 | 106/1/0/1 = 0.991 |
-| `ruzstd/src/cli/mt_pool.rs` | 73 | 66 | 2 | 0 | 5 | 0.971 | 66/2/0/5 = 0.971 |
-| `ruzstd/src/decoding/decseqdump.rs` | 4 | 0 | 4 | 0 | 0 | 0.000 | 0/4/0/0 = 0.000 |
+| `ruzstd/src/common/mod.rs` | 15 | 13 | 0 | 0 | 2 | 1.000 | 13/0/0/2 = 1.000 |
 | `ruzstd/src/decoding/errors.rs` | 52 | 46 | 0 | 0 | 6 | 1.000 | 46/0/0/6 = 1.000 |
-| `ruzstd/src/decoding/ringbuffer.rs` | 133 | 121 | 3 | 0 | 9 | 0.976 | 121/3/0/9 = 0.976 |
+| `ruzstd/src/decoding/frame.rs` | 106 | 102 | 0 | 0 | 4 | 1.000 | 102/0/0/4 = 1.000 |
+| `ruzstd/src/decoding/literals_section_decoder.rs` | 70 | 70 | 0 | 0 | 0 | 1.000 | 70/0/0/0 = 1.000 |
+| `ruzstd/src/decoding/scratch.rs` | 3 | 3 | 0 | 0 | 0 | 1.000 | 3/0/0/0 = 1.000 |
 | `ruzstd/src/decoding/streaming_decoder.rs` | 39 | 31 | 0 | 0 | 8 | 1.000 | 31/0/0/8 = 1.000 |
+| `ruzstd/src/dictionary/cover.rs` | 25 | 22 | 0 | 0 | 3 | 1.000 | 22/0/0/3 = 1.000 |
 | `ruzstd/src/dictionary/frequency.rs` | 49 | 49 | 0 | 0 | 0 | 1.000 | 49/0/0/0 = 1.000 |
+| `ruzstd/src/encoding/block_header.rs` | 5 | 5 | 0 | 0 | 0 | 1.000 | 5/0/0/0 = 1.000 |
+| `ruzstd/src/encoding/gzip.rs` | 53 | 45 | 0 | 0 | 8 | 1.000 | 45/0/0/8 = 1.000 |
 | `ruzstd/src/encoding/levels/fastest.rs` | 24 | 24 | 0 | 0 | 0 | 1.000 | 24/0/0/0 = 1.000 |
 | `ruzstd/src/encoding/mod.rs` | 37 | 26 | 0 | 0 | 11 | 1.000 | 26/0/0/11 = 1.000 |
-| `ruzstd/src/encoding/opt.rs` | 146 | 114 | 3 | 0 | 29 | 0.974 | 114/3/0/29 = 0.974 |
-| `ruzstd/src/decoding/scratch.rs` | 3 | 3 | 0 | 0 | 0 | 1.000 | 3/0/0/0 = 1.000 |
-| `ruzstd/src/common/mod.rs` | 15 | 13 | 0 | 0 | 2 | 1.000 | 13/0/0/2 = 1.000 |
-| `ruzstd/src/decoding/dictionary.rs` | 28 | 23 | 2 | 0 | 3 | 0.920 | 23/2/0/3 = 0.920 |
-| `ruzstd/src/dictionary/cover.rs` | 25 | 22 | 0 | 0 | 3 | 1.000 | 22/0/0/3 = 1.000 |
-| `ruzstd/src/encoding/presplit.rs` | 107 | 102 | 2 | 0 | 3 | 0.981 | 102/2/0/3 = 0.981 |
-| `ruzstd/src/dictionary/mod.rs` | 41 | 33 | 7 | 0 | 1 | 0.825 | 33/7/0/1 = 0.825 |
-| `ruzstd/src/encoding/stream.rs` | 69 | 59 | 5 | 0 | 5 | 0.922 | 59/5/0/5 = 0.922 |
-| `ruzstd/src/encoding/util.rs` | 12 | 9 | 0 | 0 | 3 | 1.000 | 9/0/0/3 = 1.000 |
-| `ruzstd/src/dictionary/reservoir.rs` | 32 | 14 | 18 | 0 | 0 | 0.438 | 14/18/0/0 = 0.438 |
-| `ruzstd/src/encoding/block_header.rs` | 5 | 5 | 0 | 0 | 0 | 1.000 | 5/0/0/0 = 1.000 |
-| `ruzstd/src/fse/mod.rs` | 30 | 30 | 0 | 0 | 0 | 1.000 | 30/0/0/0 = 1.000 |
-| `ruzstd/src/encoding/gzip.rs` | 53 | 45 | 0 | 0 | 8 | 1.000 | 45/0/0/8 = 1.000 |
 | `ruzstd/src/encoding/offset_history.rs` | 31 | 31 | 0 | 0 | 0 | 1.000 | 31/0/0/0 = 1.000 |
+| `ruzstd/src/encoding/util.rs` | 12 | 9 | 0 | 0 | 3 | 1.000 | 9/0/0/3 = 1.000 |
+| `ruzstd/src/fse/mod.rs` | 30 | 30 | 0 | 0 | 0 | 1.000 | 30/0/0/0 = 1.000 |
 | `ruzstd/src/huff0/mod.rs` | 17 | 17 | 0 | 0 | 0 | 1.000 | 17/0/0/0 = 1.000 |
 | `ruzstd/src/io_nostd.rs` | 55 | 43 | 0 | 0 | 12 | 1.000 | 43/0/0/12 = 1.000 |
 | `ruzstd/src/tests/dict_test.rs` | 13 | 10 | 0 | 0 | 3 | 1.000 | 10/0/0/3 = 1.000 |
-| `ruzstd/src/tests/mod.rs` | 6 | 3 | 3 | 0 | 0 | 0.500 | 3/3/0/0 = 0.500 |
 | `ruzstd/src/xxhash32.rs` | 2 | 2 | 0 | 0 | 0 | 1.000 | 2/0/0/0 = 1.000 |
-| `ruzstd/src/xxhash64.rs` | 46 | 44 | 1 | 0 | 1 | 0.978 | 44/1/0/1 = 0.978 |
-| `ruzstd/src/decoding/legacy.rs` | 750 | 734 | 11 | 0 | 5 | 0.985 | 734/11/0/5 = 0.985 |
-| `ruzstd/src/encoding/match_generator.rs` | 4195 | 3928 | 234 | 0 | 33 | 0.944 | 3928/234/0/33 = 0.944 |
+
+Порядок — по возрастанию score, затем по пути (как в итоговой таблице снимков выше).
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5960,3 +5962,135 @@ mismatch 41 vs 25`), шард 0 перемерян отдельно
 без `feature = "instrumentation"`). Вердикт лежал в `results.tsv` и `done/`, но в таблицу
 q8 при прошлом заходе не был записан — это первая сверка, которая его внесла; теперь в
 таблице 55 файлов, 10283 сайта.
+
+## Сводка q8 по 55 файлам (сверка итерации 2)
+
+**Сверка.** Таблица q8 сверена с эталонным списком 55 файлов (итоговая таблица снимков
+`edcc11a`/`693bddf`), с последней строкой `caught=` на файл в
+`~/.cache/rrl/mut-state-q8/results.tsv` и с маркерами `~/.cache/rrl/mut-state-q8/done/`.
+Совпали все 55 файлов: sites, caught, missed, timeout, unviable и score; для каждой строки
+`caught+missed+timeout+unviable == sites`, а `score == caught/(caught+missed+timeout)`
+(округление до трёх знаков). Скрипт сверки — `.work/zstd2257-q8-check.py`, вывод —
+`.work/zstd2257i-verify.txt`. `results.tsv` и `mut-state` не перезаписывались.
+
+Найденное расхождение: до итерации 2 в таблице q8 было **54** строки — отсутствовал
+`ruzstd/src/encoding/match_generator.rs`, хотя вердикт лежал в `results.tsv` (4195 сайтов,
+3928/234/0/33 = 0.944) и маркер `done/` был. Строка и разбор добавлены коммитом
+`docs(mutants): record q8 verdict for encoding/match_generator.rs (0.944)`; после него в
+таблице 55 из 55 файлов. Других расхождений таблицы с `results.tsv` нет.
+
+**Итог по крейту (q8, снимок `5cd6fe1`).**
+
+| | файлов | сайтов | caught | missed | timeout | unviable | score |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| q8, все `ruzstd/src` | 55 | 10283 | 9511 | 477 | 2 | 293 | **0.952** |
+
+Сумма сходится: 9511 + 477 + 2 + 293 = 10283. Взвешенный score =
+9511 / (9511 + 477 + 2) = 9511/9990 = 0.952052 -> **0.952**. Средний score по файлам =
+**0.938** (0.938273 по сохранённым трёхзначным значениям, 0.938221 по пересчитанным из
+счётчиков; различие только из-за округления строк). 24 файла на 1.000, 31 файл с
+ненулевым остатком.
+
+Таймауты: ровно **2**, оба в `cli/bench.rs` (`find_decompressed_size :382:18` `+=` -> `*=`
+и `frame_size :397:5` -> `Ok(0)`, site walk под дедлайном); у остальных 54 файлов
+timeout = 0, других таймаутов в q8 нет.
+
+**Классификация остатка (477 missed).** Средний процент не заменяет список; все 31 файл с
+`missed` разобраны ниже. Категории:
+
+- **эквивалентный** — 392 сайта: не различают поведение ни на одном входе либо ненаблюдаемы
+  на поставляемой поверхности; причины и места — в `docs/mutation-equivalents.md`;
+- **фантом вне поверхности** — 62 сайта: 59 под `feature = "instrumentation"` (или пустые
+  заглушки при выключенной фиче) и 3 под `cfg(not(feature = "std"))`;
+- **недостижим** — 23 сайта: ветки, до которых исполнение не доходит ни при каком входе
+  (18 в `dictionary/reservoir.rs`, 4 big-endian в `encoding/lz4/mod.rs`, 1 match arm `0 =>`
+  в `encoding/frame_header.rs`).
+
+| файл | missed | экв. | фантом | недостижим | где разобрано |
+|---|---:|---:|---:|---:|---|
+| `encoding/match_generator.rs` | 234 | 215 | 19 | 0 | `docs/mutation-equivalents.md` (q5/q7; 19 — `debug_dump_tree`/`counters`/`ins_trace`/`seq_trace` без `instrumentation`) |
+| `encoding/parameters.rs` | 41 | 41 | 0 | 0 | `docs/mutation-equivalents.md`, «Параметры кодировщика» |
+| `encoding/blocks/compressed.rs` | 31 | 11 | 20 | 0 | `docs/mutation-equivalents.md`, «Кодек блоков»; 20 — `instrumentation` (`seqdump` 18 + `:174` + `:2020`) |
+| `encoding/lz4/mod.rs` | 27 | 23 | 0 | 4 | `docs/mutation-equivalents.md`, `encoding/lz4/mod.rs`; 4 — big-endian ветка `Fast::hash_at` |
+| `encoding/ldm.rs` | 18 | 4 | 14 | 0 | `docs/mutation-equivalents.md`, `encoding/ldm.rs`; 14 — `print_block_sequences` (`instrumentation`) |
+| `dictionary/reservoir.rs` | 18 | 0 | 0 | 18 | `docs/mutation-equivalents.md`, `dictionary/reservoir.rs` (ветки `:91/:92/:94/:103` недостижимы) |
+| `decoding/inflate/tables.rs` | 16 | 16 | 0 | 0 | `docs/mutation-equivalents.md`, `decoding/inflate/tables.rs` |
+| `encoding/frame_compressor.rs` | 13 | 10 | 3 | 0 | `docs/mutation-equivalents.md`, `encoding/frame_compressor.rs`; 2 `instrumentation` + 1 `cfg(not(std))` (`FseTables::defaults`) |
+| `decoding/legacy.rs` | 11 | 11 | 0 | 0 | `docs/mutation-equivalents.md`, `decoding/legacy.rs` |
+| `decoding/sequence_section_decoder.rs` | 9 | 9 | 0 | 0 | `docs/mutation-equivalents.md`, `decoding/sequence_section_decoder.rs` |
+| `dictionary/mod.rs` | 7 | 7 | 0 | 0 | `docs/mutation-equivalents.md`, `dictionary/mod.rs` |
+| `decoding/inflate/mod.rs` | 6 | 6 | 0 | 0 | `docs/mutation-equivalents.md`, `decoding/inflate/mod.rs` |
+| `encoding/stream.rs` | 5 | 5 | 0 | 0 | `docs/mutation-equivalents.md`, `encoding/stream.rs` |
+| `decoding/lz4/mod.rs` | 4 | 4 | 0 | 0 | `docs/mutation-equivalents.md`, `decoding/lz4/mod.rs` |
+| `decoding/frame_decoder.rs` | 4 | 4 | 0 | 0 | `docs/mutation-equivalents.md`, `decoding/frame_decoder.rs` |
+| `decoding/decseqdump.rs` | 4 | 0 | 4 | 0 | `docs/mutation-equivalents.md`, «Фантомы `feature = "instrumentation"`» (модуль целиком) |
+| `decoding/sequence_execution.rs` | 3 | 3 | 0 | 0 | `docs/mutation-equivalents.md`, `decoding/sequence_execution.rs` |
+| `decoding/ringbuffer.rs` | 3 | 3 | 0 | 0 | `docs/mutation-equivalents.md`, `decoding/ringbuffer.rs` |
+| `encoding/opt.rs` | 3 | 3 | 0 | 0 | `docs/mutation-equivalents.md`, `encoding/opt.rs` |
+| `tests/mod.rs` | 3 | 1 | 2 | 0 | `docs/mutation-equivalents.md`, `tests/mod.rs` (2 — `impl Read for File` под `cfg(not(std))`) |
+| `cli/bench.rs` | 2 | 2 | 0 | 0 | `docs/mutation-equivalents.md`, `cli/bench.rs` |
+| `decoding/block_decoder.rs` | 2 | 2 | 0 | 0 | `docs/mutation-equivalents.md`, `decoding/block_decoder.rs` |
+| `decoding/decode_buffer.rs` | 2 | 2 | 0 | 0 | `docs/mutation-equivalents.md`, `decoding/decode_buffer.rs` |
+| `cli/mt_pool.rs` | 2 | 2 | 0 | 0 | `docs/mutation-equivalents.md`, `cli/mt_pool.rs` |
+| `decoding/dictionary.rs` | 2 | 2 | 0 | 0 | `docs/mutation-equivalents.md`, `decoding/dictionary.rs` |
+| `encoding/presplit.rs` | 2 | 2 | 0 | 0 | `docs/mutation-equivalents.md`, `encoding/presplit.rs` |
+| `encoding/frame_header.rs` | 1 | 0 | 0 | 1 | `docs/mutation-equivalents.md`, `encoding/frame_header.rs` (match arm `0 =>` недостижим) |
+| `bit_io/bit_writer.rs` | 1 | 1 | 0 | 0 | `docs/mutation-equivalents.md`, `bit_io/bit_writer.rs` |
+| `cli/format.rs` | 1 | 1 | 0 | 0 | `docs/mutation-equivalents.md`, `cli/format.rs` |
+| `cli/list.rs` | 1 | 1 | 0 | 0 | `docs/mutation-equivalents.md`, `cli/list.rs` |
+| `xxhash64.rs` | 1 | 1 | 0 | 0 | `docs/mutation-equivalents.md`, `xxhash64.rs` |
+| **итого** | **477** | **392** | **62** | **23** | 392 + 62 + 23 = 477 |
+
+**Расхождения с прогнозами.**
+
+- `cli/bench.rs`: q8 дал **0.976** (166/2/2/5), а заход 11 ожидал **0.988**
+  (168/2/0/5). Оба timeout остались, потому что проверка шла только на `--test=cli`, а
+  поверхность включает и `--bin=zstd` с `#[cfg(test)] mod tests` в самом `bench.rs` без
+  дедлайна. В `ZSTD-2.2.58` дедлайн 30 с добавлен, оба сайта локально на полной поверхности
+  дают `caught`, но очередью после этого не перемерялось; ожидание 168/2/0/5 = 0.988 остаётся
+  не измеренным очередью.
+- `encoding/ldm.rs`: q8 дал **0.939** (278/18/0/10). Прогноз `2.2.50` «0.985» был
+  сформулирован неверно: 14 фантомов `print_block_sequences` (`instrumentation`) считались
+  вне знаменателя, а missed — 4 вместо 18. Фактический floor файла — 0.939.
+- `encoding/blocks/compressed.rs`: q8 дал **0.951** (597/31/0/14) против прогноза **0.949**
+  (596/32/0/14). Один сайт, ожидавшийся в missed (`compress_block_split :621:42`), в q8
+  оказался caught — расхождение на один caught в пользу тестов, не регрессия.
+- `encoding/lz4/mod.rs`: числа совпали (239/27/0/12), но score 239/266 = 0.898496
+  округляется до **0.898**; записанное в «ожидалось» 0.899 было ошибкой округления.
+- `dictionary/reservoir.rs`: q8 **0.438** (14/18/0/0) против q7 0.375 (12/18/2/0) — оба
+  бывших timeout закрыты, как и ожидалось после q7.
+- `encoding/match_generator.rs`: q8 **0.944** (3928/234/0/33) против q7 0.922
+  (3838/239/85/33) — совпало с ожиданием после закрытия 85 timeout и 5 missed; сам вердикт
+  не был записан в таблицу (см. выше).
+- Остальные файлы совпали с ожиданием из таблицы; ни один файл не ухудшился относительно
+  снимков `edcc11a`/`693bddf` (unviable не менялись, sites не менялись).
+
+**Гейты (итерация 2, HEAD после 2.2.58; контейнер `rust:1.99.1-bullseye`).**
+
+- CLI пересобран: `sh scripts/build.sh cli` (32 с), 1744448 байт, md5
+  `b99177fe2db482e6286e7d564f8297fe`. md5 совпал с прежним бинарём от 18.12 10:56:
+  изменения `ruzstd/src/cli/bench.rs` после `5cd6fe1` — только `#[cfg(test)] mod tests`
+  (`with_deadline` и обёртки 14 тестов), продуктовая часть не менялась; mtime бинаря
+  обновлён на 2026-12-21 03:54. Лог — `.work/zstd2257i-build-cli.log`.
+- `cargo fmt --all -- --check` — чисто (`rc=0`). Лог — `.work/zstd2257i-fmt.log`.
+- `sh scripts/tests.sh` — **1262 passed, 0 failed** (16 в `mt_pool::tests`), 13 сравнений с
+  эталоном (10 single + 3 mt), 0 пропущено, `rc=0`. Лог — `.work/zstd2257i-tests.log`.
+- `OUR=$HOME/.cache/rrl/target-cli/release/zstd REF=$HOME/.cache/rrl-zstd-ref/build-bullseye/zstd
+  sh scripts/corpus-parity.sh` — **90 of 90 byte-identical**, `rc=0`. Лог —
+  `.work/zstd2257i-corpus.log`.
+- `cargo clippy --all-targets --all-features -- -D warnings` (отдельный
+  `CARGO_TARGET_DIR=.work/target-gates`) — **не 0**. Гейт останавливается на `dead_code`:
+  `ruzstd/src/tests/dict_test.rs:458 fn raw_dict_source_5000` (функция под
+  `#[cfg(all(feature = "dict_builder", feature = "std"))]`, но `mod tests` собран в lib
+  вне `cfg(test)`, поэтому в lib-цели она нигде не используется; то же предупреждение
+  печатает release-сборка CLI). Диагностический прогон с `-A dead-code` (не гейт) показывает,
+  что за ней есть ещё **28** ошибок в `ruzstd` lib test, **11** в bin `zstd` test и по одной
+  в 7 интеграционных тестах — в основном `non_fmt_panics` в новых deadline-хелперах
+  (`panic!("{what}: ...")` на edition 2018) и другие clippy-замечания в недавно добавленных
+  тестах. CI-набор фич
+  (`cargo clippy --workspace --all-targets --features cli,dict_builder,zlib,lz4,lzma,fuzz_exports
+  -- -D warnings`) падает так же (`rc=101`). Исходники и тесты `ruzstd` в этой задаче менять
+  запрещено (тесты — отдельная `ZSTD-2.2.59`), поэтому ничего не исправлено. Логи:
+  `.work/zstd2257i-clippy.log`, `.work/zstd2257i-clippy-allow-dead.log`,
+  `.work/zstd2257i-clippy-ci.log`.
+

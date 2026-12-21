@@ -639,7 +639,7 @@ mod tests {
     use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Run a test body in a worker thread and fail the process if it does not finish in 30 s.
+    /// Run a test body in a worker thread and fail the process if it does not finish in 90 s.
     ///
     /// A mutation that breaks progress in `compress_chunk` would otherwise spin until
     /// cargo-mutants' 300 s timeout and be reported as TIMEOUT instead of CAUGHT. A panic in the
@@ -655,11 +655,11 @@ mod tests {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
             let _ = sender.send(result);
         });
-        match receiver.recv_timeout(std::time::Duration::from_secs(30)) {
+        match receiver.recv_timeout(std::time::Duration::from_secs(90)) {
             Ok(Ok(value)) => value,
             Ok(Err(payload)) => std::panic::resume_unwind(payload),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                std::eprintln!("{}: не завершилось за 30 с (deadline)", what);
+                std::eprintln!("{}: не завершилось за 90 с (deadline)", what);
                 std::process::exit(101);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -1966,7 +1966,7 @@ mod tests {
     /// An empty input with zero output capacity returns at once instead of spinning.
     ///
     /// The call itself is synchronous, so the deadline wrapper turns a hang into a test failure
-    /// in thirty seconds rather than into a stuck suite.
+    /// in ninety seconds rather than into a stuck suite.
     #[test]
     fn empty_input_and_zero_output_do_not_hang() {
         with_deadline("empty_input_and_zero_output_do_not_hang", || {

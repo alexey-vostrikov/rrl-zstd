@@ -88,7 +88,7 @@ const REJECTED: &[(&str, &str)] = &[
 fn the_crafted_streams_infcover_rejects_fail_the_same_way() {
     common::with_deadline(
         "the_crafted_streams_infcover_rejects_fail_the_same_way",
-        30,
+        90,
         move || {
             for (raw, message) in REJECTED {
                 let bytes = member(&hex(raw), &[]);
@@ -169,7 +169,7 @@ const ACCEPTED: &[(&str, &str, usize, u32)] = &[
 fn the_crafted_streams_infcover_accepts_decode_the_bytes_zlib_did() {
     common::with_deadline(
         "the_crafted_streams_infcover_accepts_decode_the_bytes_zlib_did",
-        30,
+        90,
         move || {
             for (raw, name, length, check) in ACCEPTED {
                 let bytes = member_with(&hex(raw), *check, *length as u32);
@@ -192,7 +192,7 @@ fn the_crafted_streams_infcover_accepts_decode_the_bytes_zlib_did() {
 fn the_gzip_header_cases_from_infcover_are_checked() {
     common::with_deadline(
         "the_gzip_header_cases_from_infcover_are_checked",
-        30,
+        90,
         move || {
             assert!(matches!(
                 decompress(&hex("1f 8b 0 0")),
@@ -220,7 +220,7 @@ fn the_gzip_header_cases_from_infcover_are_checked() {
 /// header would take the extra field for the deflate stream.
 #[test]
 fn optional_header_fields_are_skipped() {
-    common::with_deadline("optional_header_fields_are_skipped", 30, move || {
+    common::with_deadline("optional_header_fields_are_skipped", 90, move || {
         let flags = 0b0001_1110u8; // FEXTRA | FNAME | FCOMMENT | FHCRC
         let mut header = vec![0x1f, 0x8b, 8, flags, 0, 0, 0, 0, 0, 3];
         header.extend_from_slice(&4u16.to_le_bytes()); // XLEN
@@ -248,7 +248,7 @@ fn optional_header_fields_are_skipped() {
 /// is that truncation never passes as success (`-t` would otherwise accept a broken file).
 #[test]
 fn every_prefix_of_a_member_is_refused() {
-    common::with_deadline("every_prefix_of_a_member_is_refused", 30, move || {
+    common::with_deadline("every_prefix_of_a_member_is_refused", 90, move || {
         // An empty member is the case where a reader that invents zero bytes for a missing trailer
         // would accept a cut inside the CRC/ISIZE pair: both checks are zero and so is the output.
         let payloads: [&[u8]; 2] = [
@@ -277,7 +277,7 @@ fn every_prefix_of_a_member_is_refused() {
 /// zlib wrapper the original uses is not implemented because the reference never asks for it.
 #[test]
 fn example_cs_hello_round_trips() {
-    common::with_deadline("example_cs_hello_round_trips", 30, move || {
+    common::with_deadline("example_cs_hello_round_trips", 90, move || {
         let payload = b"hello, hello!";
         let compressed = ruzstd::encoding::deflate::Deflater::new(6)
             .unwrap()

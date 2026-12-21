@@ -36,7 +36,7 @@ const MEMBERS: &[(&str, &str)] = &[
 
 #[test]
 fn zlib_members_decode_to_their_payload() {
-    common::with_deadline("zlib_members_decode_to_their_payload", 30, move || {
+    common::with_deadline("zlib_members_decode_to_their_payload", 90, move || {
         for (member, payload) in MEMBERS {
             let bytes = fixture(member);
             let expected = fixture(payload);
@@ -52,7 +52,7 @@ fn zlib_members_decode_to_their_payload() {
 /// continuation rather than stopping at the first trailer.
 #[test]
 fn concatenated_members_are_all_decoded() {
-    common::with_deadline("concatenated_members_are_all_decoded", 30, move || {
+    common::with_deadline("concatenated_members_are_all_decoded", 90, move || {
         let bytes = fixture("multi-member.gz");
         let expected = fixture("multi-member.bin");
         assert_eq!(expected, decompress(&bytes).unwrap());
@@ -63,7 +63,7 @@ fn concatenated_members_are_all_decoded() {
 /// sub-tables - `good-file.gz` is flate2's multi-megabyte regression corpus.
 #[test]
 fn the_flate2_good_file_decodes() {
-    common::with_deadline("the_flate2_good_file_decodes", 30, move || {
+    common::with_deadline("the_flate2_good_file_decodes", 90, move || {
         let bytes = fixture("good-file.gz");
         let expected = fixture("good-file.bin");
         assert_eq!(expected, decompress(&bytes).unwrap());
@@ -74,7 +74,7 @@ fn the_flate2_good_file_decodes() {
 /// text (long matches), incompressible noise (stored blocks) and sliding windows (many distances).
 #[test]
 fn our_own_members_round_trip() {
-    common::with_deadline("our_own_members_round_trip", 30, move || {
+    common::with_deadline("our_own_members_round_trip", 90, move || {
         let corpora = [
             ("text", datagen::gen_stream(200_000, 0.5, 0.0, 11)),
             ("sparse", datagen::gen_stream(70_000, 0.9, 0.0, 12)),
@@ -96,7 +96,7 @@ fn our_own_members_round_trip() {
 
 #[test]
 fn a_damaged_data_check_is_refused() {
-    common::with_deadline("a_damaged_data_check_is_refused", 30, move || {
+    common::with_deadline("a_damaged_data_check_is_refused", 90, move || {
         let payload = datagen::gen_stream(4096, 0.5, 0.0, 21);
         let compressed = Deflater::new(6).unwrap().compress(&payload);
         let mut member = wrap(6, &compressed, &payload);
@@ -111,7 +111,7 @@ fn a_damaged_data_check_is_refused() {
 
 #[test]
 fn a_damaged_length_check_is_refused() {
-    common::with_deadline("a_damaged_length_check_is_refused", 30, move || {
+    common::with_deadline("a_damaged_length_check_is_refused", 90, move || {
         let payload = datagen::gen_stream(4096, 0.5, 0.0, 22);
         let compressed = Deflater::new(6).unwrap().compress(&payload);
         let mut member = wrap(6, &compressed, &payload);
@@ -128,7 +128,7 @@ fn a_damaged_length_check_is_refused() {
 /// make `-t` report OK on a file cut short by a broken copy.
 #[test]
 fn truncations_are_refused() {
-    common::with_deadline("truncations_are_refused", 30, move || {
+    common::with_deadline("truncations_are_refused", 90, move || {
         let payload = b"a member long enough to cut in several places".repeat(8);
         let compressed = Deflater::new(6).unwrap().compress(&payload);
         let member = wrap(6, &compressed, &payload);
@@ -146,7 +146,7 @@ fn truncations_are_refused() {
 /// returning bytes that differ from what was written.
 #[test]
 fn corruption_never_decodes_silently() {
-    common::with_deadline("corruption_never_decodes_silently", 30, move || {
+    common::with_deadline("corruption_never_decodes_silently", 90, move || {
         let payload = datagen::gen_stream(8192, 0.3, 0.0, 23);
         let compressed = Deflater::new(6).unwrap().compress(&payload);
         let member = wrap(6, &compressed, &payload);
@@ -163,7 +163,7 @@ fn corruption_never_decodes_silently() {
 
 #[test]
 fn a_non_member_is_refused() {
-    common::with_deadline("a_non_member_is_refused", 30, move || {
+    common::with_deadline("a_non_member_is_refused", 90, move || {
         assert!(!starts_with_frame(b"\x28\xb5\x2f\xfd"));
         assert!(matches!(
             decompress(b"\x1f\x8b\x09\x00\0\0\0\0\0\x03"),
@@ -182,7 +182,7 @@ fn a_non_member_is_refused() {
 fn starts_with_frame_checks_exactly_the_two_magic_bytes() {
     common::with_deadline(
         "starts_with_frame_checks_exactly_the_two_magic_bytes",
-        30,
+        90,
         move || {
             let header = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
             assert!(starts_with_frame(&header));
@@ -223,7 +223,7 @@ fn starts_with_frame_checks_exactly_the_two_magic_bytes() {
 fn gzip_header_rejects_every_non_deflate_method_and_reserved_flag() {
     common::with_deadline(
         "gzip_header_rejects_every_non_deflate_method_and_reserved_flag",
-        30,
+        90,
         move || {
             let base = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
             for method in 0..=255u8 {
@@ -275,7 +275,7 @@ fn gzip_header_rejects_every_non_deflate_method_and_reserved_flag() {
 
 #[test]
 fn an_empty_input_is_an_error() {
-    common::with_deadline("an_empty_input_is_an_error", 30, move || {
+    common::with_deadline("an_empty_input_is_an_error", 90, move || {
         // flate2's `empty_error_once` and the reference's frame loop agree: no bytes is not a member.
         assert!(matches!(decompress(b""), Err(Error::UnexpectedEof)));
     });

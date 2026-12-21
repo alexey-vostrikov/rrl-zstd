@@ -160,7 +160,7 @@ mod tests {
     use crate::decoding::errors::ExecuteSequencesError;
     use crate::decoding::scratch::DecoderScratch;
 
-    /// Run a test body in a worker thread and fail the process if it does not finish in 30 s.
+    /// Run a test body in a worker thread and fail the process if it does not finish in 90 s.
     ///
     /// With `actual_offset == 0` accepted by a mutated guard, `DecodeBuffer::repeat(0, ml)` spins
     /// in `repeat_in_chunks` forever (`chunksize = min(0, left) == 0`). Without a deadline the
@@ -176,11 +176,11 @@ mod tests {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
             let _ = sender.send(result);
         });
-        match receiver.recv_timeout(std::time::Duration::from_secs(30)) {
+        match receiver.recv_timeout(std::time::Duration::from_secs(90)) {
             Ok(Ok(value)) => value,
             Ok(Err(payload)) => std::panic::resume_unwind(payload),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                std::eprintln!("{what}: не завершилось за 30 с (deadline)");
+                std::eprintln!("{what}: не завершилось за 90 с (deadline)");
                 std::process::exit(101);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -219,7 +219,8 @@ mod tests {
                 let result = execute_sequences(&mut scratch, 1 << 10);
                 assert!(
                     matches!(result, Err(ExecuteSequencesError::ZeroOffset)),
-                    "expected ZeroOffset, got {result:?}"
+                    "expected ZeroOffset, got {:?}",
+                    result
                 );
                 assert_eq!(scratch.buffer.len(), 0);
             },

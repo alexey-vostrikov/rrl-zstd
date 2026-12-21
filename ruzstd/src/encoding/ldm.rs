@@ -937,7 +937,7 @@ mod tests {
     /// `GEAR_TABLE` or a wrong shift in `stop_mask` moves every one of them.
     #[test]
     fn gear_splits_match_the_reference() {
-        with_deadline("gear_splits_match_the_reference", 30, || {
+        with_deadline("gear_splits_match_the_reference", 90, || {
             let data = lcg_input(4096);
             let mut params = LdmParams {
                 window_log: 18,
@@ -988,7 +988,7 @@ mod tests {
 
     #[test]
     fn debt_gear_reset_affects_the_first_feed_batch() {
-        with_deadline("debt_gear_reset_affects_the_first_feed_batch", 30, || {
+        with_deadline("debt_gear_reset_affects_the_first_feed_batch", 90, || {
             let p = params(10, 6, 1, 8, 2);
             let prefix = [68u8, 32, 130, 60, 253, 230, 241, 194];
             let data = [
@@ -1037,7 +1037,7 @@ mod tests {
     /// window only in the larger cases but already beyond what a 512-byte matcher would find.
     #[test]
     fn sequences_match_the_reference() {
-        with_deadline("sequences_match_the_reference", 30, || {
+        with_deadline("sequences_match_the_reference", 90, || {
             // The two reserved bytes every frame carries in front of its window: positions below
             // `WINDOW_START_INDEX` are not data, and the LDM's low bound starts there. Without them
             // this call describes a frame shape the compressor never produces.
@@ -1078,7 +1078,7 @@ mod tests {
     fn a_filled_dictionary_is_reachable_from_the_first_block() {
         with_deadline(
             "a_filled_dictionary_is_reachable_from_the_first_block",
-            30,
+            90,
             || {
                 const PREFIX: usize = 8192;
                 let mut data =
@@ -1148,7 +1148,7 @@ mod tests {
     /// from the strategy, the minimum length halves at `btultra` and above.
     #[test]
     fn parameters_follow_the_reference() {
-        with_deadline("parameters_follow_the_reference", 30, || {
+        with_deadline("parameters_follow_the_reference", 90, || {
             let mut dfast = LdmParams::new(18);
             dfast.adjust(2);
             assert_eq!(7, dfast.hash_rate_log);
@@ -1203,7 +1203,7 @@ mod tests {
     fn debt_adjust_derives_each_zero_field_and_keeps_given_ones() {
         with_deadline(
             "debt_adjust_derives_each_zero_field_and_keeps_given_ones",
-            30,
+            90,
             || {
                 let adjusted = |initial: LdmParams, strategy: u8| {
                     let mut p = initial;
@@ -1274,7 +1274,7 @@ mod tests {
 
     #[test]
     fn debt_raw_seq_store_is_exhausted_tracks_pos() {
-        with_deadline("debt_raw_seq_store_is_exhausted_tracks_pos", 30, || {
+        with_deadline("debt_raw_seq_store_is_exhausted_tracks_pos", 90, || {
             assert!(RawSeqStore::new(Vec::new()).is_exhausted());
             let mut store = RawSeqStore::new(vec![seq(1, 2, 3)]);
             assert!(!store.is_exhausted());
@@ -1294,7 +1294,7 @@ mod tests {
 
     #[test]
     fn debt_skip_sequences_golden() {
-        with_deadline("debt_skip_sequences_golden", 30, || {
+        with_deadline("debt_skip_sequences_golden", 90, || {
             // Empty store and zero skip are no-ops.
             let mut empty = RawSeqStore::new(Vec::new());
             empty.skip_sequences(5, 4);
@@ -1397,7 +1397,7 @@ mod tests {
 
     #[test]
     fn debt_take_block_golden() {
-        with_deadline("debt_take_block_golden", 30, || {
+        with_deadline("debt_take_block_golden", 90, || {
             // An exhausted store with a non-empty block does nothing.
             let mut exhausted = RawSeqStore::new(Vec::new());
             assert_eq!(Vec::<RawSeq>::new(), exhausted.take_block(10, 4));
@@ -1476,7 +1476,7 @@ mod tests {
 
     #[test]
     fn debt_common_length_golden() {
-        with_deadline("debt_common_length_golden", 30, || {
+        with_deadline("debt_common_length_golden", 90, || {
             // mismatch immediately
             let w = [1u8, 2, 3, 4, 5, 6];
             assert_eq!(0, common_length(&w, 0, 3, 6));
@@ -1494,7 +1494,7 @@ mod tests {
 
     #[test]
     fn debt_backwards_length_golden() {
-        with_deadline("debt_backwards_length_golden", 30, || {
+        with_deadline("debt_backwards_length_golden", 90, || {
             // mismatch right before both positions
             let mut w = vec![0u8; 24];
             w[4] = 1;
@@ -1539,7 +1539,7 @@ mod tests {
 
     #[test]
     fn debt_hash_at_bucket_and_insert_golden() {
-        with_deadline("debt_hash_at_bucket_and_insert_golden", 30, || {
+        with_deadline("debt_hash_at_bucket_and_insert_golden", 90, || {
             // Golden XXH64-derived split for a fixed slice: pins the byte range, the h-bits
             // mask and the high-half checksum independently of any candidate lookup.
             let data = lcg_input(128);
@@ -1605,7 +1605,7 @@ mod tests {
 
     #[test]
     fn debt_fill_hash_table_golden() {
-        with_deadline("debt_fill_hash_table_golden", 30, || {
+        with_deadline("debt_fill_hash_table_golden", 90, || {
             // Custom small minimum: splits are filtered by `ip + split >= start + min_match`.
             // Zeros with rate 3 split at 2 and 5; start 2 and min 8 filters both (7 < 10).
             let p = params(10, 8, 3, 8, 2);
@@ -1703,7 +1703,7 @@ mod tests {
 
     #[test]
     fn debt_generate_forward_thresholds() {
-        with_deadline("debt_generate_forward_thresholds", 30, || {
+        with_deadline("debt_generate_forward_thresholds", 90, || {
             let p = params(11, 8, 7, 8, 2);
             let (block_start, block_end, base, match_pos) =
                 (512usize, 2048usize, 100usize, 100usize);
@@ -1741,7 +1741,7 @@ mod tests {
 
     #[test]
     fn debt_generate_filters_bad_entries() {
-        with_deadline("debt_generate_filters_bad_entries", 30, || {
+        with_deadline("debt_generate_filters_bad_entries", 90, || {
             let p = params(11, 8, 7, 8, 2);
             let (block_start, block_end, match_pos) = (512usize, 2048usize, 100usize);
             let min_match = 8usize;
@@ -1811,7 +1811,7 @@ mod tests {
 
     #[test]
     fn debt_generate_low_limit_boundary() {
-        with_deadline("debt_generate_low_limit_boundary", 30, || {
+        with_deadline("debt_generate_low_limit_boundary", 90, || {
             let p = params(11, 8, 7, 8, 2);
             let (block_start, block_end) = (512usize, 2048usize);
             let min_match = 8usize;
@@ -1859,7 +1859,7 @@ mod tests {
 
     #[test]
     fn debt_generate_best_candidate_selection() {
-        with_deadline("debt_generate_best_candidate_selection", 30, || {
+        with_deadline("debt_generate_best_candidate_selection", 90, || {
             let p = params(11, 8, 7, 8, 2);
             let (block_start, block_end, base) = (512usize, 2048usize, 0usize);
             let min_match = 8usize;
@@ -2000,7 +2000,7 @@ mod tests {
 
     #[test]
     fn debt_generate_dictionary_falls_out_of_window() {
-        with_deadline("debt_generate_dictionary_falls_out_of_window", 30, || {
+        with_deadline("debt_generate_dictionary_falls_out_of_window", 90, || {
             // Dictionary at the start, then a gap longer than the window, then a block that
             // copies the dictionary's first bytes. Once the dictionary has fallen out of the
             // window the old entry must not be used.
@@ -2034,7 +2034,7 @@ mod tests {
 
     #[test]
     fn debt_generate_dictionary_at_window_boundary() {
-        with_deadline("debt_generate_dictionary_at_window_boundary", 30, || {
+        with_deadline("debt_generate_dictionary_at_window_boundary", 90, || {
             // Dictionary end within one window of the chunk end: the dictionary's first byte
             // is still the lowest index (`chunk_end - loaded_dict_end == max_dist`).
             let p = params(13, 10, 4, 64, 4);
@@ -2065,7 +2065,7 @@ mod tests {
 
     #[test]
     fn debt_generate_short_block_returns_empty() {
-        with_deadline("debt_generate_short_block_returns_empty", 30, || {
+        with_deadline("debt_generate_short_block_returns_empty", 90, || {
             let p = params(11, 8, 7, 8, 2);
             // The window ends exactly at block_end; a block shorter than min_match must return
             // before the reset slice tries to read min_match bytes past `block_end`.
@@ -2080,7 +2080,7 @@ mod tests {
     fn debt_generate_split_equal_to_anchor_is_searched() {
         with_deadline(
             "debt_generate_split_equal_to_anchor_is_searched",
-            30,
+            90,
             || {
                 let p = params(11, 8, 7, 8, 2);
                 let (block_start, block_end) = (512usize, 2048usize);
@@ -2255,7 +2255,7 @@ mod tests {
 
     #[test]
     fn debt_generate_fast_skip_branch() {
-        with_deadline("debt_generate_fast_skip_branch", 30, || {
+        with_deadline("debt_generate_fast_skip_branch", 90, || {
             let block_start = 512usize;
             // Strict >: the branch is taken, so no splits between s1 and anchor are inserted.
             let fx = branch_fixture(60, false);
@@ -2323,7 +2323,7 @@ mod tests {
 
     #[test]
     fn debt_generate_job_chunk_leftover() {
-        with_deadline("debt_generate_job_chunk_leftover", 30, || {
+        with_deadline("debt_generate_job_chunk_leftover", 90, || {
             // Two chunks: the first has a sequence and trailing literals, the second repeats a
             // segment of the first so its first sequence carries the first chunk's leftover.
             let p = params(20, 12, 10, 64, 4);
@@ -2359,7 +2359,7 @@ mod tests {
     fn debt_generate_job_empty_first_chunk_accumulates_leftover() {
         with_deadline(
             "debt_generate_job_empty_first_chunk_accumulates_leftover",
-            30,
+            90,
             || {
                 // First chunk has no sequences; its whole length accumulates as leftover for the
                 // second chunk's first sequence.

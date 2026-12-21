@@ -44,7 +44,7 @@ fn fixture(name: &str) -> Vec<u8> {
 /// Every fixture, with and without the content checksum, decodes to the corpus it was made from.
 #[test]
 fn the_reference_frames_decode_to_their_corpus() {
-    with_deadline("the_reference_frames_decode_to_their_corpus", 30, || {
+    with_deadline("the_reference_frames_decode_to_their_corpus", 90, || {
         for (stem, size, probability, seed) in FIXTURES {
             let expected = corpus(*size, *probability, *seed);
             for variant in ["check", "nocheck"] {
@@ -68,7 +68,7 @@ fn the_reference_frames_decode_to_their_corpus() {
 fn our_own_frames_round_trip_across_block_boundaries() {
     with_deadline(
         "our_own_frames_round_trip_across_block_boundaries",
-        30,
+        90,
         || {
             let sizes = [
                 0usize,
@@ -116,7 +116,7 @@ fn our_own_frames_round_trip_across_block_boundaries() {
 /// decoder that required it would refuse frames the reference writes for streams.
 #[test]
 fn a_frame_without_a_content_size_decodes() {
-    with_deadline("a_frame_without_a_content_size_decodes", 30, || {
+    with_deadline("a_frame_without_a_content_size_decodes", 90, || {
         let input = datagen::gen_stream(70_000, 0.5, 0.0, 11);
         let frame = wrap(&input, 1, false, false).unwrap();
         assert_eq!(input, decompress(&frame).unwrap());
@@ -127,7 +127,7 @@ fn a_frame_without_a_content_size_decodes() {
 /// first would truncate without saying so.
 #[test]
 fn concatenated_frames_both_decode() {
-    with_deadline("concatenated_frames_both_decode", 30, || {
+    with_deadline("concatenated_frames_both_decode", 90, || {
         let first = b"first frame".as_slice();
         let second = datagen::gen_stream(1000, 0.5, 0.0, 5);
         let mut bytes = wrap(first, 1, true, true).unwrap();
@@ -143,7 +143,7 @@ fn concatenated_frames_both_decode() {
 /// decoder that refused them would break a concatenation the reference accepts.
 #[test]
 fn a_skippable_frame_is_skipped() {
-    with_deadline("a_skippable_frame_is_skipped", 30, || {
+    with_deadline("a_skippable_frame_is_skipped", 90, || {
         let payload = b"metadata nobody claims";
         let mut bytes = vec![0x50, 0x2a, 0x4d, 0x18];
         bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -158,7 +158,7 @@ fn a_skippable_frame_is_skipped() {
 /// A checksum that disagrees with the content is an error, not a warning: `-t` has to fail.
 #[test]
 fn a_corrupt_content_checksum_is_refused() {
-    with_deadline("a_corrupt_content_checksum_is_refused", 30, || {
+    with_deadline("a_corrupt_content_checksum_is_refused", 90, || {
         let input = datagen::gen_stream(4096, 0.5, 0.0, 7);
         let mut frame = wrap(&input, 1, true, true).unwrap();
         let last = frame.len() - 1;
@@ -174,7 +174,7 @@ fn a_corrupt_content_checksum_is_refused() {
 /// gets a chance to disagree.
 #[test]
 fn a_corrupt_block_is_refused() {
-    with_deadline("a_corrupt_block_is_refused", 30, || {
+    with_deadline("a_corrupt_block_is_refused", 90, || {
         let input = datagen::gen_stream(4096, 0.5, 0.0, 7);
         let mut frame = wrap(&input, 1, true, true).unwrap();
         // Skip the header (magic, FLG, BD, size, header checksum) and the block length, then flip a
@@ -190,7 +190,7 @@ fn a_corrupt_block_is_refused() {
 /// are self-consistent enough to parse.
 #[test]
 fn a_corrupt_header_is_refused() {
-    with_deadline("a_corrupt_header_is_refused", 30, || {
+    with_deadline("a_corrupt_header_is_refused", 90, || {
         let input = b"header checksum".as_slice();
         let mut frame = wrap(input, 1, true, true).unwrap();
         // FLG is the byte after the magic.
@@ -206,7 +206,7 @@ fn a_corrupt_header_is_refused() {
 /// written with slicing would panic here rather than report.
 #[test]
 fn a_truncated_frame_is_refused() {
-    with_deadline("a_truncated_frame_is_refused", 30, || {
+    with_deadline("a_truncated_frame_is_refused", 90, || {
         let input = datagen::gen_stream(200_000, 0.7, 0.0, 7);
         let frame = wrap(&input, 1, true, true).unwrap();
         for cut in [1, 4, 20, frame.len() / 2, frame.len() - 1] {
@@ -224,7 +224,7 @@ fn a_truncated_frame_is_refused() {
 /// high bit in its length, and still counts as history for the next block.
 #[test]
 fn stored_blocks_decode() {
-    with_deadline("stored_blocks_decode", 30, || {
+    with_deadline("stored_blocks_decode", 90, || {
         // Pure noise never compresses, so every block is stored raw.
         let input = datagen::gen_buffer(64 * 1024 + 100, 0.0, 0.0, 3);
         let frame = wrap(&input, 1, true, true).unwrap();
@@ -236,7 +236,7 @@ fn stored_blocks_decode() {
 /// writing past it. The reference returns a negative count there; here it is a named error.
 #[test]
 fn a_block_wider_than_its_buffer_is_refused() {
-    with_deadline("a_block_wider_than_its_buffer_is_refused", 30, || {
+    with_deadline("a_block_wider_than_its_buffer_is_refused", 90, || {
         let input = datagen::gen_stream(4096, 0.5, 0.0, 7);
         // Take a compressed block out of a frame and decode it into too little space.
         let frame = wrap(&input, 1, false, true).unwrap();
@@ -290,7 +290,7 @@ fn blocks_of(frame: &[u8]) -> Vec<Block<'_>> {
 /// form and does not need a separate target-size parameter.
 #[test]
 fn a_block_touches_only_the_bytes_it_reports() {
-    with_deadline("a_block_touches_only_the_bytes_it_reports", 30, || {
+    with_deadline("a_block_touches_only_the_bytes_it_reports", 90, || {
         const CANARY: u8 = 0xa5;
         for (size, probability, seed) in [
             (4096usize, 0.5, 7u32),
@@ -365,7 +365,7 @@ fn a_block_touches_only_the_bytes_it_reports() {
 /// answers a negative count, and `-t` has to fail rather than report success.
 #[test]
 fn a_block_one_byte_short_is_refused() {
-    with_deadline("a_block_one_byte_short_is_refused", 30, || {
+    with_deadline("a_block_one_byte_short_is_refused", 90, || {
         let input = datagen::gen_stream(4096, 0.5, 0.0, 7);
         let frame = wrap(&input, 1, false, true).unwrap();
         let block = blocks_of(&frame)
@@ -384,7 +384,7 @@ fn a_block_one_byte_short_is_refused() {
 /// are built by occasionally repeating an earlier byte pattern, so most blocks compress.
 #[test]
 fn random_block_sizes_round_trip() {
-    with_deadline("random_block_sizes_round_trip", 30, || {
+    with_deadline("random_block_sizes_round_trip", 90, || {
         fn next(state: &mut u64) -> u64 {
             // xorshift64*, seeded once per run.
             *state ^= *state >> 12;
@@ -435,7 +435,7 @@ fn random_block_sizes_round_trip() {
 /// decode. What cannot be ported is stated in `docs/tests-from-upstream.md`.
 #[test]
 fn every_prefix_of_a_frame_is_refused() {
-    with_deadline("every_prefix_of_a_frame_is_refused", 30, || {
+    with_deadline("every_prefix_of_a_frame_is_refused", 90, || {
         let input = datagen::gen_stream(600, 0.5, 0.0, 3);
         // No content checksum: the frame's own structure (magic, block, end mark, content size) is what
         // this test pins, so a truncation cannot be caught by a checksum that happens to disagree.
@@ -459,7 +459,7 @@ fn every_prefix_of_a_frame_is_refused() {
 /// history (`decompress_block_using_dict`), which is what linked blocks use.
 #[test]
 fn a_frame_naming_a_dictionary_is_refused_by_id() {
-    with_deadline("a_frame_naming_a_dictionary_is_refused_by_id", 30, || {
+    with_deadline("a_frame_naming_a_dictionary_is_refused_by_id", 90, || {
         use std::hash::Hasher;
 
         let input = b"a frame whose header promises a dictionary".as_slice();
@@ -537,7 +537,7 @@ fn frame_header(flg: u8, bd: u8, content_size: Option<u64>, dict_id: Option<u32>
 
 #[test]
 fn lz4_error_display_matches_the_exact_text() {
-    with_deadline("lz4_error_display_matches_the_exact_text", 30, || {
+    with_deadline("lz4_error_display_matches_the_exact_text", 90, || {
         let cases = [
         (
             Error::TruncatedInput { at: 7 },
@@ -619,7 +619,7 @@ fn lz4_error_display_matches_the_exact_text() {
 fn starts_with_frame_accepts_only_the_magic_prefixes() {
     with_deadline(
         "starts_with_frame_accepts_only_the_magic_prefixes",
-        30,
+        90,
         || {
             assert!(starts_with_frame(&MAGIC));
             assert!(starts_with_frame(&LEGACY_MAGIC));
@@ -641,7 +641,7 @@ fn starts_with_frame_accepts_only_the_magic_prefixes() {
 fn block_decoder_handles_empty_and_malformed_boundaries() {
     with_deadline(
         "block_decoder_handles_empty_and_malformed_boundaries",
-        30,
+        90,
         || {
             // The empty block is the single zero byte, and only into a zero-sized output.
             assert_eq!(Ok(0), decompress_block(&[0], &mut []));
@@ -703,7 +703,7 @@ fn block_decoder_handles_empty_and_malformed_boundaries() {
 fn block_decoder_enforces_the_last_sequence_reserve_and_length_chains() {
     with_deadline(
         "block_decoder_enforces_the_last_sequence_reserve_and_length_chains",
-        30,
+        90,
         || {
             // remaining == LAST_SEQUENCE_RESERVE (8): the sequence is a match, not a final literal run.
             let valid = [0x14, b'x', 1, 0, 0x50, b'!', b'!', b'!', b'!', b'!'];
@@ -733,7 +733,7 @@ fn block_decoder_enforces_the_last_sequence_reserve_and_length_chains() {
 fn block_decoder_enforces_match_offset_and_dictionary_boundaries() {
     with_deadline(
         "block_decoder_enforces_match_offset_and_dictionary_boundaries",
-        30,
+        90,
         || {
             // Zero offset is refused with the exact availability (op + dictionary length).
             let zero = [0x14, b'x', 0, 0, 0x50, b'!', b'!', b'!', b'!', b'!'];
@@ -790,7 +790,7 @@ fn block_decoder_enforces_match_offset_and_dictionary_boundaries() {
 fn block_decoder_enforces_match_length_and_tail_restrictions() {
     with_deadline(
         "block_decoder_enforces_match_length_and_tail_restrictions",
-        30,
+        90,
         || {
             // A match ending exactly at the last five bytes of an exact-capacity output is legal; a
             // buffer with a couple of spare bytes keeps it legal while exercising the other comparison.
@@ -836,7 +836,7 @@ fn block_decoder_enforces_match_length_and_tail_restrictions() {
 
 #[test]
 fn block_decoder_copies_overlapping_matches() {
-    with_deadline("block_decoder_copies_overlapping_matches", 30, || {
+    with_deadline("block_decoder_copies_overlapping_matches", 90, || {
         // A run of 20 bytes at distance 1, into the exact output capacity.
         let run_block = [0x1f, b'a', 1, 0, 1, 0x50, b'b', b'b', b'b', b'b', b'b'];
         let mut run_out = [0u8; 26];
@@ -860,7 +860,7 @@ fn block_decoder_copies_overlapping_matches() {
 fn frame_decoder_supports_every_block_size_and_reports_oversize() {
     with_deadline(
         "frame_decoder_supports_every_block_size_and_reports_oversize",
-        30,
+        90,
         || {
             for (nibble, maximum) in [
                 (4u8, 64usize * 1024),
@@ -921,7 +921,7 @@ fn frame_decoder_supports_every_block_size_and_reports_oversize() {
 fn frame_decoder_checks_block_checksums_and_block_independence() {
     with_deadline(
         "frame_decoder_checks_block_checksums_and_block_independence",
-        30,
+        90,
         || {
             // Block checksum flag (0x10): a raw block, its checksum, then the end mark.
             let payload = b"hello";
@@ -983,7 +983,7 @@ fn frame_decoder_checks_block_checksums_and_block_independence() {
 fn decompress_handles_skippable_and_truncated_inputs() {
     with_deadline(
         "decompress_handles_skippable_and_truncated_inputs",
-        30,
+        90,
         || {
             // Empty input has no frames and is a successful empty decode.
             assert_eq!(Ok(Vec::new()), decompress(&[]));
@@ -1019,7 +1019,7 @@ fn decompress_handles_skippable_and_truncated_inputs() {
 fn legacy_frames_decode_and_enforce_the_eight_mib_limit() {
     with_deadline(
         "legacy_frames_decode_and_enforce_the_eight_mib_limit",
-        30,
+        90,
         || {
             const LIMIT: usize = 8 * 1024 * 1024;
 

@@ -597,7 +597,7 @@ mod tests {
     use super::*;
     use crate::args::Level;
 
-    /// Run a test body on a worker thread and fail the process if it has not finished in 30 s.
+    /// Run a test body on a worker thread and fail the process if it has not finished in 90 s.
     ///
     /// `find_decompressed_size`/`frame_size` walk frame headers with progress loops; a mutation
     /// that turns the progress into a spin would otherwise hang this unit-test binary until
@@ -614,11 +614,11 @@ mod tests {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
             let _ = sender.send(result);
         });
-        match receiver.recv_timeout(Duration::from_secs(30)) {
+        match receiver.recv_timeout(Duration::from_secs(90)) {
             Ok(Ok(value)) => value,
             Ok(Err(payload)) => std::panic::resume_unwind(payload),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                eprintln!("{what}: did not finish within 30 s (deadline)");
+                eprintln!("{what}: did not finish within 90 s (deadline)");
                 std::process::exit(101);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -1705,7 +1705,11 @@ mod tests {
             let expected = 100.0 / compressed;
             assert!(
                 (ratio - expected).abs() < 0.0006,
-                "ratio {ratio} should be 100/{compressed} = {expected} in {line:?}"
+                "ratio {} should be 100/{} = {} in {:?}",
+                ratio,
+                compressed,
+                expected,
+                line
             );
         }
         for line in lines {

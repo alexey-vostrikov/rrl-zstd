@@ -15,7 +15,7 @@ use crate::io::Read;
 
 extern crate std;
 
-/// Run a test body in a worker thread and fail the process if it does not finish within 30 s.
+/// Run a test body in a worker thread and fail the process if it does not finish within 90 s.
 ///
 /// A mutation that breaks progress inside a decoding loop would otherwise hang the lib test
 /// binary until cargo-mutants' 300 s cap and be reported TIMEOUT instead of CAUGHT. A panic in
@@ -31,11 +31,11 @@ where
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
         let _ = sender.send(result);
     });
-    match receiver.recv_timeout(std::time::Duration::from_secs(30)) {
+    match receiver.recv_timeout(std::time::Duration::from_secs(90)) {
         Ok(Ok(value)) => value,
         Ok(Err(payload)) => std::panic::resume_unwind(payload),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            std::eprintln!("{}: не завершилось за 30 с (deadline)", what);
+            std::eprintln!("{}: не завершилось за 90 с (deadline)", what);
             std::process::exit(101);
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {

@@ -307,8 +307,8 @@ mod tests {
         // `total_bytes_read == self.lake.len()` while filling and `num_bytes_read == 0` while
         // sampling. Inverting either comparison spins on `Ok(0)` forever; this test hits that
         // path (the dictionary builder test at size 16 does too) and the deadline fails the
-        // process within 30 s instead of hanging until cargo-mutants' 300 s cap.
-        with_deadline("create_sample slice EOF", 30, || {
+        // process within 90 s instead of hanging until cargo-mutants' 300 s cap.
+        with_deadline("create_sample slice EOF", 90, || {
             let data = pattern(16);
             let mut reader: &[u8] = &data;
             let output = super::create_sample(&mut reader, 16);

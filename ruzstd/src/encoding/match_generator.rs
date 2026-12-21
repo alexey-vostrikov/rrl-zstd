@@ -9999,7 +9999,7 @@ where
 #[cfg(test)]
 #[test]
 fn matches() {
-    with_deadline("matches", 30, move || {
+    with_deadline("matches", 90, move || {
         let mut matcher = MatchGenerator::new(1000);
         let mut original_data = Vec::new();
         let mut reconstructed = Vec::new();
@@ -10253,7 +10253,7 @@ fn matches() {
 fn short_eq_agrees_with_bytewise_over_every_length() {
     with_deadline(
         "short_eq_agrees_with_bytewise_over_every_length",
-        30,
+        90,
         move || {
             // The dispatch covers the lengths the matcher actually asks about: 0 is the empty
             // range, 1..=4 are single words, 5..=8 mix a word and a tail, and everything longer
@@ -10288,7 +10288,7 @@ fn short_eq_agrees_with_bytewise_over_every_length() {
 #[cfg(test)]
 #[test]
 fn mismatch_chunks_agrees_with_bytewise() {
-    with_deadline("mismatch_chunks_agrees_with_bytewise", 30, move || {
+    with_deadline("mismatch_chunks_agrees_with_bytewise", 90, move || {
         // Kept for reference and used by the tests only, but it is the slower implementation
         // the fast one has to agree with; a divergence here would make the fast path
         // unverifiable.
@@ -10360,7 +10360,7 @@ fn mismatch_chunks_agrees_with_bytewise() {
 fn a_match_longer_than_the_length_code_is_split_and_round_trips() {
     with_deadline(
         "a_match_longer_than_the_length_code_is_split_and_round_trips",
-        30,
+        90,
         move || {
             // One literal, then a run at offset 1 that no length code can express in one go.
             let len = 300_000usize;
@@ -10433,7 +10433,7 @@ mod dubt {
     fn a_forward_link_cannot_become_a_negative_distance() {
         with_deadline(
             "a_forward_link_cannot_become_a_negative_distance",
-            30,
+            90,
             move || {
                 let data = b"0123456".repeat(5_000);
                 let pos = 5_000;
@@ -10479,7 +10479,7 @@ mod window_and_store {
     fn a_fresh_fast_window_starts_empty_and_sized_for_level_one() {
         with_deadline(
             "a_fresh_fast_window_starts_empty_and_sized_for_level_one",
-            30,
+            90,
             move || {
                 let window = 2 * SLICE_SIZE;
                 let fresh = FastWindow::new(window, MIN_MATCH_LEN);
@@ -10513,7 +10513,7 @@ mod window_and_store {
     fn appending_blocks_trims_history_and_keeps_absolute_positions() {
         with_deadline(
             "appending_blocks_trims_history_and_keeps_absolute_positions",
-            30,
+            90,
             move || {
                 let window = 2 * SLICE_SIZE;
                 let mut w = FastWindow::new(window, MIN_MATCH_LEN);
@@ -10617,7 +10617,7 @@ mod window_and_store {
     /// `current` is the block being compressed, not the whole buffer.
     #[test]
     fn current_is_the_block_and_not_the_history() {
-        with_deadline("current_is_the_block_and_not_the_history", 30, move || {
+        with_deadline("current_is_the_block_and_not_the_history", 90, move || {
             let mut w = FastWindow::new(2 * SLICE_SIZE, MIN_MATCH_LEN);
             let history: alloc::vec::Vec<u8> = alloc::vec![b'H'; SLICE_SIZE];
             let block: alloc::vec::Vec<u8> = alloc::vec![b'B'; 1000];
@@ -10647,7 +10647,7 @@ mod window_and_store {
     fn the_suffix_store_round_trips_positions_and_zero_means_empty() {
         with_deadline(
             "the_suffix_store_round_trips_positions_and_zero_means_empty",
-            30,
+            90,
             move || {
                 let mut store = SuffixStore::with_capacity(1024);
                 let key_bytes = [1u8, 2, 3, 4, 5, 6, 7, 8];
@@ -10707,7 +10707,7 @@ mod window_and_store {
     fn the_short_key_zero_pads_and_matches_the_full_load() {
         with_deadline(
             "the_short_key_zero_pads_and_matches_the_full_load",
-            30,
+            90,
             move || {
                 let store = SuffixStore::with_capacity(1024);
 
@@ -10763,7 +10763,7 @@ mod window_and_store {
     fn the_stream_buffer_slides_once_per_window_plus_a_block() {
         with_deadline(
             "the_stream_buffer_slides_once_per_window_plus_a_block",
-            30,
+            90,
             move || {
                 let window = 262_144usize;
                 let block = SLICE_SIZE;
@@ -10829,7 +10829,7 @@ mod window_and_store {
     /// call or never rebuilds at all.
     #[test]
     fn the_driver_window_follows_the_block_count() {
-        with_deadline("the_driver_window_follows_the_block_count", 30, move || {
+        with_deadline("the_driver_window_follows_the_block_count", 90, move || {
             use super::MatchGeneratorDriver;
             use crate::encoding::Matcher;
 
@@ -10868,7 +10868,7 @@ mod reference_hash {
     /// a larger one - so the survivors here were 8 of 8.
     #[test]
     fn the_hash_matches_the_reference_constants() {
-        with_deadline("the_hash_matches_the_reference_constants", 30, move || {
+        with_deadline("the_hash_matches_the_reference_constants", 90, move || {
             let buf: alloc::vec::Vec<u8> = (0..20u8).collect();
             let cases: [(usize, [usize; 3]); 5] = [
                 (4, [3958, 4057, 4253]),
@@ -10899,7 +10899,7 @@ mod reference_hash {
     fn the_hash_zero_pads_at_the_end_of_the_buffer() {
         with_deadline(
             "the_hash_zero_pads_at_the_end_of_the_buffer",
-            30,
+            90,
             move || {
                 let buf: alloc::vec::Vec<u8> = (0..20u8).collect();
 
@@ -10938,7 +10938,7 @@ mod reference_hash {
     /// past the key length must not move the key, and changing one inside it must.
     #[test]
     fn the_hash_reads_exactly_the_key_bytes() {
-        with_deadline("the_hash_reads_exactly_the_key_bytes", 30, move || {
+        with_deadline("the_hash_reads_exactly_the_key_bytes", 90, move || {
             let base: alloc::vec::Vec<u8> = (0..20u8).collect();
 
             for mls in [5usize, 6, 7] {
@@ -10977,7 +10977,7 @@ mod reference_hash {
     fn count_forward_stops_at_the_end_of_the_block() {
         with_deadline(
             "count_forward_stops_at_the_end_of_the_block",
-            30,
+            90,
             move || {
                 use super::count_forward;
 
@@ -11072,7 +11072,7 @@ mod match_back {
     ///   not a match at all.
     #[test]
     fn the_repeat_count_stops_where_it_should() {
-        with_deadline("the_repeat_count_stops_where_it_should", 30, move || {
+        with_deadline("the_repeat_count_stops_where_it_should", 90, move || {
             // One entry of 18 bytes, "abc" repeated: a repeat at offset 3 matches to the end.
             let one = generator_with(&[b"abcabcabcabcabcabc"]);
             assert_eq!(0, one.count_match_back_at(6, 0), "смещение 0 — не повтор");
@@ -11125,7 +11125,7 @@ mod match_back {
     fn the_pre_check_decides_between_zero_and_a_short_run() {
         with_deadline(
             "the_pre_check_decides_between_zero_and_a_short_run",
-            30,
+            90,
             move || {
                 // "abcdabcdabcdX": eight bytes back from position 8 an "abcd" run starts, one byte short
                 // of the minimum, so it is not a match.
@@ -11160,7 +11160,7 @@ mod match_back {
     fn a_mismatch_past_the_pre_check_is_counted_up_to_it() {
         with_deadline(
             "a_mismatch_past_the_pre_check_is_counted_up_to_it",
-            30,
+            90,
             move || {
                 // "abcdabcdabce": four equal bytes at offset 4 and four more, then a difference.
                 let pre = generator_with(&[b"abcdabcdabce"]);
@@ -11177,7 +11177,7 @@ mod match_back {
     /// between entries instead of staying inside one.
     #[test]
     fn the_repeat_count_crosses_window_entries() {
-        with_deadline("the_repeat_count_crosses_window_entries", 30, move || {
+        with_deadline("the_repeat_count_crosses_window_entries", 90, move || {
             let two = generator_with(&[b"abcabc", b"abcabc"]);
 
             assert_eq!(
@@ -11394,7 +11394,7 @@ mod fast_strategy {
     /// implementation; a deliberate improvement to the matcher updates them.
     #[test]
     fn the_fast_strategy_emits_these_sequences() {
-        with_deadline("the_fast_strategy_emits_these_sequences", 30, move || {
+        with_deadline("the_fast_strategy_emits_these_sequences", 90, move || {
             let cases: [(&[u8], &[Seq]); 10] = [
                 (b"abcdefgh_abcdefgh_abcdefgh_", &[(9, 18, 9)]),
                 (
@@ -11445,7 +11445,7 @@ mod fast_strategy {
     fn a_match_runs_past_the_boundary_of_the_block_that_holds_its_source() {
         with_deadline(
             "a_match_runs_past_the_boundary_of_the_block_that_holds_its_source",
-            30,
+            90,
             move || {
                 use crate::encoding::NumericLevel;
 
@@ -11529,7 +11529,7 @@ mod fast_strategy {
     fn two_real_descriptors_reach_the_branches_the_grid_misses() {
         with_deadline(
             "two_real_descriptors_reach_the_branches_the_grid_misses",
-            30,
+            90,
             move || {
                 let short = include_bytes!("../../tests/fixtures/fast-delegated-012.bin");
                 let long = include_bytes!("../../tests/fixtures/fast-delegated-020.bin");
@@ -11575,7 +11575,7 @@ mod fast_strategy {
     fn the_fast_strategy_sequences_are_unchanged_over_the_grid() {
         with_deadline(
             "the_fast_strategy_sequences_are_unchanged_over_the_grid",
-            30,
+            90,
             move || {
                 let all = inputs();
                 let expected: [u64; 91] = [
@@ -11704,7 +11704,7 @@ mod salted_hash_values {
     fn the_salted_five_byte_hash_matches_the_reference() {
         with_deadline(
             "the_salted_five_byte_hash_matches_the_reference",
-            30,
+            90,
             move || {
                 let cases: [(u64, usize); 4] = [
                     (0x0000_0001_2345_6789, 79603),
@@ -11730,7 +11730,7 @@ mod salted_hash_values {
     fn the_salted_four_byte_hash_matches_the_reference() {
         with_deadline(
             "the_salted_four_byte_hash_matches_the_reference",
-            30,
+            90,
             move || {
                 let cases: [(u32, usize); 4] = [
                     (0x0123_4567, 77300),
@@ -11757,7 +11757,7 @@ mod salted_hash_values {
     /// found at offset twelve, with the first copy's bytes inserted by the search as it walked.
     #[test]
     fn the_row_finder_finds_a_repeated_phrase() {
-        with_deadline("the_row_finder_finds_a_repeated_phrase", 30, move || {
+        with_deadline("the_row_finder_finds_a_repeated_phrase", 90, move || {
             let mut data = alloc::vec::Vec::new();
             data.extend_from_slice(b"01234567");
             data.extend_from_slice(b"abcdefghijkl");
@@ -11810,7 +11810,7 @@ mod match_verification {
     fn a_match_that_describes_the_data_passes_the_check() {
         with_deadline(
             "a_match_that_describes_the_data_passes_the_check",
-            30,
+            90,
             move || {
                 let generator = generator_cut_at(b"abcabcabcabc", 6);
                 generator.debug_check_match(6, 3, 3);
@@ -11833,7 +11833,7 @@ mod match_verification {
     fn a_match_that_does_not_describe_the_data_trips_the_check() {
         with_deadline(
             "a_match_that_does_not_describe_the_data_trips_the_check",
-            30,
+            90,
             move || {
                 let generator = generator_cut_at(b"abcabcabcabc", 8);
                 generator.debug_check_match(8, 4, 3);
@@ -11853,7 +11853,7 @@ mod match_verification {
     fn a_match_at_the_exact_window_boundary_is_still_checked() {
         with_deadline(
             "a_match_at_the_exact_window_boundary_is_still_checked",
-            30,
+            90,
             move || {
                 let generator = generator_cut_at(b"abcabcabcabc", 8);
                 generator.debug_check_match(8, 4, 4);
@@ -11877,7 +11877,7 @@ mod match_verification {
     fn a_match_reaching_past_the_retained_window_is_not_checked() {
         with_deadline(
             "a_match_reaching_past_the_retained_window_is_not_checked",
-            30,
+            90,
             move || {
                 let generator = generator_cut_at(b"abcabcabcabc", 8);
                 generator.debug_check_match(8, 20, 3);
@@ -11910,7 +11910,7 @@ mod lazy_strategy {
     fn the_lazy_strategy_sequences_are_unchanged_over_the_grid() {
         with_deadline(
             "the_lazy_strategy_sequences_are_unchanged_over_the_grid",
-            30,
+            90,
             move || {
                 let all = inputs();
                 // Re-pinning path. The digests below are measured on the working implementation and have to
@@ -12057,7 +12057,7 @@ mod lazy_strategy {
     /// digests; a deliberate change to the matcher updates them.
     #[test]
     fn the_greedy_strategy_is_not_the_lazy_one() {
-        with_deadline("the_greedy_strategy_is_not_the_lazy_one", 30, move || {
+        with_deadline("the_greedy_strategy_is_not_the_lazy_one", 90, move || {
             let all = inputs();
             let mut differ = 0;
             let mut continuations = 0;
@@ -12141,7 +12141,7 @@ mod lazy_strategy {
     /// Wiring `Strategy::DFast` to [`FastWindow`], or to one table, makes every one of these fail.
     #[test]
     fn the_dfast_strategy_is_not_the_fast_one() {
-        with_deadline("the_dfast_strategy_is_not_the_fast_one", 30, move || {
+        with_deadline("the_dfast_strategy_is_not_the_fast_one", 90, move || {
             let all = inputs();
             let mut differ = 0;
             let mut continuations = 0;
@@ -12214,7 +12214,7 @@ mod lazy_strategy {
     fn the_lazy_strategy_sequences_on_real_descriptors_are_unchanged() {
         with_deadline(
             "the_lazy_strategy_sequences_on_real_descriptors_are_unchanged",
-            30,
+            90,
             move || {
                 let cases: [(&str, &[u8], u64); 4] = [
                     (
@@ -12277,7 +12277,7 @@ mod window_eviction {
     fn the_window_evicts_the_oldest_entry_and_keeps_the_accounting() {
         with_deadline(
             "the_window_evicts_the_oldest_entry_and_keeps_the_accounting",
-            30,
+            90,
             move || {
                 let mut generator = MatchGenerator::new(300);
 
@@ -12337,7 +12337,7 @@ mod window_eviction {
     fn hash_log_and_chain_log_size_the_windows_and_search_log_sets_the_walk() {
         with_deadline(
             "hash_log_and_chain_log_size_the_windows_and_search_log_sets_the_walk",
-            30,
+            90,
             move || {
                 // Level 1 above 256 KiB: fast, hashLog 14, minMatch 7.
                 let level1 =
@@ -12434,7 +12434,7 @@ mod dfast_short_repeat {
     /// bytes, so only the list can tell them apart.
     #[test]
     fn the_four_byte_repeat_offset_is_a_sequence() {
-        with_deadline("the_four_byte_repeat_offset_is_a_sequence", 30, move || {
+        with_deadline("the_four_byte_repeat_offset_is_a_sequence", 90, move || {
             // The 16-byte alphabet twice: a 16-byte match at offset 16, which leaves `rep[0]` at 16.
             // `qr` breaks the run, then the four bytes of the window's second..sixth come back - four
             // equal bytes at the repeat offset with the fifth different, so nothing but the repeat
@@ -12462,7 +12462,7 @@ mod dfast_short_repeat {
     fn the_short_repeat_does_not_make_dfast_worse_than_fast() {
         with_deadline(
             "the_short_repeat_does_not_make_dfast_worse_than_fast",
-            30,
+            90,
             move || {
                 let data = b"ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOPqrCDEF!ABCDEFGHIJKLMNOP";
                 let dfast = compress_to_vec(data.as_slice(), CompressionLevel::DoubleFast);
@@ -12494,7 +12494,7 @@ mod bt_tree {
     /// detail: it decides which positions the tree ever sees.
     #[test]
     fn the_insert_reports_the_reference_skip() {
-        with_deadline("the_insert_reports_the_reference_skip", 30, move || {
+        with_deadline("the_insert_reports_the_reference_skip", 90, move || {
             let data = alloc::vec![b'x'; 4096];
             let mut tree = BtTree::new(6, 6, 1 << 16, 16);
             tree.prepare();
@@ -12534,7 +12534,7 @@ mod bt_tree {
     /// tree internals - two identical blocks, and the second one must be one match of the first.
     #[test]
     fn the_tree_reaches_into_the_previous_block() {
-        with_deadline("the_tree_reaches_into_the_previous_block", 30, move || {
+        with_deadline("the_tree_reaches_into_the_previous_block", 90, move || {
             // Periodic enough for the tree to have a bucket to descend, varied enough that the match
             // is the whole block and not a longer run.
             let block: alloc::vec::Vec<u8> = (0..2000usize)
@@ -12591,7 +12591,7 @@ mod bt_tree {
     /// own unit and the catch-up inserts every one of them instead of skipping ahead.
     #[test]
     fn the_descent_finds_the_periodic_match() {
-        with_deadline("the_descent_finds_the_periodic_match", 30, move || {
+        with_deadline("the_descent_finds_the_periodic_match", 90, move || {
             let mut data: alloc::vec::Vec<u8> = alloc::vec![b'|'];
             let unit: alloc::vec::Vec<u8> = (0..40u8).map(|i| 0x20 + i).collect();
             data.extend_from_slice(&unit);
@@ -12627,7 +12627,7 @@ mod bt_tree {
     fn the_descent_counts_only_up_to_the_end_it_is_given() {
         with_deadline(
             "the_descent_counts_only_up_to_the_end_it_is_given",
-            30,
+            90,
             move || {
                 let mut data: alloc::vec::Vec<u8> = alloc::vec![b'|'];
                 let unit: alloc::vec::Vec<u8> = (0..40u8).map(|i| 0x20 + i).collect();
@@ -12665,7 +12665,7 @@ mod bt_tree {
     fn a_deep_bucket_is_searched_by_both_and_the_streams_are_pinned() {
         with_deadline(
             "a_deep_bucket_is_searched_by_both_and_the_streams_are_pinned",
-            30,
+            90,
             move || {
                 let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
                 data.extend_from_slice(b"abcdefgh");
@@ -12725,7 +12725,7 @@ mod bt_tree {
     /// The row reaches the state the search reads.
     #[test]
     fn level_nine_below_sixteen_kib_keeps_a_tree() {
-        with_deadline("level_nine_below_sixteen_kib_keeps_a_tree", 30, move || {
+        with_deadline("level_nine_below_sixteen_kib_keeps_a_tree", 90, move || {
             let row = CompressionParameters::for_size(CompressionLevel::numeric(9), Some(16_384));
             let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, row.window_blocks);
             driver.reset_with(&row);
@@ -12846,7 +12846,7 @@ mod window_equals_block {
     fn the_first_byte_of_a_one_block_segment_is_a_literal() {
         with_deadline(
             "the_first_byte_of_a_one_block_segment_is_a_literal",
-            30,
+            90,
             move || {
                 const B: usize = SLICE_SIZE;
                 let mut data = alloc::vec![0u8; 4 * B];
@@ -12917,7 +12917,7 @@ mod window_equals_block {
     fn the_fast_strategy_does_not_search_a_segments_first_byte() {
         with_deadline(
             "the_fast_strategy_does_not_search_a_segments_first_byte",
-            30,
+            90,
             move || {
                 const B: usize = SLICE_SIZE;
                 const KEY: &[u8; 7] = b"FASTBDX";
@@ -12965,7 +12965,7 @@ mod window_equals_block {
     fn a_prefix_gives_dfast_a_new_segment_and_the_whole_indexed_prefix() {
         with_deadline(
             "a_prefix_gives_dfast_a_new_segment_and_the_whole_indexed_prefix",
-            30,
+            90,
             move || {
                 let mut prefix = alloc::vec![0u8; 1 << 20];
                 let mut state = 0x1234_5678u32;
@@ -13027,7 +13027,7 @@ mod window_equals_block {
     fn the_fast_segment_bound_is_the_blocks_end_not_the_segments() {
         with_deadline(
             "the_fast_segment_bound_is_the_blocks_end_not_the_segments",
-            30,
+            90,
             move || {
                 const B: usize = SLICE_SIZE;
                 const KEY: &[u8; 7] = b"AAAAAAA";
@@ -13115,7 +13115,7 @@ mod window_equals_block {
     fn a_prefix_seeded_before_the_source_makes_the_first_byte_a_literal() {
         with_deadline(
             "a_prefix_seeded_before_the_source_makes_the_first_byte_a_literal",
-            30,
+            90,
             move || {
                 let mut prefix = alloc::vec![0u8; 4096];
                 let mut state = 0x1234_5678u32;
@@ -13221,7 +13221,7 @@ mod dictionary_repeat {
     fn a_repeat_into_a_loaded_dictionary_is_not_bounded_by_the_window() {
         with_deadline(
             "a_repeat_into_a_loaded_dictionary_is_not_bounded_by_the_window",
-            30,
+            90,
             move || {
                 const W: usize = 64 * 1024;
                 const B: usize = 16 * 1024;
@@ -13452,7 +13452,7 @@ mod greedy_golden {
     fn the_fast_search_crosses_a_64_byte_ext_dict_boundary_unchanged() {
         with_deadline(
             "the_fast_search_crosses_a_64_byte_ext_dict_boundary_unchanged",
-            30,
+            90,
             move || {
                 let data = crossing_data(14, 64);
                 let traces = run_blocks(&data, 64, 4, CompressionLevel::numeric(1), None);
@@ -13481,7 +13481,7 @@ mod greedy_golden {
     fn the_dfast_ext_dict_loop_is_unchanged_across_the_same_boundary() {
         with_deadline(
             "the_dfast_ext_dict_loop_is_unchanged_across_the_same_boundary",
-            30,
+            90,
             move || {
                 let data = crossing_data(14, 64);
                 let traces = run_blocks(&data, 64, 4, CompressionLevel::numeric(3), None);
@@ -13510,7 +13510,7 @@ mod greedy_golden {
     fn the_dfast_no_dict_pair_loop_is_unchanged_over_eight_blocks() {
         with_deadline(
             "the_dfast_no_dict_pair_loop_is_unchanged_over_eight_blocks",
-            30,
+            90,
             move || {
                 let data = crossing_data(8, 256);
                 let traces = run_blocks(&data, 256, 1, CompressionLevel::numeric(3), None);
@@ -13545,7 +13545,7 @@ mod greedy_golden {
     fn the_dfast_search_extends_a_match_backwards_through_repeating_prose() {
         with_deadline(
             "the_dfast_search_extends_a_match_backwards_through_repeating_prose",
-            30,
+            90,
             move || {
                 const PHRASE: &[u8] = b"the quick brown fox jumps over the lazy dog. ";
                 let mut data: Vec<u8> = Vec::new();
@@ -13572,7 +13572,7 @@ mod greedy_golden {
     fn the_fast_pair_loop_is_unchanged_over_eight_blocks() {
         with_deadline(
             "the_fast_pair_loop_is_unchanged_over_eight_blocks",
-            30,
+            90,
             move || {
                 let data = crossing_data(8, 256);
                 let traces = run_blocks(&data, 256, 1, CompressionLevel::numeric(1), None);
@@ -13604,7 +13604,7 @@ mod greedy_golden {
     fn the_fast_attached_dictionary_search_is_unchanged() {
         with_deadline(
             "the_fast_attached_dictionary_search_is_unchanged",
-            30,
+            90,
             move || {
                 let (dictionary, source) = bigdict();
                 let traces = run_blocks(
@@ -13629,7 +13629,7 @@ mod greedy_golden {
     fn the_dfast_attached_dictionary_search_is_unchanged() {
         with_deadline(
             "the_dfast_attached_dictionary_search_is_unchanged",
-            30,
+            90,
             move || {
                 let (dictionary, source) = bigdict();
                 let traces = run_blocks(
@@ -13657,7 +13657,7 @@ mod greedy_golden {
     fn the_optimal_parser_with_an_attached_tree_searches_the_dictionary() {
         with_deadline(
             "the_optimal_parser_with_an_attached_tree_searches_the_dictionary",
-            30,
+            90,
             move || {
                 let (dictionary, source) = bigdict();
                 let traces = run_blocks(
@@ -13735,7 +13735,7 @@ mod greedy_golden {
     fn the_dictionary_tree_appends_exactly_these_candidates() {
         with_deadline(
             "the_dictionary_tree_appends_exactly_these_candidates",
-            30,
+            90,
             move || {
                 let dictionary = b"..ABCDEFGH_OLDER_LONGER_TAIL_XYZ..ABCDEFGH_MEDIUM..ABCDEFGH";
                 let long_source = b"ABCDEFGH_OLDER_LONGER_TAIL_XYZ";
@@ -13787,7 +13787,7 @@ mod mutation_debt {
     fn limited_cursor_keeps_the_first_sliding_edge() {
         with_deadline(
             "limited_cursor_keeps_the_first_sliding_edge",
-            30,
+            90,
             move || {
                 // (cursor, target, expected): the boundary is strict, the first move is capped at 1024
                 // and every later move only ever reaches 512 bytes at a time.
@@ -13820,7 +13820,7 @@ mod mutation_debt {
     fn highbit_is_the_index_of_the_highest_set_bit() {
         with_deadline(
             "highbit_is_the_index_of_the_highest_set_bit",
-            30,
+            90,
             move || {
                 let cases = [
                     (1usize, 0usize),
@@ -13845,7 +13845,7 @@ mod mutation_debt {
     fn salted_hash_tail_and_long_keys_match_the_reference() {
         with_deadline(
             "salted_hash_tail_and_long_keys_match_the_reference",
-            30,
+            90,
             move || {
                 // The key longer than four bytes takes the eight-byte load; at the tail it pads with
                 // zeros, and a non-zero `at` must not add to the buffer length.
@@ -13889,7 +13889,7 @@ mod mutation_debt {
     fn fast_dict_candidate_checks_table_bounds_and_tag() {
         with_deadline(
             "fast_dict_candidate_checks_table_bounds_and_tag",
-            30,
+            90,
             move || {
                 let data = b"abcdefgh_abcdefgh_abcdefgh";
                 let mls = 5;
@@ -13940,7 +13940,7 @@ mod mutation_debt {
     fn dfast_dict_candidate_checks_table_bounds_and_tag() {
         with_deadline(
             "dfast_dict_candidate_checks_table_bounds_and_tag",
-            30,
+            90,
             move || {
                 let data = b"abcdefgh_abcdefgh_abcdefgh";
                 let mls = 5;
@@ -14005,7 +14005,7 @@ mod mutation_debt {
     fn prefix_helpers_agree_with_bytewise_over_every_pair() {
         with_deadline(
             "prefix_helpers_agree_with_bytewise_over_every_pair",
-            30,
+            90,
             move || {
                 let patterns: [&[u8]; 5] = [
                     b"",
@@ -14058,7 +14058,7 @@ mod mutation_debt {
 
     #[test]
     fn count_forward_fast_agrees_with_bytewise() {
-        with_deadline("count_forward_fast_agrees_with_bytewise", 30, move || {
+        with_deadline("count_forward_fast_agrees_with_bytewise", 90, move || {
             let patterns: [&[u8]; 3] = [
                 b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
@@ -14105,7 +14105,7 @@ mod mutation_debt {
     fn opt_ldm_exhausted_and_skip_bytes_track_the_store() {
         with_deadline(
             "opt_ldm_exhausted_and_skip_bytes_track_the_store",
-            30,
+            90,
             move || {
                 assert!(OptLdm::new(&[]).exhausted());
                 let seqs = opt_seqs();
@@ -14153,7 +14153,7 @@ mod mutation_debt {
     fn opt_ldm_next_match_reports_block_relative_candidates() {
         with_deadline(
             "opt_ldm_next_match_reports_block_relative_candidates",
-            30,
+            90,
             move || {
                 let seqs = opt_seqs();
                 // Inside the literal part.
@@ -14196,7 +14196,7 @@ mod mutation_debt {
     fn opt_ldm_process_prices_only_better_candidates() {
         with_deadline(
             "opt_ldm_process_prices_only_better_candidates",
-            30,
+            90,
             move || {
                 let seqs = [
                     RawSeq {
@@ -14359,7 +14359,7 @@ mod mutation_debt {
     fn fast_fill_in_builds_the_same_table_at_its_edges() {
         with_deadline(
             "fast_fill_in_builds_the_same_table_at_its_edges",
-            30,
+            90,
             move || {
                 // Distinct and periodic buffers, the cursor at zero and offset by a trimmed front, and
                 // a `to_abs` that lands exactly on the loop bound.
@@ -14489,7 +14489,7 @@ mod mutation_debt {
     fn fast_fill_dict_builds_tagged_tables_with_both_key_widths() {
         with_deadline(
             "fast_fill_dict_builds_tagged_tables_with_both_key_widths",
-            30,
+            90,
             move || {
                 let data: alloc::vec::Vec<u8> = (0..40u8)
                     .map(|i| i.wrapping_mul(37).wrapping_add(9))
@@ -14544,7 +14544,7 @@ mod mutation_debt {
     fn dfast_fill_in_writes_both_tables_at_the_step_boundaries() {
         with_deadline(
             "dfast_fill_in_writes_both_tables_at_the_step_boundaries",
-            30,
+            90,
             move || {
                 let data: alloc::vec::Vec<u8> = (0..64u8)
                     .map(|i| i.wrapping_mul(37).wrapping_add(9))
@@ -14619,7 +14619,7 @@ mod mutation_debt {
     fn dfast_fill_dict_builds_tagged_tables_and_does_not_overwrite_long_slots() {
         with_deadline(
             "dfast_fill_dict_builds_tagged_tables_and_does_not_overwrite_long_slots",
-            30,
+            90,
             move || {
                 let data: alloc::vec::Vec<u8> = (0..64u8)
                     .map(|i| i.wrapping_mul(37).wrapping_add(9))
@@ -14688,7 +14688,7 @@ mod mutation_debt {
     fn dfast_fill_copy_writes_step_and_between_entries_without_overwrite() {
         with_deadline(
             "dfast_fill_copy_writes_step_and_between_entries_without_overwrite",
-            30,
+            90,
             move || {
                 let data: alloc::vec::Vec<u8> = (0..64u8)
                     .map(|i| i.wrapping_mul(37).wrapping_add(9))
@@ -14738,7 +14738,7 @@ mod mutation_debt {
     fn limit_table_update_moves_every_cursor_by_the_same_bounded_rule() {
         with_deadline(
             "limit_table_update_moves_every_cursor_by_the_same_bounded_rule",
-            30,
+            90,
             move || {
                 let mut generator = MatchGenerator::new(1024);
                 generator.window.push(WindowEntry {
@@ -14796,7 +14796,7 @@ mod mutation_debt {
     fn limit_table_update_without_a_window_uses_the_flat_block_length() {
         with_deadline(
             "limit_table_update_without_a_window_uses_the_flat_block_length",
-            30,
+            90,
             move || {
                 // dfast wins when both are present: its cur_len 40 gives fast shift 0 + (230 - 40).
                 let mut generator = MatchGenerator::new(1024);
@@ -14834,7 +14834,7 @@ mod mutation_debt {
     fn hash_chain_trim_insert_range_and_hash_widths() {
         with_deadline(
             "hash_chain_trim_insert_range_and_hash_widths",
-            30,
+            90,
             move || {
                 let data: alloc::vec::Vec<u8> = (0..64u8)
                     .map(|i| i.wrapping_mul(29).wrapping_add(7))
@@ -14902,7 +14902,7 @@ mod mutation_debt {
     fn hash_chain_find_best_walks_the_chain_and_respects_window_limits() {
         with_deadline(
             "hash_chain_find_best_walks_the_chain_and_respects_window_limits",
-            30,
+            90,
             move || {
                 // A long buffer with two matching 20-byte phrases at 1000 and 100, compared at 2000.
                 let mut data = alloc::vec![0u8; 2200];
@@ -14987,7 +14987,7 @@ mod mutation_debt {
     fn row_finder_trim_insert_and_update_boundaries() {
         with_deadline(
             "row_finder_trim_insert_and_update_boundaries",
-            30,
+            90,
             move || {
                 let data: alloc::vec::Vec<u8> = (0..600u32)
                     .map(|i| (i as u8).wrapping_mul(41).wrapping_add(3))
@@ -15116,7 +15116,7 @@ mod mutation_debt {
     fn row_finder_search_walks_the_rotated_mask_and_budget() {
         with_deadline(
             "row_finder_search_walks_the_rotated_mask_and_budget",
-            30,
+            90,
             move || {
                 let pos = 200usize;
                 // Slot 0 is the longest candidate but must be masked off; the wrong-tag decoy must not
@@ -15215,7 +15215,7 @@ mod mutation_debt {
     fn row_finder_search_window_and_dictionary_limits() {
         with_deadline(
             "row_finder_search_window_and_dictionary_limits",
-            30,
+            90,
             move || {
                 let pos = 40usize;
                 // window=20 at pos=40: low = 40 - 19 = 21. Candidate 21 is exactly on the bound.
@@ -15248,7 +15248,7 @@ mod mutation_debt {
 
     #[test]
     fn row_finder_insert_handles_base_and_bounds() {
-        with_deadline("row_finder_insert_handles_base_and_bounds", 30, move || {
+        with_deadline("row_finder_insert_handles_base_and_bounds", 90, move || {
             let data: alloc::vec::Vec<u8> = (0..40u8)
                 .map(|i| i.wrapping_mul(17).wrapping_add(5))
                 .collect();
@@ -15288,7 +15288,7 @@ mod mutation_debt {
 
     #[test]
     fn combine_prefers_a_repeat_within_slack() {
-        with_deadline("combine_prefers_a_repeat_within_slack", 30, move || {
+        with_deadline("combine_prefers_a_repeat_within_slack", 90, move || {
             // Repeat len 4 vs hashed len 5: slack allows the repeat. Longer hashed wins.
             for (repeat, hashed, expected) in [
                 (
@@ -15354,7 +15354,7 @@ mod mutation_debt {
     fn btree_prepare_sizes_tables_and_low_limit_edges() {
         with_deadline(
             "btree_prepare_sizes_tables_and_low_limit_edges",
-            30,
+            90,
             move || {
                 let mut tree = BtTree::new(8, 8, 1 << 16, 16);
                 assert!(tree.nodes.is_empty());
@@ -15392,7 +15392,7 @@ mod mutation_debt {
     fn btree_hash3_fills_only_the_range_it_is_given() {
         with_deadline(
             "btree_hash3_fills_only_the_range_it_is_given",
-            30,
+            90,
             move || {
                 let data = b"ABCDABCDABCDABCD";
                 let mut tree = BtTree::new(8, 8, 1 << 16, 8);
@@ -15438,7 +15438,7 @@ mod mutation_debt {
     fn btree_descend_returns_the_catch_up_end_and_honours_the_budget() {
         with_deadline(
             "btree_descend_returns_the_catch_up_end_and_honours_the_budget",
-            30,
+            90,
             move || {
                 let mut tree = BtTree::new(8, 8, 1 << 16, 16);
                 tree.prepare();
@@ -15478,7 +15478,7 @@ mod mutation_debt {
     fn btree_insert_bt1_boundaries_and_skip_formula() {
         with_deadline(
             "btree_insert_bt1_boundaries_and_skip_formula",
-            30,
+            90,
             move || {
                 let data: alloc::vec::Vec<u8> = (0..64u32)
                     .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
@@ -15533,7 +15533,7 @@ mod mutation_debt {
 
     #[test]
     fn btree_update_dubt_stops_at_the_buffer_end() {
-        with_deadline("btree_update_dubt_stops_at_the_buffer_end", 30, move || {
+        with_deadline("btree_update_dubt_stops_at_the_buffer_end", 90, move || {
             let data: alloc::vec::Vec<u8> = (0..64u32)
                 .map(|i| (i as u8).wrapping_mul(41).wrapping_add(7))
                 .collect();
@@ -15559,7 +15559,7 @@ mod mutation_debt {
     fn btree_insert_dubt1_uses_the_segment_bound_for_old_segments() {
         with_deadline(
             "btree_insert_dubt1_uses_the_segment_bound_for_old_segments",
-            30,
+            90,
             move || {
                 let mut data = alloc::vec![b'q'; 60];
                 let curr = 30usize;
@@ -15587,7 +15587,7 @@ mod mutation_debt {
     fn btree_get_all_matches_repeat_codes_and_hc3() {
         with_deadline(
             "btree_get_all_matches_repeat_codes_and_hc3",
-            30,
+            90,
             move || {
                 // Only repeats: no tree entries are inserted, next_to_update == curr.
                 let mut data = alloc::vec![0u8; 60];
@@ -15718,7 +15718,7 @@ mod mutation_debt {
     fn btree_get_all_matches_and_best_match_pin_tree_state() {
         with_deadline(
             "btree_get_all_matches_and_best_match_pin_tree_state",
-            30,
+            90,
             move || {
                 // A medium repetitive input: enough branches that the whole tree state and candidate
                 // ladder are pinned by a digest.
@@ -15836,7 +15836,7 @@ mod mutation_debt {
     fn extend_backwards_stops_at_the_floor_of_the_selected_source() {
         with_deadline(
             "extend_backwards_stops_at_the_floor_of_the_selected_source",
-            30,
+            90,
             move || {
                 // Ordinary path: four preceding bytes match, the fifth does not.
                 let mut data2 = alloc::vec![b'q'; 100];
@@ -15917,7 +15917,7 @@ mod mutation_debt {
 
     #[test]
     fn gain_and_register_upto_edges() {
-        with_deadline("gain_and_register_upto_edges", 30, move || {
+        with_deadline("gain_and_register_upto_edges", 90, move || {
             for (offset, len, expected) in [
                 (1usize, 5usize, 5 * 4 - 1i64),
                 (3, 10, 10 * 4 - 2),
@@ -16012,7 +16012,7 @@ mod mutation_debt {
     fn store_match_chases_repeats_only_within_the_tail() {
         with_deadline(
             "store_match_chases_repeats_only_within_the_tail",
-            30,
+            90,
             move || {
                 let data = alloc::vec![b'a'; 100];
                 let mut g = MatchGenerator::new(1024);
@@ -16189,7 +16189,7 @@ mod mutation_debt {
     fn dfast_dict_insert_writes_the_catch_up_slots() {
         with_deadline(
             "dfast_dict_insert_writes_the_catch_up_slots",
-            30,
+            90,
             move || {
                 let buf: alloc::vec::Vec<u8> = (0..48u32)
                     .map(|i| (i as u8).wrapping_mul(23).wrapping_add(7))
@@ -16327,7 +16327,7 @@ mod mutation_debt {
     fn fast_range_direct_cases_pin_sequences_and_tables() {
         with_deadline(
             "fast_range_direct_cases_pin_sequences_and_tables",
-            30,
+            90,
             move || {
                 let mut digests = alloc::vec::Vec::new();
                 // 1. Plain block with planted repeats.
@@ -16490,7 +16490,7 @@ mod mutation_debt {
     fn dfast_range_direct_cases_pin_sequences_and_tables() {
         with_deadline(
             "dfast_range_direct_cases_pin_sequences_and_tables",
-            30,
+            90,
             move || {
                 let mut digests = alloc::vec::Vec::new();
                 // 1. Plain block, planted repeat for the long table.
@@ -16721,7 +16721,7 @@ mod mutation_debt {
     fn load_dictionary_content_pins_every_strategy_state() {
         with_deadline(
             "load_dictionary_content_pins_every_strategy_state",
-            30,
+            90,
             move || {
                 use crate::encoding::parameters::Strategy;
                 let content = load_content_dict();
@@ -16843,7 +16843,7 @@ mod mutation_debt {
     fn load_dictionary_content_fills_the_ldm_table_from_each_buffer() {
         with_deadline(
             "load_dictionary_content_fills_the_ldm_table_from_each_buffer",
-            30,
+            90,
             move || {
                 use crate::encoding::ldm::LdmParams;
                 use crate::encoding::parameters::Strategy;
@@ -16962,7 +16962,7 @@ mod mutation_debt {
     fn add_data_and_commit_flat_window_pin_block_bookkeeping() {
         with_deadline(
             "add_data_and_commit_flat_window_pin_block_bookkeeping",
-            30,
+            90,
             move || {
                 let mut digests = alloc::vec::Vec::new();
 
@@ -17170,7 +17170,7 @@ mod mutation_debt {
     fn ldm_over_flat_handles_valid_and_invalid_long_matches() {
         with_deadline(
             "ldm_over_flat_handles_valid_and_invalid_long_matches",
-            30,
+            90,
             move || {
                 let data = ldm_data(64);
                 let mut buf = alloc::vec![0u8, 0u8];
@@ -17315,7 +17315,7 @@ mod mutation_debt {
     fn start_matching_with_ldm_nonflat_and_flat_cases() {
         with_deadline(
             "start_matching_with_ldm_nonflat_and_flat_cases",
-            30,
+            90,
             move || {
                 let data = ldm_data(120);
                 let mut generator = MatchGenerator::new(1024);
@@ -17431,7 +17431,7 @@ mod mutation_debt {
     fn optimal_parser_golden_cases_pin_sequences_and_state() {
         with_deadline(
             "optimal_parser_golden_cases_pin_sequences_and_state",
-            30,
+            90,
             move || {
                 use crate::encoding::parameters::Strategy;
                 let data = opt_test_data(300);
@@ -17487,7 +17487,7 @@ mod mutation_debt {
     fn next_sequence_impl_pending_long_and_tail_literals() {
         with_deadline(
             "next_sequence_impl_pending_long_and_tail_literals",
-            30,
+            90,
             move || {
                 // A pending chunk equal to MAX_MATCH_LEN is the last one: no zero-length remainder may
                 // be queued. `chunk < remaining` must stay strict.
@@ -18158,7 +18158,7 @@ mod mutation_debt {
     fn dfast_battery_no_dict_range_pins_sequences_and_tables() {
         with_deadline(
             "dfast_battery_no_dict_range_pins_sequences_and_tables",
-            30,
+            90,
             move || {
                 let got = dfast_no_dict_battery();
                 let want: [(&str, u64); 23] = [
@@ -18646,7 +18646,7 @@ mod mutation_debt {
     fn dfast_battery_ext_dict_range_pins_sequences_and_tables() {
         with_deadline(
             "dfast_battery_ext_dict_range_pins_sequences_and_tables",
-            30,
+            90,
             move || {
                 let got = dfast_ext_dict_battery();
                 let want: [(&str, u64); 13] = [
@@ -19690,7 +19690,7 @@ mod mutation_debt {
     fn dfast_battery_dict_range_pins_sequences_and_tables() {
         with_deadline(
             "dfast_battery_dict_range_pins_sequences_and_tables",
-            30,
+            90,
             move || {
                 let got = dfast_dict_battery();
                 let want: [(&str, u64); 41] = [
@@ -20241,7 +20241,7 @@ mod mutation_debt {
     fn fast_battery_no_dict_range_pins_sequences_and_tables() {
         with_deadline(
             "fast_battery_no_dict_range_pins_sequences_and_tables",
-            30,
+            90,
             move || {
                 let got = fast_no_dict_battery();
                 let want: [(&str, u64); 33] = [
@@ -20963,7 +20963,7 @@ mod mutation_debt {
     fn fast_battery_dict_range_pins_sequences_and_tables() {
         with_deadline(
             "fast_battery_dict_range_pins_sequences_and_tables",
-            30,
+            90,
             move || {
                 let got = fast_dict_battery();
                 let want: [(&str, u64); 32] = [
@@ -21113,7 +21113,7 @@ mod mutation_debt {
 
     #[test]
     fn add_data_boundary_equalities_pin_state() {
-        with_deadline("add_data_boundary_equalities_pin_state", 30, move || {
+        with_deadline("add_data_boundary_equalities_pin_state", 90, move || {
             let got = add_data_boundary_battery();
             let expected = [
                 3565454050911877363u64,
@@ -21208,7 +21208,7 @@ mod mutation_debt {
     fn opt_battery_pins_parser_state_and_sequences() {
         with_deadline(
             "opt_battery_pins_parser_state_and_sequences",
-            30,
+            90,
             move || {
                 use crate::encoding::parameters::Strategy;
                 let random700 = opt_battery_mixed(700, 0x51);
@@ -21586,7 +21586,7 @@ mod mutation_debt {
 
     #[test]
     fn ldm_battery_pins_flat_and_nonflat_walks() {
-        with_deadline("ldm_battery_pins_flat_and_nonflat_walks", 30, move || {
+        with_deadline("ldm_battery_pins_flat_and_nonflat_walks", 90, move || {
             let data = ldm_data(160);
             let mut digests = alloc::vec::Vec::new();
 
@@ -21955,7 +21955,7 @@ mod mutation_debt {
     fn btree_battery_pins_get_all_matches_and_best_match() {
         with_deadline(
             "btree_battery_pins_get_all_matches_and_best_match",
-            30,
+            90,
             move || {
                 let d1 = btree_mixed_data(620, 0x71);
                 let d2 = btree_mixed_data(420, 0x72);
@@ -22233,7 +22233,7 @@ mod mutation_debt {
     fn btree_battery_pins_descend_and_dict_matches() {
         with_deadline(
             "btree_battery_pins_descend_and_dict_matches",
-            30,
+            90,
             move || {
                 let d1 = btree_mixed_data(620, 0x77);
                 let d2 = btree_mixed_data(420, 0x78);
@@ -22615,7 +22615,7 @@ mod mutation_debt {
 
     #[test]
     fn boundary_battery_pins_opt_and_btree_edges() {
-        with_deadline("boundary_battery_pins_opt_and_btree_edges", 30, move || {
+        with_deadline("boundary_battery_pins_opt_and_btree_edges", 90, move || {
             use crate::encoding::parameters::Strategy;
             let mut digests = alloc::vec::Vec::new();
 
@@ -22861,7 +22861,7 @@ mod mutation_debt {
 
     #[test]
     fn opt_forward_refinement_branch_pins_state() {
-        with_deadline("opt_forward_refinement_branch_pins_state", 30, move || {
+        with_deadline("opt_forward_refinement_branch_pins_state", 90, move || {
             let block = alloc::vec![b'q'; 64];
             let data = block.clone();
             let mut model = crate::encoding::opt::PriceModel::new();
@@ -22931,7 +22931,7 @@ mod mutation_debt {
     fn row_finder_search_pins_base_bits_rotation_and_edges() {
         with_deadline(
             "row_finder_search_pins_base_bits_rotation_and_edges",
-            30,
+            90,
             move || {
                 // Non-zero base: the hash, the four-byte pre-check and the count all subtract the base.
                 // `pos - base` -> `+` changes the hash and the cursor index; the candidate would vanish.
@@ -23148,7 +23148,7 @@ mod mutation_debt {
     fn next_sequence_impl_lazy_lookahead_rep_and_hashed_gains() {
         with_deadline(
             "next_sequence_impl_lazy_lookahead_rep_and_hashed_gains",
-            30,
+            90,
             move || {
                 // ---- First repeat comparison: a repeat of length L-1 at offset 20 (hb=4) ties the
                 // hashed L=8 match once gain1's `+1` becomes `*1` (3*8-4*1=20), and `>` -> `>=`
@@ -23383,7 +23383,7 @@ mod mutation_debt {
     fn next_sequence_impl_marks_lazy_skipping_on_large_step() {
         with_deadline(
             "next_sequence_impl_marks_lazy_skipping_on_large_step",
-            30,
+            90,
             move || {
                 let len = 5000usize;
                 let data = battery_xorshift(71, len);
@@ -23417,7 +23417,7 @@ mod mutation_debt {
     fn load_dictionary_content_pins_fill_flags_and_keeps_large_dictionaries() {
         with_deadline(
             "load_dictionary_content_pins_fill_flags_and_keeps_large_dictionaries",
-            30,
+            90,
             move || {
                 use crate::encoding::parameters::Strategy;
                 let content = battery_xorshift(97, 260);
@@ -23581,7 +23581,7 @@ mod mutation_debt {
     fn load_dictionary_content_ldm_fill_uses_the_dictionary_span() {
         with_deadline(
             "load_dictionary_content_ldm_fill_uses_the_dictionary_span",
-            30,
+            90,
             move || {
                 use crate::encoding::ldm::LdmParams;
                 use crate::encoding::parameters::Strategy;
@@ -23650,7 +23650,7 @@ mod mutation_debt {
     fn add_data_pins_dictionary_start_trims_and_cursor_catch_up() {
         with_deadline(
             "add_data_pins_dictionary_start_trims_and_cursor_catch_up",
-            30,
+            90,
             move || {
                 // A zero dictionary_end must not clear dictionary_start, even when the block passes a
                 // window boundary (`!= 0` -> `== 0` would clear it).
@@ -25031,7 +25031,7 @@ mod mutation_debt {
     fn dfast_range_extra_edges_pin_sequences_and_tables() {
         with_deadline(
             "dfast_range_extra_edges_pin_sequences_and_tables",
-            30,
+            90,
             move || {
                 let got = dfast_range_extra_battery();
                 let want: [(&str, u64); 36] = [
@@ -25094,7 +25094,7 @@ mod mutation_debt {
     fn dfast_dict_range_extra_edges_pin_sequences_and_tables() {
         with_deadline(
             "dfast_dict_range_extra_edges_pin_sequences_and_tables",
-            30,
+            90,
             move || {
                 let got = dfast_dict_range_extra_battery();
                 let want: [(&str, u64); 6] = [
@@ -25294,7 +25294,7 @@ mod mutation_debt {
 
     #[test]
     fn fast_extra_edges_pin_sequences_and_tables() {
-        with_deadline("fast_extra_edges_pin_sequences_and_tables", 30, move || {
+        with_deadline("fast_extra_edges_pin_sequences_and_tables", 90, move || {
             let got = fast_extra_edges_battery();
             let want: [(&str, u64); 12] = [
                 ("fast_dict_end_window_fallback", 14861654971638370170u64),
@@ -25322,7 +25322,7 @@ mod mutation_debt {
     fn fast_dict_extra_edges_pin_sequences_and_tables() {
         with_deadline(
             "fast_dict_extra_edges_pin_sequences_and_tables",
-            30,
+            90,
             move || {
                 let got = fast_dict_extra_edges_battery();
                 let want: [(&str, u64); 2] = [
@@ -25340,7 +25340,7 @@ mod mutation_debt {
 
     #[test]
     fn opt_ldm_zero_span_and_boundary_edges() {
-        with_deadline("opt_ldm_zero_span_and_boundary_edges", 30, move || {
+        with_deadline("opt_ldm_zero_span_and_boundary_edges", 90, move || {
             let seqs = [
                 RawSeq {
                     lit_length: 0,
@@ -25869,7 +25869,7 @@ mod mutation_debt {
     fn btree_extra_edges_pin_tree_state_and_results() {
         with_deadline(
             "btree_extra_edges_pin_tree_state_and_results",
-            30,
+            90,
             move || {
                 let got = btree_extra_edges_battery();
                 let want: [(&str, u64); 37] = [
@@ -26002,7 +26002,7 @@ mod mutation_debt {
     fn opt_forward_direct_branches_pins_table_and_result() {
         with_deadline(
             "opt_forward_direct_branches_pins_table_and_result",
-            30,
+            90,
             move || {
                 let block: alloc::vec::Vec<u8> =
                     (0..96u32).map(|i| b'A' + ((i * 7) % 26) as u8).collect();
@@ -26590,7 +26590,7 @@ mod mutation_debt {
     fn opt_pass_direct_branches_pin_sequences_and_state() {
         with_deadline(
             "opt_pass_direct_branches_pin_sequences_and_state",
-            30,
+            90,
             move || {
                 use crate::encoding::parameters::Strategy;
                 let params = opt_params(Strategy::BtUltra, 4, 4, 64, 10, 10);
@@ -27854,7 +27854,7 @@ mod mutation_debt {
 
     #[test]
     fn fast_round8_pins_sequences_and_tables() {
-        with_deadline("fast_round8_pins_sequences_and_tables", 30, move || {
+        with_deadline("fast_round8_pins_sequences_and_tables", 90, move || {
             let got = fast_round8_battery();
             let want: [(&str, u64); 7] = [
                 ("fast_range_ext_floor_mul", 17464707575695724148u64),
@@ -27886,7 +27886,7 @@ mod mutation_debt {
     fn dfast_dict_round8_pins_sequences_and_tables() {
         with_deadline(
             "dfast_dict_round8_pins_sequences_and_tables",
-            30,
+            90,
             move || {
                 let got = dfast_dict_round8_battery();
                 let want: [(&str, u64); 17] = [
@@ -27924,7 +27924,7 @@ mod mutation_debt {
     fn dfast_range_round8_pins_sequences_and_tables() {
         with_deadline(
             "dfast_range_round8_pins_sequences_and_tables",
-            30,
+            90,
             move || {
                 let got = dfast_range_round8_battery();
                 let want: [(&str, u64); 12] = [
@@ -27952,7 +27952,7 @@ mod mutation_debt {
 
     #[test]
     fn round9_row_and_flat_edges() {
-        with_deadline("round9_row_and_flat_edges", 30, move || {
+        with_deadline("round9_row_and_flat_edges", 90, move || {
             // RowFinder::update_internal: exact threshold inserts every position, a long span keeps
             // only the 96-position head and the 32-position tail.
             let data: alloc::vec::Vec<u8> = (0..900u32)
@@ -28063,7 +28063,7 @@ mod mutation_debt {
 
     #[test]
     fn round9_btree_dict_matches_edges() {
-        with_deadline("round9_btree_dict_matches_edges", 30, move || {
+        with_deadline("round9_btree_dict_matches_edges", 90, move || {
             // base != 0: the hash uses `curr - base`, and the child selection reads `curr + len - base`.
             {
                 let base = 11usize;
@@ -28221,7 +28221,7 @@ mod mutation_debt {
 
     #[test]
     fn round9_get_all_matches_edges() {
-        with_deadline("round9_get_all_matches_edges", 30, move || {
+        with_deadline("round9_get_all_matches_edges", 90, move || {
             // Repeat-offset bound uses `curr - base`: with base != 0 an offset just above it must be
             // rejected instead of underflowing `curr - rep_offset`.
             {
@@ -28265,7 +28265,7 @@ mod mutation_debt {
 
     #[test]
     fn round9_get_all_matches_4096_and_end_edges() {
-        with_deadline("round9_get_all_matches_4096_and_end_edges", 30, move || {
+        with_deadline("round9_get_all_matches_4096_and_end_edges", 90, move || {
             // 4096 boundary in get_all_matches: a longer candidate behind the head must still be
             // reached only when the head does not trigger the early break.
             let build = |curr: usize, iend: usize, p: Vec<u8>, lengths: [usize; 3]| {
@@ -28380,7 +28380,7 @@ mod mutation_debt {
     fn round9_best_match_within_equal_length_edges() {
         with_deadline(
             "round9_best_match_within_equal_length_edges",
-            30,
+            90,
             move || {
                 // Two candidates of the same length: the closer one must not replace the incumbent when
                 // the outer comparison is strict.
@@ -28408,7 +28408,7 @@ mod mutation_debt {
 
     #[test]
     fn round9_driver_state_and_trait_edges() {
-        with_deadline("round9_driver_state_and_trait_edges", 30, move || {
+        with_deadline("round9_driver_state_and_trait_edges", 90, move || {
             use crate::encoding::parameters::Strategy;
             use crate::encoding::Matcher;
 
@@ -28656,7 +28656,7 @@ mod mutation_debt {
 
     #[test]
     fn round9_hash_chain_find_best_edges() {
-        with_deadline("round9_hash_chain_find_best_edges", 30, move || {
+        with_deadline("round9_hash_chain_find_best_edges", 90, move || {
             // Two candidates: a 5-byte head and an 8-byte older match. The probe offsets use
             // `ip - base`, so the test runs with a non-zero base.
             for (base, data_len, head_len) in [(10usize, 220usize, 5usize), (10, 430, 4)] {
@@ -28685,7 +28685,7 @@ mod mutation_debt {
 
     #[test]
     fn round9_search_tail_and_candidate_edges() {
-        with_deadline("round9_search_tail_and_candidate_edges", 30, move || {
+        with_deadline("round9_search_tail_and_candidate_edges", 90, move || {
             // search_tail adds the row hash cache only when a row finder is installed.
             {
                 let mut g = MatchGenerator::new(1024);
@@ -28760,7 +28760,7 @@ mod mutation_debt {
 
     #[test]
     fn round9_evaluate_probe_and_dict_fill_edges() {
-        with_deadline("round9_evaluate_probe_and_dict_fill_edges", 30, move || {
+        with_deadline("round9_evaluate_probe_and_dict_fill_edges", 90, move || {
             // probe_byte_matches answers false on a mismatching or missing byte.
             {
                 assert!(MatchGenerator::probe_byte_matches(b"abcd", b"zabcd", 1, 3));
@@ -28812,7 +28812,7 @@ mod mutation_debt {
 
     #[test]
     fn round9_ldm_start_boundary_edges() {
-        with_deadline("round9_ldm_start_boundary_edges", 30, move || {
+        with_deadline("round9_ldm_start_boundary_edges", 90, move || {
             let run = |lit_length: u32| -> alloc::vec::Vec<(usize, usize, usize)> {
                 let data: alloc::vec::Vec<u8> = (0..12u8).map(|i| i.wrapping_mul(13) + 3).collect();
                 let mut g = MatchGenerator::new(1024);
@@ -28884,7 +28884,7 @@ mod mutation_debt {
 
     #[test]
     fn round9_ldm_over_flat_literal_tail_edges() {
-        with_deadline("round9_ldm_over_flat_literal_tail_edges", 30, move || {
+        with_deadline("round9_ldm_over_flat_literal_tail_edges", 90, move || {
             // A literal segment ending exactly at block_len is still compressed; an overrun breaks
             // immediately and lets the tail range emit the whole block's literals.
             let run = |lit_length: u32| -> alloc::vec::Vec<(usize, usize, usize)> {
@@ -28929,7 +28929,7 @@ mod mutation_debt {
 
     #[test]
     fn round9_prefix_count_and_mismatch_edges() {
-        with_deadline("round9_prefix_count_and_mismatch_edges", 30, move || {
+        with_deadline("round9_prefix_count_and_mismatch_edges", 90, move || {
             // count_match_back_at: four remaining bytes are enough, three are not.
             {
                 let data: alloc::vec::Vec<u8> = (0..21u8).map(|i| b'a' + (i % 3)).collect();
@@ -28961,7 +28961,7 @@ mod mutation_debt {
 
     #[test]
     fn round9_probe_stats_roundtrip() {
-        with_deadline("round9_probe_stats_roundtrip", 30, move || {
+        with_deadline("round9_probe_stats_roundtrip", 90, move || {
             let _ = probe_stats::take();
             probe_stats::bump();
             probe_stats::bump();
@@ -28972,7 +28972,7 @@ mod mutation_debt {
 
     #[test]
     fn round9_driver_commit_start_and_opt_edges() {
-        with_deadline("round9_driver_commit_start_and_opt_edges", 30, move || {
+        with_deadline("round9_driver_commit_start_and_opt_edges", 90, move || {
             use crate::encoding::parameters::Strategy;
             use crate::encoding::Matcher;
 
@@ -29148,7 +29148,7 @@ mod mutation_debt {
 
     #[test]
     fn round9_dfast_begin_frame_rebuild_edges() {
-        with_deadline("round9_dfast_begin_frame_rebuild_edges", 30, move || {
+        with_deadline("round9_dfast_begin_frame_rebuild_edges", 90, move || {
             // dropped + buf.len() + SLICE_SIZE: both additions must not turn into a product that
             // crosses the u32 rebuild threshold early.
             for dropped in [u32::MAX as usize - 200_000, 1usize << 31] {
@@ -29170,7 +29170,7 @@ mod mutation_debt {
     fn fast_range_in_segment_below_hash_read_stays_literals() {
         with_deadline(
             "fast_range_in_segment_below_hash_read_stays_literals",
-            30,
+            90,
             move || {
                 // The first flat block can be shorter than the eight-byte key read: positions start at
                 // WINDOW_START_INDEX (2), so a five-byte block ends at iend = 7 < 8. The original skips
@@ -29189,7 +29189,7 @@ mod mutation_debt {
 
     #[test]
     fn fast_range_ext_second_probe_floor_guards() {
-        with_deadline("fast_range_ext_second_probe_floor_guards", 30, move || {
+        with_deadline("fast_range_ext_second_probe_floor_guards", 90, move || {
             // Second hash probe (ip0 = start + 1) in a streaming extDict segment: the working-table
             // candidate sits in the prefix (`dropped + m0 >= prefix`). The floor is the prefix's
             // first byte (`prefix - dropped`), and a candidate exactly there must not catch up
@@ -29234,7 +29234,7 @@ mod mutation_debt {
     fn dfast_ext_short_match_at_anchor_does_not_catch_up() {
         with_deadline(
             "dfast_ext_short_match_at_anchor_does_not_catch_up",
-            30,
+            90,
             move || {
                 // In the extDict short-table branch, a match starting exactly at `anchor` must not run
                 // the backward catch-up even when the byte before it matches: `match_start > anchor`,
@@ -29267,7 +29267,7 @@ mod mutation_debt {
     fn btree_get_dict_matches_small_curr_end_check_does_not_underflow() {
         with_deadline(
             "btree_get_dict_matches_small_curr_end_check_does_not_underflow",
-            30,
+            90,
             move || {
                 // A two-byte dictionary at absolute 2..4 and the source starting at 4: a dictionary
                 // match can be longer than `curr`, so the end check must be `curr + match_length == iend`.

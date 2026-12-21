@@ -5648,6 +5648,7 @@ byte-identical**.
 | `ruzstd/src/xxhash32.rs` | 2 | 2 | 0 | 0 | 0 | 1.000 | 2/0/0/0 = 1.000 |
 | `ruzstd/src/xxhash64.rs` | 46 | 44 | 1 | 0 | 1 | 0.978 | 44/1/0/1 = 0.978 |
 | `ruzstd/src/decoding/legacy.rs` | 750 | 734 | 11 | 0 | 5 | 0.985 | 734/11/0/5 = 0.985 |
+| `ruzstd/src/encoding/match_generator.rs` | 4195 | 3928 | 234 | 0 | 33 | 0.944 | 3928/234/0/33 = 0.944 |
 
 Проверка остатка `compressed.rs` (31): 18 фантомов `seqdump` под
 `#[cfg(feature = "instrumentation")]` (строки 36 и 43, `cfg` на 22), 13 эквивалентных
@@ -5950,3 +5951,12 @@ mismatch 41 vs 25`), шард 0 перемерян отдельно
 `decoding/legacy.rs` (750 сайтов): **734/11/0/5 = 0.985** — точно совпало с ожиданием
 `2.2.37` и q7 (`edcc11a`: 734/11/0/5 = 0.985); все 11 missed — эквивалентные из
 `docs/mutation-equivalents.md` (раздел `decoding/legacy.rs`).
+
+`encoding/match_generator.rs` (4195 сайтов): **3928/234/0/33 = 0.944** — совпало с
+ожиданием после q7 (после закрытия 85 timeout дедлайном и 5 missed тестами `2.2.41`:
+в q7 было 3838/239/85/33 = 0.922). Все 234 missed — эквивалентные/ненаблюдаемые из
+`docs/mutation-equivalents.md` (разделы q5/q7 `encoding/match_generator.rs`, включая 19
+сайтов `debug_dump_tree`/`counters`/`ins_trace`/`seq_trace`, не компилируемых или пустых
+без `feature = "instrumentation"`). Вердикт лежал в `results.tsv` и `done/`, но в таблицу
+q8 при прошлом заходе не был записан — это первая сверка, которая его внесла; теперь в
+таблице 55 файлов, 10283 сайта.

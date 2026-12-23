@@ -6094,3 +6094,21 @@ timeout = 0, других таймаутов в q8 нет.
   `.work/zstd2257i-clippy.log`, `.work/zstd2257i-clippy-allow-dead.log`,
   `.work/zstd2257i-clippy-ci.log`.
 
+### Перезамер `cli/bench.rs` на `24a307c` (после ZSTD-2.2.58)
+
+Отдельный перезамер файла на снимке `24a307c`, три шарда, `TIMEOUT=600`, состояние
+`~/.cache/rrl/mut-state-bench-24a307c` (очередь q8 не трогалась), лог
+`.work/zstd12-bench.log`:
+
+| снимок | файл | сайтов | caught | missed | timeout | unviable | score |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `24a307c` | `ruzstd/src/cli/bench.rs` | 175 | 168 | 2 | 0 | 5 | **0.988** |
+
+Числа совпали с ожиданием после `ZSTD-2.2.58` (168/2/0/5 = 0.988): в q8 было
+166/2/2/5 = 0.976. Оба бывших таймаута — `find_decompressed_size :382:18 += -> *=` и
+`frame_size :397:5 -> Ok(0)` — теперь `caught`: их ловит ограниченный дедлайном тест,
+добавленный в `ZSTD-2.2.58` в `#[cfg(test)] mod tests` файла `cli/bench.rs` (при замере
+дедлайн `with_deadline` уже 90 с после `ef9003a`); на полной поверхности
+`--test=cli --bin=zstd` зависания нет. Остальные 2 missed — те же эквивалентные сайты
+(`level_range :122:12 < -> <=`, `measure :480:20 < -> <=`), unviable — те же 5,
+sites = 175. Сумма сходится: 168 + 2 + 0 + 5 = 175.

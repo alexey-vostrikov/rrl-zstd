@@ -4,6 +4,35 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Clippy: the all-targets, all-features gate (`cargo clippy --all-targets --all-features -- -D warnings`)
+  is clean, down from 38 distinct diagnostics to 0. One `dead_code` was real: the
+  `raw_dict_source_5000` test helper was compiled into the non-test library, and is now gated with
+  `cfg(all(test, feature = "dict_builder", feature = "std"))`. The remaining 37 were test-code
+  rewrites across the lib-test and bin-test targets (27 and 10 respectively), including removed
+  no-op self-assignments. Three test helpers with fixed parameter lists keep a local
+  `#[allow(..., reason = ...)]` (`gall_run`, `ofp_call`, `file_info`); there is no global
+  suppression and product code is untouched. The workspace suite with the CI feature set is clean
+  as well.
+
+* Tests: the two in-test watchdog families now wait 90 s instead of 30 s. Under the three-shard q8
+  load a healthy heavy test can take 18.26 s (`every_numeric_level_compresses_and_round_trips`)
+  or 16.63 s (`test_encode_corpus_lazy_levels`), so the 30 s deadline occasionally fired and
+  `std::process::exit(101)` dropped the unmutated baseline before `failures:` was printed. The 280
+  `with_deadline` call-site literals in the eight files that take a `seconds: u64`, the four
+  hardcoded `from_secs(30)` definitions in `cli/bench.rs`, `frame_decoder_edges.rs`,
+  `sequence_execution.rs` and `stream.rs`, and `with_watchdog` in `ruzstd/src/tests/mod.rs` now use
+  90 s (all 340 `with_deadline` call sites in total), still well below the mutation queue's 600 s
+  per-mutant timeout. Product code is untouched.
+
+* Mutation baseline: the q8 measurement across all 55 `ruzstd/src` files is complete on snapshot
+  `5cd6fe1`: 10283 sites, 9511 caught, 477 missed, 2 timeout, 293 unviable, weighted score
+  **0.952** (mean per-file 0.938, 24 files at 1.000). Both timeouts are in `cli/bench.rs`; the
+  other 54 files have none. The 477 missed are classified as 392 equivalent/non-observable,
+  62 phantoms outside the measured surface (59 `instrumentation`, 3 `cfg(not(feature = "std"))`)
+  and 23 unreachable. The `encoding/match_generator.rs` verdict (4195 sites, 3928/234/0/33 =
+  0.944) was recorded in a separate commit; the other 54 table rows matched `results.tsv` and the
+  `done/` markers. Details are in `docs/mutation-baseline.md`.
+
 * Metrics: the exact-duplicate report is now classified instead of chased to zero. On the
   shipped surface the number is **1.2 %** — 33 groups, 81 units, 368 lines of 30 336 — down
   from 2.4 % (51 groups, 170 units, 742 lines). Twenty groups were our own repeats and were

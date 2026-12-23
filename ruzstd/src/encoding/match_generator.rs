@@ -22335,7 +22335,7 @@ mod mutation_debt {
                         (8, curr + 16),
                         (8, curr + 15),
                     ] {
-                        let mut save_nodes = tree.nodes.clone();
+                        let save_nodes = tree.nodes.clone();
                         let out = tree.descend(&data, curr, c1, nb, 0, curr, end);
                         let mut acc = fnv(
                             0xcbf2_9ce4_8422_2325u64,
@@ -22345,8 +22345,6 @@ mod mutation_debt {
                         acc = fnv(acc, &(out.1 as u64).to_le_bytes());
                         digests.push(acc);
                         tree.nodes = save_nodes;
-                        save_nodes = alloc::vec::Vec::new();
-                        let _ = save_nodes;
                     }
                     // bt_low stops the descent before the end of the chain.
                     for bt_low in [0usize, c1, c2, curr] {

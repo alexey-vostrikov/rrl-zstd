@@ -15,167 +15,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const LIST: &str = "\
-ruzstd/src/fse/fse_encoder.rs:394:18: replace > with == in normalize_histogram
-ruzstd/src/fse/fse_encoder.rs:394:18: replace > with < in normalize_histogram
-ruzstd/src/fse/fse_encoder.rs:100:5: delete ! in foo
-ruzstd/src/huff0/mod.rs:40:9: replace + with - in bar
-ruzstd/src/fse/fse_encoder.rs:100:5: delete ! in foo
-";
-
-    #[test]
-    fn site_counts_deduplicate_the_doubled_module_listing() {
-        let counts = site_counts(LIST).unwrap();
-        assert_eq!(counts.get("ruzstd/src/fse/fse_encoder.rs"), Some(&3));
-        assert_eq!(counts.get("ruzstd/src/huff0/mod.rs"), Some(&1));
-        assert_eq!(counts.len(), 2);
-    }
-
-    #[test]
-    fn site_counts_reject_an_empty_list() {
-        let err = site_counts("").unwrap_err();
-        assert!(err.contains("empty"), "{err}");
-    }
-
-    #[test]
-    fn shard_regexes_split_by_line_and_never_cut_a_line() {
-        let shards = shard_regexes(LIST, 2).unwrap();
-        assert_eq!(shards.len(), 2);
-        assert_eq!(shards[0].as_deref(), Some("40|100"));
-        assert_eq!(shards[1].as_deref(), Some("394"));
-    }
-
-    #[test]
-    fn shard_regexes_use_the_same_threshold_as_the_awk_they_replace() {
-        // Five sites over two shards, 2.5 per shard. The awk appends the line FIRST and then
-        // advances the group, so the line that crosses the threshold stays in the old group and
-        // the next one starts the new group. The port keeps that: it is what the published run did.
-        let list = "\
-a.rs:10:1: one
-a.rs:20:1: two
-a.rs:30:1: three
-a.rs:40:1: four
-a.rs:50:1: five
-";
-        let shards = shard_regexes(list, 2).unwrap();
-        assert_eq!(shards[0].as_deref(), Some("10|20|30"));
-        assert_eq!(shards[1].as_deref(), Some("40|50"));
-    }
-
-    #[test]
-    fn shard_regexes_leave_empty_shards_empty() {
-        let list = "a.rs:10:1: one\n";
-        let shards = shard_regexes(list, 3).unwrap();
-        assert_eq!(shards[0].as_deref(), Some("10"));
-        assert_eq!(shards[1], None);
-        assert_eq!(shards[2], None);
-    }
-
-    #[test]
-    fn shard_regexes_reject_zero_shards() {
-        let err = shard_regexes(LIST, 0).unwrap_err();
-        assert!(err.contains("shards"), "{err}");
-    }
-
-    #[test]
-    fn report_counts_categories_and_score_like_the_awk() {
-        let inputs = vec![
-            (
-                Category::Caught,
-                lines(&["a.rs:1:1: a", "a.rs:2:1: b", "a.rs:2:1: b"]),
-            ),
-            (Category::Missed, lines(&["a.rs:3:1: c"])),
-            (Category::Timeout, lines(&["a.rs:4:1: d"])),
-            (Category::Unviable, lines(&["a.rs:5:1: e"])),
-        ];
-        let report = report_from_inputs(&inputs, Some(5)).unwrap();
-        let row = &report.files["a.rs"];
-        assert_eq!(row.sites, 5);
-        assert_eq!(row.caught, 2);
-        assert_eq!(row.missed, 1);
-        assert_eq!(row.timeout, 1);
-        assert_eq!(row.unviable, 1);
-        assert_eq!(row.score(), Some(0.5));
-    }
-
-    #[test]
-    fn report_counts_a_mutant_in_every_category_it_appears_in() {
-        // The doubled module tree can give one mutant two verdicts. The published baseline
-        // counted both failures and took `caught` as the remainder; keep that so scores stay
-        // comparable with docs/mutation-baseline.md.
-        let inputs = vec![
-            (Category::Caught, lines(&["a.rs:1:1: a", "a.rs:2:1: b"])),
-            (Category::Missed, lines(&["a.rs:1:1: a"])),
-            (Category::Timeout, lines(&["a.rs:1:1: a"])),
-        ];
-        let report = report_from_inputs(&inputs, Some(2)).unwrap();
-        let row = &report.files["a.rs"];
-        assert_eq!(row.caught, 0);
-        assert_eq!(row.missed, 1);
-        assert_eq!(row.timeout, 1);
-        assert_eq!(row.score(), Some(0.0));
-        assert_eq!(row.sum(), 2);
-    }
-
-    #[test]
-    fn report_refuses_an_empty_report() {
-        let inputs = vec![(Category::Caught, String::new())];
-        let err = report_from_inputs(&inputs, None).unwrap_err();
-        assert!(err.contains("empty"), "{err}");
-    }
-
-    #[test]
-    fn report_refuses_a_site_count_that_does_not_match_the_outcomes() {
-        let inputs = vec![(Category::Caught, lines(&["a.rs:1:1: a"]))];
-        let err = report_from_inputs(&inputs, Some(9)).unwrap_err();
-        assert!(err.contains("9") && err.contains("1"), "{err}");
-    }
-
-    #[test]
-    fn report_refuses_a_malformed_outcome_line() {
-        let inputs = vec![(Category::Caught, "not a mutant line\n".to_string())];
-        let err = report_from_inputs(&inputs, None).unwrap_err();
-        assert!(err.contains("malformed"), "{err}");
-    }
-
-    #[test]
-    fn report_groups_by_file_and_formats_the_queue_line_last() {
-        let inputs = vec![(Category::Caught, lines(&["a.rs:1:1: a", "b.rs:2:1: b"]))];
-        let report = report_from_inputs(&inputs, Some(2)).unwrap();
-        let text = report.render();
-        let last = text.lines().last().unwrap();
-        assert_eq!(
-            last,
-            "b.rs\tcaught=1 missed=0 timeout=0 unviable=0 score=1.000 sites=1"
-        );
-        assert!(text.contains("a.rs"));
-    }
-
-    #[test]
-    fn report_has_no_score_when_nothing_can_be_killed() {
-        let inputs = vec![(Category::Unviable, lines(&["a.rs:1:1: a"]))];
-        let report = report_from_inputs(&inputs, Some(1)).unwrap();
-        assert_eq!(report.files["a.rs"].score(), None);
-        assert!(report.render().contains("score=n/a"));
-    }
-
-    #[test]
-    fn reading_a_missing_directory_is_an_error() {
-        let err = read_dirs(&[Path::new("/definitely/not/here")], None).unwrap_err();
-        assert!(err.contains("cannot read"), "{err}");
-    }
-
-    fn lines(items: &[&str]) -> String {
-        let mut s = items.join("\n");
-        s.push('\n');
-        s
-    }
-}
-
 /// One mutant outcome category, in the order `cargo-mutants` writes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Category {
@@ -441,4 +280,165 @@ pub fn read_dirs(dirs: &[&Path], sites: Option<usize>) -> Result<Report, String>
         }
     }
     report_from_inputs(&inputs, sites)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIST: &str = "\
+ruzstd/src/fse/fse_encoder.rs:394:18: replace > with == in normalize_histogram
+ruzstd/src/fse/fse_encoder.rs:394:18: replace > with < in normalize_histogram
+ruzstd/src/fse/fse_encoder.rs:100:5: delete ! in foo
+ruzstd/src/huff0/mod.rs:40:9: replace + with - in bar
+ruzstd/src/fse/fse_encoder.rs:100:5: delete ! in foo
+";
+
+    #[test]
+    fn site_counts_deduplicate_the_doubled_module_listing() {
+        let counts = site_counts(LIST).unwrap();
+        assert_eq!(counts.get("ruzstd/src/fse/fse_encoder.rs"), Some(&3));
+        assert_eq!(counts.get("ruzstd/src/huff0/mod.rs"), Some(&1));
+        assert_eq!(counts.len(), 2);
+    }
+
+    #[test]
+    fn site_counts_reject_an_empty_list() {
+        let err = site_counts("").unwrap_err();
+        assert!(err.contains("empty"), "{err}");
+    }
+
+    #[test]
+    fn shard_regexes_split_by_line_and_never_cut_a_line() {
+        let shards = shard_regexes(LIST, 2).unwrap();
+        assert_eq!(shards.len(), 2);
+        assert_eq!(shards[0].as_deref(), Some("40|100"));
+        assert_eq!(shards[1].as_deref(), Some("394"));
+    }
+
+    #[test]
+    fn shard_regexes_use_the_same_threshold_as_the_awk_they_replace() {
+        // Five sites over two shards, 2.5 per shard. The awk appends the line FIRST and then
+        // advances the group, so the line that crosses the threshold stays in the old group and
+        // the next one starts the new group. The port keeps that: it is what the published run did.
+        let list = "\
+a.rs:10:1: one
+a.rs:20:1: two
+a.rs:30:1: three
+a.rs:40:1: four
+a.rs:50:1: five
+";
+        let shards = shard_regexes(list, 2).unwrap();
+        assert_eq!(shards[0].as_deref(), Some("10|20|30"));
+        assert_eq!(shards[1].as_deref(), Some("40|50"));
+    }
+
+    #[test]
+    fn shard_regexes_leave_empty_shards_empty() {
+        let list = "a.rs:10:1: one\n";
+        let shards = shard_regexes(list, 3).unwrap();
+        assert_eq!(shards[0].as_deref(), Some("10"));
+        assert_eq!(shards[1], None);
+        assert_eq!(shards[2], None);
+    }
+
+    #[test]
+    fn shard_regexes_reject_zero_shards() {
+        let err = shard_regexes(LIST, 0).unwrap_err();
+        assert!(err.contains("shards"), "{err}");
+    }
+
+    #[test]
+    fn report_counts_categories_and_score_like_the_awk() {
+        let inputs = vec![
+            (
+                Category::Caught,
+                lines(&["a.rs:1:1: a", "a.rs:2:1: b", "a.rs:2:1: b"]),
+            ),
+            (Category::Missed, lines(&["a.rs:3:1: c"])),
+            (Category::Timeout, lines(&["a.rs:4:1: d"])),
+            (Category::Unviable, lines(&["a.rs:5:1: e"])),
+        ];
+        let report = report_from_inputs(&inputs, Some(5)).unwrap();
+        let row = &report.files["a.rs"];
+        assert_eq!(row.sites, 5);
+        assert_eq!(row.caught, 2);
+        assert_eq!(row.missed, 1);
+        assert_eq!(row.timeout, 1);
+        assert_eq!(row.unviable, 1);
+        assert_eq!(row.score(), Some(0.5));
+    }
+
+    #[test]
+    fn report_counts_a_mutant_in_every_category_it_appears_in() {
+        // The doubled module tree can give one mutant two verdicts. The published baseline
+        // counted both failures and took `caught` as the remainder; keep that so scores stay
+        // comparable with docs/mutation-baseline.md.
+        let inputs = vec![
+            (Category::Caught, lines(&["a.rs:1:1: a", "a.rs:2:1: b"])),
+            (Category::Missed, lines(&["a.rs:1:1: a"])),
+            (Category::Timeout, lines(&["a.rs:1:1: a"])),
+        ];
+        let report = report_from_inputs(&inputs, Some(2)).unwrap();
+        let row = &report.files["a.rs"];
+        assert_eq!(row.caught, 0);
+        assert_eq!(row.missed, 1);
+        assert_eq!(row.timeout, 1);
+        assert_eq!(row.score(), Some(0.0));
+        assert_eq!(row.sum(), 2);
+    }
+
+    #[test]
+    fn report_refuses_an_empty_report() {
+        let inputs = vec![(Category::Caught, String::new())];
+        let err = report_from_inputs(&inputs, None).unwrap_err();
+        assert!(err.contains("empty"), "{err}");
+    }
+
+    #[test]
+    fn report_refuses_a_site_count_that_does_not_match_the_outcomes() {
+        let inputs = vec![(Category::Caught, lines(&["a.rs:1:1: a"]))];
+        let err = report_from_inputs(&inputs, Some(9)).unwrap_err();
+        assert!(err.contains("9") && err.contains("1"), "{err}");
+    }
+
+    #[test]
+    fn report_refuses_a_malformed_outcome_line() {
+        let inputs = vec![(Category::Caught, "not a mutant line\n".to_string())];
+        let err = report_from_inputs(&inputs, None).unwrap_err();
+        assert!(err.contains("malformed"), "{err}");
+    }
+
+    #[test]
+    fn report_groups_by_file_and_formats_the_queue_line_last() {
+        let inputs = vec![(Category::Caught, lines(&["a.rs:1:1: a", "b.rs:2:1: b"]))];
+        let report = report_from_inputs(&inputs, Some(2)).unwrap();
+        let text = report.render();
+        let last = text.lines().last().unwrap();
+        assert_eq!(
+            last,
+            "b.rs\tcaught=1 missed=0 timeout=0 unviable=0 score=1.000 sites=1"
+        );
+        assert!(text.contains("a.rs"));
+    }
+
+    #[test]
+    fn report_has_no_score_when_nothing_can_be_killed() {
+        let inputs = vec![(Category::Unviable, lines(&["a.rs:1:1: a"]))];
+        let report = report_from_inputs(&inputs, Some(1)).unwrap();
+        assert_eq!(report.files["a.rs"].score(), None);
+        assert!(report.render().contains("score=n/a"));
+    }
+
+    #[test]
+    fn reading_a_missing_directory_is_an_error() {
+        let err = read_dirs(&[Path::new("/definitely/not/here")], None).unwrap_err();
+        assert!(err.contains("cannot read"), "{err}");
+    }
+
+    fn lines(items: &[&str]) -> String {
+        let mut s = items.join("\n");
+        s.push('\n');
+        s
+    }
 }

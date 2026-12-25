@@ -11,6 +11,10 @@ These optimizations introduced more unsafe code. These should yield significant 
 * Before: about 14.7 seconds
 * After: about 12.2 seconds with about 25% of the time used for get_bits()
 
+Note: the unsafe read this describes was later replaced by the safe one now in
+`ruzstd/src/bit_io/bit_reader_reverse.rs`; the comment there records that the safe variant
+measured faster. The numbers above are the record of the original change.
+
 ### Optimizing decodebuffer::repeat with ptr::copy_nonoverlapping
 * decodebuffer::repeate was identified by linux perf tool using about 28% of the whole time
 * Benchmark: decode enwik9

@@ -209,7 +209,7 @@ pub fn compress_to_vec<R: Read>(source: R, level: CompressionLevel) -> Vec<u8> {
     vec
 }
 
-/// A compression level in the reference's own numbering, 1 to 9.
+/// A compression level in the reference's own numbering, -131072 to 22.
 ///
 /// The named variants are hand-picked rows: each one pins a strategy and a set of knobs that
 /// were measured on this crate's inputs. They cannot answer the question a parity comparison
@@ -218,9 +218,9 @@ pub fn compress_to_vec<R: Read>(source: R, level: CompressionLevel) -> Vec<u8> {
 /// the two. This type carries the number and leaves the row to
 /// [`super::parameters::CompressionParameters::for_size`].
 ///
-/// The field is private and the only constructors are [`Self::new`] and `TryFrom<u8>`, so a
-/// level outside 1..=9 cannot be represented at all. The parameter table's level axis has no
-/// entry that would make sense there, and rounding such a number to a nearby level is exactly
+/// The field is private and the only constructors are [`Self::new`] and `TryFrom<i32>`, so a
+/// level outside -131072..=22 cannot be represented at all. The parameter table's level axis has
+/// no entry that would make sense there, and rounding such a number to a nearby level is exactly
 /// the silent fallback that makes a comparison report two other levels as a match.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NumericLevel(i32);
@@ -255,7 +255,7 @@ impl NumericLevel {
     }
 }
 
-/// The number a [`NumericLevel`] refused. Returned by `TryFrom<u8>` so a caller that validates
+/// The number a [`NumericLevel`] refused. Returned by `TryFrom<i32>` so a caller that validates
 /// its own input can report the offending value instead of catching a panic.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct InvalidCompressionLevel(pub i32);
@@ -298,9 +298,7 @@ pub enum CompressionLevel {
     Fastest,
     /// This level is roughly equivalent to Zstd level 3,
     /// or the one used by the official compressor when no level
-    /// is specified.
-    ///
-    /// UNIMPLEMENTED
+    /// is specified: the reference's `lazy2` search.
     Default,
     /// Roughly equivalent to Zstd level 7-9: the reference's `lazy2` search,
     /// looking up to two bytes ahead.
@@ -337,7 +335,8 @@ pub enum CompressionLevel {
     /// `chainLog` 16, `minMatch` 5). Levels 1 and 2 are `ZSTD_fast` in zstd 1.4.8 and stay
     /// on [`Self::Fastest`], which ports that strategy.
     DoubleFast,
-    /// The reference's numeric level, 1 to 9, resolved to the row for the source's size band.
+    /// The reference's numeric level, anywhere on its axis -131072..=22, resolved to the row for
+    /// the source's size band.
     ///
     /// Unlike the named variants this is not one fixed set of knobs: the strategy itself
     /// depends on the band, and not monotonically. Level 2 is `fast` in three bands and `dfast`

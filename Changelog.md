@@ -4,6 +4,12 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Document the current implementation state: the Readme now lists the encoder's levels,
+  strategies and byte-for-byte parity with `zstd` 1.6.0, dictionaries, checksums, the streaming
+  encoder, the `ZSTDMT` frame layout, the CLI and the container formats behind features. Stale
+  doc comments corrected: `CompressionLevel::Default` is implemented, and `NumericLevel` covers
+  the reference's whole axis (-131072..=22)
+
 * Reject oversized compressed block bodies before growing the decoder buffer
 
 * Apply the per-block decoded size limit to a block's literals, including blocks with no sequences

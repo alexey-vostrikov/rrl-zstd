@@ -73,18 +73,26 @@ fn run_in(dir: &Path, args: &[&str], stdin: Option<&[u8]>) -> Output {
     command.stdin(Stdio::piped());
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().expect("the binary must spawn");
-    if let Some(bytes) = stdin {
-        use std::io::Write;
-        child
-            .stdin
-            .as_mut()
-            .expect("piped stdin")
-            .write_all(bytes)
-            .expect("write stdin");
-    }
-    // Closed here rather than at drop: a `-d` with no input must see end-of-file, not wait.
-    drop(child.stdin.take());
-    child.wait_with_output().expect("the binary must finish")
+    let mut child_stdin = child.stdin.take().expect("piped stdin");
+    // The payload is written from its own thread while `wait_with_output` drains stdout and
+    // stderr. Writing it inline deadlocks as soon as both pipes fill: the child stops reading
+    // because its output cannot leave, and this thread stops writing because its input cannot
+    // enter. `adapt_gives_the_frame_the_reference_window` feeds a 2 MiB frame that way and hung
+    // the whole suite for minutes rather than failing.
+    let output = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            if let Some(bytes) = stdin {
+                use std::io::Write;
+                child_stdin.write_all(bytes).expect("write stdin");
+            }
+            // Closed here rather than at drop: a `-d` with no input must see end-of-file, not wait.
+            drop(child_stdin);
+        });
+        let output = child.wait_with_output().expect("the binary must finish");
+        writer.join().expect("the stdin writer must not panic");
+        output
+    });
+    output
 }
 
 fn run(scratch: &Scratch, args: &[&str]) -> Output {
@@ -161,6 +169,71 @@ fn the_checksum_can_be_turned_off_and_back_on() {
     let decoded = run_in(&scratch.path, &["-d", "-c"], Some(&without.stdout));
     assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
     assert_eq!(fs::read(scratch.file("tmp")).unwrap(), decoded.stdout);
+}
+
+/// `--adapt` puts the reference's window in the frame (`fileio.c:1512`: an adaptive run without
+/// `--long` and without `--zstd=wlog=` takes `ADAPT_WINDOWLOG_DEFAULT`, log 23 = 8 MiB). Over a 2 MB
+/// source that window covers everything, so the frame becomes single-segment: `fhd` bit 5 set and
+/// no window descriptor byte. Without the flag the same level picks a smaller window and writes the
+/// descriptor. Nothing else about the flag reaches the frame in a build without threads.
+#[test]
+fn adapt_gives_the_frame_the_reference_window() {
+    let scratch = Scratch::new("adapt-window");
+    scratch.input("tmp", 2 * 1024 * 1024);
+
+    let plain = run(&scratch, &["--fast=131072", "-q", "-c", "tmp"]);
+    assert_eq!(0, code(&plain), "{}", stderr(&plain));
+    let adapted = run(
+        &scratch,
+        &["--fast=131072", "--adapt=max=-200000", "-q", "-c", "tmp"],
+    );
+    assert_eq!(0, code(&adapted), "{}", stderr(&adapted));
+
+    const FHD: usize = 4;
+    const SINGLE_SEGMENT: u8 = 0x20;
+    assert_eq!(
+        0,
+        plain.stdout[FHD] & SINGLE_SEGMENT,
+        "a 512 KiB window leaves 2 MB uncovered, so the descriptor is written"
+    );
+    assert_ne!(
+        0,
+        adapted.stdout[FHD] & SINGLE_SEGMENT,
+        "an 8 MiB window covers the source, so the frame is single-segment"
+    );
+    assert_eq!(
+        plain.stdout.len(),
+        adapted.stdout.len() + 1,
+        "the descriptor is the one byte the two shapes differ by"
+    );
+
+    // `-vvvv` reports the clamped adaptation range, and it is the reference's own floor now that
+    // `--fast` reaches it: `ZSTD_minCLevel()` = -131072, not the legacy format's -999.
+    let verbose = run(
+        &scratch,
+        &[
+            "--fast=131072",
+            "--adapt=max=-200000",
+            "-vvvv",
+            "-q",
+            "-c",
+            "tmp",
+        ],
+    );
+    let report = stderr(&verbose);
+    assert!(
+        report.contains("--adapt=min=-131072,max=-131072"),
+        "the adaptation range must be reported as the reference reports it:\n{}",
+        report
+    );
+
+    // Both shapes are frames this port reads back.
+    let expected = fs::read(scratch.file("tmp")).unwrap();
+    for frame in [&plain.stdout, &adapted.stdout] {
+        let decoded = run_in(&scratch.path, &["-d", "-c"], Some(frame));
+        assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+        assert_eq!(expected, decoded.stdout);
+    }
 }
 
 /// `zstd -99 -f tmp` (line 168) and `zstd -5000000000` (line 169): a level above the maximum is
@@ -626,7 +699,6 @@ fn keys_that_would_change_the_frame_are_refused_by_name() {
         // `--long=28` used to be here, and the ceiling was 27. It is 31 now - the format's own
         // `ZSTD_WINDOWLOG_MAX_64` - so the first value that is still refused is 32.
         (vec!["--long=32", "tmp"], "--long"),
-        (vec!["-B4096", "tmp"], "-B"),
     ] {
         let output = run(&scratch, &args);
         assert_eq!(1, code(&output), "{:?} must be refused", args);
@@ -641,8 +713,9 @@ fn keys_that_would_change_the_frame_are_refused_by_name() {
     }
 }
 
-/// `-T#` is accepted and changes nothing observable; the note has to say so, because a user who
-/// asked for four threads deserves to hear that one was used.
+/// A build of the reference without `ZSTD_MULTITHREAD` accepts `-T` and says there are no threads.
+/// This port does the same: the note is the reference's sentence, and `-M` remains a real ceiling
+/// rather than an accepted-with-no-effect key.
 #[test]
 fn a_thread_count_is_noted_and_a_memory_limit_is_enforced() {
     let scratch = Scratch::new("notes");
@@ -651,10 +724,13 @@ fn a_thread_count_is_noted_and_a_memory_limit_is_enforced() {
     let output = run(&scratch, &["-T4", "-M1M", "-f", "-o", "out.zst", "tmp"]);
     assert_eq!(0, code(&output), "{}", stderr(&output));
     let text = stderr(&output);
-    // The thread count changes nothing here, and says so; `-M` is a real ceiling now, so it
-    // must not be described as accepted-with-no-effect.
-    assert!(text.contains("-T accepted"), "{text}", text = text);
-    assert!(!text.contains("-M accepted"), "{text}", text = text);
+    assert!(
+        text.contains("Note : multi-threading is disabled "),
+        "{}",
+        text
+    );
+    assert!(!text.contains("-T accepted"), "{}", text);
+    assert!(!text.contains("-M accepted"), "{}", text);
 
     // A frame whose window exceeds the ceiling is refused with the reference's sentence.
     let decoded = run(&scratch, &["-d", "-c", "-M1", "out.zst"]);
@@ -663,6 +739,58 @@ fn a_thread_count_is_noted_and_a_memory_limit_is_enforced() {
         stderr(&decoded).contains("Window size larger than maximum"),
         "{}",
         stderr(&decoded)
+    );
+
+    // A job size without workers is the reference's other note, not a refusal.
+    let job = run(
+        &scratch,
+        &["-T0", "--jobsize=1M", "-f", "-o", "job.zst", "tmp"],
+    );
+    assert_eq!(0, code(&job), "{}", stderr(&job));
+    assert!(
+        stderr(&job).contains("Setting block size is useless in single-thread mode "),
+        "{}",
+        stderr(&job)
+    );
+
+    // `--rsyncable` needs the worker queue; `--single-thread` is the combination EXM_THROW names.
+    let rsync = run(
+        &scratch,
+        &["--single-thread", "--rsyncable", "-f", "-o", "r.zst", "tmp"],
+    );
+    assert_eq!(1, code(&rsync));
+    assert_eq!(
+        "zstd: error 1 : Rsyncable mode is not compatible with single thread mode \n \n",
+        stderr(&rsync)
+    );
+
+    // The warning is kept because the reference's own suite records it: `multi-threaded.sh`'s
+    // `stderr.exact` carries it twice, for `-T0 -d` and `-T2 -d`. The sentence is about the
+    // reference's engine, and matching the interface is the point of this port.
+    let warned = run(&scratch, &["-T2", "-d", "-f", "-o", "plain", "out.zst"]);
+    assert_eq!(0, code(&warned), "{}", stderr(&warned));
+    assert!(
+        stderr(&warned).contains("Warning : decompression does not support multi-threading"),
+        "{}",
+        stderr(&warned)
+    );
+
+    // The two worker notes are gated on the run's level *after* `zstdcli.c:1596` lowers 2 to 1 for
+    // standard output, so the same command is silent to a stream and speaks to a file. Measured
+    // against a reference built with `make zstd-nomt`.
+    let to_stream = run(&scratch, &["-T2", "-c", "tmp"]);
+    assert_eq!(0, code(&to_stream), "{}", stderr(&to_stream));
+    assert!(
+        !stderr(&to_stream).contains("multi-threading is disabled"),
+        "{}",
+        stderr(&to_stream)
+    );
+    let to_file = run(&scratch, &["-T2", "-f", "-o", "noted.zst", "tmp"]);
+    assert_eq!(0, code(&to_file), "{}", stderr(&to_file));
+    assert!(
+        stderr(&to_file).contains("Note : multi-threading is disabled "),
+        "{}",
+        stderr(&to_file)
     );
 }
 
@@ -1216,6 +1344,9 @@ fn training_writes_a_dictionary_the_reference_accepts() {
 
     // Without the dictionary the frame cannot be decoded, and the run has to say so rather than
     // produce a short file: a frame whose header names a dictionary id is not decodable alone.
+    // The sentence is the reference's `dictionary_wrong` string (`error_private.c:46`), capital D
+    // included - a lowercase `dictionary` test passed only while this check was skipped for want
+    // of a reference, and the crates' own message is the interface.
     let without = run(&scratch, &["-dcq", "rec0.zst"]);
     assert_ne!(
         0,
@@ -1365,4 +1496,455 @@ fn the_summary_lines_match_the_reference() {
         stderr(&decompressed),
         "decompression summary"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// `--patch-from` / `--patch-apply` (`zstdcli.c:1153-1154`, `fileio.c:1448-1474`)
+// ---------------------------------------------------------------------------------------------
+
+/// The reference binary, when the checkout has one next to it.
+///
+/// It is a local artifact rather than a dependency, so a test that needs it says so and skips -
+/// see `training_writes_a_dictionary_the_reference_accepts`, which uses the same path.
+fn reference_binary() -> Option<PathBuf> {
+    let path = common::reference::single_zstd();
+    Some(path)
+}
+
+/// `old` and the same bytes with a 112-byte run spliced in for 100 at offset 1000.
+///
+/// The length change is deliberate: it is what `tests/datagen` plus the reference's own patch
+/// fixture produces (50 000 bytes becomes 50 012), so the frame has to carry a size the prefix
+/// cannot supply. Either side of the change is one long match into the prefix, which is the shape
+/// `--patch-from` exists for.
+fn patch_fixture(scratch: &Scratch) -> Vec<u8> {
+    let old = scratch.input("old", 50_000);
+    let mut new = fs::read(old).expect("read old");
+    let mut changed = Vec::new();
+    for _ in 0..12 {
+        changed.extend_from_slice(b"PATCHED");
+    }
+    changed.extend_from_slice(&[b'X'; 28]);
+    new.splice(1000..1100, changed);
+    fs::write(scratch.file("new"), &new).expect("write new");
+    new
+}
+
+/// The frame `--patch-from` writes decodes to `new` here and in the reference, with `-D` and with
+/// the patch spellings, and it is a patch-sized frame rather than a copy of the source.
+#[test]
+fn patch_from_writes_a_frame_both_decoders_read() {
+    let scratch = Scratch::new("patch-from");
+    let new = patch_fixture(&scratch);
+
+    let compressed = run(
+        &scratch,
+        &["-q", RUNNABLE_LEVEL, "--patch-from=old", "new", "-c"],
+    );
+    assert_eq!(0, code(&compressed), "{}", stderr(&compressed));
+    let frame = compressed.stdout;
+    // 50 KB compressed against itself: the reference's own frame is 52 bytes at this level, and
+    // the ceiling is what makes "a patch, not a copy" the assertion - the plain frame is ~15 KB.
+    assert!(
+        frame.len() <= 200,
+        "the patch frame is {} bytes; a frame that ignored the prefix would be thousands",
+        frame.len()
+    );
+    fs::write(scratch.file("new.zst"), &frame).expect("frame");
+
+    // This decoder: `-D old` is the same content, and the reference reads a prefix frame through
+    // the dictionary path because both put the bytes in front of the window.
+    let ours = run(&scratch, &["-q", "-d", "-D", "old", "-c", "new.zst"]);
+    assert_eq!(0, code(&ours), "{}", stderr(&ours));
+    assert_eq!(new, ours.stdout, "our decoder must return the new bytes");
+
+    // `--patch-apply` is the decompressing spelling: the flag alone selects `-d`, and the same
+    // file is the prefix.
+    let applied = run(&scratch, &["-q", "--patch-apply=old", "-c", "new.zst"]);
+    assert_eq!(0, code(&applied), "{}", stderr(&applied));
+    assert_eq!(
+        new, applied.stdout,
+        "--patch-apply must return the new bytes"
+    );
+
+    let Some(reference) = reference_binary() else {
+        eprintln!("reference is unavailable, external decoder check skipped");
+        return;
+    };
+    for args in [
+        vec!["-q", "-d", "-D", "old", "-c", "new.zst"],
+        vec!["-q", "-d", "--patch-from=old", "-c", "new.zst"],
+        vec!["-q", "--patch-apply=old", "-c", "new.zst"],
+    ] {
+        let decoded = std::process::Command::new(&reference)
+            .args(&args)
+            .current_dir(&scratch.path)
+            .output()
+            .expect("the reference runs");
+        assert_eq!(
+            0,
+            decoded.status.code().unwrap_or(-1),
+            "the reference refused to read our patch frame {:?}: {}",
+            args,
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        assert_eq!(
+            new, decoded.stdout,
+            "the reference returned different bytes: {:?}",
+            args
+        );
+    }
+}
+
+/// The two combinations the reference refuses, with its sentences byte for byte - the trailing
+/// space and `error :` belong to the interface.
+#[test]
+fn patch_from_refuses_d_and_multiple_files_verbatim() {
+    let scratch = Scratch::new("patch-errors");
+    patch_fixture(&scratch);
+
+    let conflict = run(
+        &scratch,
+        &[
+            "-q",
+            RUNNABLE_LEVEL,
+            "-D",
+            "old",
+            "--patch-from=old",
+            "new",
+            "-c",
+        ],
+    );
+    assert_eq!(1, code(&conflict));
+    assert_eq!(
+        "error : can't use -D and --patch-from=# at the same time \n",
+        stderr(&conflict)
+    );
+
+    let multiple = run(
+        &scratch,
+        &["-q", RUNNABLE_LEVEL, "--patch-from=old", "old", "new", "-c"],
+    );
+    assert_eq!(1, code(&multiple));
+    assert_eq!(
+        "error : can't use --patch-from=# on multiple files \n",
+        stderr(&multiple)
+    );
+}
+
+/// A patch run over standard input has no file size to derive its window from, so the reference
+/// stops with its numbered error - 42 - before it writes anything.
+#[test]
+fn patch_from_stdin_needs_a_pledged_size() {
+    let scratch = Scratch::new("patch-stdin");
+    let new = patch_fixture(&scratch);
+
+    let refused = run_in(
+        &scratch.path,
+        &["-q", RUNNABLE_LEVEL, "--patch-from=old", "-c"],
+        Some(&new),
+    );
+    assert_eq!(42, code(&refused));
+    assert_eq!(
+        "zstd: error 42 : Using --patch-from with stdin requires --stream-size \n",
+        stderr(&refused)
+    );
+
+    // `--stream-size` gives the window formula its size, and the frame is then the same patch.
+    let pledge = format!("--stream-size={}", new.len());
+    let accepted = run_in(
+        &scratch.path,
+        &["-q", RUNNABLE_LEVEL, "--patch-from=old", &pledge, "-c"],
+        Some(&new),
+    );
+    assert_eq!(0, code(&accepted), "{}", stderr(&accepted));
+    assert!(accepted.stdout.len() <= 200, "{}", accepted.stdout.len());
+}
+
+/// `zstd -q -9 f -o /dev/null` (ZSTD-4.43): an existing character device is a destination to
+/// write, not one to refuse. `FIO_openDstFile` gates "already exists" on
+/// `UTIL_isRegularFileStat`, so `/dev/null` falls through to the open - and the stat steps stay
+/// silent, because `UTIL_setFDStat` returns -1 for a non-regular descriptor without a word.
+#[cfg(unix)]
+#[test]
+fn a_device_destination_is_written_not_refused() {
+    let scratch = Scratch::new("dev-null");
+    scratch.input("devnull-input", 4096);
+
+    for args in [
+        vec![RUNNABLE_LEVEL, "-q", "devnull-input", "-o", "/dev/null"],
+        vec![
+            RUNNABLE_LEVEL,
+            "-q",
+            "-f",
+            "devnull-input",
+            "-o",
+            "/dev/null",
+        ],
+    ] {
+        let output = run(&scratch, &args);
+        assert_eq!(0, code(&output), "{args:?}: {}", stderr(&output));
+        assert!(
+            stderr(&output).is_empty(),
+            "no mode or time complaint may reach stderr: {args:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+/// `zstd -q -9 f -o out.fifo` (ZSTD-4.43): a FIFO that already exists is "special" to
+/// `FIO_openDstFile` - opened as it is, never unlinked and never turned into a regular file - so
+/// the run writes the very frame the regular-file path writes.
+#[cfg(unix)]
+#[test]
+fn an_existing_fifo_is_written_not_refused() {
+    let scratch = Scratch::new("fifo-out");
+    scratch.input("fifo-input", 4096);
+    let fifo = scratch.path.join("out.fifo");
+    let status = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo must run");
+    assert!(status.success(), "mkfifo must create the FIFO");
+
+    // A reader in its own thread, opened before the child: the child's open for writing waits for
+    // a reader, and this read waits for the child to close. Bounded below rather than joined
+    // blindly, so a refusal before the open fails the test instead of hanging it.
+    let reader = {
+        let fifo = fifo.clone();
+        std::thread::spawn(move || fs::read(fifo))
+    };
+
+    let output = run(
+        &scratch,
+        &[RUNNABLE_LEVEL, "-q", "fifo-input", "-o", "out.fifo"],
+    );
+    assert_eq!(0, code(&output), "{}", stderr(&output));
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+
+    let mut result = None;
+    for _ in 0..100 {
+        if reader.is_finished() {
+            result = Some(reader.join().expect("the reader thread must not panic"));
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let written = result
+        .expect("the FIFO must reach end-of-file once the child closes it")
+        .expect("the FIFO must be readable");
+
+    // The same bytes through the ordinary path: a frame depends on the input and the level, not
+    // on the kind of receiver, so the two must be identical - not merely decodable.
+    assert_eq!(
+        0,
+        code(&run(&scratch, &[RUNNABLE_LEVEL, "-q", "-f", "fifo-input"]))
+    );
+    let regular = fs::read(scratch.path.join("fifo-input.zst")).expect("the regular frame");
+    assert_eq!(regular, written, "the FIFO must carry the same frame");
+
+    // And what came out of the FIFO decodes back to the input, read from a regular file because a
+    // FIFO with no writer would block the decoder.
+    let captured = scratch.path.join("captured.zst");
+    fs::write(&captured, &written).expect("the FIFO frame must be saved");
+    let decoded = run(&scratch, &["-d", "-q", "-c", "captured.zst"]);
+    assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+    assert_eq!(
+        fs::read(scratch.path.join("fifo-input")).expect("the input"),
+        decoded.stdout,
+        "the frame written to the FIFO must decode to the input"
+    );
+}
+
+/// `zstd -d -f junk -o out.fifo` (ZSTD-4.43): a failed decode must not take the receiver with it.
+/// `FIO_removeFile` unlinks only a regular file, and `addHandler` never registers a FIFO for the
+/// Ctrl-C path either, so the FIFO survives both.
+#[cfg(unix)]
+#[test]
+fn a_failed_decode_leaves_the_fifo_in_place() {
+    use std::os::unix::fs::FileTypeExt;
+
+    let scratch = Scratch::new("fifo-failure");
+    scratch.input("junk", 4096);
+    let fifo = scratch.path.join("sink.fifo");
+    let status = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo must run");
+    assert!(status.success(), "mkfifo must create the FIFO");
+
+    // `O_RDWR` keeps a reader and a writer on the FIFO from the start, so the child's open for
+    // writing cannot block, and the handle is not read here - the run is expected to fail.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .expect("the FIFO must open read-write");
+    let output = run(&scratch, &["-d", "-q", "-f", "junk", "-o", "sink.fifo"]);
+    drop(held);
+    assert_ne!(0, code(&output), "a non-frame must not decode");
+    let meta = fs::symlink_metadata(&fifo).expect("the FIFO must still exist");
+    assert!(
+        meta.file_type().is_fifo(),
+        "the failed run must not replace or remove the FIFO"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The `--fast` axis (ZSTD-4.42): 1.6.0's floor is `ZSTD_minCLevel()` = -131072
+// ---------------------------------------------------------------------------------------------
+
+/// The reference's compression of `file` at `--fast=N`, or `None` when the oracle is absent.
+fn reference_frame(reference: &Path, dir: &Path, file: &str, acceleration: i32) -> Vec<u8> {
+    let output = Command::new(reference)
+        .args([&format!("--fast={}", acceleration), "-q", "-c", file])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .output()
+        .expect("the reference must run");
+    assert!(
+        output.status.success(),
+        "the reference refused --fast={}: {}",
+        acceleration,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+/// Whether the oracle is the multithreaded build.
+///
+/// A multithreaded `zstd` splits a frame into jobs and writes different bytes from the
+/// single-threaded build this port is measured against, even with `-T1`; the note is printed by
+/// `-vvvv` before the first block. Where the checkout only has that binary, the parity half of the
+/// two tests below cannot say anything, so it says so instead of comparing against the wrong
+/// oracle - their clamp assertions still run.
+fn reference_is_multithreaded(reference: &Path, dir: &Path, file: &str) -> bool {
+    let output = Command::new(reference)
+        .args(["-vvvv", "-q", "-c", file])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .output()
+        .expect("the reference must run");
+    String::from_utf8_lossy(&output.stderr).contains("worker threads")
+}
+
+/// `--fast=N` for N above the legacy 999 must produce the reference's frame, on every size.
+///
+/// The pattern is `Scratch::input`'s - the same periodic stream the reference's `playTests.sh`
+/// fixtures use - so this also pins the *non-monotonic* part of the curve: `--fast=1024` aliases
+/// against the period and produces a much smaller frame than 1000, and both sides have to agree.
+/// Before ZSTD-4.42 every level above 999 was clamped to 999 here, so 1000 and up were byte-equal
+/// to 999 instead of to the reference.
+#[test]
+fn fast_levels_above_999_match_the_reference_on_periodic_input() {
+    let scratch = Scratch::new("fast-axis-periodic");
+    let oracle = reference_binary().filter(|reference| {
+        // The smallest input is enough to read the build's threading mode.
+        scratch.input("probe", 4096);
+        !reference_is_multithreaded(reference, &scratch.path, "probe")
+    });
+    if oracle.is_none() {
+        eprintln!(
+            "reference is unavailable or multithreaded, --fast comparison on periodic input skipped"
+        );
+    }
+    for len in [100_000usize, 2 * 1024 * 1024, 8 * 1024 * 1024] {
+        let name = format!("p{}", len);
+        scratch.input(&name, len);
+        let mut sizes = Vec::new();
+        for acceleration in [999, 1000, 1024, 2000, 10_000, 131_072] {
+            let ours = run(
+                &scratch,
+                &[&format!("--fast={}", acceleration), "-q", "-c", &name],
+            );
+            assert_eq!(
+                0,
+                code(&ours),
+                "--fast={} on {} bytes: {}",
+                acceleration,
+                len,
+                stderr(&ours)
+            );
+            if let Some(reference) = oracle.as_ref() {
+                let theirs = reference_frame(reference, &scratch.path, &name, acceleration);
+                assert_eq!(
+                    theirs, ours.stdout,
+                    "--fast={} differs from the reference on {} bytes of the periodic pattern",
+                    acceleration, len
+                );
+            }
+            sizes.push((acceleration, ours.stdout.len()));
+        }
+        // The clamp's signature: with the limit at 999 every value above it was the 999 frame.
+        let at_999 = sizes.iter().find(|(n, _)| *n == 999).unwrap().1;
+        let at_1000 = sizes.iter().find(|(n, _)| *n == 1000).unwrap().1;
+        assert_ne!(
+            at_999, at_1000,
+            "--fast=1000 must no longer be the 999 frame on {} bytes",
+            len
+        );
+    }
+}
+
+/// The same sweep on a non-periodic source: deterministic xorshift bytes, so there is no period
+/// for the step to alias against and the frames the reference stores raw stay raw.
+///
+/// At these accelerations the fast loop skips more than a kilobyte between probes and this input
+/// has no repetition for it to find, so what the test pins is that the wider axis reaches the
+/// encoder unchanged and that both binaries agree on the stored frames - a clamp at 999 cannot be
+/// seen here, which is why the periodic test above exists; a matcher change that picked up a
+/// spurious match would be.
+#[test]
+fn fast_levels_above_999_match_the_reference_on_non_periodic_input() {
+    let scratch = Scratch::new("fast-axis-noise");
+    let oracle = reference_binary().filter(|reference| {
+        scratch.input("probe", 4096);
+        !reference_is_multithreaded(reference, &scratch.path, "probe")
+    });
+    if oracle.is_none() {
+        eprintln!(
+            "reference is unavailable or multithreaded, --fast comparison on non-periodic input skipped"
+        );
+    }
+    for len in [100_000usize, 2 * 1024 * 1024, 8 * 1024 * 1024] {
+        let name = format!("n{}", len);
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let data: Vec<u8> = (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect();
+        fs::write(scratch.file(&name), &data).expect("write non-periodic input");
+
+        for acceleration in [999, 1000, 1024, 2000, 10_000, 131_072] {
+            let ours = run(
+                &scratch,
+                &[&format!("--fast={}", acceleration), "-q", "-c", &name],
+            );
+            assert_eq!(
+                0,
+                code(&ours),
+                "--fast={} on {} bytes: {}",
+                acceleration,
+                len,
+                stderr(&ours)
+            );
+            if let Some(reference) = oracle.as_ref() {
+                let theirs = reference_frame(reference, &scratch.path, &name, acceleration);
+                assert_eq!(
+                    theirs, ours.stdout,
+                    "--fast={} differs from the reference on {} bytes of non-periodic input",
+                    acceleration, len
+                );
+            }
+
+            // The frame is still readable by our own decoder, whatever the step did.
+            let decoded = run_in(&scratch.path, &["-d", "-q", "-c"], Some(&ours.stdout));
+            assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+            assert_eq!(data, decoded.stdout);
+        }
+    }
 }

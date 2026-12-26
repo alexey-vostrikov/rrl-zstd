@@ -1385,6 +1385,26 @@ mod tests {
             .collect()
     }
 
+    /// `--patch-from` raises the ceiling like `--ultra`; `--patch-apply` is `-d` with the
+    /// decoder's memory ceiling. Both name the same file, and neither touches `-D`'s field.
+    #[test]
+    fn a_patch_names_one_file_and_its_direction() {
+        let from = parsed(&["-9", "--patch-from=old", "new"]);
+        assert_eq!(Some(PathBuf::from("old")), from.patch_from);
+        assert!(from.ultra, "--patch-from sets ultra");
+        assert_eq!(Mode::Compress, from.mode);
+        assert_eq!(None, from.dictionary);
+
+        let apply = parsed(&["--patch-apply", "old", "p.zst"]);
+        assert_eq!(Some(PathBuf::from("old")), apply.patch_from);
+        assert_eq!(Mode::Decompress, apply.mode);
+        assert_eq!(Some(1u32 << 31), apply.memory_limit);
+
+        // A later `-M` wins, as it does in the reference: both assign while walking the list.
+        let limited = parsed(&["--patch-apply=old", "-M", "64M", "p.zst"]);
+        assert_eq!(Some(64 * 1024 * 1024), limited.memory_limit);
+    }
+
     #[test]
     fn a_numeric_level_is_one_argument() {
         assert_eq!(Level::Numeric(19), parsed(&["-19", "f"]).level);
@@ -1459,8 +1479,19 @@ mod tests {
         // `-99` is reduced to 19 without `--ultra` and to 22 with it.
         assert_eq!(Level::Numeric(19), parsed(&["-99", "f"]).level);
         assert_eq!(Level::Numeric(22), parsed(&["-99", "--ultra", "f"]).level);
-        // `--fast=200000` is accepted and clamped to 999.
-        assert_eq!(Level::Fast(999), parsed(&["--fast=200000", "f"]).level);
+        // `--fast=200000` is accepted and clamped to `(U32)-ZSTD_minCLevel()` = 131072
+        // (`zstdcli.c:1179-1183`), not to the legacy format's 999.
+        assert_eq!(Level::Fast(131_072), parsed(&["--fast=200000", "f"]).level);
+        assert_eq!(
+            Level::Fast(131_072),
+            parsed(&["--fast=131072", "f"]).level,
+            "the reference's floor is accepted unchanged"
+        );
+        assert_eq!(
+            Level::Fast(131_072),
+            parsed(&["--fast=131073", "f"]).level,
+            "one past the floor is clamped too"
+        );
         // A number that does not fit is an error with the reference's own sentence.
         let error = parse([std::ffi::OsString::from("-5000000000")]).unwrap_err();
         assert!(error.message().contains("overflows 32-bit"), "{}", error);
@@ -1497,12 +1528,9 @@ mod tests {
     #[test]
     fn frame_changing_keys_are_refused() {
         #[allow(unused_mut)]
-        let mut cases: Vec<(Vec<&str>, &str)> = vec![
-            (vec!["--long=32", "f"], "--long"),
-            (vec!["--adapt", "f"], "--adapt"),
-            (vec!["-B1024", "f"], "-B"),
-            (vec!["--rsyncable", "f"], "--rsyncable"),
-        ];
+        // `--adapt` is not here: a no-MT reference accepts it, clamps the bounds and produces the
+        // same frame, and this parser now does the same - see `adapt_is_clamped_like_the_reference`.
+        let mut cases: Vec<(Vec<&str>, &str)> = vec![(vec!["--long=32", "f"], "--long")];
         // `--format=gzip` and `--format=lz4` are only refusable when their feature is compiled out;
         // with it, the format is written and the test below pins the value that is still refused.
         #[cfg(not(feature = "zlib"))]
@@ -1511,6 +1539,113 @@ mod tests {
         cases.push((vec!["--format=lz4", "f"], "--format"));
         for (args, key) in cases {
             assert_eq!(vec![key], refused(&args), "{args:?} must refuse {key}");
+        }
+    }
+
+    /// `--adapt[=min=#,max=#]` as the no-MT reference resolves it; every expected pair below was
+    /// measured with `-vvvv` against `/tmp/ref-nomt/zstd` 1.6.0. A bare flag keeps
+    /// `ZSTD_minCLevel()`/`ZSTD_maxCLevel()`, and each bound is clamped on its own before the
+    /// `min > max` comparison, so `min=200000` alone is 22, not a refusal.
+    #[test]
+    fn adapt_is_clamped_like_the_reference() {
+        for (text, expected) in [
+            ("--adapt", (-131_072, 22)),
+            ("--adapt=min=-200000", (-131_072, 22)),
+            ("--adapt=max=-200000", (-131_072, -131_072)),
+            ("--adapt=min=200000", (22, 22)),
+            ("--adapt=min=-200000,max=-200000", (-131_072, -131_072)),
+            ("--adapt=min=1,max=200000", (1, 22)),
+            ("--adapt=min=200000,max=200000", (22, 22)),
+            ("--adapt=min=9,max=9", (9, 9)),
+            // `readIntFromChar` carries `readU32FromCharChecked`'s suffixes: `1K` is 1024, which
+            // the clamp then reduces to 22; `K` alone is zero.
+            ("--adapt=min=K", (0, 22)),
+            ("--adapt=min=1K", (22, 22)),
+            ("--adapt=min=-1K", (-1024, 22)),
+            ("--adapt=min=1KiB,max=2MiB", (22, 22)),
+            ("--adapt=min=2,max=2MiB", (2, 22)),
+            ("--adapt=min=", (0, 22)),
+        ] {
+            let options = parsed(&[text, "f"]);
+            assert_eq!(Some(expected), options.adapt, "{text}");
+            assert!(
+                options.refusals().is_empty(),
+                "{text} must not be refused: {:?}",
+                options.refusals()
+            );
+        }
+        assert_eq!(None, parsed(&["f"]).adapt, "no flag, no range");
+    }
+
+    /// `zstdcli.c:1649-1650` pulls the level into the clamped range even in a build that never
+    /// adapts. Measured: `--adapt=min=1,max=5 -19` and `-5` produce the same 2 MB frame, and
+    /// `-19` alone does not.
+    #[test]
+    fn adapt_pulls_the_level_into_its_range() {
+        let mut inside = parsed(&["-3", "--adapt", "f"]);
+        resolve(&mut inside);
+        assert_eq!(Level::Numeric(3), inside.level, "the default range holds 3");
+
+        let mut narrowed = parsed(&["-19", "--adapt=min=1,max=5", "f"]);
+        resolve(&mut narrowed);
+        assert_eq!(Level::Numeric(5), narrowed.level);
+
+        let mut raised = parsed(&["-19", "--adapt=min=200000", "f"]);
+        resolve(&mut raised);
+        assert_eq!(Level::Numeric(22), raised.level);
+
+        let mut fast = parsed(&["--fast=5", "--adapt=min=1,max=2", "f"]);
+        resolve(&mut fast);
+        assert_eq!(
+            Level::Numeric(1),
+            fast.level,
+            "-5 is below the range, so it becomes 1"
+        );
+
+        // The ceiling-only range runs at the reference's floor, -131072: the same number the
+        // fast axis now reaches.
+        let mut floored = parsed(&["--adapt=max=-200000", "f"]);
+        resolve(&mut floored);
+        assert_eq!(Level::Numeric(-131_072), floored.level);
+    }
+
+    /// The two failure shapes `parseAdaptParameters` has: a malformed or incoherent range is
+    /// `badUsage` - the whole argument and the usage block - while a number past `INT_MAX` exits
+    /// from `readIntFromChar` with its own sentence. Both measured against the no-MT reference.
+    #[test]
+    fn adapt_refuses_what_the_reference_refuses() {
+        for text in [
+            "--adapt=min=9,max=1",
+            "--adapt=",
+            "--adapt=min=1,max=",
+            "--adapt=min=1,maxx=2",
+            "--adapt=min=+5",
+            "--adapt=min=1,",
+            "--adapt=min=1,junk",
+            "--adapt=1",
+        ] {
+            let error = parse([text.into(), "f".into()]).unwrap_err();
+            assert_eq!(
+                format!("Incorrect parameter: {text} "),
+                error.message(),
+                "{text}"
+            );
+        }
+        // 3 000 000 000 fits a `u32` but not an `int`; 4G overflows the 32-bit accumulator's
+        // shift. Both are `readIntFromChar`'s sentence, trailing space included.
+        for text in [
+            "--adapt=max=3000000000",
+            "--adapt=min=3000000000",
+            "--adapt=min=4G",
+            "--adapt=min=99999999999999999999",
+            "--adapt=min=-3000000000",
+        ] {
+            let error = parse([text.into(), "f".into()]).unwrap_err();
+            assert_eq!(
+                "error: numeric value overflows 32-bit int ",
+                error.message(),
+                "{text}"
+            );
         }
     }
 
@@ -1610,14 +1745,48 @@ mod tests {
         assert!(options.refusals().is_empty());
         // `-M` is enforced now rather than recorded: it resolves to a window ceiling.
         assert_eq!(Some(1 << 30), options.memory_limit);
-        let mut seen: Vec<&str> = options.unsupported.iter().map(|(key, _, _)| *key).collect();
-        seen.sort_unstable();
-        // Sorted by byte: `--` sorts before `-T` because its second byte is `-`.
-        assert_eq!(vec!["--sparse", "-T"], seen);
+        assert_eq!(Some(4), options.threads);
+        let seen: Vec<&str> = options.unsupported.iter().map(|(key, _, _)| *key).collect();
+        assert_eq!(vec!["--sparse"], seen);
         assert!(options
             .unsupported
             .iter()
             .all(|(_, effect, _)| *effect == Effect::None));
+    }
+
+    /// The threading keys behave as they do in a reference build without `ZSTD_MULTITHREAD`: the
+    /// numbers are accepted, the default is one worker, and only an explicit zero conflicts with
+    /// `--rsyncable`. `-B` is `--jobsize`, not a benchmark-only refusal.
+    #[test]
+    fn threading_keys_are_accepted_like_a_no_mt_reference() {
+        let default = parsed(&["f"]);
+        assert_eq!(None, default.threads);
+        assert_eq!(1, default.effective_threads());
+        assert!(!default.rsyncable_conflict());
+
+        let aliases = parsed(&["-T0", "--jobsize=1M", "--auto-threads=physical", "f"]);
+        assert_eq!(Some(0), aliases.threads);
+        assert_eq!(Some(1024 * 1024), aliases.block_size);
+        assert_eq!(0, aliases.effective_threads());
+
+        let single = parsed(&["--single-thread", "--rsyncable", "f"]);
+        assert_eq!(Some(0), single.threads);
+        assert!(!single.threads_non1, "--single-thread is not a -T spelling");
+        assert!(single.rsyncable_conflict());
+
+        assert!(parsed(&["-T0", "f"]).threads_non1);
+        assert!(!parsed(&["-T1", "f"]).threads_non1);
+        assert!(!parsed(&["-T2", "-T1", "f"]).threads_non1);
+        assert!(parsed(&["--threads=2", "f"]).threads_non1);
+
+        // A job size is accepted on its own; with the default worker it is not a conflict.
+        assert!(parsed(&["--rsyncable", "-B512K", "f"])
+            .refusals()
+            .is_empty());
+        assert!(!parsed(&["--rsyncable", "-B512K", "f"]).rsyncable_conflict());
+        assert!(parsed(&["--threads=2", "-B1048576", "f"])
+            .refusals()
+            .is_empty());
     }
 
     /// Every key the reference documents is classified. The list comes from the reference's own

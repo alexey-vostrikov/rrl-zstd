@@ -38,6 +38,41 @@ use crate::io::{Read, Write};
 use alloc::vec::Vec;
 use core::convert::TryFrom;
 
+/// What can go wrong while writing a frame.
+///
+/// The encoder has exactly one failure it can hit: the drain refuses a write. The reference reports
+/// that as `ZSTD_error_dstSize_tooSmall`, and a caller handing the encoder a fixed-size buffer needs
+/// to see it as a value - a panic in a build configured with `panic = "abort"` does not unwind, it
+/// ends the process.
+///
+/// Kept separate from [`compress`], which returns `()` and has done so through the published 0.9
+/// line: changing that signature is a breaking change and belongs in a major version, while a new
+/// function beside it breaks nothing.
+#[derive(Debug)]
+pub enum EncodingError {
+    /// The drain rejected a write: the destination is full, closed, or otherwise unusable.
+    Destination(crate::io::Error),
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for EncodingError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            EncodingError::Destination(source) => Some(source),
+        }
+    }
+}
+
+impl core::fmt::Display for EncodingError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            EncodingError::Destination(error) => {
+                write!(f, "the sink refused the write: {error}")
+            }
+        }
+    }
+}
+
 /// Convenience function to compress some source into a target without reusing any resources of the compressor
 /// ```rust
 /// use ruzstd::encoding::{compress, CompressionLevel};
@@ -50,6 +85,25 @@ pub fn compress<R: Read, W: Write>(source: R, target: W, level: CompressionLevel
     frame_enc.set_source(source);
     frame_enc.set_drain(target);
     frame_enc.compress();
+}
+
+/// [`compress`], but a destination that refuses a write is reported rather than panicked on.
+///
+/// ```rust
+/// use ruzstd::encoding::{try_compress, CompressionLevel};
+/// let data: &[u8] = &[0,0,0,0,0,0,0,0,0,0,0,0];
+/// let mut target = Vec::new();
+/// try_compress(data, &mut target, CompressionLevel::Fastest).expect("there is enough room in the Vec");
+/// ```
+pub fn try_compress<R: Read, W: Write>(
+    source: R,
+    target: W,
+    level: CompressionLevel,
+) -> Result<(), EncodingError> {
+    let mut frame_enc = FrameCompressor::new(level);
+    frame_enc.set_source(source);
+    frame_enc.set_drain(target);
+    frame_enc.try_compress()
 }
 
 /// Convenience function to compress some source into a Vec without reusing any resources of the compressor

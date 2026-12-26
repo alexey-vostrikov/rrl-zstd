@@ -1751,6 +1751,16 @@ struct DFastWindow {
     segment_start: usize,
     /// The input is one contiguous run (ZSTDMT job / one-shot), not the CLI's sliding buffer.
     contiguous: bool,
+    /// Absolute position of the current frame's first data byte.
+    ///
+    /// The reference starts every frame with an empty window, so its lowest addressable index is
+    /// the frame's first byte. A reused compressor keeps one buffer and one pair of tables across
+    /// frames, with absolute positions that only grow; this is the bound that keeps a candidate
+    /// or a repeat from reaching back into the previous frame, and it is also why the tables can
+    /// be left as they are instead of being zeroed per frame.
+    frame_start: usize,
+    /// Whether the next appended block opens a frame, in which case it sets [`Self::frame_start`].
+    frame_opens: bool,
 }
 
 impl DFastWindow {
@@ -1780,7 +1790,29 @@ impl DFastWindow {
             dict_end: 0,
             segment_start: WINDOW_START_INDEX,
             contiguous: false,
+            frame_start: 0,
+            frame_opens: true,
         }
+    }
+
+    /// Start a new frame in the same buffer and tables.
+    ///
+    /// Nothing is cleared: positions are absolute and only grow, so every entry written by an
+    /// earlier frame lies below the new frame's [`Self::frame_start`] and is rejected by the
+    /// search's low bound. Only the per-frame fields are reset here. When the absolute positions
+    /// would no longer fit the tables' `u32`, the window is rebuilt instead - a frame boundary is
+    /// the one place where throwing the history away costs nothing.
+    fn begin_frame(&mut self) {
+        if self.dropped + self.buf.len() + SLICE_SIZE >= u32::MAX as usize {
+            *self = Self::with_hash_logs(self.window, self.mls, self.hbits_l, self.hbits_s);
+            return;
+        }
+        self.cur_len = 0;
+        self.next_to_update = self.dropped + self.buf.len();
+        self.dict_low = 0;
+        self.dict_end = 0;
+        self.segment_start = WINDOW_START_INDEX;
+        self.frame_opens = true;
     }
 
     /// The block being compressed: what a raw block has to reproduce verbatim.
@@ -3024,6 +3056,39 @@ impl MatchGeneratorDriver {
     /// `reset` is a thin wrapper over this, so the level path and the explicit path cannot drift
     /// apart. This is the entry point a parameter search uses: it has no level to name.
     pub(crate) fn reset_with(&mut self, parameters: &CompressionParameters) {
+        self.reset_impl(parameters, None);
+    }
+
+    /// Reset for a new frame, keeping the dfast window across frames when nothing about it
+    /// changes.
+    ///
+    /// The tables are zeroed once, not once per frame. Positions are absolute and only grow, and
+    /// the search's low bound is the frame's first byte, so every entry an earlier frame wrote is
+    /// below that bound and is rejected - the clearing was only ever making the bound implicit.
+    /// A frame with a dictionary, or with long-distance matching, rebuilds the window: those paths
+    /// index history that a frame boundary must not keep as an ordinary candidate source.
+    pub(crate) fn reset_for_frame(
+        &mut self,
+        parameters: &CompressionParameters,
+        keep_flat_window: bool,
+    ) {
+        let keep = keep_flat_window
+            && parameters.strategy == super::parameters::Strategy::DFast
+            && self.match_generator.ldm.is_none()
+            && self.match_generator.dfast_parameters.as_ref() == Some(parameters)
+            && self.match_generator.dfast.is_some();
+        let kept = if keep {
+            self.match_generator.dfast.take().map(|mut window| {
+                window.begin_frame();
+                window
+            })
+        } else {
+            None
+        };
+        self.reset_impl(parameters, kept);
+    }
+
+    fn reset_impl(&mut self, parameters: &CompressionParameters, kept_dfast: Option<DFastWindow>) {
         // Fail before touching any state: a strategy this crate cannot run is a configuration
         // error, and the whole point of naming `btopt`, `btultra` and `btultra2` in `Strategy` is
         // that a level built from them says so instead of quietly running a weaker search under
@@ -3078,18 +3143,23 @@ impl MatchGeneratorDriver {
         // dfast's short table is keyed on the same `min_match` bytes the reference calls `mls`,
         // and the two table sizes are the row's `hashLog` (long) and `chainLog` (short).
         self.match_generator.dfast = if parameters.strategy.uses_dfast_window() {
-            Some(match (parameters.hash_log, parameters.chain_log) {
-                (None, None) => DFastWindow::new(window, min_match),
-                (hash_log, chain_log) => DFastWindow::with_hash_logs(
-                    window,
-                    min_match,
-                    hash_log.unwrap_or(DFAST_HASH_LOG),
-                    chain_log.unwrap_or(DFAST_CHAIN_LOG),
-                ),
+            Some(match kept_dfast {
+                Some(window) => window,
+                None => match (parameters.hash_log, parameters.chain_log) {
+                    (None, None) => DFastWindow::new(window, min_match),
+                    (hash_log, chain_log) => DFastWindow::with_hash_logs(
+                        window,
+                        min_match,
+                        hash_log.unwrap_or(DFAST_HASH_LOG),
+                        chain_log.unwrap_or(DFAST_CHAIN_LOG),
+                    ),
+                },
             })
         } else {
             None
         };
+        self.match_generator.dfast_parameters =
+            self.match_generator.dfast.as_ref().map(|_| *parameters);
         self.match_generator.search_log = parameters.search_log.unwrap_or(0);
         self.match_generator.window_log = parameters.window_log;
         // `ZSTD_loadDictionaryContent`'s `maxDictSize`. Named levels leave the tables' widths
@@ -3238,6 +3308,15 @@ impl Matcher for MatchGeneratorDriver {
         self.reset_with(parameters);
     }
 
+    fn reset_for_frame(
+        &mut self,
+        parameters: &CompressionParameters,
+        _level: CompressionLevel,
+        keep_flat_window: bool,
+    ) {
+        MatchGeneratorDriver::reset_for_frame(self, parameters, keep_flat_window);
+    }
+
     fn window_size(&self) -> u64 {
         self.match_generator.max_window_size as u64
     }
@@ -3281,6 +3360,18 @@ impl Matcher for MatchGeneratorDriver {
         self.match_generator.streaming_slides = enabled;
     }
 
+    fn set_stream_segments_exact(&mut self, enabled: bool) {
+        MatchGeneratorDriver::set_stream_segments_exact(self, enabled);
+    }
+
+    fn reset_stream_segment(&mut self) {
+        MatchGeneratorDriver::reset_stream_segment(self);
+    }
+
+    fn note_loaded_block(&mut self, len: usize) {
+        MatchGeneratorDriver::note_loaded_block(self, len);
+    }
+
     fn get_next_space(&mut self) -> Vec<u8> {
         self.take_pooled(self.slice_size)
     }
@@ -3306,7 +3397,7 @@ impl Matcher for MatchGeneratorDriver {
             // The flat-window strategies copy the block into their own buffer, so the caller's
             // vector goes straight back to the pool - and it is not zeroed, because the
             // next reader overwrites it before looking at it.
-            self.match_generator.commit_flat_window(&space);
+            self.match_generator.commit_flat_window(&space, None);
             vec_pool.push(space);
             return;
         }
@@ -3384,6 +3475,28 @@ impl Matcher for MatchGeneratorDriver {
 }
 
 impl MatchGeneratorDriver {
+    /// Follow the buffered stream's real input-buffer boundaries, not a fixed period.
+    fn set_stream_segments_exact(&mut self, enabled: bool) {
+        self.match_generator.stream_segments_exact = enabled;
+        self.match_generator.stream_segment_pos = 0;
+        self.match_generator.stream_segment_pending_opens = false;
+    }
+
+    /// Start a new frame's input-buffer accounting.
+    fn reset_stream_segment(&mut self) {
+        self.match_generator.stream_segment_pos = 0;
+        self.match_generator.stream_segment_pending_opens = false;
+    }
+
+    /// Record one freshly loaded block, the reference's `inBuffPos` advance.
+    ///
+    /// This is called from `read_block_from` once per loaded block, before the block may be split
+    /// into several encoded pieces. Advancing per encoded piece would open segments inside a
+    /// block the reference treated as one input-buffer step.
+    pub(crate) fn note_loaded_block(&mut self, len: usize) {
+        self.match_generator.note_loaded_block(len);
+    }
+
     /// Turn the long-distance matcher on or off for the next frame.
     ///
     /// `None` is the reference's default (`ldmFlag = 0`); `--long=N` is what fills the parameters
@@ -4100,7 +4213,7 @@ pub(crate) struct MatchGenerator {
     /// a bounds check each time. Only [`Self::reserve`] can remove entries, and it removes from
     /// the front, so the last entry's length changes only when one is pushed.
     last_entry_len: usize,
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, test))]
     concat_window: Vec<u8>,
     /// Index in the last slice that we already processed
     suffix_idx: usize,
@@ -4210,6 +4323,12 @@ pub(crate) struct MatchGenerator {
     /// different key lengths and a different probe order, and folding the two loops together would
     /// make the fast level pay for branches it never takes.
     dfast: Option<DFastWindow>,
+    /// The parameters `dfast` was built for.
+    ///
+    /// A frame's window and both tables are rebuilt from these; when a reused compressor comes
+    /// back with the same row there is nothing to rebuild, and the window is kept instead. See
+    /// [`MatchGeneratorDriver::reset_impl`].
+    dfast_parameters: Option<CompressionParameters>,
     /// The reference's binary tree, present only when the level searches through one
     /// (`btlazy2`).
     ///
@@ -4325,6 +4444,21 @@ pub(crate) struct MatchGenerator {
     /// emulates: `true` (the historical behaviour) for `--single-thread`, `false` for the
     /// multithreaded layout.
     streaming_slides: bool,
+    /// Whether segment boundaries follow the buffered stream's actual block lengths.
+    ///
+    /// The fixed `window + blockSize` period is right only when every block is the maximum size.
+    /// `ZSTD_compressStream2` advances its `inBuffPos` by the *actual* block length (a flush can
+    /// make it anything), and wraps the buffer only once `inBuffPos` passes the window. With
+    /// 50 000-byte flushes the reference therefore opens a new segment at 2 100 000, where the
+    /// fixed period would put it at 2 228 224. The row finder's insertion cursor and extDict
+    /// lifetime move with it, and one wrong candidate is enough to change a literal count.
+    stream_segments_exact: bool,
+    /// Bytes consumed in the current input buffer, the reference's `inBuffPos` at a block end.
+    stream_segment_pos: usize,
+    /// Whether the current loaded block starts a fresh input buffer, set when the previous loaded
+    /// block ended past the window. Consumed by the first `add_data` of that block, so the
+    /// carried pieces of a split block do not each consume it.
+    stream_segment_pending_opens: bool,
 }
 
 impl MatchGenerator {
@@ -4341,6 +4475,24 @@ impl MatchGenerator {
         self.rep = rep;
     }
 
+    /// Record one freshly loaded block in the reference's `inBuffPos`.
+    ///
+    /// The reference wraps when `inBuffPos + blockSizeMax > inBuffSize`, with
+    /// `inBuffSize = window + blockSizeMax`. Equivalently, after a block ends past the window the
+    /// *next* loaded block starts the fresh buffer. The flag is left for the first `add_data` of
+    /// that block; a block split into several encoded pieces still counts as one load.
+    fn note_loaded_block(&mut self, len: usize) {
+        if !self.stream_segments_exact {
+            return;
+        }
+        let opens = self.stream_segment_pos > self.max_window_size;
+        if opens {
+            self.stream_segment_pos = 0;
+        }
+        self.stream_segment_pending_opens = opens;
+        self.stream_segment_pos += len;
+    }
+
     /// max_size defines how many bytes will be used at most in the window used for matching
     fn new(max_size: usize) -> Self {
         Self {
@@ -4350,7 +4502,7 @@ impl MatchGenerator {
             flat_dropped: 0,
             window_size: 0,
             last_entry_len: 0,
-            #[cfg(debug_assertions)]
+            #[cfg(any(debug_assertions, test))]
             concat_window: Vec::new(),
             suffix_idx: 0,
             last_idx_in_sequence: 0,
@@ -4379,6 +4531,7 @@ impl MatchGenerator {
             rep: crate::encoding::offset_history::INITIAL_REP_OFFSETS,
             fast: None,
             dfast: None,
+            dfast_parameters: None,
             bt: None,
             hc: None,
             // Conservative default for the paths that never call the setup below: filling the
@@ -4389,6 +4542,9 @@ impl MatchGenerator {
             search_log: 0,
             window_log: 21,
             streaming_slides: true,
+            stream_segments_exact: false,
+            stream_segment_pos: 0,
+            stream_segment_pending_opens: false,
             dictionary_start: 0,
             dictionary_end: 0,
             source_start: WINDOW_START_INDEX,
@@ -4407,7 +4563,7 @@ impl MatchGenerator {
         // last block because of exactly that.
         self.flat.clear();
         self.flat_dropped = 0;
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, test))]
         self.concat_window.clear();
         self.suffix_idx = 0;
         self.last_idx_in_sequence = 0;
@@ -4427,6 +4583,7 @@ impl MatchGenerator {
         self.rep = crate::encoding::offset_history::INITIAL_REP_OFFSETS;
         self.fast = None;
         self.dfast = None;
+        self.dfast_parameters = None;
         self.bt = None;
         self.hc = None;
         self.greedy = false;
@@ -4491,7 +4648,7 @@ impl MatchGenerator {
             // is how the reference splits matches past the length code's reach.
             if let Some((offset, remaining, off_base)) = self.pending_long.take() {
                 let chunk = remaining.min(MAX_MATCH_LEN);
-                #[cfg(debug_assertions)]
+                #[cfg(any(debug_assertions, test))]
                 self.debug_check_match(self.suffix_idx, offset, chunk);
                 self.suffix_idx += chunk;
                 self.last_idx_in_sequence = self.suffix_idx;
@@ -4737,7 +4894,7 @@ impl MatchGenerator {
                         start = self.suffix_idx;
                     }
                 }
-                #[cfg(debug_assertions)]
+                #[cfg(any(debug_assertions, test))]
                 self.debug_check_match(start, offset, match_len);
                 self.store_match(
                     handle_sequence,
@@ -5408,13 +5565,21 @@ impl MatchGenerator {
         Some((offset, match_len))
     }
 
-    /// Verify in debug builds that the chosen match really describes the data.
+    /// Verify that the chosen match really describes the data: in debug builds, and in the
+    /// lib's own test build, which is where `cargo test --release` runs.
     ///
     /// The offset arithmetic spans several window entries, so a mistake there would
     /// otherwise surface only as a block that decodes into garbage - possibly not
     /// even in our own tests, because the encoder and decoder would be wrong in
     /// matching ways only if they shared the bug.
-    #[cfg(debug_assertions)]
+    ///
+    /// `test` has to be in the condition, not only `debug_assertions`: without it the
+    /// function and its window mirror do not exist in a release test build, and the seven
+    /// call sites in the tests below do not compile - which is how the release test run
+    /// went unexercised. The gate is per crate: integration tests link the lib built
+    /// without `cfg(test)`, so they still run unchecked, exactly as a production release
+    /// binary does.
+    #[cfg(any(debug_assertions, test))]
     fn debug_check_match(&self, match_start: usize, offset: usize, match_len: usize) {
         let last = self.window.last().unwrap();
         let unprocessed = last.data.len() - match_start;
@@ -5423,7 +5588,12 @@ impl MatchGenerator {
             return;
         }
         let start = self.concat_window.len() - unprocessed - offset;
-        debug_assert_eq!(
+        // `assert_eq!`, not `debug_assert_eq!`: the latter compiles to nothing without
+        // `debug_assertions`, so in the release test build the check would return quietly and
+        // the three `should_panic` tests below would pass for the wrong reason. The function
+        // itself is only compiled under `cfg(any(debug_assertions, test))`, so this assertion
+        // is absent from every build that ships.
+        assert_eq!(
             &self.concat_window[start..start + match_len],
             &last.data[match_start..match_start + match_len],
             "match at offset {offset} does not describe the data"
@@ -6446,7 +6616,8 @@ impl MatchGenerator {
         // alone misses it, and level 13/19 frames stayed a byte short at 20 KB and 50 KB.
         let source_start = self.source_start;
         let opens_segment = self.block_opens_segment
-            || (self.streaming_slides
+            || (!self.stream_segments_exact
+                && self.streaming_slides
                 && abs_block_start > source_start
                 && (abs_block_start - source_start).is_multiple_of(window_bytes + block_bytes));
         if opens_segment && abs_block_start > WINDOW_START_INDEX {
@@ -7315,6 +7486,8 @@ impl MatchGenerator {
             dict_end,
             segment_start,
             contiguous,
+            frame_start,
+            frame_opens,
         } = core::mem::take(dfast);
         let block_end = buf.len();
         let block_start = block_end - cur_len;
@@ -7343,7 +7516,12 @@ impl MatchGenerator {
         let dict_start = if dict_end != 0 {
             dict_low.max(WINDOW_START_INDEX)
         } else {
-            end_abs.saturating_sub(window).max(WINDOW_START_INDEX)
+            // The frame's first byte is the lowest index a candidate may name; a reused
+            // compressor's buffer still holds the frames before it.
+            end_abs
+                .saturating_sub(window)
+                .max(frame_start)
+                .max(WINDOW_START_INDEX)
         };
         let dict_limit = segment_start.max(WINDOW_START_INDEX);
         let ext_dict = (dict_start < dict_limit).then_some((dict_start, dict_limit));
@@ -7618,10 +7796,14 @@ impl MatchGenerator {
             // A loaded dictionary overrides that bound: `ZSTD_getLowestPrefixIndex` returns
             // `window.dictLimit` while one is valid, so the whole dictionary is reachable even
             // though it sits further back than `maxDistance` from the end of the block.
+            // `ZSTD_getLowestPrefixIndex` measured from this block's end, with the frame's first
+            // byte as the floor: a frame is a fresh window in the reference, and reusing one
+            // buffer across frames must not let a candidate reach into the frame before it.
+            let frame_low = frame_start.saturating_sub(dropped);
             let window_low = if dict_end != 0 {
                 dict_low.saturating_sub(dropped)
             } else {
-                iend.saturating_sub(window)
+                iend.saturating_sub(window).max(frame_low)
             };
 
             // `U32 const maxRep = current - windowLow` at the block's *first* position: a repeat
@@ -7631,7 +7813,8 @@ impl MatchGenerator {
             let mut saved1 = 0usize;
             let mut saved2 = 0usize;
             {
-                let max_rep = core::cmp::min(dropped + ip, window);
+                // `current - windowLow` in the reference's frame-relative coordinates.
+                let max_rep = core::cmp::min((dropped + ip).saturating_sub(frame_start), window);
                 if rep[1] as usize > max_rep {
                     saved2 = rep[1] as usize;
                     rep[1] = 0;
@@ -7927,6 +8110,8 @@ impl MatchGenerator {
             dict_end,
             segment_start,
             contiguous,
+            frame_start,
+            frame_opens,
         };
         iend - block_start
     }
@@ -8043,7 +8228,7 @@ impl MatchGenerator {
 
     /// Hand a block to whichever flat-window strategy is running, which needs no window entry and
     /// no suffix store. Separate from [`Self::add_data`] so the slow path keeps its arguments.
-    fn commit_flat_window(&mut self, data: &[u8]) {
+    fn commit_flat_window(&mut self, data: &[u8], exact_segment_opens: Option<bool>) {
         let streaming_slides = self.streaming_slides;
         let window = self.max_window_size;
         let source_start = self.source_start;
@@ -8072,13 +8257,15 @@ impl MatchGenerator {
             // port's held 130 800.
             if self.ldm.is_some() {
                 let block_start = fast.dropped + fast.buf.len() - data.len();
-                if Self::slides_at_now(
-                    streaming_slides,
-                    block_start,
-                    source_start,
-                    window,
-                    core::cmp::min(SLICE_SIZE, window),
-                ) {
+                if exact_segment_opens.unwrap_or_else(|| {
+                    Self::slides_at_now(
+                        streaming_slides,
+                        block_start,
+                        source_start,
+                        window,
+                        core::cmp::min(SLICE_SIZE, window),
+                    )
+                }) {
                     // `ZSTD_compressContinue_internal`: when the source is not contiguous with
                     // the previous block, `ZSTD_window_update` returns 0 and the reference does
                     // `ms->nextToUpdate = ms->window.dictLimit`. The CLI's input buffer is
@@ -8102,6 +8289,12 @@ impl MatchGenerator {
         if let Some(dfast) = self.dfast.as_mut() {
             dfast.append(data, window);
             dfast.cur_len = data.len();
+            if dfast.frame_opens {
+                // `append` has put the block at the end of the buffer; its first byte is the
+                // frame's first byte, the lowest index any candidate or repeat may name.
+                dfast.frame_start = dfast.dropped + dfast.buf.len() - data.len();
+                dfast.frame_opens = false;
+            }
             // `ZSTD_window_update` on a non-contiguous chunk: `window.dictLimit` becomes the new
             // segment's first byte. This is the value the extDict block compressor compares its
             // candidates against, so it has to follow the same `window + blockSize` period the
@@ -8118,13 +8311,15 @@ impl MatchGenerator {
             }
             let block_bytes = SLICE_SIZE.min(window);
             if window > block_bytes
-                && Self::slides_at_now(
-                    streaming_slides,
-                    block_start,
-                    source_start,
-                    window,
-                    block_bytes,
-                )
+                && exact_segment_opens.unwrap_or_else(|| {
+                    Self::slides_at_now(
+                        streaming_slides,
+                        block_start,
+                        source_start,
+                        window,
+                        block_bytes,
+                    )
+                })
             {
                 dfast.segment_start = block_start;
             }
@@ -8145,13 +8340,15 @@ impl MatchGenerator {
             // performs on the 512 KiB fixture match this port's element for element.
             if self.ldm.is_some() {
                 let block_start = dfast.dropped + dfast.buf.len() - data.len();
-                if Self::slides_at_now(
-                    streaming_slides,
-                    block_start,
-                    source_start,
-                    window,
-                    core::cmp::min(SLICE_SIZE, window),
-                ) {
+                if exact_segment_opens.unwrap_or_else(|| {
+                    Self::slides_at_now(
+                        streaming_slides,
+                        block_start,
+                        source_start,
+                        window,
+                        core::cmp::min(SLICE_SIZE, window),
+                    )
+                }) {
                     // The same `ms->nextToUpdate = ms->window.dictLimit` reset as the `fast`
                     // branch above, for the same non-contiguous block.
                     dfast.next_to_update = block_start;
@@ -8181,19 +8378,29 @@ impl MatchGenerator {
         reuse_space: impl FnMut(Vec<u8>, SuffixStore),
     ) {
         let streaming_slides = self.streaming_slides;
+        let len = data.len();
+        let exact_segment_opens = if self.stream_segments_exact {
+            // The first encoded piece consumes the loaded block's answer; the splitter's carried
+            // piece that follows is part of the same reference block and must not open again.
+            let opens = self.stream_segment_pending_opens;
+            self.stream_segment_pending_opens = false;
+            Some(opens)
+        } else {
+            None
+        };
         if self.own_window().is_some() {
             // The fast levels keep neither a window entry nor a suffix store: everything their
             // search needs lives in the flat window. Maintaining both meant copying every
             // block twice and zeroing a block-sized buffer per commit for data that
             // nothing would read.
-            self.commit_flat_window(&data);
+            self.commit_flat_window(&data, exact_segment_opens);
             return;
         }
         assert!(
             self.window.is_empty() || self.suffix_idx == self.window.last().unwrap().data.len()
         );
         self.reserve(data.len(), reuse_space);
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, test))]
         self.concat_window.extend_from_slice(&data);
 
         // The frame's two reserved bytes, so position zero of the input gets index
@@ -8264,7 +8471,6 @@ impl MatchGenerator {
             }
         }
 
-        let len = data.len();
         // The tree spans the whole window, not this block: its positions index `bt_buf`, which holds
         // the blocks joined. Levels 13..=15 have a window of many blocks, and a tree rebuilt per
         // block searched only inside the block it was standing in - twice the frame size on
@@ -8306,8 +8512,10 @@ impl MatchGenerator {
             // `ZSTD_buildSeqStore`, "limited update after a very long match". Done after the trim so
             // that `base` and the buffer agree on what the block's first byte is.
             {
-                let finder = self.row.as_mut().unwrap();
-                let block_start = finder.base + (self.row_buf.len() - data.len());
+                let block_start = {
+                    let finder = self.row.as_ref().unwrap();
+                    finder.base + (self.row_buf.len() - data.len())
+                };
                 // `ZSTD_compressContinue_internal`: `if (!ZSTD_window_update(...))
                 // ms->nextToUpdate = ms->window.dictLimit;` - a non-contiguous chunk makes the whole
                 // previous input buffer the `extDict` and resets the insertion cursor to the new
@@ -8315,13 +8523,17 @@ impl MatchGenerator {
                 // fires at the same block boundaries [`Self::slides_at`] names for the flat-window
                 // strategies. Not resetting it let the cursor lag into the previous segment and the
                 // next fill insert positions the reference never sees.
-                if Self::slides_at_now(
-                    streaming_slides,
-                    block_start,
-                    self.source_start,
-                    self.max_window_size,
-                    SLICE_SIZE.min(self.max_window_size),
-                ) {
+                let opens = exact_segment_opens.unwrap_or_else(|| {
+                    Self::slides_at_now(
+                        streaming_slides,
+                        block_start,
+                        self.source_start,
+                        self.max_window_size,
+                        SLICE_SIZE.min(self.max_window_size),
+                    )
+                });
+                let finder = self.row.as_mut().unwrap();
+                if opens {
                     finder.next_to_insert = block_start;
                 }
                 let behind = block_start.saturating_sub(finder.next_to_insert);
@@ -8377,20 +8589,27 @@ impl MatchGenerator {
             // bytes) -> 1 292 656 (32 bytes) and took offset 1 348 362; ours left 2 498 319 for
             // 1 005 114 and stopped at 18 bytes through 129 231.
             {
-                let block_start = tree.base + (self.bt_buf.len() - data.len());
+                let block_start = {
+                    let tree = self.bt.as_ref().unwrap();
+                    tree.base + (self.bt_buf.len() - data.len())
+                };
                 // `ZSTD_compressContinue_internal`'s cursor reset - see the row finder above. At a
                 // segment start `dictLimit` is the block's own first byte, and with `--long=18` on
                 // 1 000 000 bytes that is source 786 432: the reference's hash3 fill starts there
                 // and cannot see source 786 428, while this port's lagging cursor inserted it and
                 // the HC3 answer at 786 535 became 107 bytes back instead of 1 131 - a different
                 // 3-byte candidate, a different ladder, and a frame one byte short.
-                if Self::slides_at_now(
-                    streaming_slides,
-                    block_start,
-                    self.source_start,
-                    self.max_window_size,
-                    SLICE_SIZE.min(self.max_window_size),
-                ) {
+                let opens = exact_segment_opens.unwrap_or_else(|| {
+                    Self::slides_at_now(
+                        streaming_slides,
+                        block_start,
+                        self.source_start,
+                        self.max_window_size,
+                        SLICE_SIZE.min(self.max_window_size),
+                    )
+                });
+                let tree = self.bt.as_mut().unwrap();
+                if opens {
                     tree.next_to_update = block_start;
                     // `ZSTD_window_update` sets `window.dictLimit` to the new segment's first
                     // byte; `ZSTD_insertDUBT1` uses it as the old segment's end.
@@ -8445,13 +8664,15 @@ impl MatchGenerator {
         // and that belief is wrong by the strict `>` in the comparison above.
         let block_start = self.flat_dropped + self.flat.len() - len;
         let block_bytes = SLICE_SIZE.min(self.max_window_size);
-        let segment_opens = Self::slides_at_now(
-            streaming_slides,
-            block_start,
-            self.source_start,
-            self.max_window_size,
-            block_bytes,
-        );
+        let segment_opens = exact_segment_opens.unwrap_or_else(|| {
+            Self::slides_at_now(
+                streaming_slides,
+                block_start,
+                self.source_start,
+                self.max_window_size,
+                block_bytes,
+            )
+        });
         // A seeded `--patch-from` prefix makes the first source block non-contiguous with the
         // history, whatever its absolute offset. The prefix is the extDict: `lowLimit` is its
         // first byte and `dictLimit` this block's first byte. The lazy family reads
@@ -8534,7 +8755,7 @@ impl MatchGenerator {
             let removed = self.window.remove(0);
             self.last_entry_len = self.window.last().map_or(0, |entry| entry.data.len());
             self.window_size -= removed.data.len();
-            #[cfg(debug_assertions)]
+            #[cfg(any(debug_assertions, test))]
             self.concat_window.drain(0..removed.data.len());
 
             let WindowEntry {
@@ -10718,8 +10939,8 @@ mod window_eviction {
         );
 
         // The debug mirror of the window is trimmed by the same amount, or the offset
-        // arithmetic in `debug_check_match` would point at the wrong bytes.
-        #[cfg(debug_assertions)]
+        // arithmetic in `debug_check_match` would point at the wrong bytes. It exists in the
+        // release test build too, so there is nothing left to gate here.
         assert_eq!(
             300,
             generator.concat_window.len(),

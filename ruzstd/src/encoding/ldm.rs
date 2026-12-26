@@ -6,16 +6,20 @@
 //! level 3 on 8 MB of text: 1 243 243 bytes with the window alone against the reference's
 //! 1 243 525.
 //!
-//! This file is the *finder*: it produces the reference's `RawSeq` list for one block. Feeding
-//! those sequences into the block compressor so the frame matches byte for byte is the second
-//! half and is not done here yet; see the task's remaining steps.
+//! This file is the *finder*: it produces the reference's `RawSeq` list for one block, and
+//! `MatchGenerator` feeds those sequences through `ZSTD_ldm_blockCompress` in both frame layouts.
+//! `print_block_sequences` is only the diagnostic printer behind `instrumentation`; it is not
+//! needed by the encoder itself.
 //!
 //! Why the gear hash: the reference splits the input by a rolling hash that triggers, on average,
 //! once every `2^hashRateLog` bytes, and only at those points does it look for a match. Bits of the
 //! gear hash depend on the last `n` bytes, so it uses high bits to keep the split window near
 //! `minMatchLength`. Copying the mask arithmetic exactly is what makes the split points identical.
-
-#![allow(dead_code)]
+//!
+//! There is deliberately no module-wide `#![allow(dead_code)]`. Every item below is reachable:
+//! the finder and its types from `match_generator.rs`, the printer from `instrumentation`, and
+//! the test helpers from `mod tests`. An item that stops being used gets an item-level decision
+//! and its reason, so "kept for reference parity" stays distinguishable from "forgotten".
 
 /// `ZSTD_ldm_gearTab`, 256 words, copied from `lib/compress/zstd_ldm_geartab.h`.
 ///

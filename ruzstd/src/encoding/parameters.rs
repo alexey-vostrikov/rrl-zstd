@@ -373,10 +373,10 @@ pub const BAND_16K: u64 = 16 * 1024;
 /// The largest window the matcher keeps, in 128 KiB blocks - `windowLog` 27.
 ///
 /// Exposed because a caller that speaks the reference's language (`paramgrill`) has to know where
-/// our window quantisation stops: `set_window_blocks` refuses more than this, and the reference's
-/// `windowLog` 28-31 have no representation here. The count is 1024 rather than the 16 the
-/// parameter table used to assume, because `--long=27` needs a 128 MiB window and the long-distance
-/// matcher allocates by source size, so a smaller input never pays for it.
+/// our window quantisation stops: `set_window_blocks` refuses more than this, and the count is the
+/// format's ceiling - 16 384 blocks of 128 KiB, `windowLog` 31 - so nothing the reference can name
+/// is refused here. The matcher allocates by source size, so a smaller input never pays for the
+/// widest value.
 pub const MAX_WINDOW_BLOCKS: usize = super::match_generator::MAX_WINDOW_BLOCKS;
 
 /// Which parameter row applies to a source of this size.
@@ -671,6 +671,29 @@ impl CompressionParameters {
     /// `hashLog` is 19 where the row gives 20, one bit narrower, and a row of a one-bit-wider
     /// table keeps different entries alive. Measured: with the wider table this crate returns a
     /// six-byte match at offset 19 080 where the reference returns five at 5 676.
+    /// `ZSTD_c_useRowMatchFinder`: force the row finder on or off, or leave the row's answer.
+    ///
+    /// The reference resolves this in `ZSTD_resolveRowMatchFinderMode` (`zstd_compress.c:251`): an
+    /// explicit setting is returned as it stands, while `auto` answers yes only for
+    /// `greedy`/`lazy`/`lazy2` above a 14-bit window. The forcing is honoured only where there is
+    /// something to force - those same three strategies - because for the fast strategies and the
+    /// tree strategies the selector picks a different block compressor entirely and the flag cannot
+    /// change a byte there. That is the reference's behaviour too, not a simplification.
+    ///
+    /// Forcing it *on* below a 14-bit window is a real change and not a memory-only one: the row
+    /// finder and the hash chain reach different candidates for the same position, so the frame
+    /// differs. Forcing it *off* above 14 bits leaves the chain path the port also has.
+    #[must_use]
+    pub const fn with_row_match_finder(self, mode: Option<bool>) -> Self {
+        let mut parameters = self;
+        if let Some(enabled) = mode {
+            if self.strategy.supports_row_finder() {
+                parameters.row_finder = enabled;
+            }
+        }
+        parameters
+    }
+
     pub const fn with_window_log(self, window_log: u32) -> Self {
         let mut parameters = self;
         let mut hash_log = match self.hash_log {

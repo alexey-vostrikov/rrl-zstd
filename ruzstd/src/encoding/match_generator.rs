@@ -88,20 +88,22 @@ const OFF_BASE_FROM_OFFSET: usize = 3;
 /// `3 literals, offset 271, len 4` where this emits eleven literals and skips it.
 const MATCH_ACCEPT_LEN: usize = 4;
 
-/// The largest window the built-in matcher will build: sixteen blocks, i.e. a 2 MiB
-/// window (`windowLog = 21`).
+/// The widest window the built-in matcher will build: 16 384 blocks of 128 KiB, i.e. `windowLog` 31.
 ///
-/// The widest window this matcher can build: 1024 blocks of 128 KiB, i.e. `windowLog` 27.
+/// This is the reference's ceiling - `ZSTD_WINDOWLOG_MAX_64` - so a window the format can express
+/// is a window this matcher can build. `--long` without a value asks for 27; `--long=31` is what
+/// the reference's own documentation recommends for archival, with a warning about the memory.
 ///
-/// This is the reference's own ceiling - `ZSTD_WINDOWLOG_MAX_64` is 31, and `--long` without a
-/// value asks for 27 - so the table cannot name a window this refuses by size. It is not a tuning
-/// value: `set_window_blocks` only allocates what a source needs (`for_size` caps the count at the
-/// row's `windowLog`), so a small input never pays for this.
+/// It is not a tuning value: `set_window_blocks` only allocates what a source needs (`for_size` caps
+/// the count at the row's `windowLog`), so a small input never pays for this. The cost is one pass
+/// buffer of the window's size, and it only appears when a caller asks for that window: the
+/// reference spends 1.09 GiB of peak RSS on `--long=30` over a 1 GiB input, and this port spends
+/// less, because it keeps one mirror rather than the reference's two.
 ///
-/// The guard itself is checked with `debug_assert!`, so it costs nothing in release; two earlier
-/// values of it (8, then 16) were each "the widest the table asks for" and each turned out to be
-/// wrong for a larger source, and the mismatch only showed as a panic on inputs above the window.
-pub const MAX_WINDOW_BLOCKS: usize = 1024;
+/// The guard itself is `debug_assert!`, so it costs nothing in release. Three earlier values of it
+/// (8, 16, 1024) were each "the widest the table asks for" and each turned out to be wrong for a
+/// larger source; the mismatch only showed as a panic on inputs above the window.
+pub const MAX_WINDOW_BLOCKS: usize = 1 << 14;
 
 /// The window the built-in matcher uses unless told otherwise: two blocks (256 KiB,
 /// `windowLog = 18`). One block cannot reach into the previous block at all, which on
@@ -1081,7 +1083,6 @@ fn read64(buf: &[u8], at: usize) -> u64 {
 /// Length of the common prefix of `buf[a..end]` and `buf[b..end]`, eight bytes at a
 /// time. `end` is the end of the current block: a match may not run into bytes that do
 /// not exist yet.
-#[inline(always)]
 fn count_forward(buf: &[u8], base: usize, a: usize, b: usize, end: usize) -> usize {
     let (a, b, end) = (a - base, b - base, end - base);
     // `saturating_sub`, not `-`: a tree descent can reach a position whose guaranteed common length
@@ -1694,8 +1695,16 @@ impl BtTree {
         // (`zstd_lazy.c:303`). With a window narrower than the ring those two differ by exactly the
         // gap that left this port writing children the reference never writes.
         bt_low: usize,
+        // Where the comparison stops, absolute. The reference passes the caller's `iend` into both
+        // `ZSTD_insertBt1` and `ZSTD_insertDUBT1`, and inside `ZSTD_ldm_blockCompress` that is the
+        // *literal segment's* end. Using the end of the whole buffer instead let a descent count
+        // past the segment and even past the block: at 3 989 787 it saw 24 bytes where the segment
+        // allowed 0 beyond nine, kept descending, and wrote node 3 989 267 a child the reference
+        // leaves empty - which the search at 3 990 940 then followed to a 16-byte match that is not
+        // there.
+        end: usize,
     ) -> (usize, usize) {
-        let iend = self.base + data.len();
+        let iend = end;
         // The loop reads these every visit; copied out so it does not reload `self` from the stack.
         // The ring itself is bound after `lowest_match_index`, which needs `&self`.
         let base = self.base;
@@ -1750,12 +1759,21 @@ impl BtTree {
             counters::tree_node();
             let node = match_index & mask;
             let mut match_length = common_smaller.min(common_larger);
+            // Absolute positions with the buffer's own `base`: `count_forward` subtracts `base`
+            // from every index itself. Passing the already-relative `s` with `base = 0` made
+            // `end - max(a, b)` go negative once the window had trimmed, so the comparison clamped
+            // to an empty range and returned zero for every candidate. The descent then wrote its
+            // links from a zero common length and the tree stopped pointing where the reference's
+            // does - invisible until a later search followed one of those links. Measured at level
+            // 13, window log 18, on the 8 MiB fixture: the node at 3 989 787 is a leaf in the
+            // reference and has child 3 989 267 here, and the search at 3 990 940 descends through
+            // it to a 16-byte match the reference never sees.
             let counted = count_forward(
-                s,
-                0,
+                data,
+                base,
                 curr + match_length,
                 match_index + match_length,
-                iend - base,
+                iend,
             );
             counters::tree_compared(counted);
             match_length += counted;
@@ -1773,6 +1791,7 @@ impl BtTree {
             }
 
             if s[match_index + match_length - base] < s[curr + match_length - base] {
+                {}
                 nodes[smaller_ptr] = match_index as u32;
                 common_smaller = match_length;
                 if match_index <= bt_low {
@@ -1784,6 +1803,7 @@ impl BtTree {
                 smaller_ptr = 2 * node + 1;
                 match_index = nodes[2 * node + 1] as usize;
             } else {
+                {}
                 nodes[larger_ptr] = match_index as u32;
                 common_larger = match_length;
                 if match_index <= bt_low {
@@ -1810,8 +1830,15 @@ impl BtTree {
     /// This is the *optimal parser's* insertion, a full descent per position. `btlazy2` does not
     /// use it: see [`Self::update_dubt`] for what it does instead and why the difference is worth
     /// 12 node visits per position.
-    fn insert_bt1(&mut self, data: &[u8], curr: usize, nb_compares: u32, mls: usize) -> usize {
-        let iend = self.base + data.len();
+    fn insert_bt1(
+        &mut self,
+        data: &[u8],
+        curr: usize,
+        nb_compares: u32,
+        mls: usize,
+        end: usize,
+    ) -> usize {
+        let iend = end;
         // The reference asserts `ip <= iend - 8`: the hash reads eight bytes. A block shorter than
         // that has no tree to speak of, and nothing to insert.
         if curr + 8 > iend {
@@ -1825,7 +1852,7 @@ impl BtTree {
         // `ZSTD_insertBt1`: the descent stops at the ring's own edge.
         let bt_low = curr.saturating_sub(self.mask);
         let (best_length, match_end_idx) =
-            self.descend(data, curr, match_index, nb_compares, bt_low);
+            self.descend(data, curr, match_index, nb_compares, bt_low, end);
 
         let positions = if best_length > 384 {
             192.min(best_length - 384)
@@ -1878,7 +1905,14 @@ impl BtTree {
     ///
     /// The first candidate is the chain link [`Self::update_dubt`] left in the node's *smaller*
     /// slot, not a hash lookup: the hash already points at the newest position of the bucket.
-    fn insert_dubt1(&mut self, data: &[u8], curr: usize, nb_compares: u32, unsort_limit: usize) {
+    fn insert_dubt1(
+        &mut self,
+        data: &[u8],
+        curr: usize,
+        nb_compares: u32,
+        unsort_limit: usize,
+        end: usize,
+    ) {
         let match_index = self.nodes[2 * (curr & self.mask)] as usize;
         // The mark needs no explicit clearing: `descend` finishes by writing 0 to both of this
         // position's slots, which is exactly how the reference drops it.
@@ -1897,7 +1931,7 @@ impl BtTree {
         // 2 498 319's child slot, which the reference leaves alone. The later search at 2 641 018
         // followed that link instead of the reference's chain on to 1 292 656, and took 18 bytes
         // through 129 231 where the reference takes 32 through 1 348 362.
-        self.descend(data, curr, match_index, nb_compares, unsort_limit);
+        self.descend(data, curr, match_index, nb_compares, unsort_limit, end);
     }
 
     /// Whether a node still carries the unsorted mark. Read from the slot itself, as the reference
@@ -1919,10 +1953,17 @@ impl BtTree {
     /// it - so positions that the forward pass stepped over without searching are still entered.
     /// `btlazy2` uses [`Self::update_dubt`] instead, which is the same idea with a far cheaper and
     /// approximate insertion.
-    fn update_tree(&mut self, data: &[u8], target: usize, nb_compares: u32, mls: usize) {
+    fn update_tree(
+        &mut self,
+        data: &[u8],
+        target: usize,
+        nb_compares: u32,
+        mls: usize,
+        end: usize,
+    ) {
         let mut idx = self.next_to_update;
         while idx < target {
-            let step = self.insert_bt1(data, idx, nb_compares, mls);
+            let step = self.insert_bt1(data, idx, nb_compares, mls, end);
             idx += step;
         }
         self.next_to_update = target;
@@ -1968,7 +2009,7 @@ impl BtTree {
         }
         // `ZSTD_updateTree_internal`, which `ZSTD_btGetAllMatches_internal` does next: the forward
         // pass skips positions when it steps over literals, and this fills them in.
-        self.update_tree(data, curr, nb_compares, mls);
+        self.update_tree(data, curr, nb_compares, mls, iend);
         if curr + mls > iend {
             return 0;
         }
@@ -2242,7 +2283,7 @@ impl BtTree {
         match_index = previous_candidate;
         while match_index != 0 {
             let next_candidate = self.nodes[2 * (match_index & self.mask) + 1] as usize;
-            self.insert_dubt1(data, match_index, nb_candidates, unsort_limit);
+            self.insert_dubt1(data, match_index, nb_candidates, unsort_limit, iend);
             match_index = next_candidate;
             nb_candidates += 1;
         }
@@ -2433,6 +2474,10 @@ pub struct MatchGeneratorDriver {
     suffix_pool: Vec<SuffixStore>,
     match_generator: MatchGenerator,
     slice_size: usize,
+    /// `ZSTD_c_literalCompressionMode`: kept here rather than only in the inner matcher because
+    /// `reset_with` rebuilds the matcher from parameters at the start of every frame, and a
+    /// setting that is not a compression parameter would be lost with it.
+    compressed_literals: bool,
 }
 
 /// A block is one 128 KiB slice. Our own matcher keeps several so it can point at the
@@ -2442,6 +2487,14 @@ pub(crate) const SLICE_SIZE: usize = 1024 * 128;
 impl MatchGeneratorDriver {
     /// Replace the window with `blocks` slices of [`SLICE_SIZE`]. Must be called before
     /// the compressor has seen any data: the window is rebuilt from scratch.
+    pub(crate) fn set_compressed_literals(&mut self, enabled: bool) {
+        self.compressed_literals = enabled;
+        self.match_generator.compressed_literals = enabled;
+        self.match_generator
+            .price_model
+            .set_compressed_literals(enabled);
+    }
+
     pub(crate) fn set_window_blocks(&mut self, blocks: usize) {
         debug_assert!(
             (1..=MAX_WINDOW_BLOCKS).contains(&blocks),
@@ -2461,6 +2514,7 @@ impl MatchGeneratorDriver {
             suffix_pool: Vec::new(),
             match_generator: MatchGenerator::new(max_slices_in_window * slice_size),
             slice_size,
+            compressed_literals: true,
         }
     }
 }
@@ -2485,6 +2539,12 @@ impl MatchGeneratorDriver {
         self.match_generator.lazy_depth = parameters.strategy.lazy_depth();
         self.match_generator.chain_depth = parameters.chain_depth;
         self.match_generator.min_match = parameters.min_match;
+        // `ZSTD_setLiteralCompressionMode` lives on the context rather than in `cParams`, and this
+        // rebuild runs per frame, so the setting is carried across from the driver each time.
+        self.match_generator.compressed_literals = self.compressed_literals;
+        self.match_generator
+            .price_model
+            .set_compressed_literals(self.compressed_literals);
 
         self.match_generator.reset(|mut data, mut suffixes| {
             data.resize(data.capacity(), 0);
@@ -2870,6 +2930,28 @@ impl HashChain {
         }
     }
 
+    /// Drop the positions the contiguous mirror no longer holds.
+    ///
+    /// The reference never widens this problem: its tables are indexed in a `base` that moves and
+    /// its visibility is bounded per block by `lowLimit`, so nothing below `lowLimit` is ever read.
+    /// This port keeps the mirror in a `Vec` that is trimmed from the front, and the chain's
+    /// cursor was left pointing into the dropped part. The cursor is an absolute position, so
+    /// `idx - base` then underflowed: `hash_ptr` read out of the slice, the table stored a position
+    /// below the window, and the search returned an offset wider than the window the frame
+    /// declares - the decoder rejects such a frame outright.
+    ///
+    /// Measured with `--no-row-match-finder` at level 5, which is the only way to reach this path
+    /// for a window above 14 bits: one block (131 072 bytes) decodes, two (262 144) do not.
+    ///
+    /// Clamping to the base is enough rather than rebuilding the tables: every candidate below
+    /// `lowLimit` is filtered by [`Self::find_best`] before it is read, which is the same guard the
+    /// reference leans on.
+    fn trim_front(&mut self, dropped: usize) {
+        if (self.next_to_update as usize) < dropped {
+            self.next_to_update = dropped as u32;
+        }
+    }
+
     /// `ZSTD_hashPtr` (`zstd_compress_internal.h:932`), for the three widths a row can ask for.
     ///
     /// `mls` is `MAX(4, MIN(6, minMatch))` here, so only 4, 5 and 6 occur. The reference's
@@ -3162,6 +3244,13 @@ pub(crate) struct MatchGenerator {
     /// It persists across blocks by design: the reference downscales these statistics instead of
     /// resetting them, so the price of a symbol depends on the whole frame so far.
     price_model: super::opt::PriceModel,
+    /// `ZSTD_c_literalCompressionMode == ZSTD_ps_disable`: literals go out raw, and the optimal
+    /// parser prices them at eight bits each instead of by frequency.
+    ///
+    /// The reference keeps this on `optState_t` and reads it in four places - the price, the base
+    /// prices, the first-block seeding and the statistics update - so it has to reach the model
+    /// and not only the literals section.
+    compressed_literals: bool,
     /// `optLevel` of the optimal parser: 0 for `btopt`, 2 for `btultra`/`btultra2`. It selects the
     /// weight function, so it is part of the algorithm rather than a tuning flag.
     opt_level: u8,
@@ -3216,6 +3305,7 @@ impl MatchGenerator {
             insert_idx: 0,
             lazy_skipping: false,
             price_model: super::opt::PriceModel::new(),
+            compressed_literals: true,
             opt_level: 0,
             bt_opt: false,
             opt_target_length: 0,
@@ -3882,17 +3972,27 @@ impl MatchGenerator {
         let lowest_valid = self.flat_dropped;
         let search_log = self.search_log;
         let window_log = self.window_log;
-        let found = self.hc.as_mut()?.find_best(
+        // `pos` is block-relative and every table here is absolute, which is the same conversion
+        // `count_match_back_at` does one way and `commit_flat_window` the other. Passing it
+        // through unchanged was invisible while the window held one block - the two spaces
+        // coincide - and wrong from the second block on: the chain hashed and counted from the
+        // window's first byte instead of the cursor, so the offsets it returned pointed at the
+        // wrong place. The frame it wrote was truncated and both decoders rejected it.
+        //
+        // Measured with `--no-row-match-finder` at level 5, which is the only way to reach this
+        // path above a 14-bit window: one block decodes, two do not.
+        let block_len = self.window.last().map_or(0, |entry| entry.data.len());
+        let cursor = self.flat_dropped + self.flat.len() - block_len + pos;
+        self.hc.as_mut()?.find_best(
             &self.flat,
             self.flat_dropped,
-            pos,
+            cursor,
             mls,
             search_log,
             window_log,
             lowest_valid,
             lazy_skipping,
-        );
-        found
+        )
     }
 
     fn hash_candidate_at<const SIMPLE: bool>(&self, pos: usize) -> Option<(usize, usize)> {
@@ -6148,6 +6248,11 @@ impl MatchGenerator {
             let excess = history - keep;
             self.flat.drain(..excess);
             self.flat_dropped += excess;
+            // The mirror moved; every structure that indexes it has to know. The row finder and
+            // the tree carry their own `base`; the chain's cursor is the one that was left behind.
+            if let Some(chain) = self.hc.as_mut() {
+                chain.trim_front(self.flat_dropped);
+            }
         }
 
         if let Some(last_len) = self.window.last().map(|last| last.data.len()) {

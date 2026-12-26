@@ -46,6 +46,13 @@ pub struct FrameCompressor<R: Read, W: Write, M: Matcher> {
     /// this build always had; `--no-check` turns it off, and then neither the frame header's flag
     /// nor the trailing four bytes are written - the frame is the reference's no-checksum frame.
     content_checksum: bool,
+    /// `ZSTD_c_contentSizeFlag`: whether the frame header carries the source size.
+    ///
+    /// On by default; `--no-content-size` turns it off, and then the header has no size field and
+    /// `singleSegment` is forced off with it - the reference computes
+    /// `singleSegment = contentSizeFlag && (windowSize >= pledgedSrcSize)`, so a frame told not to
+    /// state its size cannot claim to be a single segment either.
+    content_size: bool,
 }
 
 pub(crate) struct FseTables {
@@ -146,6 +153,11 @@ pub(crate) struct CompressState<M: Matcher> {
     /// `with_source_size` and reused later keeps the pledge it was built with - the same reason
     /// `parameters` lives here.
     pub(crate) src_size: Option<u64>,
+    /// `ZSTD_c_literalCompressionMode`: whether the literals section may use Huffman at all.
+    ///
+    /// On by default. `--no-compress-literals` turns it off, and with it the optimal parser's
+    /// per-byte pricing - see `PriceModel::set_compressed_literals`.
+    pub(crate) compressed_literals: bool,
 }
 
 impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
@@ -173,10 +185,12 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
                 sequences: alloc::vec::Vec::new(),
                 codes: alloc::vec::Vec::new(),
                 src_size: None,
+                compressed_literals: true,
             },
             #[cfg(feature = "hash")]
             hasher: XxHash64::with_seed(0),
             content_checksum: cfg!(feature = "hash"),
+            content_size: true,
         }
     }
 
@@ -255,6 +269,30 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         compressor
     }
 
+    /// `ZSTD_c_srcSizeHint`: choose parameters for a size the source may have, without pledging it.
+    ///
+    /// The reference reads the hint in `ZSTD_getCParamsFromCCtxParams` only when the real size is
+    /// `ZSTD_CONTENTSIZE_UNKNOWN`, and uses it for the parameter row alone - the frame header still
+    /// says the size is unknown, and the block loop still reads until end of file. So this rebuilds
+    /// the row from the hint and leaves `src_size` untouched; doing it the other way round would
+    /// write a size into the header that nobody measured.
+    pub fn set_size_hint(&mut self, hint: u64) {
+        if self.state.src_size.is_some() {
+            // `srcSizeHint == ZSTD_CONTENTSIZE_UNKNOWN` is the reference's condition; a pledged size
+            // makes the hint irrelevant, and honouring it here would choose a row for a size the
+            // frame does not have.
+            return;
+        }
+        let parameters = crate::encoding::parameters::CompressionParameters::for_size(
+            self.compression_level,
+            Some(hint),
+        );
+        self.state
+            .matcher
+            .set_window_blocks(parameters.window_blocks);
+        self.state.parameters = parameters;
+    }
+
     /// The parameters this compressor will use.
     ///
     /// A caller that measures many blocks with one compressor needs them: `paramgrill` reports the
@@ -270,6 +308,15 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
     /// flag byte and the trailing word are the only difference.
     pub fn set_content_checksum(&mut self, enabled: bool) {
         self.content_checksum = enabled;
+    }
+
+    /// `ZSTD_c_contentSizeFlag`: whether the frame header states the source size.
+    ///
+    /// On by default. `--no-content-size` clears it, and the header then carries no size field -
+    /// which also turns `singleSegment` off, because a frame that will not state its size cannot
+    /// claim the window *is* the content.
+    pub fn set_content_size(&mut self, enabled: bool) {
+        self.content_size = enabled;
     }
 
     /// `--long=N`: turn the reference's long-distance matcher on with a window of `2^N` bytes.
@@ -345,6 +392,26 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         self.state.matcher.set_ldm(None);
     }
 
+    /// `ZSTD_c_useRowMatchFinder`: force the row finder on or off, or leave the row's answer.
+    ///
+    /// Takes effect on the next [`Self::compress`]: `try_compress` rebuilds the search structures
+    /// from these parameters at the start of every frame, so a caller that sets this before
+    /// compressing gets it, exactly as `set_window_blocks` does.
+    pub fn set_row_match_finder(&mut self, mode: Option<bool>) {
+        self.state.parameters = self.state.parameters.with_row_match_finder(mode);
+    }
+
+    /// `ZSTD_c_literalCompressionMode == ZSTD_ps_disable`: `--no-compress-literals`.
+    ///
+    /// Reaches two places, and both are needed for the frame to match: the literals section, which
+    /// then writes the raw form, and the optimal parser's price model, which prices a literal at
+    /// eight bits instead of by frequency. Pricing raw literals by frequency would pick different
+    /// matches and produce a different frame with the same literals section type.
+    pub fn set_literal_compression(&mut self, enabled: bool) {
+        self.state.compressed_literals = enabled;
+        self.state.matcher.set_compressed_literals(enabled);
+    }
+
     /// The pledge for the *next* source, when one compressor is reused across sources of different
     /// lengths.
     ///
@@ -375,11 +442,13 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 sequences: alloc::vec::Vec::new(),
                 codes: alloc::vec::Vec::new(),
                 src_size: None,
+                compressed_literals: true,
             },
             compression_level,
             #[cfg(feature = "hash")]
             hasher: XxHash64::with_seed(0),
             content_checksum: cfg!(feature = "hash"),
+            content_size: true,
         }
     }
 
@@ -439,10 +508,11 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // then the window descriptor is omitted because the window *is* the content. For a small
         // input that is a shorter header and, more to the point, the same header the reference
         // writes - ours differed on every source smaller than its own window.
-        let single_segment = self
-            .state
-            .src_size
-            .is_some_and(|size| size <= self.state.matcher.window_size());
+        let single_segment = self.content_size
+            && self
+                .state
+                .src_size
+                .is_some_and(|size| size <= self.state.matcher.window_size());
         let source = self.uncompressed_data.as_mut().unwrap();
         let drain = self.compressed_data.as_mut().unwrap();
         // As the frame is compressed, it's stored here
@@ -454,7 +524,11 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             // the reference's in its very first field - the reference writes `0x84` (a four-byte
             // content size) where this wrote `0x04`. Streaming callers still get no field, because
             // they genuinely do not know the size.
-            frame_content_size: self.state.src_size,
+            frame_content_size: if self.content_size {
+                self.state.src_size
+            } else {
+                None
+            },
             single_segment,
             content_checksum: self.content_checksum,
             dictionary_id: None,

@@ -195,6 +195,13 @@ pub const SUPPORT: &[Support] = &[
     ok("--ultra"),
     ok("--long"),
     ok("--fast"),
+    // `--stream-size` pledges a size for a streamed source, `--size-hint` picks the parameter row
+    // for one, and `--[no-]compress-literals` drives `ZSTD_c_literalCompressionMode`. All four
+    // change the frame, and all four are implemented, so they are `ok` rather than refusals.
+    ok("--stream-size"),
+    ok("--size-hint"),
+    ok("--compress-literals"),
+    ok("--no-compress-literals"),
     no(
         "--adapt",
         Effect::Frame,
@@ -227,16 +234,6 @@ pub const SUPPORT: &[Support] = &[
         "not implemented; every named file is compressed",
     ),
     no(
-        "--stream-size",
-        Effect::Frame,
-        "the frame content size in the header would change; this build writes no content size",
-    ),
-    no(
-        "--size-hint",
-        Effect::Frame,
-        "the hint picks the parameter row, and is not implemented",
-    ),
-    no(
         "--target-compressed-block-size",
         Effect::Frame,
         "block sizing is not implemented",
@@ -245,16 +242,6 @@ pub const SUPPORT: &[Support] = &[
         "--no-dictID",
         Effect::Frame,
         "no dictionary support, so there is no dictionary ID to withhold",
-    ),
-    no(
-        "--compress-literals",
-        Effect::Frame,
-        "forcing literal mode changes the frame, and is not implemented",
-    ),
-    no(
-        "--no-compress-literals",
-        Effect::Frame,
-        "forcing literal mode changes the frame, and is not implemented",
     ),
     // With `zlib` the flag is honoured for `zstd` and `gzip`; the other values are refused by the
     // parser, which can name the value the user actually asked for. Without it, gzip is refusable
@@ -362,6 +349,36 @@ pub struct Options {
     /// the `--ultra` ceiling. The ceiling is applied where `ultra` is, because the reference raises
     /// the same flag there; the window and the matcher go to the compressor together.
     pub long: Option<u32>,
+    /// `--content-size` / `--no-content-size`: `ZSTD_c_contentSizeFlag`, the header's size field.
+    ///
+    /// `None` keeps the default, which is "write it when the size is known". `Some(false)` is
+    /// `--no-content-size`, which also turns `singleSegment` off - see
+    /// `FrameCompressor::set_content_size`.
+    pub content_size: Option<bool>,
+    /// `--[no-]compress-literals`: `ZSTD_c_literalCompressionMode`.
+    ///
+    /// `None` is the reference's `ZSTD_ps_auto`, which lets the strategy decide inside the
+    /// encoder - the `fast` rule that stores literals raw when the loop is widened. `Some(false)` is
+    /// `ZSTD_ps_disable` and forces the raw form at every level.
+    pub literal_compression: Option<bool>,
+    /// `--stream-size=N`: the size of a streamed input, pledged to the encoder.
+    ///
+    /// Only for standard input, and only when the file's own size is unknown - the reference reads
+    /// it as `FIO_setStreamSrcSize` and turns it into `ZSTD_CCtx_setPledgedSrcSize`, so the frame
+    /// states its size and the block loop knows how much is left.
+    pub stream_size: Option<u64>,
+    /// `--size-hint=N`: the size to choose parameters for, when the real size is unknown.
+    ///
+    /// `ZSTD_c_srcSizeHint`. It does not state the size in the frame: it only lets the parameter
+    /// table pick the row it would for an input of that length.
+    pub size_hint: Option<u64>,
+    /// `--row-match-finder` / `--no-row-match-finder`: `ZSTD_c_useRowMatchFinder`.
+    ///
+    /// `None` is the reference's `ZSTD_ps_auto`, which is what every level normally runs: the row
+    /// finder for `greedy`/`lazy`/`lazy2` with a window above 14 bits, the hash chain below that.
+    /// `Some` forces the answer, and only those three strategies have an answer to force - see
+    /// `CompressionParameters::with_row_match_finder`.
+    pub row_match_finder: Option<bool>,
     /// `-c`: write to standard output.
     pub to_stdout: bool,
     /// `-o FILE`.
@@ -409,6 +426,11 @@ impl Default for Options {
             format: OutputFormat::default(),
             ultra: false,
             long: None,
+            content_size: None,
+            literal_compression: None,
+            stream_size: None,
+            size_hint: None,
+            row_match_finder: None,
             to_stdout: false,
             output: None,
             force: false,
@@ -579,15 +601,17 @@ pub fn resolve(options: &mut Options) {
     // `--long` is accepted only where this build can honour it. Both refusals below are by name and
     // with the number, because the alternative is a frame that looks like it used the flag.
     if let Some(window_log) = options.long {
-        const MAX_WINDOW_LOG: u32 = 27;
+        // `ZSTD_WINDOWLOG_MAX_64`: the reference refuses above 31 and so does this. The bound is
+        // the format's, not the matcher's - `MAX_WINDOW_BLOCKS` is 16 384 blocks, which is exactly
+        // window log 31.
+        const MAX_WINDOW_LOG: u32 = 31;
         if window_log > MAX_WINDOW_LOG {
             options.long = None;
             options.unsupported.push((
                 "--long",
                 Effect::Frame,
-                "--long above 27 needs a bigger window than this matcher builds (1024 blocks of \
-                 128 KiB, window log 27); clamping it would advertise a window the search cannot \
-                 fill, which is a different frame from the reference's",
+                "--long above 31 is not a window the format can express: the window descriptor \
+                 carries an exponent up to 31, and the reference refuses the same values",
             ));
         }
     }
@@ -707,13 +731,20 @@ fn apply_long(
             }
             record(options, "--adapt");
         }
+        // `ZSTD_c_useRowMatchFinder`, both spellings. Not `record`ed: the choice is real in this
+        // port - the row finder and the hash chain are both implemented and already swap on the
+        // resolved flag - so these are honoured rather than refused.
+        "content-size" => options.content_size = Some(true),
+        "no-content-size" => options.content_size = Some(false),
+        "row-match-finder" => options.row_match_finder = Some(true),
+        "no-row-match-finder" => options.row_match_finder = Some(false),
         "single-thread" => record(options, "--single-thread"),
         "rsyncable" => record(options, "--rsyncable"),
         "asyncio" => record(options, "--asyncio"),
         "no-asyncio" => record(options, "--no-asyncio"),
         "no-dictID" => record(options, "--no-dictID"),
-        "compress-literals" => record(options, "--compress-literals"),
-        "no-compress-literals" => record(options, "--no-compress-literals"),
+        "compress-literals" => options.literal_compression = Some(true),
+        "no-compress-literals" => options.literal_compression = Some(false),
         "progress" | "no-progress" => note(
             options,
             &format!("--{name}"),
@@ -726,7 +757,21 @@ fn apply_long(
             }
             record(options, "--priority");
         }
-        "stream-size" | "size-hint" | "target-compressed-block-size" | "maxdict" | "dictID" => {
+        "stream-size" => {
+            let raw = match value {
+                Some(raw) => raw,
+                None => value_or_next(rest, whole)?,
+            };
+            options.stream_size = Some(u64::from(read_size("--stream-size", &raw)?));
+        }
+        "size-hint" => {
+            let raw = match value {
+                Some(raw) => raw,
+                None => value_or_next(rest, whole)?,
+            };
+            options.size_hint = Some(u64::from(read_size("--size-hint", &raw)?));
+        }
+        "target-compressed-block-size" | "maxdict" | "dictID" => {
             if value.is_none() {
                 value_or_next(rest, whole)?;
             }

@@ -15,7 +15,7 @@ use ruzstd::encoding::{CompressionLevel, FrameCompressor};
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 2 {
-        eprintln!("usage: seqdump <level> <file> [long=<windowLog>]");
+        eprintln!("usage: seqdump <level> <file> [long=<windowLog> | no-literals]");
         std::process::exit(2);
     }
     let level: i32 = args[0].parse().unwrap_or_else(|_| {
@@ -36,12 +36,18 @@ fn main() {
         arg.strip_prefix("long=")
             .map(|log| log.parse::<u32>().expect("long= takes a number"))
     });
+    // `no-literals` is `--no-compress-literals`: the literals section goes raw and the optimal
+    // parser prices a literal at eight bits. Needed to dump a stream that mode produces.
+    let no_literals = args.get(2).is_some_and(|arg| arg == "no-literals");
 
     let mut out: Vec<u8> = Vec::new();
     let mut compressor =
         FrameCompressor::with_source_size(CompressionLevel::numeric(level), raw.len() as u64);
     if let Some(window_log) = long {
         compressor.set_long_distance_matching(window_log);
+    }
+    if no_literals {
+        compressor.set_literal_compression(false);
     }
     compressor.set_source(raw.as_slice());
     compressor.set_drain(&mut out);

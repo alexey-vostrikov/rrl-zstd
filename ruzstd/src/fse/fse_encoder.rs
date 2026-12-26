@@ -366,8 +366,9 @@ pub fn build_table_from_histogram(
     counts: &[u32; 256],
     max_log: u8,
     avoid_0_numbit: bool,
+    last_symbol: Option<u8>,
 ) -> FSETable {
-    let (probs, acc_log) = normalize_histogram(counts, max_log, avoid_0_numbit);
+    let (probs, acc_log) = normalize_histogram(counts, max_log, avoid_0_numbit, last_symbol);
     build_table_from_probabilities(&probs, acc_log)
 }
 
@@ -383,6 +384,7 @@ pub fn normalize_histogram(
     counts: &[u32; 256],
     max_log: u8,
     avoid_0_numbit: bool,
+    last_symbol: Option<u8>,
 ) -> (Vec<i32>, u8) {
     let mut last = 0;
     for (idx, count) in counts.iter().copied().enumerate() {
@@ -394,7 +396,21 @@ pub fn normalize_histogram(
     for (dst, src) in wide[..=last].iter_mut().zip(&counts[..=last]) {
         *dst = *src as usize;
     }
-    normalize_counts(&wide[..=last], max_log, avoid_0_numbit)
+    let full_total: usize = wide[..=last].iter().sum();
+    // `ZSTD_buildCTable` takes one occurrence of the stream's *last* symbol out of the histogram
+    // before normalising, because that symbol is written by `FSE_initCState2` and never crosses a
+    // transition - so it does not weigh the table the way the others do. The table log, however, is
+    // still derived from the full count (`FSE_optimalTableLog(FSELog, nbSeq, max)`, before the
+    // decrement). Leaving both alone shifted a normalised probability by one slot on blocks whose
+    // last symbol is frequent, which is a whole different table description and a different bit
+    // stream after it.
+    if let Some(symbol) = last_symbol {
+        let index = symbol as usize;
+        if index <= last && wide[index] > 1 {
+            wide[index] -= 1;
+        }
+    }
+    normalize_counts(&wide[..=last], max_log, avoid_0_numbit, full_total)
 }
 
 pub fn build_table_from_data(
@@ -416,13 +432,18 @@ pub fn build_table_from_data(
 }
 
 fn build_table_from_counts(counts: &[usize], max_log: u8, avoid_0_numbit: bool) -> FSETable {
-    let (probs, acc_log) = normalize_counts(counts, max_log, avoid_0_numbit);
+    let total: usize = counts.iter().sum();
+    let (probs, acc_log) = normalize_counts(counts, max_log, avoid_0_numbit, total);
     build_table_from_probabilities(&probs, acc_log)
 }
 
 /// [`build_table_from_counts`] without the transitions: the distribution and the table log.
-fn normalize_counts(counts: &[usize], max_log: u8, avoid_0_numbit: bool) -> (Vec<i32>, u8) {
-    let total: usize = counts.iter().sum();
+fn normalize_counts(
+    counts: &[usize],
+    max_log: u8,
+    avoid_0_numbit: bool,
+    total: usize,
+) -> (Vec<i32>, u8) {
     assert!(total > 0, "an empty symbol stream has no table");
     let max_symbol_value = counts.len() - 1;
 
@@ -433,10 +454,14 @@ fn normalize_counts(counts: &[usize], max_log: u8, avoid_0_numbit: bool) -> (Vec
     // full extra bit per occurrence on blocks whose codes are dominated by one
     // symbol - exactly the shape of the ACL and protocol traces.
     let acc_log = fse_optimal_table_log(max_log, total, max_symbol_value);
-    // `useLowProbCount` follows the reference: zstd asks for it once the stream is
-    // long enough (2048 symbols), and the Huffman weight writer never does.
-    let use_low_prob_count = !avoid_0_numbit && total >= 2048;
-    let probs = fse_normalize_count(acc_log, counts, total, use_low_prob_count);
+    // `FSE_normalizeCount` gets the *decremented* count as its total, while the table log above was
+    // derived from the full one. Both matter: the total scales every probability.
+    let decremented: usize = counts.iter().sum();
+    // `useLowProbCount` follows the reference: zstd asks for it once the stream is long enough
+    // (2048 symbols), and the Huffman weight writer never does. `ZSTD_useLowProbCount(nbSeq_1)` is
+    // given the decremented length, matching the total passed to `FSE_normalizeCount`.
+    let use_low_prob_count = !avoid_0_numbit && decremented >= 2048;
+    let probs = fse_normalize_count(acc_log, counts, decremented, use_low_prob_count);
     (probs, acc_log)
 }
 

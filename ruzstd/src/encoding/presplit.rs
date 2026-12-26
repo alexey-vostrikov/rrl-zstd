@@ -125,18 +125,59 @@ fn merge(acc: &mut Fingerprint, new: &Fingerprint) {
     acc.nb_events += new.nb_events;
 }
 
-/// `splitLevels[]`: the split level the reference derives for a strategy when none is given.
+/// What `ZSTD_optimalBlockSize` decides for a strategy: `splitLevels[]` resolved.
 ///
-/// The reference's condition is `strategy >= ZSTD_btopt && windowLog >= 17`. Every row that names
-/// one of these three strategies has `windowLog` 22 or more (levels 16 and 17 are 22 and 23), and a
-/// window is only ever clamped down to the source's own bit length - so any source that fills a
-/// block has a window of at least 17 bits and the second half of the condition cannot fail here.
-/// `None` means "the reference does not split this strategy's blocks".
-pub(crate) const fn split_level(strategy: Strategy) -> Option<u8> {
+/// The reference has two different switches here and they are easy to confuse, so this type names
+/// them apart rather than returning a bare `Option`:
+///
+/// - the *pre*-splitter, `ZSTD_optimalBlockSize`, is keyed on `splitLevels[strategy]` and the
+///   frame's `savings` - it is what chooses a block's length;
+/// - the *post*-splitter, `ZSTD_resolveBlockSplitterMode`, is keyed on
+///   `strategy >= ZSTD_btopt && windowLog >= 17` and only decides whether a block that has already
+///   been parsed is cut afterwards.
+///
+/// Passing the post-splitter's condition here (as an earlier version of this file did) leaves every
+/// `greedy`..`btlazy2` frame unsplit, which is a block-boundary divergence on levels 5 to 15.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PreSplit {
+    /// `splitLevels` resolved to 1: the reference does not split this strategy's blocks.
+    Never,
+    /// `splitLevels` resolved to 2..=4: `ZSTD_splitBlock_byChunks` with the level minus one, which
+    /// is the numbering [`PreSplitter::split_block`] takes.
+    ByChunks(u8),
+    /// `splitLevels` resolved to 0: `ZSTD_splitBlock_fromBorders`, which walks the block's borders
+    /// by histogram comparison. **Not ported yet.** The frames at this strategy therefore keep the
+    /// reference's block size but not its boundaries, so a byte comparison of their frames fails
+    /// while the sequence stream can still match.
+    FromBorders,
+}
+
+/// `splitLevels[]` from `ZSTD_optimalBlockSize`, indexed by the reference's `ZSTD_strategy`:
+/// `{ 0, 0, 1, 2, 2, 3, 3, 4, 4, 4 }`.
+///
+/// Index 0 is unused (`ZSTD_fast` is 1). Spelled out per variant rather than as a table lookup
+/// because our [`Strategy`] is not the reference's enum: `Lazy { depth }` covers `lazy` and `lazy2`,
+/// and the reference's numbering would have to be reconstructed to index an array anyway.
+pub(crate) const fn presplit_mode(strategy: Strategy) -> PreSplit {
     match strategy {
-        // `splitLevels[7..=9]` are all 4.
-        Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => Some(4),
-        _ => None,
+        // `splitLevels[1] = 0`. Every level whose row names `fast` - 1, 2 and all the negative
+        // ones - lands here.
+        Strategy::Fast => PreSplit::FromBorders,
+        // `splitLevels[2] = 1`: the one strategy the reference explicitly does not split, so this
+        // `Never` is the reference's own answer and not a gap in the port.
+        Strategy::DFast => PreSplit::Never,
+        // `splitLevels[3] = 2`: `greedy`, which is `Lazy { depth: 0 }` here.
+        Strategy::Greedy | Strategy::Lazy { depth: 0 } => PreSplit::ByChunks(2),
+        // `splitLevels[4] = 2`: `lazy`.
+        Strategy::Lazy { depth: 1 } => PreSplit::ByChunks(2),
+        // `splitLevels[5] = 3`: `lazy2`, the depth every level above level 7 uses.
+        Strategy::Lazy { .. } => PreSplit::ByChunks(3),
+        // `splitLevels[6] = 3`: `btlazy2`, levels 12 to 15.
+        Strategy::BtLazy2 => PreSplit::ByChunks(3),
+        // `splitLevels[7..=9] = 4`: `btopt`, `btultra`, `btultra2`.
+        Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => PreSplit::ByChunks(4),
+        // The uncompressed level builds no blocks to split.
+        Strategy::None => PreSplit::Never,
     }
 }
 
@@ -274,6 +315,48 @@ mod tests {
                 level
             );
         }
+    }
+
+    /// `splitLevels[]`, checked variant by variant against the reference's own table
+    /// `{ 0, 0, 1, 2, 2, 3, 3, 4, 4, 4 }`.
+    ///
+    /// This exists because the two switches were once confused: the *post*-splitter's condition
+    /// (`strategy >= btopt && windowLog >= 17`) had been used here, which left every `greedy` to
+    /// `btlazy2` frame unsplit - levels 5 to 15 - while the frames at `btopt` and above matched.
+    /// A table this easy to get wrong needs its own assertion, not a comment.
+    #[test]
+    fn the_split_level_follows_the_reference_table() {
+        // Index 0 (unused) is `ZSTD_fast`: `splitLevels[1] = 0`, the `fromBorders` path.
+        assert_eq!(presplit_mode(Strategy::Fast), PreSplit::FromBorders);
+        // `splitLevels[2] = 1`: the reference does not split this one at all.
+        assert_eq!(presplit_mode(Strategy::DFast), PreSplit::Never);
+        // `splitLevels[3] = 2`: `greedy`.
+        assert_eq!(presplit_mode(Strategy::Greedy), PreSplit::ByChunks(2));
+        assert_eq!(
+            presplit_mode(Strategy::Lazy { depth: 0 }),
+            PreSplit::ByChunks(2)
+        );
+        assert_eq!(
+            presplit_mode(Strategy::Lazy { depth: 1 }),
+            PreSplit::ByChunks(2)
+        );
+        // `splitLevels[5] = 3`: `lazy2`, which is every `Lazy` depth above one here.
+        assert_eq!(
+            presplit_mode(Strategy::Lazy { depth: 2 }),
+            PreSplit::ByChunks(3)
+        );
+        assert_eq!(
+            presplit_mode(Strategy::Lazy { depth: 9 }),
+            PreSplit::ByChunks(3)
+        );
+        // `splitLevels[6] = 3`: `btlazy2`.
+        assert_eq!(presplit_mode(Strategy::BtLazy2), PreSplit::ByChunks(3));
+        // `splitLevels[7..=9] = 4`.
+        assert_eq!(presplit_mode(Strategy::BtOpt), PreSplit::ByChunks(4));
+        assert_eq!(presplit_mode(Strategy::BtUltra), PreSplit::ByChunks(4));
+        assert_eq!(presplit_mode(Strategy::BtUltra2), PreSplit::ByChunks(4));
+        // No block is built at all, so there is nothing to split.
+        assert_eq!(presplit_mode(Strategy::None), PreSplit::Never);
     }
 
     /// The split lands on a chunk boundary, never between them, and never before the first

@@ -206,52 +206,140 @@ fn highbit32(x: u32) -> u32 {
     x.ilog2()
 }
 
-/// Port of `HUF_sort`: stable sort of symbols by decreasing count into the leaf
-/// area of the node table (slot `symbol` -> sorted position).
+/// One entry of the reference's `nodeElt`, as `HUF_sort` manipulates it.
+#[derive(Clone, Copy)]
+struct SortElt {
+    count: u32,
+    byte: u8,
+}
+
+/// Port of 1.6.0's `HUF_sort`.
+///
+/// This is not the 1.4.8 sort and it is not stable, which is the whole point. Symbols whose count
+/// is below `RANK_POSITION_DISTINCT_COUNT_CUTOFF` get a bucket of exactly their own count, so a
+/// bucket never holds two different counts and its insertion order (ascending symbol) survives.
+/// Counts at or above the cutoff are bucketed by `highbit32`, which *does* put different counts
+/// together, and such a bucket is sorted with `HUF_simpleQuickSort` - a quicksort with a rightmost
+/// pivot and no stability guarantee.
+///
+/// That difference is observable. On the 400 KB log at level 13, block 4 has two symbols (51 and
+/// 57) with 310 occurrences each. They land in the same log bucket, the reference's quicksort
+/// separates them one way and a stable sort the other, and the two then get code lengths 7 and 8
+/// swapped. The frame stays the same size and differs from byte 23 - the first byte of the weight
+/// table - onward.
 fn sort_symbols(nodes: &mut [Node], counts: &[usize]) {
-    #[derive(Clone, Copy)]
-    struct RankPos {
-        base: i32,
-        curr: i32,
-    }
-    let mut rank_position = alloc::vec![RankPos { base: 0, curr: 0 }; 32];
-    for &c in counts.iter() {
-        let lower_rank = highbit32(c as u32 + 1) as usize;
-        rank_position[lower_rank].base += 1;
-    }
-    for n in (1..32).rev() {
-        rank_position[n - 1].base += rank_position[n].base;
-        rank_position[n - 1].curr = rank_position[n - 1].base;
-    }
-    for (n, &c) in counts.iter().enumerate() {
-        let c = c as u32;
-        let r = (highbit32(c + 1) + 1) as usize;
-        let mut pos = rank_position[r].curr as usize;
-        rank_position[r].curr += 1;
-        // Insert within the rank: at most 256 symbols, insertion sort is fine.
-        // Leaves live at `pos + 1` (slot 0 is the merge-time barrier), so the
-        // predecessor of logical position `pos` is `nodes[pos]` - not `nodes[pos + 1]`,
-        // which is the slot being written and still holds the previous contents.
-        // Comparing against `nodes[pos + 1]` compared against the free slot below the
-        // barrier's count of zero, shifted every time, and produced equal counts in
-        // DECREASING symbol order while the comment claimed the opposite. The reference
-        // (`HUF_sort`, huf_compress.c:403) compares `huffNode[pos-1]`, i.e. `nodes[pos]`.
-        //
-        // This costs size: on the corpus the reference order is 3 bytes worse at level 1,
-        // 11 at level 3 and 12 at level 8 (24518/24422/24423 against 24515/24411/24411).
-        // Huffman spends the same bits either way - the tie only decides which symbol gets
-        // the shorter code - but the byte stream differs, and our order happened to compress
-        // better. Kept as the reference has it, because a port that silently reorders ties
-        // cannot be checked against the reference at all, and because the 26 bytes are a
-        // separate question from a transcription bug. Any future attempt to win them back
-        // should be a measured change with its own justification, not this comparison left
-        // off by one.
-        while pos > rank_position[r].base as usize && c > nodes[pos].count {
-            nodes[pos + 1] = nodes[pos];
-            pos -= 1;
+    // `huf_compress.c`: 192 buckets, 32 of them logarithmic, the rest one count each.
+    const RANK_POSITION_TABLE_SIZE: usize = 192;
+    const RANK_POSITION_MAX_COUNT_LOG: usize = 32;
+    const RANK_POSITION_LOG_BUCKETS_BEGIN: usize =
+        (RANK_POSITION_TABLE_SIZE - 1) - RANK_POSITION_MAX_COUNT_LOG - 1;
+    let distinct_cutoff: usize = RANK_POSITION_LOG_BUCKETS_BEGIN
+        + highbit32(RANK_POSITION_LOG_BUCKETS_BEGIN as u32) as usize;
+
+    // `HUF_getIndex`.
+    let get_index = |count: u32| -> usize {
+        if (count as usize) < distinct_cutoff {
+            count as usize
+        } else {
+            highbit32(count) as usize + RANK_POSITION_LOG_BUCKETS_BEGIN
         }
-        nodes[pos + 1].count = c;
-        nodes[pos + 1].byte = n as u8;
+    };
+
+    let mut rank_position = [(0usize, 0usize); RANK_POSITION_TABLE_SIZE]; // (base, curr)
+    for &c in counts.iter() {
+        rank_position[get_index(c as u32)].0 += 1;
+    }
+    for n in (1..RANK_POSITION_TABLE_SIZE).rev() {
+        rank_position[n - 1].0 += rank_position[n].0;
+        rank_position[n - 1].1 = rank_position[n - 1].0;
+    }
+
+    // Place each symbol; `r = getIndex(c) + 1` makes `base[r]` the number of symbols in strictly
+    // fuller buckets, so the array fills from the largest count downward.
+    let mut sorted = alloc::vec![SortElt { count: 0, byte: 0 }; counts.len()];
+    for (symbol, &c) in counts.iter().enumerate() {
+        let r = get_index(c as u32) + 1;
+        let pos = rank_position[r].1;
+        rank_position[r].1 += 1;
+        sorted[pos] = SortElt {
+            count: c as u32,
+            byte: symbol as u8,
+        };
+    }
+
+    /// `HUF_insertionSort`: descending by count, stable for equal counts because the shift
+    /// condition is strict.
+    ///
+    /// The range is `isize` on purpose: the reference walks `int` indices and lets a reversed
+    /// range fall through as "nothing to do" (`high - low + 1` is not positive). `usize` cannot
+    /// represent that, and an underflow there is a panic in debug and a wild index in release.
+    fn insertion_sort(arr: &mut [SortElt], low: isize, high: isize) {
+        for i in (low + 1)..=high {
+            let key = arr[i as usize];
+            let mut j = i;
+            while j > low && arr[(j - 1) as usize].count < key.count {
+                arr[j as usize] = arr[(j - 1) as usize];
+                j -= 1;
+            }
+            arr[j as usize] = key;
+        }
+    }
+
+    /// `HUF_quickSortPartition`: rightmost element as pivot, `>` so equal keys stay put during the
+    /// scan and are then disturbed by the final swap - which is where the instability comes from.
+    fn partition(arr: &mut [SortElt], low: isize, high: isize) -> isize {
+        let pivot = arr[high as usize].count;
+        let mut i = low - 1;
+        for j in low..high {
+            if arr[j as usize].count > pivot {
+                i += 1;
+                arr.swap(i as usize, j as usize);
+            }
+        }
+        arr.swap((i + 1) as usize, high as usize);
+        i + 1
+    }
+
+    /// `HUF_simpleQuickSort`: below eight elements it defers to insertion sort, otherwise it
+    /// partitions and recurses into the smaller side, looping on the larger.
+    fn simple_quick_sort(arr: &mut [SortElt], low: isize, high: isize) {
+        const INSERTION_SORT_THRESHOLD: isize = 8;
+        if high - low < INSERTION_SORT_THRESHOLD {
+            insertion_sort(arr, low, high);
+            return;
+        }
+        let (mut low, mut high) = (low, high);
+        while low < high {
+            let idx = partition(arr, low, high);
+            if idx - low < high - idx {
+                simple_quick_sort(arr, low, idx - 1);
+                low = idx + 1;
+            } else {
+                simple_quick_sort(arr, idx + 1, high);
+                high = idx - 1;
+            }
+        }
+    }
+
+    // Only the logarithmic buckets need sorting: the one-count-per-bucket ones already hold a
+    // single count in ascending symbol order.
+    for (bucket_start, bucket_end) in &rank_position[distinct_cutoff..RANK_POSITION_TABLE_SIZE - 1]
+    {
+        let bucket_size = bucket_end - bucket_start;
+        let bucket_start = *bucket_start;
+        if bucket_size > 1 {
+            simple_quick_sort(
+                &mut sorted,
+                bucket_start as isize,
+                (bucket_start + bucket_size - 1) as isize,
+            );
+        }
+    }
+
+    // Leaves live at `index + 1`: slot 0 is the merge-time barrier.
+    for (i, elt) in sorted.iter().enumerate() {
+        nodes[i + 1].count = elt.count;
+        nodes[i + 1].byte = elt.byte;
     }
 }
 
@@ -458,7 +546,13 @@ impl HuffmanTable {
         let max_symbol_value = counts.len() - 1;
         sort_symbols(&mut nodes, counts);
         let non_null_rank = build_tree(&mut nodes, max_symbol_value as u32);
-        let max_nb_bits = set_max_height(&mut nodes, non_null_rank, 11);
+        // `HUF_optimalTableLog` decides how many bits the tree may use; the cap is what the
+        // description is measured in, so a fixed 11 describes more weights than a short run can pay
+        // for.
+        let total: usize = counts.iter().sum();
+        let max_symbol_value = counts.len() - 1;
+        let depth = huf_optimal_table_log(total, max_symbol_value);
+        let max_nb_bits = set_max_height(&mut nodes, non_null_rank, depth);
 
         // Canonical code lengths per symbol, then translate to the weight space
         // `build_from_weights` consumes (weight = max_nb_bits - nb_bits + 1).
@@ -532,23 +626,9 @@ impl HuffmanTable {
         table
     }
 
-    pub fn can_encode(&self, other: &Self) -> Option<usize> {
-        if other.codes.len() > self.codes.len() {
-            return None;
-        }
-        let mut sum = 0;
-        for ((_, other_num_bits), (_, self_num_bits)) in other.codes.iter().zip(self.codes.iter()) {
-            if *other_num_bits != 0 && *self_num_bits == 0 {
-                return None;
-            }
-            sum += other_num_bits.abs_diff(*self_num_bits) as usize;
-        }
-        Some(sum)
-    }
-
     /// True when every byte in `data` has a code in this table.
     ///
-    /// `can_encode` compares two tables and cannot tell "this symbol does not occur" from "this
+    /// Comparing two tables cannot tell "this symbol does not occur" from "this
     /// symbol has a zero-length code", because both look like a zero. A table built for a single
     /// symbol is exactly the second case, and the caller needs the first question answered about
     /// the bytes it is about to write.
@@ -558,6 +638,89 @@ impl HuffmanTable {
             index < self.codes.len() && self.codes[index].1 > 0
         })
     }
+
+    /// Bytes this table's description takes, or `None` when the weights have no legal description.
+    ///
+    /// `HUF_compress_internal` counts the description against the payload when it decides whether
+    /// to reuse the previous block's table, so the price has to be measurable before anything is
+    /// written. Measured by writing it to a scratch writer, which is what the reference does with
+    /// `HUF_writeCTable_wksp`.
+    pub fn description_len(&self) -> Option<usize> {
+        let mut writer = BitWriter::new();
+        {
+            let mut encoder = HuffmanEncoder::new(self, &mut writer);
+            if !encoder.write_table() {
+                return None;
+            }
+        }
+        Some(writer.index().div_ceil(8))
+    }
+
+    /// `HUF_estimateCompressedSize`: the payload bytes this table would produce for `counts`.
+    ///
+    /// The reference compares this against the same figure for a freshly built table plus that
+    /// table's description; the difference is whether the block is written treeless.
+    pub fn estimated_compressed_size(&self, counts: &[u32; 256]) -> usize {
+        let mut bits: u64 = 0;
+        for (symbol, &count) in counts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let width = self.codes.get(symbol).map_or(0, |&(_, width)| width);
+            bits += u64::from(count) * u64::from(width);
+        }
+        (bits >> 3) as usize
+    }
+}
+
+/// The reference's `HUF_optimalTableLog` on the cheap path.
+///
+/// `ZSTD_compressLiterals` asks for `HUF_flags_optimalDepth` only from `btultra` up
+/// (`HUF_OPTIMAL_DEPTH_THRESHOLD`), which probes every depth and keeps the cheapest. Every level
+/// below it - which is every level this crate encodes today - takes
+/// `FSE_optimalTableLog_internal(maxTableLog, srcSize, maxSymbolValue, minus = 1)`: the depth is
+/// capped by the source size, floored by what the alphabet needs, and clamped to `5..=12`.
+///
+/// Why this matters: the depth is what the table description is measured in. A fixed 11 on a
+/// 627-byte literal run describes more weights than the run can repay, and the literals come out
+/// larger than the reference's - measured as 488 against 484 on the third block of a 400 KB log at
+/// level 5, and as a different table altogether on blocks 4 and 6.
+fn huf_optimal_table_log(src_size: usize, max_symbol_value: usize) -> u32 {
+    // `HUF_TABLELOG_DEFAULT`, not `HUF_TABLELOG_MAX` (12): 12 is the absolute maximum the reference
+    // allows at runtime, while 11 is the depth everything here is sized for. Asking for 12 produced
+    // a weight table that `build_from_weights` cannot represent, which showed up as a panic inside
+    // the round-trip tests rather than as a wrong answer.
+    const MAX_TABLE_LOG: u32 = 11;
+    const MIN_TABLE_LOG: u32 = 5;
+    // One byte is RLE and never reaches here through the encoder, but `build_from_data` is public
+    // and a test can hand it a degenerate histogram; answer the floor rather than underflowing.
+    if src_size <= 1 || max_symbol_value == 0 {
+        return MIN_TABLE_LOG;
+    }
+    // `ZSTD_highbit32` is the *index* of the top set bit, while `highest_bit_set` here counts bits,
+    // so it is one larger. Getting that off by one asked for a depth one too deep, which is more
+    // weights to describe than the reference writes.
+    let highbit32 = |value: usize| highest_bit_set(value) as u32 - 1;
+    // `maxBitsSrc = ZSTD_highbit32(srcSize - 1) - minus`, with `minus` = 1. The reference does this
+    // in `U32`, so a one-bit source wraps to `0xFFFFFFFF` and the cap simply never applies; writing
+    // it as a plain subtraction here panics on exactly that case ("subtract with overflow" on a
+    // three-byte run). Say "no cap" instead of wrapping, because the floor below still decides.
+    let max_bits_src = match highbit32(src_size - 1) {
+        0 => u32::MAX,
+        bits => bits - 1,
+    };
+    let mut table_log = MAX_TABLE_LOG;
+    // `FSE_minTableLog`: enough bits for the source and enough to describe the alphabet.
+    let min_bits_src = highbit32(src_size) + 1;
+    let min_bits_symbols = highbit32(max_symbol_value) + 2;
+    let min_bits = core::cmp::min(min_bits_src, min_bits_symbols);
+    if max_bits_src < table_log {
+        table_log = max_bits_src;
+    }
+    if min_bits > table_log {
+        table_log = min_bits;
+    }
+    table_log.clamp(MIN_TABLE_LOG, MAX_TABLE_LOG)
 }
 
 /// Assert that the provided value is greater than zero, and returns index of the first set bit

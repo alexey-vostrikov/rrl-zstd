@@ -13,12 +13,20 @@
  * each one, the counts, the depth limit and the resulting `nbBits` per symbol. The Rust test then
  * builds the same trees with our port and compares the arrays exactly.
  *
- * BUILD AND RUN (from the zstd 1.4.8 source tree, `tests/` so that the relative includes work):
+ * BUILD AND RUN (from the zstd 1.6.0 source tree, `tests/` so that the relative includes work):
  *
  *   cp $REPO/scripts/huff_fixgen.c tests/
  *   gcc -O1 -I lib -I lib/common -o huff_fixgen tests/huff_fixgen.c \
  *       lib/common/*.c lib/compress/huf_compress.c lib/compress/fse_compress.c lib/compress/hist.c
  *   ./huff_fixgen > $REPO/ruzstd/tests/fixtures/huff_setmaxheight.tsv
+ *
+ * The fixture was first generated against 1.4.8, which is no longer a reference for this crate.
+ * 1.6.0 rewrote `HUF_sort`: counts below `RANK_POSITION_DISTINCT_COUNT_CUTOFF` get a bucket of
+ * exactly their own count, larger counts are bucketed by `highbit32` and that bucket is sorted
+ * with the unstable `HUF_simpleQuickSort`. The sort is therefore not stable any more, and vectors
+ * with many near-equal counts come out with different `nbBits` - 1.4.8 pinned symbol 109 of vector
+ * 64 at 7 bits where 1.6.0 gives 8. Regenerating against 1.6.0 is what keeps this fixture a gate
+ * on the port rather than a gate on an obsolete release.
  *
  * `fse_compress.c` and `hist.c` are needed only because `HUF_buildCTable_wksp` reaches
  * `HUF_optimalTableLog` and the histogram helpers; building against `huf_compress.c` alone leaves
@@ -84,8 +92,13 @@ static void fill_counts(unsigned *count, unsigned maxSymbolValue, int kind)
 
 int main(void)
 {
-    static HUF_CElt ctable[256];
+    /* `ctable[0]` is the header (`HUF_writeCTableHeader`), symbols follow from `[1]`, so one
+     * slot more than the alphabet is needed. 1.6.0 made `HUF_CElt` a `size_t`, and a 256-entry
+     * array let the last symbol's entry land past the end - straight into whatever the linker put
+     * next, which was the counts array. */
+    static HUF_CElt ctable[HUF_SYMBOLVALUE_MAX + 2];
     static unsigned count[256];
+    static unsigned counts_orig[256];
     static unsigned char nbBits[256];
     size_t const wksp_size = 256 * 1024;
     void *wksp = malloc(wksp_size);
@@ -106,17 +119,20 @@ int main(void)
             unsigned s;
 
             fill_counts(count, maxSymbolValue, kind);
+            memcpy(counts_orig, count, sizeof(count));
             l = HUF_buildCTable_wksp(ctable, count, maxSymbolValue, maxNbBits, wksp, wksp_size);
             if (HUF_isError(l)) continue;
 
+            /* 1.6.0 keeps `HUF_CElt` opaque (`size_t`) and exposes the depth through
+             * `HUF_getNbBitsFromCTable`, which also handles the header slot at `ctable[0]`. */
             for (s = 0; s <= maxSymbolValue; s++) {
-                nbBits[s] = (unsigned char)ctable[s].nbBits;
+                nbBits[s] = (unsigned char)HUF_getNbBitsFromCTable(ctable, s);
             }
 
             /* Format: kind, maxSymbolValue, maxNbBits, then counts, then nbBits. One vector per
              * line; a reader can split on '|' and parse without a grammar. */
             printf("%d|%u|%u|", kind, maxSymbolValue, maxNbBits);
-            for (s = 0; s <= maxSymbolValue; s++) printf("%u,", count[s]);
+            for (s = 0; s <= maxSymbolValue; s++) printf("%u,", counts_orig[s]);
             printf("|");
             for (s = 0; s <= maxSymbolValue; s++) printf("%u,", (unsigned)nbBits[s]);
             printf("\n");

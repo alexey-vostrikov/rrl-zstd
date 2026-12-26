@@ -431,6 +431,17 @@ pub trait Matcher {
     /// default does nothing, for matchers that emit only full offsets.
     fn set_rep_offsets(&mut self, _rep: [u32; 3]) {}
 
+    /// Make segment boundaries follow a buffered stream's actual block lengths.
+    ///
+    /// The default is the historical fixed period, for matchers with no input-buffer state.
+    fn set_stream_segments_exact(&mut self, _enabled: bool) {}
+
+    /// Start a new frame's input-buffer accounting. A no-op unless the exact mode was enabled.
+    fn reset_stream_segment(&mut self) {}
+
+    /// Record one freshly loaded block for the exact segment accounting. A no-op by default.
+    fn note_loaded_block(&mut self, _len: usize) {}
+
     /// Reset for explicit parameters instead of a level.
     ///
     /// The default ignores the parameters and falls back to the level, which is what a matcher
@@ -442,6 +453,20 @@ pub trait Matcher {
         level: CompressionLevel,
     ) {
         self.reset(level);
+    }
+
+    /// Reset for a new frame, keeping whatever per-frame state the matcher can carry over.
+    ///
+    /// The default is an ordinary reset: a matcher that does not distinguish the two has nothing
+    /// to keep. `MatchGeneratorDriver` keeps its flat, table-indexed window for dfast, where the
+    /// tables' only "empty" marker is a position below the frame's first byte.
+    fn reset_for_frame(
+        &mut self,
+        parameters: &CompressionParameters,
+        level: CompressionLevel,
+        _keep_flat_window: bool,
+    ) {
+        self.reset_with_parameters(parameters, level);
     }
     /// The size of the window the decoder will need to execute all sequences produced by this matcher
     ///

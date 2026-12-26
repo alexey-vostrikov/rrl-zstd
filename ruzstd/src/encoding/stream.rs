@@ -189,7 +189,28 @@ impl CompressStream {
                 "the output slice is empty",
             )));
         }
-        if self.inner.stream_not_started() {
+        if self.inner.stream_finished() && self.inner.stream_pending() > 0 {
+            // The frame is closed but its last bytes did not fit the caller's slice. Keep handing
+            // those out; starting the next frame before they leave would put its header in front
+            // of the previous frame's tail.
+            let written = self.inner.stream_drain_into(output);
+            return Ok(StreamProgress {
+                read: 0,
+                written,
+                remaining: self.inner.stream_pending(),
+            });
+        }
+        if self.inner.stream_finished() {
+            // `ZSTD_compressStream2` resets its session when `End` completes; the next call begins
+            // a new frame. `End` as that first call also pledges its input size, which is zero for
+            // the empty call and makes a single-segment content-size-zero header. A `Continue` or
+            // `Flush` leaves the size unknown, exactly as it does on a fresh encoder.
+            let src_size = match end {
+                EndDirective::End => Some(input.len() as u64),
+                EndDirective::Continue | EndDirective::Flush => None,
+            };
+            self.inner.stream_restart(src_size)?;
+        } else if self.inner.stream_not_started() {
             // Writes the header into the encoder's own buffer; it leaves with the first block, or
             // with the drain below when no block is due yet.
             self.inner.begin_frame()?;
@@ -217,7 +238,10 @@ impl CompressStream {
             if !make_block {
                 break;
             }
-            let Some((block, last_block)) = self.inner.read_block(end_input)? else {
+            let end_marks_last = matches!(end, EndDirective::End);
+            let Some((block, last_block)) =
+                self.inner.read_block_stream(end_input, end_marks_last)?
+            else {
                 break;
             };
             let finished = self.inner.encode_block(block, last_block)?;

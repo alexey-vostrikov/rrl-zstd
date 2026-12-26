@@ -16,15 +16,50 @@ use core::convert::TryInto;
 
 /// The default maximum window size, in bytes, that a [FrameDecoder] accepts.
 ///
-/// Defaults to 128mb to bound allocation for malformed or hostile frames. The
-/// spec permits far larger windows, so raise the limit with
-/// [FrameDecoder::set_max_window_size] for input you trust.
+/// Defaults to 128 MiB (2^27 bytes) to bound allocation for malformed or hostile
+/// frames. That is the reference's default `ZSTD_d_windowLogMax = 27`, so a frame
+/// libzstd accepts by default is accepted here. The spec permits far larger windows,
+/// so raise the limit with [FrameDecoder::set_max_window_size] for input you trust.
 ///
 /// See [ZSTD_d_maxWindowLog](https://github.com/facebook/zstd/wiki/Using-libzstd-in-a-memory-constrained-environment#zstd_d_maxwindowlog)
 /// for compatibility concerns.
 pub const DEFAULT_MAX_WINDOW_SIZE: u64 = 1024 * 1024 * 128;
 
 /// Low level Zstandard decoder that can be used to decompress frames with fine control over when and how many bytes are decoded.
+///
+/// # Window size limit
+///
+/// A frame declares its window in the header, before any block. This decoder
+/// refuses a window larger than [DEFAULT_MAX_WINDOW_SIZE] - **128 MiB**
+/// (134 217 728 bytes), matching the reference's default `ZSTD_d_windowLogMax = 27` -
+/// and it does so before allocating the window. `FrameDecoderState::new` and
+/// `FrameDecoderState::reset` both parse the header and call `check_window_size`
+/// before `DecoderScratch::new`/`reset`; the latter is what reserves
+/// `DecodeBuffer`'s window, while `DecodeBuffer::drain` and
+/// `DecodeBuffer::drain_to_window_size` allocate output sized from that window.
+/// A hostile header therefore cannot make the decoder reserve a window larger
+/// than the configured limit.
+///
+/// This is the only useful guard against a frame that announces an enormous
+/// window: the format permits up to 3.75 TB, and a single-segment frame takes its
+/// window from `Frame_Content_Size`, a full `u64` that is not limited to 2^32.
+/// A declared window above the limit makes [FrameDecoder::init] and
+/// [FrameDecoder::reset] return [FrameDecoderError::WindowSizeTooBig]; it is an
+/// error, never a panic or an allocation.
+///
+/// For untrusted input, set a budget before the first `reset`, `init` or
+/// `decode_all`:
+///
+/// ```
+/// use ruzstd::decoding::FrameDecoder;
+///
+/// let mut decoder = FrameDecoder::new();
+/// decoder.set_max_window_size(16 * 1024 * 1024); // 16 MiB
+/// ```
+///
+/// Raising the limit reintroduces the large-allocation risk and is appropriate
+/// only for sources you trust. [crate::decoding::StreamingDecoder] offers the
+/// same control through `new_with_max_window_size`.
 ///
 /// This decoder is able to decode frames only partially and gives control
 /// over how many bytes/blocks will be decoded at a time (so you don't have to decode a 10GB file into memory all at once).
@@ -167,9 +202,10 @@ impl FrameDecoder {
     /// declaring a larger window are rejected with
     /// [FrameDecoderError::WindowSizeTooBig].
     ///
-    /// The default ([DEFAULT_MAX_WINDOW_SIZE], 100mb) bounds allocation for
-    /// untrusted input. Raising it reintroduces that large-allocation risk, so
-    /// only do so for sources you trust. Mirrors `ZSTD_d_windowLogMax` in libzstd.
+    /// The default ([DEFAULT_MAX_WINDOW_SIZE], 128 MiB) bounds allocation for
+    /// untrusted input, and the check runs before the window is reserved. Raising
+    /// it reintroduces that large-allocation risk, so only do so for sources you
+    /// trust. Mirrors `ZSTD_d_windowLogMax` in libzstd.
     ///
     /// Clamped to the spec's maximum window size.
     pub fn set_max_window_size(&mut self, max_window_size: u64) {

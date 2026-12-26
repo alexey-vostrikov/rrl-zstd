@@ -672,6 +672,33 @@ fn fse_normalize_m2(
 }
 
 pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSETable {
+    // Every buffer the build needs lives on the stack in the common case: a frame builds four
+    // of these tables - three for the sequences and one for the Huffman weights - and five heap
+    // allocations apiece, on the per-block path, was the fixed cost of a small block. The two
+    // largest buffers are sized to the format's ceiling (`1 << 9` slots: literal lengths and
+    // match lengths; offsets stop at `1 << 8`). Larger logs exist only in the normalization
+    // tests, which exercise the general builder up to `FSE_MAX_TABLELOG`, and those fall back to
+    // a heap pair rather than making every production call zero 12 KiB of stack.
+    const STACK_TABLE_SIZE: usize = 1 << 9;
+    let table_size = 1usize << acc_log;
+    if table_size <= STACK_TABLE_SIZE {
+        let mut table_symbol = [0u8; STACK_TABLE_SIZE];
+        let mut state_table = [0u16; STACK_TABLE_SIZE];
+        build_table_with_storage(probs, acc_log, &mut table_symbol, &mut state_table)
+    } else {
+        let mut table_symbol = alloc::vec![0u8; table_size];
+        let mut state_table = alloc::vec![0u16; table_size];
+        build_table_with_storage(probs, acc_log, &mut table_symbol, &mut state_table)
+    }
+}
+
+/// [`build_table_from_probabilities`] with the two largest buffers supplied by the caller.
+fn build_table_with_storage(
+    probs: &[i32],
+    acc_log: u8,
+    table_symbol: &mut [u8],
+    state_table: &mut [u16],
+) -> FSETable {
     // Ported from the reference's `FSE_buildDTable` (zstd 1.4.8): low-probability
     // symbols take the top slots in reverse symbol order, the rest are spread with
     // the reference's step skipping the low-probability area, and each state's
@@ -702,8 +729,18 @@ pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
             states[symbol].states.reserve_exact(1);
         }
     }
-    let mut symbol_next = alloc::vec![0u32; probs.len()];
-    let mut table_symbol = alloc::vec![0u8; table_size];
+    const MAX_SYMBOLS: usize = 256;
+    assert!(
+        table_size <= table_symbol.len(),
+        "FSE table storage too small"
+    );
+    assert!(
+        table_size <= state_table.len(),
+        "FSE state storage too small"
+    );
+    assert!(table_size <= 1 << 12, "FSE_MAX_TABLELOG is 12");
+    assert!(probs.len() <= MAX_SYMBOLS, "more than 256 FSE symbols");
+    let mut symbol_next = [0u32; MAX_SYMBOLS];
     let mut high_threshold = table_size - 1;
     let mut has_negatives = false;
     for (symbol, &prob) in probs.iter().enumerate() {
@@ -745,7 +782,7 @@ pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
     }
     assert_eq!(position, 0, "the state spread must end where it started");
 
-    for (slot, &symbol) in table_symbol.iter().enumerate() {
+    for (slot, &symbol) in table_symbol[..table_size].iter().enumerate() {
         let symbol = symbol as usize;
         let next_state = symbol_next[symbol];
         symbol_next[symbol] += 1;
@@ -779,13 +816,21 @@ pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
     // the Huffman weights is described by a shorter slice than the symbols it names, so
     // summing `probs` leaves slots unaccounted for and the blocks overrun the table.
     // Counting `table_symbol` makes the two halves consistent by construction.
-    let mut blocks = alloc::vec![0u16; 256];
-    for &symbol in table_symbol.iter() {
+    let mut blocks = [0u16; MAX_SYMBOLS];
+    let mut max_used = 0usize;
+    for &symbol in table_symbol[..table_size].iter() {
         blocks[symbol as usize] += 1;
+        if symbol as usize > max_used {
+            max_used = symbol as usize;
+        }
     }
-    let mut next_slot = alloc::vec![0u16; 256];
+    // Only the symbols the spread actually names need bookkeeping. The rest of the 256-wide
+    // arrays is never read: a transition only asks about a symbol that occurs in the stream,
+    // and every one of those has a slot. Three full-array walks per table, four tables per
+    // frame, was a fixed few hundred nanoseconds on a one-block frame.
+    let mut next_slot = [0u16; MAX_SYMBOLS];
     let mut total = 0u16;
-    for (symbol, &count) in blocks.iter().enumerate() {
+    for (symbol, &count) in blocks[..=max_used].iter().enumerate() {
         next_slot[symbol] = total;
         total += count;
     }
@@ -793,16 +838,15 @@ pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
         total as usize, table_size,
         "the spread must cover the table"
     );
-    let mut state_table = alloc::vec![0u16; table_size];
-    for (slot, &symbol) in table_symbol.iter().enumerate() {
+    for (slot, &symbol) in table_symbol[..table_size].iter().enumerate() {
         let at = next_slot[symbol as usize] as usize;
         state_table[at] = slot as u16;
         next_slot[symbol as usize] += 1;
     }
 
-    let mut delta = alloc::vec![(0u32, 0i32); 256];
+    let mut delta = [(0u32, 0i32); MAX_SYMBOLS];
     let mut running = 0i32;
-    for (symbol, &occurrences) in blocks.iter().enumerate() {
+    for (symbol, &occurrences) in blocks[..=max_used].iter().enumerate() {
         delta[symbol] = match occurrences as i32 {
             0 => {
                 // Unused by any transition; the reference fills it so that

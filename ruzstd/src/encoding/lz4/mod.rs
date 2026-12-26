@@ -124,6 +124,9 @@ impl Fast {
         let start = self.current_offset;
         let ds = dict.len() as u32;
         let len = src.len();
+        // The reference advances `cctx->currentOffset` before it can return early, including
+        // when the budget rejects the block or the input is shorter than `LZ4_minLength`.
+        self.current_offset += len as u32;
         let mut out = Vec::with_capacity(len + len / 255 + 16);
 
         // Absolute index -> byte / four bytes, wherever that byte happens to live.
@@ -131,7 +134,9 @@ impl Fast {
             if idx >= start {
                 src[(idx - start) as usize]
             } else {
-                dict[(idx - (start - ds)) as usize]
+                // The reference computes this offset in `U32`; a dictionary longer than
+                // `current_offset` (`ds > start`) is a wrapped index there too.
+                dict[idx.wrapping_sub(start.wrapping_sub(ds)) as usize]
             }
         };
         let read32_abs = |idx: u32| -> u32 {
@@ -143,7 +148,7 @@ impl Fast {
             if idx >= start {
                 start
             } else {
-                start - ds
+                start.wrapping_sub(ds)
             }
         };
         let prefix_idx_limit = start.wrapping_sub(ds);
@@ -369,7 +374,6 @@ pub fn wrap(
                 out.extend_from_slice(block);
             }
         }
-        fast.current_offset += take as u32;
         // `LZ4F_localSaveDict` keeps at most 64 KiB, and `LZ4_saveDict` copies it out.
         previous.clear();
         previous.extend_from_slice(&block[block.len() - BLOCK_SIZE.min(block.len())..]);

@@ -44,6 +44,9 @@ pub enum Mode {
     Test,
     /// `-l`: print frame information.
     List,
+    /// `--train`: build a dictionary from a sample set. Handled before the file loop, because it
+    /// writes one output for many inputs rather than one output per input.
+    Train,
     /// `-h`: the short usage block, the one an `Incorrect parameter` is followed by.
     Help,
     /// `-H`/`--help`: the full help text.
@@ -282,33 +285,16 @@ pub const SUPPORT: &[Support] = &[
         Effect::None,
         "files are already written densely",
     ),
-    // Dictionary builder
-    no(
-        "--train",
-        Effect::Result,
-        "dictionary training is a separate tool here: see the `dict_builder` feature",
-    ),
-    no("--train-cover", Effect::Result, "dictionary training is not in this binary"),
-    no(
-        "--train-fastcover",
-        Effect::Result,
-        "dictionary training is not in this binary",
-    ),
-    no(
-        "--train-legacy",
-        Effect::Result,
-        "dictionary training is not in this binary",
-    ),
-    no(
-        "--maxdict",
-        Effect::Result,
-        "dictionary training is not in this binary",
-    ),
-    no(
-        "--dictID",
-        Effect::Result,
-        "dictionary training is not in this binary",
-    ),
+    // Dictionary builder. Training runs here: the crate carries a builder
+    // (`dictionary::create_raw_dict_from_source`) and the CLI walks the sample set the way
+    // `programs/dibio.c` does, so `--train` writes a dictionary rather than explaining itself.
+    ok("--train"),
+    ok("--train-cover"),
+    ok("--train-fastcover"),
+    ok("--train-legacy"),
+    ok("--maxdict"),
+    ok("--dictID"),
+    ok("--split"),
     // Benchmark
     no(
         "-b",
@@ -345,6 +331,51 @@ pub enum ProgressSetting {
     Never,
     /// `--progress`: show it even when stderr is redirected, and even under `-q`.
     Always,
+}
+
+/// Which trainer `--train` was asked for.
+///
+/// The reference's `zstdcli.c:945` starts from `dict = fastCover`, so plain `--train` is
+/// **fastCover**, not COVER and not legacy - measured, not guessed: `zstd --train` on a sample set
+/// prints `k=… d=… f=… steps=… split=… accel=…`, which only the fastCover path prints.
+///
+/// This port has one builder, `dictionary::create_raw_dict_from_source`, which follows the LMC
+/// paper rather than the COVER family. The three names are accepted because the reference accepts
+/// them and because the sample-count checks that gate training are identical for all three, but the
+/// dictionary bytes are this crate's own - a raw-content dictionary, which `zstd -D` accepts.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum Trainer {
+    #[default]
+    FastCover,
+    Cover,
+    Legacy,
+}
+
+/// `--train` and the keys that shape it: `--maxdict`, `--split`/`-B`, `--dictID`.
+#[derive(Clone, Debug)]
+pub struct Training {
+    pub trainer: Trainer,
+    /// `--maxdict`: the ceiling for the dictionary. The reference's default is 110 KB
+    /// (`g_defaultMaxDictSize` in `zstdcli.c:85`), and the size the builder aims for.
+    pub max_dict_size: usize,
+    /// `--split`/`--block-size`/`-B`: cut every input into samples of this many bytes instead of
+    /// treating one file as one sample.
+    pub split: Option<usize>,
+    /// `--dictID`: the id written into a formatted dictionary. Carried for the interface; the
+    /// raw-content dictionary this build writes has no header field to put it in.
+    pub dict_id: Option<u32>,
+}
+
+impl Default for Training {
+    fn default() -> Self {
+        Self {
+            trainer: Trainer::default(),
+            // `g_defaultMaxDictSize = 110 KB`, and KB is 1024 here as everywhere in the reference.
+            max_dict_size: 110 * 1024,
+            split: None,
+            dict_id: None,
+        }
+    }
 }
 
 /// Everything the command line said, resolved.
@@ -390,6 +421,19 @@ pub struct Options {
     /// `ZSTD_c_srcSizeHint`. It does not state the size in the frame: it only lets the parameter
     /// table pick the row it would for an input of that length.
     pub size_hint: Option<u64>,
+    /// `--train` and everything that shapes it, when the run is a training run.
+    ///
+    /// Kept as separate fields rather than one struct because each key may appear before or after
+    /// `--train`; `Options::training` assembles them once the whole command line has been read.
+    pub trainer: Option<Trainer>,
+    /// `--maxdict=N`.
+    pub max_dict_size: Option<usize>,
+    /// `--split=N`.
+    pub split: Option<usize>,
+    /// `--dictID=N`.
+    pub dict_id: Option<u32>,
+    /// `-B`/`--block-size`: the chunk size for `--bench` and, in a training run, `--split`'s twin.
+    pub block_size: Option<u64>,
     /// `--row-match-finder` / `--no-row-match-finder`: `ZSTD_c_useRowMatchFinder`.
     ///
     /// `None` is the reference's `ZSTD_ps_auto`, which is what every level normally runs: the row
@@ -459,6 +503,11 @@ impl Default for Options {
             literal_compression: None,
             stream_size: None,
             size_hint: None,
+            trainer: None,
+            max_dict_size: None,
+            split: None,
+            dict_id: None,
+            block_size: None,
             row_match_finder: None,
             to_stdout: false,
             output: None,
@@ -486,11 +535,44 @@ impl Default for Options {
 impl Options {
     /// The frame-changing refusals, which have to be raised before any file is touched.
     pub fn refusals(&self) -> Vec<(&'static str, Effect, &'static str)> {
-        self.unsupported
+        let mut refusals: Vec<_> = self
+            .unsupported
             .iter()
             .copied()
             .filter(|(_, effect, _)| *effect != Effect::None)
-            .collect()
+            .collect();
+        // `-B#` is `--bench`'s chunk size everywhere except a training run, where it is `--split`.
+        // The two places cannot be told apart while reading the key, so the answer is decided here,
+        // once the whole command line is known.
+        if self.mode == Mode::Train {
+            refusals.retain(|(key, _, _)| *key != "-B");
+        } else if self.block_size.is_some() && !refusals.iter().any(|(key, _, _)| *key == "-B") {
+            refusals.push((
+                "-B",
+                Effect::Result,
+                "benchmarking is not in this binary; only `--train` reads a block size",
+            ));
+        }
+        refusals
+    }
+
+    /// The training run's parameters, or `None` when this is not a training run.
+    ///
+    /// `--train` alone is legitimate and means "defaults": fastCover, 110 KB ceiling, one file per
+    /// sample. The individual keys are resolved here rather than where they are read, because any
+    /// of them may appear on either side of `--train`.
+    pub fn training(&self) -> Option<Training> {
+        if self.mode != Mode::Train {
+            return None;
+        }
+        Some(Training {
+            trainer: self.trainer.unwrap_or_default(),
+            max_dict_size: self.max_dict_size.unwrap_or(110 * 1024),
+            // `--split` wins over `-B` only because it is the documented name; the reference stores
+            // both into the same `chunkSize` variable, so at most one of them is ever given.
+            split: self.split.or(self.block_size.map(|n| n as usize)),
+            dict_id: self.dict_id,
+        })
     }
 }
 
@@ -801,11 +883,28 @@ fn apply_long(
             };
             options.size_hint = Some(u64::from(read_size("--size-hint", &raw)?));
         }
-        "target-compressed-block-size" | "maxdict" | "dictID" => {
+        "target-compressed-block-size" => {
             if value.is_none() {
                 value_or_next(rest, whole)?;
             }
             record(options, &format!("--{name}"));
+        }
+        // Both are training keys; outside `--train` the reference stores them and never reads them,
+        // so accepting the number without a run is the reference's own behaviour, not a silent
+        // ignore on our side.
+        "maxdict" => {
+            let raw = match &value {
+                Some(raw) => raw.clone(),
+                None => value_or_next(rest, "--maxdict")?,
+            };
+            options.max_dict_size = Some(read_size("--maxdict", &raw)? as usize);
+        }
+        "dictID" => {
+            let raw = match &value {
+                Some(raw) => raw.clone(),
+                None => value_or_next(rest, "--dictID")?,
+            };
+            options.dict_id = Some(read_number("--dictID", &raw)? as u32);
         }
         "format" => {
             let format = match value {
@@ -870,9 +969,34 @@ fn apply_long(
                 check_cover_parameters(raw, fast)
                     .map_err(|()| ParseError::Incorrect(whole.to_string()))?;
             }
-            record(options, &format!("--{name}"));
+            options.mode = Mode::Train;
+            options.trainer = Some(if name == "train-fastcover" {
+                Trainer::FastCover
+            } else {
+                Trainer::Cover
+            });
         }
-        "filelist" | "train" | "train-legacy" => record(options, &format!("--{name}")),
+        // `--train` is fastCover in the reference (`zstdcli.c:945` starts at `dict = fastCover`),
+        // not legacy - a fact only a run shows, since the fastCover path is the one that prints
+        // `f=` and `accel=`.
+        "train" => {
+            options.mode = Mode::Train;
+            options.trainer.get_or_insert(Trainer::FastCover);
+        }
+        // `--train-legacy=#` carries a selectivity level; without one the trainer's default is used.
+        "train-legacy" => {
+            options.mode = Mode::Train;
+            options.trainer = Some(Trainer::Legacy);
+        }
+        // `--split` and its hidden alias `--block-size` both feed the reference's `chunkSize`.
+        "split" | "block-size" => {
+            let raw = match &value {
+                Some(raw) => raw.clone(),
+                None => value_or_next(rest, &format!("--{name}"))?,
+            };
+            options.block_size = Some(u64::from(read_size(&format!("--{name}"), &raw)?));
+        }
+        "filelist" => record(options, "--filelist"),
         _other => return Err(ParseError::Incorrect(whole.to_string())),
     }
     Ok(())
@@ -946,9 +1070,11 @@ fn apply_short(
                 record(options, "-T");
             }
             'B' => {
+                // `--bench`'s chunk size, or `--split`'s twin in a training run. Which of the two it
+                // is cannot be known here - `-B1 --train` and `--train -B1` are the same request -
+                // so the number is stored and the run decides.
                 let size = take_value(rest)?;
-                read_number("-B", &size)?;
-                record(options, "-B");
+                options.block_size = Some(u64::from(read_size("-B", &size)?));
             }
             'M' => {
                 let limit = take_value(rest)?;

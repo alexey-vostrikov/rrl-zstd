@@ -61,8 +61,10 @@ required-features = ["zlib"]
 default = ["hash", "std"]
 # A command line binary with the reference's own arguments. Not part of the default surface: a
 # library dependency should not compile a `main`, and the binary needs `hash` so its frames carry
-# the XXH64 checksum the reference writes by default.
-cli = ["std", "hash"]
+# the XXH64 checksum the reference writes by default. `dict_builder` is part of it because
+# `--train` is one of the reference's own arguments: a CLI that parses it and refuses it would be
+# claiming the surface without the capability.
+cli = ["std", "hash", "dict_builder"]
 # Deterministic counters for the matcher's inner loops, so a "which is faster" question can be
 # answered on a machine whose timings are noise. Costs nothing when off.
 instrumentation = ["std"]
@@ -102,4 +104,14 @@ harness = false
 [[bin]]
 name = "zstd"
 path = "src/cli/main.rs"
+required-features = ["cli"]
+
+# The CLI checks drive that binary, so they need the same feature. Without this entry a plain
+# `cargo test` compiles them anyway - they reach `CARGO_BIN_EXE_zstd`, which only exists when the
+# binary does - and a build that unified `cli` in from another workspace member could run them
+# against a binary built with a different feature set. Measured: `--features dict_builder` through
+# the workspace gave 38 passed and one failure, on the xz message a build without `lzma` prints.
+[[test]]
+name = "cli"
+path = "tests/cli.rs"
 required-features = ["cli"]

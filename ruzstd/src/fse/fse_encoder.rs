@@ -772,7 +772,13 @@ fn build_table_with_storage(
         for _ in 0..prob {
             table_symbol[position] = symbol as u8;
             position = next_position(position, table_size);
+            let mut steps = 0usize;
             while position > high_threshold {
+                steps += 1;
+                assert!(
+                    steps <= table_size,
+                    "the state spread must make progress within one table"
+                );
                 position = next_position(position, table_size);
             }
         }

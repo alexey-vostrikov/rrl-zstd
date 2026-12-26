@@ -87,31 +87,41 @@ fn v01_is_refused_by_name_from_both_spellings() {
     );
 }
 
-/// The legacy versions this build still has no parser for keep their named refusal.
-///
-/// v0.2 through v0.6 are decoded now (see the tests below); v0.7 is still recognised by magic and
-/// refused with its own number, never with a generic bad-magic error.
+/// The v0.7 fixture has the modern direct-mode header: six bytes, no window descriptor, and a
+/// one-byte content size equal to the 239-byte output. It decodes to `block.txt` byte for byte.
 #[test]
-fn unimplemented_legacy_fixtures_are_refused_with_their_version() {
-    for (frame, version) in [(V07, 7)] {
-        let mut decoder = FrameDecoder::new();
-        let error = decoder
-            .reset(Cursor::new(frame))
-            .expect_err("this legacy version has no decoder yet");
-        match error {
-            FrameDecoderError::UnsupportedLegacyVersion { version: got } => {
-                assert_eq!(got, version);
-            }
-            other => panic!(
-                "expected UnsupportedLegacyVersion{{{}}}, got {:?}",
-                version, other
-            ),
-        }
-        assert!(
-            error.to_string().contains(&format!("version {version}")),
-            "the message must name the version (see the frame and version above)"
-        );
-    }
+fn v07_fixture_has_the_direct_mode_header_and_decodes() {
+    assert_eq!(V07.len(), 178);
+    assert_eq!(V07[..6], [0x27, 0xB5, 0x2F, 0xFD, 0x20, 0xEF]);
+    // 0x20 = 0b0010_0000: no dictID, no checksum, reserved bit clear, directMode set, fcsID 0.
+    assert_eq!(V07[4] & 3, 0, "no dictionary id");
+    assert_eq!((V07[4] >> 2) & 1, 0, "no checksum");
+    assert_eq!((V07[4] >> 3) & 1, 0, "reserved bit clear");
+    assert_eq!((V07[4] >> 5) & 1, 1, "direct mode: no window byte");
+    assert_eq!(
+        V07[4] >> 6,
+        0,
+        "content size is one byte because direct mode"
+    );
+    assert_eq!(V07[5] as usize, BLOCK.len());
+
+    let mut decoder = FrameDecoder::new();
+    let mut output = vec![0u8; 1024];
+    let written = decoder.decode_all(V07, &mut output).expect("v0.7 decodes");
+    assert_eq!(&output[..written], BLOCK);
+    assert_eq!(decoder.detected_format(), Some(FrameFormat::V07));
+    assert_eq!(decoder.blocks_decoded(), 1);
+    assert_eq!(decoder.bytes_read_from_source(), V07.len() as u64);
+    assert_eq!(
+        decoder.legacy_window_log(),
+        None,
+        "direct mode has no window byte"
+    );
+    assert_eq!(decoder.legacy_window_size(), Some(BLOCK.len() as u64));
+    assert_eq!(decoder.legacy_dictionary_id(), None);
+    assert!(!decoder.legacy_checksum_flag());
+    assert!(!decoder.content_checksum_flag());
+    assert!(decoder.is_finished());
 }
 
 /// Decode a frame with the one-shot slice API.
@@ -123,9 +133,9 @@ fn decode_all(frame: &[u8]) -> Result<Vec<u8>, FrameDecoderError> {
     Ok(output)
 }
 
-/// All five supported fixtures decode to `block.txt` byte for byte, including U+2019.
+/// All six supported fixtures decode to `block.txt` byte for byte, including U+2019.
 #[test]
-fn v02_through_v06_decode_the_fixture_byte_for_byte() {
+fn v02_through_v07_decode_the_fixture_byte_for_byte() {
     let mut decoded = 0;
     for (frame, format) in [
         (V02, FrameFormat::V02),
@@ -133,6 +143,7 @@ fn v02_through_v06_decode_the_fixture_byte_for_byte() {
         (V04, FrameFormat::V04),
         (V05, FrameFormat::V05),
         (V06, FrameFormat::V06),
+        (V07, FrameFormat::V07),
     ] {
         decoded += 1;
         let mut decoder = FrameDecoder::new();
@@ -156,8 +167,8 @@ fn v02_through_v06_decode_the_fixture_byte_for_byte() {
         assert!(decoder.is_finished());
     }
     assert_eq!(
-        decoded, 5,
-        "the report must cover all five versions (5 of 5)"
+        decoded, 6,
+        "the report must cover all six versions (6 of 6)"
     );
 }
 
@@ -166,13 +177,14 @@ fn v02_through_v06_decode_the_fixture_byte_for_byte() {
 /// This exercises the path `decompress_chunk` takes through the legacy decoder: incomplete input
 /// is a wait, the frame is opened when its last byte arrives, and output is drained across calls.
 #[test]
-fn v02_through_v06_decode_through_decompress_chunk() {
+fn v02_through_v07_decode_through_decompress_chunk() {
     for (frame, format) in [
         (V02, FrameFormat::V02),
         (V03, FrameFormat::V03),
         (V04, FrameFormat::V04),
         (V05, FrameFormat::V05),
         (V06, FrameFormat::V06),
+        (V07, FrameFormat::V07),
     ] {
         let mut decoder = FrameDecoder::new();
         let mut collected = Vec::new();
@@ -318,14 +330,17 @@ fn a_truncated_legacy_frame_names_the_missing_section() {
     }
 }
 
-/// An explicitly selected legacy format is refused by the dispatcher before any v1.x header
-/// parsing, with the same named error as a detected legacy magic.
+/// A caller that explicitly selects one legacy version refuses bytes of a different one by the
+/// selected version's number, before the bytes are decoded.
 #[test]
-fn an_explicit_legacy_format_is_refused_by_its_number() {
+fn an_explicit_legacy_format_mismatch_is_refused_by_its_number() {
     let mut decoder = FrameDecoder::new();
-    decoder.set_format(FrameFormat::V07);
-    match decoder.reset(Cursor::new(V08)).expect_err("no v0.7 parser") {
-        FrameDecoderError::UnsupportedLegacyVersion { version } => assert_eq!(version, 7),
+    decoder.set_format(FrameFormat::V06);
+    match decoder
+        .reset(Cursor::new(V07))
+        .expect_err("v0.6 was requested, v0.7 bytes arrived")
+    {
+        FrameDecoderError::UnsupportedLegacyVersion { version } => assert_eq!(version, 6),
         other => panic!("expected UnsupportedLegacyVersion, got {:?}", other),
     }
 }
@@ -885,4 +900,204 @@ fn magicless_mode_never_decodes_a_legacy_frame() {
             );
         }
     }
+}
+
+/// Build a v0.7 frame around one raw block.
+///
+/// `window`, `dictionary_id` and `content_size` are written verbatim; the caller's descriptor
+/// must select exactly those fields. This is how the synthetic frames reach header branches the
+/// direct-mode fixture never executes.
+fn v07_raw_frame(
+    descriptor: u8,
+    window: Option<u8>,
+    dictionary_id: &[u8],
+    content_size: &[u8],
+    data: &[u8],
+) -> Vec<u8> {
+    let mut frame = vec![0x27, 0xB5, 0x2F, 0xFD, descriptor];
+    if let Some(window) = window {
+        frame.push(window);
+    }
+    frame.extend_from_slice(dictionary_id);
+    frame.extend_from_slice(content_size);
+    let length = data.len();
+    frame.extend_from_slice(&[
+        0x40 | ((length >> 16) & 7) as u8,
+        (length >> 8) as u8,
+        length as u8,
+    ]);
+    frame.extend_from_slice(data);
+    frame.extend_from_slice(&[0xC0, 0x00, 0x00]);
+    frame
+}
+
+/// `directMode = 1` skips the window byte and takes the window from the one-byte content size.
+#[test]
+fn v07_direct_mode_has_no_window_byte_and_uses_the_content_size() {
+    let data = b"direct v0.7";
+    let frame = v07_raw_frame(0x20, None, &[], &[data.len() as u8], data);
+
+    let mut decoder = FrameDecoder::new();
+    let mut output = vec![0u8; 64];
+    let written = decoder
+        .decode_all(&frame, &mut output)
+        .expect("direct mode");
+    assert_eq!(&output[..written], data);
+    assert_eq!(decoder.legacy_window_log(), None);
+    assert_eq!(decoder.legacy_window_size(), Some(data.len() as u64));
+}
+
+/// A non-direct v0.7 frame reads one fractional-window byte:
+/// `windowLog = (byte >> 3) + 10`, `windowSize = base + base/8 * mantissa`.
+#[test]
+fn v07_non_direct_window_is_fractional_and_starts_at_ten() {
+    let data = b"fractional window";
+    let cases = [
+        (0x00, 10, 1024),
+        (0x07, 10, 1024 + 128 * 7),
+        (0x08, 11, 2048),
+        (0x0F, 11, 2048 + 256 * 7),
+        (0x7F, 25, (1u64 << 25) + ((1u64 << 25) >> 3) * 7),
+    ];
+    for (window_descriptor, window_log, window_size) in cases {
+        let frame = v07_raw_frame(0x00, Some(window_descriptor), &[], &[], data);
+        let mut decoder = FrameDecoder::new();
+        let mut output = vec![0u8; 64];
+        let written = decoder
+            .decode_all(&frame, &mut output)
+            .unwrap_or_else(|error| panic!("window byte 0x{:02X}: {}", window_descriptor, error));
+        assert_eq!(&output[..written], data);
+        assert_eq!(decoder.legacy_window_log(), Some(window_log));
+        assert_eq!(decoder.legacy_window_size(), Some(window_size));
+    }
+}
+
+/// v0.7 reserves bit 3 only. Bit 4 is documented as unused and may be set.
+#[test]
+fn v07_reserved_bit_is_only_bit_three() {
+    let data = b"reserved bit";
+    let mut reserved = v07_raw_frame(0x08, Some(0x00), &[], &[], data);
+    match decode_all(&reserved).expect_err("bit 3 is reserved") {
+        FrameDecoderError::LegacyDecodeError(LegacyDecodeError::ReservedFrameDescriptorBits {
+            descriptor,
+            mask,
+        }) => {
+            assert_eq!(descriptor, 0x08);
+            assert_eq!(mask, 0x08);
+        }
+        other => panic!("expected ReservedFrameDescriptorBits, got {:?}", other),
+    }
+
+    // Bit 4 is not reserved: the same frame with it set still decodes.
+    reserved[4] = 0x10;
+    assert_eq!(decode_all(&reserved).unwrap(), data);
+}
+
+/// The dictionary-id field is 0, 1, 2 or 4 bytes, selected by descriptor bits 0-1.
+#[test]
+fn v07_reads_all_dictionary_id_field_sizes() {
+    let data = b"dict id widths";
+    let cases: [(u8, &[u8], Option<u32>); 4] = [
+        (0, &[], None),
+        (1, &[0x7B], Some(0x7B)),
+        (2, &[0x34, 0x12], Some(0x1234)),
+        (3, &[0x78, 0x56, 0x34, 0x12], Some(0x1234_5678)),
+    ];
+    for (code, dictionary_id, expected) in cases {
+        let frame = v07_raw_frame(code, Some(0x00), dictionary_id, &[], data);
+        let mut decoder = FrameDecoder::new();
+        let mut output = vec![0u8; 64];
+        let written = decoder
+            .decode_all(&frame, &mut output)
+            .unwrap_or_else(|error| panic!("dict code {}: {}", code, error));
+        assert_eq!(&output[..written], data);
+        assert_eq!(decoder.legacy_dictionary_id(), expected);
+    }
+}
+
+/// Descriptor bits 6-7 select a 0-, 1-, 2-, 4- or 8-byte content-size field. The one-byte form
+/// exists only in direct mode; the two-byte form stores `size - 256`.
+#[test]
+fn v07_reads_all_content_size_field_lengths() {
+    let data: Vec<u8> = (0..300u16).map(|index| index as u8).collect();
+    let short = &data[..200];
+    type Case<'a> = (u8, Option<u8>, Vec<u8>, &'a [u8]);
+    let cases: [Case<'_>; 4] = [
+        (0x20, None, vec![short.len() as u8], short),
+        (
+            0x40,
+            Some(0x00),
+            (data.len() as u16 - 256).to_le_bytes().to_vec(),
+            &data,
+        ),
+        (
+            0x80,
+            Some(0x00),
+            (data.len() as u32).to_le_bytes().to_vec(),
+            &data,
+        ),
+        (
+            0xC0,
+            Some(0x00),
+            (data.len() as u64).to_le_bytes().to_vec(),
+            &data,
+        ),
+    ];
+    for (descriptor, window, content_size, expected) in cases {
+        let frame = v07_raw_frame(descriptor, window, &[], &content_size, expected);
+        let mut decoder = FrameDecoder::new();
+        let mut output = vec![0u8; 512];
+        let written = decoder
+            .decode_all(&frame, &mut output)
+            .unwrap_or_else(|error| panic!("descriptor 0x{:02X}: {}", descriptor, error));
+        assert_eq!(
+            &output[..written],
+            expected,
+            "descriptor 0x{descriptor:02X}"
+        );
+    }
+}
+
+/// A v0.7 window log above 27 and a window larger than `1 << 27` are named refusals.
+#[test]
+fn v07_rejects_an_out_of_range_window() {
+    let data = b"window limits";
+    let too_large_log = v07_raw_frame(0x00, Some((28 - 10) << 3), &[], &[], data);
+    match decode_all(&too_large_log).expect_err("windowLog 28") {
+        FrameDecoderError::LegacyDecodeError(LegacyDecodeError::WindowLogTooLarge {
+            window_log,
+        }) => assert_eq!(window_log, 28),
+        other => panic!("expected WindowLogTooLarge, got {:?}", other),
+    }
+
+    let too_large_size = v07_raw_frame(
+        0xE0, // direct mode, eight-byte content size
+        None,
+        &[],
+        &((1u64 << 27) + 1).to_le_bytes(),
+        data,
+    );
+    match decode_all(&too_large_size).expect_err("windowSize above 128 MiB") {
+        FrameDecoderError::LegacyDecodeError(LegacyDecodeError::WindowSizeTooLarge {
+            window_size,
+        }) => assert_eq!(window_size, (1u64 << 27) + 1),
+        other => panic!("expected WindowSizeTooLarge, got {:?}", other),
+    }
+}
+
+/// The v0.7 checksum flag is parsed from descriptor bit 2. v0.7 keeps it in the end-block header
+/// rather than as four trailing bytes; the flag alone is what the header exposes.
+#[test]
+fn v07_checksum_flag_is_parsed_without_trailing_bytes() {
+    let data = b"checksum flag";
+    let frame = v07_raw_frame(0x24, None, &[], &[data.len() as u8], data);
+    let mut decoder = FrameDecoder::new();
+    let mut output = vec![0u8; 64];
+    let written = decoder
+        .decode_all(&frame, &mut output)
+        .expect("v0.7 decodes");
+    assert_eq!(&output[..written], data);
+    assert!(decoder.legacy_checksum_flag());
+    assert!(decoder.content_checksum_flag());
+    assert_eq!(decoder.bytes_read_from_source(), frame.len() as u64);
 }

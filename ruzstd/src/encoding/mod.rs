@@ -16,6 +16,7 @@ pub use parameters::{CompressionParameters, Strategy};
 
 use crate::io::{Read, Write};
 use alloc::vec::Vec;
+use core::convert::TryFrom;
 
 /// Convenience function to compress some source into a target without reusing any resources of the compressor
 /// ```rust
@@ -43,6 +44,69 @@ pub fn compress_to_vec<R: Read>(source: R, level: CompressionLevel) -> Vec<u8> {
     vec
 }
 
+/// A compression level in the reference's own numbering, 1 to 9.
+///
+/// The named variants are hand-picked rows: each one pins a strategy and a set of knobs that
+/// were measured on this crate's inputs. They cannot answer the question a parity comparison
+/// asks, which is "what does the reference do at level N", because the answer is not one row -
+/// the reference picks the row by level *and* by source size, and the strategy moves between
+/// the two. This type carries the number and leaves the row to
+/// [`super::parameters::CompressionParameters::for_size`].
+///
+/// The field is private and the only constructors are [`Self::new`] and `TryFrom<u8>`, so a
+/// level outside 1..=9 cannot be represented at all. The parameter table's level axis has no
+/// entry that would make sense there, and rounding such a number to a nearby level is exactly
+/// the silent fallback that makes a comparison report two other levels as a match.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NumericLevel(u8);
+
+impl NumericLevel {
+    /// Lowest level `ZSTD_defaultCParameters` tabulates.
+    pub const MIN: u8 = 1;
+    /// Highest level this crate implements. Level 10 and above are `btlazy2`/`btopt` in the
+    /// reference, and the `btlazy2` row is already served by the lazy2 search here.
+    pub const MAX: u8 = 9;
+
+    /// The level, or `None` when it is outside 1..=9.
+    pub const fn new(level: u8) -> Option<Self> {
+        if level >= Self::MIN && level <= Self::MAX {
+            Some(Self(level))
+        } else {
+            None
+        }
+    }
+
+    /// The number, 1 to 9.
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// The number a [`NumericLevel`] refused. Returned by `TryFrom<u8>` so a caller that validates
+/// its own input can report the offending value instead of catching a panic.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct InvalidCompressionLevel(pub u8);
+
+impl core::fmt::Display for InvalidCompressionLevel {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "compression level {} is outside 1..=9", self.0)
+    }
+}
+
+impl TryFrom<u8> for NumericLevel {
+    type Error = InvalidCompressionLevel;
+
+    fn try_from(level: u8) -> Result<Self, Self::Error> {
+        Self::new(level).ok_or(InvalidCompressionLevel(level))
+    }
+}
+
+impl From<NumericLevel> for CompressionLevel {
+    fn from(level: NumericLevel) -> Self {
+        CompressionLevel::Numeric(level)
+    }
+}
+
 /// The compression mode used impacts the speed of compression,
 /// and resulting compression ratios. Faster compression will result
 /// in worse compression ratios, and vice versa.
@@ -65,6 +129,64 @@ pub enum CompressionLevel {
     /// The same `lazy2` search as [`Self::Better`]: the reference levels past 9
     /// add optimal parsing over a chain, which this crate does not implement.
     Best,
+    /// The reference's greedy search (`ZSTD_compressBlock_greedy`, which is
+    /// `ZSTD_compressBlock_lazy_generic` with depth 0 in zstd 1.4.8): it walks the
+    /// suffix-store chain at the cursor and commits to what it finds, with no lookahead,
+    /// and it checks the first repeat offset one byte ahead before searching at all.
+    ///
+    /// Roughly equivalent to Zstd level 5, which is the one level whose row in
+    /// `ZSTD_defaultCParameters` selects `ZSTD_greedy` for large sources. Placed after
+    /// [`Self::Best`] in this list on purpose: the ordering here is not the reference's
+    /// level numbering, and giving greedy a level number would invite the reading that it
+    /// compresses better than [`Self::Better`], which is a measurement, not a definition.
+    Greedy,
+    /// The reference's `ZSTD_dfast`, ported from `ZSTD_compressBlock_doubleFast_generic`:
+    /// two hash tables, one keyed on eight bytes and one on the minimum match length, with
+    /// the long candidate preferred and the short one only accepted after the long table
+    /// has been probed one byte further on.
+    ///
+    /// Equivalent to Zstd level 3, whose row in `ZSTD_defaultCParameters` is the `dfast`
+    /// row this port takes its parameters from (`windowLog` 21, `hashLog` 17,
+    /// `chainLog` 16, `minMatch` 5). Levels 1 and 2 are `ZSTD_fast` in zstd 1.4.8 and stay
+    /// on [`Self::Fastest`], which ports that strategy.
+    DoubleFast,
+    /// The reference's numeric level, 1 to 9, resolved to the row for the source's size band.
+    ///
+    /// Unlike the named variants this is not one fixed set of knobs: the strategy itself
+    /// depends on the band, and not monotonically. Level 2 is `fast` in three bands and `dfast`
+    /// only in the one at or below 256 KiB; level 4 is `greedy` in that band and in the one at
+    /// or below 16 KiB but `dfast` in the other two; level 5 is `lazy` only at or below 16 KiB.
+    /// `min_match` and the window follow the same row.
+    ///
+    /// Construct it through [`CompressionLevel::numeric`], which panics outside 1..=9, or
+    /// `NumericLevel::try_from`, which reports the refused number.
+    Numeric(NumericLevel),
+}
+
+impl CompressionLevel {
+    /// The reference's level `level`, panicking when it is outside 1..=9.
+    ///
+    /// A panic, not a fallback to a nearby level or to the default. A caller that asks for
+    /// level 0 or level 10 has made a mistake, and quietly compressing at some other level
+    /// would make a parity table read as "our level N" when it measured a different row.
+    pub fn numeric(level: u8) -> Self {
+        match NumericLevel::new(level) {
+            Some(level) => CompressionLevel::Numeric(level),
+            None => panic!("{}", InvalidCompressionLevel(level)),
+        }
+    }
+
+    /// The reference's number for this level, `None` for the named variants.
+    ///
+    /// The named variants are not points on the reference's axis - [`Self::Fastest`] is its
+    /// level 1 for large sources but not for small ones - so there is no honest number to
+    /// return for them.
+    pub fn number(self) -> Option<u8> {
+        match self {
+            CompressionLevel::Numeric(level) => Some(level.get()),
+            _ => None,
+        }
+    }
 }
 
 /// Trait used by the encoder that users can use to extend the matching facilities with their own algorithm

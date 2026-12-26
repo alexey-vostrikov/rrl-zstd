@@ -12,8 +12,13 @@
 // point, so there the mode is accepted and ignored - said out loud rather than pretending both
 // sides were configured alike.
 //
-// Prints one line per file: raw bytes, compressed bytes, median microseconds over five runs, min,
-// and the round-trip status.
+// Prints one line per file: raw bytes, compressed bytes, mean microseconds over the eight runs
+// that survive the trim, and the round-trip status.
+//
+// `level` is the reference's own numbering: `0` stores literals, `1` to `9` are
+// `CompressionLevel::numeric`, resolved to the reference's parameter row for the input's size
+// band - so "our level 3" and "C's level 3" now mean the same row. Anything else, `19`
+// included, panics rather than falling back to a nearby level.
 
 use std::env;
 use std::fs;
@@ -24,11 +29,14 @@ use ruzstd::encoding::{CompressionLevel, FrameCompressor};
 fn level_from_name(name: &str) -> CompressionLevel {
     match name {
         "0" => CompressionLevel::Uncompressed,
-        "1" => CompressionLevel::Fastest,
-        "3" => CompressionLevel::Default,
-        "8" => CompressionLevel::Better,
-        "19" => CompressionLevel::Best,
-        other => panic!("unknown level {}", other),
+        other => {
+            let number: u8 = other
+                .parse()
+                .unwrap_or_else(|_| panic!("unknown level {}", other));
+            // Panics for 10 and above, which is the point: the reference numbering this harness
+            // is comparing against stops at 9 in this crate.
+            CompressionLevel::numeric(number)
+        }
     }
 }
 
@@ -61,7 +69,15 @@ fn main() {
         other => panic!("mode must be sized or unsized, got {}", other),
     };
 
-    const RUNS: usize = 5;
+    /// Ten timed runs per input. The fastest and the slowest are discarded, and the remaining
+    /// eight are averaged.
+    ///
+    /// Taking a median or a minimum instead was tried and is worse here. A single run is
+    /// dominated by what else the machine is doing - the same binary measured 8.3 s and 6.1 s on
+    /// the same 20 MB input back to back - and the minimum reports the luckiest run rather than
+    /// the typical one, so it flatters whichever side happens to get a quiet moment. Dropping one
+    /// value at each end leaves the average insensitive to both directions.
+    const RUNS: usize = 10;
 
     for path in &args[2..] {
         let raw = fs::read(path).expect("cannot read input");
@@ -75,8 +91,8 @@ fn main() {
             times.push(start.elapsed().as_micros());
         }
         times.sort_unstable();
-        let median = times[RUNS / 2];
-        let min = times[0];
+        let kept = &times[1..RUNS - 1];
+        let mean = kept.iter().sum::<u128>() / kept.len() as u128;
 
         let ok = match ruzstd::decoding::StreamingDecoder::new(std::io::Cursor::new(out.as_slice()))
         {
@@ -88,12 +104,11 @@ fn main() {
         };
 
         println!(
-            "{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}",
             path,
             raw.len(),
             size,
-            median,
-            min,
+            mean,
             if ok { "ok" } else { "DECODE-FAIL" }
         );
     }

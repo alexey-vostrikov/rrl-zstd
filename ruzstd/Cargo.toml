@@ -15,7 +15,7 @@ categories = ["compression"]
 
 [dependencies]
 # Locked behind the `hash` feature flag
-twox-hash = { version = "2.0", default-features = false, features = ["xxhash64"], optional = true }
+twox-hash = { version = "2.0", default-features = false, features = ["xxhash64", "xxhash32"], optional = true }
 fastrand = {version = "2.3.0", optional = true }
 
 # Internal feature, only used when building as part of libstd, not part of the
@@ -69,6 +69,15 @@ hash = ["dep:twox-hash"]
 # `--format=gzip`: zlib's algorithms copied into this crate, no external dependency. Off by
 # default because it is a second codec, not part of the zstd surface.
 zlib = []
+# `--format=lz4`: the frame container and the block compressor, copied the same way. Needs `hash`
+# for the XXH32 the frame's checksums are.
+lz4 = ["hash"]
+# `--format=xz` and `--format=lzma`. The reference does not implement these either: `fileio.c`
+# calls liblzma, and `programs/Makefile` only links it when `HAVE_LZMA` is defined. This crate has
+# no LZMA2 codec at all, so the feature exists to fail at build time, loudly, instead of looking
+# like a codec that is merely switched off. Enabling it is an error by design - see
+# `src/encoding/lzma.rs` - and the CLI keeps refusing both formats at run time without it.
+lzma = []
 fuzz_exports = []
 std = []
 

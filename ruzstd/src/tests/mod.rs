@@ -7,6 +7,10 @@ use alloc::vec::Vec;
 #[cfg(test)]
 extern crate std;
 
+#[cfg(test)]
+#[path = "../../tests/common/reference.rs"]
+pub(crate) mod reference;
+
 #[cfg(all(test, not(feature = "std")))]
 impl crate::io_nostd::Read for std::fs::File {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, crate::io_nostd::Error> {

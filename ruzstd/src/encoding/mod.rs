@@ -7,6 +7,12 @@ pub(crate) mod frame_header;
 /// Behind `zlib` because it is only reachable through that format.
 #[cfg(feature = "zlib")]
 pub mod gzip;
+#[cfg(feature = "lz4")]
+pub mod lz4;
+/// `--format=xz` and `--format=lzma`: no codec here, and the feature says so by refusing to build
+/// rather than by compiling dead. See the module's own comment for why that is the honest form.
+#[cfg(feature = "lzma")]
+pub mod lzma;
 
 /// zlib's deflate, copied into this crate; behind `zlib` for the same reason as [`gzip`].
 #[cfg(feature = "zlib")]

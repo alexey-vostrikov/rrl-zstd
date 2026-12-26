@@ -566,7 +566,7 @@ const fn fast_step_size(target_length: Option<u32>) -> usize {
 }
 
 /// The reference's `kSearchStrength`, `8`: the dfast search step is
-/// `((ip - anchor) >> DFAST_STEP_SHIFT) + 1`.
+/// `((ip - anchor) >> DFAST_STEP_INCR.trailing_zeros()) + 1`.
 ///
 /// Kept at the reference's value rather than the 13 [`FAST_STEP_SHIFT`] uses. A port with a
 /// different step would scan different positions and stop being comparable with the original, and
@@ -1534,9 +1534,9 @@ impl FlatWindow<'_> {
 }
 
 /// The reference's dfast strategy, ported: `ZSTD_compressBlock_doubleFast_generic` from zstd
-/// 1.4.8, with its `extDict` variant folded into the single flat buffer the fast window already
-/// uses (one buffer means the prefix and the current block are contiguous, which is exactly what
-/// the `noDict` path of the original assumes).
+/// 1.4.8. The flat buffer holds both segments contiguously, so the noDict pair loop can search
+/// across a slide, but the reference's extDict loop is a different loop rather than a different
+/// bound and [`MatchGenerator::dfast_range_in`] runs it as its own branch.
 ///
 /// Two tables, and they are not interchangeable:
 ///
@@ -1577,6 +1577,12 @@ struct DFastWindow {
     dict_low: usize,
     /// Absolute end of that dictionary, or zero when the frame has none.
     dict_end: usize,
+    /// `window.dictLimit` at the current block: the first byte of the contiguous segment the
+    /// streaming input buffer opened. `ZSTD_compressBlock_doubleFast_extDict_generic` compares a
+    /// candidate index against this to decide whether it is read from `dictBase` or from the
+    /// prefix, and `prefixStartIndex = max(dictLimit, dictStartIndex)` is what tells the extDict
+    /// variant apart from the noDict one.
+    segment_start: usize,
 }
 
 impl DFastWindow {
@@ -1604,6 +1610,7 @@ impl DFastWindow {
             next_to_update: WINDOW_START_INDEX,
             dict_low: 0,
             dict_end: 0,
+            segment_start: WINDOW_START_INDEX,
         }
     }
 
@@ -1719,6 +1726,14 @@ struct BtTree {
     /// the descent reading `>= 2` and `>= 1` at the start of a frame. A tree fed synthetic data from
     /// position 0 sets this to 0.
     dict_limit: usize,
+    /// The reference's `window.dictLimit` at the current block: the first byte of the contiguous
+    /// segment the streaming input buffer opened. It matters when the tree sorts a node that sits
+    /// in the old segment (`curr < dictLimit`): the reference bounds that node's comparisons by
+    /// `dictBase + dictLimit` - its own segment's end - rather than by the current block's end
+    /// (`zstd_lazy.c:88-95`). The flat mirror makes the bytes on the other side of the boundary
+    /// readable, but the reference never reads them there, and the tree's links are a function of
+    /// where those comparisons stopped.
+    segment_start: usize,
     /// Absolute position of `bt_buf[0]`.
     ///
     /// Every stored position - in `hash`, in `nodes`, and `next_to_update` - is absolute, counted
@@ -1792,6 +1807,7 @@ impl BtTree {
             reach: window_bytes,
             next_to_update: WINDOW_START_INDEX,
             dict_limit: WINDOW_START_INDEX,
+            segment_start: WINDOW_START_INDEX,
             base: 0,
             hash3: Vec::new(),
             hash_log3: 0,
@@ -2192,6 +2208,15 @@ impl BtTree {
         // 2 498 319's child slot, which the reference leaves alone. The later search at 2 641 018
         // followed that link instead of the reference's chain on to 1 292 656, and took 18 bytes
         // through 129 231 where the reference takes 32 through 1 348 362.
+        // `ZSTD_insertDUBT1`: `iend = (curr >= dictLimit) ? inputEnd : dictBase + dictLimit`.
+        // A node in the old segment is sorted only against the old segment's bytes; reading on
+        // into the new one would compare data the reference never compares and link the node to a
+        // different suffix.
+        let end = if curr < self.segment_start {
+            self.segment_start
+        } else {
+            end
+        };
         self.descend(
             data,
             curr,
@@ -3025,7 +3050,13 @@ impl Matcher for MatchGeneratorDriver {
     /// The dictionary is history, and `load_dictionary_content` is where that history is appended
     /// without being searched as a block.
     fn seed_dictionary(&mut self, content: &[u8]) {
-        self.load_dictionary_content(content);
+        self.load_dictionary_content(content, false);
+    }
+
+    /// See [`Matcher::seed_prefix`]: the same bytes, but the source that follows opens a new
+    /// segment and the prefix becomes its extDict.
+    fn seed_prefix(&mut self, content: &[u8]) {
+        self.load_dictionary_content(content, true);
     }
 
     fn get_next_space(&mut self) -> Vec<u8> {
@@ -3137,7 +3168,7 @@ impl MatchGeneratorDriver {
     /// block, with `suffix_idx` and `last_idx_in_sequence` reset to zero, and the first real block
     /// would then be searched from the wrong cursor. This appends the bytes and leaves the cursors
     /// past them, which is where a block boundary after history belongs.
-    pub(crate) fn load_dictionary_content(&mut self, content: &[u8]) {
+    pub(crate) fn load_dictionary_content(&mut self, content: &[u8], is_prefix: bool) {
         if content.is_empty() {
             return;
         }
@@ -3146,6 +3177,36 @@ impl MatchGeneratorDriver {
         space.extend_from_slice(content);
         let len = space.len();
         self.commit_space(space);
+        // `ZSTD_loadDictionaryContent` loads the whole dictionary into the LDM table as well
+        // (`if (loadLdmDict) { ZSTD_ldm_fillHashTable(ls, ip, iend, ...); }`), so a long match can
+        // reach into it from the first block. Without this the LDM table only holds positions of
+        // the source's own blocks, and on `--patch-from` at 1 MiB the prefix bought almost nothing:
+        // 19 813 bytes at level 1 against the reference's 135, where the difference is one long
+        // match from the prefix. The dictionary is already in the flat buffer/window here, so the
+        // fill uses the same coordinates as the search below.
+        if self.match_generator.ldm.is_some() {
+            let generator = &mut self.match_generator;
+            let mut ldm = generator.ldm.take().expect("checked just above");
+            if let Some(fast) = generator.fast.as_ref() {
+                let end = fast.buf.len();
+                ldm.fill_hash_table(&fast.buf, fast.dropped, end - len, end);
+            } else if let Some(dfast) = generator.dfast.as_ref() {
+                let end = dfast.buf.len();
+                ldm.fill_hash_table(&dfast.buf, dfast.dropped, end - len, end);
+            } else {
+                let end = generator.flat.len();
+                ldm.fill_hash_table(&generator.flat, generator.flat_dropped, end - len, end);
+            }
+            generator.ldm = Some(ldm);
+        }
+        // With a prefix the source is a separate buffer, so `ZSTD_window_update` makes the first
+        // source block non-contiguous: the prefix becomes its extDict. Record where the source
+        // will begin and let the next `add_data` open the segment there. Flat-window strategies
+        // have their own segment bookkeeping and return above.
+        if is_prefix && self.match_generator.own_window().is_none() {
+            self.match_generator.prefix_segment_start =
+                Some(self.match_generator.flat_dropped + self.match_generator.flat.len());
+        }
         // `ZSTD_fillHashTable` / `ZSTD_insertAndFindFirstIndex`: the reference does not merely
         // append the dictionary, it *indexes* every position of it, so the first block's search
         // finds what is already there. Skipping this left the dictionary buying nothing at all -
@@ -3620,6 +3681,32 @@ pub(crate) struct MatchGenerator {
     /// The reference gets the same effect from `ip += (dictAndPrefixLength == 0)` at the top of
     /// `ZSTD_compressBlock_lazy_generic`. See the comment there for what it changes in the frames.
     block_opens_frame: bool,
+    /// Set on the first block of a contiguous segment after the reference's streaming input
+    /// buffer has slid (`ZSTD_compressBlock_lazy_generic`'s extDict variant:
+    /// `ip += (ip == prefixStart)`). The whole lazy family starts such a block one byte in,
+    /// exactly as it starts the frame's first block - and for a different reason: the byte at
+    /// `prefixStart` has no history *in the new segment*, while the old segment's bytes are
+    /// addressed through `dictBase`. Consumed by the first [`Self::next_sequence`] call.
+    ///
+    /// The optimal parsers do the same skip themselves in [`Self::opt_pass`], which is why this
+    /// flag is only read on the path that runs [`Self::next_sequence`].
+    block_opens_segment: bool,
+    /// Where the source's first block begins when a `--patch-from` prefix was seeded.
+    ///
+    /// `ZSTD_CCtx_refPrefix` hands the reference bytes from another buffer, so the first source
+    /// block is non-contiguous with the prefix: `ZSTD_window_update` moves `lowLimit` to the
+    /// prefix's first byte and `dictLimit` to the block's first byte. Consumed by the first
+    /// [`Self::add_data`] after the seed; a dictionary loaded with `ZSTD_CCtx_loadDictionary`
+    /// leaves it unset, because that path attaches the dictionary to the context instead.
+    prefix_segment_start: Option<usize>,
+    /// The reference's `window.lowLimit` and `window.dictLimit` at the current block, in absolute
+    /// frame positions. They are the two numbers `ZSTD_window_update` and
+    /// `ZSTD_window_enforceMaxDist` maintain, and the lazy family reads them in two places beyond
+    /// the extDict first-byte skip: the catch-up may not walk a prefix match below `dictLimit` nor
+    /// a dict match below `getLowestMatchIndex` (the larger of `lowLimit` and the end-relative
+    /// window bound).
+    window_low_limit: usize,
+    window_dict_limit: usize,
     /// Gets updated when a new sequence is returned to point right behind that sequence
     last_idx_in_sequence: usize,
     /// The rest of a match longer than [`MAX_MATCH_LEN`]: (offset, remaining).
@@ -3798,6 +3885,10 @@ impl MatchGenerator {
             min_match: MIN_MATCH_LEN,
             insert_idx: 0,
             block_opens_frame: false,
+            block_opens_segment: false,
+            prefix_segment_start: None,
+            window_low_limit: WINDOW_START_INDEX,
+            window_dict_limit: WINDOW_START_INDEX,
             lazy_skipping: false,
             price_model: super::opt::PriceModel::new(),
             compressed_literals: true,
@@ -3825,6 +3916,13 @@ impl MatchGenerator {
 
     fn reset(&mut self, mut reuse_space: impl FnMut(Vec<u8>, SuffixStore)) {
         self.window_size = 0;
+        // The contiguous mirror is frame state: its positions are absolute frame positions, and
+        // `window_low_limit`/`window_dict_limit` are computed from them. A reused compressor that
+        // kept them would start the next frame with the previous frame's boundary offsets - the
+        // second frame of `the_steps_write_the_same_frame_as_the_blocking_call` diverged in its
+        // last block because of exactly that.
+        self.flat.clear();
+        self.flat_dropped = 0;
         #[cfg(debug_assertions)]
         self.concat_window.clear();
         self.suffix_idx = 0;
@@ -3833,6 +3931,10 @@ impl MatchGenerator {
         self.lazy_skipping = false;
         self.pending_long = None;
         self.block_opens_frame = false;
+        self.block_opens_segment = false;
+        self.prefix_segment_start = None;
+        self.window_low_limit = WINDOW_START_INDEX;
+        self.window_dict_limit = WINDOW_START_INDEX;
         self.rep = crate::encoding::offset_history::INITIAL_REP_OFFSETS;
         self.fast = None;
         self.dfast = None;
@@ -3865,8 +3967,9 @@ impl MatchGenerator {
         // `WINDOW_START_INDEX` bytes: with positions starting at zero the search at this position
         // could not see position zero, so the repeat candidate won by default and lazy shifted one
         // byte away from the reference instead of towards it.
-        if self.block_opens_frame {
+        if self.block_opens_frame || self.block_opens_segment {
             self.block_opens_frame = false;
+            self.block_opens_segment = false;
             // The reference's `ZSTD_insertAndFindFirstIndex(ms, ip)` runs from `nextToUpdate` up to
             // the search position, so position zero enters the chain before the search one byte
             // in - which is what lets a hash-chain level find it there.
@@ -4691,10 +4794,29 @@ impl MatchGenerator {
         // literal here - measured on 10 000 identical bytes at level 5, where the match at offset 1
         // starting one byte in extended back to position zero and the frame lost its single literal
         // (0 literals against the reference's 1, and a match of 10 000 against its 9 999).
-        let floor = self
-            .flat_dropped
-            .max(WINDOW_START_INDEX)
-            .saturating_sub(self.flat_dropped);
+        // The reference's catch-up floor is not the frame's first byte once the streaming input
+        // buffer has slid. Its `noDict` loop walks while `start - offset > prefixLowest` with
+        // `prefixLowest = dictLimit`; its `extDict` loop picks `mStart` from the candidate's own
+        // segment: `prefixStart` for a prefix match, `dictStart` (= `getLowestMatchIndex`) for one
+        // in the old segment. Absorbing across those lines is a difference the decoder cannot see
+        // (the flat mirror is contiguous either way) but the reference does not make it, and it
+        // changes the sequence: on `datagen -s1` 8 MiB level 9 at 4 440 773 the source sat exactly
+        // at `prefixStart`, and two extra absorbed bytes turned `(2 literals, 16)` into
+        // `(0 literals, 18)`.
+        let cursor_abs = self.flat_dropped + cursor_idx;
+        let source_start_abs = cursor_abs.saturating_sub(offset);
+        let dict_limit = self.window_dict_limit.max(WINDOW_START_INDEX);
+        let end_abs = self.flat_dropped + self.block_end();
+        let dict_start = end_abs
+            .saturating_sub(self.max_window_size)
+            .max(self.window_low_limit)
+            .max(WINDOW_START_INDEX);
+        let floor_abs = if source_start_abs >= dict_limit {
+            dict_limit
+        } else {
+            dict_start
+        };
+        let floor = floor_abs.saturating_sub(self.flat_dropped);
         let mut back = 0;
         while back < literals_len {
             let Some(source_idx) = cursor_idx.checked_sub(offset + 1 + back) else {
@@ -5704,11 +5826,21 @@ impl MatchGenerator {
         let window_bytes = self.max_window_size;
         let block_bytes = SLICE_SIZE.min(window_bytes);
         let abs_block_start = tree_base + block_start;
-        if abs_block_start > WINDOW_START_INDEX
-            && (abs_block_start - WINDOW_START_INDEX).is_multiple_of(window_bytes + block_bytes)
-        {
+        // A streaming refill is the reference's `prefixStart == istart`; it sets the same flag the
+        // lazy loop reads ([`Self::block_opens_segment`]). A `--patch-from` prefix opens one at the
+        // source's first block too, at an arbitrary offset: the prefix is its extDict, so
+        // `dictLimit` is this block's first byte and `lowLimit` is the prefix's. The slide test
+        // alone misses it, and level 13/19 frames stayed a byte short at 20 KB and 50 KB.
+        let opens_segment = self.block_opens_segment
+            || (abs_block_start > WINDOW_START_INDEX
+                && (abs_block_start - WINDOW_START_INDEX)
+                    .is_multiple_of(window_bytes + block_bytes));
+        if opens_segment && abs_block_start > WINDOW_START_INDEX {
             ip = 1;
         }
+        // Consumed here rather than in [`Self::next_sequence`]: the optimal parsers never take
+        // that path, and leaving it set would make the next block skip a byte it should search.
+        self.block_opens_segment = false;
 
         while ip < ilimit {
             let litlen = (ip - anchor) as u32;
@@ -6041,11 +6173,22 @@ impl MatchGenerator {
             // reference answers `window.dictLimit`, so the whole dictionary stays reachable as
             // long as [`FastWindow::dict_end`] has not been invalidated. The buffer's own start is
             // the closest index once the dictionary's front has been trimmed away.
-            let window_low = if dict_end != 0 {
-                dict_low.saturating_sub(dropped)
+            // `ZSTD_window_enforceMaxDist` runs once per *block*, with the block's end, so the
+            // window bound is `blockEnd - maxDistance` - not `segmentEnd - maxDistance`. Under
+            // `--long` the LDM splits a block into literal segments and each is handed to this
+            // pass with its own `iend`; deriving the bound from that `iend` drops the bound into
+            // the previous block and lets a segment match data the reference has already left
+            // behind. Measured on `datagen -g1000000 -s4242`, level 1, `--long=17`: the first
+            // difference is at the fifth block's first byte, where the reference emitted 175
+            // literals before its offset-47 match and this port emitted 156 before a four-byte
+            // match at offset 270 into the previous block.
+            let block_end_abs = dropped + buf.len();
+            let window_low_abs = if dict_end != 0 {
+                dict_low
             } else {
-                iend.saturating_sub(window)
+                core::cmp::max(WINDOW_START_INDEX, block_end_abs.saturating_sub(window))
             };
+            let window_low = window_low_abs.saturating_sub(dropped);
 
             // `ZSTD_compressBlock_fast_noDict_generic` (zstd 1.6.0) walks the block in *pairs*:
             // `ip0` and `ip1` are adjacent, `ip2 = ip0 + step`, `ip3 = ip2 + 1`, so the
@@ -6058,12 +6201,22 @@ impl MatchGenerator {
             let mut anchor = start;
             let mut ip0 = start;
             let prefix_start = window_low;
-            // `ip0 += (ip0 == prefixStart)` in `zstd_fast.c`, where `prefixStart` is the first byte
-            // of the prefix: only a block with no history at all steps over its first byte. The
-            // test is on the absolute position, not on the window bound, because with a dictionary
-            // the bound sits at the dictionary's start and the block's own first byte still has to
-            // be searched.
-            if dropped + ip0 == WINDOW_START_INDEX {
+            // `ip0 += (ip0 == prefixStart)` in `ZSTD_compressBlock_fast_noDict_generic`.
+            // `prefixStart` is `base + ZSTD_getLowestPrefixIndex(endIndex, windowLog)`, where
+            // `endIndex` is the block's end, so the skip applies whenever a segment begins at
+            // that bound - not only on the frame's first block. With a window of one block that
+            // is every block after the first: `ZSTD_window_enforceMaxDist` measures from the
+            // block's end, so once more than a window precedes it, `endIndex - maxDistance` is
+            // the block's first byte. Leaving that byte searchable wrote one extra entry into the
+            // table, and on `datagen -g500000`, level 1, `--long=17` it changed the sequence
+            // chosen at source 262 325 - 181 bytes into the third block.
+            //
+            // The extDict variant has no such skip (`ZSTD_compressBlock_fast_extDict_generic`
+            // starts at `istart`), and with a dictionary the bound sits at the dictionary's
+            // start, so there the block's first byte still has to be searched. The bound is
+            // floored at `WINDOW_START_INDEX`, so the first block compares directly with its
+            // first data byte too.
+            if ed_prefix.is_none() && ip0 == prefix_start {
                 ip0 += 1;
             }
 
@@ -6076,7 +6229,7 @@ impl MatchGenerator {
             let mut saved2 = 0usize;
             {
                 // `ZSTD_getLowestPrefixIndex(ms, curr, cParams->windowLog)` is the window bound
-                // taken at the **start** of the block:
+                // taken at the cursor:
                 //
                 // ```c
                 // U32 const curr = (U32)(ip0 - base);
@@ -6084,11 +6237,14 @@ impl MatchGenerator {
                 // U32 const maxRep = curr - windowLow;
                 // ```
                 //
-                // `prefix_start` above is a different value - the reference derives the *search*
-                // bound from `endIndex` (the block's end) - so the two must not share a variable.
-                // Measured at `-16` on the 8.6 MB log, block 23: the reference's `maxRep` is
-                // 524 288 while the end-of-block bound gives 393 218, so `rep1 = 411 793` survives
-                // there and was dropped here before the repeat could even be probed.
+                // `windowLow` is the same block-end-derived `dictLimit` as `window_low_abs` above:
+                // `ZSTD_window_enforceMaxDist` ran before the block and `curr` is never past its
+                // end. What differs is the position - `curr` is the cursor after the skip, not the
+                // segment's end. An earlier revision bounded the repeats by
+                // `min(curr, window)`; measured at `-16` on the 8.6 MB log, block 23, the
+                // reference's `maxRep` was 524 288 while that bound gave 393 218, so
+                // `rep1 = 411 793` survives there and was dropped here before the repeat could
+                // even be probed.
                 //
                 // `curr` counts from the frame's start, hence `dropped`: using the in-buffer index
                 // alone puts the bound a whole trimmed prefix short.
@@ -6097,8 +6253,9 @@ impl MatchGenerator {
                     // ZSTD_getLowestMatchIndex(ms, endIndex, windowLog)`, i.e. from the end of the
                     // block (or of the literal segment, under LDM), not its start.
                     Some(_) => (ip0 + window).saturating_sub(iend),
-                    // `ZSTD_getLowestPrefixIndex(ms, curr, ...)` at the block's start.
-                    None => core::cmp::min(dropped + ip0, window),
+                    // `ZSTD_getLowestPrefixIndex(ms, curr, ...)` at the block's start:
+                    // `curr - windowLow`, where `windowLow` is the same block-end-derived bound.
+                    None => (dropped + ip0).saturating_sub(window_low_abs),
                 };
                 // The extDict variant tests `>=`, the noDict one `>` (`zstd_fast.c:767-769`
                 // against `:244-245`).
@@ -6448,7 +6605,9 @@ impl MatchGenerator {
     }
 
     /// The reference's dfast strategy for one block, ported from
-    /// `ZSTD_compressBlock_doubleFast_generic` (zstd 1.4.8) with its `extDict` variant folded in.
+    /// `ZSTD_compressBlock_doubleFast_generic` (zstd 1.4.8): the noDict pair loop, and, once the
+    /// streaming input buffer has slid, `ZSTD_compressBlock_doubleFast_extDict_generic` as its own
+    /// loop. The two are separate because they probe differently, not because of a window bound.
     ///
     /// The order of the search is the algorithm, so it is kept:
     ///
@@ -6524,12 +6683,262 @@ impl MatchGenerator {
             next_to_update,
             dict_low,
             dict_end,
+            segment_start,
         } = core::mem::take(dfast);
         let block_end = buf.len();
         let block_start = block_end - cur_len;
         let mut rep = *rep_in;
 
-        if iend - start > FAST_HASH_READ {
+        // `ZSTD_compressBlock_doubleFast_extDict_generic`: the extDict variant runs whenever
+        // `prefixStartIndex != dictStartIndex`, i.e. while the end of this range is still less
+        // than one window into the current segment. `ZSTD_getLowestMatchIndex(endIndex)` is the
+        // end-relative bound the noDict loop already uses; `dictLimit` is the segment's first
+        // byte, and `prefixStartIndex` is the larger of the two. When they are equal the reference
+        // calls the ordinary noDict compressor instead (`:636-637`).
+        //
+        // The two branches are not interchangeable: the extDict loop has no `step` pair, it
+        // probes one position at a time, it writes `curr` into both tables at the top, and its
+        // searches treat entries below `prefixStartIndex` as the previous segment's bytes. On
+        // `datagen -s7` at level 3 the first extDict block (source 2 228 224) diverges at byte
+        // 669 inside it; the noDict loop kept running there and chose a candidate 461 bytes back
+        // where the reference took 481 252.
+        let end_abs = dropped + iend;
+        let dict_start = end_abs.saturating_sub(window).max(WINDOW_START_INDEX);
+        let dict_limit = segment_start.max(WINDOW_START_INDEX);
+        let ext_dict = (dict_start < dict_limit).then_some((dict_start, dict_limit));
+
+        if let Some((dict_start, prefix_start)) = ext_dict {
+            let ilimit = iend - FAST_HASH_READ;
+            let mut ip = start;
+            let mut anchor = start;
+
+            macro_rules! emit_ext {
+                ($lit_end:expr, $off:expr, $len:expr, $is_rep:expr) => {{
+                    let lit_len = $lit_end - anchor;
+                    seq_trace(lit_len, $off, $len);
+                    let off_base = crate::encoding::offset_history::code_offset(
+                        &mut rep,
+                        $off as u32,
+                        lit_len as u32,
+                        $is_rep,
+                    );
+                    handle_sequence(Sequence::Triple {
+                        literals: &buf[anchor..$lit_end],
+                        offset: $off,
+                        match_len: $len,
+                        off_base: Some(off_base),
+                    });
+                }};
+            }
+
+            // `ZSTD_index_overlap_check(prefixStartIndex, repIndex)`: a repeat that starts in
+            // the three bytes before the new segment cannot be read across the two allocations.
+            let overlap_ok =
+                |rep_index: usize| rep_index >= prefix_start || prefix_start - rep_index >= 4;
+
+            while ip < ilimit {
+                let h_small = fast_hash(&buf, ip, mls, hbits_s);
+                let match_index = table_short[h_small] as usize;
+                let h_long = fast_hash(&buf, ip, 8, hbits_l);
+                let match_long_index = table_long[h_long] as usize;
+                let curr = dropped + ip;
+                // `hashSmall[hSmall] = hashLong[hLong] = curr` - both tables before any test.
+                table_short[h_small] = curr as u32;
+                table_long[h_long] = curr as u32;
+                ins_trace("curr", "L", curr);
+                ins_trace("curr", "S", curr);
+
+                // (match start, offset, length, is_rep)
+                let mut found: Option<(usize, usize, usize, bool)> = None;
+
+                // 1. The first repeat offset, tested at `ip + 1`.
+                let offset_1 = rep[0] as usize;
+                if offset_1 > 0 && offset_1 <= curr + 1 - dict_start {
+                    if let Some(rep_index) = (curr + 1).checked_sub(offset_1) {
+                        if rep_index >= dropped && overlap_ok(rep_index) {
+                            let rep_rel = rep_index - dropped;
+                            if read32(&buf, rep_rel) == read32(&buf, ip + 1) {
+                                let len = 4 + count_forward(&buf, 0, rep_rel + 4, ip + 5, iend);
+                                // `ip++` before the store: the skipped byte is a literal.
+                                found = Some((ip + 1, offset_1, len, true));
+                            }
+                        }
+                    }
+                }
+
+                // 2. The long table, read from the dict or the prefix depending on where the
+                // entry sits. The comparison itself runs in the flat mirror; the only thing the
+                // base choice changes is where the catch-up is allowed to stop.
+                if found.is_none() && match_long_index > dict_start {
+                    let at_rel = match_long_index.saturating_sub(dropped);
+                    if match_long_index >= dropped
+                        && at_rel + FAST_HASH_READ <= iend
+                        && read64(&buf, at_rel) == read64(&buf, ip)
+                    {
+                        let low = if match_long_index < prefix_start {
+                            dict_start
+                        } else {
+                            prefix_start
+                        };
+                        let mut at = match_long_index;
+                        let mut at_rel = at_rel;
+                        let mut match_start = ip;
+                        let mut len = 8 + count_forward(&buf, 0, at_rel + 8, ip + 8, iend);
+                        // `offset = curr - matchLongIndex` is taken before the catch-up moves
+                        // both pointers back; recomputing it afterwards adds the number of bytes
+                        // the catch-up absorbed.
+                        let offset = curr - at;
+                        while match_start > anchor
+                            && at > low
+                            && buf[match_start - 1] == buf[at_rel - 1]
+                        {
+                            match_start -= 1;
+                            at -= 1;
+                            at_rel -= 1;
+                            len += 1;
+                        }
+                        found = Some((match_start, offset, len, false));
+                    }
+                }
+
+                // 3. The short table; a hit first looks one byte on in the long table, exactly
+                // like the noDict loop and `ZSTD_compressBlock_doubleFast_extDict_generic:730`.
+                if found.is_none() && match_index > dict_start {
+                    let at_rel = match_index.saturating_sub(dropped);
+                    if match_index >= dropped
+                        && at_rel + 4 <= iend
+                        && read32(&buf, at_rel) == read32(&buf, ip)
+                    {
+                        let h3 = fast_hash(&buf, ip + 1, 8, hbits_l);
+                        let match_index3 = table_long[h3] as usize;
+                        table_long[h3] = (curr + 1) as u32;
+                        let m3_rel = match_index3.saturating_sub(dropped);
+                        let (match_start, offset, len) = if match_index3 > dict_start
+                            && match_index3 >= dropped
+                            && m3_rel + FAST_HASH_READ <= iend
+                            && read64(&buf, m3_rel) == read64(&buf, ip + 1)
+                        {
+                            let low = if match_index3 < prefix_start {
+                                dict_start
+                            } else {
+                                prefix_start
+                            };
+                            let mut m3 = match_index3;
+                            let mut m_rel = m3_rel;
+                            let mut match_start = ip + 1;
+                            let mut len = 8 + count_forward(&buf, 0, m_rel + 8, ip + 9, iend);
+                            let offset = curr + 1 - m3;
+                            while match_start > anchor
+                                && m3 > low
+                                && buf[match_start - 1] == buf[m_rel - 1]
+                            {
+                                match_start -= 1;
+                                m3 -= 1;
+                                m_rel -= 1;
+                                len += 1;
+                            }
+                            (match_start, offset, len)
+                        } else {
+                            let low = if match_index < prefix_start {
+                                dict_start
+                            } else {
+                                prefix_start
+                            };
+                            let mut at = match_index;
+                            let mut at_rel = at_rel;
+                            let mut match_start = ip;
+                            let mut len = 4 + count_forward(&buf, 0, at_rel + 4, ip + 4, iend);
+                            let offset = curr - at;
+                            while match_start > anchor
+                                && at > low
+                                && buf[match_start - 1] == buf[at_rel - 1]
+                            {
+                                match_start -= 1;
+                                at -= 1;
+                                at_rel -= 1;
+                                len += 1;
+                            }
+                            (match_start, offset, len)
+                        };
+                        found = Some((match_start, offset, len, false));
+                    }
+                }
+
+                counters::iteration();
+                let Some((match_start, offset, len, is_rep)) = found else {
+                    // `ip += ((ip-anchor) >> kSearchStrength) + 1` - no step pair, unlike the
+                    // noDict loop.
+                    let step = ((ip - anchor) >> DFAST_STEP_INCR.trailing_zeros()) + 1;
+                    counters::skipped(step - 1);
+                    ip += step;
+                    continue;
+                };
+
+                // `offset_2 = offset_1; offset_1 = offset` happens only for a searched match;
+                // a repeat leaves the history to `code_offset`, as in the reference.
+                emit_ext!(match_start, offset, len, is_rep);
+                ip = match_start + len;
+                anchor = ip;
+
+                if ip <= ilimit {
+                    // Complementary insertion, the reference's four writes in its order.
+                    let to_insert = curr - dropped + 2;
+                    if to_insert + FAST_HASH_READ <= iend {
+                        let h = fast_hash(&buf, to_insert, 8, hbits_l);
+                        table_long[h] = (dropped + to_insert) as u32;
+                        ins_trace("curr+2", "L", dropped + to_insert);
+                    }
+                    if ip >= 2 && ip - 2 + FAST_HASH_READ <= iend {
+                        let h = fast_hash(&buf, ip - 2, 8, hbits_l);
+                        table_long[h] = (dropped + ip - 2) as u32;
+                        ins_trace("ip-2", "L", dropped + ip - 2);
+                    }
+                    if to_insert + FAST_HASH_READ <= iend {
+                        let h = fast_hash(&buf, to_insert, mls, hbits_s);
+                        table_short[h] = (dropped + to_insert) as u32;
+                        ins_trace("curr+2", "S", dropped + to_insert);
+                    }
+                    let h = fast_hash(&buf, ip - 1, mls, hbits_s);
+                    table_short[h] = (dropped + ip - 1) as u32;
+                    ins_trace("ip-1", "S", dropped + ip - 1);
+
+                    // The immediate second-repeat chase. Its validity is checked against the
+                    // end-relative window low, which here is `dict_start`.
+                    while ip <= ilimit {
+                        let offset_2 = rep[1] as usize;
+                        if offset_2 == 0 || offset_2 > (dropped + ip) - dict_start {
+                            break;
+                        }
+                        let Some(rep_index) = (dropped + ip).checked_sub(offset_2) else {
+                            break;
+                        };
+                        if rep_index < dropped || !overlap_ok(rep_index) {
+                            break;
+                        }
+                        let rep_rel = rep_index - dropped;
+                        if read32(&buf, rep_rel) != read32(&buf, ip) {
+                            break;
+                        }
+                        let len = 4 + count_forward(&buf, 0, rep_rel + 4, ip + 4, iend);
+                        let h = fast_hash(&buf, ip, mls, hbits_s);
+                        table_short[h] = (dropped + ip) as u32;
+                        if ip + FAST_HASH_READ <= iend {
+                            let h = fast_hash(&buf, ip, 8, hbits_l);
+                            table_long[h] = (dropped + ip) as u32;
+                        }
+                        emit_ext!(ip, offset_2, len, true);
+                        ip += len;
+                        anchor = ip;
+                    }
+                }
+            }
+
+            if anchor < iend {
+                handle_sequence(Sequence::Literals {
+                    literals: &buf[anchor..iend],
+                });
+            }
+        } else if iend - start > FAST_HASH_READ {
             let ilimit = iend - FAST_HASH_READ;
             let mut ip = start;
             let mut anchor = start;
@@ -6853,6 +7262,7 @@ impl MatchGenerator {
             next_to_update,
             dict_low,
             dict_end,
+            segment_start,
         };
         iend - block_start
     }
@@ -6927,6 +7337,7 @@ impl MatchGenerator {
         // A block nobody searches does not open anything: the next block that does search has
         // history behind it and must not start one byte in.
         self.block_opens_frame = false;
+        self.block_opens_segment = false;
     }
 
     /// The current block of whichever flat-window strategy is running, if any.
@@ -7002,6 +7413,15 @@ impl MatchGenerator {
         if let Some(dfast) = self.dfast.as_mut() {
             dfast.append(data, window);
             dfast.cur_len = data.len();
+            // `ZSTD_window_update` on a non-contiguous chunk: `window.dictLimit` becomes the new
+            // segment's first byte. This is the value the extDict block compressor compares its
+            // candidates against, so it has to follow the same `window + blockSize` period the
+            // CLI's input buffer does.
+            let block_start = dfast.dropped + dfast.buf.len() - data.len();
+            let block_bytes = SLICE_SIZE.min(window);
+            if window > block_bytes && Self::slides_at(block_start, window, block_bytes) {
+                dfast.segment_start = block_start;
+            }
             // The same `ZSTD_checkDictValidity` rule as the `fast` branch above.
             let block_end = dfast.dropped + dfast.buf.len();
             if dfast.dict_end != 0 && block_end > dfast.dict_end + window {
@@ -7032,6 +7452,7 @@ impl MatchGenerator {
         self.insert_idx = 0;
         self.lazy_skipping = false;
         self.pending_long = None;
+        self.block_opens_segment = false;
     }
 
     /// Add a new window entry. Will panic if the last window entry hasn't been processed properly.
@@ -7223,6 +7644,9 @@ impl MatchGenerator {
                     SLICE_SIZE.min(self.max_window_size),
                 ) {
                     tree.next_to_update = block_start;
+                    // `ZSTD_window_update` sets `window.dictLimit` to the new segment's first
+                    // byte; `ZSTD_insertDUBT1` uses it as the old segment's end.
+                    tree.segment_start = block_start;
                 }
                 let behind = block_start.saturating_sub(tree.next_to_update);
                 if behind > INSERT_SKIP_THRESHOLD {
@@ -7251,6 +7675,66 @@ impl MatchGenerator {
         // behind it.
         let history = self.flat.len() - len > WINDOW_START_INDEX;
         self.block_opens_frame = self.window.len() == 1 && !history;
+        // `ZSTD_compressBlock_lazy_extDict_generic` starts at `prefixStart + 1`. That is the first
+        // block of every contiguous segment the streaming buffer opens, which [`Self::slides_at`]
+        // names. The first block of the frame is the `noDict` case handled just above.
+        //
+        // A window of exactly one block is *not* an exception, even though it looks like one. At
+        // the segment start `ZSTD_window_update` sets `lowLimit` to the previous `dictLimit` and
+        // `dictLimit` to the new block's first byte. `ZSTD_window_enforceMaxDist` then compares
+        // `blockEndIdx > maxDistance`, and on the first block of such a segment the two are equal
+        // (`blockEndIdx == maxDistance`), so `lowLimit` is not raised and the extDict survives -
+        // one block of it. The reference therefore runs the extDict loop and skips `prefixStart`.
+        //
+        // Measured on `datagen -g500000`, levels 13..=15, `--long=17`: without this skip the port
+        // took a five-byte match at source 262 144 (offset 97 021) and jumped to 262 149, where
+        // the reference emitted three literals and the twenty-byte match at 262 147 (offset
+        // 77 345). L14 and L15 kept the reference's size but changed bytes; L13 lost two bytes.
+        // Requiring `window > block` here was the whole difference: the guard was added on the
+        // belief that `enforceMaxDist` invalidated the extDict whenever the window was one block,
+        // and that belief is wrong by the strict `>` in the comparison above.
+        let block_start = self.flat_dropped + self.flat.len() - len;
+        let block_bytes = SLICE_SIZE.min(self.max_window_size);
+        let segment_opens = Self::slides_at(block_start, self.max_window_size, block_bytes);
+        // A seeded `--patch-from` prefix makes the first source block non-contiguous with the
+        // history, whatever its absolute offset. The prefix is the extDict: `lowLimit` is its
+        // first byte and `dictLimit` this block's first byte. The lazy family reads
+        // `dictAndPrefixLength == 0` from that state and starts one byte in; the tree and optimal
+        // parsers see the same boundary through `window_dict_limit`.
+        let prefix_opens = self.prefix_segment_start == Some(block_start);
+        if prefix_opens {
+            self.prefix_segment_start = None;
+        }
+        // `ZSTD_window_update` + `ZSTD_window_enforceMaxDist`, per block. A non-contiguous chunk
+        // makes `dictLimit` the new segment's first byte and moves `lowLimit` to the old
+        // `dictLimit` (then the overlap rule trims it to one window before the new segment); a
+        // contiguous one only advances `lowLimit` to `block_start - window`. `enforceMaxDist`
+        // raises `dictLimit` to `lowLimit` once they meet, which is exactly when the extDict
+        // variant stops being selected.
+        if block_start <= WINDOW_START_INDEX {
+            self.window_low_limit = WINDOW_START_INDEX;
+            self.window_dict_limit = WINDOW_START_INDEX;
+        } else if prefix_opens {
+            self.window_low_limit = WINDOW_START_INDEX;
+            self.window_dict_limit = block_start;
+        } else if segment_opens {
+            self.window_low_limit = block_start
+                .saturating_sub(self.max_window_size)
+                .max(WINDOW_START_INDEX);
+            self.window_dict_limit = block_start;
+        } else {
+            let new_low = block_start
+                .saturating_sub(self.max_window_size)
+                .max(WINDOW_START_INDEX);
+            if new_low > self.window_low_limit {
+                self.window_low_limit = new_low;
+            }
+            if self.window_dict_limit < self.window_low_limit {
+                self.window_dict_limit = self.window_low_limit;
+            }
+        }
+        self.block_opens_segment =
+            (segment_opens || prefix_opens) && self.window_low_limit < self.window_dict_limit;
     }
 
     /// Reserve space for a new window entry
@@ -9805,6 +10289,368 @@ mod bt_tree {
         assert!(
             driver.match_generator.bt.is_none(),
             "above 16 KiB level 9 is lazy2"
+        );
+    }
+}
+
+#[cfg(test)]
+mod window_equals_block {
+    use super::*;
+
+    /// One emitted match, in source coordinates.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Emitted {
+        /// Absolute source position where the literals start.
+        start: usize,
+        /// Absolute source position where the match starts.
+        match_start: usize,
+        literals: usize,
+        offset: usize,
+        length: usize,
+    }
+
+    /// A level with `--long=17`: a 131 072-byte window, i.e. one block, so the streaming
+    /// segment boundary falls on every second block.
+    fn window_one_block(level: CompressionLevel, data: &[u8]) -> alloc::vec::Vec<Emitted> {
+        let mut parameters =
+            CompressionParameters::for_size(level, Some(data.len() as u64)).with_window_log(17);
+        parameters.window_blocks = 1;
+        parameters.window_log = 17;
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+        driver.reset_with(&parameters);
+
+        let mut out = alloc::vec::Vec::new();
+        let mut block_start = 0usize;
+        for chunk in data.chunks(SLICE_SIZE) {
+            let mut space = driver.get_next_space_sized(chunk.len());
+            space.clear();
+            space.extend_from_slice(chunk);
+            driver.commit_space(space);
+
+            let mut cursor = block_start;
+            driver.start_matching(|sequence| match sequence {
+                Sequence::Literals { literals } => cursor += literals.len(),
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    ..
+                } => {
+                    let start = cursor;
+                    cursor += literals.len();
+                    out.push(Emitted {
+                        start,
+                        match_start: cursor,
+                        literals: literals.len(),
+                        offset,
+                        length: match_len,
+                    });
+                    cursor += match_len;
+                }
+            });
+            assert_eq!(
+                block_start + chunk.len(),
+                cursor,
+                "the block was fully covered"
+            );
+            block_start += chunk.len();
+        }
+        out
+    }
+
+    fn l14_window_one_block(data: &[u8]) -> alloc::vec::Vec<Emitted> {
+        window_one_block(CompressionLevel::numeric(14), data)
+    }
+
+    fn l1_window_one_block(data: &[u8]) -> alloc::vec::Vec<Emitted> {
+        window_one_block(CompressionLevel::numeric(1), data)
+    }
+
+    /// The first sequence of a one-block-window segment starts one byte in.
+    ///
+    /// This is `ZSTD_compressBlock_lazy_extDict_generic`'s `ip += (ip == prefixStart)`. The
+    /// tempting guard "only do it when the window is wider than a block, otherwise
+    /// `ZSTD_window_enforceMaxDist` has already invalidated the extDict" is false: at the segment
+    /// start `blockEndIdx == maxDistance`, the comparison is strict `>`, and the previous block
+    /// survives as the extDict. On `datagen -g500000`, level 14, `--long=17` the missing skip
+    /// turned the reference's `3 literals, offset 77 345, len 20` at source 262 144 into a
+    /// five-byte match at 262 144 (offset 97 021) followed by an eighteen-byte one at 262 149.
+    ///
+    /// The source here is synthetic but the shape is the same: at the third block's first byte a
+    /// five-byte key matches a nearby position and nothing more, while three bytes in a 32-byte
+    /// pattern matches the previous block. Skipping the first byte makes the parser see the long
+    /// pattern; not skipping it takes the short match and jumps over the pattern.
+    #[test]
+    fn the_first_byte_of_a_one_block_segment_is_a_literal() {
+        const B: usize = SLICE_SIZE;
+        let mut data = alloc::vec![0u8; 4 * B];
+        let mut state = 0x1234_5678u32;
+        for byte in data.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
+
+        // The 32-byte pattern the third block's fourth byte starts with, in the second block.
+        let pattern: alloc::vec::Vec<u8> = (0..32u8)
+            .map(|i| i.wrapping_mul(37).wrapping_add(11))
+            .collect();
+        let pattern_at = 200_000;
+        data[pattern_at..pattern_at + pattern.len()].copy_from_slice(&pattern);
+
+        // A five-byte key, and only five bytes: its fifth byte differs from the pattern's third,
+        // which is where the two alignments meet at the third block's start.
+        let tail_at = 250_000;
+        let tempting = [0x11u8, 0x22, 0x33];
+        data[tail_at..tail_at + 3].copy_from_slice(&tempting);
+        data[tail_at + 3] = pattern[0];
+        data[tail_at + 4] = pattern[1];
+        data[tail_at + 5] = pattern[2] ^ 0xff;
+
+        let boundary = 2 * B;
+        data[boundary..boundary + 3].copy_from_slice(&tempting);
+        data[boundary + 3..boundary + 3 + pattern.len()].copy_from_slice(&pattern);
+
+        let sequences = l14_window_one_block(&data);
+        let first = sequences
+            .iter()
+            .find(|sequence| sequence.match_start >= boundary)
+            .expect("the third block is not all literals");
+
+        assert_eq!(
+            Emitted {
+                start: boundary,
+                match_start: boundary + 3,
+                literals: 3,
+                offset: boundary + 3 - pattern_at,
+                length: pattern.len(),
+            },
+            *first,
+            "the segment must start with the reference's three literals and the long pattern at +3"
+        );
+    }
+
+    /// The fast strategy must not search the first byte of a segment whose prefix starts there.
+    ///
+    /// `ZSTD_compressBlock_fast_noDict_generic` starts with `ip0 += (ip0 == prefixStart)`, and
+    /// with a window of one block `ZSTD_getLowestPrefixIndex(endIndex)` is the block's own first
+    /// byte, so every block after the first takes that skip and the byte never reaches the hash
+    /// table. This test plants a seven-byte key at the third block's first byte and 100 bytes
+    /// later - one of the positions the pair scan probes - with the bytes after the key made
+    /// different. Searching the first byte gives the later copy a candidate at offset 100 and a
+    /// seven-byte match; not searching it leaves the copy unmatched, because the shifted keys
+    /// (`key[1..]` and its copy) hash differently.
+    ///
+    /// On `datagen -g500000`, level 1, `--long=17` the same extra table entry moved the first
+    /// divergence to source 262 325, exactly 181 bytes into the third block: the reference emitted
+    /// 20 literals and a seven-byte match at 262 345, the port 26 literals and a match at 262 351.
+    #[test]
+    fn the_fast_strategy_does_not_search_a_segments_first_byte() {
+        const B: usize = SLICE_SIZE;
+        const KEY: &[u8; 7] = b"FASTBDX";
+        let mut data = alloc::vec![0u8; 3 * B];
+        let mut state = 0x1234_5678u32;
+        for byte in data.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
+        let boundary = 2 * B;
+        let copy = boundary + 100;
+        data[boundary..boundary + KEY.len()].copy_from_slice(KEY);
+        data[copy..copy + KEY.len()].copy_from_slice(KEY);
+        // The eighth byte differs, so the match is exactly seven bytes; the shifted keys
+        // (`key[1..]`, `key[2..]`, ...) also differ, so only the first byte can be the candidate.
+        data[boundary + KEY.len()] = 0x11;
+        data[copy + KEY.len()] = 0x22;
+
+        let sequences = l1_window_one_block(&data);
+        let spurious = sequences
+            .iter()
+            .find(|sequence| sequence.match_start >= boundary && sequence.offset == 100);
+        assert!(
+            spurious.is_none(),
+            "the third block's first byte was searched and became a candidate: {:?}",
+            spurious
+        );
+    }
+
+    /// The fast search bound comes from the block's end, not from the segment's.
+    ///
+    /// `ZSTD_window_enforceMaxDist` sets the bound from the *block* end once per block, and
+    /// `ZSTD_ldm_blockCompress` then hands `ZSTD_compressBlock_fast_noDict_generic` one literal
+    /// segment at a time. Deriving `prefixStart` from the segment's `iend` moves the bound into the
+    /// previous block and lets the segment match bytes the reference has already left outside its
+    /// window. This is the shape measured on `datagen -g1000000 -s4242`, level 1, `--long=17`:
+    /// at the fifth block's first byte the port found a four-byte match at offset 270 where the
+    /// reference had 175 literals.
+    #[test]
+    fn the_fast_segment_bound_is_the_blocks_end_not_the_segments() {
+        const B: usize = SLICE_SIZE;
+        const KEY: &[u8; 7] = b"AAAAAAA";
+        let mut data = alloc::vec![0u8; 3 * B];
+        let mut state = 0x1234_5678u32;
+        for byte in data.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
+
+        // A key in the second block, and the same key 300 bytes into the third. The third block
+        // is the first whose one-block window starts exactly at the block before it.
+        let previous = 2 * B - 1000;
+        let segment_start = 2 * B;
+        let segment_end = segment_start + 500;
+        data[previous..previous + KEY.len()].copy_from_slice(KEY);
+        data[previous + KEY.len()] = 0x11;
+        // A run of the key's byte: the pair scan may step over a single copy, but every position
+        // inside the run is a seven-byte key and the previous block's copy is the only candidate
+        // with a different byte after it.
+        data[segment_start + 2..segment_start + 200].fill(b'A');
+        data[segment_start + 1] = 0x00;
+
+        let mut fast = FastWindow::new(B, 7);
+        for block in data.chunks(B) {
+            fast.append(block, B);
+            fast.cur_len = block.len();
+        }
+        // Register the previous block's key explicitly: this test is about which candidates the
+        // bound admits, not about whether the pair scan happened to probe that exact position.
+        let previous_abs = previous + WINDOW_START_INDEX;
+        let previous_local = previous_abs - fast.dropped;
+        let slot = fast_hash(&fast.buf, previous_local, fast.mls, fast.hlog);
+        fast.table[slot] = (previous_abs + 1) as u32;
+
+        let start = fast.buf.len() - fast.cur_len;
+        let iend = start + (segment_end - segment_start);
+        let mut cursor = fast.dropped + start;
+        let mut matches = alloc::vec::Vec::new();
+        let mut rep = [0u32; 3];
+        MatchGenerator::fast_range_in(&mut fast, &mut rep, start, iend, &mut |sequence| {
+            match sequence {
+                Sequence::Literals { literals } => cursor += literals.len(),
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    ..
+                } => {
+                    cursor += literals.len();
+                    matches.push((cursor, offset, match_len));
+                    cursor += match_len;
+                }
+            }
+        });
+
+        assert!(
+            matches
+                .iter()
+                .all(|&(at, offset, _)| at - offset >= segment_start),
+            "a fast segment matched across the block's window bound: {:?}",
+            matches
+        );
+    }
+
+    /// A `--patch-from` prefix is the source block's extDict, so the lazy loop starts one byte in.
+    ///
+    /// `ZSTD_CCtx_refPrefix` bytes arrive from a different buffer. On the first source block
+    /// `ZSTD_window_update` is therefore non-contiguous: `dictLimit` becomes the block's first
+    /// byte, `lowLimit` stays at the prefix's first byte, and `dictAndPrefixLength == 0` makes
+    /// `ZSTD_compressBlock_lazy_generic` move `ip` to the second byte. A matcher that treats the
+    /// prefix as contiguous searches byte zero instead: at level 5 on the 20 KB and 50 KB fixtures
+    /// that turned the reference's `1 literal, offset 498` into one match at offset 50 000 and a
+    /// frame 4 and 28 bytes too small.
+    ///
+    /// The fixture makes the two cursors take different matches. A five-byte key at the source's
+    /// first byte occurs once in the prefix (position 100), and its shifted copy - the key the
+    /// second byte would hash - occurs once at prefix position 200. The byte before that copy is
+    /// not the source's first byte, so the backwards extension cannot absorb the literal.
+    #[test]
+    fn a_prefix_seeded_before_the_source_makes_the_first_byte_a_literal() {
+        let mut prefix = alloc::vec![0u8; 4096];
+        let mut state = 0x1234_5678u32;
+        for byte in prefix.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
+        let key = [0xFFu8, 0x21, 0x43, 0x65, 0x87];
+        let at_first = 100;
+        let at_second = 200;
+        prefix[at_first..at_first + key.len()].copy_from_slice(&key);
+        prefix[at_first + key.len()] = 0xEE;
+        prefix[at_second - 1] = 0x00;
+        prefix[at_second..at_second + key.len() - 1].copy_from_slice(&key[1..]);
+        prefix[at_second + key.len() - 1] = 0xCC;
+
+        let mut source = alloc::vec![0u8; 64];
+        for byte in source.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
+        source[..key.len()].copy_from_slice(&key);
+        source[key.len()] = 0xDD;
+
+        let parameters =
+            CompressionParameters::for_size(CompressionLevel::numeric(5), Some(1 << 16));
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, parameters.window_blocks);
+        driver.reset_with(&parameters);
+        driver.seed_prefix(&prefix);
+        assert_eq!(
+            Some(prefix.len() + WINDOW_START_INDEX),
+            driver.match_generator.prefix_segment_start,
+            "seed marks where the source begins"
+        );
+
+        let mut space = driver.get_next_space_sized(source.len());
+        space.clear();
+        space.extend_from_slice(&source);
+        driver.commit_space(space);
+        assert!(
+            driver.match_generator.block_opens_segment,
+            "the first source block opens the prefix's extDict segment"
+        );
+
+        let mut cursor = 0usize;
+        let mut first = None;
+        driver.start_matching(|sequence| match sequence {
+            Sequence::Triple {
+                literals,
+                offset,
+                match_len,
+                ..
+            } => {
+                let start = cursor;
+                cursor += literals.len();
+                if first.is_none() {
+                    first = Some((start, literals.len(), offset, match_len));
+                }
+                cursor += match_len;
+            }
+            Sequence::Literals { literals } => cursor += literals.len(),
+        });
+        let (start, literals, offset, match_len) =
+            first.expect("the prefix key must produce a match");
+        assert_eq!(
+            0, start,
+            "the sequence's literals start at the source's first byte"
+        );
+        assert_eq!(1, literals, "the extDict block opens with one literal byte");
+        assert_eq!(
+            prefix.len() + 1 - at_second,
+            offset,
+            "the match after the literal must come from the shifted key"
+        );
+        assert_eq!(
+            key.len() - 1,
+            match_len,
+            "the shifted copy matches four bytes and differs after"
         );
     }
 }

@@ -1,7 +1,385 @@
+//! The price model the reference's optimal parser optimises against.
+//!
+//! `zstd_opt.c` does not search for the longest match and take it. It walks forward through a block
+//! keeping, for every position, the cheapest way to arrive there, and the "cheapest" is measured in
+//! estimated output bits. That estimate is this file: frequencies observed so far, converted to
+//! fractional-bit weights, summed into the three sections of a sequence plus the literal stream.
+//!
+//! Nothing here decides anything on its own - it is a pure function of the statistics object and the
+//! symbol being priced - so it is the part of the optimal parser that can be pinned exactly against
+//! the reference without porting the search first. The numbers in the tests come from a build of
+//! 1.6.0 with the static model exposed, not from re-deriving the arithmetic by hand: a re-derivation
+//! that is wrong in the same way as the port agrees with itself and proves nothing.
+//!
+//! Two details are easy to get wrong and silent:
+//!
+//! - `WEIGHT(stat, opt)` is `ZSTD_bitWeight` when `opt == 0` (whole bits) and `ZSTD_fracWeight`
+//!   otherwise (fractional, from the same integer statistics). So `btopt` prices with one function
+//!   and `btultra`/`btultra2` with another, on identical data.
+//! - the frequency tables survive from block to block and are downscaled rather than reset, so the
+//!   price of a symbol depends on everything compressed before it in the frame.
+
+/// `MaxLL`: the largest literal-length code.
+pub(crate) const MAX_LL: usize = 35;
+/// `MaxML`: the largest match-length code.
+pub(crate) const MAX_ML: usize = 52;
+/// `MaxOff`: the largest offset code.
+pub(crate) const MAX_OFF: usize = 31;
+
+/// `BITCOST_ACCURACY`: prices are fixed point with eight fractional bits.
+const BITCOST_ACCURACY: u32 = 8;
+/// `BITCOST_MULTIPLIER`: one bit, in the fixed-point unit above.
+pub(crate) const BITCOST_MULTIPLIER: u32 = 1 << BITCOST_ACCURACY;
+/// `ZSTD_MAX_PRICE`: "unreachable" in the forward pass.
+pub(crate) const MAX_PRICE: i32 = 1 << 30;
+/// `ZSTD_LITFREQ_ADD`: literals are counted twice so the model adapts quickly to a new block.
+const LITFREQ_ADD: u32 = 2;
+/// `ZSTD_PREDEF_THRESHOLD`: below this many bytes the model assumes the predefined distributions.
+const PREDEF_THRESHOLD: usize = 8;
+
+/// `LL_bits` from `zstd_internal.h`.
+const LL_BITS: [u8; MAX_LL + 1] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11,
+    12, 13, 14, 15, 16,
+];
+
+/// `ML_bits` from `zstd_internal.h`.
+const ML_BITS: [u8; MAX_ML + 1] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+];
+
+/// `LL_Code` from `ZSTD_LLcode`, for lengths up to 63.
+const LL_CODE: [u8; 64] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 17, 17, 18, 18, 19, 19, 20, 20,
+    20, 20, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+];
+
+/// `ML_Code` from `ZSTD_MLcode`, for `mlBase` up to 127.
+const ML_CODE: [u8; 128] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30, 31, 32, 32, 33, 33, 34, 34, 35, 35, 36, 36, 36, 36, 37, 37, 37, 37, 38, 38,
+    38, 38, 38, 38, 38, 38, 39, 39, 39, 39, 39, 39, 39, 39, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+    40, 40, 40, 40, 40, 40, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 42, 42,
+    42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42,
+    42, 42, 42, 42, 42, 42,
+];
+
+/// `ZSTD_LLcode`: the literal-length code of a length.
+pub(crate) fn ll_code(lit_length: u32) -> usize {
+    if lit_length > 63 {
+        (lit_length.ilog2() + 19) as usize
+    } else {
+        LL_CODE[lit_length as usize] as usize
+    }
+}
+
+/// `ZSTD_MLcode`: the match-length code of `mlBase`, which is `matchLength - 3`.
+pub(crate) fn ml_code(ml_base: u32) -> usize {
+    if ml_base > 127 {
+        (ml_base.ilog2() + 36) as usize
+    } else {
+        ML_CODE[ml_base as usize] as usize
+    }
+}
+
+/// `ZSTD_highbit32`, defined at zero as the reference's builtin is: `highbit(0)` is undefined
+/// behaviour there, but every call site reads `x + 1` or guards against zero, and the weights below
+/// rely on `highbit(1) == 0`.
+#[inline(always)]
+fn highbit(value: u32) -> u32 {
+    if value == 0 {
+        0
+    } else {
+        value.ilog2()
+    }
+}
+
+/// `ZSTD_bitWeight`: whole bits, used by `optLevel == 0` (`btopt`).
+fn bit_weight(stat: u32) -> u32 {
+    highbit(stat.wrapping_add(1)) * BITCOST_MULTIPLIER
+}
+
+/// `ZSTD_fracWeight`: whole bits plus a fixed-point fraction, used by `optLevel >= 1`.
+fn frac_weight(raw_stat: u32) -> u32 {
+    let stat = raw_stat.wrapping_add(1);
+    let hb = highbit(stat);
+    let b_weight = hb * BITCOST_MULTIPLIER;
+    let f_weight = stat.wrapping_shl(BITCOST_ACCURACY) >> hb;
+    b_weight + f_weight
+}
+
+/// `WEIGHT(stat, optLevel)`: the two weight functions are selected by the optimisation level, so the
+/// same statistics produce different prices for `btopt` and `btultra`.
+#[inline(always)]
+fn weight(stat: u32, opt_level: u8) -> u32 {
+    if opt_level == 0 {
+        bit_weight(stat)
+    } else {
+        frac_weight(stat)
+    }
+}
+
+/// `ZSTD_OptPrice_e`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PriceType {
+    /// `zop_dynamic`: prices come from the collected statistics.
+    Dynamic,
+    /// `zop_predef`: the input was too small to collect any, so a fixed scheme is used.
+    Predef,
+}
+
+/// `ZSTD_downscaleStats` with `base_1guaranteed` or `base_0possible`.
+fn downscale_stats(table: &mut [u32], shift: u32, base_guaranteed: bool) -> u32 {
+    let mut sum = 0u32;
+    for slot in table.iter_mut() {
+        let base = if base_guaranteed {
+            1
+        } else {
+            u32::from(*slot > 0)
+        };
+        let scaled = base + (*slot >> shift);
+        sum = sum.wrapping_add(scaled);
+        *slot = scaled;
+    }
+    sum
+}
+
+/// `ZSTD_scaleStats`: halve the statistics until their sum fits the target, so the counters cannot
+/// overflow across a long frame. Returns the resulting sum.
+fn scale_stats(table: &mut [u32], log_target: u32) -> u32 {
+    let previous: u32 = table.iter().fold(0u32, |acc, v| acc.wrapping_add(*v));
+    let factor = previous >> log_target;
+    if factor <= 1 {
+        return previous;
+    }
+    downscale_stats(table, highbit(factor), true)
+}
+
+/// `ZSTD_freqFromBitCost`, used when a dictionary supplies its Huffman/FSE tables. Kept for
+/// completeness of the model; the encoder here has no dictionary path yet.
+#[allow(dead_code)]
+fn freq_from_bit_cost(bit_cost: u32, scale_log: u32) -> u32 {
+    if bit_cost > 0 && bit_cost < scale_log {
+        1u32 << (scale_log - bit_cost)
+    } else {
+        1
+    }
+}
+
+/// `optState_t`, restricted to what this encoder needs: no dictionary statistics, no long-distance
+/// matching. The vectors are fixed-size tables whose contents persist across blocks.
+pub(crate) struct PriceModel {
+    price_type: PriceType,
+    lit_freq: [u32; 256],
+    lit_length_freq: [u32; MAX_LL + 1],
+    match_length_freq: [u32; MAX_ML + 1],
+    off_code_freq: [u32; MAX_OFF + 1],
+    lit_sum: u32,
+    lit_length_sum: u32,
+    match_length_sum: u32,
+    off_code_sum: u32,
+    lit_sum_base_price: u32,
+    lit_length_sum_base_price: u32,
+    match_length_sum_base_price: u32,
+    off_code_sum_base_price: u32,
+}
+
+/// `baseLLfreqs` from `ZSTD_rescaleFreqs`, the starting distribution for literal-length codes.
+const BASE_LL_FREQS: [u32; MAX_LL + 1] = [
+    4, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1,
+];
+
+/// `baseOFCfreqs` from `ZSTD_rescaleFreqs`, the starting distribution for offset codes.
+const BASE_OFF_FREQS: [u32; MAX_OFF + 1] = [
+    6, 2, 1, 1, 2, 3, 4, 4, 4, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+];
+
+impl Default for PriceModel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PriceModel {
+    pub(crate) fn new() -> Self {
+        Self {
+            price_type: PriceType::Dynamic,
+            lit_freq: [0; 256],
+            lit_length_freq: [0; MAX_LL + 1],
+            match_length_freq: [0; MAX_ML + 1],
+            off_code_freq: [0; MAX_OFF + 1],
+            lit_sum: 0,
+            lit_length_sum: 0,
+            match_length_sum: 0,
+            off_code_sum: 0,
+            lit_sum_base_price: 0,
+            lit_length_sum_base_price: 0,
+            match_length_sum_base_price: 0,
+            off_code_sum_base_price: 0,
+        }
+    }
+
+    /// `ZSTD_rescaleFreqs`: on the first block, seed the statistics; afterwards, halve them so they
+    /// keep fitting. The literal histogram comes from the source itself, the three sequence sections
+    /// from the reference's fixed starting distributions.
+    pub(crate) fn rescale_freqs(&mut self, src: &[u8], opt_level: u8) {
+        self.price_type = PriceType::Dynamic;
+
+        if self.lit_length_sum == 0 {
+            if src.len() <= PREDEF_THRESHOLD {
+                self.price_type = PriceType::Predef;
+            }
+
+            // `HIST_count_simple` over the source, then downscale by 8 so the first block does not
+            // dominate a whole frame. `base_0possible`: a symbol absent from the source stays zero.
+            self.lit_freq = [0; 256];
+            for &byte in src {
+                self.lit_freq[byte as usize] = self.lit_freq[byte as usize].wrapping_add(1);
+            }
+            self.lit_sum = downscale_stats(&mut self.lit_freq, 8, false);
+
+            self.lit_length_freq = BASE_LL_FREQS;
+            self.lit_length_sum = BASE_LL_FREQS.iter().sum();
+
+            self.match_length_freq = [1; MAX_ML + 1];
+            self.match_length_sum = (MAX_ML as u32) + 1;
+
+            self.off_code_freq = BASE_OFF_FREQS;
+            self.off_code_sum = BASE_OFF_FREQS.iter().sum();
+        } else {
+            self.lit_sum = scale_stats(&mut self.lit_freq, 12);
+            self.lit_length_sum = scale_stats(&mut self.lit_length_freq, 11);
+            self.match_length_sum = scale_stats(&mut self.match_length_freq, 11);
+            self.off_code_sum = scale_stats(&mut self.off_code_freq, 11);
+        }
+
+        self.set_base_prices(opt_level);
+    }
+
+    /// `ZSTD_setBasePrices`: the per-sum price that each symbol's weight is subtracted from.
+    /// `ZSTD_setBasePrices`: the four base prices the per-sequence prices are relative to.
+    ///
+    /// The reference calls this after every emitted sequence, not only once per block. Skipping it
+    /// leaves the bases at the values of the previous segment, and since every price is computed as a
+    /// base plus a delta, the whole forward pass then optimises against stale numbers. That showed
+    /// up as a divergence that appeared only after the first sequence and then grew.
+    pub(crate) fn set_base_prices(&mut self, opt_level: u8) {
+        self.lit_sum_base_price = weight(self.lit_sum, opt_level);
+        self.lit_length_sum_base_price = weight(self.lit_length_sum, opt_level);
+        self.match_length_sum_base_price = weight(self.match_length_sum, opt_level);
+        self.off_code_sum_base_price = weight(self.off_code_sum, opt_level);
+    }
+
+    /// `ZSTD_rawLiteralsCost`: the cost of the literal bytes alone, without the literal-length
+    /// symbol. Literals are priced by their own frequency, floored so one very common byte cannot
+    /// make a literal free.
+    pub(crate) fn raw_literals_cost(&self, literals: &[u8], opt_level: u8) -> u32 {
+        if literals.is_empty() {
+            return 0;
+        }
+        if self.price_type == PriceType::Predef {
+            return (literals.len() as u32 * 6) * BITCOST_MULTIPLIER;
+        }
+        let mut price = self.lit_sum_base_price.wrapping_mul(literals.len() as u32);
+        let lit_price_max = self.lit_sum_base_price.wrapping_sub(BITCOST_MULTIPLIER);
+        for &byte in literals {
+            let mut lit_price = weight(self.lit_freq[byte as usize], opt_level);
+            if lit_price > lit_price_max {
+                lit_price = lit_price_max;
+            }
+            price = price.wrapping_sub(lit_price);
+        }
+        price
+    }
+
+    /// `ZSTD_litLengthPrice`: the cost of the literal-length symbol.
+    pub(crate) fn lit_length_price(&self, lit_length: u32, opt_level: u8) -> u32 {
+        if self.price_type == PriceType::Predef {
+            return weight(lit_length, opt_level);
+        }
+        let code = ll_code(lit_length);
+        (u32::from(LL_BITS[code]) * BITCOST_MULTIPLIER)
+            .wrapping_add(self.lit_length_sum_base_price)
+            .wrapping_sub(weight(self.lit_length_freq[code], opt_level))
+    }
+
+    /// `ZSTD_getMatchPrice`: the cost of the offset and match-length symbols of a sequence.
+    ///
+    /// `off_base` uses the reference's numbering, where a repeat is 1..3 and a literal offset `o` is
+    /// `o + 3`. `opt_level < 2` also charges a handicap for long offsets, to favour decompression
+    /// speed.
+    pub(crate) fn get_match_price(&self, off_base: u32, match_length: u32, opt_level: u8) -> u32 {
+        let off_code = highbit(off_base);
+        let ml_base = match_length - 3;
+
+        if self.price_type == PriceType::Predef {
+            return weight(ml_base, opt_level) + (16 + off_code) * BITCOST_MULTIPLIER;
+        }
+
+        let mut price = off_code.wrapping_mul(BITCOST_MULTIPLIER).wrapping_add(
+            self.off_code_sum_base_price
+                .wrapping_sub(weight(self.off_code_freq[off_code as usize], opt_level)),
+        );
+        if opt_level < 2 && off_code >= 20 {
+            price = price.wrapping_add((off_code - 19) * 2 * BITCOST_MULTIPLIER);
+        }
+
+        let code = ml_code(ml_base);
+        price = price
+            .wrapping_add(u32::from(ML_BITS[code]) * BITCOST_MULTIPLIER)
+            .wrapping_add(
+                self.match_length_sum_base_price
+                    .wrapping_sub(weight(self.match_length_freq[code], opt_level)),
+            );
+
+        // `heuristic : make matches a bit more costly to favor less sequences`
+        price.wrapping_add(BITCOST_MULTIPLIER / 5)
+    }
+
+    /// The cost of one literal byte, as the forward pass needs it (`LIT_PRICE`).
+    pub(crate) fn literal_price(&self, literals: &[u8], at: usize, opt_level: u8) -> u32 {
+        self.raw_literals_cost(&literals[at..at + 1], opt_level)
+    }
+
+    /// `ZSTD_updateStats`: fold one stored sequence into the statistics, so the next block prices
+    /// against what actually came out of this one.
+    pub(crate) fn update_stats(
+        &mut self,
+        ll: u32,
+        literals: &[u8],
+        off_base: u32,
+        match_length: u32,
+    ) {
+        for &byte in literals {
+            self.lit_freq[byte as usize] = self.lit_freq[byte as usize].wrapping_add(LITFREQ_ADD);
+        }
+        self.lit_sum = self
+            .lit_sum
+            .wrapping_add(literals.len() as u32 * LITFREQ_ADD);
+
+        let ll_code = ll_code(ll);
+        self.lit_length_freq[ll_code] = self.lit_length_freq[ll_code].wrapping_add(1);
+        self.lit_length_sum = self.lit_length_sum.wrapping_add(1);
+
+        let off_code = highbit(off_base) as usize;
+        self.off_code_freq[off_code] = self.off_code_freq[off_code].wrapping_add(1);
+        self.off_code_sum = self.off_code_sum.wrapping_add(1);
+
+        let ml_code = ml_code(match_length - 3);
+        self.match_length_freq[ml_code] = self.match_length_freq[ml_code].wrapping_add(1);
+        self.match_length_sum = self.match_length_sum.wrapping_add(1);
+    }
+
+    /// Whether the model is pricing from the predefined scheme rather than statistics.
     #[cfg(test)]
     pub(crate) fn is_predef(&self) -> bool {
         self.price_type == PriceType::Predef
     }
+
+    /// The sums, for tests that pin the seeded state against the reference.
     #[cfg(test)]
     pub(crate) fn sums(&self) -> (u32, u32, u32, u32) {
         (
@@ -11,6 +389,8 @@
             self.off_code_sum,
         )
     }
+
+    /// The four base prices, for the same purpose.
     #[cfg(test)]
     pub(crate) fn base_prices(&self) -> (u32, u32, u32, u32) {
         (
@@ -20,6 +400,8 @@
             self.off_code_sum_base_price,
         )
     }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,11 +459,7 @@ mod tests {
         let mut model = PriceModel::new();
         model.rescale_freqs(&src, 1);
         assert_eq!((26, 40, 53, 53), model.sums(), "sums after initialization");
-        assert_eq!(
-            (1456, 1608, 1712, 1712),
-            model.base_prices(),
-            "base prices"
-        );
+        assert_eq!((1456, 1608, 1712, 1712), model.base_prices(), "base prices");
     }
 
     /// The price of a literal length, for every code, on that same seeded model. Pinned value for

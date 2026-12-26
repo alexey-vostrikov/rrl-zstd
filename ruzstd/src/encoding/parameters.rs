@@ -101,6 +101,10 @@ impl Strategy {
     /// parameters translate exactly and the matcher refuses loudly - see
     /// [`super::match_generator`]'s panic message.
     pub const fn is_implemented(self) -> bool {
+        // All three optimal parsers are refused: the parser and its price model are ported, and the
+        // model matches the reference's own numbers exactly, but the sequence stream still diverges
+        // (level 16 on the 400 KB log: 6 283 sequences against 5 727, first difference at byte 710).
+        // A level that emits a quietly different frame is worse than one that refuses to run.
         !matches!(
             self,
             Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2
@@ -134,7 +138,19 @@ impl Strategy {
     /// The one question the matcher asks to pick its search; the loop above it is shared, so
     /// everything else about `BtLazy2` reads as `lazy2`.
     pub const fn uses_bt_tree(self) -> bool {
-        matches!(self, Strategy::BtLazy2)
+        matches!(self, Strategy::BtLazy2 | Strategy::BtOpt)
+    }
+
+    /// Whether this strategy uses the row-based match finder.
+    ///
+    /// In 1.6.0 `ZSTD_rowMatchFinderSupported` covers greedy, lazy and lazy2 (levels 5..12) above
+    /// `windowLog == 14`. Only `lazy2` is routed here so far, because only there is the sequence
+    /// stream verified identical to the reference: levels 7..12 match exactly on 400 KB, while
+    /// greedy and lazy still differ, so pointing them at the finder would trade a working path for
+    /// an unverified one. The remaining difference is in the loop those two share with `lazy2`, not
+    /// in the finder, and it is tracked separately.
+    pub const fn uses_row_finder(self) -> bool {
+        matches!(self, Strategy::Greedy | Strategy::Lazy { .. })
     }
 
     /// Whether this strategy is the reference's greedy loop.

@@ -26,6 +26,7 @@
 //!   is refused with the reference's sentence. `docs/cli-parity.md` states the same.
 
 mod args;
+mod bench;
 mod format;
 mod list;
 
@@ -251,6 +252,29 @@ fn main() -> ExitCode {
     if options.recursive {
         // `followLinks` in the reference is 1 under `-f`, which is the only switch that sets it.
         jobs = expand_inputs(&jobs, options.force, options.quiet);
+    }
+
+    // `-b` is a mode of its own: it writes no output file and measures the whole name list as one
+    // set, so it cannot go through `run_one`. No name at all is the reference's synthetic test, not
+    // standard input, which is why the empty list is passed through rather than `inputs()`' `-`.
+    if options.mode == Mode::Bench {
+        let names: Vec<PathBuf> = if options.files.is_empty() {
+            Vec::new()
+        } else {
+            jobs.clone()
+        };
+        return match bench::run(&options, &names) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                // `RETURN_ERROR`: `Error <n> : <sentence> ` at display level 1 and above. The
+                // process answers 1 however large the number is, because `BMK_benchCLevels` folds
+                // every failed outcome into `return 1`.
+                if options.display_level() >= 1 {
+                    eprintln!("Error {} : {} ", error.code, error.message);
+                }
+                ExitCode::from(1)
+            }
+        };
     }
 
     // `--train` writes one file from many inputs, so it is not a job in the loop below: the
@@ -1925,6 +1949,8 @@ fn run_one(
         // Unreachable: `main` handles `--train` before it walks the inputs, because one dictionary
         // is written for the whole run rather than one output per input.
         Mode::Train => Ok(Counts::default()),
+        // Unreachable: `main` runs `-b` before it walks the inputs.
+        Mode::Bench => Ok(Counts::default()),
         Mode::Help | Mode::FullHelp | Mode::Version => Ok(Counts::default()),
     }
 }

@@ -11,6 +11,30 @@ use crate::{
     },
 };
 use alloc::vec::Vec;
+use core::convert::TryFrom;
+
+/// Whether every byte of `block` equals its first, the reference's `ZSTD_isRLE`.
+///
+/// The reference compares four `size_t` words per turn against the first byte broadcast to a
+/// word; this port compared one byte at a time through an iterator. On any block that ends up
+/// raw or RLE the check runs over the **whole** block, once per block, so on periodic input -
+/// where every block after the first compresses to under 25 bytes - the byte loop was the
+/// largest single cost in the run: 1.39 M Ir per 128 KiB block at level 1, against a reference
+/// that pays a fraction of that for the same answer. The loop below reads eight bytes per
+/// comparison, which is the same test: equality to the first byte is endian-independent.
+pub(crate) fn is_rle(block: &[u8]) -> bool {
+    let Some(&first) = block.first() else {
+        return true;
+    };
+    let word = u64::from_le_bytes([first; 8]);
+    let mut chunks = block.chunks_exact(8);
+    for chunk in &mut chunks {
+        if u64::from_le_bytes(<[u8; 8]>::try_from(chunk).expect("eight bytes")) != word {
+            return false;
+        }
+    }
+    chunks.remainder().iter().all(|&byte| byte == first)
+}
 
 /// Compresses a single block at [`crate::encoding::CompressionLevel::Fastest`].
 ///
@@ -107,10 +131,7 @@ pub fn compress_fastest<M: Matcher>(
     let rle_candidate = compression_attempted
         && !is_first_block
         && (compressed_size < 25 || compressed_size >= max_c_size);
-    let all_equal = rle_candidate && {
-        let block = state.matcher.get_last_space();
-        block.iter().all(|byte| block[0].eq(byte))
-    };
+    let all_equal = rle_candidate && is_rle(state.matcher.get_last_space());
     let rle = rle_candidate && all_equal;
     if rle {
         // An RLE block is one byte for the decoder, so `cSize == 1` and

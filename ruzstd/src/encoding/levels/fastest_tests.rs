@@ -1,5 +1,6 @@
 use alloc::vec::Vec;
 
+use super::fastest::is_rle;
 use crate::encoding::{compress_to_vec, CompressionLevel};
 
 #[test]
@@ -69,6 +70,15 @@ fn block_types_are_chosen_per_block() {
     assert_eq!(decoded, data, "the frame does not decode to its input");
 }
 
+/// The post-block splitter owns the whole optimal-parser block, and it must still apply the
+/// reference's RLE rule.
+///
+/// `ZSTD_compressBlock_splitBlock` goes through `ZSTD_compressSeqStore_singleBlock`, which turns an
+/// all-equal block whose entropy payload is under 25 bytes into a one-byte RLE block - after the
+/// first block of the frame. This port's split path used to return before the rule ran, so every
+/// zero block after the first stayed compressed. On the large-dictionary input that was 8 bytes
+/// per 128 KiB block against the reference's 4 (4 915 against 2 428 over 64 MiB, and 490 versus
+/// 240 at 1 MiB); at level 19 it shows up without any `--zstd=` overrides.
 #[test]
 fn the_block_splitter_still_chooses_rle_for_a_zero_run() {
     let block = 128 * 1024;
@@ -91,6 +101,7 @@ fn the_block_splitter_still_chooses_rle_for_a_zero_run() {
     decoder.read_to_end(&mut decoded).unwrap();
     assert_eq!(decoded, data, "the frame does not decode to its input");
 }
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum BlockKind {
     Raw,
@@ -189,6 +200,10 @@ fn an_all_equal_block_below_seven_bytes_is_raw() {
         );
     }
 }
+
+/// The word-at-a-time check must answer exactly what the byte loop did, at every length and
+/// every position of the first differing byte - word loads must not read past the block or
+/// mistake the tail for an eight-byte word.
 #[test]
 fn the_rle_check_agrees_with_bytewise_over_every_length_and_position() {
     for len in 0..=40usize {

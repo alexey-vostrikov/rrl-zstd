@@ -81,12 +81,7 @@ const DEXT: [u8; 32] = [
 /// zlib distinguishes `-1` (invalid set) from `+1` (table space exhausted) but both become
 /// `invalid ... set` at the call site, so one error is enough here - with the distinction kept in
 /// the comment so nobody "improves" the sizes without checking `ENOUGH`.
-pub(super) fn build(
-    kind: Kind,
-    lens: &[u16],
-    requested_root: u32,
-    allow_incomplete: bool,
-) -> Result<Table, ()> {
+pub(super) fn build(kind: Kind, lens: &[u16], requested_root: u32) -> Result<Table, ()> {
     let codes = lens.len();
     let mut count = [0u16; MAXBITS + 1];
     for &len in lens {
@@ -131,11 +126,9 @@ pub(super) fn build(
             return Err(());
         }
     }
-    // `inftrees.c` refuses an incomplete set unless it is a single one-bit code - except that
-    // `fixedtables()` calls it for the 30 five-bit distance codes, which leave two of the 32 slots
-    // empty, and ignores the return value. So "incomplete" is a separate outcome from "invalid",
-    // and only the fixed tables are allowed to keep the result.
-    if left > 0 && (kind == Kind::Codes || (max != 1 && !allow_incomplete)) {
+    // `inftrees.c`: an incomplete set is refused unless it is a single one-bit code. The fixed
+    // distance table is complete (32 five-bit codes), so this loses nothing there.
+    if left > 0 && (kind == Kind::Codes || max != 1) {
         return Err(());
     }
 
@@ -159,7 +152,9 @@ pub(super) fn build(
         Kind::Dists => (&DBASE, &DEXT, 0),
     };
 
-    let mut entries = alloc::vec![Code::default(); 1usize << root];
+    // Unfilled slots are invalid codes, never the default `{op: 0, val: 0}`, which the decoder
+    // would read as a literal or a distance of zero.
+    let mut entries = alloc::vec![Code::INVALID; 1usize << root];
     let mut huff: u32 = 0;
     let mut symbol = 0usize;
     let mut len = min as u32;
@@ -209,7 +204,7 @@ pub(super) fn build(
             fill -= incr;
             let index = next + ((huff >> drop) + fill) as usize;
             if index >= entries.len() {
-                entries.resize(index + 1, Code::default());
+                entries.resize(index + 1, Code::INVALID);
             }
             entries[index] = entry;
             if fill == 0 {
@@ -278,7 +273,7 @@ pub(super) fn build(
     if huff != 0 {
         let index = next + huff as usize;
         if index >= entries.len() {
-            entries.resize(index + 1, Code::default());
+            entries.resize(index + 1, Code::INVALID);
         }
         entries[index] = Code {
             op: 64,

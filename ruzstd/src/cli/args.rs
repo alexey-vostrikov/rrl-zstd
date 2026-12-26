@@ -127,6 +127,8 @@ pub enum Effect {
     Result,
     /// The compressed bytes differ.
     Frame,
+    /// A diagnostic the user asked for is not produced; the frame and the files are unaffected.
+    Diagnostic,
 }
 
 /// One documented key and what this build does with it.
@@ -173,6 +175,33 @@ pub const SUPPORT: &[Support] = &[
     ok("-q"),
     ok("--progress"),
     ok("--no-progress"),
+    ok("--show-default-cparams"),
+    // Diagnostics of the reference's own C I/O layer. They cannot be reproduced here by a
+    // compile-time switch, so the run is refused with the reason instead of pretending.
+    no(
+        "--trace",
+        Effect::Diagnostic,
+        "not implemented; the run-summary CSV of timing and sizes is not written",
+    ),
+    no(
+        "--trace-file-stat",
+        Effect::Diagnostic,
+        "not implemented; this traces the reference's own stdio calls, which have no counterpart in this port",
+    ),
+    no(
+        "--fake-stdin-is-console",
+        Effect::Diagnostic,
+        "not implemented; this port has no stdin-is-a-console refusal to fake",
+    ),
+    no(
+        "--fake-stdout-is-console",
+        Effect::Diagnostic,
+        "not implemented; the stdout console refusal is this port's own sentence and has no test hook",
+    ),
+    // The dictionary is read into memory rather than mapped; that is a memory-source choice and
+    // does not change a byte of the frame or the outcome.
+    ok("--mmap-dict"),
+    ok("--no-mmap-dict"),
     ok("--fake-stderr-is-console"),
     ok("-r"),
     no(
@@ -524,6 +553,9 @@ pub struct Options {
     )]
     pub format: OutputFormat,
     pub ultra: bool,
+    /// `--show-default-cparams`: print `ZSTD_getCParams(level, fileSize, dictSize)` for every
+    /// input before compressing it. Diagnostic only - it does not change a frame.
+    pub show_default_cparams: bool,
     /// `--long[=N]`: `windowLog` for the long-distance matcher, `None` when the flag is absent.
     ///
     /// The reference's `--long` sets three things (`zstdcli.c:1155`): this window, `ldmFlag`, and
@@ -718,6 +750,7 @@ impl Default for Options {
             verbatim: Vec::new(),
             format: OutputFormat::default(),
             ultra: false,
+            show_default_cparams: false,
             long: None,
             content_size: None,
             literal_compression: None,
@@ -1118,6 +1151,7 @@ fn apply_long(
         "decompress" => options.mode = Mode::Decompress,
         "compress" => options.mode = Mode::Compress,
         "force" => options.force = true,
+        "show-default-cparams" => options.show_default_cparams = true,
         "keep" => (),
         "quiet" => {
             options.quiet = options.quiet.saturating_add(1);
@@ -1447,6 +1481,18 @@ fn apply_long(
             options.memory_limit = Some(1u32 << 31);
         }
         "filelist" => record(options, "--filelist"),
+        "trace" => {
+            // `--trace LOG` takes its file name as the next argument when it is not `=`.
+            if value.is_none() {
+                let _ = value_or_next(rest, "--trace")?;
+            }
+            record(options, "--trace");
+        }
+        "trace-file-stat" => record(options, "--trace-file-stat"),
+        "fake-stdin-is-console" => record(options, "--fake-stdin-is-console"),
+        "fake-stdout-is-console" => record(options, "--fake-stdout-is-console"),
+        // `ZSTD_dictLoadMethod_e`: the dictionary ends up in memory either way.
+        "mmap-dict" | "no-mmap-dict" => {}
         _other => return Err(ParseError::Incorrect(whole.to_string())),
     }
     Ok(())

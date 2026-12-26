@@ -327,6 +327,7 @@ pub fn compress_block_split<M: Matcher>(
     output: &mut Vec<u8>,
 ) -> Option<usize> {
     use crate::encoding::block_header::BlockHeader;
+    use crate::encoding::levels::is_rle;
 
     let mut literals = core::mem::take(&mut state.literals);
     let mut sequences = core::mem::take(&mut state.sequences);
@@ -338,6 +339,26 @@ pub fn compress_block_split<M: Matcher>(
     let rep_before = state.rep_offsets;
     let block_src = state.matcher.get_last_space().to_vec();
     collect_sequences(state, &mut literals, &mut sequences);
+
+    let start = output.len();
+    // `ZSTD_buildSeqStore` refuses a block shorter than seven bytes before any matcher or entropy
+    // work, and `ZSTD_compressBlock_splitBlock` then writes it raw. The split path used to run the
+    // rule below on such a block and turned a one-byte trailing zero into an RLE block where the
+    // reference writes raw.
+    if block_src.len() < 7 {
+        state.rep_offsets = rep_before;
+        BlockHeader {
+            last_block,
+            block_type: crate::blocks::block::BlockType::Raw,
+            block_size: block_src.len() as u32,
+        }
+        .serialize(output);
+        output.extend_from_slice(&block_src);
+        state.literals = literals;
+        state.sequences = sequences;
+        state.codes = codes;
+        return Some(output.len() - start);
+    }
 
     // Literal offsets per sequence, which the splitter prices against and the emission slices by.
     let mut lit_offsets = alloc::vec::Vec::with_capacity(sequences.len() + 1);
@@ -408,7 +429,26 @@ pub fn compress_block_split<M: Matcher>(
         let usable = !payload.is_empty()
             && payload.len() < max_c_size
             && payload.len() <= MAX_BLOCK_SIZE as usize;
-        if usable {
+        // `ZSTD_compressSeqStore_singleBlock` applies the same RLE rule the unsplit path in
+        // `compress_fastest` applies: after entropy compression, and only off the frame's first
+        // block, an all-equal block whose compressed size is under 25 becomes one payload byte.
+        // The splitter owning the block used to skip this rule, so a run of zeros - one match and
+        // no literals - stayed a compressed block forever instead of becoming an RLE block after
+        // the first one. On the large-dictionary input that was 8 bytes per block against the
+        // reference's 4, and 4 915 against 2 428 over 64 MiB.
+        let rle_candidate = state.blocks_written != 0 && (payload.len() < 25 || !usable);
+        let rle = rle_candidate && is_rle(&block_src);
+        if rle {
+            BlockHeader {
+                last_block,
+                block_type: crate::blocks::block::BlockType::RLE,
+                block_size: src_len as u32,
+            }
+            .serialize(output);
+            output.push(block_src[0]);
+            // An RLE block, like a raw one, does not advance the decoder's repeat history.
+            state.rep_offsets = rep_before;
+        } else if usable {
             BlockHeader {
                 last_block,
                 block_type: crate::blocks::block::BlockType::Compressed,
@@ -416,6 +456,7 @@ pub fn compress_block_split<M: Matcher>(
             }
             .serialize(output);
             output.extend_from_slice(&payload);
+            state.rep_offsets = crate::encoding::offset_history::rep_after(rep_before, &sequences);
         } else {
             BlockHeader {
                 last_block,
@@ -424,13 +465,8 @@ pub fn compress_block_split<M: Matcher>(
             }
             .serialize(output);
             output.extend_from_slice(&block_src);
+            state.rep_offsets = rep_before;
         }
-        // A compressed block advances the decoder's repeat history; a raw one does not.
-        state.rep_offsets = if usable {
-            crate::encoding::offset_history::rep_after(rep_before, &sequences)
-        } else {
-            rep_before
-        };
         state.literals = literals;
         state.sequences = sequences;
         state.codes = codes;
@@ -441,7 +477,6 @@ pub fn compress_block_split<M: Matcher>(
     let mut partitions: alloc::vec::Vec<usize> = splits.iter().map(|&p| p as usize).collect();
     partitions.push(sequences.len());
 
-    let start = output.len();
     let nb_seq = sequences.len();
     // `dRep` and `cRep` both start from the history the matcher left behind, which is what
     // `zc->blockState.prevCBlock->rep` holds when the splitter runs.
@@ -496,7 +531,23 @@ pub fn compress_block_split<M: Matcher>(
             && payload.len() <= MAX_BLOCK_SIZE as usize;
 
         let this_last = last_block && is_last;
-        if usable {
+        // `ZSTD_compressSeqStore_singleBlock`'s RLE rule, per partition. The first block of the
+        // frame is excluded for the reference's decoder-compatibility reason, and the rule is
+        // tested on the compressed size, not on the bytes alone.
+        let rle_candidate =
+            state.blocks_written != 0 && !src_slice.is_empty() && (payload.len() < 25 || !usable);
+        let rle = rle_candidate && is_rle(src_slice);
+        if rle {
+            BlockHeader {
+                last_block: this_last,
+                block_type: crate::blocks::block::BlockType::RLE,
+                block_size: src_slice.len() as u32,
+            }
+            .serialize(output);
+            output.push(src_slice[0]);
+            // `*dRep = dRepOriginal`: the decoder never saw this partition's sequences.
+            d_rep = d_rep_before;
+        } else if usable {
             BlockHeader {
                 last_block: this_last,
                 block_type: crate::blocks::block::BlockType::Compressed,

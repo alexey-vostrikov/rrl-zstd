@@ -66,6 +66,11 @@ fn collect_sequences<M: Matcher>(
     // `prevCBlock->entropy` in the reference: the table in force before this block. `compress_literals`
     // below replaces `last_huff_table` with what this block writes, so the snapshot has to be taken
     // before it - the splitter prices its chunks against the *previous* block's table.
+    // `ZSTD_buildSeqStore` seeds the matcher with `prevCBlock->rep`, the history the decoder
+    // actually has - not with the matcher's own state from an attempted block that was stored
+    // raw. Without this reseed a raw block leaves the matcher's repeats ahead of the decoder's
+    // and the following block's repeat codes resolve to the wrong offsets.
+    state.matcher.set_rep_offsets(state.rep_offsets);
     state.matcher.start_matching(|seq| match seq {
         Sequence::Literals { literals } => {
             literals_out.extend_from_slice(literals);
@@ -330,6 +335,7 @@ pub fn compress_block_split<M: Matcher>(
     sequences.clear();
 
     let prev_table = state.last_huff_table.clone();
+    let rep_before = state.rep_offsets;
     let block_src = state.matcher.get_last_space().to_vec();
     collect_sequences(state, &mut literals, &mut sequences);
 
@@ -401,6 +407,12 @@ pub fn compress_block_split<M: Matcher>(
             .serialize(output);
             output.extend_from_slice(&block_src);
         }
+        // A compressed block advances the decoder's repeat history; a raw one does not.
+        state.rep_offsets = if usable {
+            crate::encoding::offset_history::rep_after(rep_before, &sequences)
+        } else {
+            rep_before
+        };
         state.literals = literals;
         state.sequences = sequences;
         state.codes = codes;
@@ -2154,7 +2166,7 @@ mod section_direct {
             codes: Vec::new(),
             src_size: None,
             compressed_literals: true,
-            dictionary: None,
+            history: None,
             dictionary_id: None,
             blocks_written: 0,
         }

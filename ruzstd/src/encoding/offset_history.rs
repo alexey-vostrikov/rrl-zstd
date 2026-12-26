@@ -80,6 +80,22 @@ pub(crate) fn update_rep(rep: &mut [u32; 3], off_base: u32, ll0: bool) -> u32 {
     current_offset
 }
 
+/// The repeat history a decoder has after `sequences`, starting from `rep`.
+///
+/// `state.rep_offsets` is the decoder's history, and the next block's matcher is seeded from it
+/// (`ZSTD_buildSeqStore` copies `prevCBlock->rep` into `nextCBlock->rep`). It has to be advanced
+/// by exactly what the block's sequence section resolves to - not by what the matcher did on an
+/// attempt that was subsequently stored raw.
+pub(crate) fn rep_after<'a>(
+    mut rep: [u32; 3],
+    sequences: impl IntoIterator<Item = &'a crate::blocks::sequence_section::Sequence>,
+) -> [u32; 3] {
+    for sequence in sequences {
+        update_rep(&mut rep, sequence.of, sequence.ll == 0);
+    }
+    rep
+}
+
 pub(crate) fn code_offset(rep: &mut [u32; 3], offset: u32, lit_len: u32, is_rep: bool) -> u32 {
     let [r0, r1, r2] = *rep;
     assert!(

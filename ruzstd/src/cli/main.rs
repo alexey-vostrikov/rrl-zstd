@@ -19,8 +19,11 @@
 //!   implement; level 15 is the deepest that runs.
 //! * **`--no-check` is refused.** The XXH64 checksum is compiled into the frame (`hash` feature),
 //!   so dropping it would produce different bytes.
-//! * **`-T#` is accepted and has no effect.** The frame written is a single-threaded one, which is
-//!   a legal reading of the key; the speed is not.
+//! * **There is no multithreading.** `-T#`, `--threads`, `--jobsize`/`-B`, `--auto-threads` and
+//!   `--rsyncable` are accepted exactly as a reference build without `ZSTD_MULTITHREAD` accepts
+//!   them: the frame stays single-threaded, `-T` above zero prints
+//!   `Note : multi-threading is disabled`, and `--rsyncable` with an explicitly single-threaded run
+//!   is refused with the reference's sentence. `docs/cli-parity.md` states the same.
 
 mod args;
 mod format;
@@ -137,6 +140,52 @@ fn main() -> ExitCode {
         eprintln!("Note: src files are not removed when output is stdout ");
     }
 
+    // `zstdcli.c:1366`: the reference warns whenever a `-T`/`--threads` count other than one was
+    // asked for on a decompressing run. `compression/multi-threaded.sh` records that sentence twice,
+    // for `-T0 -d` and `-T2 -d`, so it is part of the interface this port has to match - even though
+    // this port has no threads to switch off. `--single-thread` does not set `setThreads_non1` in
+    // the reference and does not warn here either.
+    if options.mode == Mode::Decompress && options.threads_non1 && options.display_level() >= 2 {
+        eprintln!("Warning : decompression does not support multi-threading");
+    }
+
+    // `FIO_setNbWorkers` and `FIO_setJobSize` in a build without `ZSTD_MULTITHREAD`: the thread
+    // count is accepted but there are no threads, and a job size in single-thread mode does
+    // nothing. Both sentences are the reference's, trailing space included, and both are gated on
+    // display level 2.
+    //
+    // The first one is deliberately narrower than a build without `ZSTD_MULTITHREAD`. There
+    // `init_nbWorkers` returns 1 whatever the default argument is (`zstdcli.c:820-834`, the
+    // `#else` arm), so `zstdcli.c:1630` leaves `nbWorkers` at 1 unless `-T0`/`--single-thread`
+    // says otherwise, and `FIO_setNbWorkers` prints the note on *every* compressing run - measured:
+    // `-3 f -o out` and `-B512K -3 f -o out` print it, `-T0`, `--single-thread` and `-q` do not.
+    // This port prints it only when `-T`/`--threads` was spelled above zero, because the shipped
+    // reference is a multithreaded build: it prints the note never (`zstdcli.c:639` keeps it behind
+    // `#ifndef ZSTD_MULTITHREAD`), and the suite's recordings under `tests/cli-tests/**` are that
+    // build's output - not one `.exact` or `.glob` there contains the sentence. Taking the no-MT
+    // rule in full would add a line to every run and take the suite apart.
+    //
+    // What still needs the note is `common/platform.sh:36`, which greps it out of
+    // `echo hello | zstd -v -T2` to decide whether the suite runs without threads. That probe
+    // spells `-T2`, so it is answered and the suite takes its no-thread path.
+    //
+    // They are gated on `run_level`, not on `display_level`: `zstdcli.c:1596` lowers level 2 to 1
+    // when the output is standard output, and that happens at line 1596, *before* the
+    // `FIO_setNbWorkers` call at 1631 that prints these two. Measured against both builds:
+    // `-T2 -c f` prints nothing, `-T2 -f f -o out` prints the note in a no-MT build and nothing in
+    // the shipped one.
+    if options.mode == Mode::Compress {
+        if matches!(options.threads, Some(threads) if threads > 0) && run_level(&options) >= 2 {
+            eprintln!("Note : multi-threading is disabled ");
+        }
+        if options.block_size.is_some()
+            && options.effective_threads() == 0
+            && run_level(&options) >= 2
+        {
+            eprintln!("Setting block size is useless in single-thread mode ");
+        }
+    }
+
     // Accepted keys with no effect on the output. Printed unless -q, because a user who asked for
     // eight threads deserves to hear that one was used.
     //
@@ -175,6 +224,19 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
+    // `FIO_setRsyncable`: rsync-friendly boundaries need the job queue, so a run that explicitly
+    // asked for no worker (`--single-thread`, `-T0`) is refused before any file is opened. The
+    // reference prints this through EXM_THROW: `error 1`, the sentence with its trailing space, and
+    // a final ` \n` line of its own.
+    if options.mode == Mode::Compress && options.rsyncable_conflict() {
+        if options.display_level() >= 1 {
+            eprintln!(
+                "zstd: error 1 : Rsyncable mode is not compatible with single thread mode \n "
+            );
+        }
+        return ExitCode::from(1);
+    }
+
     // `-r` first: the reference expands the name list in `zstdcli.c` before any file work, so a
     // directory and the files inside it are indistinguishable from the moment the operation starts.
     let mut jobs = inputs(&options);
@@ -194,6 +256,23 @@ fn main() -> ExitCode {
             jobs
         };
         return train(&options, &names);
+    }
+
+    // `zstdcli.c:1584-1591`: the two combinations a patch run cannot mean. Both sentences are
+    // checked after the name list is expanded, because "multiple files" is a fact about the list
+    // the run will actually process, and both are printed at display level 1 - `-q` still shows
+    // them, `-qq` does not.
+    if options.dictionary.is_some() && options.patch_from.is_some() {
+        if options.display_level() >= 1 {
+            eprintln!("error : can't use -D and --patch-from=# at the same time ");
+        }
+        return ExitCode::from(1);
+    }
+    if options.patch_from.is_some() && jobs.len() > 1 {
+        if options.display_level() >= 1 {
+            eprintln!("error : can't use --patch-from=# on multiple files ");
+        }
+        return ExitCode::from(1);
     }
 
     // `--exclude-compressed`: an input that is already a frame is skipped rather than compressed
@@ -369,6 +448,13 @@ fn main() -> ExitCode {
                         eprintln!("zstd: error 11 : {error} ");
                     }
                     exit_code = exit_code.max(11);
+                } else if error == PATCH_FROM_STDIN {
+                    // EXM_THROW's shape, number included: a script compares the status and the
+                    // line, and both are the reference's.
+                    if options.display_level() >= 1 {
+                        eprintln!("zstd: error 42 : {error} ");
+                    }
+                    exit_code = exit_code.max(42);
                 } else if options.quiet < 2 {
                     // Two shapes carry their own `zstd: ` already, in the reference's layout: the
                     // decoding errors (`%-20s : Decoding error (%u) : %s `) and the output-aliases-
@@ -490,6 +576,16 @@ fn collect_files(dir: &Path, follow_links: bool, quiet: u8, out: &mut Vec<PathBu
 /// the message and the number are one fact in the reference (`error 11`), and a typo in either must
 /// not leave them disagreeing.
 const SRC_SIZE_INCORRECT: &str = "Src size is incorrect";
+
+/// `FIO_adjustMemLimitForPatchFromMode`'s refusal when a patch run reads standard input: there is
+/// no file size to derive the window from, so the caller has to pledge one with `--stream-size`.
+/// The reference prints it as EXM_THROW's `zstd: error 42 : ... ` and exits with 42.
+const PATCH_FROM_STDIN: &str = "Using --patch-from with stdin requires --stream-size";
+
+/// `programs/fileio.c:110`: the window an adaptive run takes when the caller named neither `--long`
+/// nor `--zstd=wlog=`. Eight megabytes, and it does reach the frame - see the note in
+/// `compress_file`.
+const ADAPT_WINDOWLOG_DEFAULT: u32 = 23;
 
 /// The name the reference gives an input in its own messages: standard input is `/*stdin*\`, not
 /// `-`, and a script that matches the message sees the same token either way.
@@ -940,8 +1036,14 @@ impl OutputFile {
             artefact,
             owned_dir,
         };
+        // `addHandler` registers the destination only when the fstat of the descriptor just opened
+        // says regular. Registering a FIFO or a device would let Ctrl-C unlink the receiver itself,
+        // which the reference never does: `addHandler` gets `dstFileStat` and tests it with
+        // `UTIL_isRegularFileStat` (`fileio.c:412`).
         if let Some(name) = &this.artefact {
-            add_artefact(dir, name);
+            if Self::descriptor_is_regular(fd) {
+                add_artefact(dir, name);
+            }
         }
         Ok(this)
     }
@@ -951,14 +1053,32 @@ impl OutputFile {
     /// No timestamp here - the reference sets that separately, after the close, from the directory
     /// descriptor. The mode is masked to `0777` as the reference masks it, so a setuid bit on a
     /// source cannot travel into an archive.
+    ///
+    /// `UTIL_setFDStat` starts with `fstat` and returns -1 unless the descriptor is a regular file,
+    /// without printing anything, and its callers ignore the result. A device, a FIFO or a directory
+    /// therefore gets neither the mode nor a word about it.
     fn take_mode_on(fd: i32, origin: &Origin) -> io::Result<()> {
         if fd < 0 {
             return Err(io::Error::from_raw_os_error(9));
+        }
+        if !OutputFile::descriptor_is_regular(fd) {
+            return Ok(());
         }
         if unsafe { fchmod(fd, origin.mode & 0o777) } != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// `UTIL_isFdRegularFile`: does this descriptor refer to a regular file right now.
+    ///
+    /// `/proc` spells the `fstat` without laying out a `struct stat` here, as `SourceFile::metadata`
+    /// does. The link is followed, which is what `fstat` reports: the file behind the descriptor.
+    fn descriptor_is_regular(fd: i32) -> bool {
+        fd >= 0
+            && std::fs::metadata(format!("/proc/self/fd/{fd}"))
+                .map(|meta| meta.file_type().is_file())
+                .unwrap_or(false)
     }
 
     /// `UTIL_utimeInDir`: the source's modification time, on the name inside `dir`.
@@ -1030,9 +1150,9 @@ impl Drop for OutputFile {
         // `FIO_compressFilename_dstFile`, and the reason the timestamp survives a swap that lands
         // during the close.
         if let Some(origin) = &self.origin {
-            if let Err(error) = OutputFile::take_mode_on(self.descriptor(), origin) {
-                eprintln!("zstd: cannot set the mode of the output: {error}");
-            }
+            // The reference drops `UTIL_setFDStat`'s result on the floor - not even a regular file
+            // that refuses its mode gets a word - so this port does the same.
+            let _ = OutputFile::take_mode_on(self.descriptor(), origin);
         }
         // SAFETY: the stream came from `fdopen` in `create` and is closed exactly once, here.
         unsafe {
@@ -1045,12 +1165,10 @@ impl Drop for OutputFile {
                 self.path.as_ref()
             };
             if let Some(target) = target {
-                if let Err(error) = OutputFile::take_time_in(self.dir, target, origin) {
-                    eprintln!(
-                        "zstd: cannot set the time of the output: {error} ({})",
-                        target.to_string_lossy()
-                    );
-                }
+                // `UTIL_utimeInDir` is *not* gated on the regular-file test - only its callers'
+                // silence is: both discard the result. A stamp on `/dev/null` fails with EPERM and
+                // nothing is printed, which is what the reference does; a FIFO's stamp succeeds.
+                let _ = OutputFile::take_time_in(self.dir, target, origin);
             }
         }
         if let Some(fd) = self.owned_dir {
@@ -1062,7 +1180,33 @@ impl Drop for OutputFile {
     }
 }
 
-/// `UTIL_stat(name, &statbuf)`: does this name resolve to a file right now.
+/// `S_ISREG` on the `st_mode` a `stat` call left in `buffer`.
+///
+/// Only the field's offset differs between the layouts this builds for: x86_64 puts `st_dev`,
+/// `st_ino` and `st_nlink` before it, so the mode is at byte 24, while the 32-bit and aarch64
+/// layouts reach it after the first two words, at byte 16. The reference asks the same question
+/// with `UTIL_isRegularFileStat`, which is `S_ISREG(st_mode)`.
+fn stat_mode(buffer: &[u64; 40]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    const OFFSET: usize = 24;
+    #[cfg(not(target_arch = "x86_64"))]
+    const OFFSET: usize = 16;
+    // SAFETY: the buffer is live and `OFFSET + 4` is inside it.
+    let bytes = unsafe { core::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), 320) };
+    let mode = u32::from_ne_bytes([
+        bytes[OFFSET],
+        bytes[OFFSET + 1],
+        bytes[OFFSET + 2],
+        bytes[OFFSET + 3],
+    ]);
+    mode & 0o170000 == 0o100000
+}
+
+/// `UTIL_stat(name, &statbuf)`: what the name resolves to right now, if anything.
+///
+/// `None` when the call fails (the usual reason is that nothing is there), `Some(true)` when the
+/// `stat` succeeded and the mode says regular file, `Some(false)` for every other kind that exists:
+/// a character device, a FIFO, a directory, a socket.
 ///
 /// `stat(2)` and not `statx`, because that is the call the reference makes (`util.c`). The symbol is
 /// resolved through the dynamic linker rather than linked as an ordinary call: this build's linker
@@ -1070,7 +1214,7 @@ impl Drop for OutputFile {
 /// `stat` — which is how `tests/cli-tests/common/parent-race.c` swaps a parent directory right after
 /// the destination is stat'ed — would never see the call. The reference binary reaches the symbol
 /// through the dynamic table, so a faithful port has to ask the same way.
-fn stat_name(path: &Path) -> bool {
+fn stat_name(path: &Path) -> Option<bool> {
     extern "C" {
         fn dlsym(
             handle: *mut core::ffi::c_void,
@@ -1089,7 +1233,7 @@ fn stat_name(path: &Path) -> bool {
     ) -> core::ffi::c_int;
 
     let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return false;
+        return None;
     };
     // `struct stat` is 144 bytes on x86_64; 320 covers every Linux layout this builds for.
     let mut buffer = [0u64; 40];
@@ -1106,7 +1250,10 @@ fn stat_name(path: &Path) -> bool {
         unsafe { std::mem::transmute::<*mut core::ffi::c_void, Option<StatFn>>(resolved) }
     {
         // SAFETY: `name` is NUL-terminated and the buffer holds a `struct stat`.
-        return entry(name.as_ptr(), buffer_ptr) == 0;
+        if entry(name.as_ptr(), buffer_ptr) != 0 {
+            return None;
+        }
+        return Some(stat_mode(&buffer));
     }
     let resolved = unsafe { dlsym(std::ptr::null_mut(), b"fstatat\0".as_ptr().cast()) };
     if let Some(entry) =
@@ -1115,7 +1262,10 @@ fn stat_name(path: &Path) -> bool {
         // `AT_FDCWD`: the name is resolved against the working directory, as `stat` resolves it.
         const AT_FDCWD: core::ffi::c_int = -100;
         // SAFETY: as above, with the four arguments `fstatat` takes.
-        return entry(AT_FDCWD, name.as_ptr(), buffer_ptr, 0) == 0;
+        if entry(AT_FDCWD, name.as_ptr(), buffer_ptr, 0) != 0 {
+            return None;
+        }
+        return Some(stat_mode(&buffer));
     }
 
     // Before glibc 2.33 neither name existed: the headers spelled the same question as `__xstat`,
@@ -1139,17 +1289,20 @@ fn stat_name(path: &Path) -> bool {
         unsafe { std::mem::transmute::<*mut core::ffi::c_void, Option<XStatFn>>(resolved) }
     {
         // SAFETY: the version, a NUL-terminated name and a `struct stat` buffer.
-        return entry(STAT_VER, name.as_ptr(), buffer_ptr) == 0;
+        if entry(STAT_VER, name.as_ptr(), buffer_ptr) != 0 {
+            return None;
+        }
+        return Some(stat_mode(&buffer));
     }
     let resolved = unsafe { dlsym(std::ptr::null_mut(), b"__fxstatat\0".as_ptr().cast()) };
-    let Some(entry) =
-        (unsafe { std::mem::transmute::<*mut core::ffi::c_void, Option<XStatAtFn>>(resolved) })
-    else {
-        return false;
-    };
+    let entry =
+        (unsafe { std::mem::transmute::<*mut core::ffi::c_void, Option<XStatAtFn>>(resolved) })?;
     const AT_FDCWD_OLD: core::ffi::c_int = -100;
     // SAFETY: as above, with the `__fxstatat` argument list.
-    entry(STAT_VER, AT_FDCWD_OLD, name.as_ptr(), buffer_ptr, 0) == 0
+    if entry(STAT_VER, AT_FDCWD_OLD, name.as_ptr(), buffer_ptr, 0) != 0 {
+        return None;
+    }
+    Some(stat_mode(&buffer))
 }
 
 /// `FIO_openDstFile`'s refusal, in its own shape when the destination already exists.
@@ -1241,7 +1394,12 @@ fn create_output(
     // reference has it, rather than at the point the name is chosen. It comes before the duplicate
     // below, so a refused destination leaves no descriptor behind - the suite that runs 64 rejected
     // inputs under `ulimit -n 32` measures exactly that.
-    if stat_name(path) && !options.force {
+    //
+    // Only a regular file is a destination whose loss needs consent. `FIO_openDstFile` spells the
+    // test `dstExists && UTIL_isRegularFileStat(&dstStat)`: a character device, a FIFO or a
+    // directory falls through to the open, which is why `zstd -f f -o /dev/null` and a FIFO both
+    // run in the reference, while an existing regular file is still refused here.
+    if stat_name(path) == Some(true) && !options.force {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("{} exists; use -f to overwrite", path.display()),
@@ -1619,6 +1777,29 @@ fn load_dictionary(path: &Path) -> Result<LoadedDictionary, String> {
     })
 }
 
+/// `FIO_initDict` for a patch run: the file's bytes, with no parsing at all.
+///
+/// A patch is `ZSTD_CCtx_refPrefix`/`ZSTD_DCtx_refPrefix`, and both take a pointer and a size -
+/// there is no dictionary header to interpret even when the file begins with the dictionary
+/// magic. Reading it through [`load_dictionary`] would strip those four bytes, which is a
+/// different prefix and therefore a different frame.
+fn load_patch(path: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|error| format!("{}: {} ", path.display(), strerror(&error)))
+}
+
+/// `FIO_highbit64(v) + 1` for a source size, i.e. the window log `--patch-from` derives.
+///
+/// `FIO_highbit64` shifts `v` right once and counts the remaining shifts, which is
+/// `floor(log2(v))`; adding one makes it the source's bit length. An empty source has no bit to
+/// point at and gets `ZSTD_WINDOWLOG_MIN`, exactly as the reference's comment says.
+fn patch_window_log(source_size: u64) -> u32 {
+    if source_size == 0 {
+        10
+    } else {
+        64 - source_size.leading_zeros()
+    }
+}
+
 /// The decoder's view of the same file: a `Dictionary` with whatever tables it carries.
 ///
 /// A formatted dictionary keeps its entropy tables, which the decoder uses for the first block when
@@ -1913,15 +2094,50 @@ fn compress(
     // which resolves against the large row, exactly as the reference does with
     // `ZSTD_CONTENTSIZE_UNKNOWN`.
     let level = CompressionLevel::numeric(numeric);
-    let mut compressor = match source_size {
-        Some(size) => FrameCompressor::with_source_size(level, size),
-        None => FrameCompressor::new(level),
+    // `--patch-from`: the reference file's bytes are read before anything else about the run is
+    // settled, because both their *size* and the source's size decide the window below. Reading
+    // happens here rather than in the argument parser for the same reason `-D`'s does: a usage
+    // error must not open a file, and by now the run is known to be a compression of one input.
+    //
+    // A streamed source has no size, so `FIO_adjustMemLimitForPatchFromMode` cannot derive a
+    // window and refuses; `--stream-size` is the way to give it one.
+    let mut patch = match &options.patch_from {
+        Some(path) => {
+            let Some(size) = source_size else {
+                return Err(PATCH_FROM_STDIN.to_string());
+            };
+            Some((load_patch(path)?, size))
+        }
+        None => None,
+    };
+    let mut compressor = match (&patch, source_size) {
+        // The row is chosen for source *plus* prefix (`ZSTD_getCParams(cLevel, srcSize,
+        // dictSize)` sums them for its size band), while the frame still pledges the source
+        // alone - the prefix is history, not content.
+        (Some((prefix, _)), Some(size)) => {
+            let parameters = CompressionParameters::for_size(
+                level,
+                Some(size.saturating_add(prefix.len() as u64)),
+            );
+            FrameCompressor::with_parameters(parameters, Some(size))
+        }
+        _ => match source_size {
+            Some(size) => FrameCompressor::with_source_size(level, size),
+            None => FrameCompressor::new(level),
+        },
     };
     // `printActualCParams`, `DISPLAYLEVEL(4, ...)`: `-vv` prints the row the run resolved, in the
     // reference's seven columns. It comes before compression, as it does there, and it is the row
     // rather than the frame: a stream has no size to clamp it with.
     if options.display_level() >= 4 {
-        eprintln!("{}", compressor.parameters().display_line());
+        let mut line = compressor.parameters().display_line();
+        // `FIO_displayCompressionParameters` prints the clamped range as `--adapt=min=%d,max=%d`
+        // (`fileio.c:2485`). Its own line is not emitted here, so the segment joins the parameter
+        // row; the values are the reference's, clamps included.
+        if let Some((min, max)) = options.adapt {
+            line.push_str(&format!(" --adapt=min={min},max={max}"));
+        }
+        eprintln!("{line}");
     }
     // `--size-hint`: choose the row for this size while leaving the header's size unknown. Applied
     // before the checksum and window flags so a later `--long` still wins over the row's window.
@@ -1937,6 +2153,18 @@ fn compress(
     // `singleSegment` - the reference ties the two together.
     if let Some(content_size) = options.content_size {
         compressor.set_content_size(content_size);
+    }
+    // `fileio.c:1512`: an adaptive run without `--long` and without an explicit `--zstd=wlog=`
+    // forces the window to `ADAPT_WINDOWLOG_DEFAULT` (8 MiB, log 23). The flag does reach the
+    // frame - through the window, not through the level, which a no-MT build also pins.
+    //
+    // Measured on 2 MB at the level floor: `--adapt=max=-200000` writes a single-segment frame
+    // (8 MiB window covers the source, `fhd=0xa4`, 2 000 061 B), while `--fast=131072` alone writes
+    // a window descriptor (`fhd=0x84`, 2 000 062 B). Also reproduced by forcing the exponent on the
+    // reference: `--adapt=max=-200000 --zstd=wlog=21|22|23` gives the first shape, `wlog=19|20` the
+    // second, and the forced value is 23 - so the one-byte difference is the window's.
+    if options.adapt.is_some() && options.long.is_none() {
+        compressor.set_window_log(ADAPT_WINDOWLOG_DEFAULT);
     }
     // `--long=N`: the window and the long-distance matcher together. The reference applies the
     // window only when `--zstd` did not already set one, and this CLI has no `--zstd`.
@@ -1963,7 +2191,38 @@ fn compress(
     // `--no-dictID` is `ZSTD_c_dictIDFlag = 0`: the id is withheld from the header, not from the
     // compression. The frame then decodes only when the caller supplies the same dictionary, which
     // is the reference's contract for the flag and why it is legal to write such a frame.
-    if let Some(path) = &options.dictionary {
+    if let Some((prefix, patch_size)) = patch.take() {
+        // `FIO_adjustParamsForPatchFromMode` (`fileio.c:1448`). The window is the bit length of
+        // the *source*: a prefix can only be reached as far back as the source's own window
+        // allows, so asking for the patch's size would advertise memory the frame cannot use.
+        let file_window_log = patch_window_log(patch_size);
+        if file_window_log > 31 && options.display_level() >= 1 {
+            eprintln!("Max window log exceeded by file (compression ratio will suffer)");
+        }
+        let file_window_log = file_window_log.clamp(10, 31);
+        // `fileWindowLog > ZSTD_cycleLog(cParams.chainLog, cParams.strategy)` turns LDM on: the
+        // level's own search cannot reach as far back as the file needs, and the long-distance
+        // matcher is the reference's answer. `--long` already asked for it and says nothing.
+        let parameters = *compressor.parameters();
+        let chain_log = parameters.chain_log.unwrap_or(0);
+        let cycle_log = match parameters.strategy {
+            Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => {
+                chain_log.saturating_sub(1)
+            }
+            _ => chain_log,
+        };
+        if file_window_log > cycle_log {
+            if options.long.is_none() && options.display_level() >= 2 {
+                eprintln!("long mode automatically triggered");
+            }
+            compressor.set_long_distance_matching(file_window_log);
+        }
+        // After the LDM decision, which has its own floor of one 128 KiB block: the reference
+        // sets the long-distance parameters first and the window second, and the window it
+        // states is the one from the formula - 64 KiB for a 50 KB source.
+        compressor.set_window_log(file_window_log);
+        compressor.set_prefix(prefix);
+    } else if let Some(path) = &options.dictionary {
         let dictionary = load_dictionary(path)?;
         let id = if options.no_dict_id {
             None
@@ -2119,7 +2378,15 @@ fn decompress(
                 .or(pinned)
                 .and_then(|dir| dir.child(path))
                 .unwrap_or_else(|| path.to_path_buf());
-            let _ = std::fs::remove_file(&target);
+            // `FIO_removeFile` unlinks only a regular file: a FIFO or a device that received a
+            // partial frame is the receiver, not an artefact this run created, and the reference
+            // answers `Refusing to remove non-regular file` and leaves it alone.
+            if std::fs::metadata(&target)
+                .map(|meta| meta.file_type().is_file())
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_file(&target);
+            }
         }
     }
     outcome
@@ -2269,9 +2536,18 @@ fn decompress_inner(
     // `-D`: `FIO_loadDecompressDictionary` + `ZSTD_DCtx_loadDictionary`. Loaded before the first
     // frame is initialised, because `FrameDecoder::reset` looks the dictionary up by the id the
     // frame header names - attaching it later would mean the first frame decoded without it.
-    if let Some(path) = &options.dictionary {
+    //
+    // `--patch-from`/`--patch-apply` take the other reference entry point, `ZSTD_DCtx_refPrefix`:
+    // the file is history as it stands, with no header parsed. A formatted dictionary handed to a
+    // patch run is therefore *content*, magic bytes included - which is what the writer used.
+    if let Some(path) = options.patch_from.as_ref().or(options.dictionary.as_ref()) {
+        let dictionary = if options.patch_from.is_some() {
+            ruzstd::decoding::Dictionary::from_raw_content(load_patch(path)?)
+        } else {
+            load_dictionary_for_decoder(path)?
+        };
         decoder
-            .add_dict(load_dictionary_for_decoder(path)?)
+            .add_dict(dictionary)
             .map_err(|error| format!("{} : Decoding error : {error} ", path.display()))?;
     }
     // `FIO_setMemLimit` -> `ZSTD_DCtx_setMaxWindowSize`: the ceiling is on the frame's window, and

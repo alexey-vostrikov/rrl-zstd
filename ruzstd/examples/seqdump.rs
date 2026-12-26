@@ -15,7 +15,7 @@ use ruzstd::encoding::{CompressionLevel, FrameCompressor};
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 2 {
-        eprintln!("usage: seqdump <level> <file>");
+        eprintln!("usage: seqdump <level> <file> [long=<windowLog>]");
         std::process::exit(2);
     }
     let level: i32 = args[0].parse().unwrap_or_else(|_| {
@@ -30,9 +30,19 @@ fn main() {
         }
     };
 
+    // An optional `long=<N>` third argument turns the long-distance matcher on, which is the only
+    // way to dump the stream `--long` produces.
+    let long = args.get(2).and_then(|arg| {
+        arg.strip_prefix("long=")
+            .map(|log| log.parse::<u32>().expect("long= takes a number"))
+    });
+
     let mut out: Vec<u8> = Vec::new();
     let mut compressor =
         FrameCompressor::with_source_size(CompressionLevel::numeric(level), raw.len() as u64);
+    if let Some(window_log) = long {
+        compressor.set_long_distance_matching(window_log);
+    }
     compressor.set_source(raw.as_slice());
     compressor.set_drain(&mut out);
     compressor.compress();

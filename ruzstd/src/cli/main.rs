@@ -33,7 +33,8 @@ use std::process::ExitCode;
 use ruzstd::decoding::errors::FrameDecoderError;
 use ruzstd::decoding::FrameDecoder;
 use ruzstd::decoding::StreamingDecoder;
-use ruzstd::encoding::{CompressionLevel, FrameCompressor};
+use ruzstd::encoding::parameters::Strategy;
+use ruzstd::encoding::{CompressionLevel, CompressionParameters, FrameCompressor};
 
 use args::{Effect, Mode, Options};
 use format::fmt_size;
@@ -279,6 +280,28 @@ fn compress(
     // becomes the reference's no-checksum frame.
     if let Some(checksum) = options.checksum_flag {
         compressor.set_content_checksum(checksum);
+    }
+    // `--long=N`: the window and the long-distance matcher together. The reference applies the
+    // window only when `--zstd` did not already set one, and this CLI has no `--zstd`.
+    //
+    // The strategy a level runs depends on the source size - level 13 is `btopt` for a small file
+    // and `btlazy2` for a large one - so the "can this search be cut around a long match" question
+    // can only be answered here, where the size is known. Asking it from the argument parser, which
+    // has no size, picks the large row and then panics on a small file.
+    if let Some(window_log) = options.long {
+        let strategy = CompressionParameters::for_size(level, source_size).strategy;
+        if !matches!(
+            strategy,
+            Strategy::Greedy | Strategy::Lazy { .. } | Strategy::BtLazy2
+        ) {
+            return Err(format!(
+                "--long refused: would change the compressed bytes: long-distance matching is not \
+                 implemented for the {strategy:?} search this level uses at this size: fast and \
+                 dfast run one whole-block pass that cannot be cut around a long match, and the \
+                 optimal parsers take long matches as candidates instead of storing them"
+            ));
+        }
+        compressor.set_long_distance_matching(window_log);
     }
     compressor.set_source(reader);
     let mut target = target;

@@ -57,13 +57,11 @@ pub enum CompressionLevel {
     ///
     /// UNIMPLEMENTED
     Default,
-    /// This level is roughly equivalent to Zstd level 7.
-    ///
-    /// UNIMPLEMENTED
+    /// Roughly equivalent to Zstd level 7-9: the reference's `lazy2` search,
+    /// looking up to two bytes ahead.
     Better,
-    /// This level is roughly equivalent to Zstd level 11.
-    ///
-    /// UNIMPLEMENTED
+    /// The same `lazy2` search as [`Self::Better`]: the reference levels past 9
+    /// add optimal parsing over a chain, which this crate does not implement.
     Best,
 }
 

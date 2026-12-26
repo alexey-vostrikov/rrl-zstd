@@ -2704,7 +2704,11 @@ mod tests {
                     // Frame header descriptor: bit 5 is `singleSegment`, bits 6-7 the size-field width.
                     (output[4] >> 5) & 1
                 };
-                assert_eq!(1, header_flags(true), "with a content size, the frame is single-segment");
+                assert_eq!(
+                    1,
+                    header_flags(true),
+                    "with a content size, the frame is single-segment"
+                );
                 assert_eq!(
                     0,
                     header_flags(false),
@@ -3571,7 +3575,10 @@ mod tests {
                 let mut from_reference: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
                 zstd::stream::copy_decode(output.as_slice(), &mut from_reference)
                     .expect("the reference must read the frame");
-                assert_eq!(data, from_reference, "the reference must return the same bytes");
+                assert_eq!(
+                    data, from_reference,
+                    "the reference must return the same bytes"
+                );
             },
         )
     }

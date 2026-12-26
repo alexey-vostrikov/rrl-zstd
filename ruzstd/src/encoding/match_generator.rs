@@ -9969,6 +9969,9 @@ impl MatchGenerator {
     }
 }
 
+/// Deadline wrapper for a test body: a mutation that turns a progress loop into a spin
+/// would otherwise hang the whole suite until cargo-mutants' 300 s cap (TIMEOUT instead of
+/// CAUGHT). A timeout exits the test process with 101; a panic is re-raised unchanged.
 #[cfg(test)]
 fn with_deadline<T, F>(what: &'static str, seconds: u64, f: F) -> T
 where
@@ -9992,6 +9995,7 @@ where
         }
     }
 }
+
 #[cfg(test)]
 #[test]
 fn matches() {
@@ -10392,10 +10396,7 @@ fn a_match_longer_than_the_length_code_is_split_and_round_trips() {
             }) {}
 
             assert_eq!(data.len(), reconstructed.len(), "restore length");
-            assert_eq!(
-                data, reconstructed,
-                "restore did not match the source"
-            );
+            assert_eq!(data, reconstructed, "restore did not match the source");
             assert!(
                 triples >= 3,
                 "a match of {} bytes must split into at least three sequences, got {}",
@@ -10545,7 +10546,10 @@ mod window_and_store {
                 // A third block still leaves the buffer under `window + block`, so no trim yet.
                 w.append(&block, window);
                 assert_eq!(WINDOW_START_INDEX + 3 * SLICE_SIZE, w.buf.len());
-                assert_eq!(0, w.dropped, "at exactly window + block there is no trimming");
+                assert_eq!(
+                    0, w.dropped,
+                    "at exactly window + block there is no trimming"
+                );
 
                 w.append(&block, window);
                 // The buffer has to keep a full window **before** the block, not a window that merely
@@ -10625,7 +10629,11 @@ mod window_and_store {
             // does with it.
             w.cur_len = 1000;
 
-            assert_eq!(1000, w.current().len(), "current is exactly the block length");
+            assert_eq!(
+                1000,
+                w.current().len(),
+                "current is exactly the block length"
+            );
             assert!(
                 w.current().iter().all(|&b| b == b'B'),
                 "current must not contain history"
@@ -10650,7 +10658,11 @@ mod window_and_store {
 
                 // Nothing inserted: every bucket is empty.
                 let key = store.short_key(&key_bytes);
-                assert_eq!(None, store.get_key(key), "an empty bucket yields no position");
+                assert_eq!(
+                    None,
+                    store.get_key(key),
+                    "an empty bucket yields no position"
+                );
                 assert_eq!(None, store.previous(0), "an empty chain yields no position");
 
                 // Position zero must survive the round trip - it is the case the offset encoding exists
@@ -10664,7 +10676,11 @@ mod window_and_store {
 
                 // A chained insert links the older position behind the newer one.
                 store.insert(&key_bytes, 7, true);
-                assert_eq!(Some(7), store.get_key(key), "the bucket holds a fresh position");
+                assert_eq!(
+                    Some(7),
+                    store.get_key(key),
+                    "the bucket holds a fresh position"
+                );
                 assert_eq!(
                     Some(0),
                     store.previous(7),
@@ -10831,7 +10847,11 @@ mod window_and_store {
 
             let slice = SLICE_SIZE;
             let mut driver = MatchGeneratorDriver::new(slice, 2);
-            assert_eq!(2 * slice as u64, driver.window_size(), "the window is two blocks");
+            assert_eq!(
+                2 * slice as u64,
+                driver.window_size(),
+                "the window is two blocks"
+            );
 
             // The same count is a no-op: the generator is kept, not rebuilt.
             driver.set_window_blocks(2);
@@ -11079,7 +11099,11 @@ mod match_back {
                 "the source is outside the window"
             );
 
-            assert_eq!(12, one.count_match_back_at(6, 3), "12 bytes to the end of the record");
+            assert_eq!(
+                12,
+                one.count_match_back_at(6, 3),
+                "12 bytes to the end of the record"
+            );
             assert_eq!(9, one.count_match_back_at(9, 3));
             assert_eq!(6, one.count_match_back_at(12, 6));
             assert_eq!(15, one.count_match_back_at(3, 3));
@@ -11100,7 +11124,11 @@ mod match_back {
 
             // `limit < min_match`: three bytes left, nothing to report.
             let tail = generator_with(&[b"aaa"]);
-            assert_eq!(0, tail.count_match_back_at(0, 1), "the tail is shorter than the minimum");
+            assert_eq!(
+                0,
+                tail.count_match_back_at(0, 1),
+                "the tail is shorter than the minimum"
+            );
         })
     }
 
@@ -11181,16 +11209,24 @@ mod match_back {
                 two.count_match_back_at(0, 6),
                 "the source is entirely in the old record"
             );
-            assert_eq!(5, two.count_match_back_at(1, 6), "the tail is shorter than the record");
+            assert_eq!(
+                5,
+                two.count_match_back_at(1, 6),
+                "the tail is shorter than the record"
+            );
 
             // Past the retained history there is nothing to compare against.
-            assert_eq!(0, two.count_match_back_at(0, 9), "the source is outside the window");
-            assert_eq!(0, two.count_match_back_at(0, 12), "the source is even further");
             assert_eq!(
                 0,
-                two.count_match_back_at(3, 9),
-                "and beyond both records"
+                two.count_match_back_at(0, 9),
+                "the source is outside the window"
             );
+            assert_eq!(
+                0,
+                two.count_match_back_at(0, 12),
+                "the source is even further"
+            );
+            assert_eq!(0, two.count_match_back_at(3, 9), "and beyond both records");
         })
     }
 }
@@ -11476,7 +11512,12 @@ mod fast_strategy {
                         });
 
                         let covered: usize = out.iter().map(|(l, m, _)| l + m).sum();
-                        assert_eq!(chunk.len(), covered, "level {}: coverage is incomplete", level);
+                        assert_eq!(
+                            chunk.len(),
+                            covered,
+                            "level {}: coverage is incomplete",
+                            level
+                        );
                         covered_total += covered;
 
                         // The first sequence of every block after the first is the one that shows the
@@ -11771,10 +11812,15 @@ mod salted_hash_values {
                 }
                 pos += 1;
             }
-            let (at, (offset, length)) = found.expect("the second copy of the phrase must be found");
+            let (at, (offset, length)) =
+                found.expect("the second copy of the phrase must be found");
             assert_eq!(20, at, "position of the second copy");
             assert_eq!(12, offset, "offset to the first copy");
-            assert!(length >= 12, "length is not shorter than the phrase, got {}", length);
+            assert!(
+                length >= 12,
+                "length is not shorter than the phrase, got {}",
+                length
+            );
         })
     }
 }
@@ -12282,7 +12328,10 @@ mod window_eviction {
                     push_block(&mut generator, byte, 100);
                 }
                 assert_eq!(3, generator.window.len(), "the window holds three records");
-                assert_eq!(300, generator.window_size, "the window size is the sum of the records");
+                assert_eq!(
+                    300, generator.window_size,
+                    "the window size is the sum of the records"
+                );
 
                 // A fourth block cannot fit: exactly one entry goes, the oldest.
                 push_block(&mut generator, b'd', 100);
@@ -12291,7 +12340,10 @@ mod window_eviction {
                     generator.window.len(),
                     "the fourth record evicts the first"
                 );
-                assert_eq!(300, generator.window_size, "the size stays within the limit");
+                assert_eq!(
+                    300, generator.window_size,
+                    "the size stays within the limit"
+                );
                 assert_eq!(
                     b'b', generator.window[0].data[0],
                     "the oldest record is evicted, not an arbitrary one"
@@ -13729,44 +13781,6 @@ mod greedy_golden {
     /// tree already found that much.
     #[test]
     fn the_dictionary_tree_appends_exactly_these_candidates() {
-        let dictionary = b"..ABCDEFGH_OLDER_LONGER_TAIL_XYZ..ABCDEFGH_MEDIUM..ABCDEFGH";
-        let long_source = b"ABCDEFGH_OLDER_LONGER_TAIL_XYZ";
-        let cases: [CandidateCase<'_>; 5] = [
-            (
-                dictionary,
-                long_source,
-                4,
-                3,
-                64,
-                &[(28, 25, 9), (60, 57, 30)],
-            ),
-            (dictionary, b"ABCDEFGH", 4, 3, 64, &[(28, 25, 8)]),
-            // The candidate reaches the end of the source (30 bytes) but does not improve the
-            // caller's 30-byte incumbent: nothing is appended, and nothing is read past `iend`.
-            (dictionary, long_source, 4, 30, 64, &[]),
-            // A budget of one stops after the first candidate.
-            (dictionary, long_source, 4, 3, 1, &[(28, 25, 9)]),
-            (
-                b"..ZZZZZZZZ..ABCDEFGH_OLD..ABCDEFGH_MID..ABCDEFGH_NEW",
-                b"ABCDEFGH_OLD_TAIL",
-                5,
-                3,
-                64,
-                &[(15, 12, 9), (43, 40, 12)],
-            ),
-        ];
-        for (index, (dictionary, source, mls, best, compares, expected)) in
-            cases.iter().copied().enumerate()
-        {
-            assert_eq!(
-                expected,
-                dict_matches(dictionary, source, mls, best, compares).as_slice(),
-                "case {index}: dictionary tree candidate list changed"
-            );
-        }
-    }
-}
-
         with_deadline(
             "the_dictionary_tree_appends_exactly_these_candidates",
             30,
@@ -13810,6 +13824,7 @@ mod greedy_golden {
         )
     }
 }
+
 #[cfg(test)]
 mod mutation_debt {
     use super::with_deadline;

@@ -686,7 +686,10 @@ mod tests {
         if matches!(end, EndDirective::End) {
             while progress.remaining != 0 {
                 calls += 1;
-                assert!(calls < 10_000, "End drain did not finish within 10 000 calls");
+                assert!(
+                    calls < 10_000,
+                    "End drain did not finish within 10 000 calls"
+                );
                 progress = encoder
                     .compress_chunk(&[], output, end)
                     .expect("draining end");
@@ -1051,7 +1054,10 @@ mod tests {
             let progress = encoder
                 .compress_chunk(input, &mut output, end)
                 .unwrap_or_else(|error| panic!("step {dir}:{n} rejected: {}", error));
-            assert_eq!(progress.read, n, "step {dir}:{n} must accept the whole input");
+            assert_eq!(
+                progress.read, n,
+                "step {dir}:{n} must accept the whole input"
+            );
             src += n;
             calls.push(CallTrace {
                 dir,
@@ -1111,7 +1117,10 @@ mod tests {
         let mut ends = 0usize;
         loop {
             ends += 1;
-            assert!(ends < 1_000_000, "End did not finish within 1 000 000 calls");
+            assert!(
+                ends < 1_000_000,
+                "End did not finish within 1 000 000 calls"
+            );
             let progress = encoder
                 .compress_chunk(&[], &mut out, EndDirective::End)
                 .expect("end");
@@ -1634,7 +1643,10 @@ mod tests {
             let mut first_ends = 0usize;
             loop {
                 first_ends += 1;
-                assert!(first_ends < 1024, "first End did not finish within 1024 calls");
+                assert!(
+                    first_ends < 1024,
+                    "first End did not finish within 1024 calls"
+                );
                 progress = encoder
                     .compress_chunk(&[], &mut out, EndDirective::End)
                     .expect("end");
@@ -1731,7 +1743,10 @@ mod tests {
                                 .expect("draining continue");
                             calls += 1;
                             frame.extend_from_slice(&out[..progress.written]);
-                            assert!(calls < 100_000, "continue did not finish within 100 000 calls");
+                            assert!(
+                                calls < 100_000,
+                                "continue did not finish within 100 000 calls"
+                            );
                         }
                         loop {
                             progress = encoder
@@ -1800,7 +1815,10 @@ mod tests {
                 .expect("draining continue");
             frame.extend_from_slice(&out[..progress.written]);
             continues += 1;
-            assert!(continues < 1024, "continue did not finish within 1024 calls");
+            assert!(
+                continues < 1024,
+                "continue did not finish within 1024 calls"
+            );
         }
 
         let mut ends = 0usize;
@@ -1850,10 +1868,7 @@ mod tests {
 
                 assert_eq!(continues, 1, "the full block must come out in one Continue");
                 assert_eq!(ends, 1, "End must fit in one call");
-                assert_eq!(
-                    first.remaining, 0,
-                    "after Continue the queue must be empty"
-                );
+                assert_eq!(first.remaining, 0, "after Continue the queue must be empty");
                 assert!(
                     first.written < stream_out_size(),
                     "the slice is not full: the block was pushed out, not hidden behind a full slice"
@@ -1963,10 +1978,7 @@ mod tests {
             let mut encoder = CompressStream::new(CompressionLevel::Default);
             let mut out: [u8; 0] = [];
             let empty_continue = encoder.compress_chunk(&[], &mut out, EndDirective::Continue);
-            assert!(
-                empty_continue.is_err(),
-                "an empty output must be rejected"
-            );
+            assert!(empty_continue.is_err(), "an empty output must be rejected");
 
             // With one byte of room an empty Continue is a no-op that reports nothing owed, and an
             // empty End still finishes under a bounded number of calls.
@@ -2085,7 +2097,10 @@ mod tests {
             if matches!(end, EndDirective::End) {
                 while progress.remaining != 0 {
                     calls += 1;
-                    assert!(calls < 10_000, "End drain did not finish within 10 000 calls");
+                    assert!(
+                        calls < 10_000,
+                        "End drain did not finish within 10 000 calls"
+                    );
                     progress = encoder.compress_chunk(&[], &mut output, end)?;
                     frame.extend_from_slice(&output[..progress.written]);
                 }
@@ -2246,10 +2261,7 @@ mod tests {
                         );
                         match ours {
                             Err(EncodingError::SourceSize(message)) => {
-                                assert_eq!(
-                                    "Src size is incorrect", message,
-                                    "library error text"
-                                )
+                                assert_eq!("Src size is incorrect", message, "library error text")
                             }
                             other => panic!(
                                 "continue-end {}/{} mt={} must fail, but returned {:?}",
@@ -2276,7 +2288,8 @@ mod tests {
             let level = CompressionLevel::numeric(3);
             let data = pledged_payload(1000);
 
-            let empty = our_oneshot_pledged(level, 0, &[], false).expect("empty frame with pledge 0");
+            let empty =
+                our_oneshot_pledged(level, 0, &[], false).expect("empty frame with pledge 0");
             let (reference, report) = oracle_pledge(&oracle, 3, "end", Some(0), &[]);
             assert!(report.ends_with("error none"), "{}", report);
             assert_eq!(reference, empty, "empty frame with pledge 0: {}", report);
@@ -2304,7 +2317,9 @@ mod tests {
             let mut compressor = FrameCompressor::new(level);
             compressor.set_source(&[][..]);
             compressor.set_drain(&mut default_frame);
-            compressor.try_compress().expect("empty frame without pledge");
+            compressor
+                .try_compress()
+                .expect("empty frame without pledge");
             assert_eq!(
                 0,
                 default_frame[4] & 0x20,
@@ -2528,7 +2543,10 @@ mod tests {
                 // frame - the boundary is a frame boundary, not an arbitrary cut.
                 let (read, decoded) =
                     crate::tests::decode_streaming_capture(abandoned[..boundary].to_vec());
-                assert!(read.is_err(), "truncated frame must produce an error at the end");
+                assert!(
+                    read.is_err(),
+                    "truncated frame must produce an error at the end"
+                );
                 assert!(
                     !decoded.is_empty(),
                     "truncated frame must yield at least the start of the first chunk"
@@ -2901,7 +2919,10 @@ mod tests {
                 EndDirective::Continue,
                 &mut ours,
             );
-            assert!(ours.is_empty(), "nothing must have been emitted before the reset");
+            assert!(
+                ours.is_empty(),
+                "nothing must have been emitted before the reset"
+            );
             encoder
                 .reset(ResetDirective::SessionOnly)
                 .expect("session_only");
@@ -3007,7 +3028,10 @@ mod tests {
                 "reference must write a second frame after reset(parameters): {}",
                 text
             );
-            assert!(!reference.is_empty(), "reference must have written something");
+            assert!(
+                !reference.is_empty(),
+                "reference must have written something"
+            );
             let mut encoder = CompressStream::new(level);
             let mut ours = Vec::new();
             feed_profile(
@@ -3197,10 +3221,7 @@ mod tests {
                 .expect("empty End");
             assert_eq!(progress.read, 0);
             assert!(progress.written > 0, "End must push out the frame");
-            assert_eq!(
-                progress.remaining, 0,
-                "empty End must finish in one call"
-            );
+            assert_eq!(progress.remaining, 0, "empty End must finish in one call");
             assert_eq!(
                 b"",
                 decode_fully(&out[..progress.written]).as_slice(),
@@ -3230,10 +3251,7 @@ mod tests {
                 .compress_chunk(&[], &mut out, EndDirective::Flush)
                 .expect("Flush of a partial block");
             assert_eq!(flushed.read, 0);
-            assert!(
-                flushed.written > 0,
-                "Flush must push out the partial block"
-            );
+            assert!(flushed.written > 0, "Flush must push out the partial block");
             assert_eq!(
                 flushed.remaining, 0,
                 "generous slice must take all Flush output"
@@ -3246,7 +3264,10 @@ mod tests {
             let progressed = other
                 .compress_chunk(&full, &mut room, EndDirective::Continue)
                 .expect("full Continue");
-            assert!(progressed.written > 0, "full block must come out immediately");
+            assert!(
+                progressed.written > 0,
+                "full block must come out immediately"
+            );
         });
     }
 
@@ -3294,10 +3315,7 @@ mod tests {
                 .compress_chunk(new_input, &mut exact, EndDirective::Flush)
                 .expect("Flush exactly into the queue");
             assert_eq!(second.read, new_input.len());
-            assert_eq!(
-                second.written, queued,
-                "slice must take the whole queue"
-            );
+            assert_eq!(second.written, queued, "slice must take the whole queue");
             assert_eq!(
                 second.remaining,
                 new_input.len(),

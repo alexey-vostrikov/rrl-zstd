@@ -3862,6 +3862,7 @@ fn a_full_destination_is_reported_and_never_truncates() {
             );
         }
         Ok(()) => panic!("writing to a full sink must not succeed"),
+        Err(other) => panic!("unexpected failure: {}", other),
     }
 
     // And the published entry point still stops the compression instead of truncating silently.

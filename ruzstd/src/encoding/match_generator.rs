@@ -560,9 +560,13 @@ fn matches() {
                 match_len,
             } => {
                 reconstructed.extend_from_slice(literals);
-                let start = reconstructed.len() - offset;
-                let end = start + match_len;
-                reconstructed.extend_from_within(start..end);
+                // Byte by byte, like the decoder's `repeat_in_chunks`: a long
+                // copy may reach past the bytes that exist before the match,
+                // which is what reproducing the run means.
+                for _ in 0..match_len {
+                    let b = reconstructed[reconstructed.len() - offset];
+                    reconstructed.push(b);
+                }
             }
         }
     };
@@ -577,14 +581,16 @@ fn matches() {
     matcher.next_sequence(|seq| {
         assert_seq_equal(
             seq,
-            // The most recent occurrence of a key wins, and a match may not
-            // overlap the current position. Here every key is the same, so the
-            // stored position is always the one just behind the cursor, which
-            // leaves fewer than MIN_MATCH_LEN bytes: no sequence at all. That is
-            // the price of preferring recent offsets, and it is cheaper than the
-            // old split (5 literals + offset-5 match) once Huffman-coded.
-            Sequence::Literals {
-                literals: &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            // The most recent occurrence of a key wins, and a match may be
+            // longer than its offset: the decoder re-creates the run byte by
+            // byte, which is exactly a run of one repeated byte. Before long
+            // copies were allowed this encoded as pure literals (the mutation
+            // note in the skill), but one literal plus a nine-byte match at
+            // offset 1 is two symbols of description for the whole run.
+            Sequence::Triple {
+                literals: &[0],
+                offset: 1,
+                match_len: 9,
             },
             &mut reconstructed,
         )
@@ -606,19 +612,10 @@ fn matches() {
             seq,
             Sequence::Triple {
                 literals: &[1, 2, 3, 4, 5, 6],
+                // Two periods at once: a copy may be longer than its offset, and
+                // the decoder re-creates bytes 6..12 from the run it is producing.
                 offset: 6,
-                match_len: 6,
-            },
-            &mut reconstructed,
-        )
-    });
-    matcher.next_sequence(|seq| {
-        assert_seq_equal(
-            seq,
-            Sequence::Triple {
-                literals: &[],
-                offset: 6,
-                match_len: 6,
+                match_len: 12,
             },
             &mut reconstructed,
         )

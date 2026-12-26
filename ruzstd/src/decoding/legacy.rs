@@ -2928,4 +2928,1202 @@ mod tests {
             other => panic!("expected HuffmanTableNotInContext, got {:?}", other),
         }
     }
+
+    // ---- direct literals-header parsing ------------------------------------------------
+    //
+    // The fixture frames use one header spelling each, so a bit-field mutation that only changes
+    // another spelling never runs. These tests call the parsers directly with every spelling and
+    // with values thick enough that moving any field bit changes the decoded result.
+
+    fn literal_sample(len: usize, alphabet: u16) -> Vec<u8> {
+        let mut state: u32 = 0x9E37_79B9;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state % u32::from(alphabet)) as u8
+            })
+            .collect()
+    }
+
+    fn huffman_payload(data: &[u8], four_streams: bool) -> Vec<u8> {
+        use crate::bit_io::BitWriter;
+        use crate::huff0::huff0_encoder::{HuffmanEncoder, HuffmanTable as EncoderTable};
+
+        let table = EncoderTable::build_from_data(data);
+        let mut writer = BitWriter::new();
+        {
+            let mut encoder = HuffmanEncoder::new(&table, &mut writer);
+            assert!(encoder.write_table(), "test table must be describable");
+            if four_streams {
+                encoder.encode_payload4x(data);
+            } else {
+                encoder.encode_payload(data);
+            }
+        }
+        writer.dump()
+    }
+
+    /// Build a v0.5 Huffman literals section with the requested header spelling.
+    fn v05_huffman_section(
+        payload: &[u8],
+        literal_size: usize,
+        lh_size: u8,
+        single_stream: bool,
+    ) -> Vec<u8> {
+        let compressed_size = payload.len();
+        let mut header = match lh_size {
+            0 | 1 => {
+                assert!(literal_size < 1 << 10);
+                assert!(compressed_size < 1 << 10);
+                vec![
+                    (((literal_size >> 6) & 15) as u8) | ((u8::from(single_stream)) << 4),
+                    ((((literal_size & 63) << 2) | ((compressed_size >> 8) & 3)) & 0xFF) as u8,
+                    (compressed_size & 0xFF) as u8,
+                ]
+            }
+            2 => {
+                assert!(literal_size < 1 << 14);
+                assert!(compressed_size < 1 << 14);
+                vec![
+                    (((literal_size >> 10) & 15) as u8) | (lh_size << 4),
+                    ((literal_size >> 2) & 0xFF) as u8,
+                    ((((literal_size & 3) << 6) | ((compressed_size >> 8) & 63)) & 0xFF) as u8,
+                    (compressed_size & 0xFF) as u8,
+                ]
+            }
+            3 => {
+                assert!(literal_size < 1 << 18);
+                assert!(compressed_size < 1 << 18);
+                vec![
+                    (((literal_size >> 14) & 15) as u8) | (lh_size << 4),
+                    ((literal_size >> 6) & 0xFF) as u8,
+                    ((((literal_size & 63) << 2) | ((compressed_size >> 16) & 3)) & 0xFF) as u8,
+                    ((compressed_size >> 8) & 0xFF) as u8,
+                    (compressed_size & 0xFF) as u8,
+                ]
+            }
+            _ => unreachable!(),
+        };
+        header.extend_from_slice(payload);
+        header
+    }
+
+    /// The shared three-byte v0.5 header carries `literal_size`, `compressed_size` and the
+    /// single-stream flag. `lh_size` 0 selects four streams and 1 selects one, so both spellings
+    /// of the same header length are exercised.
+    #[test]
+    fn v05_three_byte_huffman_header_separates_its_fields() {
+        let single_literals = literal_sample(683, 16);
+        let single_payload = huffman_payload(&single_literals, false);
+        assert!(
+            single_payload.len() > 256 && single_payload.len() < 1024,
+            "compressed size must use both of its header bits: {}",
+            single_payload.len()
+        );
+        let single_section = v05_huffman_section(&single_payload, single_literals.len(), 1, true);
+        assert_eq!((single_section[0] >> 4) & 3, 1, "single-stream lh_size");
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        let (decoded, used) = decode_literals_v05(&single_section, &V05_PARAMS, &mut context, 0, 0)
+            .expect("single-stream three-byte header");
+        assert_eq!(decoded, single_literals);
+        assert_eq!(used, single_section.len());
+
+        let four_literals = literal_sample(683, 16);
+        let four_payload = huffman_payload(&four_literals, true);
+        assert!(
+            four_payload.len() > 256 && four_payload.len() < 1024,
+            "compressed size must use both of its header bits: {}",
+            four_payload.len()
+        );
+        let four_section = v05_huffman_section(&four_payload, four_literals.len(), 0, false);
+        assert_eq!((four_section[0] >> 4) & 3, 0, "four-stream lh_size");
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        let (decoded, used) = decode_literals_v05(&four_section, &V05_PARAMS, &mut context, 0, 0)
+            .expect("four-stream three-byte header");
+        assert_eq!(decoded, four_literals);
+        assert_eq!(used, four_section.len());
+    }
+
+    /// The four-byte v0.5 header: literal size in bits 0-13, compressed size in bits 0-13, with
+    /// neither field's high bits zero.
+    #[test]
+    fn v05_four_byte_huffman_header_separates_its_fields() {
+        let literals = literal_sample(5_007, 64);
+        let payload = huffman_payload(&literals, true);
+        assert!(
+            payload.len() > 256 && payload.len() < 1 << 14,
+            "compressed size must use its high bits: {}",
+            payload.len()
+        );
+        let section = v05_huffman_section(&payload, literals.len(), 2, false);
+        assert_eq!((section[0] >> 4) & 3, 2);
+        assert_ne!(section[0] & 15, 0);
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        let (decoded, used) = decode_literals_v05(&section, &V05_PARAMS, &mut context, 0, 0)
+            .expect("four-byte header");
+        assert_eq!(decoded, literals);
+        assert_eq!(used, section.len());
+    }
+
+    /// The five-byte v0.5 header has the widest fields: 18 literal-size bits and 18 compressed-size
+    /// bits. The chosen sizes place non-zero bits in the high bytes, so every shift and mask matters.
+    #[test]
+    fn v05_five_byte_huffman_header_separates_its_fields() {
+        let literals = literal_sample(100_000, 64);
+        let payload = huffman_payload(&literals, true);
+        assert!(
+            payload.len() > 65_535 && payload.len() < 1 << 18,
+            "compressed size must use its top byte: {}",
+            payload.len()
+        );
+        let section = v05_huffman_section(&payload, literals.len(), 3, false);
+        assert_eq!((section[0] >> 4) & 3, 3);
+        assert_ne!(section[0] & 15, 0, "literal size must use its high nibble");
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        let (decoded, used) = decode_literals_v05(&section, &V05_PARAMS, &mut context, 0, 0)
+            .expect("five-byte header");
+        assert_eq!(decoded, literals);
+        assert_eq!(used, section.len());
+    }
+
+    /// A five-byte input is a complete header plus a two-byte payload, not a truncated header. The
+    /// header check is `< 5`, so this pins the boundary in both directions.
+    #[test]
+    fn v05_five_byte_huffman_section_is_not_truncated() {
+        // lh_size 1, literal_size 0, compressed_size 2: an RLE weight header with three weights
+        // and a one-byte stream carrying only the end marker.
+        let body = [0x10, 0x00, 0x02, 244, 0x01];
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        let (decoded, used) = decode_literals_v05(&body, &V05_PARAMS, &mut context, 0, 0)
+            .expect("five bytes are enough");
+        assert!(decoded.is_empty());
+        assert_eq!(used, body.len());
+    }
+
+    #[test]
+    fn v05_four_byte_huffman_header_is_named_as_truncated() {
+        let body = [0x10, 0x00, 0x02, 244];
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        match decode_literals_v05(&body, &V05_PARAMS, &mut context, 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert_eq!(reason, "v0.5 Huffman literals header needs five bytes");
+            }
+            other => panic!("expected a named truncated header, got {:?}", other),
+        }
+    }
+
+    fn compact_huffman_section(literal_size: usize, spelling: u8, payload: &[u8]) -> Vec<u8> {
+        let compressed_size = payload.len();
+        assert!(literal_size < 1 << 19);
+        assert!(compressed_size < 1 << 19);
+        assert!(spelling < 4);
+        let mut section = vec![
+            ((((literal_size & 0x3F) as u32) << 2) | u32::from(spelling)) as u8,
+            ((literal_size >> 6) & 0xFF) as u8,
+            (((literal_size >> 14) & 0x1F) as u8) | ((((compressed_size as u32) & 7) as u8) << 5),
+            ((compressed_size >> 3) & 0xFF) as u8,
+            ((compressed_size >> 11) & 0xFF) as u8,
+        ];
+        section.extend_from_slice(payload);
+        section
+    }
+
+    #[test]
+    fn compact_raw_literals_read_the_size_from_the_low_three_bytes() {
+        let literal_size = 700usize;
+        let mut body = vec![0x5A; 3 + literal_size];
+        let packed = ((literal_size as u32) << 2) | 1;
+        body[..4].copy_from_slice(&packed.to_le_bytes());
+        body[3] = 0xA7; // also the first literal byte, outside the 24-bit size field
+        body[4..].fill(0x3C);
+        let expected = body[3..3 + literal_size].to_vec();
+
+        let mut context = LegacyFrameContext::new(&V04_PARAMS);
+        let (decoded, used) =
+            decode_literals_compact(&body, &V04_PARAMS, &mut context, 0, 0).expect("raw literals");
+        assert_eq!(decoded, expected);
+        assert_eq!(used, 3 + literal_size);
+
+        let mut context = LegacyFrameContext::new(&V04_PARAMS);
+        match decode_literals_compact(&body[..2 + literal_size], &V04_PARAMS, &mut context, 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert_eq!(reason, "raw literals run past the compressed block");
+            }
+            other => panic!("expected a named short raw section, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn compact_rle_literals_read_the_size_and_repeat_byte() {
+        let literal_size = 700usize;
+        let mut body = [0u8; 4];
+        let packed = ((literal_size as u32) << 2) | 2;
+        body.copy_from_slice(&packed.to_le_bytes());
+        body[3] = 0xB3;
+
+        let mut context = LegacyFrameContext::new(&V04_PARAMS);
+        let (decoded, used) =
+            decode_literals_compact(&body, &V04_PARAMS, &mut context, 0, 0).expect("RLE literals");
+        assert_eq!(decoded, vec![0xB3; literal_size]);
+        assert_eq!(used, 4);
+    }
+
+    #[test]
+    fn compact_huffman_literals_read_both_sizes_and_ignore_trailing_bytes() {
+        let literals = literal_sample(100_000, 64);
+        let payload = huffman_payload(&literals, true);
+        assert!(
+            payload.len() > 65_535,
+            "the compressed size needs all three bytes"
+        );
+        let exact = compact_huffman_section(literals.len(), 0, &payload);
+
+        let mut context = LegacyFrameContext::new(&V04_PARAMS);
+        let (decoded, used) = decode_literals_compact(&exact, &V04_PARAMS, &mut context, 0, 0)
+            .expect("compact Huffman header");
+        assert_eq!(decoded, literals);
+        assert_eq!(used, exact.len());
+
+        let mut with_trailing = exact.clone();
+        with_trailing.push(0xEE);
+        let mut context = LegacyFrameContext::new(&V04_PARAMS);
+        let (decoded, used) =
+            decode_literals_compact(&with_trailing, &V04_PARAMS, &mut context, 0, 0)
+                .expect("the trailing byte is outside the literals section");
+        assert_eq!(decoded, literals);
+        assert_eq!(used, exact.len());
+    }
+
+    /// Build a v0.5 raw/RLE section header. Returns the header and the length it encodes.
+    fn v05_raw_rle_header(literal_size: usize, lh_size: u8, spelling: u8) -> (Vec<u8>, usize) {
+        assert!(spelling == 2 || spelling == 3);
+        match lh_size {
+            0 | 1 => {
+                // The low five bits are the size, and bit 4 is also the low bit of `lhSize`.
+                assert!(literal_size < 1 << 4);
+                let first = (spelling << 6) | (lh_size << 4) | literal_size as u8;
+                (vec![first], usize::from(first & 31))
+            }
+            2 => {
+                assert!(literal_size < 1 << 12);
+                let first = (spelling << 6) | (2 << 4) | ((literal_size >> 8) & 15) as u8;
+                (vec![first, (literal_size & 0xFF) as u8], literal_size)
+            }
+            3 => {
+                assert!(literal_size < 1 << 20);
+                (
+                    vec![
+                        (spelling << 6) | (3 << 4) | ((literal_size >> 16) & 15) as u8,
+                        ((literal_size >> 8) & 0xFF) as u8,
+                        (literal_size & 0xFF) as u8,
+                    ],
+                    literal_size,
+                )
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn v05_raw_and_rle_literals_cover_all_three_header_sizes() {
+        for (lh_size, literal_size) in [(0u8, 13usize), (1, 13), (2, 0x234), (3, 0x12_345)] {
+            for spelling in [2u8, 3] {
+                let (header, decoded_size) = v05_raw_rle_header(literal_size, lh_size, spelling);
+                let mut body = header.clone();
+                let expected = if spelling == 2 {
+                    body.extend((0..decoded_size).map(|index| (index * 7 + 3) as u8));
+                    body[header.len()..].to_vec()
+                } else {
+                    body.push(0xB7);
+                    vec![0xB7; decoded_size]
+                };
+                let mut context = LegacyFrameContext::new(&V05_PARAMS);
+                let (decoded, used) = decode_literals_v05(&body, &V05_PARAMS, &mut context, 0, 0)
+                    .expect("v0.5 raw/RLE literals");
+                assert_eq!(decoded, expected, "lh_size {lh_size}, spelling {spelling}");
+                assert_eq!(
+                    used,
+                    header.len() + if spelling == 2 { decoded_size } else { 1 }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v05_literal_bounds_are_named() {
+        // Huffman literal size above the block limit.
+        let huge = v05_huffman_section(&[], LEGACY_BLOCK_SIZE + 1, 3, false);
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        match decode_literals_v05(&huge, &V05_PARAMS, &mut context, 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert_eq!(reason, "v0.5 Huffman literals exceed the legacy block size");
+            }
+            other => panic!(
+                "expected a named oversized Huffman section, got {:?}",
+                other
+            ),
+        }
+
+        // Header plus compressed size running past the block body.
+        let run_past = [0x10, 0x00, 0x04, 0x00, 0x00];
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        match decode_literals_v05(&run_past, &V05_PARAMS, &mut context, 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert_eq!(
+                    reason,
+                    "v0.5 Huffman literals run past the compressed block"
+                );
+            }
+            other => panic!("expected a named short Huffman payload, got {:?}", other),
+        }
+
+        // Raw literal size above the block limit.
+        let (huge_raw, _) = v05_raw_rle_header(LEGACY_BLOCK_SIZE + 1, 3, 2);
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        match decode_literals_v05(&huge_raw, &V05_PARAMS, &mut context, 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert_eq!(reason, "v0.5 raw literals exceed the legacy block size");
+            }
+            other => panic!("expected a named oversized raw section, got {:?}", other),
+        }
+
+        // Raw literals running past the block body.
+        let (short_raw, _) = v05_raw_rle_header(5, 0, 2);
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        match decode_literals_v05(&short_raw, &V05_PARAMS, &mut context, 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert_eq!(reason, "v0.5 raw literals run past the compressed block");
+            }
+            other => panic!("expected a named short raw section, got {:?}", other),
+        }
+
+        // RLE literal size above the block limit.
+        let (huge_rle, _) = v05_raw_rle_header(LEGACY_BLOCK_SIZE + 1, 3, 3);
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        match decode_literals_v05(&huge_rle, &V05_PARAMS, &mut context, 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert_eq!(reason, "v0.5 RLE literals exceed the legacy block size");
+            }
+            other => panic!("expected a named oversized RLE section, got {:?}", other),
+        }
+
+        // RLE header with no byte to repeat.
+        let (short_rle, _) = v05_raw_rle_header(5, 2, 3);
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        match decode_literals_v05(&short_rle, &V05_PARAMS, &mut context, 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert_eq!(reason, "v0.5 RLE literals have no repeated byte");
+            }
+            other => panic!("expected a named short RLE section, got {:?}", other),
+        }
+
+        // v0.5's type 1 is the dictionary-precomputed spelling and cannot be decoded standalone.
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        match decode_literals_v05(&[0x40], &V05_PARAMS, &mut context, 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert_eq!(
+                    reason,
+                    "precomputed Huffman literals need a dictionary's static table"
+                );
+            }
+            other => panic!(
+                "expected a named precomputed-table refusal, got {:?}",
+                other
+            ),
+        }
+    }
+
+    #[test]
+    fn compact_literal_bounds_are_named() {
+        // Raw and RLE sizes above the block limit are rejected before any slice is taken.
+        for (spelling, reason) in [
+            (1u32, "raw literals exceed the legacy block size"),
+            (2, "RLE literals exceed the legacy block size"),
+        ] {
+            let packed = (((LEGACY_BLOCK_SIZE + 1) as u32) << 2) | spelling;
+            let body = packed.to_le_bytes();
+            let mut context = LegacyFrameContext::new(&V04_PARAMS);
+            match decode_literals_compact(&body, &V04_PARAMS, &mut context, 0, 0) {
+                Err(Error::Corrupt { reason: got, .. }) => assert_eq!(got, reason),
+                other => panic!(
+                    "expected a named oversized compact section, got {:?}",
+                    other
+                ),
+            }
+        }
+
+        // The Huffman header itself needs six bytes.
+        let mut context = LegacyFrameContext::new(&V04_PARAMS);
+        match decode_literals_compact(&[0, 0, 0, 0, 0], &V04_PARAMS, &mut context, 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert_eq!(reason, "Huffman literals header needs six bytes");
+            }
+            other => panic!("expected a named short Huffman header, got {:?}", other),
+        }
+
+        // Huffman literal size above the block limit.
+        let oversized = compact_huffman_section(LEGACY_BLOCK_SIZE + 1, 0, &[0]);
+        let mut context = LegacyFrameContext::new(&V04_PARAMS);
+        match decode_literals_compact(&oversized, &V04_PARAMS, &mut context, 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert_eq!(reason, "Huffman literals exceed the legacy block size");
+            }
+            other => panic!(
+                "expected a named oversized Huffman section, got {:?}",
+                other
+            ),
+        }
+
+        // Huffman compressed size running past the block body.
+        let full = compact_huffman_section(100, 0, &[0u8; 10]);
+        let mut context = LegacyFrameContext::new(&V04_PARAMS);
+        match decode_literals_compact(&full[..7], &V04_PARAMS, &mut context, 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert_eq!(reason, "Huffman literals run past the compressed block");
+            }
+            other => panic!("expected a named short Huffman payload, got {:?}", other),
+        }
+
+        // A payload with a valid weight table and no stream keeps the body offset in its error.
+        let no_stream = compact_huffman_section(0, 0, &[244]);
+        let mut context = LegacyFrameContext::new(&V04_PARAMS);
+        match decode_literals_compact(&no_stream, &V04_PARAMS, &mut context, 0, 7) {
+            Err(Error::Corrupt { offset, reason, .. }) => {
+                assert_eq!(offset, 7 + 5 + 1, "compact header length plus body offset");
+                assert!(
+                    reason.contains("jump table"),
+                    "unexpected reason: {}",
+                    reason
+                );
+            }
+            other => panic!("expected a named missing stream, got {:?}", other),
+        }
+
+        // A malformed weight description is propagated from the shared Huffman reader.
+        let malformed = compact_huffman_section(10, 0, &[0]);
+        let mut context = LegacyFrameContext::new(&V04_PARAMS);
+        assert!(
+            decode_literals_compact(&malformed, &V04_PARAMS, &mut context, 0, 0).is_err(),
+            "a malformed Huffman table must not decode"
+        );
+    }
+
+    /// v0.7 `lbt_repeat` reuses a table from the frame context. A direct section with a large
+    /// payload makes both header sizes and the `3 + compressed_size` return observable.
+    #[test]
+    fn v07_repeated_literals_read_their_header() {
+        let literals = literal_sample(900, 16);
+        let payload = huffman_payload(&literals, false);
+        let mut context = LegacyFrameContext::new(&V07_PARAMS);
+        let table_bytes = read_huffman_table(&mut context.huffman, &payload, 0, 0)
+            .expect("the fixture-weight reader accepts the encoder table");
+        context.lit_entropy = true;
+        let stream = &payload[table_bytes..];
+        let compressed_size = stream.len();
+        let literal_size = literals.len();
+        assert!(
+            compressed_size > 255,
+            "the high compressed-size bits must matter"
+        );
+        assert!(literal_size < 1024);
+
+        let mut body = vec![
+            0x40 | (((literal_size >> 6) & 15) as u8) | (1 << 4),
+            ((((literal_size & 63) << 2) | ((compressed_size >> 8) & 3)) & 0xFF) as u8,
+            (compressed_size & 0xFF) as u8,
+        ];
+        body.extend_from_slice(stream);
+
+        let (decoded, used) = decode_repeated_literals(&body, &V07_PARAMS, &mut context, 0, 0)
+            .expect("a repeated table with an exact-size stream");
+        assert_eq!(decoded, literals);
+        assert_eq!(used, body.len());
+
+        // Three zero header bytes are a complete header; only the missing stream is an error.
+        let mut context = LegacyFrameContext::new(&V07_PARAMS);
+        context.lit_entropy = true;
+        match decode_repeated_literals(&[0x10, 0x00, 0x00], &V07_PARAMS, &mut context, 0, 7) {
+            Err(Error::Corrupt { offset, reason, .. }) => {
+                assert_eq!(offset, 7 + 3, "body offset plus the repeated header");
+                assert!(
+                    reason.contains("empty single-stream"),
+                    "unexpected reason: {}",
+                    reason
+                );
+            }
+            other => panic!("expected a named empty repeated stream, got {:?}", other),
+        }
+
+        let mut context = LegacyFrameContext::new(&V07_PARAMS);
+        match decode_repeated_literals(&[0x10, 0x00], &V07_PARAMS, &mut context, 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert_eq!(reason, "repeated Huffman literals header needs three bytes");
+            }
+            other => panic!("expected a named short repeated header, got {:?}", other),
+        }
+    }
+
+    // ---- the legacy Huffman table reader ---------------------------------------------
+
+    #[test]
+    fn huffman_table_reads_direct_weights() {
+        let mut table = HuffmanTable::new();
+        assert_eq!(
+            read_huffman_table(&mut table, &[131, 0x12, 0x30], 0, 0).unwrap(),
+            3
+        );
+        assert_eq!(table.max_num_bits, 3);
+        assert_eq!(table.encoder_weights(), vec![1, 2, 3, 0, 1]);
+
+        // An odd weight count still consumes the whole last byte, but ignores its low nibble.
+        let mut table = HuffmanTable::new();
+        assert_eq!(
+            read_huffman_table(&mut table, &[130, 0x12, 0x30], 0, 0).unwrap(),
+            3
+        );
+        assert_eq!(table.encoder_weights(), vec![1, 2, 3, 1]);
+    }
+
+    #[test]
+    fn huffman_table_reads_an_rle_weight_list() {
+        let mut table = HuffmanTable::new();
+        // 244 - 242 = 2 -> the table's third RLE count, three weights of one.
+        assert_eq!(read_huffman_table(&mut table, &[244], 0, 0).unwrap(), 1);
+        assert_eq!(table.max_num_bits, 2);
+        assert_eq!(table.encoder_weights(), vec![1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn huffman_table_names_each_truncated_field() {
+        let mut table = HuffmanTable::new();
+        match read_huffman_table(&mut table, &[140], 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert_eq!(reason, "legacy Huffman weight list runs past its header");
+            }
+            other => panic!("expected a named short direct-weight list, got {:?}", other),
+        }
+
+        // Exactly the encoded weight bytes and no room for the header byte?  The header byte is
+        // included in the `1 + encoded` bound, so this two-byte source is still short.
+        let mut table = HuffmanTable::new();
+        match read_huffman_table(&mut table, &[131, 0x12], 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert_eq!(reason, "legacy Huffman weight list runs past its header");
+            }
+            other => panic!("expected the header byte in the length, got {:?}", other),
+        }
+
+        let mut table = HuffmanTable::new();
+        match read_huffman_table(&mut table, &[30, 0x00], 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert_eq!(
+                    reason,
+                    "legacy Huffman weight description runs past its header"
+                );
+            }
+            other => panic!("expected a named short weight description, got {:?}", other),
+        }
+
+        // Exactly `header` bytes is still short: the header byte itself is part of `1 + header`.
+        let mut table = HuffmanTable::new();
+        let mut just_short = vec![30u8];
+        just_short.extend([0u8; 29]);
+        match read_huffman_table(&mut table, &just_short, 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert_eq!(
+                    reason,
+                    "legacy Huffman weight description runs past its header"
+                );
+            }
+            other => panic!(
+                "expected the header byte in the FSE length, got {:?}",
+                other
+            ),
+        }
+
+        let mut table = HuffmanTable::new();
+        match read_huffman_table(&mut table, &[], 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert_eq!(reason, "empty legacy Huffman table description");
+            }
+            other => panic!("expected a named empty table, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn huffman_table_rejects_invalid_weight_sums() {
+        use crate::decoding::errors::HuffmanTableError;
+
+        let mut table = HuffmanTable::new();
+        match read_huffman_table(&mut table, &[130, 0x12, 0x20], 0, 0) {
+            Err(Error::HuffmanTable(HuffmanTableError::LeftoverIsNotAPowerOf2 { got: 3 })) => {}
+            other => panic!("expected a non-power-of-two leftover, got {:?}", other),
+        }
+
+        let mut table = HuffmanTable::new();
+        match read_huffman_table(&mut table, &[129, 0x00], 0, 0) {
+            Err(Error::HuffmanTable(HuffmanTableError::MissingWeights)) => {}
+            other => panic!("expected missing weights, got {:?}", other),
+        }
+
+        let mut table = HuffmanTable::new();
+        match read_huffman_table(&mut table, &[129, 0xDD], 0, 0) {
+            Err(Error::HuffmanTable(HuffmanTableError::WeightBiggerThanMaxNumBits { got: 13 })) => {
+            }
+            other => panic!("expected a too-large weight, got {:?}", other),
+        }
+
+        let mut table = HuffmanTable::new();
+        match read_huffman_table(&mut table, &[129, 0xCC], 0, 0) {
+            Err(Error::HuffmanTable(HuffmanTableError::MaxBitsTooHigh { got: 13 })) => {}
+            other => panic!("expected a too-deep table, got {:?}", other),
+        }
+    }
+
+    /// Use the v0.5 fixture's real FSE weight description to reach the branches after the FSE table
+    /// itself: a description with no bitstream, a stream with no end marker, and a stream whose
+    /// final states are not zero.
+    #[test]
+    fn huffman_table_covers_the_fse_weight_stream_boundaries() {
+        const FRAME: &[u8] = include_bytes!("../../tests/fixtures/legacy/frame_v05.zst");
+        let payload = &FRAME[11..11 + 125];
+        assert_eq!(payload[0], 0x1E);
+        let description = &payload[1..1 + 30];
+        let table_bytes = FSETable::new(255)
+            .build_decoder(description, 6)
+            .expect("fixture FSE description");
+        assert!(table_bytes < 30);
+
+        // A description that consumes every byte leaves no bitstream.
+        let mut no_bitstream = vec![table_bytes as u8];
+        no_bitstream.extend_from_slice(&description[..table_bytes]);
+        let mut table = HuffmanTable::new();
+        match read_huffman_table(&mut table, &no_bitstream, 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert_eq!(reason, "legacy Huffman weight FSE table has no bitstream");
+            }
+            other => panic!("expected a named missing weight bitstream, got {:?}", other),
+        }
+
+        // Zeroing the stream removes the end marker.
+        let mut no_marker = Vec::from(&payload[..1 + 30]);
+        no_marker[1 + table_bytes..].fill(0);
+        let mut table = HuffmanTable::new();
+        match read_huffman_table(&mut table, &no_marker, 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert_eq!(reason, "bitstream has no end marker");
+            }
+            other => panic!("expected a named missing end marker, got {:?}", other),
+        }
+
+        // A shorter stream can still end with a marker but leave a state non-zero when the bits
+        // run out. At least one truncation of this real stream does exactly that.
+        let mut saw_nonzero_state = false;
+        for cut in 1..30 - table_bytes {
+            let mut source = vec![(table_bytes + cut) as u8];
+            source.extend_from_slice(&description[..table_bytes]);
+            source.extend_from_slice(&payload[1 + table_bytes..1 + table_bytes + cut]);
+            let mut table = HuffmanTable::new();
+            if let Err(Error::Corrupt { reason, .. }) =
+                read_huffman_table(&mut table, &source, 0, 0)
+            {
+                if reason == "legacy Huffman weight bitstream did not end in both zero states" {
+                    saw_nonzero_state = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_nonzero_state,
+            "no truncation of the fixture stream leaves a non-zero final state"
+        );
+    }
+
+    // ---- length extension -------------------------------------------------------------
+
+    #[test]
+    fn extend_length_covers_both_replacement_spellings_and_the_low_bit() {
+        // A plain byte below 255 is added to the base length.
+        let mut position = 0;
+        assert_eq!(
+            extend_length(
+                63,
+                &[0xFE],
+                &mut position,
+                LengthExtension::LittleEndian24,
+                0,
+                0
+            )
+            .unwrap(),
+            63 + 0xFE
+        );
+
+        // v0.2-v0.4: three little-endian bytes replace the length.
+        let mut position = 0;
+        assert_eq!(
+            extend_length(
+                63,
+                &[255, 0x12, 0x34, 0x01],
+                &mut position,
+                LengthExtension::LittleEndian24,
+                0,
+                0
+            )
+            .unwrap(),
+            0x013412
+        );
+        assert_eq!(position, 3);
+
+        // The same three-byte read after two bytes already consumed.
+        let mut position = 2;
+        assert_eq!(
+            extend_length(
+                63,
+                &[0xAA, 0xBB, 255, 0x12, 0x34, 0x01],
+                &mut position,
+                LengthExtension::LittleEndian24,
+                0,
+                0
+            )
+            .unwrap(),
+            0x013412
+        );
+        assert_eq!(position, 5);
+
+        // Trailing bytes keep the consumed position visible instead of collapsing it to the last
+        // index, so the `+= 3` step is observable.
+        let mut position = 0;
+        assert_eq!(
+            extend_length(
+                63,
+                &[255, 0x12, 0x34, 0x01, 0xAA],
+                &mut position,
+                LengthExtension::LittleEndian24,
+                0,
+                0
+            )
+            .unwrap(),
+            0x013412
+        );
+        assert_eq!(position, 4);
+
+        // Too few bytes leaves the base length; the late correction backs up one byte.
+        let mut position = 0;
+        assert_eq!(
+            extend_length(
+                63,
+                &[255, 0x12],
+                &mut position,
+                LengthExtension::LittleEndian24,
+                0,
+                0
+            )
+            .unwrap(),
+            63
+        );
+        assert_eq!(position, 1);
+
+        // v0.5: two little-endian bytes shifted right one, low bit clear.
+        let mut position = 0;
+        assert_eq!(
+            extend_length(
+                63,
+                &[255, 0x34, 0x12],
+                &mut position,
+                LengthExtension::ShiftedU16,
+                0,
+                0
+            )
+            .unwrap(),
+            0x1234 >> 1
+        );
+        assert_eq!(position, 2);
+
+        // A clear low bit must ignore a third byte even when it is there.
+        let mut position = 0;
+        assert_eq!(
+            extend_length(
+                63,
+                &[255, 0x34, 0x12, 0xAB],
+                &mut position,
+                LengthExtension::ShiftedU16,
+                0,
+                0
+            )
+            .unwrap(),
+            0x1234 >> 1
+        );
+        assert_eq!(position, 3);
+
+        // A set low bit adds the third byte in the high half before the shift.
+        let mut position = 0;
+        assert_eq!(
+            extend_length(
+                63,
+                &[255, 0x35, 0x12, 0x01],
+                &mut position,
+                LengthExtension::ShiftedU16,
+                0,
+                0
+            )
+            .unwrap(),
+            0x011235 >> 1
+        );
+        assert_eq!(position, 3);
+
+        // The third-byte increment is visible when another byte follows it.
+        let mut position = 0;
+        assert_eq!(
+            extend_length(
+                63,
+                &[255, 0x35, 0x12, 0x01, 0xAA],
+                &mut position,
+                LengthExtension::ShiftedU16,
+                0,
+                0
+            )
+            .unwrap(),
+            0x011235 >> 1
+        );
+        assert_eq!(position, 4);
+
+        // A set low bit with no third byte still decodes the two-byte value.
+        let mut position = 0;
+        assert_eq!(
+            extend_length(
+                63,
+                &[255, 0x35, 0x12],
+                &mut position,
+                LengthExtension::ShiftedU16,
+                0,
+                0
+            )
+            .unwrap(),
+            0x1235 >> 1
+        );
+        assert_eq!(position, 2);
+
+        // The same shifted spelling after two consumed bytes, where `position + 2` differs from
+        // `position * 2`.
+        let mut position = 2;
+        assert_eq!(
+            extend_length(
+                63,
+                &[0xAA, 0xBB, 255, 0x34, 0x12],
+                &mut position,
+                LengthExtension::ShiftedU16,
+                0,
+                0
+            )
+            .unwrap(),
+            0x1234 >> 1
+        );
+        assert_eq!(position, 4);
+
+        // An empty dumps field leaves the length alone.
+        let mut position = 0;
+        assert_eq!(
+            extend_length(
+                63,
+                &[],
+                &mut position,
+                LengthExtension::LittleEndian24,
+                0,
+                0
+            )
+            .unwrap(),
+            63
+        );
+        assert_eq!(position, 0);
+
+        // Exactly the block size is legal; only a larger replacement is refused.
+        let mut position = 0;
+        assert_eq!(
+            extend_length(
+                0,
+                &[255, 0x00, 0x00, 0x02],
+                &mut position,
+                LengthExtension::LittleEndian24,
+                0,
+                0
+            )
+            .unwrap(),
+            LEGACY_BLOCK_SIZE
+        );
+
+        // A replacement above the block size is named rather than allocated.
+        let mut position = 0;
+        match extend_length(
+            0,
+            &[255, 0xFF, 0xFF, 0xFF],
+            &mut position,
+            LengthExtension::LittleEndian24,
+            0,
+            0,
+        ) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert!(
+                    reason.contains("exceeds the legacy block size"),
+                    "unexpected reason: {}",
+                    reason
+                );
+            }
+            other => panic!("expected a named oversized length, got {:?}", other),
+        }
+    }
+
+    // ---- error text -------------------------------------------------------------------
+
+    #[test]
+    fn legacy_decode_error_messages_are_frozen() {
+        use crate::decoding::errors::{FSETableError, HuffmanTableError};
+        use alloc::format;
+        use alloc::string::ToString;
+
+        let read = || crate::io::Error::from(crate::io::ErrorKind::UnexpectedEof);
+        let cases: Vec<(Error, &str)> = vec![
+            (
+                Error::TruncatedFrame {
+                    section: Section::Literals,
+                    block_index: 2,
+                    offset: 17,
+                    needed: 5,
+                    available: 3,
+                },
+                "legacy frame truncated in literals section of block 2 at byte 17: needed 5 bytes, got 3",
+            ),
+            (
+                Error::Read {
+                    section: Section::Magic,
+                    block_index: 1,
+                    source: read(),
+                },
+                "error reading magic number of legacy block 1: unexpected end of file",
+            ),
+            (
+                Error::Corrupt {
+                    block_index: 3,
+                    offset: 99,
+                    reason: "test reason",
+                },
+                "corrupt legacy frame in block 3 at byte 99: test reason",
+            ),
+            (
+                Error::ReservedWindowDescriptorBits { descriptor: 0xA5 },
+                "legacy window descriptor 0xA5 has the reserved bits set; bits 7-4 must be zero",
+            ),
+            (
+                Error::ReservedFrameDescriptorBits {
+                    descriptor: 0x28,
+                    mask: 0x08,
+                },
+                "legacy frame descriptor 0x28 has reserved bits set; mask 0x08 must be zero",
+            ),
+            (
+                Error::HuffmanTableNotInContext { block_index: 4 },
+                "legacy v0.7 block 4 repeats a Huffman table before any block defined one",
+            ),
+            (
+                Error::WindowLogTooLarge { window_log: 31 },
+                "legacy v0.7 window log 31 exceeds the format's maximum",
+            ),
+            (
+                Error::WindowSizeTooLarge {
+                    window_size: 1 << 40,
+                },
+                "legacy v0.7 window size 1099511627776 bytes exceeds the format's maximum",
+            ),
+            (
+                Error::ContentSizeMismatch {
+                    declared: 10,
+                    actual: 20,
+                },
+                "legacy frame declared a content size of 10 bytes but decoded 20",
+            ),
+            (
+                Error::FseTable(FSETableError::AccLogIsZero),
+                "corrupt legacy FSE table: AccLogIsZero",
+            ),
+            (
+                Error::HuffmanTable(HuffmanTableError::SourceIsEmpty),
+                "corrupt legacy Huffman table: SourceIsEmpty",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(format!("{}", error), expected);
+            // Exercise `source()` as well: only `Read` has one.
+            let source = {
+                #[cfg(feature = "std")]
+                {
+                    use std::error::Error as StdError;
+                    StdError::source(&error).map(ToString::to_string)
+                }
+                #[cfg(not(feature = "std"))]
+                {
+                    None::<alloc::string::String>
+                }
+            };
+            if matches!(error, Error::Read { .. }) {
+                assert_eq!(source.as_deref(), Some("unexpected end of file"));
+            } else {
+                assert_eq!(source, None);
+            }
+        }
+    }
+    #[test]
+    fn v05_huffman_table_errors_are_propagated() {
+        // A valid three-byte header, a one-byte RLE weight table and no stream. The error comes
+        // from `huffman_literals` through the `?` and keeps the body offset plus both header
+        // lengths.
+        let body = [0x10, 0x00, 0x01, 244, 0x00];
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        match decode_literals_v05(&body, &V05_PARAMS, &mut context, 0, 7) {
+            Err(Error::Corrupt { offset, reason, .. }) => {
+                assert_eq!(offset, 7 + 3 + 1, "body offset plus both header lengths");
+                assert!(
+                    reason.contains("empty single-stream"),
+                    "unexpected reason: {}",
+                    reason
+                );
+            }
+            other => panic!("expected a named missing stream, got {:?}", other),
+        }
+
+        // A malformed weight description is also propagated.
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        assert!(
+            decode_literals_v05(
+                &[0x10, 0x00, 0x01, 0x00, 0x00],
+                &V05_PARAMS,
+                &mut context,
+                0,
+                0
+            )
+            .is_err(),
+            "a malformed Huffman table must not decode"
+        );
+    }
+
+    /// A corrupt FSE weight stream that never reaches its zero states stops at the 255-entry cap
+    /// instead of growing without bound. One appended byte is enough on the v0.5 fixture: the cap
+    /// sees the weight count grow by two per loop, so it stops it on the odd check.
+    #[test]
+    fn huffman_weight_list_stops_at_255_entries() {
+        const FRAME: &[u8] = include_bytes!("../../tests/fixtures/legacy/frame_v05.zst");
+        let payload = &FRAME[11..11 + 125];
+        let description = &payload[1..1 + 30];
+        let table_bytes = FSETable::new(255)
+            .build_decoder(description, 6)
+            .expect("fixture FSE description");
+        let stream = &payload[1 + table_bytes..1 + 30];
+
+        let mut source = vec![(table_bytes + stream.len() + 1) as u8];
+        source.extend_from_slice(&description[..table_bytes]);
+        source.extend_from_slice(stream);
+        source.push(0x80);
+
+        let mut table = HuffmanTable::new();
+        match read_huffman_table(&mut table, &source, 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert_eq!(reason, "legacy Huffman weight list exceeds 255 entries");
+            }
+            other => panic!("expected the weight-list cap, got {:?}", other),
+        }
+    }
+    /// `LEGACY_BLOCK_SIZE` itself is legal. These six exact-size sections kill the `>` -> `>=`
+    /// and `>` -> `==` mutants of every "exceeds the block size" check.
+    #[test]
+    fn literal_size_at_the_block_limit_is_accepted() {
+        let limit = LEGACY_BLOCK_SIZE;
+
+        // compact raw
+        let mut raw = vec![0x5A; 3 + limit];
+        let packed = ((limit as u32) << 2) | 1;
+        raw[..4].copy_from_slice(&packed.to_le_bytes());
+        raw[3] = 0xA7;
+        raw[4..].fill(0x3C);
+        let mut context = LegacyFrameContext::new(&V04_PARAMS);
+        let (decoded, used) = decode_literals_compact(&raw, &V04_PARAMS, &mut context, 0, 0)
+            .expect("compact raw at the limit");
+        assert_eq!(decoded.len(), limit);
+        assert_eq!(used, 3 + limit);
+
+        // compact RLE
+        let mut rle = [0u8; 4];
+        let packed = ((limit as u32) << 2) | 2;
+        rle.copy_from_slice(&packed.to_le_bytes());
+        rle[3] = 0xB3;
+        let mut context = LegacyFrameContext::new(&V04_PARAMS);
+        let (decoded, used) = decode_literals_compact(&rle, &V04_PARAMS, &mut context, 0, 0)
+            .expect("compact RLE at the limit");
+        assert_eq!(decoded.len(), limit);
+        assert_eq!(used, 4);
+
+        // compact Huffman
+        let literals = literal_sample(limit, 64);
+        let payload = huffman_payload(&literals, true);
+        let section = compact_huffman_section(limit, 0, &payload);
+        let mut context = LegacyFrameContext::new(&V04_PARAMS);
+        let (decoded, used) = decode_literals_compact(&section, &V04_PARAMS, &mut context, 0, 0)
+            .expect("compact Huffman at the limit");
+        assert_eq!(decoded, literals);
+        assert_eq!(used, section.len());
+
+        // v0.5 Huffman
+        let section = v05_huffman_section(&payload, limit, 3, false);
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        let (decoded, used) = decode_literals_v05(&section, &V05_PARAMS, &mut context, 0, 0)
+            .expect("v0.5 Huffman at the limit");
+        assert_eq!(decoded, literals);
+        assert_eq!(used, section.len());
+
+        // v0.5 raw
+        let (header, decoded_size) = v05_raw_rle_header(limit, 3, 2);
+        let mut body = header.clone();
+        body.extend((0..decoded_size).map(|index| (index * 11 + 5) as u8));
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        let (decoded, used) = decode_literals_v05(&body, &V05_PARAMS, &mut context, 0, 0)
+            .expect("v0.5 raw at the limit");
+        assert_eq!(decoded, body[header.len()..]);
+        assert_eq!(used, body.len());
+
+        // v0.5 RLE
+        let (header, decoded_size) = v05_raw_rle_header(limit, 3, 3);
+        let mut body = header.clone();
+        body.push(0xCC);
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        let (decoded, used) = decode_literals_v05(&body, &V05_PARAMS, &mut context, 0, 0)
+            .expect("v0.5 RLE at the limit");
+        assert_eq!(decoded, vec![0xCC; decoded_size]);
+        assert_eq!(used, body.len());
+    }
+    /// Each prefix of the fixture's weight bitstream is classified: only the three cuts that
+    /// happen to end on a legal table build succeed. This pins the final-state check, including
+    /// that one non-zero state is enough to refuse the stream.
+    #[test]
+    fn huffman_weight_stream_state_check_is_exact() {
+        const FRAME: &[u8] = include_bytes!("../../tests/fixtures/legacy/frame_v05.zst");
+        let payload = &FRAME[11..11 + 125];
+        let description = &payload[1..1 + 30];
+        let table_bytes = FSETable::new(255)
+            .build_decoder(description, 6)
+            .expect("fixture FSE description");
+        let stream = &payload[1 + table_bytes..1 + 30];
+        let mut built = Vec::new();
+        for cut in 1..=stream.len() {
+            let mut source = vec![(table_bytes + cut) as u8];
+            source.extend_from_slice(&description[..table_bytes]);
+            source.extend_from_slice(&stream[..cut]);
+            let mut table = HuffmanTable::new();
+            built.push(read_huffman_table(&mut table, &source, 0, 0).is_ok());
+        }
+        let expected = [
+            false, false, false, false, false, false, false, false, false, false, false, false,
+            true, false, false, false, false, false, false, false, false, false, false, false,
+            false, true, true,
+        ];
+        assert_eq!(built, expected);
+    }
 }

@@ -3104,9 +3104,15 @@ fn a_fixed_input_compresses_to_fixed_sizes() {
         "the input must be the same one the sizes were taken on"
     );
 
+    // `default` moved 863 -> 862 when `sort_symbols` was fixed to compare against the
+    // predecessor instead of the free slot below it (see that function). Huffman assigns the same
+    // number of bits either way - the tree costs what the histogram costs - but which symbol gets
+    // which length changes, and the resulting stream compresses marginally differently. On the
+    // corpus that fix costs 26 bytes over the three levels while making the tree provably the
+    // reference's; see `docs/mutation-baseline.md` and the note next to the sort.
     let cases = [
         ("fastest", CompressionLevel::Fastest, 927usize),
-        ("default", CompressionLevel::Default, 863),
+        ("default", CompressionLevel::Default, 862),
         ("better", CompressionLevel::Better, 806),
         ("best", CompressionLevel::Best, 806),
     ];
@@ -3126,6 +3132,126 @@ fn a_fixed_input_compresses_to_fixed_sizes() {
 
         // The frame still has to decode, or the size assertion above would be satisfied by a
         // compressor that produced garbage.
+        let mut decoder = crate::decoding::StreamingDecoder::new(out.as_slice())
+            .expect("the frame must be read by its own decoder");
+        let mut round: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut round).expect("the frame must decompress");
+        assert_eq!(data, round, "{}: bytes must match", name);
+    }
+}
+
+/// Bytes with no structure at all, from a fixed LCG, so the input is the same on every run.
+#[cfg(test)]
+fn noise(len: usize, seed: u64) -> alloc::vec::Vec<u8> {
+    let mut state = seed;
+    let mut out: alloc::vec::Vec<u8> = alloc::vec::Vec::with_capacity(len);
+    while out.len() < len {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        out.push((state >> 56) as u8);
+    }
+    out
+}
+
+/// A block with nothing to find is stored raw, and the whole block is still framed.
+///
+/// This is the counterpart of the skip in the search loop (`((pos - anchor) >> 8) + 1`): before it,
+/// these inputs were scanned position by position and then thrown away, which cost 442 ms on
+/// 8.4 MB of noise against the reference's 5 ms. The exact size matters here because it *is* the
+/// assertion that the block went out raw: four 128 KiB blocks of 3-byte headers plus a 13-byte
+/// frame header is 524 313, and a compressed block would not land on that number.
+///
+/// A level that starts finding matches in noise - a broken hash, or a skip that never fires - moves
+/// this size, so the test catches the skip being removed as well as the framing being broken.
+#[test]
+fn incompressible_input_is_stored_raw_at_every_level() {
+    use crate::encoding::{CompressionLevel, FrameCompressor};
+
+    let data = noise(512 * 1024, 99_991);
+    assert_eq!(
+        524_288,
+        data.len(),
+        "the input must be the same one the size was taken on"
+    );
+    for (name, level) in [
+        ("fastest", CompressionLevel::Fastest),
+        ("default", CompressionLevel::Default),
+        ("better", CompressionLevel::Better),
+    ] {
+        crate::encoding::match_generator::probe_stats::take();
+        let mut out: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        let mut compressor = FrameCompressor::new(level);
+        compressor.set_source(data.as_slice());
+        compressor.set_drain(&mut out);
+        compressor.compress();
+        assert_eq!(
+            524_313,
+            out.len(),
+            "{}: an incompressible block must go raw (input + 25 header bytes)",
+            name
+        );
+
+        // The point of the test: the search must not have walked the block byte by byte.
+        // Without the step this is 524 288 visits (one per position), which is the work the
+        // reference avoids and the reason its level 3 on noise is 5 ms against our 442 ms.
+        let visited = crate::encoding::match_generator::probe_stats::take();
+        assert!(
+            visited < 16384,
+            "{}: the search walked the whole block ({} positions out of {}) - the step did not work",
+            name,
+            visited,
+            data.len()
+        );
+
+        let mut decoder = crate::decoding::StreamingDecoder::new(out.as_slice())
+            .expect("the frame must be read by its own decoder");
+        let mut round: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut round).expect("the frame must decompress");
+        assert_eq!(data, round, "{}: bytes must match", name);
+    }
+}
+
+/// A match that follows a long stretch without one is still found after the search skips ahead.
+///
+/// The skip grows with the distance since the last match, so the risky shape is exactly this one:
+/// an incompressible run long enough to push the cursor forward in big steps, then a region that
+/// repeats. If the skip jumped over too much or left the table too sparse to see the repetition,
+/// the second half of each block would be stored raw and the frame would approach the input size.
+///
+/// Half of this input is noise, so 50 % is the floor the encoder cannot beat; 55 % leaves room for
+/// block and sequence overhead while still failing loudly if the repetitions are missed.
+#[test]
+fn a_match_after_a_long_unmatched_run_is_still_found() {
+    use crate::encoding::{CompressionLevel, FrameCompressor};
+
+    let line = b"The quick brown fox jumps over the lazy dog. ";
+    let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    for k in 0..3u64 {
+        data.extend_from_slice(&noise(64 * 1024, 777 + k));
+        for _ in 0..1400 {
+            data.extend_from_slice(line);
+        }
+    }
+    let raw = data.len();
+    for (name, level) in [
+        ("fastest", CompressionLevel::Fastest),
+        ("default", CompressionLevel::Default),
+        ("better", CompressionLevel::Better),
+    ] {
+        let mut out: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        let mut compressor = FrameCompressor::new(level);
+        compressor.set_source(data.as_slice());
+        compressor.set_drain(&mut out);
+        compressor.compress();
+        assert!(
+            out.len() * 100 < raw * 55,
+            "{}: repeating sections after a run without matches were lost ({} out of {})",
+            name,
+            out.len(),
+            raw
+        );
+
         let mut decoder = crate::decoding::StreamingDecoder::new(out.as_slice())
             .expect("the frame must be read by its own decoder");
         let mut round: alloc::vec::Vec<u8> = alloc::vec::Vec::new();

@@ -16,6 +16,9 @@ pub(crate) mod decode_buffer;
 pub mod decseqdump;
 pub(crate) mod dictionary;
 pub(crate) mod frame;
+/// Reading gzip, behind the same feature that writes it: zlib's `inflate`, ported.
+#[cfg(feature = "zlib")]
+pub mod inflate;
 pub(crate) mod literals_section_decoder;
 /// Reading lz4 frames, behind the same feature that writes them: a codec that can only write is
 /// half a codec, and `-d` on our own frames is the first thing that catches an encoder bug.

@@ -30,6 +30,7 @@ fn main() {
         std::process::exit(2);
     }
     let outdir = env::var("DECOMP_OUT").ok();
+    let positional = env::var("SEQ_POS").is_ok();
 
     for path in &args {
         let frame = fs::read(path).unwrap_or_else(|e| panic!("cannot read {}: {}", path, e));
@@ -42,8 +43,22 @@ fn main() {
             .unwrap_or_else(|e| panic!("cannot decode {}: {}", path, e));
 
         let mut text = String::new();
-        for (literals, offset, match_len) in decseqdump::take() {
-            text.push_str(&format!("{literals} {offset} {match_len}\n"));
+        for (pos, literals, offset, match_len) in decseqdump::take() {
+            // Tail literals are a *positional* instrument: a block's last literals never become a
+            // sequence, and this dump's three-column form is compared against `seqdump`'s own
+            // columns by `scripts/frameparity.sh`, whose filter drops `seqdump`'s placeholder row.
+            // Emitting a tail row here would appear only on this side and break that comparison, so
+            // the three-column form stays exactly as it was.
+            let tail = match_len > 0 && offset == 0;
+            if positional {
+                if tail {
+                    text.push_str(&format!("{pos} tail {match_len}\n"));
+                } else {
+                    text.push_str(&format!("{pos} {literals} {offset} {match_len}\n"));
+                }
+            } else if !tail {
+                text.push_str(&format!("{literals} {offset} {match_len}\n"));
+            }
         }
         print!("{text}");
 

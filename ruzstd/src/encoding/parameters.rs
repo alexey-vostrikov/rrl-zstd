@@ -656,6 +656,46 @@ impl CompressionParameters {
         }
     }
 
+    /// The same row with `windowLog` replaced, the way `ZSTD_c_windowLog` does it.
+    ///
+    /// Setting the window by hand does not only change the window. The reference re-runs
+    /// `ZSTD_adjustCParams_internal` afterwards, and that function's second half shrinks the
+    /// tables to the window it now sees: `hashLog` to at most `windowLog + 1`, and `chainLog` so
+    /// that the strategy's `cycleLog` does not exceed `windowLog` (the tree strategies read
+    /// `chainLog - 1`). Both come from `ZSTD_dictAndWindowLog(windowLog, srcSize, 0)`, which with
+    /// no dictionary is `windowLog` on both of its branches - so the bounds are the window and no
+    /// source size enters.
+    ///
+    /// Skipping this step leaves the tables sized for the window the level would have had, and it
+    /// is not a memory-only difference: on `--long=18` at level 9 over 512 KiB the reference's
+    /// `hashLog` is 19 where the row gives 20, one bit narrower, and a row of a one-bit-wider
+    /// table keeps different entries alive. Measured: with the wider table this crate returns a
+    /// six-byte match at offset 19 080 where the reference returns five at 5 676.
+    pub const fn with_window_log(self, window_log: u32) -> Self {
+        let mut parameters = self;
+        let mut hash_log = match self.hash_log {
+            Some(hash_log) => hash_log,
+            None => return parameters,
+        };
+        if hash_log > window_log + 1 {
+            hash_log = window_log + 1;
+        }
+        parameters.hash_log = Some(hash_log);
+        if let Some(chain_log) = self.chain_log {
+            let cycle_log = match self.strategy {
+                Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => {
+                    chain_log.saturating_sub(1)
+                }
+                _ => chain_log,
+            };
+            if cycle_log > window_log {
+                parameters.chain_log = Some(chain_log - (cycle_log - window_log));
+            }
+        }
+        parameters.window_log = window_log;
+        parameters
+    }
+
     /// A numeric level's row, translated into this crate's parameters.
     ///
     /// The reference resolves `(level, srcSize)` in two steps and both are reproduced here:
@@ -1025,6 +1065,40 @@ mod tests {
     use crate::encoding::match_generator::{DEFAULT_WINDOW_BLOCKS, MIN_MATCH_LEN};
     use alloc::format;
     use core::convert::TryFrom;
+
+    /// `--long=N` sets the window by hand, and the reference re-runs `ZSTD_adjustCParams_internal`
+    /// afterwards. Without that pass the tables stay sized for the window the level would have had,
+    /// which changes which entries a row keeps and therefore the frame.
+    ///
+    /// Measured: level 9 over 512 KiB takes `hashLog` 20 from the row; `--long=18` makes the
+    /// reference's 19 (its `ZSTD_RowFindBestMatch` reports `rowHashLog` 15 with `rowLog` 4). With
+    /// 20 this crate returned a six-byte match at offset 19 080 where the reference returns five at
+    /// 5 676 at input 34 112, and the frames differed by 56 bytes; with the clamp the two agree up
+    /// to input 454 133 and differ by 30.
+    #[test]
+    fn a_hand_set_window_shrinks_the_tables_with_it() {
+        let level = CompressionLevel::numeric(9);
+        let row = CompressionParameters::for_size(level, Some(512 * 1024));
+        assert_eq!(row.hash_log, Some(20), "the row for this band");
+
+        let windowed = row.with_window_log(18);
+        assert_eq!(
+            windowed.hash_log,
+            Some(19),
+            "hashLog is capped at windowLog + 1"
+        );
+        assert_eq!(windowed.window_log, 18);
+        // At this size and level the row's strategy is `lazy2`, whose `cycleLog` is `chainLog`, so
+        // the chain table is capped at the window itself: 19 becomes 18. (The tree strategies read
+        // `chainLog - 1` and would keep 19 here.)
+        assert_eq!(row.chain_log, Some(19));
+        assert_eq!(windowed.chain_log, Some(18));
+
+        // A window that already accommodates the row leaves it alone.
+        let unchanged = row.with_window_log(21);
+        assert_eq!(unchanged.hash_log, row.hash_log);
+        assert_eq!(unchanged.chain_log, row.chain_log);
+    }
 
     /// The table, spelled out. `from_level` is a transcription of what the encoder did before this
     /// type existed, so the test asserts the transcription rather than deriving it from the same

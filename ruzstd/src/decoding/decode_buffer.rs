@@ -74,6 +74,17 @@ impl DecodeBuffer {
         self.total_output_counter += data.len() as u64;
     }
 
+    /// How many bytes this frame has produced so far, across every block.
+    ///
+    /// Not the same as `buffer.len()`, which is the ring buffer's current occupancy: the decoder
+    /// hands `execute_sequences` a fresh output buffer per block, so a position measured from
+    /// `buffer.len()` restarts at zero at every block boundary. Anything that needs a frame offset -
+    /// the sequence dump above all - has to read this counter instead.
+    #[allow(dead_code)]
+    pub fn total_output(&self) -> u64 {
+        self.total_output_counter
+    }
+
     pub fn repeat(&mut self, offset: usize, match_length: usize) -> Result<(), DecodeBufferError> {
         if offset > self.buffer.len() {
             self.repeat_from_dict(offset, match_length)

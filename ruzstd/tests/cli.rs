@@ -236,6 +236,46 @@ fn adapt_gives_the_frame_the_reference_window() {
     }
 }
 
+/// `badUsage` prints the short usage block only when the display level has reached 2
+/// (`zstdcli.c:324-328`), and the level is the one the parser has reached, not the final one. So
+/// `-q --bogus` prints the one line, `--bogus -q` prints the block as well, and `-qq` prints
+/// nothing at all. All three shapes measured against `/tmp/ref-nomt/zstd`.
+#[test]
+fn a_refused_key_prints_the_usage_the_way_the_reference_does() {
+    let scratch = Scratch::new("bad-usage");
+    scratch.input("tmp", 1024);
+
+    let quiet_first = run(&scratch, &["-q", "--bogus-flag", "-c", "tmp"]);
+    assert_eq!(1, code(&quiet_first));
+    assert_eq!(
+        "Incorrect parameter: --bogus-flag \n",
+        stderr(&quiet_first),
+        "-q before the refused key leaves the one line and no usage block"
+    );
+
+    let quiet_after = run(&scratch, &["--bogus-flag", "-q", "-c", "tmp"]);
+    assert_eq!(1, code(&quiet_after));
+    assert!(
+        stderr(&quiet_after).lines().count() > 20,
+        "-q after the refused key does not take the block back: {}",
+        stderr(&quiet_after).lines().count()
+    );
+    assert!(
+        stderr(&quiet_after).starts_with("Incorrect parameter: --bogus-flag \n"),
+        "{}",
+        stderr(&quiet_after)
+    );
+
+    // `-qq` is level 0, and `DISPLAYLEVEL(1, ...)` prints nothing there - not the line either.
+    let twice = run(&scratch, &["-qq", "--bogus-flag", "-c", "tmp"]);
+    assert_eq!(1, code(&twice));
+    assert!(
+        stderr(&twice).is_empty(),
+        "-qq silences the refusal itself: {:?}",
+        stderr(&twice)
+    );
+}
+
 /// `zstd -99 -f tmp` (line 168) and `zstd -5000000000` (line 169): a level above the maximum is
 /// reduced with the reference's warning, and a number that does not fit is an error.
 #[test]
@@ -511,34 +551,39 @@ fn a_corrupted_checksum_is_detected() {
 
 /// A refused run creates no output file.
 ///
-/// The `--long` check used to run after `File::create`, so a refusal left a zero-length `.zst`
-/// behind - a file that a caller ignoring the exit status reads as a valid empty frame. The check
-/// now runs before the sink exists, and this pins that: the refusal is the run, and the run leaves
-/// nothing behind.
+/// The check used to run after `File::create`, so a refusal left a zero-length `.zst` behind - a
+/// file that a caller ignoring the exit status reads as a valid empty frame. The refusal now runs
+/// before the sink exists, and this pins that: the refusal is the run, and the run leaves nothing
+/// behind.
 ///
-/// Level 13 on a source **larger than the window** is `btopt`, where this port does not implement
-/// long-distance matching, so the refusal is predictable; level 3 on the same source is `greedy`,
-/// which does, and it must still write its file.
-///
-/// The size is part of the precondition, not incidental: `--long` is honoured whenever the window
-/// covers the whole source, because the reference's own frame is byte-identical there (measured -
-/// see `set_long_distance_matching`). A 12-byte file therefore no longer refuses at level 13, which
-/// is what this test used to assume.
+/// The refusal exercised here is `--rsyncable` with an explicitly single-threaded run, which is the
+/// other frame-affecting refusal and, like `--long` used to be, is decided before any file work.
+/// `--long` on a source larger than the window is no longer refused: every strategy now takes the
+/// flag (`fast` and `dfast` through the literal-segment path, the optimal parsers through
+/// `OptLdm`), so the same 400 000-byte source at `-16` writes a frame rather than failing. The
+/// frame on that corner is not byte-identical to the reference's yet - see `docs/ldm-parity.md` -
+/// but producing it is what the reference does, and refusing it made the two CLI's behaviour
+/// diverge on the exit status as well.
 #[test]
 fn a_refused_run_leaves_no_output_file() {
     let scratch = Scratch::new("refusal-leaves-no-output");
-    // 400 000 bytes is past `--long=18`'s 262 144-byte window, so the optimal parser really would
-    // have had long matches to carry and cannot be given them.
     let big: Vec<u8> = (0..400_000u32).map(|i| (i % 251) as u8).collect();
     fs::write(scratch.path.join("big.bin"), &big).expect("write");
 
     let refused = run(
         &scratch,
-        &["-f", "-16", "--long=18", "big.bin", "-o", "big.zst"],
+        &[
+            "-f",
+            "--rsyncable",
+            "--single-thread",
+            "big.bin",
+            "-o",
+            "big.zst",
+        ],
     );
     assert_eq!(Some(1), refused.status.code(), "refusal fails the run");
     assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("--long refused"),
+        String::from_utf8_lossy(&refused.stderr).contains("Rsyncable mode is not compatible"),
         "the refusal must say why: {}",
         String::from_utf8_lossy(&refused.stderr)
     );
@@ -547,8 +592,8 @@ fn a_refused_run_leaves_no_output_file() {
         "a refusal must not leave a truncated frame behind"
     );
 
-    // The same source at a level whose strategy can carry long matches still writes its output,
-    // so the refusal is about this level and not about `--long` in general.
+    // `--long` is accepted for every strategy now, including the optimal parser on a source past
+    // the window. Both runs must write a non-empty frame.
     let accepted = run(
         &scratch,
         &["-f", "-3", "--long=18", "big.bin", "-o", "big3.zst"],
@@ -558,6 +603,24 @@ fn a_refused_run_leaves_no_output_file() {
         scratch
             .path
             .join("big3.zst")
+            .metadata()
+            .is_ok_and(|m| m.len() > 0),
+        "an accepted run writes a non-empty frame"
+    );
+    let optimal = run(
+        &scratch,
+        &["-f", "-16", "--long=18", "big.bin", "-o", "big16.zst"],
+    );
+    assert_eq!(
+        Some(0),
+        optimal.status.code(),
+        "level 16 accepts --long past the window: {}",
+        String::from_utf8_lossy(&optimal.stderr)
+    );
+    assert!(
+        scratch
+            .path
+            .join("big16.zst")
             .metadata()
             .is_ok_and(|m| m.len() > 0),
         "an accepted run writes a non-empty frame"
@@ -1794,7 +1857,7 @@ fn a_failed_decode_leaves_the_fifo_in_place() {
 // The `--fast` axis (ZSTD-4.42): 1.6.0's floor is `ZSTD_minCLevel()` = -131072
 // ---------------------------------------------------------------------------------------------
 
-/// The reference's compression of `file` at `--fast=N`, or `None` when the oracle is absent.
+/// The reference's compression of `file` at `--fast=N`.
 fn reference_frame(reference: &Path, dir: &Path, file: &str, acceleration: i32) -> Vec<u8> {
     let output = Command::new(reference)
         .args([&format!("--fast={}", acceleration), "-q", "-c", file])
@@ -1946,5 +2009,162 @@ fn fast_levels_above_999_match_the_reference_on_non_periodic_input() {
             assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
             assert_eq!(data, decoded.stdout);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `--zstd=` and `--target-compressed-block-size` (ZSTD-4.46)
+// ---------------------------------------------------------------------------------------------
+
+/// `parseCompressionParameters` in the CLI's words: twelve keys, and the resolved row printed at
+/// `-vvvv` with the requested values pasted over it. The reference prints the raw request, not the
+/// post-adjust value, which is why `wlog=23` appears on a 100 000-byte source even though the
+/// frame uses 17.
+#[test]
+fn zstd_parameter_values_reach_the_frame_and_the_verbose_line() {
+    let scratch = Scratch::new("zstd-params");
+    scratch.input("data", 100_000);
+    let args = [
+        "-vvvv",
+        "--single-thread",
+        "-3",
+        "--zstd=wlog=23,clog=23,hlog=22,slog=6,mml=3,tlen=48,strat=6",
+        "-c",
+        "data",
+    ];
+    let ours = run(&scratch, &args);
+    assert_eq!(0, code(&ours), "{}", stderr(&ours));
+    let line = stderr(&ours)
+        .lines()
+        .find(|line| line.starts_with("--zstd="))
+        .expect("the parameter line")
+        .to_string();
+    assert_eq!(
+        "--zstd=wlog=23,clog=23,hlog=22,slog=6,mml=3,tlen=48,strat=6",
+        line
+    );
+
+    // The frame is the reference's, byte for byte, when the checkout has it.
+    if let Some(reference) = reference_binary() {
+        let theirs = Command::new(reference)
+            .args(args)
+            .current_dir(&scratch.path)
+            .output()
+            .expect("reference binary");
+        assert_eq!(0, code(&theirs), "{}", stderr(&theirs));
+        assert_eq!(theirs.stdout, ours.stdout, "the frame must match");
+        let their_line = stderr(&theirs)
+            .lines()
+            .find(|line| line.starts_with("--zstd="))
+            .expect("the reference's parameter line")
+            .to_string();
+        assert_eq!(their_line, line, "the parameter line must match");
+    }
+
+    // Our decoder reads it back.
+    let decoded = run_in(&scratch.path, &["-d", "-q", "-c"], Some(&ours.stdout));
+    assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+    assert_eq!(fs::read(scratch.file("data")).unwrap(), decoded.stdout);
+}
+
+/// A key the reference does not know is `badUsage` (exit 1, usage block); a value outside the
+/// library's bounds is `zstd: error 11 : Parameter is out of bound` and exit 11. The two are
+/// different interfaces and a script can tell them apart.
+#[test]
+fn zstd_parameter_errors_keep_the_reference_exit_codes() {
+    let scratch = Scratch::new("zstd-param-errors");
+    scratch.input("data", 4096);
+    for text in ["--zstd=foo", "--zstd=bogus=1", "--zstd=", "--zstd=wlog=18,"] {
+        let output = run(&scratch, &[text, "-c", "data"]);
+        assert_eq!(1, code(&output), "{text}: {}", stderr(&output));
+        assert!(
+            stderr(&output).starts_with(&format!("Incorrect parameter: {text} \n")),
+            "{text}: {}",
+            stderr(&output)
+        );
+    }
+    for text in ["--zstd=mml=1", "--zstd=strat=99", "--zstd=wlog=9"] {
+        let output = run(&scratch, &[text, "-c", "data"]);
+        assert_eq!(11, code(&output), "{text}: {}", stderr(&output));
+        assert_eq!(
+            "zstd: error 11 : Parameter is out of bound \n",
+            stderr(&output),
+            "{text}"
+        );
+    }
+    // An empty value is zero, which is "not set": the reference accepts it silently.
+    let output = run(&scratch, &["--zstd=wlog=", "-c", "data"]);
+    assert_eq!(0, code(&output), "{}", stderr(&output));
+    assert!(stderr(&output).is_empty());
+}
+
+/// `--target-compressed-block-size=1024` is clamped to the library's 1340-byte floor, splits one
+/// match pass into several blocks and stays decodable. The reference's own
+/// `compression/golden.sh` compresses with the flag and then tests every file, which is what this
+/// reproduces on one input.
+#[test]
+fn target_compressed_block_size_splits_and_decodes() {
+    let scratch = Scratch::new("target-block");
+    // Half zeros, half pseudo-random bytes: compressible enough that the row finds matches, and
+    // not so compressible that the whole 100 KB block fits under one 1340-byte target.
+    let mut state = 1_234_567_891u32;
+    let data: Vec<u8> = (0..100_000)
+        .map(|_| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            if (state >> 16) & 1 == 0 {
+                0
+            } else {
+                (state >> 8) as u8
+            }
+        })
+        .collect();
+    let input = scratch.file("data");
+    fs::write(&input, &data).expect("write input");
+    let original = data.clone();
+
+    let plain = run(&scratch, &["--single-thread", "-3", "-c", "data"]);
+    assert_eq!(0, code(&plain), "{}", stderr(&plain));
+    let targeted = run(
+        &scratch,
+        &[
+            "--single-thread",
+            "-3",
+            "--target-compressed-block-size=1024",
+            "-c",
+            "data",
+        ],
+    );
+    assert_eq!(0, code(&targeted), "{}", stderr(&targeted));
+    assert_ne!(
+        plain.stdout, targeted.stdout,
+        "the flag must change the block layout"
+    );
+
+    let decoded = run_in(&scratch.path, &["-d", "-q", "-c"], Some(&targeted.stdout));
+    assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+    assert_eq!(original, decoded.stdout);
+
+    // The reference decodes it too.
+    if let Some(reference) = reference_binary() {
+        let mut child = Command::new(reference)
+            .args(["-d", "-q", "-c"])
+            .current_dir(&scratch.path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("reference binary");
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&targeted.stdout)
+                .expect("write the frame");
+        }
+        let decoded = child.wait_with_output().expect("reference must finish");
+        assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+        assert_eq!(original, decoded.stdout);
     }
 }

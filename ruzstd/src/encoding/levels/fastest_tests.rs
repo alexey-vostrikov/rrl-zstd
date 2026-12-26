@@ -133,3 +133,37 @@ fn xorshift(len: usize) -> Vec<u8> {
     data.truncate(len);
     data
 }
+
+/// A short all-equal block after the frame's first one is raw, not RLE.
+///
+/// `ZSTD_buildSeqStore` returns before any matcher runs when
+/// `srcSize < MIN_CBLOCK_SIZE + blockHeader + 2` (seven bytes), and the caller writes the block
+/// raw. The RLE rule sits after the compressed result, so it must not see these blocks at all.
+/// Measured against the reference at levels 1 and 3 and at `--fast=50`: tails of 1..6 zeros after
+/// 128 KiB of random data are raw there, and 7 and more are RLE.
+#[test]
+fn an_all_equal_block_below_seven_bytes_is_raw() {
+    let history = xorshift(128 * 1024);
+    for tail in 1..=6usize {
+        let mut data = history.clone();
+        data.extend(core::iter::repeat_n(0u8, tail));
+        let frame = compress_to_vec(data.as_slice(), CompressionLevel::numeric(1));
+        let kinds = block_types(&frame);
+        assert_eq!(
+            kinds.last(),
+            Some(&BlockKind::Raw),
+            "a {tail}-byte equal tail must be raw, got {kinds:?}"
+        );
+    }
+    for tail in [7usize, 8, 16] {
+        let mut data = history.clone();
+        data.extend(core::iter::repeat_n(0u8, tail));
+        let frame = compress_to_vec(data.as_slice(), CompressionLevel::numeric(1));
+        let kinds = block_types(&frame);
+        assert_eq!(
+            kinds.last(),
+            Some(&BlockKind::Rle),
+            "a {tail}-byte equal tail must be RLE, got {kinds:?}"
+        );
+    }
+}

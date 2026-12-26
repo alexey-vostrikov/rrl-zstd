@@ -51,7 +51,9 @@ pub use match_generator::MatchGeneratorDriver;
 /// The matcher's deterministic counters, for measuring what a change costs without timing it.
 /// Empty when the `instrumentation` feature is off.
 pub use match_generator::counters;
-pub use parameters::{CompressionParameters, Strategy, MAX_WINDOW_BLOCKS};
+pub use parameters::{
+    CompressionParameterOverrides, CompressionParameters, Strategy, MAX_WINDOW_BLOCKS,
+};
 
 use crate::io::{Read, Write};
 use alloc::vec::Vec;

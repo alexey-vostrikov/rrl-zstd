@@ -89,7 +89,19 @@ pub(crate) struct FrameRun {
     remaining: Option<u64>,
     /// Bytes already read that belong to the *next* block, because the splitter cut the previous
     /// one before its end.
+    ///
+    /// Such a remainder is a block of its own, not a prefix to be padded back up to 128 KiB: the
+    /// reference's `ZSTD_compress_frameChunk` advances `ip` by the chosen `blockSize` and loops on
+    /// the rest of the *same* call, where `remaining < 128 KiB` makes `ZSTD_optimalBlockSize`
+    /// return it whole. Reading more source into it would put the cut 64 KiB into the wrong place
+    /// for every following block.
     carried: alloc::vec::Vec<u8>,
+    /// Whether the carried remainder is the frame's last block, decided when the cut was made.
+    ///
+    /// The read that produced the split block already knows whether the source ended there
+    /// (`last_block`), and the remainder inherits that answer; it must not be re-derived by
+    /// reading, because reading is exactly what this path does not do.
+    carried_last: bool,
     /// The reference's `savings`: source bytes consumed minus compressed bytes produced, over the
     /// whole frame. `ZSTD_optimalBlockSize` only splits once the frame has saved at least three
     /// bytes, which is why the first block of every frame stays whole.
@@ -128,6 +140,7 @@ impl Default for FrameRun {
             phase: FramePhase::Start,
             remaining: None,
             carried: alloc::vec::Vec::new(),
+            carried_last: false,
             stream_in: alloc::vec::Vec::new(),
             stream_mode: false,
             queued_from: 0,
@@ -269,6 +282,22 @@ pub(crate) struct CompressState<M: Matcher> {
     /// The id written into the frame header so a decoder can pick the same dictionary. `None` is a
     /// frame that needs none, which is what a raw-content dictionary carries - it has no id.
     pub(crate) dictionary_id: Option<u32>,
+    /// `ZSTD_c_targetCBlockSize`, zero when the parameter is not set.
+    ///
+    /// A non-zero value asks the block encoder to divide one match pass into blocks whose
+    /// compressed size is around this many bytes. The reference does that in its super-block
+    /// path; this port does it by choosing partition boundaries in
+    /// `blocks::compressed::compress_block_split`.
+    pub(crate) target_c_block_size: u32,
+    /// The four `ZSTD_c_ldm*` parameters as `--zstd=` named them, zero meaning "derive it".
+    ///
+    /// Stored rather than applied here because they only mean anything when LDM is on, and
+    /// `--long` is what turns it on. `LdmParams::adjust` then fills the zeros exactly as
+    /// `ZSTD_ldm_adjustParameters` does.
+    pub(crate) ldm_hash_log: u32,
+    pub(crate) ldm_min_match: u32,
+    pub(crate) ldm_bucket_size_log: u32,
+    pub(crate) ldm_hash_rate_log: u32,
     /// How many blocks this frame has already written.
     ///
     /// Only one decision needs it: whether a block is the frame's first, because the reference
@@ -314,6 +343,11 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
                 history: None,
                 dictionary_id: None,
                 blocks_written: 0,
+                target_c_block_size: 0,
+                ldm_hash_log: 0,
+                ldm_min_match: 0,
+                ldm_bucket_size_log: 0,
+                ldm_hash_rate_log: 0,
             },
             #[cfg(feature = "hash")]
             hasher: XxHash64::with_seed(0),
@@ -474,6 +508,49 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         self.content_size = enabled;
     }
 
+    /// Apply `--zstd=` to the matched parameters, then rebuild the match window from them.
+    ///
+    /// The row was already chosen for the source by the constructor, which is the reference's
+    /// first step; [`CompressionParameters::with_overrides`] does the remaining two, the override
+    /// and the second `ZSTD_adjustCParams_internal`. The matcher is rebuilt here rather than at
+    /// the next frame because `-vvvv` prints the result before any block is encoded.
+    pub fn set_compression_parameter_overrides(
+        &mut self,
+        overrides: &crate::encoding::parameters::CompressionParameterOverrides,
+    ) {
+        let parameters = self
+            .state
+            .parameters
+            .with_overrides(overrides, self.state.src_size);
+        Self::set_matcher_window(&mut self.state.matcher, &parameters);
+        self.state.parameters = parameters;
+    }
+
+    /// The four `ZSTD_c_ldm*` parameters `--zstd=` can name, zero meaning "derive it".
+    ///
+    /// They take effect when `--long` turns LDM on; setting them without it is what the reference
+    /// does too - the values are stored in the prefs and never reach a matcher that is off.
+    pub fn set_ldm_parameters(
+        &mut self,
+        hash_log: u32,
+        min_match: u32,
+        bucket_size_log: u32,
+        hash_rate_log: u32,
+    ) {
+        self.state.ldm_hash_log = hash_log;
+        self.state.ldm_min_match = min_match;
+        self.state.ldm_bucket_size_log = bucket_size_log;
+        self.state.ldm_hash_rate_log = hash_rate_log;
+    }
+
+    /// `ZSTD_c_targetCBlockSize`: aim for compressed blocks of about `target` bytes.
+    ///
+    /// Zero turns the behaviour off. The value is the user's; the reference's floor and ceiling
+    /// are checked by the CLI before this is called.
+    pub fn set_target_c_block_size(&mut self, target: u32) {
+        self.state.target_c_block_size = target;
+    }
+
     /// `--long=N`: turn the reference's long-distance matcher on with a window of `2^N` bytes.
     ///
     /// What the reference does for this flag is three things (`zstdcli.c:1155`): set
@@ -482,91 +559,90 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
     /// they must agree, or the matcher emits an offset the declared window cannot express - and
     /// derives the LDM parameters from the strategy the way `ZSTD_ldm_adjustParameters` does.
     ///
-    /// Two things are still refused rather than approximated, and both abort: a window above
-    /// [`crate::encoding::match_generator::MAX_WINDOW_BLOCKS`] blocks, and a strategy the matcher
-    /// cannot cut into segments - `fast`, `dfast` and the optimal parsers. See the assertions below
-    /// for why each is a refusal and not a fallback.
+    /// One thing is still refused rather than approximated: a window above
+    /// [`crate::encoding::match_generator::MAX_WINDOW_BLOCKS`] blocks, because the matcher cannot
+    /// build one and clamping it would advertise a window the search cannot fill. Every strategy
+    /// takes the flag: below `btlazy2` the long matches are cut into literal segments and stored
+    /// verbatim, and from `btopt` up they are offered to the optimal parser as candidates
+    /// (`OptLdm`), which is the reference's `ms->ldmSeqStore`.
     pub fn set_long_distance_matching(&mut self, window_log: u32) {
-        // The window is clamped to the source, as the reference clamps it: `ZSTD_adjustCParams_internal`
-        // does `if (cPar.windowLog > srcLog) cPar.windowLog = srcLog` for any source smaller than its
-        // `maxWindowResize`, so `--long` (27) on a 65 KiB file is a 17-bit window on both sides, not a
-        // 128 MiB one. Without this the frame header advertises a window the input cannot fill and the
-        // frame differs from the reference's before a single byte is compressed - and the matcher's
-        // window-block array is sized from the flag rather than from the input.
-        let window_log = match self.state.src_size {
+        // The window is clamped to the source, as the reference clamps it. `--long=N` is
+        // `ZSTD_c_windowLog = N` plus `ZSTD_c_enableLongDistanceMatching = 1`, and
+        // `ZSTD_getCParamsFromCCtxParams` raises the *default* to `ZSTD_LDM_DEFAULT_WINDOW_LOG`
+        // (27) only when the caller named no window; the explicit `N` wins. Then
+        // `ZSTD_adjustCParams_internal` does `if (cPar.windowLog > srcLog) cPar.windowLog = srcLog`
+        // with `srcLog = MAX(ZSTD_HASHLOG_MIN, highbit32(srcSize - 1) + 1)`, and finally raises it
+        // to `ZSTD_WINDOWLOG_ABSOLUTEMIN` (10). So `--long=18` on a 10 KiB file is a 14-bit
+        // window on both sides, and on a 65 KiB file a 17-bit one.
+        //
+        // The floor used to be 17 here, because the matcher's window was expressed as a whole
+        // number of 128 KiB blocks. That made three *other* parameters disagree with the
+        // reference on every source under 128 KiB: `hashLog` was capped at 18 instead of 15, the
+        // row finder was switched on (`windowLog > 14`) when the reference leaves it off, and the
+        // optimal parser's block splitter was switched on (`windowLog >= 17`) when the reference
+        // leaves that off too. Measured at level 19 on 10 KiB: the reference's frame with
+        // `--long=18` is `6676c9b5`, byte-identical to its frame without the flag, while this
+        // port's was `f1240a66` - the whole difference being the 17-bit window.
+        let effective_window_log = match self.state.src_size {
             Some(size) if size > 0 => {
+                const HASH_LOG_MIN: u32 = 6;
+                const WINDOW_LOG_ABSOLUTEMIN: u32 = 10;
                 // `size - 1` is zero for a one-byte source, and `ilog2(0)` panics: measured as a
-                // crash on `determinism/basic.sh`'s `g1` file with `--long`. A source that small
-                // has a zero-bit window, which the `.max(17)` below raises to the matcher's floor.
-                let src_log = if size <= 1 { 0 } else { (size - 1).ilog2() + 1 };
-                window_log.min(src_log.max(17))
+                // crash on `determinism/basic.sh`'s `g1` file with `--long`.
+                let src_log = if size < (1u64 << HASH_LOG_MIN) {
+                    HASH_LOG_MIN
+                } else {
+                    (size - 1).ilog2() + 1
+                };
+                window_log.min(src_log).max(WINDOW_LOG_ABSOLUTEMIN)
             }
             _ => window_log,
         };
         // Refused rather than silently weaker: the matcher cannot build a window above its block
         // array, and clamping that would advertise a window the search cannot fill.
-        let blocks = 1usize << window_log.saturating_sub(17);
+        let blocks = if effective_window_log >= 17 {
+            1usize << (effective_window_log - 17)
+        } else {
+            1
+        };
         assert!(
             blocks <= crate::encoding::match_generator::MAX_WINDOW_BLOCKS,
-            "--long={window_log} needs a {blocks}-block window, and the matcher builds at most {} \
+            "--long={effective_window_log} needs a {blocks}-block window, and the matcher builds at most {} \
              (window log {})",
             crate::encoding::match_generator::MAX_WINDOW_BLOCKS,
             17 + crate::encoding::match_generator::MAX_WINDOW_BLOCKS.trailing_zeros(),
         );
-        // The strategy: `fast` and `dfast` run one whole-block pass and have no per-position loop
-        // for the long matches to cut into segments. Above `btlazy2` the reference offers them to
-        // the optimal parser as candidates; `OptLdm` does that, but the frame it produces still
-        // differs from the reference's, so this refuses until the difference is closed rather than
-        // writing a frame that is merely close.
-        // The strategy: `fast` and `dfast` run one whole-block pass and have no per-position loop
-        // for the long matches to cut into segments. Above `btlazy2` the reference offers them to
-        // the optimal parser as candidates; `OptLdm` does that, but the frame it produces still
-        // differs from the reference's.
-        //
-        // The exception is not a loophole but a measurement: when the window covers the whole
-        // source, the long-distance matcher has nothing to add, and the reference's own frame is
-        // byte-identical with and without `--long`. Measured on `datagen` output at levels 13, 14,
-        // 16 and 19: identical for every size up to the requested window (4 KiB .. 256 KiB with
-        // `--long=18`), different from 512 KiB up, and on 8 MiB `--long=27` is identical again
-        // while `--long=18` differs. So `--long` is honoured there by *not* engaging the matcher -
-        // which is exactly what it does on the reference side too, visibly or not.
-        let strategy = self.state.parameters.strategy;
-        let covered = self
-            .state
-            .src_size
-            .is_some_and(|size| size <= (1u64 << window_log.min(31)));
-        assert!(
-            covered
-                || !matches!(
-                    strategy,
-                    crate::encoding::parameters::Strategy::BtOpt
-                        | crate::encoding::parameters::Strategy::BtUltra
-                        | crate::encoding::parameters::Strategy::BtUltra2
-                        | crate::encoding::parameters::Strategy::None
-                ),
-            "long-distance matching is not yet equal to the reference for the {strategy:?} strategy",
-            strategy = strategy,
-        );
+        // Every strategy takes the flag, as the reference does: `ZSTD_ldm_blockCompress` has one
+        // path below `btopt` (cut the block at each long match and store the match verbatim) and one
+        // from `btopt` up (set `ms->ldmSeqStore` and let the optimal parser price the candidates).
+        // The window is *not* required to be narrower than the source either; when it covers the
+        // source the matcher still runs, and on compressible input its frame still differs from the
+        // one without the flag - measured at level 1 on 10 KiB: `c64b5f51` without and `ff6cd15b`
+        // with. Only the strategies and the sizes that were measured against the reference are
+        // claimed here; the known corner is the optimal parser on a source larger than the window,
+        // where the reference's streaming window is non-contiguous and this port's is not (see
+        // `docs/ldm-parity.md`).
 
         self.state.parameters.window_blocks = blocks;
-        self.state.parameters.window_log = 17 + blocks.trailing_zeros();
         // The window is not the only parameter `--long` moves. The reference re-runs
         // `ZSTD_adjustCParams_internal` after the window is set by hand, and that pass shrinks
-        // `hashLog` to at most `windowLog + 1`; without it the row table stays sized for the window
-        // the level would have had, which is a real difference and not a memory one - see
+        // `hashLog` to at most `windowLog + 1` and `chainLog` to the window; without it the row
+        // table stays sized for the window the level would have had, which is a real difference
+        // and not a memory one - see
         // [`crate::encoding::parameters::CompressionParameters::with_window_log`].
-        let window_log = self.state.parameters.window_log;
-        self.state.parameters = self.state.parameters.with_window_log(window_log);
-        self.state.matcher.set_window_blocks(blocks);
+        self.state.parameters = self.state.parameters.with_window_log(effective_window_log);
+        self.state.parameters.window_log = effective_window_log;
+        self.state
+            .matcher
+            .set_window_size(1usize << effective_window_log);
 
-        let mut ldm = crate::encoding::ldm::LdmParams::new(self.state.parameters.window_log);
+        let mut ldm = crate::encoding::ldm::LdmParams::new(effective_window_log);
+        ldm.hash_log = self.state.ldm_hash_log;
+        ldm.min_match_length = self.state.ldm_min_match;
+        ldm.bucket_size_log = self.state.ldm_bucket_size_log;
+        ldm.hash_rate_log = self.state.ldm_hash_rate_log;
         ldm.adjust(self.state.parameters.strategy.reference_id());
-        // Not engaged when the window covers the source: the reference's frame is byte-identical
-        // there with and without `--long` (see the measurement above), so engaging a matcher that
-        // still differs from it could only make the frame worse than the reference's own answer.
-        if !covered {
-            self.state.matcher.set_ldm(Some(ldm));
-        }
+        self.state.matcher.set_ldm(Some(ldm));
     }
 
     /// Turn the long-distance matcher off again, which is the reference's default.
@@ -675,6 +751,11 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 history: None,
                 dictionary_id: None,
                 blocks_written: 0,
+                target_c_block_size: 0,
+                ldm_hash_log: 0,
+                ldm_min_match: 0,
+                ldm_bucket_size_log: 0,
+                ldm_hash_rate_log: 0,
             },
             compression_level,
             #[cfg(feature = "hash")]
@@ -819,6 +900,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         }
         frame.remaining = self.state.src_size;
         frame.carried.clear();
+        frame.carried_last = false;
         frame.queued_from = 0;
         frame.savings = 0;
         // A reused compressor starts a new frame with no blocks behind it, which is what the
@@ -829,16 +911,13 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             frame.block_index = 0;
         }
         // The splitter keeps two 4 KiB tables; built only for the strategies that use it, so a level
-        // that never splits does not pay to zero them on every frame. `PreSplit` also carries the
-        // `FromBorders` case, which is not ported: it stands for a strategy the reference does
-        // split, so pretending it never splits (a bare `None`) would hide the divergence.
+        // that never splits does not pay to zero them on every frame.
         let presplit_mode =
             crate::encoding::presplit::presplit_mode(self.state.parameters.strategy);
         frame.split_level = match presplit_mode {
             crate::encoding::presplit::PreSplit::ByChunks(level) => Some(level),
-            // `fromBorders` is `ZSTD_splitBlock(0)`; it is the cheap border comparison that levels
-            // 1 and 2 use, so leaving it unsplit keeps every `fast` block a whole 128 KiB where the
-            // reference cuts it at 32, 64 or 96 KiB.
+            // `fromBorders` is `ZSTD_splitBlock(0)`, the border comparison that every `fast` level
+            // uses. It cuts at 32, 64 or 96 KiB, so a `fast` block is not always 128 KiB.
             crate::encoding::presplit::PreSplit::FromBorders => Some(0),
             crate::encoding::presplit::PreSplit::Never => None,
         };
@@ -852,11 +931,11 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
 
     /// Step two: fill one block's worth of source and say whether it ends the frame.
     ///
-    /// This is the top of the old loop body, unchanged in order: size the buffer from the pledge,
-    /// put back the bytes a previous cut carried, read until the buffer is full or the source ends,
-    /// and let the pre-splitter cut where the reference cuts. The cut is what makes the parser's
-    /// block match the reference's - without it a match crossing that boundary is one sequence here
-    /// and two there.
+    /// This is the top of the old loop body, unchanged in order: return a split remainder if one
+    /// is waiting, otherwise size the buffer from the pledge, read until it is full or the source
+    /// ends, and let the pre-splitter cut where the reference cuts. The cut is what makes the
+    /// parser's block match the reference's - without it a match crossing that boundary is one
+    /// sequence here and two there.
     ///
     /// `end_input` says whether more source will arrive after what is already buffered. The
     /// blocking path always answers yes, because it reads its `Read` to end-of-file. The streaming
@@ -875,39 +954,37 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // because the decoder rejects that. For every production window this is 128 KiB and nothing
         // changes; it only narrows where `--size-hint` narrows the window.
         let block_size = matcher.block_size();
+        // A split remainder is a block, not a prefix. `ZSTD_compress_frameChunk` advances `ip` by
+        // the `blockSize` that `ZSTD_optimalBlockSize` chose and loops over the rest of the same
+        // call; with `remaining < 128 KiB` the next decision is `MIN(srcSize, blockSizeMax)`, so
+        // the rest goes out immediately as a shorter block. Padding it back up to 128 KiB from the
+        // next source chunk moves every later block boundary by the cut (measured on `real.c`,
+        // `--fast=100`: 10 blocks here against 12 in the reference, first differing at block 5,
+        // 97 507 against 52 408 bytes).
+        if !frame.carried.is_empty() {
+            let data = core::mem::take(&mut frame.carried);
+            return Ok(Some((data, frame.carried_last)));
+        }
         // Nothing to encode yet: a streamed frame only makes a block when a full one is available,
         // unless the caller said the input has ended. Returning here rather than filling a short
         // buffer is what avoids both a wrong block boundary and a 128 KiB allocation per call.
-        if frame.stream_mode
-            && !end_input
-            && frame.carried.len() + frame.stream_in.len() < block_size
-        {
+        if frame.stream_mode && !end_input && frame.stream_in.len() < block_size {
             return Ok(None);
         }
-        let carried_len = frame.carried.len();
-        // The reference's `blockSize = min(128 KB, remaining)`, where `remaining` counts from
-        // the current position - carry and unread source together. Sizing the buffer from the
-        // carry alone is wrong: after a cut the carry can be longer than what the pledge still
-        // leaves, and a buffer of `max(pledge_left, carry)` fills up to the carry without
-        // reading anything, so the block comes out short and the next one is never split.
+        // The reference's `blockSize = min(128 KB, remaining)`, where `remaining` counts the
+        // unread source from the current position.
         let mut uncompressed_data = match frame.remaining {
             Some(left) => {
-                let room = block_size.saturating_sub(carried_len);
-                let wanted = carried_len
-                    + if left < room as u64 {
-                        left as usize
-                    } else {
-                        room
-                    };
+                let wanted = if left < block_size as u64 {
+                    left as usize
+                } else {
+                    block_size
+                };
                 matcher.get_next_space_sized(wanted)
             }
             None => matcher.get_next_space_sized(block_size),
         };
-        if carried_len > 0 {
-            uncompressed_data[..carried_len].copy_from_slice(&frame.carried);
-            frame.carried.clear();
-        }
-        let mut read_bytes = carried_len;
+        let mut read_bytes = 0;
         let mut last_block = false;
         if frame.stream_mode {
             // The caller's bytes first, then nothing: in this mode the source is not read at all,
@@ -940,7 +1017,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // close the frame here, or the loop would read one more (empty) block and the frame
         // would carry a block the reference does not emit.
         if let Some(left) = frame.remaining.as_mut() {
-            *left = left.saturating_sub((read_bytes - carried_len) as u64);
+            *left = left.saturating_sub(read_bytes as u64);
             if *left == 0 {
                 last_block = true;
             }
@@ -959,6 +1036,9 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 if at < read_bytes {
                     frame.carried = uncompressed_data.split_off(at);
                     uncompressed_data.truncate(at);
+                    // The cut piece is never the last block, and the remainder inherits the
+                    // frame-ending answer the read just produced.
+                    frame.carried_last = last_block;
                     last_block = false;
                 }
             }
@@ -1230,6 +1310,91 @@ mod tests {
     /// Four sizes rather than `1..=MAX_WINDOW_BLOCKS`: each iteration allocates and compresses
     /// `blocks * 128 KiB`, so the full sweep is 136 blocks of work for four distinct header
     /// values. The set below still covers the endpoints of the guard.
+    /// `--long=N` is an explicit `windowLog` override followed by the same shrink-to-source pass as
+    /// any other row. The floor used to be one 128 KiB block, which made `hashLog` 18 instead of 15
+    /// on a 10 KiB source and switched the row finder and the block splitter on where the reference
+    /// leaves them off; level 19 then produced `f1240a66` where the reference's frame is
+    /// `6676c9b5` - the same bytes as its no-`--long` frame.
+    #[test]
+    fn the_long_window_is_the_one_the_reference_resolves() {
+        use crate::encoding::parameters::CompressionParameters;
+        use crate::encoding::CompressionLevel;
+        // (source size, level, `--long=N`, expected `windowLog`, expected `hashLog`)
+        let cases = [
+            (10_000u64, 1, 18u32, 14u32, Some(15u32)),
+            (10_000, 19, 18, 14, Some(15)),
+            (100_000, 1, 18, 17, Some(13)),
+            (100_000, 19, 18, 17, Some(17)),
+            (1_000_000, 1, 18, 18, Some(14)),
+            (1_000_000, 1, 21, 20, Some(14)),
+            // A source under `ZSTD_WINDOWLOG_ABSOLUTEMIN` still gets a 10-bit window, which the
+            // matcher serves from one block. The old floor of 17 reported 17 here.
+            (512, 1, 18, 10, Some(11)),
+        ];
+        for (size, level, long, window_log, hash_log) in cases {
+            let mut compressor: FrameCompressor<&[u8], Vec<u8>, _> =
+                FrameCompressor::with_source_size(CompressionLevel::numeric(level), size);
+            compressor.set_long_distance_matching(long);
+            let parameters: &CompressionParameters = compressor.parameters();
+            assert_eq!(
+                window_log, parameters.window_log,
+                "level {level}, {size} bytes, --long={long}: windowLog"
+            );
+            assert_eq!(
+                hash_log, parameters.hash_log,
+                "level {level}, {size} bytes, --long={long}: hashLog"
+            );
+        }
+    }
+
+    /// A pre-split remainder is encoded as a block of its own, not padded back to 128 KiB.
+    ///
+    /// `ZSTD_compress_frameChunk` chooses a `blockSize` for the current call, compresses it and
+    /// loops on the rest of the *same* input chunk. After a cut at 64 KiB the remainder is 64 KiB,
+    /// below the 128 KiB the splitter requires, so it becomes a short block immediately. Carrying
+    /// it into the next chunk instead produced 128 KiB blocks that spanned the boundary; on
+    /// `real.c` at `--fast=100` that was ten blocks against the reference's twelve, diverging from
+    /// block 5 on (97 507 against 52 408 bytes).
+    #[test]
+    fn a_pre_split_remainder_is_its_own_block() {
+        use crate::encoding::CompressionLevel;
+        let block = super::super::match_generator::SLICE_SIZE;
+        // A compressible first block, so the frame has savings and the splitter is consulted.
+        const LINE: &[u8] = b"the quick brown fox jumps over the lazy dog\n";
+        let mut data = Vec::with_capacity(3 * block);
+        data.extend((0..block).map(|i| LINE[i % LINE.len()]));
+        // Halves that share nothing: `fromBorders` cuts this one at exactly 64 KiB.
+        const FIRST: &[u8] = b"log line alpha";
+        const SECOND: &[u8] = b"COMPLETELY DIFFERENT";
+        data.extend((0..block).map(|i| {
+            if i < block / 2 {
+                FIRST[i % FIRST.len()]
+            } else {
+                SECOND[i % SECOND.len()]
+            }
+        }));
+        data.extend((0..block).map(|i| (i.wrapping_mul(37) & 0xff) as u8));
+
+        let mut compressor: FrameCompressor<&[u8], Vec<u8>, _> =
+            FrameCompressor::with_source_size(CompressionLevel::numeric(1), data.len() as u64);
+        compressor.set_source(data.as_slice());
+        let output: Vec<u8> = Vec::new();
+        compressor.set_drain(output);
+        compressor.begin_frame().unwrap();
+        let mut lengths = Vec::new();
+        while let Some((uncompressed, last)) = compressor.read_block(true).unwrap() {
+            lengths.push(uncompressed.len());
+            if compressor.encode_block(uncompressed, last).unwrap() {
+                break;
+            }
+        }
+        assert_eq!(
+            lengths,
+            vec![block, block / 2, block / 2, block],
+            "the cut remainder must be one block, not a prefix of the next 128 KiB"
+        );
+    }
+
     #[test]
     fn window_blocks_change_the_declared_window() {
         let block = super::super::match_generator::SLICE_SIZE;

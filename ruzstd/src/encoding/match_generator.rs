@@ -8802,15 +8802,57 @@ mod window_and_store {
         let block = SLICE_SIZE;
         assert!(!super::MatchGenerator::slides_at(
             WINDOW_START_INDEX,
+            WINDOW_START_INDEX,
             window,
             block
         ));
         // 131 074 is the start of block 1; the buffer still holds it.
-        assert!(!super::MatchGenerator::slides_at(131_074, window, block));
+        assert!(!super::MatchGenerator::slides_at(
+            131_074,
+            WINDOW_START_INDEX,
+            window,
+            block
+        ));
         // 393 218 is block 3: the first non-contiguous one.
-        assert!(super::MatchGenerator::slides_at(393_218, window, block));
-        assert!(!super::MatchGenerator::slides_at(524_290, window, block));
-        assert!(super::MatchGenerator::slides_at(786_434, window, block));
+        assert!(super::MatchGenerator::slides_at(
+            393_218,
+            WINDOW_START_INDEX,
+            window,
+            block
+        ));
+        assert!(!super::MatchGenerator::slides_at(
+            524_290,
+            WINDOW_START_INDEX,
+            window,
+            block
+        ));
+        assert!(super::MatchGenerator::slides_at(
+            786_434,
+            WINDOW_START_INDEX,
+            window,
+            block
+        ));
+        // With history the period starts at the source, not at the frame's first byte. An 8 MiB
+        // prefix shifts every absolute position by 8 388 610, and at a 512 KiB window the source
+        // position 131 072 is not a refill - but the *absolute* position is exactly 13 periods, so
+        // measuring from the frame called it one and reset the insertion cursor. That dropped the
+        // last positions of the previous block from the row table: on the 8 MiB/256 KiB level 5
+        // cell it changed two offsets while the frame stayed the same size.
+        let wide = 512 * 1024;
+        let origin = WINDOW_START_INDEX + 8 * 1024 * 1024;
+        assert!(!super::MatchGenerator::slides_at(
+            origin + 131_072,
+            origin,
+            wide,
+            block
+        ));
+        // The source's own period still fires.
+        assert!(super::MatchGenerator::slides_at(
+            origin + wide + block,
+            origin,
+            wide,
+            block
+        ));
     }
 
     /// `set_window_blocks` multiplies the block count by `slice_size`; a division there gives a
@@ -10971,6 +11013,63 @@ mod window_equals_block {
             key.len() - 1,
             match_len,
             "the shifted copy matches four bytes and differs after"
+        );
+    }
+}
+#[cfg(test)]
+mod dictionary_repeat {
+    use super::{FastWindow, MatchGenerator, Sequence, WINDOW_START_INDEX};
+
+    /// A repeat into a loaded dictionary is not bounded by the window.
+    ///
+    /// `ZSTD_getLowestMatchIndex` answers `window.lowLimit` - the dictionary's first byte - while
+    /// `loadedDictEnd` is set, so the fast extDict loop's `maxRep = curr - dictStartIndex` admits an
+    /// offset wider than the window. This port derived the bound from the block's end instead,
+    /// which zeroed the offset the LDM had just stored: on an 8 MiB patch and a 2 MiB source at
+    /// level 1, every block whose long-distance store came out empty fell back to the ordinary
+    /// search and the frame was 215 165 bytes against the reference's 286.
+    #[test]
+    fn a_repeat_into_a_loaded_dictionary_is_not_bounded_by_the_window() {
+        const W: usize = 64 * 1024;
+        const B: usize = 16 * 1024;
+        // Further back than the window, still inside the dictionary.
+        const OFFSET: usize = W + B;
+
+        let mut state = 0x9e37_79b9u32;
+        let mut dictionary = alloc::vec::Vec::with_capacity(2 * W);
+        for _ in 0..2 * W {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            dictionary.push((state >> 16) as u8);
+        }
+        let from = 2 * W - OFFSET;
+        let source = dictionary[from..from + B].to_vec();
+
+        let mut fast = FastWindow::new(W, 7);
+        fast.append(&dictionary, W);
+        // `ZSTD_loadDictionaryContent`: the whole dictionary is reachable while valid. No table
+        // entry is written, so only the repeat offset can produce a match.
+        fast.dict_low = fast.dropped + WINDOW_START_INDEX;
+        fast.dict_end = fast.dropped + fast.buf.len();
+        fast.append(&source, W);
+        fast.cur_len = source.len();
+
+        let start = fast.buf.len() - fast.cur_len;
+        let iend = fast.buf.len();
+        let mut rep = [OFFSET as u32, 0, 0];
+        let mut matched = 0usize;
+        MatchGenerator::fast_range_in(&mut fast, &mut rep, start, iend, &mut |sequence| {
+            if let Sequence::Triple { match_len, .. } = sequence {
+                matched += match_len;
+            }
+        });
+
+        assert!(
+            matched + 16 >= B,
+            "the repeat into the dictionary was dropped: {} of {} bytes matched",
+            matched,
+            B
         );
     }
 }

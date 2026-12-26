@@ -5,14 +5,18 @@ use crate::{
     encoding::frame_compressor::CompressState,
     encoding::offset_history::code_offset,
     encoding::{Matcher, Sequence},
-    fse::fse_encoder::{build_table_from_data, FSETable, State},
+    fse::fse_encoder::{build_table_from_histogram, FSETable},
     huff0::huff0_encoder,
 };
 
 /// A block of [`crate::common::BlockType::Compressed`]
 pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec<u8>) {
-    let mut literals_vec = Vec::new();
-    let mut sequences = Vec::new();
+    // Both buffers live in the state and are reused across blocks.
+    let mut literals_vec = core::mem::take(&mut state.literals);
+    let mut sequences = core::mem::take(&mut state.sequences);
+    let mut codes = core::mem::take(&mut state.codes);
+    literals_vec.clear();
+    sequences.clear();
     let mut rep_offsets = state.rep_offsets;
     state.matcher.start_matching(|seq| match seq {
         Sequence::Literals { literals } => literals_vec.extend_from_slice(literals),
@@ -52,37 +56,61 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
     } else {
         encode_seqnum(sequences.len(), &mut writer);
 
-        // The symbol codes are needed twice - to choose a table and to write the
-        // bit stream - so build them once instead of walking the sequences twice.
-        let ll_codes = codes(&sequences, |s| encode_literal_length(s.ll).0);
-        let ml_codes = codes(&sequences, |s| encode_match_len(s.ml).0);
-        let of_codes = codes(&sequences, |s| encode_offset(s.of).0);
+        // Each sequence needs three FSE symbols plus the extra bits that go with
+        // them, and both the table choice and the bit stream need them. One pass
+        // computes everything; the previous version derived the codes here and then
+        // re-derived the extra bits inside `encode_sequences`, doing the same
+        // match on the same numbers twice for every sequence.
+        seq_codes_into(&sequences, &mut codes);
 
+        let hist = Histograms::of(&codes);
+        let (first_ll, first_ml, first_of) = match codes.first() {
+            Some(code) => (code.ll, code.ml, code.of),
+            None => (0, 0, 0),
+        };
         let ll_mode = choose_table(
             state.fse_tables.ll_previous.as_ref(),
             Some(&state.fse_tables.ll_default),
             LL_DEFAULT_LOG,
-            &ll_codes,
+            &Stream {
+                codes: &codes,
+                counts: &hist.ll,
+                most_frequent: hist.ll_max,
+                first: first_ll,
+                pick: |c| c.ll,
+            },
             9,
         );
         let ml_mode = choose_table(
             state.fse_tables.ml_previous.as_ref(),
             Some(&state.fse_tables.ml_default),
             ML_DEFAULT_LOG,
-            &ml_codes,
+            &Stream {
+                codes: &codes,
+                counts: &hist.ml,
+                most_frequent: hist.ml_max,
+                first: first_ml,
+                pick: |c| c.ml,
+            },
             9,
         );
         // The default offset table stops at code 28; a block with a larger code
         // cannot be expressed by it at all.
-        let of_default = of_codes
+        let of_default = codes
             .iter()
-            .all(|&code| code as usize <= 28)
+            .all(|c| c.of as usize <= 28)
             .then_some(&state.fse_tables.of_default);
         let of_mode = choose_table(
             state.fse_tables.of_previous.as_ref(),
             of_default,
             OF_DEFAULT_LOG,
-            &of_codes,
+            &Stream {
+                codes: &codes,
+                counts: &hist.of,
+                most_frequent: hist.of_max,
+                first: first_of,
+                pick: |c| c.of,
+            },
             8,
         );
 
@@ -92,16 +120,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
         encode_table(&of_mode, &mut writer);
         encode_table(&ml_mode, &mut writer);
 
-        encode_sequences(
-            &sequences,
-            &ll_codes,
-            &ml_codes,
-            &of_codes,
-            &ll_mode,
-            &ml_mode,
-            &of_mode,
-            &mut writer,
-        );
+        encode_sequences(&codes, &ll_mode, &ml_mode, &of_mode, &mut writer);
 
         // A later `Repeat` may only refer to a table this block emitted itself: the
         // reference cancels its repeat mode on `Predefined` and `Rle`, and a decoder
@@ -129,13 +148,61 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
         }
     }
     writer.flush();
+
+    // Back to the state, keeping capacity - that is the point of holding them there.
+    state.literals = literals_vec;
+    state.sequences = sequences;
+    state.codes = codes;
 }
 
-fn codes(
-    sequences: &[crate::blocks::sequence_section::Sequence],
-    code: impl Fn(crate::blocks::sequence_section::Sequence) -> u8,
-) -> Vec<u8> {
-    sequences.iter().map(|s| code(*s)).collect()
+/// Everything one sequence contributes to the sequences section: three FSE symbols
+/// and the raw bits each of them carries.
+///
+/// `encode_literal_length`, `encode_match_len` and `encode_offset` all return that
+/// triple, and both the table choice and the bit writer need it, so it is computed
+/// once here instead of twice.
+#[derive(Clone, Copy)]
+/// One sequence, as the three FSE symbols and the raw bits each carries.
+///
+/// The bit counts are `u8`: nothing in the format carries more than 31 extra bits
+/// (`of_bits` reaches 17 in a 128 KiB window, `ll_bits` and `ml_bits` 16). As `usize`
+/// they forced eight-byte alignment and padded the struct to 48 bytes; this is 20, and
+/// a block's worth of them is allocated and walked for every block.
+pub(crate) struct SeqCode {
+    ll: u8,
+    ll_bits: u8,
+    ml: u8,
+    ml_bits: u8,
+    of: u8,
+    of_bits: u8,
+    ll_add: u32,
+    ml_add: u32,
+    of_add: u32,
+}
+
+/// Turn the raw sequences into the symbols and extra bits the section is written from.
+///
+/// Fills a buffer the caller owns and reuses: this runs once per block, and a fresh
+/// allocation per block is a fresh allocation per 128 KiB of input.
+fn seq_codes_into(sequences: &[crate::blocks::sequence_section::Sequence], out: &mut Vec<SeqCode>) {
+    out.clear();
+    out.reserve(sequences.len().saturating_sub(out.capacity()));
+    for s in sequences {
+        let (ll, ll_add, ll_bits) = encode_literal_length(s.ll);
+        let (ml, ml_add, ml_bits) = encode_match_len(s.ml);
+        let (of, of_add, of_bits) = encode_offset(s.of);
+        out.push(SeqCode {
+            ll,
+            ll_bits: ll_bits as u8,
+            ml,
+            ml_bits: ml_bits as u8,
+            of,
+            of_bits: of_bits as u8,
+            ll_add,
+            ml_add,
+            of_add,
+        });
+    }
 }
 
 #[derive(Clone)]
@@ -196,30 +263,76 @@ impl FseTableMode<'_> {
 /// builds its own. `previous` is the table of the last block that emitted one - the
 /// caller clears it after `Predefined`/`Rle`, which is what the format requires for
 /// a later `Repeat` to be meaningful.
+/// The three histograms the table choice needs, collected in one pass over the codes
+/// instead of three.
+struct Histograms {
+    ll: [u32; 256],
+    ml: [u32; 256],
+    of: [u32; 256],
+    ll_max: u32,
+    ml_max: u32,
+    of_max: u32,
+}
+
+impl Histograms {
+    fn of(codes: &[SeqCode]) -> Self {
+        let mut h = Self {
+            ll: [0; 256],
+            ml: [0; 256],
+            of: [0; 256],
+            ll_max: 0,
+            ml_max: 0,
+            of_max: 0,
+        };
+        for code in codes {
+            let ll = &mut h.ll[code.ll as usize];
+            *ll += 1;
+            h.ll_max = h.ll_max.max(*ll);
+            let ml = &mut h.ml[code.ml as usize];
+            *ml += 1;
+            h.ml_max = h.ml_max.max(*ml);
+            let of = &mut h.of[code.of as usize];
+            *of += 1;
+            h.of_max = h.of_max.max(*of);
+        }
+        h
+    }
+}
+
+/// What the table choice needs to know about one of the three streams.
+///
+/// Grouped because the three streams are chosen the same way and each needs the same
+/// five things; passing them loose made the function's signature longer than its body.
+struct Stream<'a> {
+    /// Every sequence in the block, for the "does the previous table know them all"
+    /// question.
+    codes: &'a [SeqCode],
+    /// Histogram of this stream's symbols, counted once for all three streams.
+    counts: &'a [u32; 256],
+    /// How often the most frequent symbol of this stream occurs.
+    most_frequent: u32,
+    /// The symbol of the first sequence.
+    first: u8,
+    /// Which of the three symbols of a sequence this stream is.
+    pick: fn(&SeqCode) -> u8,
+}
+
 fn choose_table<'a>(
     previous: Option<&'a FSETable>,
     default: Option<&'a FSETable>,
     default_log: u8,
-    codes: &[u8],
+    stream: &Stream<'_>,
     max_log: u8,
 ) -> FseTableMode<'a> {
-    let nb_seq = codes.len();
-    let mut counts = [0u32; 256];
-    let mut most_frequent = 0u32;
-    for &code in codes {
-        let seen = {
-            counts[code as usize] += 1;
-            counts[code as usize]
-        };
-        most_frequent = most_frequent.max(seen);
-    }
+    let nb_seq = stream.codes.len();
+    let most_frequent = stream.most_frequent;
 
     // One symbol for the whole block. RLE costs one byte and no bits; the default
     // table costs 5-6 bits per symbol, which wins only for one or two sequences.
     if most_frequent as usize == nb_seq {
         return match (default, nb_seq <= 2) {
             (Some(default), true) => FseTableMode::Predefined(default),
-            _ => FseTableMode::Rle(codes[0]),
+            _ => FseTableMode::Rle(stream.first),
         };
     }
 
@@ -227,7 +340,7 @@ fn choose_table<'a>(
         // Repeat before anything else: a repeated table costs no description and
         // keeps the distribution of the block that produced it.
         if let Some(previous) = previous {
-            if previous.can_encode(codes) && nb_seq < 1000 {
+            if previous.can_encode(stream.codes.iter().map(stream.pick)) && nb_seq < 1000 {
                 return FseTableMode::RepeateLast(previous);
             }
         }
@@ -238,7 +351,7 @@ fn choose_table<'a>(
         }
     }
 
-    FseTableMode::Encoded(build_table_from_data(codes.iter().copied(), max_log, false))
+    FseTableMode::Encoded(build_table_from_histogram(stream.counts, max_log, false))
 }
 
 fn encode_table(mode: &FseTableMode<'_>, writer: &mut BitWriter<&mut Vec<u8>>) {
@@ -267,43 +380,32 @@ fn encode_fse_table_modes(
 
 #[allow(clippy::too_many_arguments)]
 fn encode_sequences(
-    sequences: &[crate::blocks::sequence_section::Sequence],
-    ll_codes: &[u8],
-    ml_codes: &[u8],
-    of_codes: &[u8],
+    codes: &[SeqCode],
     ll_mode: &FseTableMode<'_>,
     ml_mode: &FseTableMode<'_>,
     of_mode: &FseTableMode<'_>,
     writer: &mut BitWriter<&mut Vec<u8>>,
 ) {
-    let last = sequences.len() - 1;
-    let sequence = sequences[last];
-    let (_, ll_add_bits, ll_num_bits) = encode_literal_length(sequence.ll);
-    let (_, of_add_bits, of_num_bits) = encode_offset(sequence.of);
-    let (_, ml_add_bits, ml_num_bits) = encode_match_len(sequence.ml);
-    let mut ll_state = ll_mode.table().map(|t| *t.start_state(ll_codes[last]));
-    let mut ml_state = ml_mode.table().map(|t| *t.start_state(ml_codes[last]));
-    let mut of_state = of_mode.table().map(|t| *t.start_state(of_codes[last]));
+    let last = codes.len() - 1;
+    let code = codes[last];
+    let mut ll_state = ll_mode.table().map(|t| t.start_slot(code.ll));
+    let mut ml_state = ml_mode.table().map(|t| t.start_slot(code.ml));
+    let mut of_state = of_mode.table().map(|t| t.start_slot(code.of));
 
-    writer.write_bits(ll_add_bits, ll_num_bits);
-    writer.write_bits(ml_add_bits, ml_num_bits);
-    writer.write_bits(of_add_bits, of_num_bits);
+    writer.write_bits(code.ll_add, code.ll_bits as usize);
+    writer.write_bits(code.ml_add, code.ml_bits as usize);
+    writer.write_bits(code.of_add, code.of_bits as usize);
 
     // encode backwards so the decoder reads the first sequence first
-    if sequences.len() > 1 {
-        for idx in (0..last).rev() {
-            let sequence = sequences[idx];
-            let (_, ll_add_bits, ll_num_bits) = encode_literal_length(sequence.ll);
-            let (_, of_add_bits, of_num_bits) = encode_offset(sequence.of);
-            let (_, ml_add_bits, ml_num_bits) = encode_match_len(sequence.ml);
+    if codes.len() > 1 {
+        for code in codes[..last].iter().rev() {
+            write_transition(of_mode, code.of, &mut of_state, writer);
+            write_transition(ml_mode, code.ml, &mut ml_state, writer);
+            write_transition(ll_mode, code.ll, &mut ll_state, writer);
 
-            write_transition(of_mode, of_codes[idx], &mut of_state, writer);
-            write_transition(ml_mode, ml_codes[idx], &mut ml_state, writer);
-            write_transition(ll_mode, ll_codes[idx], &mut ll_state, writer);
-
-            writer.write_bits(ll_add_bits, ll_num_bits);
-            writer.write_bits(ml_add_bits, ml_num_bits);
-            writer.write_bits(of_add_bits, of_num_bits);
+            writer.write_bits(code.ll_add, code.ll_bits as usize);
+            writer.write_bits(code.ml_add, code.ml_bits as usize);
+            writer.write_bits(code.of_add, code.of_bits as usize);
         }
     }
     write_state(ml_mode, ml_state, writer);
@@ -323,31 +425,26 @@ fn encode_sequences(
 fn write_transition(
     mode: &FseTableMode<'_>,
     code: u8,
-    state: &mut Option<State>,
+    state: &mut Option<usize>,
     writer: &mut BitWriter<&mut Vec<u8>>,
 ) {
-    let (Some(table), Some(current)) = (mode.table(), state.as_mut()) else {
+    let (Some(table), Some(slot)) = (mode.table(), state.as_mut()) else {
         return;
     };
-    let next = *table.next_state(code, current.index);
-    writer.write_bits(
-        (current.index - next.baseline) as u64,
-        next.num_bits as usize,
-    );
-    *current = next;
+    // One arithmetic step and two array reads, where this used to search the symbol's
+    // state list for the entry covering the current value.
+    let (bits, num_bits, next) = table.transition(code, *slot);
+    writer.write_bits(bits, num_bits);
+    *slot = next;
 }
 
 /// Writes the state the decoder starts from, which is the state we ended at
 /// because the stream is read backwards.
-fn write_state(
-    mode: &FseTableMode<'_>,
-    state: Option<State>,
-    writer: &mut BitWriter<&mut Vec<u8>>,
-) {
-    let (Some(table), Some(state)) = (mode.table(), state) else {
+fn write_state(mode: &FseTableMode<'_>, slot: Option<usize>, writer: &mut BitWriter<&mut Vec<u8>>) {
+    let (Some(table), Some(slot)) = (mode.table(), slot) else {
         return;
     };
-    writer.write_bits(state.index as u64, table.table_size.ilog2() as usize);
+    writer.write_bits(slot as u64, table.table_size.ilog2() as usize);
 }
 
 fn encode_seqnum(seqnum: usize, writer: &mut BitWriter<impl AsMut<Vec<u8>>>) {

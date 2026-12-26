@@ -24388,4 +24388,1676 @@ mod mutation_debt {
             assert_eq!(wval, *value, "dfast dict extra {name}");
         }
     }
+    // --- Sixth pass: fast range edge batteries, OptLdm zero-span, BtTree boundary cases ---
+
+    fn fast_extra_edges_battery() -> alloc::vec::Vec<(&'static str, u64)> {
+        let mut out = alloc::vec::Vec::new();
+
+        // 1. `fast_range_in` with an empty dictionary table but a non-zero `dict_end`:
+        //    `window_low_abs` takes the `dict_low` arm, and its arithmetic with `dropped`
+        //    bounds the repeat offsets.
+        for (name, dropped, dict_low, dict_end, window) in [
+            (
+                "fast_dict_end_window_fallback",
+                500usize,
+                500usize,
+                662usize,
+                50usize,
+            ),
+            ("fast_dict_end_dict_low", 500, 500, 662, 1000),
+            ("fast_dict_end_dropped_shift", 500, 520, 662, 1000),
+        ] {
+            let data = battery_periodic(0x120, 2, 160);
+            let mut buf = alloc::vec![0u8, 0u8];
+            buf.extend_from_slice(&data);
+            let n = buf.len();
+            out.push((
+                name,
+                run_fast_no_dict(
+                    buf,
+                    dropped,
+                    data.len(),
+                    window,
+                    2,
+                    dict_low,
+                    dict_end,
+                    [2, 6, 10],
+                    2,
+                    n,
+                    &[],
+                ),
+            ));
+        }
+
+        // 2. extDict second-repeat chase, with the prefix-local boundary of `overlap_ok`.
+        //    `dropped = 996`, `prefix = 1002` (local 6), so sources 0..=2 straddle the
+        //    `prefix - abs >= 4` edge and 3..=5 are rejected by it.
+        for (name, rep2, plant) in [
+            ("fast_ext_rep2_src0", 20u32, true),
+            ("fast_ext_rep2_src1", 19, true),
+            ("fast_ext_rep2_src2_boundary", 18, true),
+            ("fast_ext_rep2_src3_reject", 17, true),
+            ("fast_ext_rep2_src4_reject", 16, true),
+            ("fast_ext_rep2_beyond_ip0", 21, false),
+        ] {
+            let mut buf = battery_xorshift(0x121, 210);
+            let pat = [0x71u8, 0x82, 0x93, 0xa4, 0xb5, 0xc6, 0xd7, 0xe8];
+            buf[2..10].copy_from_slice(&pat);
+            buf[12..20].copy_from_slice(&pat);
+            buf[11] = buf[1] ^ 0x55;
+            buf[10] = 0xAA;
+            buf[20] = 0xBB;
+            if plant {
+                let src = 20usize - rep2 as usize;
+                let bytes = [buf[src], buf[src + 1], buf[src + 2], buf[src + 3]];
+                buf[20..24].copy_from_slice(&bytes);
+                buf[24] = buf[src + 4] ^ 0x33;
+                if buf[20] == buf[10] {
+                    buf[10] ^= 0x55;
+                }
+            }
+            out.push((
+                name,
+                run_fast_no_dict(buf, 996, 200, 500, 2, 0, 0, [10, rep2, 0], 10, 210, &[]),
+            ));
+        }
+        // Segment-boundary crossing: abs_start = dropped + 10 = 1998 makes
+        // (abs_start - 2) / 1000 == 1 but (abs_start + 2) / 1000 == 2, so the
+        // segment arm selects a different prefix and flips ed_prefix from None to Some.
+        {
+            let mut buf = battery_xorshift(0x1211, 210);
+            let pat = [0x71u8, 0x82, 0x93, 0xa4, 0xb5, 0xc6, 0xd7, 0xe8];
+            buf[2..10].copy_from_slice(&pat);
+            buf[12..20].copy_from_slice(&pat);
+            buf[11] = buf[1] ^ 0x55;
+            buf[10] = 0xAA;
+            buf[20] = 0xBB;
+            let src = 13usize;
+            let bytes = [buf[src], buf[src + 1], buf[src + 2], buf[src + 3]];
+            buf[20..24].copy_from_slice(&bytes);
+            buf[24] = buf[src + 4] ^ 0x33;
+            if buf[20] == buf[10] {
+                buf[10] ^= 0x55;
+            }
+            out.push((
+                "fast_ext_segment_cross_shift",
+                run_fast_no_dict(buf, 1988, 200, 500, 2, 0, 0, [10, 7, 0], 10, 210, &[]),
+            ));
+        }
+        // Backward catch-up stopping exactly at source_floor: the byte just below
+        // the floor matches, so `m0 > floor` -> `>=` would extend past the floor.
+        for (name, query_offset) in [
+            ("fast_catchup_floor_ip0", 0usize),
+            ("fast_catchup_floor_ip1", 1),
+        ] {
+            let mut buf = alloc::vec![0u8, 0u8];
+            buf.extend_from_slice(&battery_xorshift(0x1212, 200));
+            let ip0 = 100usize;
+            let query = ip0 + query_offset;
+            let cand = 3usize;
+            let pat = [0x51u8, 0x62, 0x73, 0x84, 0x95, 0xa6, 0xb7, 0xc8];
+            buf[cand..cand + 8].copy_from_slice(&pat);
+            buf[query..query + 8].copy_from_slice(&pat);
+            buf[cand + 8] = buf[query + 8] ^ 0x33;
+            buf[2] = buf[query - 1];
+            buf[1] = buf[query - 2];
+            let iend = buf.len();
+            out.push((
+                name,
+                run_fast_no_dict(
+                    buf,
+                    0,
+                    iend - 2,
+                    1 << 16,
+                    2,
+                    0,
+                    0,
+                    [0, 0, 0],
+                    94,
+                    iend,
+                    &[(query, cand)],
+                ),
+            ));
+        }
+
+        out
+    }
+
+    fn fast_dict_extra_edges_battery() -> alloc::vec::Vec<(&'static str, u64)> {
+        let mut out = alloc::vec::Vec::new();
+        let dict = battery_xorshift(0x122, 64);
+        // The bottom rotation reaches ip1 == ilimit exactly; a match at the
+        // rotated ip0 must still be probed, so iend - start == 10 and the hit
+        // sits one byte into the block.
+        for (name, step) in [
+            ("fast_dict_ip1_eq_ilimit_step0", 0usize),
+            ("fast_dict_ip1_eq_ilimit_step1", 1),
+        ] {
+            let mut buf = alloc::vec![0u8, 0u8];
+            buf.extend_from_slice(&dict);
+            let bs = buf.len();
+            let block = battery_xorshift(0x123, 10);
+            buf.extend_from_slice(&block);
+            buf[bs] = 0xEE;
+            let dict_piece = buf[30..39].to_vec();
+            buf[bs + 1..bs + 10].copy_from_slice(&dict_piece);
+            let iend = buf.len();
+            out.push((
+                name,
+                run_fast_dict_buf(
+                    buf,
+                    0,
+                    10,
+                    1 << 16,
+                    step,
+                    2,
+                    66,
+                    [100000, 100000, 100000],
+                    bs,
+                    iend,
+                    &[],
+                    &[(bs + 1, 30)],
+                    false,
+                ),
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn fast_extra_edges_pin_sequences_and_tables() {
+        let got = fast_extra_edges_battery();
+        let want: [(&str, u64); 12] = [
+            ("fast_dict_end_window_fallback", 14861654971638370170u64),
+            ("fast_dict_end_dict_low", 4787697697146735605u64),
+            ("fast_dict_end_dropped_shift", 7554550966721428616u64),
+            ("fast_ext_rep2_src0", 18384779136821404785u64),
+            ("fast_ext_rep2_src1", 2041686915780312079u64),
+            ("fast_ext_rep2_src2_boundary", 6021773801396425396u64),
+            ("fast_ext_rep2_src3_reject", 8830035714479497856u64),
+            ("fast_ext_rep2_src4_reject", 3073976641318633144u64),
+            ("fast_ext_rep2_beyond_ip0", 11257233142786466187u64),
+            ("fast_ext_segment_cross_shift", 12891433225948891054u64),
+            ("fast_catchup_floor_ip0", 12382017461352793273u64),
+            ("fast_catchup_floor_ip1", 14316607387191096321u64),
+        ];
+        assert_eq!(want.len(), got.len());
+        for ((name, value), &(wname, wval)) in got.iter().zip(want.iter()) {
+            assert_eq!(wname, *name, "battery name");
+            assert_eq!(wval, *value, "fast extra {name}");
+        }
+    }
+
+    #[test]
+    fn fast_dict_extra_edges_pin_sequences_and_tables() {
+        let got = fast_dict_extra_edges_battery();
+        let want: [(&str, u64); 2] = [
+            ("fast_dict_ip1_eq_ilimit_step0", 7150150078168181347u64),
+            ("fast_dict_ip1_eq_ilimit_step1", 4742985468934153818u64),
+        ];
+        assert_eq!(want.len(), got.len());
+        for ((name, value), &(wname, wval)) in got.iter().zip(want.iter()) {
+            assert_eq!(wname, *name, "battery name");
+            assert_eq!(wval, *value, "fast dict extra {name}");
+        }
+    }
+
+    #[test]
+    fn opt_ldm_zero_span_and_boundary_edges() {
+        let seqs = [
+            RawSeq {
+                lit_length: 0,
+                match_length: 0,
+                offset: 5,
+            },
+            RawSeq {
+                lit_length: 2,
+                match_length: 2,
+                offset: 7,
+            },
+        ];
+        let mut ldm = OptLdm::new(&seqs);
+        ldm.skip_bytes(1);
+        assert_eq!((1, 1), (ldm.pos, ldm.pos_in_sequence));
+        let mut ldm = OptLdm::new(&seqs);
+        ldm.skip_bytes(3);
+        assert_eq!((1, 3), (ldm.pos, ldm.pos_in_sequence));
+        let mut ldm = OptLdm::new(&seqs);
+        ldm.skip_bytes(4);
+        assert_eq!((2, 0), (ldm.pos, ldm.pos_in_sequence));
+        // A zero-length sequence before a non-empty one is skipped by a positive advance.
+        let zero_then = [
+            RawSeq {
+                lit_length: 0,
+                match_length: 0,
+                offset: 5,
+            },
+            RawSeq {
+                lit_length: 2,
+                match_length: 1,
+                offset: 9,
+            },
+        ];
+        let mut ldm = OptLdm::new(&zero_then);
+        ldm.skip_bytes(2);
+        assert_eq!((1, 2), (ldm.pos, ldm.pos_in_sequence));
+        // `next_match` exactly at the literal/match boundary and with an exact block end.
+        let one = [RawSeq {
+            lit_length: 3,
+            match_length: 4,
+            offset: 11,
+        }];
+        let mut ldm = OptLdm::new(&one);
+        ldm.pos_in_sequence = 3;
+        ldm.next_match(10, 4);
+        assert_eq!((10, 14, 11), (ldm.start, ldm.end, ldm.offset));
+        let mut ldm = OptLdm::new(&one);
+        ldm.next_match(10, 7);
+        assert_eq!((13, 17, 11), (ldm.start, ldm.end, ldm.offset));
+        // `process` with curr strictly past end corrects by the overshoot, and at exact end
+        // advances without the correction.
+        let mut ldm = OptLdm::new(&one);
+        ldm.next_match(0, 100);
+        let mut matches = alloc::vec::Vec::new();
+        ldm.process(&mut matches, 7, 90, 4);
+        assert_eq!((ldm.seqs.len(), 0), (ldm.pos, ldm.pos_in_sequence));
+        assert!(matches.is_empty());
+        let mut ldm = OptLdm::new(&one);
+        ldm.next_match(0, 100);
+        ldm.process(&mut matches, 7, 90, 4);
+        assert!(matches.is_empty());
+        let two = [
+            RawSeq {
+                lit_length: 3,
+                match_length: 4,
+                offset: 11,
+            },
+            RawSeq {
+                lit_length: 5,
+                match_length: 2,
+                offset: 20,
+            },
+        ];
+        let mut ldm = OptLdm::new(&two);
+        ldm.next_match(0, 100);
+        ldm.process(&mut matches, 6, 90, 1);
+        assert_eq!(1, matches.len());
+        assert_eq!((3, 7, 1), (ldm.start, ldm.end, matches.len() as u32));
+    }
+
+    fn btree_extra_edges_battery() -> alloc::vec::Vec<(&'static str, u64)> {
+        let mut out = alloc::vec::Vec::new();
+
+        let run_gall = |tree: &mut BtTree,
+                        data: &[u8],
+                        pos: usize,
+                        nb: u32,
+                        mls: usize,
+                        rep: [u32; 3],
+                        ll0: bool,
+                        beat: u32,
+                        suff: u32|
+         -> u64 {
+            let mut matches = alloc::vec::Vec::new();
+            let n = tree.get_all_matches(data, pos, nb, mls, rep, ll0, beat, suff, &mut matches);
+            let triples: alloc::vec::Vec<(u32, u32, u32)> = matches
+                .iter()
+                .map(|m| (m.off_base, m.offset, m.length))
+                .collect();
+            let mut acc = fnv(0xcbf2_9ce4_8422_2325u64, &(n as u64).to_le_bytes());
+            acc = fnv(acc, &bt_digest(tree, &triples).to_le_bytes());
+            acc
+        };
+
+        // 1. curr + mls past and exactly at the end.
+        for (name, curr, plant) in [
+            ("gall_mls_past_end", 317usize, false),
+            ("gall_mls_at_end", 316, true),
+        ] {
+            let mut data = battery_xorshift(0x124, 320);
+            if plant {
+                data[310..314].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+                data[316..320].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+            }
+            let mut tree = bt_ready(7, 7, 1 << 16, 16);
+            tree.next_to_update = curr;
+            let h = fast_hash(&data, curr, 4, tree.hash_log);
+            tree.hash[h] = 0;
+            let rep = if plant { [6, 20, 30] } else { [10, 20, 30] };
+            out.push((
+                name,
+                run_gall(&mut tree, &data, curr, 8, 4, rep, false, 0, 1000),
+            ));
+        }
+
+        // 2. Repeat length and sufficient-length boundaries. A planted phrase at 100 and 200
+        //    gives a repeat of exactly 12 bytes at curr=200 with offset 100.
+        let mut data = battery_xorshift(0x125, 360);
+        let phrase = b"0123456789AB";
+        data[100..100 + phrase.len()].copy_from_slice(phrase);
+        data[200..200 + phrase.len()].copy_from_slice(phrase);
+        data[100 + phrase.len()] ^= 0x55;
+        data[200 + phrase.len()] ^= 0x33;
+        // Offset equal to `curr - base`: the candidate starts at the buffer base.
+        data[0..phrase.len()].copy_from_slice(phrase);
+        data[phrase.len()] ^= 0x77;
+        for (name, rep, ll0, beat, suff) in [
+            ("gall_rep_suff_equal", [100u32, 0, 0], false, 0u32, 12u32),
+            ("gall_rep_suff_below", [100, 0, 0], false, 0, 11),
+            ("gall_rep_len_equal_best", [100, 0, 0], false, 13, 1000),
+            ("gall_rep_len_above_best", [100, 0, 0], false, 12, 1000),
+            ("gall_rep_ll0_second", [5, 100, 0], true, 0, 1000),
+            ("gall_rep_offset_zero", [0, 0, 0], false, 0, 1000),
+            ("gall_rep_offset_past", [201, 0, 0], false, 0, 1000),
+            ("gall_rep_offset_at_base", [200, 0, 0], false, 0, 1000),
+        ] {
+            let mut tree = bt_ready(7, 7, 1 << 16, 16);
+            tree.next_to_update = 200;
+            out.push((
+                name,
+                run_gall(&mut tree, &data, 200, 8, 4, rep, ll0, beat, suff),
+            ));
+        }
+        // mls == 3 repeat threshold: length 3 accepted, length 2 rejected; mls == 4 length 3
+        // rejected.
+        let mut short_data = battery_xorshift(0x126, 120);
+        short_data[50..53].copy_from_slice(&[0x7a, 0x7b, 0x7c]);
+        short_data[90..93].copy_from_slice(&[0x7a, 0x7b, 0x7c]);
+        short_data[53] ^= 0x11;
+        short_data[93] ^= 0x22;
+        for (name, mls) in [("gall_rep3_mls3", 3usize), ("gall_rep3_mls4", 4)] {
+            let mut tree = bt_ready(7, 7, 1 << 16, 16);
+            tree.next_to_update = 90;
+            out.push((
+                name,
+                run_gall(
+                    &mut tree,
+                    &short_data,
+                    90,
+                    8,
+                    mls,
+                    [40, 0, 0],
+                    false,
+                    0,
+                    1000,
+                ),
+            ));
+        }
+
+        // 3. A repeat that runs to the end of the buffer returns before the tree walk.
+        let mut end_data = battery_xorshift(0x127, 220);
+        let tail = end_data[210..220].to_vec();
+        end_data[150..160].copy_from_slice(&tail);
+        for (name, suff) in [("gall_rep_to_end", 1000u32), ("gall_rep_to_end_suff", 5)] {
+            let mut tree = bt_ready(7, 7, 1 << 16, 16);
+            tree.next_to_update = 210;
+            out.push((
+                name,
+                run_gall(&mut tree, &end_data, 210, 8, 4, [60, 0, 0], false, 0, suff),
+            ));
+        }
+
+        // 4. A tree match longer than 4096 breaks the descent.
+        {
+            let mut data = battery_xorshift(0x128, 9000);
+            let phrase: alloc::vec::Vec<u8> =
+                (0..4400u32).map(|i| (i as u8).wrapping_mul(37)).collect();
+            data[100..4500].copy_from_slice(&phrase);
+            data[4500..8900].copy_from_slice(&phrase);
+            data[100 + 4400] ^= 0x55;
+            data[4500 + 4400] ^= 0x33;
+            let mut tree = bt_ready(8, 8, 1 << 16, 16);
+            tree.next_to_update = 4500;
+            let h = fast_hash(&data, 4500, 4, tree.hash_log);
+            tree.hash[h] = 100;
+            let idx = 100 & tree.mask;
+            tree.nodes[2 * idx] = 0;
+            tree.nodes[2 * idx + 1] = 0;
+            out.push((
+                "gall_tree_match_over_4096",
+                run_gall(&mut tree, &data, 4500, 4, 4, [1, 4, 8], false, 0, 5000),
+            ));
+        }
+        // 4b. The same descent with a match of exactly 4096 bytes: the break must not fire.
+        {
+            let mut data = battery_xorshift(0x1281, 9000);
+            let phrase: alloc::vec::Vec<u8> =
+                (0..4096u32).map(|i| (i as u8).wrapping_mul(53)).collect();
+            data[100..100 + 4096].copy_from_slice(&phrase);
+            data[4500..4500 + 4096].copy_from_slice(&phrase);
+            data[100 + 4096] = 0x11;
+            data[4500 + 4096] = 0x22;
+            let mut tree = bt_ready(8, 8, 1 << 16, 16);
+            tree.next_to_update = 4500;
+            let h = fast_hash(&data, 4500, 4, tree.hash_log);
+            tree.hash[h] = 100;
+            let idx = 100 & tree.mask;
+            tree.nodes[2 * idx] = 0;
+            tree.nodes[2 * idx + 1] = 0;
+            out.push((
+                "gall_tree_match_at_4096",
+                run_gall(&mut tree, &data, 4500, 4, 4, [1, 4, 8], false, 0, 5000),
+            ));
+        }
+
+        // 5. A tree candidate that reaches the end of the data while below the beat.
+        {
+            let mut data = battery_xorshift(0x129, 200);
+            let tail = data[180..200].to_vec();
+            data[100..120].copy_from_slice(&tail);
+            data[120] ^= 0x44;
+            let mut tree = bt_ready(8, 8, 1 << 16, 16);
+            tree.next_to_update = 180;
+            let h = fast_hash(&data, 180, 4, tree.hash_log);
+            tree.hash[h] = 100;
+            let idx = 100 & tree.mask;
+            tree.nodes[2 * idx] = 0;
+            tree.nodes[2 * idx + 1] = 0;
+            out.push((
+                "gall_tree_candidate_to_end_below_beat",
+                run_gall(&mut tree, &data, 180, 4, 4, [1, 4, 8], false, 1000, 1000),
+            ));
+        }
+
+        // 6. HC3 branch: distance threshold `1 << 18` and sufficient-length/end boundaries.
+        {
+            let mut data = battery_xorshift(0x12a, 262_200);
+            let pat = [0x5a, 0xa5, 0x3c, 0xc3];
+            data[10..14].copy_from_slice(&pat);
+            data[14] ^= 0x77;
+            for (name, curr) in [
+                ("gall_hc3_dist_below", 262_153usize),
+                ("gall_hc3_dist_equal", 262_154usize),
+                ("gall_hc3_dist_above", 262_160usize),
+            ] {
+                data[curr..curr + 4].copy_from_slice(&pat);
+                data[curr + 4] ^= 0x33;
+                let mut tree = bt_ready(7, 7, 1 << 20, 20);
+                tree.hash_log3 = 7;
+                tree.hash3 = alloc::vec![0u32; 1 << 7];
+                tree.next_to_update = curr;
+                tree.next_to_update3 = 0;
+                tree.dict_limit = 0;
+                out.push((
+                    name,
+                    run_gall(&mut tree, &data, curr, 8, 3, [1, 4, 8], false, 0, 1000),
+                ));
+            }
+        }
+        {
+            // HC3 match to the end, and an HC3 match longer than sufficient_len.
+            let mut data = battery_xorshift(0x12b, 120);
+            data[50..54].copy_from_slice(&[0x21, 0x22, 0x23, 0x24]);
+            data[96..100].copy_from_slice(&[0x21, 0x22, 0x23, 0x24]);
+            data[54] ^= 0x11;
+            for (name, suff) in [
+                ("gall_hc3_to_end", 1000u32),
+                ("gall_hc3_suff_equal", 4u32),
+                ("gall_hc3_suff_below", 3),
+            ] {
+                let mut tree = bt_ready(7, 7, 1 << 16, 16);
+                tree.hash_log3 = 7;
+                tree.hash3 = alloc::vec![0u32; 1 << 7];
+                tree.next_to_update = 96;
+                tree.next_to_update3 = 0;
+                out.push((
+                    name,
+                    run_gall(&mut tree, &data[..100], 96, 8, 3, [1, 4, 8], false, 0, suff),
+                ));
+            }
+        }
+        {
+            // HC3 sufficient-length equality and just-below without the end-of-data shortcut.
+            let mut data = battery_xorshift(0x12d2, 120);
+            let pat = [0x41, 0x42, 0x43, 0x44];
+            data[50..54].copy_from_slice(&pat);
+            data[54] = 0x01;
+            data[90..94].copy_from_slice(&pat);
+            data[94] = 0x02;
+            for (name, suff) in [
+                ("gall_hc3_suff_equal_mid", 4u32),
+                ("gall_hc3_suff_below_mid", 3),
+            ] {
+                let mut tree = bt_ready(7, 7, 1 << 16, 16);
+                tree.hash_log3 = 7;
+                tree.hash3 = alloc::vec![0u32; 1 << 7];
+                tree.next_to_update = 90;
+                tree.next_to_update3 = 0;
+                out.push((
+                    name,
+                    run_gall(&mut tree, &data, 90, 8, 3, [1, 4, 8], false, 0, suff),
+                ));
+            }
+        }
+        {
+            // HC3 candidate below the window low is rejected; inside the window accepted.
+            let mut data = battery_xorshift(0x12c, 200);
+            let pat = [0x31, 0x32, 0x33, 0x34];
+            data[10..14].copy_from_slice(&pat);
+            data[14] ^= 0x11;
+            data[150..154].copy_from_slice(&pat);
+            data[154] ^= 0x22;
+            for (name, curr) in [
+                ("gall_hc3_window_reject", 180usize),
+                ("gall_hc3_window_accept", 160),
+            ] {
+                data[curr..curr + 4].copy_from_slice(&pat);
+                data[curr + 4] ^= 0x33;
+                let mut tree = bt_ready(7, 7, 40, 6);
+                tree.hash_log3 = 6;
+                tree.hash3 = alloc::vec![0u32; 1 << 6];
+                tree.next_to_update = curr;
+                tree.next_to_update3 = 0;
+                out.push((
+                    name,
+                    run_gall(&mut tree, &data, curr, 8, 3, [1, 4, 8], false, 0, 1000),
+                ));
+            }
+        }
+
+        // 7. best_match_within: end boundaries, backwards child guard and the unsorted stack.
+        let run_bm = |tree: &mut BtTree, data: &[u8], pos: usize, end: usize, nb: u32| -> u64 {
+            let best = tree.best_match_within(data, pos, end, nb, 4);
+            let pair = best
+                .map(|(o, l)| alloc::vec![o as u32, l as u32])
+                .unwrap_or_default();
+            let mut acc = fnv(
+                0xcbf2_9ce4_8422_2325u64,
+                &bt_digest(tree, &[]).to_le_bytes(),
+            );
+            acc = digest_u32s(acc, &pair);
+            acc
+        };
+        let data = battery_xorshift(0x12d, 420);
+        for (name, end) in [
+            ("bm_mls_past_end", 183usize),
+            ("bm_mls_at_end", 184),
+            ("bm_end_full", 420),
+        ] {
+            let mut tree = bt_ready(7, 7, 1 << 16, 16);
+            tree.next_to_update = 180;
+            out.push((name, run_bm(&mut tree, &data, 180, end, 8)));
+        }
+        // Backwards head: hash points at pos itself (not older), guard exits with None.
+        {
+            let mut tree = bt_ready(7, 7, 1 << 16, 16);
+            tree.next_to_update = 200;
+            let h = fast_hash(&data, 200, 4, tree.hash_log);
+            tree.hash[h] = 200;
+            out.push(("bm_backwards_head", run_bm(&mut tree, &data, 200, 420, 8)));
+        }
+        // Backwards child: first candidate sorts into the tree, its larger child points forward.
+        {
+            let mut d = battery_xorshift(0x12e, 420);
+            let pos = 200usize;
+            let c1 = 100usize;
+            for k in 0..8 {
+                d[c1 + k] = d[pos + k];
+            }
+            // Make c1 smaller than pos at the first differing byte so the odd child is taken.
+            d[c1 + 8] = d[pos + 8].wrapping_sub(1);
+            let mut tree = bt_ready(7, 7, 1 << 16, 16);
+            tree.next_to_update = pos;
+            let h = fast_hash(&d, pos, 4, tree.hash_log);
+            tree.hash[h] = c1 as u32;
+            let node = c1 & tree.mask;
+            tree.nodes[2 * node] = 0;
+            tree.nodes[2 * node + 1] = (pos + 5) as u32;
+            out.push(("bm_backwards_child", run_bm(&mut tree, &d, pos, 420, 8)));
+        }
+        // Unsorted tail with budget one: the unsorted head is cleared without sorting.
+        // chain_log 7 gives mask 63, so btLow = pos - 63 = 237; the head must sit above it.
+        {
+            let mut tree = bt_ready(7, 7, 1 << 16, 16);
+            let pos = 300usize;
+            tree.next_to_update = pos;
+            let h = fast_hash(&data, pos, 4, tree.hash_log);
+            let c1 = 250usize;
+            tree.hash[h] = c1 as u32;
+            let node = c1 & tree.mask;
+            tree.nodes[2 * node] = 17;
+            tree.nodes[2 * node + 1] = UNSORTED_MARK;
+            out.push((
+                "bm_unsorted_tail_budget1",
+                run_bm(&mut tree, &data, pos, 420, 1),
+            ));
+        }
+        // Unsorted boundary: head sits exactly at unsortLimit (btLow), so neither the walk nor
+        // the tail-drop may touch it.
+        {
+            let mut d = battery_xorshift(0x12f, 420);
+            let pos = 300usize;
+            let c1 = pos - 63; // btLow = pos - mask = 237
+            for k in 0..3 {
+                d[c1 + k] = d[pos + k];
+            }
+            d[c1 + 3] = d[pos + 3].wrapping_sub(1);
+            let mut tree = bt_ready(7, 7, 1 << 16, 16);
+            tree.next_to_update = pos;
+            let h = fast_hash(&d, pos, 4, tree.hash_log);
+            tree.hash[h] = c1 as u32;
+            let node = c1 & tree.mask;
+            tree.nodes[2 * node] = 17;
+            tree.nodes[2 * node + 1] = UNSORTED_MARK;
+            out.push(("bm_unsorted_at_limit", run_bm(&mut tree, &d, pos, 420, 8)));
+        }
+        // Three-candidate unsorted stack: the walk reverses the links and sorts oldest first.
+        {
+            let mut d = battery_xorshift(0x130, 500);
+            let pos = 450usize;
+            let c1 = 340usize;
+            let c2 = 370usize;
+            let c3 = 400usize;
+            d[pos + 8] = 0x80;
+            d[pos + 12] = 0x80;
+            for (cand, delta) in [(c1, 20usize), (c2, 12), (c3, 8)] {
+                for k in 0..delta {
+                    d[cand + k] = d[pos + k];
+                }
+            }
+            // Ordering c3 < c2 and c1 < c2 makes c2's smaller child c1,
+            // so the descent from c3 has a second node to visit.
+            d[c1 + 20] = 0x55;
+            d[c2 + 12] = 0x81;
+            d[c3 + 8] = 0x7f;
+            let mut tree = bt_ready(8, 8, 1 << 16, 16);
+            tree.next_to_update = pos;
+            let h = fast_hash(&d, pos, 4, tree.hash_log);
+            tree.hash[h] = c3 as u32;
+            for (a, b) in [(c3, c2), (c2, c1)] {
+                let n = a & tree.mask;
+                tree.nodes[2 * n] = b as u32;
+                tree.nodes[2 * n + 1] = UNSORTED_MARK;
+            }
+            let n1 = c1 & tree.mask;
+            tree.nodes[2 * n1] = 0;
+            tree.nodes[2 * n1 + 1] = UNSORTED_MARK;
+            out.push(("bm_unsorted_stack3", run_bm(&mut tree, &d, pos, 500, 3)));
+        }
+        // Gain edge: two improving candidates whose lengths differ by one and whose
+        // offset highbits differ by four. The reference's `4 * diff > hb` accepts the
+        // second; `4 + diff` or the wrong side of the inequality does not.
+        {
+            let mut d = battery_xorshift(0x131, 1800);
+            let pos = 1600usize;
+            let c1 = 1500usize;
+            // offset 1023: highbit(offset + 1) differs from highbit(offset * 1)
+            let c2 = 577usize;
+            for k in 0..20 {
+                d[c1 + k] = d[pos + k];
+                d[c2 + k] = d[pos + k];
+            }
+            d[c1 + 20] = d[pos + 20].wrapping_sub(1);
+            d[c2 + 20] = d[pos + 20];
+            d[c2 + 21] = d[pos + 21].wrapping_sub(1);
+            let mut tree = bt_ready(8, 8, 1 << 16, 16);
+            tree.next_to_update = pos;
+            let h = fast_hash(&d, pos, 4, tree.hash_log);
+            tree.hash[h] = c1 as u32;
+            let n1 = c1 & tree.mask;
+            let n2 = c2 & tree.mask;
+            tree.nodes[2 * n1] = 0;
+            tree.nodes[2 * n1 + 1] = c2 as u32;
+            tree.nodes[2 * n2] = 0;
+            tree.nodes[2 * n2 + 1] = 0;
+            out.push(("bm_gain_mul_vs_add", run_bm(&mut tree, &d, pos, 1800, 8)));
+        }
+        // Match reaching the end: matchEndIdx must take `match_index + match_length`
+        // rather than the plus-mutated `match_end_idx + match_index` expression.
+        {
+            let mut d = alloc::vec![0u8; 400];
+            for (i, b) in d.iter_mut().enumerate() {
+                *b = (i % 5) as u8;
+            }
+            let pos = 250usize;
+            let c1 = 240usize;
+            let mut tree = bt_ready(8, 8, 1 << 16, 16);
+            tree.next_to_update = pos;
+            let h = fast_hash(&d, pos, 4, tree.hash_log);
+            tree.hash[h] = c1 as u32;
+            let n1 = c1 & tree.mask;
+            tree.nodes[2 * n1] = 0;
+            tree.nodes[2 * n1 + 1] = 0;
+            out.push((
+                "bm_match_end_idx_update",
+                run_bm(&mut tree, &d, pos, 350, 8),
+            ));
+        }
+
+        out
+    }
+
+    #[test]
+    fn btree_extra_edges_pin_tree_state_and_results() {
+        let got = btree_extra_edges_battery();
+        let want: [(&str, u64); 37] = [
+            ("gall_mls_past_end", 15343286888963432849u64),
+            ("gall_mls_at_end", 15421368437434783784u64),
+            ("gall_rep_suff_equal", 2287405718331965514u64),
+            ("gall_rep_suff_below", 13569033118996377816u64),
+            ("gall_rep_len_equal_best", 16156241468085814689u64),
+            ("gall_rep_len_above_best", 2287405718331965514u64),
+            ("gall_rep_ll0_second", 2287405718331965514u64),
+            ("gall_rep_offset_zero", 16156241468085814689u64),
+            ("gall_rep_offset_past", 16156241468085814689u64),
+            ("gall_rep_offset_at_base", 11240463241425883499u64),
+            ("gall_rep3_mls3", 6092196439419129675u64),
+            ("gall_rep3_mls4", 4471638483672915658u64),
+            ("gall_rep_to_end", 8917256381583469103u64),
+            ("gall_rep_to_end_suff", 8917256381583469103u64),
+            ("gall_tree_match_over_4096", 18110750937347714502u64),
+            ("gall_tree_match_at_4096", 7572560278539315489u64),
+            (
+                "gall_tree_candidate_to_end_below_beat",
+                14536873657204133175u64,
+            ),
+            ("gall_hc3_dist_below", 11155205007001627943u64),
+            ("gall_hc3_dist_equal", 5638148858926389512u64),
+            ("gall_hc3_dist_above", 3693433577881244033u64),
+            ("gall_hc3_to_end", 281028429222284751u64),
+            ("gall_hc3_suff_equal", 281028429222284751u64),
+            ("gall_hc3_suff_below", 281028429222284751u64),
+            ("gall_hc3_suff_equal_mid", 12655310956516526717u64),
+            ("gall_hc3_suff_below_mid", 14317196417814529958u64),
+            ("gall_hc3_window_reject", 15898173675492177296u64),
+            ("gall_hc3_window_accept", 16870971600631967031u64),
+            ("bm_mls_past_end", 5829174904694685459u64),
+            ("bm_mls_at_end", 12845650177398310607u64),
+            ("bm_end_full", 12845650177398310607u64),
+            ("bm_backwards_head", 10501563294266146886u64),
+            ("bm_backwards_child", 17692416452718405491u64),
+            ("bm_unsorted_tail_budget1", 11158776856654162454u64),
+            ("bm_unsorted_at_limit", 6274696272039669845u64),
+            ("bm_unsorted_stack3", 5057982510763346166u64),
+            ("bm_gain_mul_vs_add", 3340838479331574703u64),
+            ("bm_match_end_idx_update", 14350018039690732477u64),
+        ];
+        assert_eq!(want.len(), got.len());
+        for ((name, value), &(wname, wval)) in got.iter().zip(want.iter()) {
+            assert_eq!(wname, *name, "battery name");
+            assert_eq!(wval, *value, "btree extra {name}");
+        }
+    }
+
+    fn ofp_digest_ldm(acc: u64, ldm: &OptLdm<'_>) -> u64 {
+        let mut acc = fnv(acc, &(ldm.pos as u64).to_le_bytes());
+        acc = fnv(acc, &(ldm.pos_in_sequence as u64).to_le_bytes());
+        acc = fnv(acc, &ldm.start.to_le_bytes());
+        acc = fnv(acc, &ldm.end.to_le_bytes());
+        acc = fnv(acc, &ldm.offset.to_le_bytes());
+        acc
+    }
+
+    fn ofp_call(
+        block: &[u8],
+        data: &[u8],
+        ip: usize,
+        model: &crate::encoding::opt::PriceModel,
+        mut opt: alloc::vec::Vec<OptNode>,
+        last_pos: usize,
+        opt_level: u8,
+        min_match: u32,
+        sufficient_len: u32,
+        mut ldm: Option<&mut OptLdm<'_>>,
+        dict_tree: Option<&BtTree>,
+        mut tree: Option<&mut BtTree>,
+    ) -> (Option<(usize, OptNode)>, u64) {
+        let mut fallback = bt_ready(7, 7, 1 << 16, 16);
+        fallback.next_to_update = 1 << 20;
+        let tree_ref: &mut BtTree = match tree.as_deref_mut() {
+            Some(t) => t,
+            None => &mut fallback,
+        };
+        let mut matches = alloc::vec::Vec::new();
+        let res = MatchGenerator::opt_forward_pass(
+            tree_ref,
+            model,
+            data,
+            block,
+            ip,
+            &mut opt,
+            last_pos,
+            opt_level,
+            4,
+            min_match,
+            sufficient_len,
+            8,
+            0,
+            &mut matches,
+            ldm.as_deref_mut(),
+            dict_tree,
+        );
+        let mut acc = 0xcbf2_9ce4_8422_2325u64;
+        for node in opt.iter() {
+            acc = opt_node_digest_node(acc, node);
+        }
+        acc = fnv(acc, &(opt.len() as u64).to_le_bytes());
+        acc = match res {
+            Some((end, node)) => {
+                let mut a = fnv(acc, &(end as u64).to_le_bytes());
+                a = opt_node_digest_node(a, &node);
+                a
+            }
+            None => fnv(acc, &u64::MAX.to_le_bytes()),
+        };
+        if let Some(ldm) = ldm.as_deref() {
+            acc = ofp_digest_ldm(acc, ldm);
+        }
+        (res, acc)
+    }
+
+    fn ofp_ldm_of<'a>(seqs: &'a [RawSeq], start: u32, length: u32, offset: u32) -> OptLdm<'a> {
+        let mut ldm = OptLdm::new(seqs);
+        ldm.start = start;
+        ldm.end = start + length;
+        ldm.offset = offset;
+        ldm
+    }
+
+    #[test]
+    fn opt_forward_direct_branches_pins_table_and_result() {
+        let block: alloc::vec::Vec<u8> = (0..96u32).map(|i| b'A' + ((i * 7) % 26) as u8).collect();
+        let data = block.clone();
+        let mut got = alloc::vec::Vec::new();
+
+        // literal update + refinement: diff(1) < 0, with_one < with_more and room in opt[2].
+        let mut model_neg = crate::encoding::opt::PriceModel::new();
+        for _ in 0..200 {
+            model_neg.update_stats(1, b"", 4, 8);
+        }
+        model_neg.set_base_prices(2);
+        assert!(
+            (model_neg.lit_length_price(1, 2) as i32 - model_neg.lit_length_price(0, 2) as i32) < 0
+        );
+        {
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].litlen = 0;
+            opt[0].mlen = 0;
+            opt[0].rep = [1, 4, 8];
+            opt[1].price = 1000
+                + model_neg.literal_price(&block, 0, 2) as i32
+                + model_neg.lit_length_price(1, 2) as i32
+                - model_neg.lit_length_price(0, 2) as i32;
+            opt[1].mlen = 1;
+            opt[1].off_base = 4;
+            opt[1].offset = 1;
+            opt[1].rep = [1, 4, 8];
+            // last_pos = 1 -> refinement extends to 2 and sets last_pos = 2.
+            let (_, acc) = ofp_call(
+                &block, &data, 0, &model_neg, opt, 1, 2, 4, 4095, None, None, None,
+            );
+            got.push(("refine_extend", acc));
+        }
+        {
+            // opt[2] already cheap: with_one < opt[2].price fails, last_pos stays.
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].rep = [1, 4, 8];
+            opt[1].price = 1000
+                + model_neg.literal_price(&block, 0, 2) as i32
+                + model_neg.lit_length_price(1, 2) as i32
+                - model_neg.lit_length_price(0, 2) as i32;
+            opt[1].mlen = 1;
+            opt[1].off_base = 4;
+            opt[1].offset = 1;
+            opt[1].rep = [1, 4, 8];
+            opt[2].price = -1_000_000;
+            opt[2].litlen = 1;
+            opt[2].off_base = 1;
+            opt[2].rep = [1, 4, 8];
+            let (_, acc) = ofp_call(
+                &block, &data, 0, &model_neg, opt, 2, 2, 4, 4095, None, None, None,
+            );
+            got.push(("refine_blocked_price", acc));
+        }
+        {
+            // ip + cur == iend: the refinement guard ip + cur < iend is false.
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].rep = [1, 4, 8];
+            opt[1].price = 2000;
+            opt[1].mlen = 1;
+            opt[1].off_base = 4;
+            opt[1].offset = 1;
+            let (_, acc) = ofp_call(
+                &block, &data, 95, &model_neg, opt, 1, 2, 4, 4095, None, None, None,
+            );
+            got.push(("refine_at_end", acc));
+        }
+        {
+            // previous_match.litlen != 0 and opt_level == 0 both disable the refinement.
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].rep = [1, 4, 8];
+            opt[1].price = 2000;
+            opt[1].litlen = 5;
+            opt[1].mlen = 1;
+            opt[1].off_base = 4;
+            opt[1].offset = 1;
+            let (_, acc) = ofp_call(
+                &block, &data, 0, &model_neg, opt, 2, 2, 4, 4095, None, None, None,
+            );
+            got.push(("refine_prev_litlen", acc));
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].rep = [1, 4, 8];
+            opt[1].price = 2000;
+            let (_, acc) = ofp_call(
+                &block, &data, 0, &model_neg, opt, 2, 0, 4, 4095, None, None, None,
+            );
+            got.push(("refine_opt_level0", acc));
+        }
+        // with_more cheaper than with_one: train ll=2 heavily, ll=1 once.
+        let mut model_more = crate::encoding::opt::PriceModel::new();
+        model_more.update_stats(1, b"", 4, 8);
+        for _ in 0..200 {
+            model_more.update_stats(2, b"", 4, 8);
+        }
+        model_more.set_base_prices(2);
+        {
+            let diff1 =
+                model_more.lit_length_price(1, 2) as i32 - model_more.lit_length_price(0, 2) as i32;
+            assert!(diff1 < 0);
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].rep = [1, 4, 8];
+            opt[1].price = 1000 + model_more.literal_price(&block, 0, 2) as i32 + diff1;
+            opt[1].mlen = 1;
+            opt[1].off_base = 4;
+            opt[1].offset = 1;
+            let (_, acc) = ofp_call(
+                &block,
+                &data,
+                0,
+                &model_more,
+                opt,
+                2,
+                2,
+                4,
+                4095,
+                None,
+                None,
+                None,
+            );
+            got.push(("refine_with_more_cheaper", acc));
+        }
+        // diff(1) == 0: the strict `< 0` guard is false; `<=` and `==` would enter.
+        {
+            let mut model_zero = crate::encoding::opt::PriceModel::new();
+            for _ in 0..200 {
+                model_zero.update_stats(6, b"", 4, 8);
+            }
+            model_zero.set_base_prices(2);
+            assert_eq!(
+                model_zero.lit_length_price(1, 2),
+                model_zero.lit_length_price(0, 2)
+            );
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].litlen = 5;
+            opt[0].mlen = 0;
+            opt[0].rep = [1, 4, 8];
+            let p = 1000
+                + model_zero.literal_price(&block, 0, 2) as i32
+                + model_zero.lit_length_price(6, 2) as i32
+                - model_zero.lit_length_price(5, 2) as i32;
+            opt[1].price = p;
+            opt[1].mlen = 1;
+            opt[1].off_base = 4;
+            opt[1].offset = 1;
+            opt[1].rep = [1, 4, 8];
+            let (_, acc) = ofp_call(
+                &block,
+                &data,
+                0,
+                &model_zero,
+                opt,
+                2,
+                2,
+                4,
+                4095,
+                None,
+                None,
+                None,
+            );
+            got.push(("refine_zero_diff", acc));
+        }
+        // diff(1) > 0: the strict `< 0` guard is false; `>` would enter.
+        {
+            let mut model_pos = crate::encoding::opt::PriceModel::new();
+            model_pos.update_stats(0, b"", 4, 8);
+            for _ in 0..200 {
+                model_pos.update_stats(6, b"", 4, 8);
+            }
+            model_pos.set_base_prices(2);
+            assert!(
+                (model_pos.lit_length_price(1, 2) as i32 - model_pos.lit_length_price(0, 2) as i32)
+                    > 0
+            );
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].litlen = 5;
+            opt[0].mlen = 0;
+            opt[0].rep = [1, 4, 8];
+            let p = 1000
+                + model_pos.literal_price(&block, 0, 2) as i32
+                + model_pos.lit_length_price(6, 2) as i32
+                - model_pos.lit_length_price(5, 2) as i32;
+            opt[1].price = p;
+            opt[1].mlen = 1;
+            opt[1].off_base = 4;
+            opt[1].offset = 1;
+            opt[1].rep = [1, 4, 8];
+            let (_, acc) = ofp_call(
+                &block, &data, 0, &model_pos, opt, 2, 2, 4, 4095, None, None, None,
+            );
+            got.push(("refine_positive_diff", acc));
+        }
+        // with_one == with_more: `<=` at :6687:37 would enter the refinement where `<` does not.
+        {
+            let mut model_eq = crate::encoding::opt::PriceModel::new();
+            model_eq.update_stats(1, b"", 4, 8);
+            for _ in 0..3 {
+                model_eq.update_stats(2, b"", 4, 8);
+            }
+            model_eq.set_base_prices(2);
+            let diff1 =
+                model_eq.lit_length_price(1, 2) as i32 - model_eq.lit_length_price(0, 2) as i32;
+            let delta2 =
+                model_eq.lit_length_price(2, 2) as i32 - model_eq.lit_length_price(1, 2) as i32;
+            assert!(diff1 < 0);
+            assert_eq!(diff1, delta2);
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].litlen = 0;
+            opt[0].mlen = 0;
+            opt[0].rep = [1, 4, 8];
+            opt[1].price = 1000 + model_eq.literal_price(&block, 0, 2) as i32 + diff1;
+            opt[1].mlen = 1;
+            opt[1].off_base = 4;
+            opt[1].offset = 1;
+            opt[1].rep = [1, 4, 8];
+            let (_, acc) = ofp_call(
+                &block, &data, 0, &model_eq, opt, 1, 2, 4, 4095, None, None, None,
+            );
+            got.push(("refine_equal_with_more", acc));
+        }
+        // with_one exactly equals opt[2].price: the strict `<` at :6687:61 is false.
+        {
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].litlen = 0;
+            opt[0].mlen = 0;
+            opt[0].rep = [1, 4, 8];
+            let p = 1000
+                + model_neg.literal_price(&block, 0, 2) as i32
+                + model_neg.lit_length_price(1, 2) as i32
+                - model_neg.lit_length_price(0, 2) as i32;
+            opt[1].price = p;
+            opt[1].mlen = 1;
+            opt[1].off_base = 4;
+            opt[1].offset = 1;
+            opt[1].rep = [1, 4, 8];
+            let with_one = p
+                + model_neg.literal_price(&block, 1, 2) as i32
+                + model_neg.lit_length_price(1, 2) as i32
+                - model_neg.lit_length_price(0, 2) as i32;
+            opt[2].price = with_one;
+            opt[2].litlen = 1;
+            opt[2].off_base = 1;
+            opt[2].rep = [1, 4, 8];
+            let (_, acc) = ofp_call(
+                &block, &data, 0, &model_neg, opt, 2, 2, 4, 4095, None, None, None,
+            );
+            got.push(("refine_equal_opt2", acc));
+        }
+        // Two candidates from tree plus LDM: the second one starts the length loop at
+        // previous_length + 1, not at 1 or at previous_length.
+        {
+            let mut data2 = alloc::vec![b'.'; 80];
+            data2[6..10].copy_from_slice(b"ABCD");
+            data2[26..30].copy_from_slice(b"ABCD");
+            data2[10] = b'X';
+            data2[30] = b'Y';
+            let block2 = data2.clone();
+            let mut tree = bt_ready(7, 7, 1 << 16, 16);
+            tree.base = 0;
+            tree.next_to_update = 26;
+            let h = fast_hash(&data2, 26, 4, tree.hash_log);
+            tree.hash[h] = 6;
+            let node = 6 & tree.mask;
+            tree.nodes[2 * node] = 0;
+            tree.nodes[2 * node + 1] = 0;
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].litlen = 0;
+            opt[0].mlen = 0;
+            opt[0].rep = [0, 0, 0];
+            opt[1].price = crate::encoding::opt::MAX_PRICE;
+            let seqs = [RawSeq {
+                lit_length: 0,
+                match_length: 7,
+                offset: 5,
+            }];
+            let mut ldm = ofp_ldm_of(&seqs, 26, 7, 5);
+            let mut model_multi = crate::encoding::opt::PriceModel::new();
+            model_multi.set_base_prices(2);
+            let (_, acc) = ofp_call(
+                &block2,
+                &data2,
+                25,
+                &model_multi,
+                opt,
+                10,
+                2,
+                4,
+                4095,
+                Some(&mut ldm),
+                None,
+                Some(&mut tree),
+            );
+            got.push(("multi_candidate_second_start_ml", acc));
+        }
+        // price > opt[cur].price: literal update skipped.
+        {
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].rep = [1, 4, 8];
+            opt[1].price = 1;
+            opt[1].litlen = 1;
+            opt[1].off_base = 1;
+            opt[1].rep = [1, 4, 8];
+            let (_, acc) = ofp_call(
+                &block, &data, 0, &model_neg, opt, 2, 2, 4, 4095, None, None, None,
+            );
+            got.push(("literal_update_rejected", acc));
+        }
+        // Repeat-history update at a position that ends a match, both rep-code kinds and both
+        // preceding-litlen states.
+        for (rep, off_base, prev_litlen) in [
+            ([1u32, 4, 8], 4u32, 0u32),
+            ([1, 4, 8], 2, 0),
+            ([1, 4, 8], 7, 0),
+            ([1, 4, 8], 4, 1),
+            ([5, 4, 8], 7, 0),
+            ([5, 4, 8], 2, 3),
+        ] {
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].litlen = prev_litlen;
+            opt[0].mlen = 0;
+            opt[0].rep = rep;
+            opt[1].price = -10000;
+            opt[1].litlen = 0;
+            opt[1].mlen = 1;
+            opt[1].off_base = off_base;
+            opt[1].offset = 7;
+            opt[1].rep = [9, 9, 9];
+            let (_, acc) = ofp_call(
+                &block, &data, 0, &model_neg, opt, 1, 2, 4, 4095, None, None, None,
+            );
+            got.push(("repeat_update", acc));
+        }
+        // opt_level == 0 shortcut at the exact threshold and on both sides of it.
+        for (opt2_extra, use_ldm) in [
+            (128i32, true),
+            (0, true),
+            (1000, true),
+            (300, true),
+            (1, true),
+            (-500, true),
+        ] {
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].litlen = 0;
+            opt[0].mlen = 0;
+            opt[0].rep = [1, 4, 8];
+            let litlen = 1u32;
+            let price = 1000i32
+                .saturating_add(model_neg.literal_price(&block, 0, 0) as i32)
+                .saturating_add(
+                    model_neg.lit_length_price(litlen, 0) as i32
+                        - model_neg.lit_length_price(litlen - 1, 0) as i32,
+                );
+            opt[1].price = crate::encoding::opt::MAX_PRICE;
+            opt[2].price = price.saturating_add(opt2_extra);
+            opt[2].litlen = 1;
+            opt[2].off_base = 1;
+            opt[2].mlen = 0;
+            opt[2].rep = [1, 4, 8];
+            let seqs = [RawSeq {
+                lit_length: 1,
+                match_length: 4,
+                offset: 5,
+            }];
+            let mut ldm = ofp_ldm_of(&seqs, 1, 4, 5);
+            let ldm_opt = if use_ldm { Some(&mut ldm) } else { None };
+            let (_, acc) = ofp_call(
+                &block, &data, 0, &model_neg, opt, 2, 0, 4, 4095, ldm_opt, None, None,
+            );
+            got.push(("level0_shortcut", acc));
+        }
+        // ilimit boundary: ip + cur == ilimit (24) and ilimit + 1.
+        for ip in [23usize, 24, 22] {
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].rep = [1, 4, 8];
+            opt[1].price = crate::encoding::opt::MAX_PRICE;
+            let seqs = [RawSeq {
+                lit_length: 0,
+                match_length: 6,
+                offset: 4,
+            }];
+            let mut ldm = ofp_ldm_of(&seqs, (ip + 1) as u32, 6, 4);
+            let (_, acc) = ofp_call(
+                &block,
+                &data,
+                ip,
+                &model_neg,
+                opt,
+                8,
+                2,
+                4,
+                4095,
+                Some(&mut ldm),
+                None,
+                None,
+            );
+            got.push(("ilimit_boundary", acc));
+        }
+        // LDM argument arithmetic at :6768/:6769 and sufficiency boundaries.
+        {
+            for (ip, start, length, suff) in [
+                (6usize, 7u32, 4u32, 4095u32),
+                (6, 7, 5, 5),
+                (6, 7, 6, 5),
+                (5, 6, 8, 4095),
+            ] {
+                let mut opt = alloc::vec![OptNode::default(); 64];
+                opt[0].price = 1000;
+                opt[0].rep = [1, 4, 8];
+                opt[1].price = crate::encoding::opt::MAX_PRICE;
+                let seqs = [RawSeq {
+                    lit_length: 0,
+                    match_length: length,
+                    offset: 3,
+                }];
+                let mut ldm = ofp_ldm_of(&seqs, start, length, 3);
+                let (_, acc) = ofp_call(
+                    &block,
+                    &data,
+                    ip,
+                    &model_neg,
+                    opt,
+                    8,
+                    2,
+                    4,
+                    suff,
+                    Some(&mut ldm),
+                    None,
+                    None,
+                );
+                got.push(("ldm_args_or_suff", acc));
+            }
+        }
+        // LDM process advancing at curr >= end with a long match clamped by block_remaining.
+        {
+            let seqs = [
+                RawSeq {
+                    lit_length: 0,
+                    match_length: 95,
+                    offset: 5,
+                },
+                RawSeq {
+                    lit_length: 0,
+                    match_length: 0,
+                    offset: 1,
+                },
+            ];
+            let mut ldm = OptLdm::new(&seqs);
+            ldm.start = 7;
+            ldm.end = 7;
+            ldm.offset = 5;
+            let mut opt = alloc::vec![OptNode::default(); 64];
+            opt[0].price = 1000;
+            opt[0].rep = [1, 4, 8];
+            opt[1].price = crate::encoding::opt::MAX_PRICE;
+            let (_, acc) = ofp_call(
+                &block,
+                &data,
+                6,
+                &model_neg,
+                opt,
+                8,
+                2,
+                4,
+                4095,
+                Some(&mut ldm),
+                None,
+                None,
+            );
+            got.push(("ldm_block_remaining_clamp", acc));
+        }
+        let expected: [u64; 32] = [
+            16606288458713010033u64,
+            16916679606019953765,
+            4778268556013750960,
+            16745195155571355725,
+            6829138455903613355,
+            4668303349628496759,
+            1742803732940672775,
+            1742803732940672775,
+            12630656074229115168,
+            5357761649790231545,
+            10066900455079387134u64,
+            16745195155571355725,
+            16715752068554858432,
+            3595868940109665916,
+            5131366824956243052,
+            9999785064660678177,
+            4560137203040005328,
+            13617785315901420891,
+            6822217421689138270,
+            13676103446944628430,
+            10577462162072352946,
+            7416498176266486470,
+            3707068815142539946,
+            12225357805810252986,
+            5020523139879122889,
+            12732235076833526009,
+            11520062608081117789,
+            8216931310071614954,
+            16744473068086779643,
+            1659844774613026482,
+            13026567662914896888,
+            3990667934652686570u64,
+        ];
+        assert_eq!(expected.len(), got.len());
+        for (i, ((name, value), &want)) in got.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(want, *value, "ofp case {i} {name}");
+        }
+    }
+
+    fn opt_pass_commit(driver: &mut MatchGeneratorDriver, block: &[u8]) {
+        let mut space = driver.get_next_space();
+        space.clear();
+        space.extend_from_slice(block);
+        driver.commit_space(space);
+    }
+
+    fn opt_pass_record(
+        driver: &mut MatchGeneratorDriver,
+        ldm: Option<&[RawSeq]>,
+    ) -> (u64, alloc::vec::Vec<(usize, usize, usize, u32)>) {
+        let mut seqs = alloc::vec::Vec::new();
+        {
+            let mut cb = |seq: Sequence<'_>| match seq {
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    off_base,
+                } => seqs.push((literals.len(), offset, match_len, off_base.unwrap_or(0))),
+                Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0, 0)),
+            };
+            driver.match_generator.opt_pass(&mut cb, ldm);
+        }
+        let g = &driver.match_generator;
+        let mut acc = 0xcbf2_9ce4_8422_2325u64;
+        acc = fnv(acc, &digest_sequences(&seqs).to_le_bytes());
+        acc = digest_u32s(acc, &g.rep);
+        acc = fnv(acc, &(g.suffix_idx as u64).to_le_bytes());
+        acc = fnv(
+            acc,
+            &(g.bt.as_ref().map_or(0, |t| t.next_to_update) as u64).to_le_bytes(),
+        );
+        acc = fnv(
+            acc,
+            &(g.bt.as_ref().map_or(0, |t| t.next_to_update3) as u64).to_le_bytes(),
+        );
+        (acc, seqs)
+    }
+
+    fn opt_pass_opens_driver(
+        params: &CompressionParameters,
+        hist: &[u8],
+        block: &[u8],
+    ) -> MatchGeneratorDriver {
+        let mut driver = MatchGeneratorDriver::new(256, 1);
+        driver.reset_with(params);
+        opt_pass_commit(&mut driver, hist);
+        driver.match_generator.suffix_idx = hist.len();
+        opt_pass_commit(&mut driver, block);
+        driver
+    }
+
+    #[test]
+    fn opt_pass_direct_branches_pin_sequences_and_state() {
+        use crate::encoding::parameters::Strategy;
+        let params = opt_params(Strategy::BtUltra, 4, 4, 64, 10, 10);
+        let block = battery_xorshift(0x1234, 64);
+        let mut hist = battery_xorshift(0x5678, 128);
+        hist[10..18].copy_from_slice(&block[0..8]);
+        hist[18] ^= 0xff;
+        hist[9] ^= 0x55;
+        let mut got: alloc::vec::Vec<(&'static str, u64)> = alloc::vec::Vec::new();
+
+        // opens_segment condition: streaming slides, exact segments, source_start arithmetic.
+        let opens_cases: [(&str, bool, bool, Option<usize>, Option<usize>); 8] = [
+            ("base_slide_multiple", true, false, None, None),
+            ("slide_not_multiple", true, false, None, Some(30)),
+            ("slide_off", false, false, None, None),
+            ("exact_segment", true, true, None, None),
+            ("abs_equals_source", true, false, None, Some(130)),
+            ("abs_below_source", true, false, None, Some(140)),
+            ("dict_nonzero_diff_source", false, false, Some(10), None),
+            ("dict_zero_equal_source", false, false, Some(0), Some(130)),
+        ];
+        for &(name, slides, exact, dict_end, source_start) in &opens_cases {
+            let mut driver = opt_pass_opens_driver(&params, &hist, &block);
+            let g = &mut driver.match_generator;
+            let abs_start = g.bt.as_ref().unwrap().base + (g.bt_buf.len() - block.len());
+            g.max_window_size = 64;
+            g.streaming_slides = slides;
+            g.stream_segments_exact = exact;
+            if let Some(d) = dict_end {
+                g.dictionary_end = d;
+            }
+            g.source_start = match source_start {
+                Some(s) => s,
+                None => abs_start.saturating_sub(128),
+            };
+            let (acc, _seqs) = opt_pass_record(&mut driver, None);
+            got.push((name, acc));
+        }
+
+        // First block at WINDOW_START_INDEX with block_opens_segment forced on.
+        {
+            let mut driver = MatchGeneratorDriver::new(256, 1);
+            driver.reset_with(&params);
+            opt_pass_commit(&mut driver, &block);
+            let g = &mut driver.match_generator;
+            g.max_window_size = 64;
+            g.source_start = WINDOW_START_INDEX;
+            g.block_opens_segment = true;
+            let (acc, _seqs) = opt_pass_record(&mut driver, None);
+            got.push(("first_block_open", acc));
+        }
+
+        // Attached dictionary at the source's first byte: dictionary_opens covers both
+        // operands of its `&&`.
+        {
+            let marker = b"UNIQUE-MARKER-0123456789";
+            let mut dict = battery_xorshift(0x9999, 128);
+            dict[40..40 + marker.len()].copy_from_slice(marker);
+            let mut source = marker.to_vec();
+            source.extend_from_slice(&battery_xorshift(0xaaaa, 64 - marker.len()));
+            for (name, source_mode, dict_end) in [
+                ("dict_opens_default", 0u8, None),
+                ("dict_opens_diff_source", 1, None),
+                ("dict_opens_zero_end", 2, Some(0usize)),
+            ] {
+                let mut driver = MatchGeneratorDriver::new(256, 1);
+                driver.reset_with(&params);
+                driver.set_dictionary_parameters(params);
+                driver.load_dictionary_content(&dict, false, true, true);
+                opt_pass_commit(&mut driver, &source);
+                let g = &mut driver.match_generator;
+                let abs_start = g.bt.as_ref().unwrap().base + (g.bt_buf.len() - source.len());
+                g.max_window_size = 64;
+                g.streaming_slides = false;
+                g.stream_segments_exact = false;
+                if let Some(d) = dict_end {
+                    g.dictionary_end = d;
+                }
+                match source_mode {
+                    1 => g.source_start = WINDOW_START_INDEX,
+                    2 => g.source_start = abs_start,
+                    _ => {}
+                }
+                let (acc, _seqs) = opt_pass_record(&mut driver, None);
+                got.push((name, acc));
+            }
+        }
+
+        // Sufficient-length equality and above through the LDM candidate store.
+        {
+            let block32 = battery_xorshift(0x7777, 32);
+            for (name, target, mlen) in [
+                ("suff_equal", 5u32, 5u32),
+                ("suff_above", 5, 6),
+                ("suff_below", 5, 4),
+            ] {
+                let mut p = params;
+                p.target_length = Some(target);
+                let mut driver = MatchGeneratorDriver::new(256, 1);
+                driver.reset_with(&p);
+                opt_pass_commit(&mut driver, &block32);
+                let g = &mut driver.match_generator;
+                g.opt_target_length = target;
+                g.bt.as_mut().unwrap().next_to_update = 1 << 30;
+                let seqs = [
+                    RawSeq {
+                        lit_length: 0,
+                        match_length: mlen,
+                        offset: 4,
+                    },
+                    RawSeq {
+                        lit_length: 0,
+                        match_length: 0,
+                        offset: 1,
+                    },
+                ];
+                let (acc, _out) = opt_pass_record(&mut driver, Some(&seqs));
+                got.push((name, acc));
+            }
+        }
+
+        // suff equality with a cheaper tree match just after: jumping straight to the
+        // last stretch differs from letting the forward pass price the alternative.
+        {
+            let alt_block = battery_xorshift(0x7777, 64);
+            let mut alt_hist = battery_xorshift(0x8888, 128);
+            let phrase = alt_block[1..13].to_vec();
+            alt_hist[10..22].copy_from_slice(&phrase);
+            alt_hist[22] ^= 0xff;
+            alt_hist[9] ^= 0x55;
+            let mut p = params;
+            p.target_length = Some(5);
+            let mut driver = opt_pass_opens_driver(&p, &alt_hist, &alt_block);
+            let g = &mut driver.match_generator;
+            g.opt_target_length = 5;
+            let seqs = [
+                RawSeq {
+                    lit_length: 0,
+                    match_length: 5,
+                    offset: 1000,
+                },
+                RawSeq {
+                    lit_length: 0,
+                    match_length: 0,
+                    offset: 1,
+                },
+            ];
+            let (acc, _out) = opt_pass_record(&mut driver, Some(&seqs));
+            got.push(("suff_equal_tree_alt", acc));
+        }
+        // LDM match crossing the block end: block_remaining is the clamp budget.
+        {
+            let block32 = battery_xorshift(0x8888, 32);
+            let mut driver = MatchGeneratorDriver::new(256, 1);
+            driver.reset_with(&params);
+            opt_pass_commit(&mut driver, &block32);
+            let g = &mut driver.match_generator;
+            g.opt_target_length = 64;
+            g.bt.as_mut().unwrap().next_to_update = 1 << 30;
+            let seqs = [
+                RawSeq {
+                    lit_length: 0,
+                    match_length: 4,
+                    offset: 5,
+                },
+                RawSeq {
+                    lit_length: 0,
+                    match_length: 100,
+                    offset: 7,
+                },
+            ];
+            let (acc, _out) = opt_pass_record(&mut driver, Some(&seqs));
+            got.push(("ldm_block_remaining", acc));
+        }
+
+        // Long LDM match over 4096 with target_length above the cap.
+        {
+            let long_block = battery_periodic(0x2323, 5, 4200);
+            let mut p = params;
+            p.target_length = Some(10000);
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            driver.reset_with(&p);
+            opt_pass_commit(&mut driver, &long_block);
+            let g = &mut driver.match_generator;
+            g.opt_target_length = 10000;
+            g.bt.as_mut().unwrap().next_to_update = 1 << 30;
+            let seqs = [
+                RawSeq {
+                    lit_length: 0,
+                    match_length: 4096,
+                    offset: 5,
+                },
+                RawSeq {
+                    lit_length: 0,
+                    match_length: 0,
+                    offset: 1,
+                },
+            ];
+            let (acc, _out) = opt_pass_record(&mut driver, Some(&seqs));
+            got.push(("long_target_cap", acc));
+        }
+
+        let expected: [u64; 18] = [
+            4692037105933879478u64,
+            7429897814120402064u64,
+            7429897814120402064u64,
+            7429897814120402064u64,
+            7429897814120402064u64,
+            7429897814120402064u64,
+            7429897814120402064u64,
+            7429897814120402064u64,
+            8385088239217780887u64,
+            16049957832421926754u64,
+            3144244710384412711u64,
+            3144244710384412711u64,
+            9992833088089480383u64,
+            9615881635629673102u64,
+            11301597822291531104u64,
+            14480037235277813781u64,
+            16935483264553202177u64,
+            5687293040717098083u64,
+        ];
+        assert_eq!(expected.len(), got.len());
+        for (i, ((name, value), &want)) in got.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(want, *value, "opp case {i} {name}");
+        }
+    }
 }

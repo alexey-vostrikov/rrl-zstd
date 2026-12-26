@@ -178,6 +178,9 @@ pub struct DecompressChunkResult {
 
 struct FrameDecoderState {
     pub frame_header: frame::FrameHeader,
+    /// The format whose parser opened this frame. For a v1.x frame that is [`FrameFormat::V1`],
+    /// which is also v0.8's magic; legacy versions never get this far until their parser lands.
+    format: FrameFormat,
     decoder_scratch: DecoderScratch,
     frame_finished: bool,
     block_counter: usize,
@@ -198,11 +201,13 @@ impl FrameDecoderState {
         max_window_size: u64,
         format: FrameFormat,
     ) -> Result<FrameDecoderState, FrameDecoderError> {
-        let (frame, header_size) = frame::read_frame_header_with_format(source, format)?;
+        let (frame, header_size) =
+            frame::read_frame_header_with_format(source, format).map_err(header_error)?;
         let window_size = frame.window_size()?;
         Self::check_window_size(window_size, max_window_size)?;
         Ok(FrameDecoderState {
             frame_header: frame,
+            format,
             frame_finished: false,
             block_counter: 0,
             decoder_scratch: DecoderScratch::new(window_size as usize),
@@ -218,11 +223,13 @@ impl FrameDecoderState {
         max_window_size: u64,
         format: FrameFormat,
     ) -> Result<(), FrameDecoderError> {
-        let (frame_header, header_size) = frame::read_frame_header_with_format(source, format)?;
+        let (frame_header, header_size) =
+            frame::read_frame_header_with_format(source, format).map_err(header_error)?;
         let window_size = frame_header.window_size()?;
         Self::check_window_size(window_size, max_window_size)?;
 
         self.frame_header = frame_header;
+        self.format = format;
         self.frame_finished = false;
         self.block_counter = 0;
         self.decoder_scratch.reset(window_size as usize);
@@ -244,6 +251,23 @@ impl FrameDecoderState {
     }
 }
 
+/// Promote a header error the caller can act on to the decoder's own surface.
+///
+/// A legacy version is not a malformed v1.x header: it is a frame this build recognised and cannot
+/// decode yet. Keeping that at the top level lets callers match
+/// `FrameDecoderError::UnsupportedLegacyVersion { version }` without unwrapping the header error.
+fn header_error(error: ReadFrameHeaderError) -> FrameDecoderError {
+    match error {
+        ReadFrameHeaderError::UnsupportedLegacyVersion { version } => {
+            FrameDecoderError::UnsupportedLegacyVersion { version }
+        }
+        ReadFrameHeaderError::ReservedBitSet { descriptor } => {
+            FrameDecoderError::ReservedBitSet { descriptor }
+        }
+        other => FrameDecoderError::ReadFrameHeaderError(other),
+    }
+}
+
 impl Default for FrameDecoder {
     fn default() -> Self {
         Self::new()
@@ -259,7 +283,7 @@ impl FrameDecoder {
             state: None,
             dicts: BTreeMap::new(),
             max_window_size: DEFAULT_MAX_WINDOW_SIZE,
-            format: FrameFormat::Zstd1,
+            format: FrameFormat::V1,
             chunk_pending: Vec::new(),
             chunk_skip_remaining: 0,
         }
@@ -286,7 +310,7 @@ impl FrameDecoder {
 
     /// Select the frame format the decoder expects: `ZSTD_DCtx_setFormat` in the reference.
     ///
-    /// The default is [`FrameFormat::Zstd1`]. [`FrameFormat::Zstd1Magicless`] reads a frame that
+    /// The default is [`FrameFormat::V1`]. [`FrameFormat::Zstd1Magicless`] reads a frame that
     /// starts at its header descriptor, with no four-byte magic number. The format is used when
     /// the next header is parsed - by [`Self::init`], [`Self::reset`], or the next frame inside
     /// [`Self::decompress_chunk`] - so calling it after a frame is open does not change that
@@ -302,6 +326,15 @@ impl FrameDecoder {
     /// The frame format this decoder expects. See [`Self::set_format`].
     pub fn format(&self) -> FrameFormat {
         self.format
+    }
+
+    /// The format the current frame was opened with, once a header has been parsed.
+    ///
+    /// This is the detected version, not the configured expectation: a decoder left at the default
+    /// [`FrameFormat::V1`] reports `V1` for a frame whose magic is `0xFD2FB528` (which covers both
+    /// v1.x and v0.8). `None` means no frame is open yet.
+    pub fn detected_format(&self) -> Option<FrameFormat> {
+        self.state.as_ref().map(|state| state.format)
     }
 
     /// init() will allocate all needed buffers if it is the first time this decoder is used

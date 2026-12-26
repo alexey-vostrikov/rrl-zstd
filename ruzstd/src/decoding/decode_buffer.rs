@@ -1,4 +1,3 @@
-#[cfg(feature = "hash")]
 use super::ringbuffer::RingBuffer;
 use crate::decoding::errors::DecodeBufferError;
 use crate::io::{Error, Read, Write};

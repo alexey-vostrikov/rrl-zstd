@@ -16,8 +16,10 @@ use std::path::PathBuf;
 
 /// `--format`: which container to write.
 ///
-/// The reference writes zstd by default and switches to a gzip member around zlib's deflate when
-/// asked; `--format=xz` and `--format=lzma` are refused because this crate has no such codec.
+/// The reference writes zstd by default and switches to another container when asked: gzip around
+/// zlib's deflate, an lz4 frame, or `xz`/`lzma` around liblzma. Of those this crate implements the
+/// first three; `xz` and `lzma` are refused as unimplemented, because there is no LZMA2 codec here
+/// to wrap - the reference's own support for them lives in liblzma, not in its sources.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 #[allow(dead_code)] // which variants are reachable depends on the enabled codec features
 pub enum OutputFormat {
@@ -25,6 +27,8 @@ pub enum OutputFormat {
     Zstd,
     /// `--format=gzip`: the `zlib` feature's deflate inside a gzip member.
     Gzip,
+    /// `--format=lz4`: the `lz4` feature's frame and block compressor.
+    Lz4,
 }
 
 /// What the run is for - the reference's `g_decompress`, `g_testMode`, `g_listMode` and friends.
@@ -257,7 +261,8 @@ pub const SUPPORT: &[Support] = &[
     no(
         "--format",
         Effect::Frame,
-        "only --format=zstd is supported; gzip, xz and lzma are other codecs",
+        "only --format=zstd is written here; gzip and lz4 need their features, xz and lzma are \
+         unimplemented",
     ),
     // Decompression
     ok("-l"),
@@ -327,6 +332,9 @@ pub struct Options {
     pub mode: Mode,
     pub level: Level,
     /// `--format`: the container to write.
+    // Parsed in every configuration so a value this build cannot write is refused by name, but
+    // only read when a second codec is compiled in.
+    #[cfg_attr(not(any(feature = "zlib", feature = "lz4")), allow(dead_code))]
     pub format: OutputFormat,
     pub ultra: bool,
     /// `--long[=N]`: `windowLog` for the long-distance matcher, `None` when the flag is absent.
@@ -701,14 +709,42 @@ fn apply_long(
                 #[cfg(feature = "zlib")]
                 "gzip" => options.format = OutputFormat::Gzip,
                 #[cfg(not(feature = "zlib"))]
-                "gzip" => record(options, "--format"),
+                "gzip" => options.unsupported.push((
+                    "--format",
+                    Effect::Frame,
+                    "--format=gzip is not compiled in: this build has no zlib codec",
+                )),
+                #[cfg(feature = "lz4")]
+                "lz4" => options.format = OutputFormat::Lz4,
+                #[cfg(not(feature = "lz4"))]
+                "lz4" => options.unsupported.push((
+                    "--format",
+                    Effect::Frame,
+                    "--format=lz4 is not compiled in: this build has no lz4 codec",
+                )),
                 // A named refusal rather than the table's general one: `--format` is honoured, the
                 // *value* is what this build cannot deliver, and a user who asked for xz must not
-                // be told the flag itself is missing.
+                // be told the flag itself is missing. `xz` and `lzma` are not "another feature you
+                // can enable": the `lzma` feature is a build-time refusal, because there is no
+                // liblzma port here at all, and saying `unimplemented` is the difference between a
+                // user waiting for a flag and knowing to use `xz` itself.
+                "xz" | "lzma" => options.unsupported.push((
+                    "--format",
+                    Effect::Frame,
+                    "unimplemented: this crate has no LZMA2 codec, so `xz` and `lzma` frames \
+                     cannot be written or read; use the `xz` program for them",
+                )),
+                // A typo also lands here. Naming the accepted values is more useful than calling the
+                // value unimplemented, which would suggest it exists somewhere.
+                "" => options.unsupported.push((
+                    "--format",
+                    Effect::Frame,
+                    "--format needs a value: zstd, gzip, lz4, xz or lzma",
+                )),
                 _ => options.unsupported.push((
                     "--format",
                     Effect::Frame,
-                    "only zstd and gzip are written; xz and lzma are other codecs",
+                    "unknown value; the reference accepts zstd, gzip, xz, lzma and lz4",
                 )),
             }
         }

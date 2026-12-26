@@ -294,6 +294,37 @@ fn compress(
             .map_err(|error| format!("cannot write the output: {error}"))?;
         return Ok(());
     }
+    #[cfg(feature = "lz4")]
+    if options.format == OutputFormat::Lz4 {
+        // `FIO_compressLz4Frame` hands the zstd level straight to `LZ4F_preferences_t`, and liblz4
+        // clamps the top at `LZ4HC_CLEVEL_MAX`. Levels at or above `LZ4HC_CLEVEL_MIN` take the
+        // optimal parser, which this crate does not have yet - naming that is better than writing
+        // a frame that only resembles the reference's.
+        let level = ruzstd::encoding::lz4::clamp_level(numeric);
+        let mut raw = Vec::new();
+        let mut reader = reader;
+        reader
+            .read_to_end(&mut raw)
+            .map_err(|error| format!("cannot read the input: {error}"))?;
+        // `--check`/`--no-check` is `prefs->checksumFlag`, and the reference's default is on.
+        let checksum = options.checksum_flag.unwrap_or(true);
+        let frame = ruzstd::encoding::lz4::wrap(&raw, level, checksum, true)
+            .map_err(|error| format!("--format=lz4 refused: {error}"))?;
+        let mut out: Box<dyn Write> = match &sink {
+            Some(path) => {
+                Box::new(BufWriter::new(File::create(path).map_err(|error| {
+                    format!("cannot create {}: {error}", path.display())
+                })?))
+            }
+            None => {
+                refuse_console(options, true)?;
+                Box::new(BufWriter::new(io::stdout()))
+            }
+        };
+        out.write_all(&frame)
+            .map_err(|error| format!("cannot write the output: {error}"))?;
+        return Ok(());
+    }
     let target: Box<dyn Write> = match &sink {
         Some(path) => {
             Box::new(BufWriter::new(File::create(path).map_err(|error| {

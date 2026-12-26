@@ -370,11 +370,13 @@ pub const BAND_256K: u64 = 256 * 1024;
 pub const BAND_128K: u64 = 128 * 1024;
 pub const BAND_16K: u64 = 16 * 1024;
 
-/// The largest window the matcher keeps, in 128 KiB blocks - `windowLog` 21.
+/// The largest window the matcher keeps, in 128 KiB blocks - `windowLog` 27.
 ///
 /// Exposed because a caller that speaks the reference's language (`paramgrill`) has to know where
 /// our window quantisation stops: `set_window_blocks` refuses more than this, and the reference's
-/// `windowLog` 22-31 have no representation here.
+/// `windowLog` 28-31 have no representation here. The count is 1024 rather than the 16 the
+/// parameter table used to assume, because `--long=27` needs a 128 MiB window and the long-distance
+/// matcher allocates by source size, so a smaller input never pays for it.
 pub const MAX_WINDOW_BLOCKS: usize = super::match_generator::MAX_WINDOW_BLOCKS;
 
 /// Which parameter row applies to a source of this size.

@@ -1176,6 +1176,7 @@ fn v05_raw_or_rle_size(body: &[u8], lh_size: u8) -> (usize, usize) {
 /// jump table and four backward bitstreams (`HUF_decompress4X2` or `4X4`). v0.5 may instead carry a
 /// single backward bitstream; the extra `single_stream` flag comes from its literals header. The
 /// table encoding itself is shared in both cases.
+#[allow(clippy::too_many_arguments)]
 fn huffman_literals(
     source: &[u8],
     output_size: usize,
@@ -1442,6 +1443,7 @@ fn skip_end_marker(
 }
 
 /// One decoded FSE/RLE/raw symbol table.
+#[derive(Clone)]
 enum SymbolTable {
     Fse(FSETable),
     Rle(u8),
@@ -2091,7 +2093,7 @@ mod tests {
     fn window_descriptor_is_low_nibble_plus_absolute_minimum() {
         for (descriptor, window_log) in [(0x00, 11), (0x01, 12), (0x05, 16), (0x0F, 26)] {
             assert_eq!(
-                decode_window_descriptor(descriptor, &V05_PARAMS).expect("valid descriptor"),
+                decode_window_descriptor(descriptor, 11, 0xF0).expect("valid descriptor"),
                 window_log
             );
         }
@@ -2100,7 +2102,7 @@ mod tests {
     #[test]
     fn window_descriptor_reserved_nibble_is_named() {
         for descriptor in [0x10, 0x80, 0xF0] {
-            match decode_window_descriptor(descriptor, &V05_PARAMS) {
+            match decode_window_descriptor(descriptor, 11, 0xF0) {
                 Err(Error::ReservedWindowDescriptorBits { descriptor: got }) => {
                     assert_eq!(got, descriptor);
                 }
@@ -2191,8 +2193,18 @@ mod tests {
             decoder.next_state(&mut bits);
         }
 
-        let legacy = huffman_literals(payload, 172, &V05_PARAMS, true, 0, 0)
-            .expect("the legacy path reads the table");
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        let legacy = huffman_literals(
+            payload,
+            172,
+            &V05_PARAMS,
+            HuffmanTableSource::Fresh,
+            true,
+            &mut context,
+            0,
+            0,
+        )
+        .expect("the legacy path reads the table");
         let apostrophe = [0xE2, 0x80, 0x99];
         assert!(legacy.windows(3).any(|window| window == apostrophe));
         assert!(!decoded.windows(3).any(|window| window == apostrophe));
@@ -2287,6 +2299,143 @@ mod tests {
                 );
             }
             other => panic!("expected a named truncated long count, got {:?}", other),
+        }
+    }
+    /// Encode one single-stream Huffman literals section with an existing table.
+    fn v07_single_stream_section(
+        table: &crate::huff0::huff0_encoder::HuffmanTable,
+        literals: &[u8],
+        with_table: bool,
+        repeat: bool,
+    ) -> Vec<u8> {
+        use crate::bit_io::BitWriter;
+        use crate::huff0::huff0_encoder::HuffmanEncoder;
+
+        let mut writer = BitWriter::new();
+        {
+            let mut encoder = HuffmanEncoder::new(table, &mut writer);
+            if with_table {
+                assert!(encoder.write_table(), "test table must be describable");
+            }
+            encoder.encode_payload(literals);
+        }
+        let payload = writer.dump();
+
+        let literal_size = literals.len();
+        assert!(literal_size <= 1023, "2-2-10-10 has ten literal-size bits");
+        let compressed_size = payload.len();
+        let mut section = vec![
+            (if repeat { 0x40 } else { 0 })
+                | (((literal_size >> 6) & 15) as u8)
+                | (1 << 4)
+                | (1 << 4),
+            ((((literal_size & 0x3F) << 2) | ((compressed_size >> 8) & 3)) & 0xFF) as u8,
+            compressed_size as u8,
+        ];
+        section.extend_from_slice(&payload);
+        section
+    }
+
+    /// Encode a four-stream Huffman literals section with the table description.
+    fn v07_four_stream_section(
+        table: &crate::huff0::huff0_encoder::HuffmanTable,
+        literals: &[u8],
+    ) -> Vec<u8> {
+        use crate::bit_io::BitWriter;
+        use crate::huff0::huff0_encoder::HuffmanEncoder;
+
+        let mut writer = BitWriter::new();
+        {
+            let mut encoder = HuffmanEncoder::new(table, &mut writer);
+            assert!(encoder.write_table(), "test table must be describable");
+            encoder.encode_payload4x(literals);
+        }
+        let payload = writer.dump();
+
+        let literal_size = literals.len();
+        let compressed_size = payload.len();
+        let mut section = vec![
+            (((literal_size >> 10) & 15) as u8) | (2 << 4),
+            (literal_size >> 2) as u8,
+            ((((literal_size & 3) << 6) | ((compressed_size >> 8) & 0x3F)) & 0xFF) as u8,
+            compressed_size as u8,
+        ];
+        section.extend_from_slice(&payload);
+        section
+    }
+
+    fn v07_push_block(frame: &mut Vec<u8>, body: &[u8]) {
+        let length = body.len();
+        frame.extend_from_slice(&[
+            ((length >> 16) & 7) as u8,
+            (length >> 8) as u8,
+            length as u8,
+        ]);
+        frame.extend_from_slice(body);
+    }
+
+    /// A v0.7 frame with a large four-stream Huffman block followed by a block that repeats the
+    /// table on new, short literals.
+    ///
+    /// The large block makes `HUFv07_selectDecoder` build an X4 table, which is the only table
+    /// `lbt_repeat` accepts. The repeated block is independent data, encoded as one stream with
+    /// that same table and named by the 2-2-10-10 header.
+    fn v07_repeat_huffman_frame() -> (Vec<u8>, Vec<u8>) {
+        use crate::huff0::huff0_encoder::HuffmanTable as EncoderTable;
+
+        let large: Vec<u8> = (0..8192u16).map(|index| (index % 16) as u8).collect();
+        let small: Vec<u8> = (0..500u16).map(|index| ((index * 7) % 16) as u8).collect();
+        let table = EncoderTable::build_from_data(&large);
+
+        let mut first = v07_four_stream_section(&table, &large);
+        first.push(0); // nbSeq = 0
+        let mut frame = vec![0x27, 0xB5, 0x2F, 0xFD, 0x00, 0x18];
+        v07_push_block(&mut frame, &first);
+
+        let mut repeated = v07_single_stream_section(&table, &small, false, true);
+        repeated.push(0);
+        v07_push_block(&mut frame, &repeated);
+        frame.extend_from_slice(&[0xC0, 0x00, 0x00]);
+
+        let mut expected = large;
+        expected.extend_from_slice(&small);
+        (frame, expected)
+    }
+
+    #[test]
+    fn v07_repeated_huffman_table_decodes_across_blocks() {
+        let (frame, expected) = v07_repeat_huffman_frame();
+        let decoded = decode_frame(
+            [frame[0], frame[1], frame[2], frame[3]],
+            &frame[4..],
+            FrameFormat::V07,
+            &V07_PARAMS,
+        )
+        .expect("the second block may reuse the first block's Huffman table");
+        assert_eq!(decoded.output, expected);
+        assert_eq!(decoded.blocks, 2);
+        assert_eq!(decoded.bytes_read, frame.len() as u64);
+    }
+
+    #[test]
+    fn v07_repeat_before_any_huffman_block_is_a_named_error() {
+        use crate::huff0::huff0_encoder::HuffmanTable as EncoderTable;
+        let small: Vec<u8> = (0..500u16).map(|index| ((index * 7) % 16) as u8).collect();
+        let table = EncoderTable::build_from_data(&small);
+        let mut repeated = v07_single_stream_section(&table, &small, true, true);
+        repeated.push(0);
+        let mut frame = vec![0x27, 0xB5, 0x2F, 0xFD, 0x00, 0x18];
+        v07_push_block(&mut frame, &repeated);
+        frame.extend_from_slice(&[0xC0, 0x00, 0x00]);
+
+        match decode_frame(
+            [frame[0], frame[1], frame[2], frame[3]],
+            &frame[4..],
+            FrameFormat::V07,
+            &V07_PARAMS,
+        ) {
+            Err(Error::HuffmanTableNotInContext { block_index: 0 }) => {}
+            other => panic!("expected HuffmanTableNotInContext, got {:?}", other),
         }
     }
 }

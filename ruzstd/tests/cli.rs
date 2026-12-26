@@ -1398,27 +1398,21 @@ fn a_file_that_is_not_a_frame_is_an_unsupported_format() {
     assert_eq!("zstd: plain: unsupported format \n", stderr(&output));
 }
 
-/// A legacy frame this build cannot decode is recognised by its magic and refused by version
+/// v0.1 is the remaining legacy frame this build cannot decode: its magic is read big-endian on
+/// the wire, a separate decision from the little-endian v0.2-v0.7 family. It is refused by version
 /// number, not with the generic `unsupported format` of an input it cannot identify.
 ///
-/// v0.2/v0.3 moved out of this list in ZSTD-6.3, v0.4 in ZSTD-6.6, v0.5 in ZSTD-6.5 and v0.6 in
-/// ZSTD-6.4; they are decoded below. v0.7 and v0.1 remain named refusals. v0.8 is the separate
-/// test after this one because it shares the v1.x magic.
+/// v0.2/v0.3 moved out of this list in ZSTD-6.3, v0.4 in ZSTD-6.6, v0.5 in ZSTD-6.5, v0.6 in
+/// ZSTD-6.4 and v0.7 in ZSTD-6.7; they are decoded below. v0.8 is the separate test after this one
+/// because it shares the v1.x magic.
 #[test]
-fn unimplemented_legacy_frame_versions_are_refused_by_name() {
+fn v01_is_refused_by_name() {
     let scratch = Scratch::new("legacy-versions");
-    for (name, frame, version) in [
-        (
-            "v01",
-            &include_bytes!("fixtures/legacy/frame_v01.zst")[..],
-            1,
-        ),
-        (
-            "v07",
-            &include_bytes!("fixtures/legacy/frame_v07.zst")[..],
-            7,
-        ),
-    ] {
+    for (name, frame, version) in [(
+        "v01",
+        &include_bytes!("fixtures/legacy/frame_v01.zst")[..],
+        1,
+    )] {
         fs::write(scratch.file(name), frame).unwrap();
         let output = run(&scratch, &["-d", "-c", name]);
         assert_eq!(1, code(&output), "{name}: {}", stderr(&output));
@@ -1432,9 +1426,9 @@ fn unimplemented_legacy_frame_versions_are_refused_by_name() {
     }
 }
 
-/// The five legacy formats this build decodes come out of the CLI as `block.txt`, byte for byte.
+/// The six legacy formats this build decodes come out of the CLI as `block.txt`, byte for byte.
 #[test]
-fn v02_through_v06_fixtures_decode_through_the_cli() {
+fn v02_through_v07_fixtures_decode_through_the_cli() {
     let scratch = Scratch::new("legacy-decode");
     for (name, frame) in [
         ("v02", &include_bytes!("fixtures/legacy/frame_v02.zst")[..]),
@@ -1442,6 +1436,7 @@ fn v02_through_v06_fixtures_decode_through_the_cli() {
         ("v04", &include_bytes!("fixtures/legacy/frame_v04.zst")[..]),
         ("v05", &include_bytes!("fixtures/legacy/frame_v05.zst")[..]),
         ("v06", &include_bytes!("fixtures/legacy/frame_v06.zst")[..]),
+        ("v07", &include_bytes!("fixtures/legacy/frame_v07.zst")[..]),
     ] {
         fs::write(scratch.file(name), frame).unwrap();
         let output = run(&scratch, &["-d", "-c", name]);

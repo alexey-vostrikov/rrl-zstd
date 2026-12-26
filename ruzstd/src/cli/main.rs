@@ -1642,6 +1642,23 @@ const SAMPLES_MAX: u64 = i32::MAX as u64;
 /// `dibio.c:379`: fewer samples than this is refused, not warned about.
 const MIN_SAMPLES: u64 = 5;
 
+/// The number of samples one file contributes: one per file, or `(fileSize - 1) / chunkSize + 1`
+/// chunks of `--split` bytes. Kept on its own so the arithmetic, including the last partial chunk,
+/// is testable without touching the filesystem.
+fn sample_chunks(size: u64, chunk: Option<u64>) -> u64 {
+    match chunk {
+        // `(fileSize - 1) / chunkSize + 1`: the last partial chunk counts, without overflowing
+        // the numerator the way `ceil(fileSize / chunkSize)` would.
+        Some(width) => (size - 1) / width + 1,
+        None => 1,
+    }
+}
+
+/// Whether adding `count` samples to `samples` would pass `SAMPLES_MAX`.
+fn sample_overflow(samples: u64, count: u64) -> bool {
+    count > SAMPLES_MAX - samples
+}
+
 /// `--train`: build a dictionary from the sample set and write it where `-o` said.
 ///
 /// The reference's three trainers - fastCover, COVER and legacy - all sit behind the same sample
@@ -1688,13 +1705,8 @@ fn train(options: &Options, names: &[PathBuf]) -> ExitCode {
             }
             continue;
         }
-        let count = match chunk {
-            // `(fileSize - 1) / chunkSize + 1`: the last partial chunk counts, without overflowing
-            // the numerator the way `ceil(fileSize / chunkSize)` would.
-            Some(width) => (size - 1) / width + 1,
-            None => 1,
-        };
-        if count > SAMPLES_MAX - samples {
+        let count = sample_chunks(size, chunk);
+        if sample_overflow(samples, count) {
             eprintln!("Error 14 : too many samples for dictionary training");
             return ExitCode::from(14);
         }
@@ -1839,6 +1851,34 @@ fn load_dictionary(path: &Path) -> Result<LoadedDictionary, String> {
 /// different prefix and therefore a different frame.
 fn load_patch(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(path_error(path))
+}
+
+/// `ZSTD_cycleLog(cParams.chainLog, cParams.strategy)`: the binary-tree strategies spend one bit
+/// of the chain log on the tree selector, every other strategy uses it whole.
+fn patch_cycle_log(strategy: Strategy, chain_log: u32) -> u32 {
+    match strategy {
+        Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => {
+            chain_log.saturating_sub(1)
+        }
+        _ => chain_log,
+    }
+}
+
+/// Whether `--patch-from` has to turn the long-distance matcher on: the source's window log is
+/// longer than the level's own search can reach.
+fn patch_turns_on_ldm(file_window_log: u32, strategy: Strategy, chain_log: u32) -> bool {
+    file_window_log > patch_cycle_log(strategy, chain_log)
+}
+
+/// `fileWindowLog > ZSTD_WINDOWLOG_MAX_64`: the source is larger than a 31-bit window, printed at
+/// display level 1 and above.
+fn patch_window_warning(file_window_log: u32, display_level: i16) -> bool {
+    file_window_log > 31 && display_level >= 1
+}
+
+/// The automatic-LDM note: printed at level 2 only when `--long` did not already ask for it.
+fn patch_announces_long(long_is_set: bool, display_level: i16) -> bool {
+    !long_is_set && display_level >= 2
 }
 
 /// `FIO_highbit64(v) + 1` for a source size, i.e. the window log `--patch-from` derives.
@@ -2311,7 +2351,7 @@ fn compress(
         // the *source*: a prefix can only be reached as far back as the source's own window
         // allows, so asking for the patch's size would advertise memory the frame cannot use.
         let file_window_log = patch_window_log(patch_size);
-        if file_window_log > 31 && options.display_level() >= 1 {
+        if patch_window_warning(file_window_log, options.display_level()) {
             eprintln!("Max window log exceeded by file (compression ratio will suffer)");
         }
         let file_window_log = file_window_log.clamp(10, 31);
@@ -2320,14 +2360,8 @@ fn compress(
         // matcher is the reference's answer. `--long` already asked for it and says nothing.
         let parameters = *compressor.parameters();
         let chain_log = parameters.chain_log.unwrap_or(0);
-        let cycle_log = match parameters.strategy {
-            Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => {
-                chain_log.saturating_sub(1)
-            }
-            _ => chain_log,
-        };
-        if file_window_log > cycle_log {
-            if options.long.is_none() && options.display_level() >= 2 {
+        if patch_turns_on_ldm(file_window_log, parameters.strategy, chain_log) {
+            if patch_announces_long(options.long.is_some(), options.display_level()) {
                 eprintln!("long mode automatically triggered");
             }
             compressor.set_long_distance_matching(file_window_log);

@@ -1512,7 +1512,8 @@ mod tests {
     }
 
     /// Which levels run depends on the source size, because the four rows disagree: at 8.6 MB
-    /// levels 10 to 15 are `lazy2`/`btlazy2`, while at 1 KiB level 11 is already `btopt`.
+    /// levels 10 to 15 are `lazy2`/`btlazy2`, while at 1 KiB level 11 is already `btopt` - and
+    /// `btopt` runs now, so that band answers `true` on both sides.
     ///
     /// This is why "level 16 and above needs the optimal parser" is wrong as a rule about numbers,
     /// and why the refusal lives on the resolved strategy rather than on `NumericLevel`.
@@ -1531,7 +1532,16 @@ mod tests {
                 level
             );
         }
-        for level in 16..=22i32 {
+        // Levels 16 and 17 are `btopt`, which this crate now runs: the refusal moved up to the two
+        // parsers that still need `minMatch == 3` and its HC3 table.
+        for level in 16..=17i32 {
+            assert!(
+                large(level).strategy.is_implemented(),
+                "level {} at 8.6 MB is btopt and must run",
+                level
+            );
+        }
+        for level in 18..=22i32 {
             assert!(
                 !large(level).strategy.is_implemented(),
                 "level {} at 8.6 MB names a parser this crate lacks",
@@ -1540,7 +1550,10 @@ mod tests {
         }
         // The disagreeing band: the same levels at 1 KiB are optimal parsers from 11 on.
         assert!(tiny(10).strategy.is_implemented(), "level 10 at 1 KiB");
-        assert!(!tiny(11).strategy.is_implemented(), "level 11 at 1 KiB");
+        assert!(
+            tiny(11).strategy.is_implemented(),
+            "level 11 at 1 KiB is btopt, which runs"
+        );
         // A strategy is always named, never substituted: 22 is `btultra2` everywhere.
         assert_eq!(large(22).strategy, Strategy::BtUltra2);
         assert_eq!(tiny(22).strategy, Strategy::BtUltra2);

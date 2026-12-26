@@ -157,6 +157,91 @@ fn a_non_member_is_refused() {
     ));
 }
 
+/// The format detector accepts the gzip magic and nothing else: the method and flags belong to
+/// the header parser, which needs the full member, not to the two-byte prefix check.
+#[test]
+fn starts_with_frame_checks_exactly_the_two_magic_bytes() {
+    let header = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+    assert!(starts_with_frame(&header));
+    assert!(starts_with_frame(&header[..2]));
+    assert!(starts_with_frame(&header[..3]));
+
+    // Every shorter prefix is refused, including each magic byte on its own.
+    assert!(!starts_with_frame(&[]));
+    assert!(!starts_with_frame(&header[..1]));
+    assert!(!starts_with_frame(&[0x8b]));
+
+    // Either magic byte wrong, swapped, or off by one is not gzip.
+    assert!(!starts_with_frame(&[0x00, 0x8b]));
+    assert!(!starts_with_frame(&[0x1f, 0x00]));
+    assert!(!starts_with_frame(&[0x8b, 0x1f]));
+    assert!(!starts_with_frame(&[0x1e, 0x8b]));
+    assert!(!starts_with_frame(&[0x1f, 0x8a]));
+    assert!(!starts_with_frame(b"\x28\xb5\x2f\xfd"));
+
+    // Changing any byte of the header: the two magic bytes reject it, the method and flags
+    // bytes are not this function's concern.
+    for index in 0..header.len() {
+        let mut changed = header;
+        changed[index] ^= 0xff;
+        assert_eq!(
+            starts_with_frame(&changed),
+            index >= 2,
+            "header byte {index} changed"
+        );
+    }
+}
+
+/// The header parser checks the compression method and the three reserved FLG bits for every
+/// byte value; the optional fields are covered separately in `gzip_upstream`.
+#[test]
+fn gzip_header_rejects_every_non_deflate_method_and_reserved_flag() {
+    let base = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+    for method in 0..=255u8 {
+        let mut bytes = base;
+        bytes[2] = method;
+        match decompress(&bytes) {
+            Err(Error::UnknownMethod { method: seen }) => {
+                assert_ne!(method, 8, "method 8 was reported unknown");
+                assert_eq!(seen, method);
+            }
+            other => {
+                assert_eq!(method, 8, "method {}: {:?}", method, other);
+                assert!(
+                    matches!(other, Err(Error::UnexpectedEof)),
+                    "method {}: {:?}",
+                    method,
+                    other
+                );
+            }
+        }
+    }
+    for flg in 0..=255u8 {
+        let mut bytes = base;
+        bytes[3] = flg;
+        let result = decompress(&bytes);
+        if flg & 0xe0 != 0 {
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::UnknownFlags { flags })
+                        if flags == (u16::from(flg) << 8 | 8)
+                ),
+                "flags {:#04x}: {:?}",
+                flg,
+                result
+            );
+        } else {
+            assert!(
+                matches!(result, Err(Error::UnexpectedEof)),
+                "flags {:#04x}: {:?}",
+                flg,
+                result
+            );
+        }
+    }
+}
+
 #[test]
 fn an_empty_input_is_an_error() {
     // flate2's `empty_error_once` and the reference's frame loop agree: no bytes is not a member.

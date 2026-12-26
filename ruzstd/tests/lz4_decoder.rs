@@ -442,3 +442,568 @@ fn a_frame_naming_a_dictionary_is_refused_by_id() {
         other => panic!("expected a named dictionary refusal, got {:?}", other),
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Boundary and contract tests added for the mutation-debt pass on `decoding/lz4/mod.rs`.
+//
+// The tests above mostly drive the decoder through frames this crate wrote. The ones below pin
+// the places those frames never reach: the exact error text, the legacy container, the skippable
+// length boundary, block-size table entries 5..7, block checksums, independent blocks, the final
+// sequence reserve and the dictionary split. Each assertion carries exact bytes or an exact
+// `Error`, so changing one comparison or constant changes a test result rather than the shape of
+// an opaque failure.
+// ---------------------------------------------------------------------------------------------
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+use ruzstd::decoding::lz4::{starts_with_frame, LEGACY_MAGIC, MAGIC};
+
+/// Run a decoder call with a time limit so a mutant that loops forever fails the test instead of
+/// hanging the whole mutation run. The limit is far above the normal sub-millisecond decode.
+fn with_timeout<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(f: F) -> T {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    match rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(value) => value,
+        Err(error) => panic!("decoder did not return within the time limit: {:?}", error),
+    }
+}
+
+fn decompress_guarded(input: Vec<u8>) -> Result<Vec<u8>, Error> {
+    with_timeout(move || decompress(&input))
+}
+
+fn xxh32(data: &[u8]) -> u32 {
+    use std::hash::Hasher;
+    let mut hasher = twox_hash::XxHash32::with_seed(0);
+    hasher.write(data);
+    hasher.finish() as u32
+}
+
+/// A block whose only sequence is a literal run; valid by construction.
+fn literal_only_block(bytes: &[u8]) -> Vec<u8> {
+    let mut block = Vec::new();
+    let len = bytes.len();
+    if len >= 15 {
+        block.push(0xf0);
+        let mut rest = len - 15;
+        while rest >= 255 {
+            block.push(255);
+            rest -= 255;
+        }
+        block.push(rest as u8);
+    } else {
+        block.push((len as u8) << 4);
+    }
+    block.extend_from_slice(bytes);
+    block
+}
+
+/// A frame header with the given FLG/BD and optional content size/dictionary id.
+fn frame_header(flg: u8, bd: u8, content_size: Option<u64>, dict_id: Option<u32>) -> Vec<u8> {
+    let mut covered = vec![flg, bd];
+    if let Some(size) = content_size {
+        covered.extend_from_slice(&size.to_le_bytes());
+    }
+    if let Some(id) = dict_id {
+        covered.extend_from_slice(&id.to_le_bytes());
+    }
+    let checksum = (xxh32(&covered) >> 8) as u8;
+    let mut header = MAGIC.to_vec();
+    header.extend_from_slice(&covered);
+    header.push(checksum);
+    header
+}
+
+#[test]
+fn lz4_error_display_matches_the_exact_text() {
+    let cases = [
+        (
+            Error::TruncatedInput { at: 7 },
+            "lz4: input ended at byte 7",
+        ),
+        (
+            Error::NotAFrame { magic: 0xefbe_adde },
+            "lz4: not an lz4 frame (magic 0xefbeadde)",
+        ),
+        (
+            Error::OutputTooSmall {
+                needed: 3,
+                capacity: 2,
+            },
+            "lz4: a sequence needs 3 bytes of output, the buffer holds 2",
+        ),
+        (
+            Error::OffsetOutsideBuffers {
+                offset: 5,
+                available: 2,
+            },
+            "lz4: match offset 5 reaches past the 2 bytes available",
+        ),
+        (
+            Error::Malformed,
+            "lz4: malformed block (a sequence starts too close to the end, or a length overruns the input)",
+        ),
+        (
+            Error::InvalidHeader { flg: 0x04, bd: 0x40 },
+            "lz4: invalid frame header (FLG 0b00000100, BD 0b01000000)",
+        ),
+        (
+            Error::HeaderChecksum {
+                stored: 0x05,
+                calculated: 0xab,
+            },
+            "lz4: header checksum mismatch: frame stores 0x05, header is 0xab",
+        ),
+        (
+            Error::BlockChecksum {
+                stored: 1,
+                calculated: 2,
+            },
+            "lz4: block checksum mismatch: frame stores 0x00000001, block is 0x00000002",
+        ),
+        (
+            Error::ContentChecksum {
+                stored: 3,
+                calculated: 4,
+            },
+            "lz4: content checksum mismatch: frame stores 0x00000003, content is 0x00000004",
+        ),
+        (
+            Error::ContentSizeMismatch {
+                stored: 10,
+                decoded: 4,
+            },
+            "lz4: frame announces 10 bytes, the blocks decode to 4",
+        ),
+        (
+            Error::DictionaryNotSupported { id: 42 },
+            "lz4: dictionary 42 is needed and this crate has no lz4 dictionaries",
+        ),
+        (
+            Error::BlockTooLarge {
+                size: 100,
+                maximum: 64,
+            },
+            "lz4: block of 100 bytes exceeds the frame's maximum of 64",
+        ),
+    ];
+    for (error, expected) in cases {
+        assert_eq!(expected, error.to_string(), "{error:?}");
+    }
+}
+
+#[test]
+fn starts_with_frame_accepts_only_the_magic_prefixes() {
+    assert!(starts_with_frame(&MAGIC));
+    assert!(starts_with_frame(&LEGACY_MAGIC));
+    assert!(starts_with_frame(&[0x50, 0x2a, 0x4d, 0x18]));
+    assert!(starts_with_frame(&[0x5f, 0x2a, 0x4d, 0x18]));
+    assert!(starts_with_frame(&[0x04, 0x22, 0x4d, 0x18, 0x00]));
+
+    assert!(!starts_with_frame(&[]));
+    assert!(!starts_with_frame(&[0x04, 0x22, 0x4d]));
+    assert!(!starts_with_frame(&[0x60, 0x2a, 0x4d, 0x18]));
+    assert!(!starts_with_frame(&[0x50, 0x00, 0x4d, 0x18]));
+    assert!(!starts_with_frame(&[0x50, 0x2a, 0x00, 0x18]));
+    assert!(!starts_with_frame(&[0xde, 0xad, 0xbe, 0xef]));
+}
+
+#[test]
+fn block_decoder_handles_empty_and_malformed_boundaries() {
+    // The empty block is the single zero byte, and only into a zero-sized output.
+    assert_eq!(Ok(0), decompress_block(&[0], &mut []));
+    assert_eq!(
+        Err(Error::OutputTooSmall {
+            needed: 1,
+            capacity: 0
+        }),
+        decompress_block(&[1], &mut [])
+    );
+    assert_eq!(
+        Err(Error::OutputTooSmall {
+            needed: 1,
+            capacity: 0
+        }),
+        decompress_block(&[0x10], &mut [])
+    );
+    assert_eq!(
+        Err(Error::TruncatedInput { at: 0 }),
+        decompress_block(&[], &mut [0u8; 1])
+    );
+
+    // A short literal run, a run whose length uses the 15-extended encoding, and exact capacity.
+    let mut out = [0u8; 32];
+    let lit = literal_only_block(b"abc");
+    assert_eq!(Ok(3), decompress_block(&lit, &mut out));
+    assert_eq!(&out[..3], b"abc");
+
+    let fifteen = literal_only_block(&[b'z'; 15]);
+    let mut out15 = [0u8; 32];
+    assert_eq!(Ok(15), decompress_block(&fifteen, &mut out15));
+    assert!(out15[..15].iter().all(|byte| *byte == b'z'));
+
+    let exact = [0x30, b'a', b'b', b'c'];
+    let mut out3 = [0u8; 3];
+    assert_eq!(Ok(3), decompress_block(&exact, &mut out3));
+    assert_eq!(&out3, b"abc");
+
+    // Final literal run with bytes left over is malformed, not a truncated success.
+    let trailing = [0x10, b'x', b'y', b'z'];
+    let mut out32 = [0u8; 32];
+    assert_eq!(
+        Err(Error::Malformed),
+        decompress_block(&trailing, &mut out32)
+    );
+
+    // A literal run larger than the destination is malformed too.
+    let too_many = [0x30, b'a', b'b', b'c'];
+    let mut out2 = [0u8; 2];
+    assert_eq!(
+        Err(Error::Malformed),
+        decompress_block(&too_many, &mut out2)
+    );
+}
+
+#[test]
+fn block_decoder_enforces_the_last_sequence_reserve_and_length_chains() {
+    // remaining == LAST_SEQUENCE_RESERVE (8): the sequence is a match, not a final literal run.
+    let valid = [0x14, b'x', 1, 0, 0x50, b'!', b'!', b'!', b'!', b'!'];
+    let mut out = [0u8; 14];
+    assert_eq!(Ok(14), decompress_block(&valid, &mut out));
+    assert_eq!(&out, b"xxxxxxxxx!!!!!");
+
+    // remaining == 7 and == 6: the final-literal branch sees bytes after the literals.
+    let seven = [0x14, b'x', 1, 0, 0x40, b'a', b'b', b'c', b'd'];
+    let mut big = [0u8; 64];
+    assert_eq!(Err(Error::Malformed), decompress_block(&seven, &mut big));
+    let six = [0x14, b'x', 1, 0, 0x30, b'a', b'b', b'c'];
+    assert_eq!(Err(Error::Malformed), decompress_block(&six, &mut big));
+
+    // A match-length chain byte leaves 9 bytes after the literals, so the reserve check must
+    // pass and the match length is 15 + 1 + MINMATCH = 20.
+    let chained = [0x1f, b'x', 1, 0, 1, 0x50, b'!', b'!', b'!', b'!', b'!'];
+    let mut out26 = [0u8; 26];
+    assert_eq!(Ok(26), decompress_block(&chained, &mut out26));
+    assert!(out26[..21].iter().all(|byte| *byte == b'x'));
+    assert_eq!(&out26[21..], b"!!!!!");
+}
+
+#[test]
+fn block_decoder_enforces_match_offset_and_dictionary_boundaries() {
+    // Zero offset is refused with the exact availability (op + dictionary length).
+    let zero = [0x14, b'x', 0, 0, 0x50, b'!', b'!', b'!', b'!', b'!'];
+    let mut big = [0u8; 64];
+    assert_eq!(
+        Err(Error::OffsetOutsideBuffers {
+            offset: 0,
+            available: 6
+        }),
+        decompress_block_using_dict(&zero, &mut big, b"abcde")
+    );
+
+    // Offset one past the dictionary is refused, not clamped.
+    let past = [0x14, b'x', 7, 0, 0x50, b'!', b'!', b'!', b'!', b'!'];
+    assert_eq!(
+        Err(Error::OffsetOutsideBuffers {
+            offset: 7,
+            available: 6
+        }),
+        decompress_block_using_dict(&past, &mut big, b"abcde")
+    );
+
+    // Offset == op + dictionary length is the outermost legal dictionary position.
+    let boundary = [0x00, 5, 0, 0x50, b'!', b'!', b'!', b'!', b'!'];
+    let mut out16 = [0u8; 16];
+    assert_eq!(
+        Ok(9),
+        decompress_block_using_dict(&boundary, &mut out16, b"abcde")
+    );
+    assert_eq!(&out16[..9], b"abcd!!!!!");
+
+    // Partial dictionary copy followed by the repeating tail from the block start.
+    let partial = [0x04, 5, 0, 0x50, b'Z', b'Z', b'Z', b'Z', b'Z'];
+    let mut out13 = [0u8; 13];
+    assert_eq!(
+        Ok(13),
+        decompress_block_using_dict(&partial, &mut out13, b"hello")
+    );
+    assert_eq!(&out13, b"hellohelZZZZZ");
+
+    // The same block in a buffer that stops one byte before the final literal run needs is
+    // refused by the dictionary branch's own LASTLITERALS check.
+    let long = [0x0f, 5, 0, 1, 0x50, b'!', b'!', b'!', b'!', b'!'];
+    let mut out19 = [0u8; 19];
+    assert_eq!(
+        Err(Error::Malformed),
+        decompress_block_using_dict(&long, &mut out19, b"hello")
+    );
+}
+
+#[test]
+fn block_decoder_enforces_match_length_and_tail_restrictions() {
+    // A match ending exactly at the last five bytes of an exact-capacity output is legal; a
+    // buffer with a couple of spare bytes keeps it legal while exercising the other comparison.
+    let block = [0x14, b'x', 1, 0, 0x50, b'!', b'!', b'!', b'!', b'!'];
+    let mut exact = [0u8; 14];
+    assert_eq!(Ok(14), decompress_block(&block, &mut exact));
+    assert_eq!(&exact, b"xxxxxxxxx!!!!!");
+    let mut spare = [0u8; 16];
+    assert_eq!(Ok(14), decompress_block(&block, &mut spare));
+    assert_eq!(&spare[..14], b"xxxxxxxxx!!!!!");
+
+    // after_literals + MFLIMIT == oend: the sequence is still a match, not a final literal run.
+    let mflimit_boundary = [0x13, b'x', 1, 0, 0x50, b'!', b'!', b'!', b'!', b'!'];
+    let mut exact13 = [0u8; 13];
+    assert_eq!(Ok(13), decompress_block(&mflimit_boundary, &mut exact13));
+    assert_eq!(&exact13, b"xxxxxxxx!!!!!");
+
+    // A destination one byte narrower than MFLIMIT makes the final literal branch trigger while
+    // bytes remain after the literals: malformed before the offset is even read.
+    let output_bound = [0x14, b'x', 0, 0, 0x50, b'!', b'!', b'!', b'!', b'!'];
+    let mut out12 = [0u8; 12];
+    assert_eq!(
+        Err(Error::Malformed),
+        decompress_block(&output_bound, &mut out12)
+    );
+
+    // A match long enough to overrun a small destination is refused by the safeguard.
+    let wider = [0x1c, b'x', 1, 0, 0x50, b'!', b'!', b'!', b'!', b'!'];
+    let mut small = [0u8; 13];
+    assert_eq!(Err(Error::Malformed), decompress_block(&wider, &mut small));
+
+    // The match-length length chain keeps the last five bytes for literals: with a 255 chain
+    // crossing the limit, the decoder reports the exact byte where it stopped.
+    let chain = [0x1f, b'x', 1, 0, 255, 255, 255, 0, 0, 0];
+    let mut big = [0u8; 64];
+    assert_eq!(
+        Err(Error::TruncatedInput { at: 7 }),
+        decompress_block(&chain, &mut big)
+    );
+}
+
+#[test]
+fn block_decoder_copies_overlapping_matches() {
+    // A run of 20 bytes at distance 1, into the exact output capacity.
+    let run_block = [0x1f, b'a', 1, 0, 1, 0x50, b'b', b'b', b'b', b'b', b'b'];
+    let (run_result, run_out) = with_timeout(move || {
+        let mut out = [0u8; 26];
+        let result = decompress_block(&run_block, &mut out);
+        (result, out)
+    });
+    assert_eq!(Ok(26), run_result);
+    assert!(run_out[..21].iter().all(|byte| *byte == b'a'));
+    assert_eq!(&run_out[21..], b"bbbbb");
+
+    // A 14-byte match at distance 4: the doubling chunk copy must preserve the four-byte phase.
+    let pattern_block = [
+        0x4a, b'a', b'b', b'c', b'd', 4, 0, 0x50, b'!', b'!', b'!', b'!', b'!',
+    ];
+    let (pattern_result, pattern_out) = with_timeout(move || {
+        let mut out = [0u8; 23];
+        let result = decompress_block(&pattern_block, &mut out);
+        (result, out)
+    });
+    assert_eq!(Ok(23), pattern_result);
+    assert_eq!(&pattern_out, b"abcdabcdabcdabcdab!!!!!");
+}
+
+#[test]
+fn frame_decoder_supports_every_block_size_and_reports_oversize() {
+    for (nibble, maximum) in [
+        (4u8, 64usize * 1024),
+        (5, 256 * 1024),
+        (6, 1024 * 1024),
+        (7, 4 * 1024 * 1024),
+    ] {
+        let bd = nibble << 4;
+        let mut empty = frame_header(0x40, bd, None, None);
+        empty.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            Ok(Vec::new()),
+            decompress(&empty),
+            "BD nibble {nibble} must be a valid block-size code"
+        );
+
+        let mut oversized = frame_header(0x40, bd, None, None);
+        oversized.extend_from_slice(&((maximum + 1) as u32).to_le_bytes());
+        assert_eq!(
+            Err(Error::BlockTooLarge {
+                size: maximum + 1,
+                maximum
+            }),
+            decompress(&oversized),
+            "BD nibble {nibble} maximum"
+        );
+    }
+
+    // A raw block of exactly the frame's maximum (64 KiB for BD 0x40) is legal.
+    let payload = vec![0x5a; 64 * 1024];
+    let mut frame = frame_header(0x40, 0x40, None, None);
+    frame.extend_from_slice(&(0x8000_0000u32 | payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&payload);
+    frame.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(Ok(payload), decompress(&frame));
+
+    // Invalid version, reserved bits, and reserved BD values are all named.
+    for (flg, bd) in [
+        (0x80, 0x40),
+        (0x42, 0x40),
+        (0x40, 0x30),
+        (0x40, 0x80),
+        (0x40, 0x41),
+    ] {
+        let mut frame = MAGIC.to_vec();
+        frame.extend_from_slice(&[flg, bd]);
+        assert_eq!(
+            Err(Error::InvalidHeader { flg, bd }),
+            decompress(&frame),
+            "FLG {flg:#04x} BD {bd:#04x}"
+        );
+    }
+}
+
+#[test]
+fn frame_decoder_checks_block_checksums_and_block_independence() {
+    // Block checksum flag (0x10): a raw block, its checksum, then the end mark.
+    let payload = b"hello";
+    let block_checksum = xxh32(payload);
+    let mut frame = frame_header(0x50, 0x40, None, None);
+    frame.extend_from_slice(&(0x8000_0000u32 | payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(payload);
+    frame.extend_from_slice(&block_checksum.to_le_bytes());
+    frame.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(Ok(payload.to_vec()), decompress(&frame));
+
+    let wrong = block_checksum ^ 1;
+    let mut bad = frame_header(0x50, 0x40, None, None);
+    bad.extend_from_slice(&(0x8000_0000u32 | payload.len() as u32).to_le_bytes());
+    bad.extend_from_slice(payload);
+    bad.extend_from_slice(&wrong.to_le_bytes());
+    bad.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        Err(Error::BlockChecksum {
+            stored: wrong,
+            calculated: block_checksum
+        }),
+        decompress(&bad)
+    );
+
+    // Block independence (0x20): the second block must decode without the first block's history,
+    // so an offset into that history is refused even though the bytes are present.
+    let second = [0x00, 5, 0, 0x50, b'!', b'!', b'!', b'!', b'!'];
+    let mut independent = frame_header(0x60, 0x40, None, None);
+    independent.extend_from_slice(&(0x8000_0000u32 | 5).to_le_bytes());
+    independent.extend_from_slice(payload);
+    independent.extend_from_slice(&(second.len() as u32).to_le_bytes());
+    independent.extend_from_slice(&second);
+    independent.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        Err(Error::OffsetOutsideBuffers {
+            offset: 5,
+            available: 0
+        }),
+        decompress(&independent)
+    );
+
+    // Linked blocks (independence clear): the second block's offset 8 reaches the whole eight
+    // bytes of the first block's history, including byte zero.
+    let linked_first = b"abcdefgh";
+    let linked_second = [0x00, 8, 0, 0x50, b'!', b'!', b'!', b'!', b'!'];
+    let mut linked = frame_header(0x40, 0x40, None, None);
+    linked.extend_from_slice(&(0x8000_0000u32 | linked_first.len() as u32).to_le_bytes());
+    linked.extend_from_slice(linked_first);
+    linked.extend_from_slice(&(linked_second.len() as u32).to_le_bytes());
+    linked.extend_from_slice(&linked_second);
+    linked.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(Ok(b"abcdefghabcd!!!!!".to_vec()), decompress(&linked));
+}
+
+#[test]
+fn decompress_handles_skippable_and_truncated_inputs() {
+    // Empty input has no frames and is a successful empty decode.
+    assert_eq!(Ok(Vec::new()), decompress(&[]));
+
+    // A skippable frame whose payload ends exactly at the end of the input is accepted.
+    let payload = b"abc";
+    let mut skippable = vec![0x50, 0x2a, 0x4d, 0x18];
+    skippable.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    skippable.extend_from_slice(payload);
+    assert_eq!(Ok(Vec::new()), decompress(&skippable));
+
+    // A skippable frame whose declared payload is longer than the input is truncated at pos + 8.
+    let mut short = vec![0x50, 0x2a, 0x4d, 0x18];
+    short.extend_from_slice(&10u32.to_le_bytes());
+    assert_eq!(Err(Error::TruncatedInput { at: 8 }), decompress(&short));
+
+    // Fewer than four bytes cannot name a magic.
+    assert_eq!(
+        Err(Error::TruncatedInput { at: 0 }),
+        decompress(&[0x04, 0x22, 0x4d])
+    );
+
+    // Unknown magic reports the word it saw.
+    assert_eq!(
+        Err(Error::NotAFrame { magic: 0xefbe_adde }),
+        decompress(&[0xde, 0xad, 0xbe, 0xef, 0, 0, 0, 0])
+    );
+}
+
+#[test]
+fn legacy_frames_decode_and_enforce_the_eight_mib_limit() {
+    const LIMIT: usize = 8 * 1024 * 1024;
+
+    // The first guarded call decodes zero bytes: if the function-level `Ok(0)` mutant loops,
+    // it loops without growing the output vector.
+    let mut empty = LEGACY_MAGIC.to_vec();
+    empty.extend_from_slice(&1u32.to_le_bytes());
+    empty.push(0);
+    empty.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(Ok(Vec::new()), decompress_guarded(empty));
+
+    // One literal-only block, followed by a modern frame: the legacy decoder must return the
+    // exact position of its end mark, or the following frame is lost.
+    let block = literal_only_block(b"hello");
+    let mut frame = LEGACY_MAGIC.to_vec();
+    frame.extend_from_slice(&(block.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&block);
+    frame.extend_from_slice(&0u32.to_le_bytes());
+    frame.extend_from_slice(&wrap(b"!", 1, false, true).unwrap());
+    let mut expected = b"hello".to_vec();
+    expected.extend_from_slice(b"!");
+    assert_eq!(Ok(expected), decompress_guarded(frame));
+
+    // Two legacy blocks decode in order.
+    let first = literal_only_block(b"abc");
+    let second = literal_only_block(b"def");
+    let mut frame = LEGACY_MAGIC.to_vec();
+    for block in [&first, &second] {
+        frame.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        frame.extend_from_slice(block);
+    }
+    frame.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(Ok(b"abcdef".to_vec()), decompress_guarded(frame));
+
+    // One byte over the 8 MiB block ceiling is refused with that exact maximum.
+    let too_big = LIMIT + 1;
+    let mut frame = LEGACY_MAGIC.to_vec();
+    frame.extend_from_slice(&(too_big as u32).to_le_bytes());
+    assert_eq!(
+        Err(Error::BlockTooLarge {
+            size: too_big,
+            maximum: LIMIT
+        }),
+        decompress_guarded(frame)
+    );
+
+    // Exactly 8 MiB is within the limit, so the missing payload is a truncation at byte 8.
+    let mut frame = LEGACY_MAGIC.to_vec();
+    frame.extend_from_slice(&(LIMIT as u32).to_le_bytes());
+    assert_eq!(
+        Err(Error::TruncatedInput { at: 8 }),
+        decompress_guarded(frame)
+    );
+}

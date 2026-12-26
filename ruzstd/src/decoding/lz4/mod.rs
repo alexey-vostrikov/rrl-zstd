@@ -25,6 +25,7 @@
 //!
 //! Both are covered by tests, and neither changes the result for a stream the compressor wrote.
 
+use crate::xxhash32::xxh32;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -583,13 +584,6 @@ fn read_u32(input: &[u8], pos: usize) -> Result<u32, Error> {
 }
 
 /// `XXH32` with seed 0, which is what every checksum in an lz4 frame is.
-fn xxh32(data: &[u8]) -> u32 {
-    use core::hash::Hasher;
-    let mut hasher = twox_hash::XxHash32::with_seed(0);
-    hasher.write(data);
-    hasher.finish() as u32
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

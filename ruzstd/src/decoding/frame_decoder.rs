@@ -369,6 +369,15 @@ impl FrameDecoder {
         self.state.as_ref().map(|state| state.format)
     }
 
+    /// The decoded legacy header, while a legacy frame is open.
+    ///
+    /// The three legacy accessors below read one field each from the same header. Naming the
+    /// borrow once keeps them from spelling `self.legacy.as_ref()?.frame` three times, and makes
+    /// it impossible for one of them to forget the `?`.
+    fn legacy_frame(&self) -> Option<&legacy::DecodedLegacyFrame> {
+        self.legacy.as_ref().map(|legacy| &legacy.frame)
+    }
+
     /// The `windowLog` a decoded legacy frame declared in its header.
     ///
     /// v0.4 introduced a five-byte legacy header whose fifth byte is a window descriptor:
@@ -378,7 +387,7 @@ impl FrameDecoder {
     /// open. Current v1.x frames use
     /// [`FrameHeader::window_size`](crate::decoding::frame::FrameHeader) instead.
     pub fn legacy_window_log(&self) -> Option<u8> {
-        self.legacy.as_ref()?.frame.window_log
+        self.legacy_frame()?.window_log
     }
 
     /// The window size a decoded legacy frame declared in its header.
@@ -387,7 +396,7 @@ impl FrameDecoder {
     /// and a direct-mode v0.7 frame uses its content size as the window. `None` means the header
     /// declared neither.
     pub fn legacy_window_size(&self) -> Option<u64> {
-        self.legacy.as_ref()?.frame.window_size
+        self.legacy_frame()?.window_size
     }
 
     /// The dictionary id a decoded v0.7 frame carries, if it is non-zero.
@@ -396,14 +405,13 @@ impl FrameDecoder {
     /// and a frame that actually needs dictionary bytes fails when a match reaches before the
     /// decoded output.
     pub fn legacy_dictionary_id(&self) -> Option<u32> {
-        self.legacy.as_ref()?.frame.dict_id
+        self.legacy_frame()?.dict_id
     }
 
     /// Whether a decoded legacy frame's header sets the v0.7 checksum flag.
     pub fn legacy_checksum_flag(&self) -> bool {
-        self.legacy
-            .as_ref()
-            .map(|legacy| legacy.frame.checksum_flag)
+        self.legacy_frame()
+            .map(|frame| frame.checksum_flag)
             .unwrap_or(false)
     }
 

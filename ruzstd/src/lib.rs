@@ -43,6 +43,8 @@ pub mod encoding;
 
 pub(crate) mod blocks;
 
+#[cfg(feature = "lz4")]
+pub(crate) mod xxhash32;
 /// XXH64 over the frame's bytes, for the checksum the format carries.
 ///
 /// Ours rather than `twox-hash`: 0.721 instructions per byte against twox-hash's 0.752 and the C

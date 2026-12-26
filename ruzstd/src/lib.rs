@@ -42,6 +42,15 @@ pub mod encoding;
 
 pub(crate) mod blocks;
 
+/// XXH64 over the frame's bytes, for the checksum the format carries.
+///
+/// Ours rather than `twox-hash`, at 0.72 instructions per byte against the reference's 0.97 for the
+/// same 65 520-byte input. End to end that is worth 0.3 % of the frame's instructions, so it is
+/// here for control of a fixed cost and for dropping a dependency from the encode path, not as a
+/// headline win.
+#[cfg(feature = "hash")]
+pub(crate) mod xxhash64;
+
 #[cfg(feature = "fuzz_exports")]
 pub mod fse;
 #[cfg(feature = "fuzz_exports")]

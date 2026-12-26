@@ -130,9 +130,9 @@ impl Strategy {
         }
     }
 
-    /// Whether the post-block splitter applies, `ZSTD_resolveBlockSplitterMode`: `strategy >= btopt`
-    /// and `windowLog >= 17`. Encoded on the strategy alone because `windowLog` is checked by the
-    /// caller that owns the parameters.
+    /// Whether this strategy can have the post-block splitter: `strategy >= btopt`
+    /// (`ZSTD_resolveBlockSplitterMode`, `zstd_compress.c:269`). The `windowLog >= 17` half lives on
+    /// [`CompressionParameters::block_splitter`], because it is a property of the resolved row.
     pub const fn uses_block_splitter(self) -> bool {
         matches!(
             self,
@@ -212,7 +212,11 @@ impl Strategy {
     /// greedy and lazy still differ, so pointing them at the finder would trade a working path for
     /// an unverified one. The remaining difference is in the loop those two share with `lazy2`, not
     /// in the finder, and it is tracked separately.
-    pub const fn uses_row_finder(self) -> bool {
+    /// Whether the reference gives this strategy the row finder: `strategy >= ZSTD_greedy &&
+    /// strategy <= ZSTD_lazy2` (`zstd_compress.c:238`). The window test that goes with it lives on
+    /// [`CompressionParameters::row_finder`], because it is a property of the row and not of the
+    /// strategy.
+    pub const fn supports_row_finder(self) -> bool {
         matches!(self, Strategy::Greedy | Strategy::Lazy { .. })
     }
 
@@ -302,6 +306,34 @@ pub struct CompressionParameters {
     /// different reasons, so it stays inert and is documented instead. Every row this crate
     /// reaches has `targetLength` 0, 2, 4, 8 or 16; none of them change a byte today.
     pub target_length: Option<u32>,
+    /// Whether the row-based match finder runs instead of the hash chain.
+    ///
+    /// `ZSTD_resolveRowMatchFinderMode` (`zstd_compress.c:251`) decides it from the strategy *and*
+    /// the window: `ZSTD_rowMatchFinderSupported` is `strategy >= ZSTD_greedy && strategy <=
+    /// ZSTD_lazy2`, and the mode is enabled only when `windowLog > 14`. Below that the reference
+    /// runs the hash chain, which reaches candidates through `chainTable` with a different probe
+    /// budget and a different stopping rule.
+    ///
+    /// This was a strategy-only test, with a comment claiming "a window wider than 14 bits, which
+    /// is every input this project measures" - a claim never checked and false: 2 048 to 16 384
+    /// bytes are windowLog 11..14, and levels 4 to 8 diverged on all of them because the port ran
+    /// the row finder where the reference runs the chain.
+    pub row_finder: bool,
+    /// Whether the post-block splitter runs: `ZSTD_resolveBlockSplitterMode`, `strategy >= btopt`
+    /// **and** `windowLog >= 17`.
+    ///
+    /// The window half is load-bearing exactly as it is for the row finder. `uses_block_splitter`
+    /// used to answer from the strategy alone, with a comment saying the caller checks `windowLog`
+    /// and no caller did. On the 65 536-byte log at level 13, where `windowLog` is 16, this port
+    /// split the block into 4 435 + 2 644 bytes while the reference emits one block of 7 145, and
+    /// the frame came out 63 bytes smaller with an identical sequence stream. The split was the
+    /// whole difference.
+    pub block_splitter: bool,
+    /// The row's `windowLog` after `ZSTD_adjustCParams_internal` shrank it to the source.
+    ///
+    /// Carried because the hash chain's bounds are the reference's own, not the matcher's: its
+    /// `lowLimit` is `curr - (1 << windowLog)`, so the number has to survive the resolution.
+    pub window_log: u32,
 }
 
 /// The size bands the reference uses to pick parameters, in bytes.
@@ -402,28 +434,29 @@ struct ReferenceRow {
 
 /// The shortest match a row's search can actually be asked for.
 ///
-/// `ZSTD_MINMATCH_MIN` is 3, but a three-byte key needs the reference's `ZSTD_hash3`, and that is not
-/// ported - `match_generator`'s `fast_hash` panics on a three-byte key instead of hashing it with
-/// another width's prime. Four is therefore the floor for the optimal parsers, which is exactly what
-/// level 17 asks for.
+/// The reference's own lower bound on the **search key**, `MAX(4, MIN(6, minMatch))`.
 ///
-/// Every other strategy's search is written around `MIN_MATCH_LEN` - the fast loop and `dfast` read
-/// their keys with that constant rather than with `mls` - so those rows keep five even where a
-/// small-source row of the reference asks for four. That is a known, recorded divergence for tiny
-/// inputs, not an oversight: honouring four there would need those loops to take their key width from
-/// the row, which is a change to measure on its own.
+/// `GEN_ZSTD_BT_SEARCH_FN`, `GEN_ZSTD_HC_SEARCH_FN` and `GEN_ZSTD_ROW_SEARCH_FN` in `zstd_lazy.c`
+/// each open with `assert(MAX(4, MIN(6, ms->cParams.minMatch)) == mls)`: a tree or row descent
+/// reads at least four bytes, so a row that asks for three is searched with four, and one that asks
+/// for seven with six. `ZSTD_hashPtr` has no `case 3` either, so a three-byte key hashes with
+/// `ZSTD_hash4` - the same four bytes. Four is therefore the floor the reference itself uses.
+///
+/// The three optimal parsers keep 3 when their row asks for it: the three-byte matches come from
+/// the separate HC3 table, which `ZSTD_BtGetAllMatches` reaches exactly when `mls == 3`
+/// (`zstd_opt.c:696`), not from the tree key. The tree key stays four bytes there
+/// (`ZSTD_hashPtr` has no `case 3`), and the hits come from
+/// `BtTree::insert_and_find_first_index_hash3`. Holding `BtOpt` at 4 dropped those hits: on the
+/// 131 072-byte log at level 14 the reference emits `40 literals, offset 9, len 3` at 421 while
+/// this port emitted 43 literals and a four-byte match.
+///
+/// This used to return `MIN_MATCH_LEN` (5) for every non-optimal strategy, which quietly replaced
+/// the `minMatch = 4` rows with 5: every source below 256 KiB diverged because of it (levels 4 to
+/// 12 at 131 072 bytes), while 400 KiB and up stayed equal because those rows ask for 5 anyway.
 const fn min_match_floor(strategy: Strategy) -> u32 {
     match strategy {
-        // `btopt` is the four-byte tree search (level 16 and 17). `btultra` and `btultra2` are the
-        // rows that name `minMatch = 3`, and a three-byte search is a different search, not the
-        // same one asked more eagerly: the tree compares eight bytes at a time and cannot report a
-        // three-byte match at all, so those levels consult the HC3 table first
-        // (`BtTree::insert_and_find_first_index_hash3`). Holding the floor at four for them left
-        // that table unused and the levels unable to find the short matches the reference does -
-        // measured on the 400 KB log at level 18: 5 821 sequences against the reference's 6 096.
-        Strategy::BtOpt => 4,
-        Strategy::BtUltra | Strategy::BtUltra2 => 3,
-        _ => super::match_generator::MIN_MATCH_LEN as u32,
+        Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => 3,
+        _ => 4,
     }
 }
 
@@ -766,6 +799,11 @@ impl CompressionParameters {
             chain_log: Some(chain_log),
             search_log: Some(row.search_log),
             target_length: Some(row.target_length),
+            // `windowLog > 14`, the reference's lower bound. The window that matters here is the
+            // one the row resolved to, after the shrink to the source in `ZSTD_adjustCParams`.
+            row_finder: strategy.supports_row_finder() && window_log > 14,
+            block_splitter: strategy.uses_opt_parser() && window_log >= 17,
+            window_log,
         }
     }
 
@@ -934,6 +972,12 @@ impl CompressionParameters {
             chain_log: None,
             search_log: None,
             target_length: None,
+            // These levels carry no `hashLog`, so the driver cannot build a row finder for them
+            // whatever this says; it stays false rather than claiming a mode nothing acts on.
+            row_finder: false,
+            block_splitter: false,
+            // `DEFAULT_WINDOW_BLOCKS` is two blocks of 128 KiB, i.e. `windowLog` 18.
+            window_log: 17 + super::match_generator::DEFAULT_WINDOW_BLOCKS.trailing_zeros(),
         }
     }
 

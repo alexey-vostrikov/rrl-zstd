@@ -368,8 +368,10 @@ pub fn build_table_from_histogram(
     avoid_0_numbit: bool,
     last_symbol: Option<u8>,
 ) -> FSETable {
-    let (probs, acc_log) = normalize_histogram(counts, max_log, avoid_0_numbit, last_symbol);
-    build_table_from_probabilities(&probs, acc_log)
+    let mut probs = [0i32; 256];
+    let (len, acc_log) =
+        normalize_histogram(counts, max_log, avoid_0_numbit, last_symbol, &mut probs);
+    build_table_from_probabilities(&probs[..len], acc_log)
 }
 
 /// The normalized distribution a histogram would be encoded with, and the table log.
@@ -385,7 +387,8 @@ pub fn normalize_histogram(
     max_log: u8,
     avoid_0_numbit: bool,
     last_symbol: Option<u8>,
-) -> (Vec<i32>, u8) {
+    out: &mut [i32; 256],
+) -> (usize, u8) {
     let mut last = 0;
     for (idx, count) in counts.iter().copied().enumerate() {
         if count > 0 {
@@ -410,7 +413,7 @@ pub fn normalize_histogram(
             wide[index] -= 1;
         }
     }
-    normalize_counts(&wide[..=last], max_log, avoid_0_numbit, full_total)
+    normalize_counts(&wide[..=last], max_log, avoid_0_numbit, full_total, out)
 }
 
 pub fn build_table_from_data(
@@ -433,8 +436,9 @@ pub fn build_table_from_data(
 
 fn build_table_from_counts(counts: &[usize], max_log: u8, avoid_0_numbit: bool) -> FSETable {
     let total: usize = counts.iter().sum();
-    let (probs, acc_log) = normalize_counts(counts, max_log, avoid_0_numbit, total);
-    build_table_from_probabilities(&probs, acc_log)
+    let mut probs = [0i32; 256];
+    let (len, acc_log) = normalize_counts(counts, max_log, avoid_0_numbit, total, &mut probs);
+    build_table_from_probabilities(&probs[..len], acc_log)
 }
 
 /// [`build_table_from_counts`] without the transitions: the distribution and the table log.
@@ -443,7 +447,8 @@ fn normalize_counts(
     max_log: u8,
     avoid_0_numbit: bool,
     total: usize,
-) -> (Vec<i32>, u8) {
+    out: &mut [i32; 256],
+) -> (usize, u8) {
     assert!(total > 0, "an empty symbol stream has no table");
     let max_symbol_value = counts.len() - 1;
 
@@ -461,8 +466,8 @@ fn normalize_counts(
     // (2048 symbols), and the Huffman weight writer never does. `ZSTD_useLowProbCount(nbSeq_1)` is
     // given the decremented length, matching the total passed to `FSE_normalizeCount`.
     let use_low_prob_count = !avoid_0_numbit && decremented >= 2048;
-    let probs = fse_normalize_count(acc_log, counts, decremented, use_low_prob_count);
-    (probs, acc_log)
+    fse_normalize_count(acc_log, counts, decremented, use_low_prob_count, out);
+    (counts.len(), acc_log)
 }
 
 /// `FSE_minTableLog`: the smallest log that can still represent every symbol.
@@ -511,9 +516,13 @@ fn fse_normalize_count(
     counts: &[usize],
     total: usize,
     use_low_prob_count: bool,
-) -> Vec<i32> {
+    norm: &mut [i32],
+) {
     const RTB_TABLE: [u64; 8] = [0, 473195, 504333, 520860, 550000, 700000, 750000, 830000];
-    let mut norm = alloc::vec![0i32; counts.len()];
+    // The distribution is at most 256 entries and the caller already owns the buffer: a `Vec` here
+    // was one heap allocation per table, three per block, on a path that runs for every 128 KiB.
+    let norm = &mut norm[..counts.len()];
+    norm.fill(0);
     let low_prob_count: i32 = if use_low_prob_count { -1 } else { 1 };
     let scale = 62 - table_log as u64;
     let step = ((1u64 << 62) / total as u64) as u128;
@@ -562,11 +571,10 @@ fn fse_normalize_count(
     }
 
     if -still_to_distribute >= (norm[largest] >> 1) {
-        fse_normalize_m2(&mut norm, table_log, counts, total, low_prob_count);
+        fse_normalize_m2(norm, table_log, counts, total, low_prob_count);
     } else {
         norm[largest] += still_to_distribute;
     }
-    norm
 }
 
 /// `FSE_normalizeM2`: secondary normalization for the corner case above.

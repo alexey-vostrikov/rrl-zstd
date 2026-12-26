@@ -1,10 +1,8 @@
-use crate::io::{Error, Read, Write};
-use alloc::vec::Vec;
 #[cfg(feature = "hash")]
-use core::hash::Hasher;
-
 use super::ringbuffer::RingBuffer;
 use crate::decoding::errors::DecodeBufferError;
+use crate::io::{Error, Read, Write};
+use alloc::vec::Vec;
 
 pub struct DecodeBuffer {
     buffer: RingBuffer,
@@ -13,7 +11,7 @@ pub struct DecodeBuffer {
     pub window_size: usize,
     total_output_counter: u64,
     #[cfg(feature = "hash")]
-    pub hash: twox_hash::XxHash64,
+    pub hash: crate::xxhash64::XxHash64,
 }
 
 impl Read for DecodeBuffer {
@@ -39,7 +37,7 @@ impl DecodeBuffer {
             window_size,
             total_output_counter: 0,
             #[cfg(feature = "hash")]
-            hash: twox_hash::XxHash64::with_seed(0),
+            hash: crate::xxhash64::XxHash64::with_seed(0),
         }
     }
 
@@ -51,7 +49,7 @@ impl DecodeBuffer {
         self.total_output_counter = 0;
         #[cfg(feature = "hash")]
         {
-            self.hash = twox_hash::XxHash64::with_seed(0);
+            self.hash.reset();
         }
     }
 

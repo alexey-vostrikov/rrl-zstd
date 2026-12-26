@@ -62,6 +62,26 @@ fn main() {
         // A raw-content dictionary: no id, which is what `-D` on a plain file gives.
         compressor.set_dictionary(content, None);
     }
+    // `patch=<path>` is `--patch-from`: the file is history, verbatim, through the other
+    // reference entry point. `window=<log>` is the `ZSTD_c_windowLog` the CLI computes for that
+    // mode, so a frame can be dumped with the same search reach it was built with.
+    let patch = args.iter().skip(2).find_map(|arg| {
+        arg.strip_prefix("patch=")
+            .map(|path| fs::read(path).unwrap_or_else(|e| panic!("cannot read {}: {}", path, e)))
+    });
+    let window_log = args.iter().skip(2).find_map(|arg| {
+        arg.strip_prefix("window=")
+            .map(|log| log.parse::<u32>().expect("window= takes a number"))
+    });
+    if let Some(window_log) = window_log {
+        compressor.set_window_log(window_log);
+    }
+    if args.iter().skip(2).any(|arg| arg == "no-row-match-finder") {
+        compressor.set_row_match_finder(Some(false));
+    }
+    if let Some(content) = patch {
+        compressor.set_prefix(content);
+    }
     compressor.set_source(raw.as_slice());
     compressor.set_drain(&mut out);
     compressor.compress();

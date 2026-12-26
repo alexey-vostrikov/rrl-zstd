@@ -450,6 +450,13 @@ pub(crate) struct LdmState {
     table: alloc::vec::Vec<LdmEntry>,
     bucket_offsets: alloc::vec::Vec<u8>,
     splits: [usize; LDM_BATCH_SIZE],
+    /// `ldmState->window.dictLimit`, in absolute frame positions: the lowest index a candidate
+    /// may have. Without a dictionary it follows `chunkEnd - maxDist`; with one it stays at the
+    /// dictionary's first byte for as long as the whole dictionary is in reach of the chunk end.
+    dict_limit: usize,
+    /// `ldmState->loadedDictEnd`: the dictionary's end, or zero once it has fallen out of the
+    /// window. `ZSTD_window_enforceMaxDist` is what moves both this and `dict_limit`.
+    loaded_dict_end: usize,
 }
 
 impl LdmState {
@@ -459,6 +466,8 @@ impl LdmState {
             table: alloc::vec![LdmEntry::default(); 1usize << params.hash_log],
             bucket_offsets: alloc::vec![0u8; 1usize << h_bits],
             splits: [0; LDM_BATCH_SIZE],
+            dict_limit: crate::encoding::match_generator::WINDOW_START_INDEX,
+            loaded_dict_end: 0,
             params,
         }
     }
@@ -474,6 +483,47 @@ impl LdmState {
     fn bucket(&self, hash: usize) -> &[LdmEntry] {
         let start = hash << self.params.bucket_size_log;
         &self.table[start..start + (1usize << self.params.bucket_size_log)]
+    }
+
+    /// `ZSTD_ldm_fillHashTable`: index a dictionary's positions without searching them.
+    ///
+    /// The reference calls this from `ZSTD_loadDictionaryContent` when LDM is on, before the
+    /// dictionary is handed to the block compressor. Without it the first block's long-match
+    /// search starts from an empty table, and on `--patch-from` the prefix buys nothing: at level 1
+    /// on 1 MiB the reference's first block was one long match into the prefix (28 bytes) while
+    /// this port's was 14 779 bytes. The level's own hash table is filled elsewhere; this is the
+    /// LDM half.
+    ///
+    /// `start..end` index `window`; `base` is the absolute position of `window[0]`, the same two
+    /// coordinates [`Self::generate`] uses.
+    pub(crate) fn fill_hash_table(&mut self, window: &[u8], base: usize, start: usize, end: usize) {
+        let min_match = self.params.min_match_length as usize;
+        // `ls->loadedDictEnd = iend - base;` and the window's `dictLimit` is the first byte of the
+        // dictionary. Both are absolute, like every offset in the table.
+        self.dict_limit = base + start;
+        self.loaded_dict_end = base + end;
+        let mut hash_state = GearHash::new(&self.params);
+        let mut ip = start;
+        while ip < end {
+            let (hashed, num_splits) = hash_state.feed(&window[ip..end], &mut self.splits);
+            for n in 0..num_splits {
+                let split = self.splits[n];
+                // `if (ip + splits[n] >= istart + minMatchLength)`: the first match worth
+                // registering begins at the dictionary's first byte.
+                if ip + split >= start + min_match {
+                    let split = ip + split - min_match;
+                    let (hash, checksum) = self.hash_at(window, split);
+                    self.insert(
+                        hash,
+                        LdmEntry {
+                            offset: (base + split) as u32,
+                            checksum,
+                        },
+                    );
+                }
+            }
+            ip += hashed;
+        }
     }
 
     /// `ZSTD_ldm_generateSequences` for one block, without a dictionary.
@@ -538,8 +588,27 @@ impl LdmState {
                 // the bound saturated to zero at the start of a frame and the first split became a
                 // candidate: on the `ldm.rs` fixture the frame then differed from the reference at
                 // byte 1 042 of 1 075.
-                let lowest_index = (base + block_end.saturating_sub(max_dist))
-                    .max(crate::encoding::match_generator::WINDOW_START_INDEX);
+                //
+                // With a loaded dictionary the bound is *not* `chunkEnd - maxDist`: the reference's
+                // `ZSTD_window_enforceMaxDist` leaves `dictLimit` at the dictionary's first byte
+                // while the dictionary's end is still within one window of the chunk end. Using the
+                // ordinary bound cut every prefix entry out of the 1 MiB `--patch-from` fixture:
+                // the reference found a 1 000-byte match at offset 1 000 000 from the first byte,
+                // and this port found nothing.
+                let chunk_end = base + block_end;
+                if self.loaded_dict_end != 0
+                    && chunk_end.saturating_sub(self.loaded_dict_end) > max_dist
+                {
+                    self.dict_limit = chunk_end.saturating_sub(max_dist);
+                    self.loaded_dict_end = 0;
+                }
+                let lowest_index = if self.loaded_dict_end != 0 {
+                    self.dict_limit
+                } else {
+                    chunk_end
+                        .saturating_sub(max_dist)
+                        .max(crate::encoding::match_generator::WINDOW_START_INDEX)
+                };
                 // The same bound in `window` coordinates, which is what the byte comparisons use.
                 let low_limit = lowest_index.saturating_sub(base);
                 for &entry in self.bucket(hash) {

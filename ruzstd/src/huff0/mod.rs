@@ -119,6 +119,7 @@ fn roundtrip() {
         }
     }
 }
+
 #[test]
 fn round_trip_padding_boundary_counts_and_bytes() {
     use crate::bit_io::{BitReaderReversed, BitWriter};

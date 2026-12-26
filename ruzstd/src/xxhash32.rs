@@ -11,6 +11,7 @@ pub(crate) fn xxh32(data: &[u8]) -> u32 {
     hasher.write(data);
     hasher.finish() as u32
 }
+
 #[cfg(test)]
 mod tests {
     use super::xxh32;

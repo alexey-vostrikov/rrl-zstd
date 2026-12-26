@@ -1,3 +1,105 @@
+//! Unit tests for the encoding module's trait defaults, checksum, and error surface.
+//!
+//! These pin the observable behaviour of the default `Matcher` methods (not the overrides in
+//! `MatchGeneratorDriver`), the exact XXH64 low words the frame checksum stores, and the error
+//! chain exposed by `EncodingError`.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use super::{
+    content_checksum, CompressionLevel, ContentChecksum, EncodingError, MatchGeneratorDriver,
+    Matcher, Sequence,
+};
+use crate::encoding::parameters::CompressionParameters;
+
+/// A matcher with no search of its own: it implements only the required methods and records the
+/// calls the default trait methods are supposed to route through it.
+struct RecordingMatcher {
+    space: Vec<u8>,
+    resets: Vec<CompressionLevel>,
+    seeds: Vec<Vec<u8>>,
+}
+
+impl RecordingMatcher {
+    fn new() -> Self {
+        Self {
+            space: Vec::new(),
+            resets: Vec::new(),
+            seeds: Vec::new(),
+        }
+    }
+}
+
+impl Matcher for RecordingMatcher {
+    fn get_next_space(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn get_last_space(&mut self) -> &[u8] {
+        &self.space
+    }
+
+    fn commit_space(&mut self, space: Vec<u8>) {
+        self.space = space;
+    }
+
+    fn skip_matching(&mut self) {}
+
+    fn start_matching(&mut self, _handle_sequence: impl for<'a> FnMut(Sequence<'a>)) {}
+
+    fn reset(&mut self, level: CompressionLevel) {
+        self.resets.push(level);
+    }
+
+    fn window_size(&self) -> u64 {
+        0
+    }
+
+    fn seed_dictionary(&mut self, content: &[u8]) {
+        self.seeds.push(content.to_vec());
+    }
+}
+
+/// A matcher that overrides `reset_with_parameters` to prove `reset_for_frame`'s default routes
+/// through it (with the same parameters, level and ignored `keep_flat_window` flag) rather than
+/// skipping the reset or calling `reset` directly.
+struct RoutingMatcher {
+    calls: Vec<(CompressionParameters, CompressionLevel)>,
+}
+
+impl Matcher for RoutingMatcher {
+    fn get_next_space(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn get_last_space(&mut self) -> &[u8] {
+        &[]
+    }
+
+    fn commit_space(&mut self, _space: Vec<u8>) {}
+
+    fn skip_matching(&mut self) {}
+
+    fn start_matching(&mut self, _handle_sequence: impl for<'a> FnMut(Sequence<'a>)) {}
+
+    fn reset(&mut self, _level: CompressionLevel) {
+        panic!("the default reset_for_frame must call reset_with_parameters, not reset");
+    }
+
+    fn reset_with_parameters(
+        &mut self,
+        parameters: &CompressionParameters,
+        level: CompressionLevel,
+    ) {
+        self.calls.push((*parameters, level));
+    }
+
+    fn window_size(&self) -> u64 {
+        0
+    }
+}
+
 #[test]
 fn matcher_defaults_report_block_size_and_job_ldm() {
     let matcher = RecordingMatcher::new();
@@ -5,6 +107,7 @@ fn matcher_defaults_report_block_size_and_job_ldm() {
     assert_eq!(matcher.block_size(), 1024 * 128);
     assert!(!matcher.job_ldm_applies());
 }
+
 #[test]
 fn matcher_default_resets_fall_back_to_the_level() {
     let mut matcher = RecordingMatcher::new();
@@ -24,6 +127,7 @@ fn matcher_default_resets_fall_back_to_the_level() {
         ]
     );
 }
+
 #[test]
 fn matcher_default_reset_for_frame_routes_parameters() {
     let mut matcher = RoutingMatcher { calls: Vec::new() };
@@ -39,6 +143,7 @@ fn matcher_default_reset_for_frame_routes_parameters() {
         ]
     );
 }
+
 #[test]
 fn matcher_default_seeds_fall_back_to_the_dictionary_seed() {
     let mut matcher = RecordingMatcher::new();
@@ -56,6 +161,7 @@ fn matcher_default_seeds_fall_back_to_the_dictionary_seed() {
     assert_eq!(matcher.seeds.len(), 3);
     assert!(matcher.seeds[2].is_empty());
 }
+
 #[test]
 fn match_generator_driver_block_size_follows_the_window() {
     let mut matcher = MatchGeneratorDriver::new(128 * 1024, 4);
@@ -88,6 +194,7 @@ fn match_generator_driver_block_size_follows_the_window() {
     matcher.set_window_size(262_144);
     assert_eq!(matcher.block_size(), 131_072);
 }
+
 #[test]
 fn content_checksum_matches_published_xxh64_low_words() {
     let cases: &[(&[u8], u32)] = &[
@@ -108,6 +215,7 @@ fn content_checksum_matches_published_xxh64_low_words() {
         );
     }
 }
+
 #[test]
 fn content_checksum_update_and_finish_are_exact_and_incremental() {
     let data = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -131,6 +239,8 @@ fn content_checksum_update_and_finish_are_exact_and_incremental() {
     assert_eq!(chunked.clone().finish(), 0xD304_7814);
     assert_eq!(content_checksum(data), chunked.finish());
 }
+
+#[cfg(feature = "std")]
 #[test]
 fn encoding_error_source_returns_the_destination_error() {
     use alloc::string::ToString;

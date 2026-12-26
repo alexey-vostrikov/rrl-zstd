@@ -65,6 +65,7 @@ fn next_position_steps_and_masks_exactly() {
         check_tables(&dec_table, &enc_table);
     });
 }
+
 #[test]
 fn tables_equal() {
     let probs = &[0, 0, -1, 3, 2, 2, (1 << 6) - 8];

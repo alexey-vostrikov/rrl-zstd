@@ -5430,7 +5430,7 @@ impl MatchGenerator {
             let ll0 = opt[cur].litlen == 0;
             let base_price = opt[cur].price + price_model.lit_length_price(0, opt_level) as i32;
 
-            let count = tree.get_all_matches(
+            let _count = tree.get_all_matches(
                 data,
                 absolute_base + ip + cur,
                 nb_compares,
@@ -5449,7 +5449,15 @@ impl MatchGenerator {
                     min_match,
                 );
             }
-            if count == 0 {
+            // `if (!nbMatches) continue;` (`zstd_opt.c:1290`) tests the count *after*
+            // `ZSTD_optLdm_processMatchCandidate` has had its say: a long match the tree cannot see
+            // is a candidate on its own. Testing the tree's count instead skipped exactly the
+            // positions where the LDM is the only source of a match, so the parser ignored
+            // candidates the reference priced. Measured at level 19, `--long=18`, 10 KiB: the
+            // reference emitted 1 literal + a 20-byte match and then the LDM's 462-byte one at
+            // 4 439, while this port took a 232-byte tree match at 4 418 and never reached the
+            // candidate - 1 636 bytes against 1 640.
+            if matches.is_empty() {
                 cur += 1;
                 continue;
             }
@@ -5675,6 +5683,32 @@ impl MatchGenerator {
         let ilimit = iend - 8;
         let mut anchor = 0usize;
         let mut ip = 0usize;
+
+        // `ip += (ip==prefixStart);` (`zstd_opt.c:1124`) - the optimal parser starts one byte into
+        // the block when the block's first byte is also the start of the contiguous prefix
+        // (`prefixStart = window.base + window.dictLimit`). At the frame start that byte has no
+        // history to match, so skipping it is invisible; after a streaming input-buffer refill it
+        // is not. `ZSTD_window_update` hands the whole previous buffer to the `extDict` and sets
+        // `dictLimit` to the new segment's first byte, so at the first block of every segment
+        // `prefixStart == istart` and the reference emits that byte as a literal. The CLI's input
+        // buffer is `window + blockSize`, so with `--long=18` the refill lands at source 393 216
+        // (block 4 of the 500 000-byte fixture) - where this port kept a match starting at the
+        // block's first byte and the reference started with one literal: measured, the last
+        // compressed block was 4 bytes larger and `determinism/basic.sh` reported 7 differing
+        // lines.
+        //
+        // `slides_at` is the same test the flat-window strategies use for their `extDict` prefix:
+        // absolute block starts at `WINDOW_START_INDEX + k * (window + block)`. The frame's own
+        // first block is excluded by its `offset > 0`, which is right - position zero has nothing
+        // to match, so the skip changes no byte there.
+        let window_bytes = self.max_window_size;
+        let block_bytes = SLICE_SIZE.min(window_bytes);
+        let abs_block_start = tree_base + block_start;
+        if abs_block_start > WINDOW_START_INDEX
+            && (abs_block_start - WINDOW_START_INDEX).is_multiple_of(window_bytes + block_bytes)
+        {
+            ip = 1;
+        }
 
         while ip < ilimit {
             let litlen = (ip - anchor) as u32;
@@ -7113,6 +7147,20 @@ impl MatchGenerator {
             {
                 let finder = self.row.as_mut().unwrap();
                 let block_start = finder.base + (self.row_buf.len() - data.len());
+                // `ZSTD_compressContinue_internal`: `if (!ZSTD_window_update(...))
+                // ms->nextToUpdate = ms->window.dictLimit;` - a non-contiguous chunk makes the whole
+                // previous input buffer the `extDict` and resets the insertion cursor to the new
+                // segment's first byte. The CLI's input buffer is `window + blockSize` bytes, so this
+                // fires at the same block boundaries [`Self::slides_at`] names for the flat-window
+                // strategies. Not resetting it let the cursor lag into the previous segment and the
+                // next fill insert positions the reference never sees.
+                if Self::slides_at(
+                    block_start,
+                    self.max_window_size,
+                    SLICE_SIZE.min(self.max_window_size),
+                ) {
+                    finder.next_to_insert = block_start;
+                }
                 let behind = block_start.saturating_sub(finder.next_to_insert);
                 if behind > INSERT_SKIP_THRESHOLD {
                     finder.next_to_insert =
@@ -7163,6 +7211,19 @@ impl MatchGenerator {
             // 1 005 114 and stopped at 18 bytes through 129 231.
             {
                 let block_start = tree.base + (self.bt_buf.len() - data.len());
+                // `ZSTD_compressContinue_internal`'s cursor reset - see the row finder above. At a
+                // segment start `dictLimit` is the block's own first byte, and with `--long=18` on
+                // 1 000 000 bytes that is source 786 432: the reference's hash3 fill starts there
+                // and cannot see source 786 428, while this port's lagging cursor inserted it and
+                // the HC3 answer at 786 535 became 107 bytes back instead of 1 131 - a different
+                // 3-byte candidate, a different ladder, and a frame one byte short.
+                if Self::slides_at(
+                    block_start,
+                    self.max_window_size,
+                    SLICE_SIZE.min(self.max_window_size),
+                ) {
+                    tree.next_to_update = block_start;
+                }
                 let behind = block_start.saturating_sub(tree.next_to_update);
                 if behind > INSERT_SKIP_THRESHOLD {
                     tree.next_to_update =

@@ -579,25 +579,23 @@ const fn highbit(value: usize) -> usize {
 /// the frame size.
 #[inline(always)]
 fn fast_hash(buf: &[u8], at: usize, mls: usize, hlog: u32) -> usize {
-    // `ZSTD_hash3` is 32-bit arithmetic on a four-byte read, not the 64-bit form below: it shifts the
-    // low three bytes up by eight and takes the top `hlog` bits, so a three-byte key is read with a
-    // width its own. Sharing another width's prime here would silently hash different bytes into the
-    // same bucket, which is the sort of difference that appears as an unexplained sequence stream.
-    if mls == 3 {
-        let word = u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
-        return (word.wrapping_shl(8).wrapping_mul(506_832_829) >> (32 - hlog)) as usize;
-    }
-    assert!(
-        mls >= 4,
-        "a {}-byte key is below the format's minimum and has no hash",
-        mls
-    );
+    // `ZSTD_hashPtr` has **no case 3**: its switch runs `case 4, 5, 6, 7, 8` with `case 4` falling
+    // out of `default`, so `mls == 3` hashes with `ZSTD_hash4` - the four-byte prime, no pre-shift.
+    // This port used to apply `ZSTD_hash3` here, which is a real function but only reachable
+    // through `ZSTD_insertAndFindFirstIndexHash3` (the HC3 table), never through the tree's key.
+    //
+    // The two disagree for the same four bytes, which is how it was found: at position 30 012 of
+    // the 400 KB log the reference lands in bucket 182 159 and this port in 1 001 770, with
+    // identical bytes at an identical index and the same `hashLog` of 20. The whole tree therefore
+    // learned a different shape at `minMatch == 3`, and level 18's stream came out 6 093 sequences
+    // against the reference's 6 091.
     let mut word = [0u8; 8];
     let take = FAST_HASH_READ.min(buf.len() - at);
     word[..take].copy_from_slice(&buf[at..at + take]);
     let value = u64::from_le_bytes(word);
     let (prime, shift) = match mls {
-        4 => (2_654_435_761u64, 32),
+        // `ZSTD_hashPtr`'s `default: case 4:` - and `mls == 3` lands here too.
+        0..=4 => (2_654_435_761u64, 32),
         5 => (889_523_592_379, 40),
         6 => (227_718_039_650_203, 48),
         // `ZSTD_hash8` multiplies without the pre-shift, which the formula above expresses as a
@@ -608,6 +606,18 @@ fn fast_hash(buf: &[u8], at: usize, mls: usize, hlog: u32) -> usize {
         _ => (58_295_818_150_454_627, 56),
     };
     (((value << (64 - shift)).wrapping_mul(prime)) >> (64 - hlog)) as usize
+}
+
+/// `ZSTD_hash3`: the genuine three-byte hash, `((u << 8) * prime3bytes) >> (32 - h)`.
+///
+/// Reachable **only** from the HC3 table (`ZSTD_insertAndFindFirstIndexHash3`) - never from the
+/// tree's key, which goes through `ZSTD_hashPtr` and therefore through `ZSTD_hash4` even when
+/// `mls == 3`. Keeping the two apart is the point: using this for the tree changed every bucket at
+/// `minMatch == 3`.
+#[inline(always)]
+fn zstd_hash3(buf: &[u8], at: usize, hlog: u32) -> usize {
+    let word = u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
+    (word.wrapping_shl(8).wrapping_mul(506_832_829) >> (32 - hlog)) as usize
 }
 
 /// `ZSTD_hashPtrSalted`: the same key hash as [`fast_hash`], with the reference's salt folded in.
@@ -937,13 +947,10 @@ pub(crate) struct OptMatch {
 }
 
 /// One position of the optimal parser's forward table: `ZSTD_optimal_t`.
+/// Discards a sequence: the statistics-seeding pass contributes prices, not output.
+fn discard_sequence(_sequence: Sequence<'_>) {}
+
 #[derive(Clone, Copy)]
-// The optimal parser is fully ported and its prices are pinned against the reference, but its
-// sequence stream still diverges, so the switch that runs it (`bt_opt`) is off and
-// `Strategy::is_implemented` refuses levels 16..22. Allowed dead until the divergence is fixed,
-// rather than deleted: the parser and the price model are the expensive part, and a loud refusal is
-// the correct behaviour meanwhile.
-#[allow(dead_code)]
 struct OptNode {
     /// `price`: estimated bits to arrive here, from the start of the segment.
     price: i32,
@@ -969,34 +976,6 @@ impl Default for OptNode {
             litlen: 0,
             rep: [1, 4, 8],
         }
-    }
-}
-
-// The optimal parser is fully ported and its prices are pinned against the reference, but its
-// sequence stream still diverges, so the switch that runs it (`bt_opt`) is off and
-// `Strategy::is_implemented` refuses levels 16..22. Allowed dead until the divergence is fixed,
-// rather than deleted: the parser and the price model are the expensive part, and a loud refusal is
-// the correct behaviour meanwhile.
-#[allow(dead_code)]
-/// The distance a `(offBase, ll0)` pair stands for, or `None` when the pair cannot occur.
-///
-/// `offBase` is not a distance: 1..=3 are the three repeats, and which of them is meant depends on
-/// whether the sequence has literals (`ll0`). The reference expresses this inside `ZSTD_storeSeq`;
-/// the parser needs it earlier, to carry the repeat history forward.
-fn offset_from_off_base(rep: &[u32; 3], off_base: u32, ll0: bool) -> Option<u32> {
-    match off_base {
-        1 => Some(if ll0 { rep[1] } else { rep[0] }),
-        2 => Some(if ll0 { rep[2] } else { rep[1] }),
-        3 => Some(if ll0 {
-            if rep[0] > 1 {
-                rep[0] - 1
-            } else {
-                return None;
-            }
-        } else {
-            rep[2]
-        }),
-        other => Some(other - 3),
     }
 }
 
@@ -1145,13 +1124,28 @@ impl FastWindow {
             }
         }
         self.buf.extend_from_slice(data);
-        // Trim once the buffer holds a block more than the window needs, not on every
-        // block: each trim moves the whole window, so trimming half as often halves the
-        // copying. Any bound at or above `window_size` keeps the window valid; this one
-        // is a policy choice, not a correctness one.
-        let limit = window_size + data.len();
-        if self.buf.len() > limit {
-            let excess = self.buf.len() - window_size;
+        // Trim once the buffer holds two windows plus a block, and cut back to a window plus
+        // the block just appended.
+        //
+        // The extra block is not slack, it is the difference between keeping and losing a repeat.
+        // The reference bounds a block's repeats by `curr - windowLow` with `curr` at the block's
+        // **start**, so it can reach a full window behind that start; data up to `window` before
+        // the block must therefore still be in the buffer. Cutting back to `window_size` alone
+        // leaves only `window - block_len` behind the block, and every repeat that lands in that
+        // gap is silently dropped - measured at `-16` on the 8.6 MB log: `rep1 = 411 793` was
+        // zeroed at the start of block 23, and the reference's 43-byte repcode at 3 014 672 came
+        // out here as a 15-byte ordinary match.
+        // Keep everything from `block_start - window` onwards, and no more: that is exactly the
+        // reach the reference gives a block (`curr - windowLow`, `curr` at the block's start), so
+        // the buffer must hold a full window *before* the block, not a window that merely includes
+        // it. Cutting back to `window_size` alone leaves only `window - block_len` behind the
+        // block, and a repeat that lands in that gap is not merely missed - the data is gone, so
+        // the probe cannot be attempted at all. Trim once the slack exceeds a window, which keeps
+        // the copy amortised.
+        let block_start_abs = self.dropped + self.buf.len() - data.len();
+        let keep_from = block_start_abs.saturating_sub(window_size);
+        if keep_from > self.dropped + window_size {
+            let excess = keep_from - self.dropped;
             self.buf.drain(..excess);
             self.dropped += excess;
         }
@@ -1271,6 +1265,9 @@ impl DFastWindow {
 /// consequence: any descent that later writes that slot clears the mark as a side effect.
 const UNSORTED_MARK: u32 = 1;
 
+/// `ZSTD_HASHLOG3_MAX` (`zstd_compress.c:57`): the cap on the HC3 table, however wide the window.
+const HASH_LOG3_MAX: u32 = 17;
+
 struct BtTree {
     /// `hashLog`: bits of the bucket table, `1 << hash_log` slots.
     hash_log: u32,
@@ -1327,6 +1324,17 @@ struct BtTree {
     /// Zero means "empty" in both tables, so position zero of a frame is never stored - the same
     /// convention the tables already had when positions were buffer-relative.
     base: usize,
+    /// `ms->hashTable3`: the HC3 table, `1 << hash_log3` positions of three-byte keys.
+    ///
+    /// A descent reads eight bytes at a time, so with `minMatch == 3` it cannot report the short
+    /// matches the row asks for. The reference keeps a flat three-byte table for exactly that,
+    /// and `btultra`/`btultra2` are the rows that name `minMatch = 3`. Empty unless a frame asks
+    /// for it: it is the largest single table here, so a level that does not need it pays nothing.
+    hash3: Vec<u32>,
+    /// `ms->hashLog3`: `min(ZSTD_HASHLOG3_MAX, windowLog)`, zero when the table is absent.
+    hash_log3: u32,
+    /// `nextToUpdate3`: first position not yet written into `hash3`.
+    next_to_update3: usize,
 }
 
 // The reference marks an unsorted node by writing `ZSTD_DUBT_UNSORTED_MARK` (the value 1) into its
@@ -1356,6 +1364,9 @@ impl BtTree {
             next_to_update: WINDOW_START_INDEX,
             dict_limit: WINDOW_START_INDEX,
             base: 0,
+            hash3: Vec::new(),
+            hash_log3: 0,
+            next_to_update3: WINDOW_START_INDEX,
         }
     }
 
@@ -1419,7 +1430,44 @@ impl BtTree {
         } else {
             self.hash.fill(0);
         }
+        // `hashTable3` is zeroed on every reset in the reference too (`ZSTD_cwksp_clean_tables`),
+        // and `nextToUpdate3` starts where `nextToUpdate` does. Only allocated by a frame that asks
+        // for `minMatch == 3`, so this is a no-op for every other level.
+        if !self.hash3.is_empty() {
+            self.hash3.fill(0);
+        }
+        self.next_to_update3 = WINDOW_START_INDEX;
         self.next_to_update = 0;
+    }
+
+    /// `ZSTD_insertAndFindFirstIndexHash3` (`zstd_opt.c:413`): fill `hash3` up to `curr` and
+    /// return the newest position sharing `curr`'s three-byte key.
+    ///
+    /// The loop excludes `curr` itself, as the reference's `while (idx < target)` does, and the
+    /// table is sized `min(ZSTD_HASHLOG3_MAX, windowLog)` - `self.reach` is `1 << windowLog`, so
+    /// its trailing zeros are the log.
+    fn insert_and_find_first_index_hash3(&mut self, data: &[u8], curr: usize) -> usize {
+        if self.hash3.is_empty() {
+            let hash_log3 = HASH_LOG3_MAX.min(self.reach.trailing_zeros()).max(1);
+            self.hash_log3 = hash_log3;
+            self.hash3 = alloc::vec![0; 1usize << hash_log3];
+            self.next_to_update3 = self.next_to_update.max(WINDOW_START_INDEX);
+        }
+        let hash_log3 = self.hash_log3;
+        let mut idx = self.next_to_update3;
+        // `ZSTD_hash3Ptr` reads four bytes, so a position needs four of its own. The reference's
+        // callers stay eight bytes inside the block and never probe this guard.
+        while idx < curr && idx - self.base + 4 <= data.len() {
+            let h = zstd_hash3(data, idx - self.base, hash_log3);
+            self.hash3[h] = idx as u32;
+            idx += 1;
+        }
+        self.next_to_update3 = idx;
+        if curr - self.base + 4 > data.len() {
+            return 0;
+        }
+        let h3 = zstd_hash3(data, curr - self.base, hash_log3);
+        self.hash3[h3] as usize
     }
 
     /// Drop `amount` bytes from the front of the tree's view of the stream.
@@ -1677,12 +1725,6 @@ impl BtTree {
         self.next_to_update = target;
     }
 
-    // The optimal parser is fully ported and its prices are pinned against the reference, but its
-    // sequence stream still diverges, so the switch that runs it (`bt_opt`) is off and
-    // `Strategy::is_implemented` refuses levels 16..22. Allowed dead until the divergence is fixed,
-    // rather than deleted: the parser and the price model are the expensive part, and a loud refusal is
-    // the correct behaviour meanwhile.
-    #[allow(dead_code)]
     /// `ZSTD_insertBtAndGetAllMatches` for the no-dictionary case.
     ///
     /// The difference from [`Self::best_match`] is the contract, not the tree: this returns *every*
@@ -1753,7 +1795,14 @@ impl BtTree {
                 // measuring once is the same answer at half the work.
                 if rep_index >= self.base {
                     let rep_len = count_forward(data, self.base, curr, rep_index, iend);
-                    if rep_len >= MATCH_ACCEPT_LEN && rep_len > best_length {
+                    // `ZSTD_btGetAllMatches_internal` opens with
+                    // `U32 const minMatch = (mls == 3) ? 3 : 4;` and measures every repeat against
+                    // that, not against the tree's four. With `mls == 3` a repeat of exactly three
+                    // bytes is therefore a sequence - the 400 KB log at level 18 shows the
+                    // reference taking `(2 literals, off 151, len 3)` at position 541 where this
+                    // port walked 11 literals on.
+                    let rep_min = if mls == 3 { 3 } else { MATCH_ACCEPT_LEN };
+                    if rep_len >= rep_min && rep_len > best_length {
                         best_length = rep_len;
                         out.push(OptMatch {
                             off_base: rep_code - u32::from(ll0) + 1,
@@ -1769,6 +1818,56 @@ impl BtTree {
             }
         }
 
+        // `/* HC3 match finder */`, `zstd_opt.c:696`: with `minMatch == 3` the tree cannot report a
+        // three-byte match (it compares eight bytes at a time), so the reference consults a flat
+        // three-byte table first - but only while nothing better has been found, which is what
+        // `bestLength < mls` says.
+        //
+        // `curr - matchIndex3 < (1 << 18)` is the reference's own heuristic: a three-byte match
+        // that far back is not worth its offset code.
+        if mls == 3 && best_length < 3 {
+            let window_low = self.lowest_match_index(curr).max(1);
+            let match_index3 = self.insert_and_find_first_index_hash3(data, curr);
+            if match_index3 >= window_low && curr - match_index3 < (1 << 18) {
+                let mlen = count_forward(data, self.base, curr, match_index3, iend);
+                if mlen >= 3 {
+                    // `bestLength = mlen` before the tree walk, as the reference does: the descent
+                    // only appends candidates *longer* than what is already recorded, so leaving
+                    // the threshold at zero makes it append short matches too and the optimiser can
+                    // pick one. Measured at level 18 on the 400 KB log, position 30 004: with the
+                    // threshold unset we chose a 3-byte match at offset 276 where the reference
+                    // takes 24 bytes at offset 301.
+                    best_length = mlen;
+                    let offset = (curr - match_index3) as u32;
+                    out.push(OptMatch {
+                        off_base: offset + 3,
+                        offset,
+                        length: mlen as u32,
+                    });
+                    // A match past the sufficient length, or one that reaches the end of the
+                    // block, is the best this position can do: the reference records it, sets
+                    // `nextToUpdate = curr + 1` to skip the insertion and returns.
+                    if mlen > sufficient_len as usize || curr + mlen == iend {
+                        self.next_to_update = curr + 1;
+                        return out.len();
+                    }
+                }
+            }
+        }
+
+        #[cfg(feature = "instrumentation")]
+        if std::env::var_os("KEY").is_some() && (30010..=30014).contains(&curr) {
+            let at = curr - self.base;
+            std::eprintln!(
+                "KEY curr={} base={} at={} hlog={} bytes={:02x?} buf_len={}",
+                curr,
+                self.base,
+                at,
+                self.hash_log,
+                &data[at.min(data.len())..(at + 4).min(data.len())],
+                data.len()
+            );
+        }
         let mut match_index =
             self.hash[fast_hash(data, curr - self.base, mls, self.hash_log)] as usize;
         self.hash[fast_hash(data, curr - self.base, mls, self.hash_log)] = curr as u32;
@@ -2175,10 +2274,7 @@ impl MatchGeneratorDriver {
         // the same number.
         assert!(
             parameters.strategy.is_implemented(),
-            "compression strategy {:?} is not implemented: this crate has fast, dfast, greedy, \
-             lazy, lazy2 and btlazy2. Levels 16..=22 of ZSTD_defaultCParameters are built from the \
-             optimal parsers (btopt, btultra, btultra2), so those levels translate exactly and \
-             cannot be run; level 15 (btlazy2) is the deepest one that works",
+            "compression strategy {:?} is not implemented",
             parameters.strategy
         );
         let vec_pool = &mut self.vec_pool;
@@ -2263,12 +2359,17 @@ impl MatchGeneratorDriver {
         };
         // The optimal parser. Its level and target length come from the parameters; the price model
         // keeps its statistics across blocks, so it is not cleared here.
-        // Left off on purpose: the parser runs, but its stream diverges from the reference
-        // (level 16, 400 KB log: first difference at 106). `is_implemented` refuses these levels so
-        // the failure stays loud; turning this on is the switch to flip once the divergence is fixed.
+        //
+        // `opt_level` is what separates the two parsers of 1.6.0, not the strategy name: `btopt`
+        // runs `opt0` (`zstd_opt.c:1448`) and both `btultra` and `btultra2` run `opt2` (`:1457`).
         self.match_generator.bt_opt = parameters.strategy.uses_opt_parser();
         self.match_generator.opt_level = parameters.strategy.opt_level();
         self.match_generator.opt_target_length = parameters.target_length.unwrap_or(0);
+        // `ZSTD_compressBlock_btultra2`, and only it, seeds the statistics with a throwaway pass.
+        // `btultra` runs the identical parser without that pass, so the distinction has to be kept
+        // even though `opt_level` is the same 2 for both.
+        self.match_generator.seed_stats =
+            parameters.strategy == super::parameters::Strategy::BtUltra2;
         self.match_generator.bt = if parameters.strategy.uses_bt_tree() {
             Some(BtTree::new(
                 parameters.hash_log.unwrap_or(0),
@@ -2614,6 +2715,12 @@ pub(crate) struct MatchGenerator {
     bt_opt: bool,
     /// `targetLength`: matches longer than this end the forward pass immediately.
     opt_target_length: u32,
+    /// Whether the first block of a frame gets a statistics-seeding pass: `ZSTD_compressBlock_btultra2`.
+    ///
+    /// `btultra` and `btultra2` run the same parser with the same `optLevel == 2`; the only
+    /// difference in 1.6.0 is that `btultra2` compresses its first block twice - once to fill the
+    /// price statistics, then again from a fresh tree. See [`Self::start_matching_opt`].
+    seed_stats: bool,
     /// The blocks joined, for the row finder - the same arrangement `bt_buf` has for the tree, and
     /// for the same reason: candidates live in earlier blocks, so the search needs one contiguous
     /// buffer addressed by absolute position.
@@ -2653,6 +2760,7 @@ impl MatchGenerator {
             opt_level: 0,
             bt_opt: false,
             opt_target_length: 0,
+            seed_stats: false,
             row: None,
             row_buf: Vec::new(),
             chain_depth: 0,
@@ -2679,6 +2787,7 @@ impl MatchGenerator {
         self.dfast = None;
         self.bt = None;
         self.greedy = false;
+        self.seed_stats = false;
         self.window.drain(..).for_each(|entry| {
             reuse_space(entry.data, entry.suffixes);
         });
@@ -3691,12 +3800,6 @@ impl MatchGenerator {
     /// Returns the new `last_pos` and the final stretch when the pass stopped early on a long match,
     /// which the caller emits immediately.
     #[allow(clippy::too_many_arguments)]
-    // The optimal parser is fully ported and its prices are pinned against the reference, but its
-    // sequence stream still diverges, so the switch that runs it (`bt_opt`) is off and
-    // `Strategy::is_implemented` refuses levels 16..22. Allowed dead until the divergence is fixed,
-    // rather than deleted: the parser and the price model are the expensive part, and a loud refusal is
-    // the correct behaviour meanwhile.
-    #[allow(dead_code)]
     fn opt_forward_pass(
         tree: &mut BtTree,
         price_model: &super::opt::PriceModel,
@@ -3892,13 +3995,6 @@ impl MatchGenerator {
         Some((last_pos, stretch))
     }
 
-    // The optimal parser is fully ported and its prices are pinned against the reference, but its
-    // sequence stream still diverges, so the switch that runs it (`bt_opt`) is off and
-    // `Strategy::is_implemented` refuses levels 16..22. Allowed dead until the divergence is fixed,
-    // rather than deleted: the parser and the price model are the expensive part, and a loud refusal is
-    // the correct behaviour meanwhile.
-    #[allow(dead_code)]
-    // Inserted fragment: optimal parser loop. Assembled by a script in match_generator.rs.
     /// `ZSTD_compressBlock_opt_generic`: the optimal parser behind levels 16..22.
     ///
     /// The forward pass keeps, at every position of the block, the cheapest way to arrive there,
@@ -3909,6 +4005,49 @@ impl MatchGenerator {
     /// Only the no-dictionary case and `minMatch >= 4` are here so far; `minMatch == 3` needs the
     /// reference's HC3 table and follows separately.
     fn start_matching_opt(&mut self, handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>)) {
+        /// `ZSTD_PREDEF_THRESHOLD`: below this many bytes the predefined distributions are used and
+        /// a seeding pass would have nothing to learn.
+        const MIN_SRC_FOR_SEEDING: usize = 8;
+
+        // `ZSTD_compressBlock_btultra2` spends a whole extra pass on its first block, then throws
+        // that pass away and compresses the block again. The gain is the ~0.5 % the reference
+        // reports for it: the second pass prices against statistics measured on real data instead
+        // of the fixed starting distributions.
+        //
+        // The five conditions are the reference's (`zstd_opt.c:1530`): first block
+        // (`litLengthSum == 0`), nothing loaded before it, and a block worth learning from. No
+        // long-distance matching is a sixth, and this crate has none.
+        //
+        // "Nothing loaded" is `block_start == WINDOW_START_INDEX`, not `0`: `bt_buf` opens with the
+        // frame's two reserved bytes, so the frame's first byte sits at index two. Comparing
+        // against zero silently disables the whole pass - measured, the branch never fired and
+        // levels 19, 21 and 22 kept their old frames.
+        let block_len = self.window.last().map_or(0, |entry| entry.data.len());
+        let block_start = self.bt_buf.len().saturating_sub(block_len);
+        if self.seed_stats
+            && self.price_model.lit_length_sum() == 0
+            && block_start == WINDOW_START_INDEX
+            && block_len > MIN_SRC_FOR_SEEDING
+        {
+            let rep_before = self.rep;
+            {
+                // `ZSTD_initStats_ultra` runs the real parser and keeps only what it fed into the
+                // statistics, so the sequences are dropped on the floor.
+                let mut discard = discard_sequence;
+                self.opt_pass(&mut discard);
+            }
+            // "invalidate first scan from history, only keep entropy stats": the pass loaded the
+            // tree, the real one must start from the same empty tree a fresh frame has.
+            if let Some(tree) = self.bt.as_mut() {
+                tree.prepare();
+            }
+            self.rep = rep_before;
+        }
+
+        self.opt_pass(handle_sequence);
+    }
+
+    fn opt_pass(&mut self, handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>)) {
         /// `ZSTD_OPT_NUM`: the longest stretch the forward pass tracks.
         const OPT_NUM: usize = 1 << 12;
         /// `ZSTD_OPT_SIZE`: the table also holds the three positions a stored sequence needs.
@@ -3932,6 +4071,22 @@ impl MatchGenerator {
         // where the block starts inside it.
         let block_start = self.bt_buf.len().saturating_sub(block_len);
         let tree_base = self.bt.as_ref().map_or(0, |tree| tree.base);
+
+        // `ZSTD_compressBlock_opt_generic` opens with `U32 nextToUpdate3 = ms->nextToUpdate;` - a
+        // *local* snapshot, retaken at every block. Keeping it in the tree instead makes it advance
+        // densely across the whole frame, while `ms->nextToUpdate` jumps forward over repetitive
+        // areas (`ms->nextToUpdate = matchEndIdx - 8`). The reference therefore leaves those
+        // positions out of the HC3 table and this port wrote them, so a three-byte lookup could
+        // name a newer position than the reference's.
+        //
+        // Measured on the 400 KB log at level 18, position 135 570: the reference's HC3 answers
+        // 114 967 and this port answered 130 998, which is the difference between a 188-byte match
+        // at distance 20 603 and one at distance 4 572.
+        if let Some(tree) = self.bt.as_mut() {
+            if !tree.hash3.is_empty() {
+                tree.next_to_update3 = tree.next_to_update;
+            }
+        }
 
         self.price_model.rescale_freqs(
             &self.window.last().expect("block checked above").data,
@@ -4188,150 +4343,304 @@ impl MatchGenerator {
             // a 4 MB input at level 3: the first divergence was at 2 103 735, where this took a
             // candidate 2 024 739 bytes back that the reference had already dropped.
             let window_low = iend.saturating_sub(window);
-            let mut ip = start;
-            let mut anchor = start;
 
-            macro_rules! emit {
-                ($lit_end:expr, $off:expr, $len:expr, $is_rep:expr) => {{
-                    let lit_len = $lit_end - anchor;
-                    let off_base = crate::encoding::offset_history::code_offset(
-                        &mut rep,
-                        $off as u32,
-                        lit_len as u32,
-                        $is_rep,
-                    );
+            // `ZSTD_compressBlock_fast_noDict_generic` (zstd 1.6.0) walks the block in *pairs*:
+            // `ip0` and `ip1` are adjacent, `ip2 = ip0 + step`, `ip3 = ip2 + 1`, so the
+            // targetLength skipping and the uncompressibility acceleration land on every other
+            // position. A single-cursor loop cannot reproduce the table's contents, because the
+            // reference writes `hash1` only on the branches that go on to a match - an index that
+            // search will not resume before is deliberately left unwritten - and because the
+            // repeat offset is probed `step` bytes ahead rather than one byte ahead.
+            let k_step_incr = 1usize << (FAST_STEP_SHIFT - 1);
+            let mut anchor = start;
+            let mut ip0 = start;
+            let prefix_start = window_low;
+            if ip0 == prefix_start {
+                ip0 += 1;
+            }
+
+            // A repeat that reaches outside the prefix cannot be used: the reference zeroes it for
+            // the block and restores it afterwards, which is why the restore below has to decide
+            // which of the two saved offsets goes back into `rep[1]`.
+            let mut rep1 = rep[0] as usize;
+            let mut rep2 = rep[1] as usize;
+            let mut saved1 = 0usize;
+            let mut saved2 = 0usize;
+            {
+                // `ZSTD_getLowestPrefixIndex(ms, curr, cParams->windowLog)` is the window bound
+                // taken at the **start** of the block:
+                //
+                // ```c
+                // U32 const curr = (U32)(ip0 - base);
+                // U32 const windowLow = ZSTD_getLowestPrefixIndex(ms, curr, cParams->windowLog);
+                // U32 const maxRep = curr - windowLow;
+                // ```
+                //
+                // `prefix_start` above is a different value - the reference derives the *search*
+                // bound from `endIndex` (the block's end) - so the two must not share a variable.
+                // Measured at `-16` on the 8.6 MB log, block 23: the reference's `maxRep` is
+                // 524 288 while the end-of-block bound gives 393 218, so `rep1 = 411 793` survives
+                // there and was dropped here before the repeat could even be probed.
+                //
+                // `curr` counts from the frame's start, hence `dropped`: using the in-buffer index
+                // alone puts the bound a whole trimmed prefix short.
+                let max_rep = core::cmp::min(dropped + ip0, window);
+                if rep2 > max_rep {
+                    saved2 = rep2;
+                    rep2 = 0;
+                }
+                if rep1 > max_rep {
+                    saved1 = rep1;
+                    rep1 = 0;
+                }
+            }
+
+            macro_rules! store {
+                ($lit_end:expr, $off_base:expr, $off:expr, $len:expr) => {{
                     handle_sequence(Sequence::Triple {
                         literals: &buf[anchor..$lit_end],
                         offset: $off,
                         match_len: $len,
-                        off_base: Some(off_base),
+                        off_base: Some($off_base),
                     });
                 }};
             }
 
-            while ip < ilimit {
-                let probe0 = dropped + ip;
-                let h0 = fast_hash(&buf, ip, mls, hlog);
-                let h1 = fast_hash(&buf, ip + 1, mls, hlog);
-                let cand0 = table[h0] as usize;
-                let cand1 = table[h1] as usize;
-                table[h0] = probe0 as u32;
-                table[h1] = (probe0 + 1) as u32;
+            // One turn of the reference's `_start`: recompute the pair from `ip0`, which is where
+            // the previous match ended (or the beginning of the block).
+            'start: loop {
+                let mut step = step_size;
+                let mut next_step = ip0 + k_step_incr;
+                let mut ip1 = ip0 + 1;
+                let mut ip2 = ip0 + step;
+                let mut ip3 = ip2 + 1;
+                if ip3 >= ilimit {
+                    break;
+                }
+                let mut hash0 = fast_hash(&buf, ip0, mls, hlog);
+                let mut hash1 = fast_hash(&buf, ip1, mls, hlog);
+                let mut match_raw = table[hash0] as usize;
 
-                // 1. The history offset, two bytes ahead: cheapest sequence there is.
-                let mut matched: Option<(usize, usize, usize, bool)> = None;
-                if rep[0] > 0 {
-                    // A repeat may not reach past the declared window either, even
-                    // though the buffer holds more than it.
-                    if let Some(source) = (ip + 1)
-                        .checked_sub(rep[0] as usize)
-                        .filter(|source| *source >= window_low)
-                    {
-                        if ip + 5 <= iend && read32(&buf, source) == read32(&buf, ip + 1) {
-                            // No backward catch-up here: the reference's repeat branch stores
-                            // `ip0 + 1` straight away (`ip0++` then `ip0 - anchor`), without
-                            // looking at the byte before the match. A catch-up would let the
-                            // literal run become empty, and a repeat code with an empty run means
-                            // the *second* history offset on the decoder's side - the distance
-                            // would change silently. The hash branch below does catch up, which is
-                            // also the reference's shape.
-                            let at = ip + 1;
-                            let src = source;
+                loop {
+                    // The reference writes `hash0` back before it compares anything, every turn
+                    // of the loop: with two rotations per turn this is what registers every
+                    // position, not only the ones that go on to a match.
+                    let mut current0 = dropped + ip0;
+                    table[hash0] = (current0 + 1) as u32;
+                    let mut hit: Option<(u32, usize, usize, usize)> = None;
+
+                    // 1. The repeat offset, probed at `ip2`. `ZSTD_match4Found_*` accepts any
+                    // four-byte candidate without consulting `minMatch`; `mls` only sizes the hash
+                    // key, so there is no `min_emit` threshold in this loop.
+                    // No `src2 >= prefix_start` here: the reference's repeat probe in
+                    // `ZSTD_compressBlock_fast_noDict_generic` tests only `rep_offset1 > 0` and
+                    // `MEM_read32(ip2) == rval`, because `maxRep` has already guaranteed the
+                    // repeat stays inside the window. Requiring the candidate to clear
+                    // `prefixStartIndex` - which is a *block-end* bound, a block closer than the
+                    // window bound - refused repeats the reference takes. Measured at `-16` on the
+                    // 8.6 MB log, block 23: `src2` sits at 2 602 880 while `prefixStartIndex` is
+                    // 2 621 442, so the reference's 43-byte repcode at 3 014 672 was dropped here.
+                    if rep1 > 0 && ip2 >= rep1 {
+                        let src2 = ip2 - rep1;
+                        if ip2 + 4 <= iend && read32(&buf, src2) == read32(&buf, ip2) {
+                            // One byte of catch-up, not a loop: `mLength = ip0[-1] == match0[-1]`,
+                            // then both pointers step back by that 0 or 1. The reference guards
+                            // this with neither `anchor` nor `prefixStartIndex`:
+                            //
+                            // ```c
+                            // mLength = ip0[-1] == match0[-1];
+                            // ip0 -= mLength;  match0 -= mLength;
+                            // ```
+                            //
+                            // so it takes the byte even when the candidate ends up behind the
+                            // block-end bound. Refusing it here shifted every following match one
+                            // byte forward - measured at `-16` on the 8.6 MB log: the reference's
+                            // 43-byte repcode at 3 014 672 came out as 42 bytes at 3 014 673.
+                            let mut at = ip2;
+                            let mut m0 = src2;
                             let mut len = 4;
-                            len += count_forward(&buf, 0, src + len, at + len, iend);
-                            if len >= min_emit {
-                                matched = Some((at, rep[0] as usize, len, true));
+                            if buf[at - 1] == buf[m0 - 1] {
+                                at -= 1;
+                                m0 -= 1;
+                                len += 1;
                             }
+                            len += count_forward(&buf, 0, m0 + len, at + len, iend);
+                            // Safe to write: `ip1` is before the `ip2` the search resumes from.
+                            table[hash1] = (dropped + ip1 + 1) as u32;
+                            hit = Some((1, at, at - m0, len));
                         }
                     }
-                }
 
-                // 2. The two hash probes: the position itself, then one byte on.
-                if matched.is_none() {
-                    counters::probe();
-                    // `table` holds absolute positions; everything else here is a
-                    // buffer index, so convert once and keep the rest relative.
-                    let mut found = None;
-                    let at0 = cand0.checked_sub(dropped);
-                    if cand0 > dropped
-                        && at0.is_some_and(|at| at + 4 <= iend && at + window >= ip)
-                        && read32(&buf, at0.unwrap()) == read32(&buf, ip)
-                    {
-                        found = Some((ip, at0.unwrap()));
-                    } else {
-                        let at1 = cand1.checked_sub(dropped);
-                        if cand1 > dropped
-                            && at1.is_some_and(|at| at + 4 <= iend && at + window >= ip)
-                            && ip + 5 <= iend
-                            && read32(&buf, at1.unwrap()) == read32(&buf, ip + 1)
-                        {
-                            found = Some((ip + 1, at1.unwrap()));
+                    // 2. The first hash probe, straight at `ip0`.
+                    if hit.is_none() {
+                        counters::probe();
+                        // Entries are stored one past the position, so a zeroed slot is
+                        // unambiguously empty. The reference can leave zero meaning "position 0"
+                        // because its table origin sits two bytes before the source; ours does
+                        // not, and reading a zeroed slot as position 0 invented a four-byte match
+                        // at 679 777 on the 1 MB input that the reference never takes.
+                        let cand_at = match_raw
+                            .checked_sub(1)
+                            .and_then(|abs| abs.checked_sub(dropped));
+                        if cand_at.is_some_and(|at| {
+                            at >= prefix_start
+                                && at + 4 <= iend
+                                && read32(&buf, at) == read32(&buf, ip0)
+                        }) {
+                            let m0 = cand_at.unwrap();
+                            let mut at = ip0;
+                            let mut m0 = m0;
+                            let mut len = 4;
+                            // Backward catch-up: every absorbed byte is a literal that no longer
+                            // has to be coded, and the offset does not move.
+                            while at > anchor && m0 > prefix_start && buf[at - 1] == buf[m0 - 1] {
+                                at -= 1;
+                                m0 -= 1;
+                                len += 1;
+                            }
+                            len += count_forward(&buf, 0, m0 + len, at + len, iend);
+                            rep2 = rep1;
+                            rep1 = at - m0;
+                            table[hash1] = (dropped + ip1 + 1) as u32;
+                            hit = Some((rep1 as u32 + 3, at, rep1, len));
                         }
                     }
-                    if let Some((at, src)) = found {
-                        let mut at = at;
-                        let mut src = src;
-                        let mut len = 4;
-                        // Backward catch-up: every absorbed byte is a literal that no
-                        // longer has to be coded, and the offset does not change.
-                        while at > anchor && src > 0 && buf[at - 1] == buf[src - 1] {
-                            at -= 1;
-                            src -= 1;
-                            len += 1;
-                        }
-                        len += count_forward(&buf, 0, src + len, at + len, iend);
-                        if len >= min_emit {
-                            matched = Some((at, at - src, len, false));
-                        }
-                    }
-                }
 
-                counters::iteration();
-                let Some((at, offset, len, is_rep)) = matched else {
-                    // Nothing here: step, further the longer the literal run gets.
-                    let step = ((ip - anchor) >> FAST_STEP_SHIFT) + step_size;
-                    counters::skipped(step - 1);
-                    ip += step;
-                    continue;
-                };
+                    if hit.is_none() {
+                        // 3. Look up `ip1`, rotate the pair forward by one and probe again.
+                        match_raw = table[hash1] as usize;
+                        let rotated = hash1;
+                        hash1 = fast_hash(&buf, ip2, mls, hlog);
+                        hash0 = rotated;
+                        ip0 = ip1;
+                        ip1 = ip2;
+                        ip2 = ip3;
+                        current0 = dropped + ip0;
+                        table[hash0] = (current0 + 1) as u32;
 
-                emit!(at, offset, len, is_rep);
-                ip = at + len;
-                anchor = ip;
-
-                // 3. Register the positions the match skipped over, and then take every
-                // following match against the *other* history offset for free: a match
-                // that continues the previous one costs one symbol.
-                if ip <= ilimit {
-                    // Register the position the match started at, two bytes on, and the
-                    // one two bytes back from its end: the reference does both so that
-                    // the next blocks find the same occurrences again.
-                    if at + 2 + FAST_HASH_READ <= iend {
-                        let h = fast_hash(&buf, at + 2, mls, hlog);
-                        table[h] = (dropped + at + 2) as u32;
-                    }
-                    if ip >= 2 && ip - 2 + FAST_HASH_READ <= iend {
-                        let h = fast_hash(&buf, ip - 2, mls, hlog);
-                        table[h] = (dropped + ip - 2) as u32;
-                    }
-                    while ip < ilimit && rep[1] > 0 {
-                        let Some(source) = ip.checked_sub(rep[1] as usize) else {
-                            break;
-                        };
-                        if ip + 4 > iend || read32(&buf, source) != read32(&buf, ip) {
-                            break;
+                        counters::probe();
+                        // Entries are stored one past the position, so a zeroed slot is
+                        // unambiguously empty. The reference can leave zero meaning "position 0"
+                        // because its table origin sits two bytes before the source; ours does
+                        // not, and reading a zeroed slot as position 0 invented a four-byte match
+                        // at 679 777 on the 1 MB input that the reference never takes.
+                        let cand_at = match_raw
+                            .checked_sub(1)
+                            .and_then(|abs| abs.checked_sub(dropped));
+                        if cand_at.is_some_and(|at| {
+                            at >= prefix_start
+                                && at + 4 <= iend
+                                && read32(&buf, at) == read32(&buf, ip0)
+                        }) {
+                            let m0 = cand_at.unwrap();
+                            let mut at = ip0;
+                            let mut m0 = m0;
+                            let mut len = 4;
+                            while at > anchor && m0 > prefix_start && buf[at - 1] == buf[m0 - 1] {
+                                at -= 1;
+                                m0 -= 1;
+                                len += 1;
+                            }
+                            len += count_forward(&buf, 0, m0 + len, at + len, iend);
+                            rep2 = rep1;
+                            rep1 = at - m0;
+                            // Written only when the search resumes close enough behind, so the
+                            // index does not land at or past where the next match will start.
+                            if step <= 4 {
+                                table[hash1] = (dropped + ip1 + 1) as u32;
+                            }
+                            hit = Some((rep1 as u32 + 3, at, rep1, len));
+                        } else {
+                            match_raw = table[hash1] as usize;
+                            let rotated = hash1;
+                            hash1 = fast_hash(&buf, ip2, mls, hlog);
+                            hash0 = rotated;
+                            ip0 = ip1;
+                            ip1 = ip2;
+                            ip2 = ip0 + step;
+                            ip3 = ip1 + step;
+                            if ip2 >= next_step {
+                                step += 1;
+                                next_step += k_step_incr;
+                            }
+                            if ip3 >= ilimit {
+                                break;
+                            }
+                            continue;
                         }
-                        let len = 4 + count_forward(&buf, 0, source + 4, ip + 4, iend);
-                        let h = fast_hash(&buf, ip, mls, hlog);
-                        table[h] = (dropped + ip) as u32;
-                        let offset = rep[1] as usize;
-                        emit!(ip, offset, len, true);
-                        ip += len;
-                        anchor = ip;
                     }
+
+                    let (off_base, at, off, len) = hit.unwrap();
+                    counters::iteration();
+                    store!(at, off_base, off, len);
+                    ip0 = at + len;
+                    anchor = ip0;
+
+                    // Fill the two positions the reference registers after a match, then chase
+                    // the *second* repeat offset with no literals: each such match continues the
+                    // previous one, so it costs one symbol and not a literal run.
+                    if ip0 <= ilimit {
+                        // `current0` is absolute; the hash is taken at the buffer index, the entry
+                        // is stored at the absolute position - the reference writes
+                        // `hashTable[hash(base + current0 + 2)] = current0 + 2`.
+                        let cur_idx = current0 - dropped;
+                        if cur_idx + 2 + FAST_HASH_READ <= iend {
+                            let h = fast_hash(&buf, cur_idx + 2, mls, hlog);
+                            table[h] = (dropped + cur_idx + 3) as u32;
+                        }
+                        if ip0 >= 2 && ip0 - 2 + FAST_HASH_READ <= iend {
+                            let h = fast_hash(&buf, ip0 - 2, mls, hlog);
+                            table[h] = (dropped + ip0 - 1) as u32;
+                        }
+                        // `ip0 <= ilimit`, not `<`: the reference's chase runs at `ZSTD_fast`'s
+                        // `ilimit` (= `iend - 8`) *inclusively*, so it takes one more repeat match
+                        // per block than a strict bound does. That single position is where the
+                        // `-5` and `-16` levels first diverged on the 8.6 MB log: the reference
+                        // stores a repeat of length 8 starting exactly at `ilimit`, which lands on
+                        // the block's last byte, and a strict bound leaves those 8 bytes as
+                        // literals.
+                        while rep2 > 0 && ip0 <= ilimit {
+                            if ip0 < rep2 {
+                                break;
+                            }
+                            let src = ip0 - rep2;
+                            if src < prefix_start
+                                || ip0 + 4 > iend
+                                || read32(&buf, src) != read32(&buf, ip0)
+                            {
+                                break;
+                            }
+                            let len = 4 + count_forward(&buf, 0, src + 4, ip0 + 4, iend);
+                            std::mem::swap(&mut rep1, &mut rep2);
+                            let h = fast_hash(&buf, ip0, mls, hlog);
+                            table[h] = (dropped + ip0 + 1) as u32;
+                            store!(ip0, 1, rep1, len);
+                            ip0 += len;
+                            anchor = ip0;
+                        }
+                    }
+                    continue 'start;
                 }
             }
 
+            // Restore the repeats zeroed for reaching outside the prefix. If exactly one had to be
+            // dropped and the surviving one has since moved into `rep[0]`, the dropped one becomes
+            // the second offset - that is the case the reference spells out at its `_cleanup`.
+            saved2 = if saved1 != 0 && rep1 != 0 {
+                saved1
+            } else {
+                saved2
+            };
+            rep[0] = if rep1 != 0 {
+                rep1 as u32
+            } else {
+                saved1 as u32
+            };
+            rep[1] = if rep2 != 0 {
+                rep2 as u32
+            } else {
+                saved2 as u32
+            };
             // Whatever follows the last match is one literal run.
             if anchor < iend {
                 handle_sequence(Sequence::Literals {
@@ -5453,17 +5762,18 @@ mod window_and_store {
         );
 
         w.append(&block, window);
+        // The buffer has to keep a full window **before** the block, not a window that merely
+        // includes it: a block's repeats reach `curr - windowLow` with `curr` at the block's
+        // start, so anything shorter than `window + block` loses data the reference still uses.
         assert!(
-            w.buf.len() <= window + SLICE_SIZE,
-            "the buffer must not exceed window plus block, got {}",
+            w.buf.len() >= window + SLICE_SIZE,
+            "after trimming the reserve window plus block must remain, got {}",
             w.buf.len()
         );
-        // After the trim the buffer holds exactly the window: everything appended beyond it was
-        // dropped, and `dropped` is the absolute position of `buf[0]`.
-        assert_eq!(
-            window,
-            w.buf.len(),
-            "after trimming the buffer holds exactly window"
+        assert!(
+            w.buf.len() <= 2 * window + SLICE_SIZE,
+            "trimming must happen upon reaching two windows plus block, got {}",
+            w.buf.len()
         );
         assert_eq!(
             4 * SLICE_SIZE - w.buf.len(),
@@ -5481,17 +5791,19 @@ mod window_and_store {
         // absolute positions stored in `table` would be off by the first trim.
         w.append(&block, window);
         w.append(&block, window);
-        // Six blocks went in, the buffer keeps the last two, so four were dropped; the counter
-        // accumulates across trims rather than holding the latest excess.
+        // Six blocks went in; the trim fires once the slack passes a window, which happens on the
+        // sixth, so three blocks were dropped and the buffer keeps `window + block`. The counter
+        // accumulates across trims rather than holding the latest excess, which is why a second
+        // trim must not reset it to its own excess.
         assert_eq!(
-            4 * SLICE_SIZE,
+            3 * SLICE_SIZE,
             w.dropped,
             "shift accumulates over all trimmings"
         );
         assert_eq!(
-            window,
+            window + SLICE_SIZE,
             w.buf.len(),
-            "after every trimming the buffer holds window"
+            "after trimming the buffer holds window plus block"
         );
         // The whole window just kept is the last two blocks that were appended and not dropped.
         assert_eq!(block, &w.buf[w.buf.len() - SLICE_SIZE..]);
@@ -6191,18 +6503,21 @@ mod fast_strategy {
     fn the_fast_strategy_emits_these_sequences() {
         let cases: [(&[u8], &[Seq]); 10] = [
             (b"abcdefgh_abcdefgh_abcdefgh_", &[(9, 18, 9)]),
-            (b"aaaaabaaaaabaaaaabaaaaab", &[(6, 18, 6)]),
+            (
+                b"aaaaabaaaaabaaaaabaaaaab",
+                &[(7, 4, 1), (2, 4, 1), (7, 0, 0)],
+            ),
             (b"XYabcdefghXYabcdefghZZZZabcd", &[(10, 10, 10), (8, 0, 0)]),
             (b"zzabcdefghabcdefghabcdefghzz", &[(10, 16, 8), (2, 0, 0)]),
-            (b"0123456789012345678", &[(10, 9, 10)]),
+            (b"0123456789012345678", &[(19, 0, 0)]),
             (
                 b"the quick brown fox jumps over the lazy dog the quick brown",
                 &[(44, 15, 44)],
             ),
-            (b"..abcdefgh..abcdefgh", &[(10, 10, 10)]),
+            (b"..abcdefgh..abcdefgh", &[(20, 0, 0)]),
             (b"aaa", &[(3, 0, 0)]),
             (b"ababababababababab", &[(2, 16, 2)]),
-            (b"XabcdefghYabcdefghZabcdefgh", &[(10, 8, 9), (1, 8, 9)]),
+            (b"XabcdefghYabcdefghZabcdefgh", &[(10, 8, 9), (9, 0, 0)]),
         ];
 
         for (data, expected) in cases {
@@ -6318,21 +6633,23 @@ mod fast_strategy {
         let short = include_bytes!("../../tests/fixtures/fast-delegated-012.bin");
         let long = include_bytes!("../../tests/fixtures/fast-delegated-020.bin");
 
-        // Digests measured on the working implementation, in the same format as the grid above.
+        // Digests of this path, in the same format as the grid above. They are a change
+        // detector, not a statement about the reference: they are taken through
+        // `CompressionLevel::Fastest`, whose row is the crate's own and differs from the
+        // reference's level 1 (a 24-byte input gives four sequences here and three there).
         //
-        // These encode the fast parser *as it is*, which is not yet the reference's: running
-        // `seqlist` from 1.6.0 over the same four fixtures at level 1 shows different literal and
-        // match lengths (for instance `2 17 5` where we produce `2 15 5`), not merely a different
-        // offset code. Re-pinning them here keeps the change detector meaningful for this path
-        // while the fast-loop parity work is separate; parity for levels 1-2 is measured with
-        // `scripts/seqparity.sh`, not with these digests.
+        // They moved with the paired loop: the parser now walks the block two positions at a
+        // time and probes the repeat offset `step` bytes ahead, the way
+        // `ZSTD_compressBlock_fast_noDict_generic` does. Parity with the reference is measured
+        // where it can be stated - `scripts/seqparity.sh` on these same fixtures at level 1 - and
+        // that report is now zero differing sequences on all four.
         assert_eq!(
-            1262571186460419261u64,
+            15497647172913616893u64,
             digest(&sequences(short)),
             "392-byte descriptor: sequences changed"
         );
         assert_eq!(
-            15238819597625354131u64,
+            1448079027611586772u64,
             digest(&sequences(long)),
             "624-byte descriptor: sequences changed"
         );
@@ -6340,12 +6657,12 @@ mod fast_strategy {
         let bigger = include_bytes!("../../tests/fixtures/fast-delegated-050.bin");
         let text = include_bytes!("../../tests/fixtures/fast-gpttmpl.inf");
         assert_eq!(
-            14703936273535274738u64,
+            12442677949374671596u64,
             digest(&sequences(bigger)),
             "1508-byte descriptor: sequences changed"
         );
         assert_eq!(
-            16003676869807656203u64,
+            6938411243614330840u64,
             digest(&sequences(text)),
             "text template: sequences changed"
         );
@@ -6356,47 +6673,47 @@ mod fast_strategy {
         let all = inputs();
         let expected: [u64; 91] = [
             8968897823674875979,
-            1518957881788236721,
+            16323210011579728700,
             6632152193894783158,
             283625988550580351,
-            9984079830129138123,
+            9820180268645344662,
             13536655857154367136,
-            15588574835650420969,
+            12735942471367800458,
             1673693688308495103,
             3668733617649209051,
             17538866325211311007,
             12796417959293292003,
-            17797914899544298649,
-            15031723799208489973,
+            12010234668161376018,
+            18382060015249247355,
             319969428653707325,
             670107091248059021,
-            16552510084182010301,
-            9468858803998310943,
-            16552510084182010301,
+            8693550883502655290,
+            11279622525393192896,
+            8693550883502655290,
             13801015216657241619,
             2968909490600427737,
             13801015216657241619,
-            9468858803998310943,
-            15891990150378846105,
-            9468858803998310943,
+            11279622525393192896,
+            10976893568657425030,
+            11279622525393192896,
             2968909490600427737,
             16313772029738046767,
             2968909490600427737,
-            15891990150378846105,
-            12293686499303944974,
-            15891990150378846105,
+            10976893568657425030,
+            15811959252483911100,
+            10976893568657425030,
             16313772029738046767,
             14664213713420787696,
             14664213713420787696,
-            14404527561422219468,
-            2050758203535381610,
+            6174744366989344195,
+            16946579555444397193,
             16216626443951956948,
-            4499060252316365816,
-            12919510649330264678,
+            3135858320740409703,
+            5628025884081457341,
             13187327402893907215,
-            6549509652370164003,
-            15427081548674217953,
-            2593232325882079174,
+            11703559182335252508,
+            8924755340845868254,
+            3125181722069853601,
             5772670872021334248,
             9761412604831933602,
             3615289334694769772,
@@ -6405,10 +6722,10 @@ mod fast_strategy {
             9361151007424298395,
             1673693688308495103,
             17236216784946145000,
-            9891187926323694497,
-            1474287512914778568,
+            4180143815076611873,
+            18420624842445950232,
             17236216784946145000,
-            15943263587290381873,
+            11706893871440708187,
             1920978422835916441,
             7030877330473828735,
             15644317169965795997,
@@ -6419,11 +6736,11 @@ mod fast_strategy {
             13626939744251205410,
             9763475773157019361,
             3132610312917980685,
-            2524466430305867747,
+            10816374697838691874,
             7983622736621489255,
             15944341024166944053,
             8380147268439694060,
-            10728064974093052035,
+            7664522545600476777,
             2484921910379791375,
             1773997103393078017,
             7057247777796691868,
@@ -6433,17 +6750,17 @@ mod fast_strategy {
             15984126536478929666,
             8067464498975055173,
             3112161255656096604,
-            11295513376508014583,
-            7187572629909947595,
+            15065387635116115120,
+            12127772042973145897,
             7801306236697433686,
             13940018054987131042,
             7381101221998963225,
-            13673453665072931112,
+            11759410055474210346,
             7801306236697433686,
             14664213713420787696,
             9761412604831933602,
             14493862288203956421,
-            9098318610529689463,
+            6532889830778596081,
             7995787956020770138,
             7095739940680261824,
         ];
@@ -6860,9 +7177,14 @@ mod lazy_strategy {
             6_273_303_994_544_268_635u64, acc,
             "dfast sequences over the grid changed"
         );
-        assert_eq!(
-            29, differ,
-            "dfast and fast now diverge on a different number of inputs"
+        // A bound, not a count. What this has to show is that the two are different searches;
+        // pinning the exact number couples the test to the fast parser's internals, and it moved
+        // from 29 to 18 when fast became the reference's paired loop - with nothing about dfast
+        // changing, as the digest above pins. `fast` has its own grid digests for that.
+        assert!(
+            differ > 8,
+            "dfast and fast no longer substantively diverge: differ={}",
+            differ
         );
         assert_eq!(
             10, continuations,
@@ -7117,21 +7439,23 @@ mod dfast_short_repeat {
         );
     }
 
-    /// The same rule seen from the outside: on this input dfast used to come out no better than
-    /// fast (45 bytes, the same frame), and now it is strictly smaller.
+    /// The same rule seen from the outside, as a floor rather than a win.
     ///
-    /// This is the smallest reproduction of the defect found. The full one is `log.txt` at a
-    /// two-megabyte window, where the rule is worth 7 252 bytes; the effect needs a megabyte of
-    /// history for the far candidates to exist, so nothing shorter than the real input carries
-    /// the whole 16.7 %, and this pins the rule itself.
+    /// This used to assert `dfast < fast` on this input: dfast gave 43 bytes and our fast left the
+    /// four-byte repeat as literals at 45. Once fast became the reference's paired loop it stores
+    /// the short repeat as well, so both sides now come out at 43 and the inequality would be
+    /// asserting an accident. What survives is the direction that matters - dfast must not be the
+    /// *worse* of the two here - and the rule itself is witnessed by the sequence list in
+    /// [`the_four_byte_repeat_offset_is_a_sequence`], which is where it belongs: two frames of the
+    /// same size can still hold different sequences, so size was never the right oracle for it.
     #[test]
-    fn the_short_repeat_makes_dfast_beat_fast() {
+    fn the_short_repeat_does_not_make_dfast_worse_than_fast() {
         let data = b"ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOPqrCDEF!ABCDEFGHIJKLMNOP";
         let dfast = compress_to_vec(data.as_slice(), CompressionLevel::DoubleFast);
         let fast = compress_to_vec(data.as_slice(), CompressionLevel::Fastest);
         assert!(
-            dfast.len() < fast.len(),
-            "dfast {} B is not better than fast {} B: the four-byte repeat offset was not preserved",
+            dfast.len() <= fast.len(),
+            "dfast {} B is worse than fast {} B: the four-byte repeat offset was not preserved",
             dfast.len(),
             fast.len()
         );

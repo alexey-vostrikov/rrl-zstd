@@ -82,31 +82,32 @@ pub enum Strategy {
     ///
     /// Named because `ZSTD_defaultCParameters` builds levels 16 and 17 from it, so a table that
     /// translated those levels to something else would be describing a level it does not have.
-    /// **Not implemented** - [`Self::is_implemented`] is false and the matcher refuses to run it.
     BtOpt,
-    /// The reference's `ZSTD_compressBlock_btultra`, the level 18 and up parser. Named, not
-    /// implemented.
+    /// The reference's `ZSTD_compressBlock_btultra`, level 18.
+    ///
+    /// It shares the `opt2` parser with [`Self::BtUltra2`]; what differs is the row it runs with,
+    /// which asks for `minMatch == 3`.
     BtUltra,
-    /// The reference's `ZSTD_compressBlock_btultra2`, levels 19 to 22. Named, not implemented.
+    /// The reference's `ZSTD_compressBlock_btultra2`, levels 19 to 22.
     BtUltra2,
 }
 
 impl Strategy {
     /// Whether the matcher can run this strategy.
     ///
-    /// The three optimal parsers are in the enum because `ZSTD_defaultCParameters` names them for
-    /// levels 16 to 22: a table that hid them would be lying about what those levels are. Running
-    /// one, though, needs the sequence pricer this crate does not have, and substituting a
-    /// different search would make a level mean something other than its number. So the
-    /// parameters translate exactly and the matcher refuses loudly - see
-    /// [`super::match_generator`]'s panic message.
+    /// Every strategy `ZSTD_defaultCParameters` names now runs, so this answers `true`
+    /// unconditionally. It stays as the single place callers ask the question: the CLI and the
+    /// frame compressor must not have to know which strategies are wired, and a strategy that
+    /// stops being runnable should fail in one named spot rather than a `unreachable!()` deep in
+    /// the matcher.
+    ///
+    /// History worth keeping: the three optimal parsers sat in the enum long before they ran,
+    /// because hiding them would have made the parameter table lie about levels 16 to 22.
     pub const fn is_implemented(self) -> bool {
-        // `btopt` runs the optimal parser for real and matches the reference byte for byte on the
-        // 400 KB log at levels 16 and 17. `btultra` and `btultra2` stay refused: levels 18..22 ask
-        // for `minMatch == 3`, which needs the reference's HC3 table (`ZSTD_insertAndFindFirstIndexHash3`)
-        // that this port does not have - see `min_match_floor`. A level that emits a quietly
-        // different frame is worse than one that refuses to run.
-        !matches!(self, Strategy::BtUltra | Strategy::BtUltra2)
+        // `btultra` and `btultra2` need the HC3 table: their rows ask for `minMatch == 3` and a
+        // tree descent reads eight bytes at a time - see
+        // `BtTree::insert_and_find_first_index_hash3`.
+        true
     }
 
     /// The lookahead depth the search loop reads, `0` for everything but [`Strategy::Lazy`].
@@ -115,13 +116,16 @@ impl Strategy {
     /// why level 1 and level 0 share a specialised instantiation of it.
     ///
     /// [`Strategy::BtLazy2`] answers 2: it runs the same lookahead, and only its search differs.
-    /// The reference's `optLevel` argument to `ZSTD_compressBlock_opt_generic`: 0 for `btopt`
-    /// (`zstd_opt.c:1448`), 2 for `btultra2` (`:1457`), and 1 for `btultra` in between.
+    /// The reference's `optLevel` argument to `ZSTD_compressBlock_opt_generic`.
+    ///
+    /// Only two values exist in 1.6.0: `ZSTD_compressBlock_opt0` passes 0 (`zstd_opt.c:1448`) and
+    /// that is `btopt`; `ZSTD_compressBlock_opt2` passes 2 (`:1457`) and **both** `btultra` and
+    /// `btultra2` go through it. There is no 1 - an earlier version of this function answered 1
+    /// for `btultra`, which no reference call site produces.
     pub const fn opt_level(self) -> u8 {
         match self {
             Strategy::BtOpt => 0,
-            Strategy::BtUltra => 1,
-            Strategy::BtUltra2 => 2,
+            Strategy::BtUltra | Strategy::BtUltra2 => 2,
             _ => 0,
         }
     }
@@ -189,7 +193,15 @@ impl Strategy {
     /// The one question the matcher asks to pick its search; the loop above it is shared, so
     /// everything else about `BtLazy2` reads as `lazy2`.
     pub const fn uses_bt_tree(self) -> bool {
-        matches!(self, Strategy::BtLazy2 | Strategy::BtOpt)
+        // `btultra` and `btultra2` run the same optimal parser as `btopt` - `ZSTD_compressBlock_opt2`
+        // rather than `opt_generic` for the depth, but the tree, the prices and the chain walk are
+        // the same ones. Leaving them out built no tree at all, so `bt_buf` stayed empty and the
+        // parser panicked on a 131 072-byte block of a zero-length buffer instead of reporting a
+        // sequence stream.
+        matches!(
+            self,
+            Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2
+        )
     }
 
     /// Whether this strategy uses the row-based match finder.
@@ -368,12 +380,11 @@ enum ReferenceStrategy {
     /// binary tree.
     BtLazy2,
     /// The reference's `ZSTD_compressBlock_btopt`: a binary tree plus an optimal parser that
-    /// prices every candidate sequence before choosing. Named here because levels 16 and 17 are
-    /// built from it and the table must say so; **not implemented** - see [`Self::is_implemented`].
+    /// prices every candidate sequence before choosing.
     BtOpt,
-    /// `ZSTD_compressBlock_btultra`, the reference's level 18 and up. Named, not implemented.
+    /// `ZSTD_compressBlock_btultra`, the reference's level 18.
     BtUltra,
-    /// `ZSTD_compressBlock_btultra2`, levels 19 to 22. Named, not implemented.
+    /// `ZSTD_compressBlock_btultra2`, levels 19 to 22.
     BtUltra2,
 }
 
@@ -403,13 +414,15 @@ struct ReferenceRow {
 /// the row, which is a change to measure on its own.
 const fn min_match_floor(strategy: Strategy) -> u32 {
     match strategy {
-        // Level 17 is `btopt` with `minMatch` 4, and the reference's four-byte search is what this
-        // port has. Three is the reference's own floor and `fast_hash` now implements `ZSTD_hash3`,
-        // but a three-byte *search* also needs the reference's HC3 table (`ZSTD_hash3` on a second
-        // index that `mls == 3` populates) - without it a three-byte key finds far fewer matches
-        // than the reference, which is why levels 18..22 stay refused. The floor therefore stays at
-        // four so nothing silently runs that search; see `Strategy::is_implemented`.
-        Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => 4,
+        // `btopt` is the four-byte tree search (level 16 and 17). `btultra` and `btultra2` are the
+        // rows that name `minMatch = 3`, and a three-byte search is a different search, not the
+        // same one asked more eagerly: the tree compares eight bytes at a time and cannot report a
+        // three-byte match at all, so those levels consult the HC3 table first
+        // (`BtTree::insert_and_find_first_index_hash3`). Holding the floor at four for them left
+        // that table unused and the levels unable to find the short matches the reference does -
+        // measured on the 400 KB log at level 18: 5 821 sequences against the reference's 6 096.
+        Strategy::BtOpt => 4,
+        Strategy::BtUltra | Strategy::BtUltra2 => 3,
         _ => super::match_generator::MIN_MATCH_LEN as u32,
     }
 }
@@ -731,9 +744,8 @@ impl CompressionParameters {
             ReferenceStrategy::Lazy => (Strategy::Lazy { depth: 1 }, chain_depth),
             ReferenceStrategy::Lazy2 => (Strategy::Lazy { depth: 2 }, chain_depth),
             ReferenceStrategy::BtLazy2 => (Strategy::BtLazy2, chain_depth),
-            // Named and translated, not substituted: `is_implemented` is false for these and the
-            // matcher refuses to run them. Mapping them onto `BtLazy2` here would make level 16
-            // silently mean level 15.
+            // Translated one for one, never substituted: mapping any of these onto `BtLazy2`
+            // would make level 16 silently mean level 15.
             ReferenceStrategy::BtOpt => (Strategy::BtOpt, chain_depth),
             ReferenceStrategy::BtUltra => (Strategy::BtUltra, chain_depth),
             ReferenceStrategy::BtUltra2 => (Strategy::BtUltra2, chain_depth),
@@ -1568,10 +1580,12 @@ mod tests {
                 level
             );
         }
+        // 18..22 are `btultra`/`btultra2`, which now run: their rows ask for `minMatch == 3` and
+        // the HC3 table supplies the three-byte matches a tree descent cannot see.
         for level in 18..=22i32 {
             assert!(
-                !large(level).strategy.is_implemented(),
-                "level {} at 8.6 MB names a parser this crate lacks",
+                large(level).strategy.is_implemented(),
+                "level {} at 8.6 MB names a parser this crate now runs",
                 level
             );
         }

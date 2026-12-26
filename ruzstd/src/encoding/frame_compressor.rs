@@ -392,8 +392,11 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             crate::encoding::presplit::presplit_mode(self.state.parameters.strategy);
         let split_level = match presplit_mode {
             crate::encoding::presplit::PreSplit::ByChunks(level) => Some(level),
-            crate::encoding::presplit::PreSplit::Never
-            | crate::encoding::presplit::PreSplit::FromBorders => None,
+            // `fromBorders` is `ZSTD_splitBlock(0)`; it is the cheap border comparison that levels
+            // 1 and 2 use, so leaving it unsplit keeps every `fast` block a whole 128 KiB where the
+            // reference cuts it at 32, 64 or 96 KiB.
+            crate::encoding::presplit::PreSplit::FromBorders => Some(0),
+            crate::encoding::presplit::PreSplit::Never => None,
         };
         let mut splitter = split_level.map(|_| crate::encoding::presplit::PreSplitter::new());
         loop {
@@ -669,35 +672,29 @@ mod tests {
     /// Levels 16 to 22 are the optimal parsers; the matcher must refuse them by name rather than
     /// run a weaker search under the same level number.
     #[test]
-    fn levels_with_an_unimplemented_parser_are_refused() {
+    fn every_numeric_level_now_compresses() {
+        // The refusal this used to assert is gone: 18..22 are `btultra`/`btultra2` and the HC3
+        // table gives them the three-byte matches they need. A level that quietly produced a
+        // different frame would be worse than a refusal, so this checks the frame decodes - the
+        // sequence stream is compared against the reference elsewhere (`scripts/seqparity.sh`),
+        // which is where parity can actually be stated.
         let data: Vec<u8> = (0..4096usize).map(|i| (i % 251) as u8).collect();
         for level in [16i32, 18, 22] {
-            let result = std::panic::catch_unwind(|| {
-                let mut output: Vec<u8> = Vec::new();
-                let mut compressor = FrameCompressor::with_source_size(
-                    super::CompressionLevel::numeric(level),
-                    data.len() as u64,
-                );
-                compressor.set_source(data.as_slice());
-                compressor.set_drain(&mut output);
-                compressor.compress();
-            });
-            let panic = result.expect_err("level {level} must not compress");
-            let message = panic
-                .downcast_ref::<alloc::string::String>()
-                .cloned()
-                .or_else(|| {
-                    panic
-                        .downcast_ref::<&str>()
-                        .map(alloc::string::ToString::to_string)
-                })
-                .unwrap_or_default();
-            assert!(
-                message.contains("not implemented") && message.contains("bt"),
-                "level {} panicked with '{}', which does not name the missing parser",
-                level,
-                message
+            let mut output: Vec<u8> = Vec::new();
+            let mut compressor = FrameCompressor::with_source_size(
+                super::CompressionLevel::numeric(level),
+                data.len() as u64,
             );
+            compressor.set_source(data.as_slice());
+            compressor.set_drain(&mut output);
+            compressor.compress();
+            assert!(!output.is_empty(), "level {} produced nothing", level);
+            let mut decoder = crate::decoding::StreamingDecoder::new(output.as_slice())
+                .expect("the frame must be read by its own decoder");
+            let mut round: Vec<u8> = Vec::new();
+            std::io::Read::read_to_end(&mut decoder, &mut round)
+                .expect("the frame must decompress");
+            assert_eq!(data, round, "level {level}: bytes must match");
         }
     }
 
@@ -717,11 +714,15 @@ mod tests {
                     super::CompressionLevel::numeric(level),
                     Some(source.len() as u64),
                 );
-                if !parameters.strategy.is_implemented() {
-                    // Which levels need the optimal parser depends on the source size, so the skip
-                    // is decided on the resolved strategy rather than on the number.
-                    continue;
-                }
+                // Asserted, not skipped: a level that resolves to a strategy the matcher cannot
+                // run is a broken parameter table, and a test that quietly steps over it would
+                // report success for levels it never compressed. Which strategy a level gets
+                // depends on the source size, so the check is on the resolved parameters.
+                assert!(
+                    parameters.strategy.is_implemented(),
+                    "level {level} at {size} bytes resolves to {:?}, which the matcher refuses",
+                    parameters.strategy
+                );
                 let mut output: Vec<u8> = Vec::new();
                 let mut compressor = FrameCompressor::with_source_size(
                     super::CompressionLevel::numeric(level),

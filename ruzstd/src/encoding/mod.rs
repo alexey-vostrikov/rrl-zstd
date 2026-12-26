@@ -86,13 +86,11 @@ impl NumericLevel {
     pub const MIN: i32 = -999;
     /// Highest level `ZSTD_defaultCParameters` tabulates: `ZSTD_MAX_CLEVEL`, 22.
     ///
-    /// Every level in `MIN..=MAX` resolves to a row and to a set of parameters. Some rows name the
-    /// optimal parsers, which this crate does not implement - *which* levels those are depends on
-    /// the source size, because the four rows disagree: at or below 16 KiB level 11 is already
-    /// `btopt`, while at 8.6 MB levels 10 to 15 are `lazy2`/`btlazy2`. So "is this level
-    /// runnable" is a question about the resolved parameters, not about the number; ask
-    /// [`super::parameters::Strategy::is_implemented`] on them, and expect the matcher to refuse
-    /// the rest by name.
+    /// Every level in `MIN..=MAX` resolves to a row and to a set of parameters, and every row
+    /// runs. Which strategy a level gets still depends on the source size, because the four rows
+    /// disagree: at or below 16 KiB level 11 is already `btopt`, while at 8.6 MB levels 10 to 15
+    /// are `lazy2`/`btlazy2`. So "what does this level do" is a question about the resolved
+    /// parameters, not about the number.
     pub const MAX: i32 = 22;
 
     /// The level, or `None` when it is outside -999..=22.
@@ -205,9 +203,7 @@ impl CompressionLevel {
     /// parity table read as "our level N" when it measured a different row.
     ///
     /// Every level in the range resolves: negative ones to row 0 with the fast loop's step set
-    /// from `-level`, and 0 to 22 to their own rows. Levels 16..=22 name the optimal parsers, so
-    /// their parameters are exact but *running* them panics in the matcher - see
-    /// [`super::parameters::Strategy::is_implemented`].
+    /// from `-level`, and 0 to 22 to their own rows. Levels 16..=22 run the optimal parser.
     pub fn numeric(level: i32) -> Self {
         match NumericLevel::new(level) {
             Some(level) => CompressionLevel::Numeric(level),

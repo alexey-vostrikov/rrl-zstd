@@ -3133,6 +3133,12 @@ fn a_fixed_input_compresses_to_fixed_sizes() {
     // couple of bytes is `log.txt` level 8, where the same bug left 19 331 literal bytes against
     // the reference's 4 283.
     //
+    // `fastest` moved 923 -> 921 when the fast loop became the reference's paired one
+    // (`ZSTD_compressBlock_fast_noDict_generic`): two positions per iteration, the repeat offset
+    // probed `step` bytes ahead, and `hash1` written only on the branches that reach a match. The
+    // reference's own answer for this input is 912, so the crate moved from 11 bytes behind it to
+    // 9 - the remaining gap is the block splitter, not this loop.
+    //
     // `fastest` moved 927 -> 925 when the offset coder stopped emitting repcodes 2 and 3. The
     // reference emits one repcode (`REPCODE1_TO_OFFBASE`) from its match loops and full offsets
     // everywhere else; deriving the code from the absolute offset instead made `rep[1]` and
@@ -3141,7 +3147,7 @@ fn a_fixed_input_compresses_to_fixed_sizes() {
     // strategy on the same bytes is 912, so the crate still trails it here by 13 bytes - a
     // difference this change neither caused nor closed.
     let cases = [
-        ("fastest", CompressionLevel::Fastest, 923usize),
+        ("fastest", CompressionLevel::Fastest, 921usize),
         ("default", CompressionLevel::Default, 823),
         ("better", CompressionLevel::Better, 775),
         ("best", CompressionLevel::Best, 775),

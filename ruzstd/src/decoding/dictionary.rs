@@ -291,6 +291,16 @@ fn truncated_dictionary() {
         "an offset one byte past the content must be rejected"
     );
 }
+
+/// The four table-size guards of `decode_dict` compared at their exact byte boundaries.
+///
+/// The fixture's known tables are 55 bytes (Huffman), 16 (offsets FSE), 41 (match-length FSE) and
+/// 18 (literal-length FSE). `build_decoder` reports the exact number of bytes it consumed, so the
+/// input cut at each cumulative total leaves `raw_tables.len() == size` at the guard that follows:
+/// at 55, 71, 112 and 130. The first three must still reach the next decoder and report *its*
+/// error, not `NotEnoughBytes`: a guard that uses `<=` or `==` stops at the equality and returns
+/// `NotEnoughBytes` instead. The byte on each side of every boundary is pinned as well, so the
+/// truncation errors and the inclusive end are golden rather than merely "some error".
 #[test]
 fn dictionary_table_boundaries_are_golden() {
     use crate::bit_io::GetBitsError;

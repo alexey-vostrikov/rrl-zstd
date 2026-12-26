@@ -383,6 +383,7 @@ pub fn list_all(names: &[String], display_level: i16) -> bool {
     }
     !error
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

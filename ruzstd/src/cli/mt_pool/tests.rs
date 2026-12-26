@@ -14,12 +14,12 @@ use super::*;
 use ruzstd::decoding::StreamingDecoder;
 use ruzstd::encoding::parameters::CompressionParameters;
 use ruzstd::encoding::CompressionLevel;
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
-#[cfg(target_os = "linux")]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A job small enough that a few KiB is many jobs, which is what fills the pipeline. The real
 /// plan cannot go below 512 KiB, so these tests pass `job_size` and `overlap` to `compress_mt`
@@ -552,6 +552,98 @@ impl Write for FailingSink {
         Ok(())
     }
 }
+
+/// One scripted outcome for [`ScriptedReader`]: bytes delivered by a single `read`, or an error.
+enum ScriptedStep {
+    Data(Vec<u8>),
+    Error(io::ErrorKind),
+}
+
+/// A reader whose calls follow a fixed script, so the two read loops can be driven through
+/// partial fills, lookahead, EOF and the two error kinds without sleeping or relying on a
+/// particular `Read` implementation.
+struct ScriptedReader {
+    steps: VecDeque<ScriptedStep>,
+}
+
+impl ScriptedReader {
+    fn new(steps: Vec<ScriptedStep>) -> Self {
+        Self {
+            steps: steps.into(),
+        }
+    }
+}
+
+impl Read for ScriptedReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.steps.pop_front() {
+            Some(ScriptedStep::Data(data)) => {
+                assert!(
+                    data.len() <= buf.len(),
+                    "scripted read of {} bytes does not fit a {}-byte buffer",
+                    data.len(),
+                    buf.len()
+                );
+                buf[..data.len()].copy_from_slice(&data);
+                Ok(data.len())
+            }
+            Some(ScriptedStep::Error(kind)) => Err(io::Error::new(kind, "scripted read failure")),
+            None => Ok(0),
+        }
+    }
+}
+
+/// The frame built by the job walk with the checksum computed by the reader. The existing
+/// [`expected_frame`] leaves the checksum out; this version pins the last job's checksum too.
+fn expected_mt_frame(
+    config: &MtJobConfig,
+    source: &[u8],
+    job_size: usize,
+    overlap: usize,
+    frame_checksum: bool,
+) -> Vec<u8> {
+    let mut frame = Vec::new();
+    let mut checksum = frame_checksum.then(ContentChecksum::new);
+    let mut start = 0usize;
+    let mut first = true;
+    loop {
+        let end = (start + job_size).min(source.len());
+        let last = end == source.len();
+        let prefix = if first {
+            None
+        } else {
+            Some(&source[start - overlap..start])
+        };
+        if let Some(checksum) = checksum.as_mut() {
+            checksum.update(&source[start..end]);
+        }
+        let frame_checksum = if last {
+            checksum.as_ref().map(ContentChecksum::finish)
+        } else {
+            None
+        };
+        let mut encoder = config.encoder(first);
+        encoder.set_drain(Vec::new());
+        encoder
+            .try_compress_mt_job(&source[start..end], prefix, first, last, frame_checksum)
+            .expect("a job of the reference frame must encode");
+        frame.extend_from_slice(
+            &encoder
+                .take_drain()
+                .expect("the job encoder must keep its drain"),
+        );
+        if last {
+            break;
+        }
+        start = end;
+        first = false;
+    }
+    frame
+}
+
+/// `read_into` writes only inside `start..start + want`, stops at EOF without treating a short
+/// read as EOF, and carries the one-byte lookahead in `pending` instead of returning it as job
+/// data.
 #[test]
 fn read_into_fills_exact_slices_and_carries_the_lookahead_byte() {
     // A short input ends with how many bytes were actually read.
@@ -593,6 +685,10 @@ fn read_into_fills_exact_slices_and_carries_the_lookahead_byte() {
     assert_eq!((filled, last, pending), (1, true, None));
     assert_eq!(buffer[0], 0x5A);
 }
+
+/// `Interrupted` is retried in both loops; any other read error is returned as an error. The
+/// scripts end, so a mutant that swallows an error finishes quickly and fails on the result
+/// instead of spinning forever.
 #[test]
 fn read_into_retries_interrupts_and_reports_other_errors() {
     // Interrupted while filling the job.
@@ -649,6 +745,9 @@ fn read_into_retries_interrupts_and_reports_other_errors() {
         error
     );
 }
+
+/// `read_next_job` copies the previous tail as the later job's prefix, records the new tail only
+/// for a non-last job, and leaves the tail alone when the last job is shorter than the overlap.
 #[test]
 fn read_next_job_copies_prefix_and_updates_tail_exactly() {
     let job_size = 8usize;
@@ -740,6 +839,9 @@ fn read_next_job_copies_prefix_and_updates_tail_exactly() {
     assert_eq!(tail, old_tail);
     assert_eq!(pending, None);
 }
+
+/// Dropping the guard wakes a stopped pool: the flag the workers check must be set even when the
+/// drop runs during a failed coordinator path.
 #[test]
 fn stop_on_drop_sets_the_stop_flag() {
     let queue = Mutex::new(WorkQueue::default());
@@ -756,6 +858,9 @@ fn stop_on_drop_sets_the_stop_flag() {
         "dropping StopOnDrop must set the stop flag for waiting workers"
     );
 }
+
+/// `accept` writes only the contiguous prefix of completed jobs, keeps later ones until their
+/// turn, recycles each written buffer, and propagates a job error without advancing the frame.
 #[test]
 fn accept_writes_in_frame_order_recycles_buffers_and_propagates_errors() {
     let mut out = Recorder::default();
@@ -803,6 +908,11 @@ fn accept_writes_in_frame_order_recycles_buffers_and_propagates_errors() {
     assert_eq!(buffers, vec![vec![10], vec![11]]);
     assert!(ready.is_empty());
 }
+
+/// `encode_job` chooses the prefix from the job's position, not from whatever bytes happen to
+/// sit in front of the slice: a later job gets the previous tail, while a first job or a
+/// zero-length prefix gets none. The data starts with the prefix so the two choices produce
+/// visibly different bytes.
 #[test]
 fn encode_job_prefix_selection_is_golden() {
     let prefix = source(512);
@@ -880,6 +990,9 @@ fn encode_job_prefix_selection_is_golden() {
         "the first job must ignore a prefix even when the buffer has bytes in front"
     );
 }
+
+/// `compress_inline` uses the same job walk for one or many jobs; this calls it directly with a
+/// multi-job source so its loop counter and checksum slice run on every job.
 #[test]
 fn compress_inline_walks_every_job_with_checksum_and_matches_the_frame() {
     let job_size = 64usize;
@@ -919,6 +1032,11 @@ fn compress_inline_walks_every_job_with_checksum_and_matches_the_frame() {
         );
     }
 }
+
+/// A known source no larger than one job with one worker takes the inline path: no worker thread
+/// is created, and the bytes are the same job walk. The thread sample is taken on the first
+/// write, while a pipelined run still has its worker alive.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_known_single_job_source_stays_inline_without_worker_threads() {
     let _guard = pool_lock();
@@ -980,6 +1098,66 @@ fn a_known_single_job_source_stays_inline_without_worker_threads() {
         }
     }
 }
+
+const PROBE_VAR: &str = "RUZSTD_MT_POOL_PROBE";
+
+/// Run the ignored probe child with a deadline and kill it if a mutation strands the pool. A
+/// hanging coordinator then becomes a fast failed assertion in the parent instead of a stuck
+/// test process.
+fn probe(scenario: &str) -> (String, String) {
+    let exe = std::env::current_exe().unwrap();
+    let mut child = Command::new(exe)
+        .arg("mt_pool_probe_child")
+        .arg("--ignored")
+        .arg("--nocapture")
+        .arg("--test-threads=1")
+        .env(PROBE_VAR, scenario)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let out_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            panic!("mt_pool probe {:?} did not finish within 5s", scenario);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let stdout = String::from_utf8(out_reader.join().unwrap()).unwrap();
+    let stderr = String::from_utf8(err_reader.join().unwrap()).unwrap();
+    assert!(
+        status.success(),
+        "probe {:?} failed\nstdout:\n{}\nstderr:\n{}",
+        scenario,
+        stdout,
+        stderr
+    );
+    (stdout, stderr)
+}
+
+/// The pipelined path with more than one worker completes and writes the exact frame. This runs
+/// in a child process so a mutation that leaves the coordinator waiting for a result fails in
+/// five seconds instead of hanging the test binary.
 #[test]
 fn the_pipeline_completes_and_writes_the_expected_frame() {
     let _guard = pool_lock();
@@ -991,6 +1169,7 @@ fn the_pipeline_completes_and_writes_the_expected_frame() {
         stderr
     );
 }
+
 #[test]
 #[ignore]
 fn mt_pool_probe_child() {

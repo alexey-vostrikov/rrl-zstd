@@ -45,6 +45,11 @@ required-features = ["instrumentation"]
 name = "ldmseq"
 required-features = ["instrumentation"]
 
+# The ported zlib's gzip member for one file, for comparing against the reference's frames.
+[[example]]
+name = "gzprobe"
+required-features = ["zlib"]
+
 [features]
 default = ["hash", "std"]
 # A command line binary with the reference's own arguments. Not part of the default surface: a

@@ -276,6 +276,48 @@ mod tests {
         }
     }
 
+    /// `splitLevels[]`, checked variant by variant against the reference's own table
+    /// `{ 0, 0, 1, 2, 2, 3, 3, 4, 4, 4 }`.
+    ///
+    /// This exists because the two switches were once confused: the *post*-splitter's condition
+    /// (`strategy >= btopt && windowLog >= 17`) had been used here, which left every `greedy` to
+    /// `btlazy2` frame unsplit - levels 5 to 15 - while the frames at `btopt` and above matched.
+    /// A table this easy to get wrong needs its own assertion, not a comment.
+    #[test]
+    fn the_split_level_follows_the_reference_table() {
+        // Index 0 (unused) is `ZSTD_fast`: `splitLevels[1] = 0`, the `fromBorders` path.
+        assert_eq!(presplit_mode(Strategy::Fast), PreSplit::FromBorders);
+        // `splitLevels[2] = 1`: the reference does not split this one at all.
+        assert_eq!(presplit_mode(Strategy::DFast), PreSplit::Never);
+        // `splitLevels[3] = 2`: `greedy`.
+        assert_eq!(presplit_mode(Strategy::Greedy), PreSplit::ByChunks(2));
+        assert_eq!(
+            presplit_mode(Strategy::Lazy { depth: 0 }),
+            PreSplit::ByChunks(2)
+        );
+        assert_eq!(
+            presplit_mode(Strategy::Lazy { depth: 1 }),
+            PreSplit::ByChunks(2)
+        );
+        // `splitLevels[5] = 3`: `lazy2`, which is every `Lazy` depth above one here.
+        assert_eq!(
+            presplit_mode(Strategy::Lazy { depth: 2 }),
+            PreSplit::ByChunks(3)
+        );
+        assert_eq!(
+            presplit_mode(Strategy::Lazy { depth: 9 }),
+            PreSplit::ByChunks(3)
+        );
+        // `splitLevels[6] = 3`: `btlazy2`.
+        assert_eq!(presplit_mode(Strategy::BtLazy2), PreSplit::ByChunks(3));
+        // `splitLevels[7..=9] = 4`.
+        assert_eq!(presplit_mode(Strategy::BtOpt), PreSplit::ByChunks(4));
+        assert_eq!(presplit_mode(Strategy::BtUltra), PreSplit::ByChunks(4));
+        assert_eq!(presplit_mode(Strategy::BtUltra2), PreSplit::ByChunks(4));
+        // No block is built at all, so there is nothing to split.
+        assert_eq!(presplit_mode(Strategy::None), PreSplit::Never);
+    }
+
     /// The split lands on a chunk boundary, never between them, and never before the first
     /// comparison - both are properties the block loop relies on.
     #[test]

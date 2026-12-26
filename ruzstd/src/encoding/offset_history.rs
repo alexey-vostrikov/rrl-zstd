@@ -141,7 +141,7 @@ mod tests {
             };
 
             let repeat = repeat_offsets(encoder, lit_len).contains(&offset);
-            let of = code_offset(&mut encoder, offset, lit_len);
+            let of = code_offset(&mut encoder, offset, lit_len, repeat);
             let decoded = do_offset_history(of, lit_len, &mut decoder);
 
             assert!(of > 0, "of must never be zero");
@@ -158,65 +158,48 @@ mod tests {
         }
     }
 
-    /// Repeat codes have to be preferred over a fresh offset, otherwise the whole
-    /// exercise is pointless: this pins the codes down example by example.
+    /// This pins the code choice example by example, including what must *not* be a repcode.
+    ///
+    /// The reference emits exactly one repcode - `REPCODE1_TO_OFFBASE` - so a port that answered
+    /// "code 2" because the offset happens to equal `rep[1]` writes a symbol the reference never
+    /// writes. That difference is invisible in a three-column sequence dump and shows up only as a
+    /// different offset table, which is why the cases below assert the full-offset answer for every
+    /// shape the reference does not code as a repeat.
     #[test]
     fn repeat_codes_are_used_when_the_offset_is_in_the_history() {
+        // Literals present: only `rep[0]` has a short code, and it leaves the history alone.
         let mut rep = [100, 200, 300];
+        assert_eq!(code_offset(&mut rep, 100, 5, true), 1);
+        assert_eq!(rep, [100, 200, 300]);
 
-        // Non-empty literal run: 1/2/3 address history entries 0/1/2 directly.
-        assert_eq!(code_offset(&mut rep, 100, 5), 1); // history untouched
-        assert_eq!(code_offset(&mut rep, 300, 5), 3); // shift -> [300, 100, 200]
+        // `rep[1]` and `rep[2]` are full offsets with literals present.
+        let mut rep = [100, 200, 300];
+        assert_eq!(code_offset(&mut rep, 200, 5, false), 203);
+        assert_eq!(rep, [200, 100, 200]);
+
+        let mut rep = [100, 200, 300];
+        assert_eq!(code_offset(&mut rep, 300, 1, false), 303);
         assert_eq!(rep, [300, 100, 200]);
 
+        // Empty literal run: code 1 addresses `rep[1]` and rotates the history.
         let mut rep = [100, 200, 300];
-        assert_eq!(code_offset(&mut rep, 300, 1), 3); // -> [300, 100, 200]
-
-        // Empty literal run shifts the reference by one: 1 and 2 address
-        // history entries 1 and 2, and 3 means "history[0] - 1".
-        let mut rep = [100, 200, 300];
-        assert_eq!(code_offset(&mut rep, 200, 0), 1);
+        assert_eq!(code_offset(&mut rep, 200, 0, true), 1);
         assert_eq!(rep, [200, 100, 300]);
 
+        // `rep[2]` with an empty run is a full offset, not code 2.
         let mut rep = [100, 200, 300];
-        assert_eq!(code_offset(&mut rep, 300, 0), 2);
+        assert_eq!(code_offset(&mut rep, 300, 0, false), 303);
         assert_eq!(rep, [300, 100, 200]);
 
+        // `rep[0] - 1` with an empty run is a full offset, not code 3.
         let mut rep = [100, 200, 300];
-        assert_eq!(code_offset(&mut rep, 99, 0), 3);
+        assert_eq!(code_offset(&mut rep, 99, 0, false), 102);
         assert_eq!(rep, [99, 100, 200]);
 
-        // history[0] itself cannot be addressed with an empty literal run.
+        // `rep[0]` itself cannot be addressed with an empty literal run.
         let mut rep = [100, 200, 300];
-        assert_eq!(code_offset(&mut rep, 100, 0), 103);
+        assert_eq!(code_offset(&mut rep, 100, 0, false), 103);
         assert_eq!(rep, [100, 100, 200]);
-    }
-
-    /// The set the matcher searches has to be exactly the set that has a short
-    /// code: searching one offset too many wastes work, one too few loses the win.
-    #[test]
-    fn repeat_offsets_are_exactly_what_has_a_short_code() {
-        for lit_len in [0u32, 1, 9] {
-            for rep in [
-                [1, 4, 8],
-                [37, 11, 250],
-                [3, 5, 7],
-                [100, 101, 102],
-                [2, 2, 2],
-            ] {
-                let codable = repeat_offsets(rep, lit_len);
-                for offset in 1u32..300 {
-                    let mut working = rep;
-                    let expected = codable.contains(&offset);
-                    let of = code_offset(&mut working, offset, lit_len);
-                    assert_eq!(
-                        expected,
-                        of <= 3,
-                        "rep={rep:?} lit_len={lit_len} offset={offset} -> of={of}"
-                    );
-                }
-            }
-        }
     }
 
     /// A freshly created frame must not inherit the history of the previous one.

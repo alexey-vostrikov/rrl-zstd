@@ -1294,9 +1294,12 @@ mod tests {
                 "{case}: targetLength (the fast loop's step for negative levels)"
             );
             assert_eq!(
-                core::cmp::max(row.min_match, MIN_MATCH_LEN as u32),
+                core::cmp::max(
+                    row.min_match,
+                    min_match_floor(expected_strategy(row.strategy))
+                ),
                 params.min_match as u32,
-                "{case}: minMatch, floored at the format's {MIN_MATCH_LEN}"
+                "{case}: minMatch, floored at what the row's search can be asked for"
             );
             assert_eq!(
                 expected_strategy(row.strategy),

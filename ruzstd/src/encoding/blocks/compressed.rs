@@ -951,6 +951,7 @@ mod table_choice {
             most_frequent = most_frequent.max(counts[code.ll as usize]);
         }
         let first = codes.first().map(|code| code.ll).unwrap_or(0);
+        let last = codes.last().map(|code| code.ll).unwrap_or(0);
         choose_table(
             previous,
             default,
@@ -960,6 +961,7 @@ mod table_choice {
                 counts: &counts,
                 most_frequent,
                 first,
+                last,
             },
             max_log,
             compare_costs,
@@ -1084,7 +1086,8 @@ mod table_choice {
                     for symbol in &counts {
                         histogram[*symbol as usize] += 1;
                     }
-                    let (probs, acc_log) = super::normalize_histogram(&histogram, max_log, false);
+                    let (probs, acc_log) =
+                        super::normalize_histogram(&histogram, max_log, false, None);
                     let table = super::build_table_from_probabilities(&probs, acc_log);
                     assert_eq!(
                         super::description_bits(&probs, acc_log),

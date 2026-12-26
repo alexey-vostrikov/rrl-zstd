@@ -1133,7 +1133,7 @@ mod tests {
         }
     }
 
-    /// One row of `docs/cparams-1.4.8.tsv`.
+    /// One row of `docs/cparams-1.6.0.tsv`.
     struct DumpRow {
         size: u64,
         level: i32,
@@ -1148,13 +1148,13 @@ mod tests {
 
     /// The reference's answers, read from the committed dump rather than retyped.
     ///
-    /// `docs/cparams-1.4.8.tsv` is `ZSTD_getCParams(level, srcSize, 0)` from a zstd 1.4.8 build,
+    /// `docs/cparams-1.6.0.tsv` is `ZSTD_getCParams(level, srcSize, 0)` from a zstd 1.6.0 build,
     /// produced by `scripts/cparams_dump.c`. Including it means the test cannot drift from the
     /// dump: changing a number in either one fails here. A transcribed copy inside the test
     /// would have been a second table to keep right, which is the mistake this whole module
     /// exists to stop making.
     fn dump_rows() -> alloc::vec::Vec<DumpRow> {
-        const DUMP: &str = include_str!("../../../docs/cparams-1.4.8.tsv");
+        const DUMP: &str = include_str!("../../../docs/cparams-1.6.0.tsv");
         DUMP.lines()
             .filter(|line| !line.starts_with('#') && !line.starts_with("size\t"))
             .map(|line| {

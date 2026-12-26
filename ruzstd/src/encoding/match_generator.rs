@@ -1014,13 +1014,13 @@ impl BtTree {
     /// 12 node visits per position.
     #[cfg(test)]
     fn insert_one(&mut self, data: &[u8], curr: usize, nb_compares: u32) -> usize {
-        let iend = data.len();
+        let iend = self.base + data.len();
         // The reference asserts `ip <= iend - 8`: the hash reads eight bytes. A block shorter than
         // that has no tree to speak of, and nothing to insert.
         if curr + 8 > iend {
             return 1;
         }
-        let h = fast_hash(data, curr, MIN_MATCH_LEN, self.hash_log);
+        let h = fast_hash(data, curr - self.base, MIN_MATCH_LEN, self.hash_log);
         let match_index = self.hash[h] as usize;
         self.hash[h] = curr as u32;
 
@@ -3451,10 +3451,12 @@ fn matches() {
     matcher.next_sequence(|seq| {
         assert_seq_equal(
             seq,
-            Sequence::Triple {
-                literals: &[],
-                offset: 23,
-                match_len: 5,
+            // The five trailing bytes are shorter than the reference's search bound
+            // (`ilimit = iend - 8`), so they are literals: no position inside that window is
+            // searched. They used to be emitted as a five-byte match at offset 23, because the
+            // loop stopped only once fewer than `min_match` bytes were left.
+            Sequence::Literals {
+                literals: &[0, 0, 0, 0, 0],
             },
             &mut reconstructed,
         )
@@ -3482,10 +3484,8 @@ fn matches() {
     matcher.next_sequence(|seq| {
         assert_seq_equal(
             seq,
-            Sequence::Triple {
-                literals: &[7, 8, 9, 10, 11],
-                offset: 16,
-                match_len: 5,
+            Sequence::Literals {
+                literals: &[7, 8, 9, 10, 11, 0, 0, 0, 0, 0],
             },
             &mut reconstructed,
         )
@@ -3502,10 +3502,10 @@ fn matches() {
     matcher.next_sequence(|seq| {
         assert_seq_equal(
             seq,
-            Sequence::Triple {
-                literals: &[],
-                offset: 5,
-                match_len: 5,
+            // A five-byte block leaves nothing inside the reference's search bound
+            // (`ilimit = iend - 8`), so these bytes are literals rather than a match.
+            Sequence::Literals {
+                literals: &[0, 0, 0, 0, 0],
             },
             &mut reconstructed,
         )
@@ -3522,10 +3522,8 @@ fn matches() {
     matcher.next_sequence(|seq| {
         assert_seq_equal(
             seq,
-            Sequence::Triple {
-                literals: &[],
-                offset: 15,
-                match_len: 5,
+            Sequence::Literals {
+                literals: &[7, 8, 9, 10, 11],
             },
             &mut reconstructed,
         )
@@ -3552,10 +3550,8 @@ fn matches() {
     matcher.next_sequence(|seq| {
         assert_seq_equal(
             seq,
-            Sequence::Triple {
-                literals: &[],
-                offset: 5,
-                match_len: 5,
+            Sequence::Literals {
+                literals: &[1, 3, 5, 7, 9],
             },
             &mut reconstructed,
         )
@@ -3572,10 +3568,8 @@ fn matches() {
     matcher.next_sequence(|seq| {
         assert_seq_equal(
             seq,
-            Sequence::Triple {
-                literals: &[0, 0, 11, 13, 15, 17, 20],
-                offset: 5,
-                match_len: 5,
+            Sequence::Literals {
+                literals: &[0, 0, 11, 13, 15, 17, 20, 11, 13, 15, 17, 20, 21, 23],
             },
             &mut reconstructed,
         )
@@ -4187,7 +4181,7 @@ mod reference_hash {
         let buf = b"abcdefghabcdefgh";
         assert_eq!(
             0,
-            count_forward(buf, 0, 8, 8),
+            count_forward(buf, 0, 0, 8, 8),
             "an empty block yields no match, even if the bytes past the end are equal"
         );
 
@@ -4197,12 +4191,12 @@ mod reference_hash {
         word.extend_from_slice(b"0123456X");
         assert_eq!(
             7,
-            count_forward(&word, 0, 8, 16),
+            count_forward(&word, 0, 0, 8, 16),
             "seven bytes match, the eighth differs"
         );
         assert_eq!(
             7,
-            count_forward(&word, 8, 0, 16),
+            count_forward(&word, 0, 8, 0, 16),
             "the same in the other direction"
         );
 
@@ -4212,7 +4206,7 @@ mod reference_hash {
         early.extend_from_slice(b"01234567");
         assert_eq!(
             0,
-            count_forward(&early, 0, 8, 16),
+            count_forward(&early, 0, 0, 8, 16),
             "a mismatch in the first byte"
         );
 
@@ -4222,7 +4216,7 @@ mod reference_hash {
         tail.extend_from_slice(b"abcdefghijkX");
         assert_eq!(
             11,
-            count_forward(&tail, 0, 12, 24),
+            count_forward(&tail, 0, 0, 12, 24),
             "eleven bytes match, the twelfth does not"
         );
 
@@ -4230,7 +4224,7 @@ mod reference_hash {
         let same = [b'z'; 24];
         assert_eq!(
             12,
-            count_forward(&same, 0, 12, 24),
+            count_forward(&same, 0, 0, 12, 24),
             "a match all the way to the end of the block"
         );
     }
@@ -4854,6 +4848,88 @@ mod fast_strategy {
 }
 
 #[cfg(test)]
+mod salted_hash_values {
+    use super::*;
+
+    /// The salt has to enter the hash exactly where the reference puts it, and the values below are
+    /// the reference's own formulas evaluated with `hBits = 18` and the fresh-context salt. They are
+    /// recorded in `docs/row-finder-1.6.0.md` and were derived twice, so a mismatch here is a wrong
+    /// port rather than a wrong expectation.
+    ///
+    /// Worth a test because the failure mode is silent: a salt folded in one step early or late
+    /// shifts every key into a different row, the rows fill differently, and the sequence stream
+    /// differs in a way that reads as a comparison-logic bug.
+    #[test]
+    fn the_salted_five_byte_hash_matches_the_reference() {
+        let cases: [(u64, usize); 4] = [
+            (0x0000_0001_2345_6789, 79603),
+            (0x0000_dead_beef_cafe, 105666),
+            (0x0000_0000_1122_3344, 201605),
+            (0x0000_ffff_ffff_ffff, 184051),
+        ];
+        for (value, expected) in cases {
+            let buf = value.to_le_bytes();
+            assert_eq!(
+                expected,
+                salted_hash(&buf, 0, 5, 18, ROW_HASH_SALT),
+                "ZSTD_hash5({value:#018x}, 18, salt)"
+            );
+        }
+    }
+
+    /// `ZSTD_hash4` salts and multiplies in 32-bit arithmetic, so its values differ from a 64-bit
+    /// computation on the same input. Pinned separately for that reason.
+    #[test]
+    fn the_salted_four_byte_hash_matches_the_reference() {
+        let cases: [(u32, usize); 4] = [
+            (0x0123_4567, 77300),
+            (0xdead_beef, 40529),
+            (0x0011_2233, 78701),
+            (0xffff_ffff, 224144),
+        ];
+        for (value, expected) in cases {
+            let buf = value.to_le_bytes();
+            assert_eq!(
+                expected,
+                salted_hash(&buf, 0, 4, 18, ROW_HASH_SALT),
+                "ZSTD_hash4({value:#010x}, 18, salt)"
+            );
+        }
+    }
+
+    /// The row finder answers with a real match and advances its insertion cursor, which is the
+    /// contract the search loop will rely on once the row path is wired in.
+    ///
+    /// The input repeats a twelve-byte phrase after eight unique bytes, so the second copy must be
+    /// found at offset twelve, with the first copy's bytes inserted by the search as it walked.
+    #[test]
+    fn the_row_finder_finds_a_repeated_phrase() {
+        let mut data = alloc::vec::Vec::new();
+        data.extend_from_slice(b"01234567");
+        data.extend_from_slice(b"abcdefghijkl");
+        data.extend_from_slice(b"abcdefghijkl");
+        let mut finder = RowFinder::new(16, 4, 5, 1 << 18);
+        finder.prepare();
+        let mut found = None;
+        let mut pos = 0;
+        while pos + 8 <= data.len() {
+            if let Some(found_match) = finder.search(&data, pos, 1 << 4, false) {
+                found = Some((pos, found_match));
+                break;
+            }
+            pos += 1;
+        }
+        let (at, (offset, length)) = found.expect("the second copy of the phrase must be found");
+        assert_eq!(20, at, "position of the second copy");
+        assert_eq!(12, offset, "offset to the first copy");
+        assert!(
+            length >= 12,
+            "length is not shorter than the phrase, got {}",
+            length
+        );
+    }
+}
+#[cfg(test)]
 mod match_verification {
     use super::*;
 
@@ -4878,8 +4954,8 @@ mod match_verification {
     #[test]
     fn a_match_that_describes_the_data_passes_the_check() {
         let generator = generator_cut_at(b"abcabcabcabc", 6);
-        generator.debug_check_match(3, 3);
-        generator.debug_check_match(3, 6);
+        generator.debug_check_match(6, 3, 3);
+        generator.debug_check_match(6, 3, 6);
     }
 
     /// A match that does not describe the data trips the assertion, at the exact boundary where the
@@ -4895,7 +4971,7 @@ mod match_verification {
     #[should_panic(expected = "does not describe the data")]
     fn a_match_that_does_not_describe_the_data_trips_the_check() {
         let generator = generator_cut_at(b"abcabcabcabc", 8);
-        generator.debug_check_match(4, 3);
+        generator.debug_check_match(8, 4, 3);
     }
 
     /// A match whose window is exhausted exactly at `match_len` bytes is still compared, and the
@@ -4909,7 +4985,7 @@ mod match_verification {
     #[should_panic(expected = "does not describe the data")]
     fn a_match_at_the_exact_window_boundary_is_still_checked() {
         let generator = generator_cut_at(b"abcabcabcabc", 8);
-        generator.debug_check_match(4, 4);
+        generator.debug_check_match(8, 4, 4);
     }
 
     /// A match reaching past the retained window is skipped, not compared against whatever happens
@@ -4927,11 +5003,11 @@ mod match_verification {
     #[test]
     fn a_match_reaching_past_the_retained_window_is_not_checked() {
         let generator = generator_cut_at(b"abcabcabcabc", 8);
-        generator.debug_check_match(20, 3);
-        generator.debug_check_match(usize::MAX / 2, 1);
+        generator.debug_check_match(8, 20, 3);
+        generator.debug_check_match(8, usize::MAX / 2, 1);
 
         let conservative = generator_cut_at(b"abcabcabcabc", 6);
-        conservative.debug_check_match(5, 3);
+        conservative.debug_check_match(6, 5, 3);
     }
 }
 
@@ -4962,59 +5038,59 @@ mod lazy_strategy {
             13536655857154367136,
             15588574835650420969,
             1673693688308495103,
-            6415451535302725564,
+            3668733617649209051,
             17538866325211311007,
             12796417959293292003,
             17797914899544298649,
             15031723799208489973,
             319969428653707325,
-            4992880967197564168,
-            16552510084182010301,
-            9468858803998310943,
-            16552510084182010301,
-            5756290450864365690,
-            691180009923394996,
-            5756290450864365690,
-            9468858803998310943,
-            15891990150378846105,
-            9468858803998310943,
-            691180009923394996,
-            11253422391215590771,
-            691180009923394996,
-            15891990150378846105,
-            12293686499303944974,
-            15891990150378846105,
-            11253422391215590771,
-            16111766619934475057,
-            16111766619934475057,
-            14404527561422219468,
-            2050758203535381610,
-            6940975855701227117,
-            4499060252316365816,
-            12919510649330264678,
-            6175067289519491966,
-            6549509652370164003,
-            15427081548674217953,
-            2593232325882079174,
-            2606039022225412325,
-            10326226249459306311,
+            670107091248059021,
+            8693550883502655290,
+            11279622525393192896,
+            8693550883502655290,
+            13801015216657241619,
+            2968909490600427737,
+            13801015216657241619,
+            11279622525393192896,
+            10976893568657425030,
+            11279622525393192896,
+            2968909490600427737,
+            16313772029738046767,
+            2968909490600427737,
+            10976893568657425030,
+            15811959252483911100,
+            10976893568657425030,
+            16313772029738046767,
+            14664213713420787696,
+            14664213713420787696,
+            6174744366989344195,
+            16946579555444397193,
+            16216626443951956948,
+            3135858320740409703,
+            5628025884081457341,
+            13187327402893907215,
+            11703559182335252508,
+            8924755340845868254,
+            3125181722069853601,
+            5772670872021334248,
+            9761412604831933602,
             3615289334694769772,
             4632979170189182871,
             6555077963385049690,
             354014808022977913,
             1673693688308495103,
-            9174686443634792645,
+            17236216784946145000,
             9891187926323694497,
             1474287512914778568,
             17236216784946145000,
             15943263587290381873,
             1920978422835916441,
             7030877330473828735,
-            12718195029353584528,
+            15644317169965795997,
             512492922304543992,
             8242303439493093989,
             5423146944985367554,
-            4740968125021159370,
+            11706893871440708187,
             13626939744251205410,
             9763475773157019361,
             3132610312917980685,
@@ -5030,18 +5106,18 @@ mod lazy_strategy {
             4055644376251734672,
             5452166708108925337,
             15984126536478929666,
-            16809095645870831537,
-            12375347140294547078,
-            931519051117919111,
-            16142959066107418504,
+            8067464498975055173,
+            9235838744347150067,
+            12728554502656092853,
+            16300897383058130827,
             7801306236697433686,
             13940018054987131042,
             16288606683250889084,
-            12036522342035325620,
+            8318163365043238094,
             7801306236697433686,
             14664213713420787696,
             1405063809628411971,
-            17673340206154408271,
+            11833359421972922476,
             9098318610529689463,
             7995787956020770138,
             7095739940680261824,
@@ -5099,11 +5175,11 @@ mod lazy_strategy {
 
         assert_eq!(91, all.len(), "the input grid changed");
         assert_eq!(
-            2_475_631_624_120_615_048u64, acc,
+            15_989_219_442_782_874_009u64, acc,
             "greedy sequences over the grid changed"
         );
         assert_eq!(
-            6, differ,
+            3, differ,
             "greedy and lazy2 now diverge on a different number of inputs"
         );
         assert_eq!(
@@ -5213,22 +5289,22 @@ mod lazy_strategy {
             (
                 "392-byte descriptor",
                 include_bytes!("../../tests/fixtures/fast-delegated-012.bin"),
-                11973629946534509964,
+                1180314648225254418,
             ),
             (
                 "624-byte descriptor",
                 include_bytes!("../../tests/fixtures/fast-delegated-020.bin"),
-                885715453956777315,
+                16322686055697867980,
             ),
             (
                 "1508-byte descriptor",
                 include_bytes!("../../tests/fixtures/fast-delegated-050.bin"),
-                6378007192159306750,
+                2407662209087276967,
             ),
             (
                 "GPO template",
                 include_bytes!("../../tests/fixtures/fast-gpttmpl.inf"),
-                13189828514978909655,
+                13745007952558599259,
             ),
         ];
         for (name, bytes, expected) in cases {
@@ -5605,11 +5681,11 @@ mod bt_tree {
         };
 
         assert_eq!(
-            (40, 155, 108),
+            (41, 154, 103),
             summary(&tree),
             "tree: sequences, literals, longest"
         );
-        assert_eq!((41, 150, 108), summary(&chain), "chain: the same");
+        assert_eq!((42, 149, 103), summary(&chain), "chain: the same");
     }
 
     /// The row reaches the state the search reads.

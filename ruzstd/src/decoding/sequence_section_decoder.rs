@@ -541,7 +541,7 @@ fn test_ll_default() {
     assert!(table.decode[59].base_line == 32);
 }
 
-/// Run a test body in a worker thread and fail if it does not finish within thirty seconds.
+/// Run a test body in a worker thread and fail if it does not finish within ninety seconds.
 ///
 /// The padding-skip loop in `decode_sequences` becomes a spin under a mutation of
 /// `skipped_bits += 1`: a stream with no marker then never reaches the `> 8` exit. Without a

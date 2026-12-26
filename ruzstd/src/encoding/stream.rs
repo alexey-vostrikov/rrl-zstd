@@ -633,9 +633,6 @@ mod tests {
     //! from an unknown build.
     use super::*;
     use crate::encoding::FrameCompressor;
-    // `read_to_end` comes from the `Read` trait, which is not in scope by default here.
-    use crate::io::Read as _;
-
     use alloc::string::String;
     use std::eprintln;
     use std::path::{Path, PathBuf};
@@ -1257,14 +1254,7 @@ mod tests {
                 };
 
                 // The closed frame: every byte, through our own decoder.
-                let mut decoder = crate::decoding::StreamingDecoder::new(&frame[..])
-                    .unwrap_or_else(|error| {
-                        panic!("{}: frame cannot be read: {error}", describe())
-                    });
-                let mut decoded = Vec::new();
-                decoder.read_to_end(&mut decoded).unwrap_or_else(|error| {
-                    panic!("{}: frame does not decode: {error}", describe())
-                });
+                let decoded = crate::tests::decode_streaming_guarded(frame.clone());
                 if decoded != data {
                     let at = decoded
                         .iter()
@@ -1361,10 +1351,7 @@ mod tests {
 
         // A truncated frame is exactly what a flush leaves behind, so the decoder is expected to
         // complain - what it must not do is fail before returning the bytes it has.
-        let mut decoded = Vec::new();
-        let mut decoder =
-            crate::decoding::StreamingDecoder::new(&frame[..]).expect("the header parses");
-        let read = decoder.read_to_end(&mut decoded);
+        let (read, decoded) = crate::tests::decode_streaming_capture(frame.clone());
         assert!(
             read.is_err() || decoded == data[..decoded.len()],
             "whatever the decoder managed to output must be a prefix of the source"
@@ -1825,12 +1812,7 @@ mod tests {
             frame.len()
         );
 
-        let mut decoded = Vec::new();
-        let mut decoder =
-            crate::decoding::StreamingDecoder::new(&frame[..]).expect("the header parses");
-        decoder
-            .read_to_end(&mut decoded)
-            .expect("the frame must decode");
+        let decoded = crate::tests::decode_streaming_guarded(frame.clone());
         assert_eq!(decoded, data, "the frame must decode back to the source");
     }
 
@@ -1873,12 +1855,7 @@ mod tests {
             split.len()
         );
 
-        let mut decoded = Vec::new();
-        let mut decoder =
-            crate::decoding::StreamingDecoder::new(&split[..]).expect("the header parses");
-        decoder
-            .read_to_end(&mut decoded)
-            .expect("the frame must decode");
+        let decoded = crate::tests::decode_streaming_guarded(split.clone());
         assert_eq!(
             decoded,
             incompressible(stream_in_size()),
@@ -2058,13 +2035,7 @@ mod tests {
     }
 
     fn decode_fully(frame: &[u8]) -> Vec<u8> {
-        let mut decoder =
-            crate::decoding::StreamingDecoder::new(frame).expect("the frame must decode");
-        let mut decoded = Vec::new();
-        decoder
-            .read_to_end(&mut decoded)
-            .expect("the frame must decode");
-        decoded
+        crate::tests::decode_streaming_guarded(frame.to_vec())
     }
 
     /// The defect this task is about: a pledge shorter than the source used to truncate it and
@@ -2440,10 +2411,8 @@ mod tests {
         // The abandoned prefix is a frame with no end: the decoder yields a prefix of the first
         // piece and then reports the truncation. What it must not do is yield bytes of the second
         // frame - the boundary is a frame boundary, not an arbitrary cut.
-        let mut decoder = crate::decoding::StreamingDecoder::new(&abandoned[..boundary])
-            .expect("header of the truncated frame is readable");
-        let mut decoded = Vec::new();
-        let read = decoder.read_to_end(&mut decoded);
+        let (read, decoded) =
+            crate::tests::decode_streaming_capture(abandoned[..boundary].to_vec());
         assert!(
             read.is_err(),
             "truncated frame must produce an error at the end"

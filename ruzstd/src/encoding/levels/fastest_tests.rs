@@ -217,3 +217,296 @@ fn the_rle_check_agrees_with_bytewise_over_every_length_and_position() {
         }
     }
 }
+#[test]
+fn compress_fastest_splitter_owns_the_block_when_target_is_zero() {
+    extern crate std;
+    use crate::encoding::FrameCompressor;
+
+    let lits: Vec<u8> = (0..350usize)
+        .flat_map(|i| core::iter::repeat_n(if i < 175 { b'X' } else { b'Y' }, 17))
+        .collect();
+    let seqs: Vec<(usize, usize, u32)> = (0..350).map(|_| (17usize, 3usize, 4u32)).collect();
+    let matcher = MockMatcher {
+        space: Vec::new(),
+        lits,
+        seqs,
+        tail: 0,
+    };
+    let source = alloc::vec![b'Q'; 350 * 20];
+    let mut out: Vec<u8> = Vec::new();
+    let mut compressor = FrameCompressor::new_with_matcher(matcher, CompressionLevel::numeric(19));
+    compressor.set_source(source.as_slice());
+    compressor.set_drain(&mut out);
+    compressor.compress();
+
+    let golden: [u8; 166] = [
+        0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x50, 0x5c, 0x02, 0x00, 0xf5, 0xb9, 0x58, 0x80, 0xaf, 0x54,
+        0x10, 0x02, 0x00, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24,
+        0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24,
+        0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24,
+        0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24,
+        0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x5d, 0x02, 0x00, 0xf5, 0xb9, 0x59,
+        0x80, 0xaf, 0x54, 0x10, 0x02, 0x00, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24,
+        0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24,
+        0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24,
+        0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24,
+        0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x8e, 0xf3, 0xc0,
+        0xe3,
+    ];
+    assert_eq!(
+        golden.as_slice(),
+        out.as_slice(),
+        "golden split-block frame"
+    );
+}
+#[test]
+fn compress_fastest_target_size_gates_the_split_path_and_frames_are_golden() {
+    use crate::encoding::FrameCompressor;
+
+    // Input with enough distinct words and numbers to give the target splitter many sequence
+    // boundaries. It is fixed by an LCG so the golden hash is reproducible.
+    let words = [
+        "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta",
+    ];
+    let mut data: Vec<u8> = Vec::new();
+    let mut state: u64 = 12_345;
+    while data.len() < 16 * 1024 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let w = words[(state >> 33) as usize % words.len()];
+        data.extend_from_slice(w.as_bytes());
+        data.push(b' ');
+        if state & 7 == 0 {
+            let n = (state >> 40) as u32 % 100_000;
+            data.extend_from_slice(alloc::format!("{n} ").as_bytes());
+        }
+        if state & 31 == 0 {
+            data.push(b'\n');
+        }
+    }
+    data.truncate(16 * 1024);
+
+    let frame = |target: u32| -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut c = FrameCompressor::with_source_size(CompressionLevel::Fastest, data.len() as u64);
+        c.set_target_c_block_size(target);
+        c.set_source(data.as_slice());
+        c.set_drain(&mut out);
+        c.compress();
+        out
+    };
+    let hash = |bytes: &[u8]| {
+        let mut h = crate::xxhash64::XxHash64::with_seed(0);
+        h.write(bytes);
+        h.finish()
+    };
+
+    // Target zero and a target the block already fits under both write one block.
+    for target in [0u32, 4096] {
+        let out = frame(target);
+        assert_eq!(4011, out.len(), "target {target}: frame size");
+        assert_eq!(
+            0xe2c8_da6c_6cf8_ed49,
+            hash(&out),
+            "target {target}: frame hash"
+        );
+        assert_eq!(1, block_types(&out).len(), "target {target}: one block");
+    }
+    // A small target cuts the same block into four, and must use the split path.
+    let split = frame(1340);
+    assert_eq!(4107, split.len(), "target 1340 must split the block");
+    assert_eq!(
+        0x6d38_951a_6d30_31b9,
+        hash(&split),
+        "target 1340 frame hash"
+    );
+    assert_eq!(4, block_types(&split).len(), "target 1340: four partitions");
+
+    // Boundary frames for repeated-zero input: empty, one byte, the seven-byte compression
+    // floor, the 25-byte RLE threshold, and the maximum block plus one. Golden bytes verbatim.
+    let zero_frames: [(usize, &[u8]); 11] = [
+        (
+            0,
+            &[
+                0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x40, 0x01, 0x00, 0x00, 0x99, 0xe9, 0xd8, 0x51,
+            ],
+        ),
+        (
+            1,
+            &[
+                0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x40, 0x09, 0x00, 0x00, 0x00, 0x68, 0x27, 0x05, 0xdb,
+            ],
+        ),
+        (
+            6,
+            &[
+                0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x40, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x24, 0xb3, 0xac, 0x16,
+            ],
+        ),
+        (
+            7,
+            &[
+                0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x40, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x79, 0xa6, 0xa4, 0xf1,
+            ],
+        ),
+        (
+            8,
+            &[
+                0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x40, 0x41, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0xbb, 0x1b, 0xdb, 0xca,
+            ],
+        ),
+        (
+            24,
+            &[
+                0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x40, 0x45, 0x00, 0x00, 0x10, 0x00, 0x00, 0x01, 0x00,
+                0x0a, 0xc0, 0x02, 0x68, 0x88, 0x60, 0xa9,
+            ],
+        ),
+        (
+            25,
+            &[
+                0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x40, 0x45, 0x00, 0x00, 0x10, 0x00, 0x00, 0x01, 0x00,
+                0x35, 0xc0, 0x02, 0x62, 0x1a, 0xfa, 0x9c,
+            ],
+        ),
+        (
+            26,
+            &[
+                0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x40, 0x45, 0x00, 0x00, 0x10, 0x00, 0x00, 0x01, 0x00,
+                0x20, 0xc0, 0x02, 0x45, 0x7d, 0x1e, 0x32,
+            ],
+        ),
+        (
+            131071,
+            &[
+                0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x40, 0x55, 0x00, 0x00, 0x10, 0x00, 0x00, 0x01, 0x00,
+                0xfa, 0xff, 0x39, 0xc0, 0x02, 0xbb, 0xbe, 0xb1, 0xac,
+            ],
+        ),
+        (
+            131072,
+            &[
+                0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x40, 0x54, 0x00, 0x00, 0x10, 0x00, 0x00, 0x01, 0x00,
+                0xfb, 0xff, 0x39, 0xc0, 0x02, 0x01, 0x00, 0x00, 0x73, 0x50, 0x95, 0x7a,
+            ],
+        ),
+        (
+            131073,
+            &[
+                0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x40, 0x54, 0x00, 0x00, 0x10, 0x00, 0x00, 0x01, 0x00,
+                0xfb, 0xff, 0x39, 0xc0, 0x02, 0x09, 0x00, 0x00, 0x00, 0xb6, 0x3b, 0xb3, 0xe3,
+            ],
+        ),
+    ];
+    for (len, golden) in zero_frames {
+        let source = alloc::vec![0u8; len];
+        let out = compress_to_vec(source.as_slice(), CompressionLevel::Fastest);
+        assert_eq!(
+            golden,
+            out.as_slice(),
+            "Fastest zero-run frame at length {len}"
+        );
+    }
+}
+#[test]
+fn compress_fastest_rle_rule_hits_the_25_and_min_gain_boundaries() {
+    let make = |lit_len: usize| {
+        let space = alloc::vec![0u8; 100];
+        let matcher = MockMatcher {
+            space: Vec::new(),
+            lits: alloc::vec![0u8; lit_len],
+            seqs: Vec::new(),
+            tail: lit_len,
+        };
+        let out = run_block(
+            CompressionLevel::Fastest,
+            matcher,
+            1,
+            0,
+            false,
+            false,
+            space,
+        );
+        out
+    };
+
+    // Payload sizes: raw literal header (1 byte for <=31, 2 for <=4095) + literals + 1 sequence
+    // count byte.
+    let rle = block_bytes(false, 1, 100, &[0]);
+    for (lit_len, payload_len) in [(22usize, 24usize), (23, 25), (24, 26), (93, 96)] {
+        let payload = raw_literal_block_payload(&alloc::vec![0u8; lit_len]);
+        assert_eq!(payload_len, payload.len(), "fixture payload length");
+        let expected = if payload_len < 25 {
+            rle.clone()
+        } else {
+            block_bytes(false, 2, payload.len() as u32, &payload)
+        };
+        assert_eq!(
+            expected,
+            make(lit_len),
+            "raw literals {lit_len} -> compressed size {payload_len}"
+        );
+    }
+    // Exactly at max_c_size: still RLE, while the `>= -> <` mutant falls through to raw.
+    let payload97 = raw_literal_block_payload(&alloc::vec![0u8; 94]);
+    assert_eq!(97, payload97.len());
+    assert_eq!(rle, make(94), "exact min_gain boundary stays RLE");
+
+    // And the exact golden bytes at the 25-byte boundary, spelled out.
+    assert_eq!(
+        alloc::vec![
+            0xcc, 0x00, 0x00, // compressed, payload 25
+            0xb8, // raw literals of length 23
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, // 23 literals
+            0, // no sequences
+        ],
+        make(23)
+    );
+}
+#[test]
+fn compress_fastest_raw_guard_hits_the_max_block_size_boundary() {
+    const MAX_BLOCK: usize = crate::common::MAX_BLOCK_SIZE as usize;
+    let block_size = 140_000usize;
+    let space: Vec<u8> = (0..block_size).map(|i| (i % 251) as u8).collect();
+    let make = |compressed_size: usize, last_block: bool| -> Vec<u8> {
+        let lit_len = compressed_size - 4;
+        let matcher = MockMatcher {
+            space: Vec::new(),
+            lits: alloc::vec![0u8; lit_len],
+            seqs: Vec::new(),
+            tail: lit_len,
+        };
+        run_block(
+            CompressionLevel::Fastest,
+            matcher,
+            0,
+            0,
+            false,
+            last_block,
+            space.clone(),
+        )
+    };
+
+    // One below and exactly at MAX_BLOCK_SIZE: compressed, payload size pinned byte for byte.
+    for compressed_size in [MAX_BLOCK - 1, MAX_BLOCK] {
+        let out = make(compressed_size, true);
+        let payload = raw_literal_block_payload(&alloc::vec![0u8; compressed_size - 4]);
+        assert_eq!(compressed_size, payload.len());
+        let expected = block_bytes(true, 2, compressed_size as u32, &payload);
+        assert_eq!(
+            expected, out,
+            "compressed size {compressed_size} at the MAX_BLOCK_SIZE boundary"
+        );
+    }
+
+    // One above MAX_BLOCK_SIZE: the format guard forces a raw block.
+    let compressed_size = MAX_BLOCK + 1;
+    let out = make(compressed_size, true);
+    let expected = block_bytes(true, 0, block_size as u32, &space);
+    assert_eq!(expected, out, "compressed size MAX+1 must go raw");
+}

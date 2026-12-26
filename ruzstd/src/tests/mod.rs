@@ -11,6 +11,74 @@ extern crate std;
 #[path = "../../tests/common/reference.rs"]
 pub(crate) mod reference;
 
+/// Run a test body in a worker thread and fail if it does not finish within thirty seconds.
+///
+/// Several `RingBuffer` mutations break progress inside `StreamingDecoder::read_to_end` (the
+/// chunk loop keeps draining a buffer that reports one byte forever). Without a watchdog the
+/// test binary hangs until cargo-mutants' 300 s timeout and the verdict is TIMEOUT instead of
+/// CAUGHT. A panic in the worker is re-raised unchanged in the test thread.
+///
+/// The deadline is thirty rather than five seconds: a five-second cap tripped on a host loaded
+/// by four mutshard containers (load average 23.8 on 18 cores) and turned a green run red. Thirty
+/// seconds still catches a hanged mutant well inside the 300 s cap.
+#[cfg(test)]
+pub(crate) fn with_watchdog<T, F>(what: &'static str, f: F) -> T
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        let _ = sender.send(result);
+    });
+    match receiver.recv_timeout(std::time::Duration::from_secs(30)) {
+        Ok(Ok(value)) => value,
+        Ok(Err(payload)) => std::panic::resume_unwind(payload),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("{}: did not finish within 30 s (watchdog)", what)
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("{}: worker thread did not send a result", what)
+        }
+    }
+}
+
+/// Decode a complete frame through `StreamingDecoder::read_to_end` under `with_watchdog`.
+#[cfg(test)]
+pub(crate) fn decode_streaming_guarded(input: Vec<u8>) -> Vec<u8> {
+    with_watchdog("StreamingDecoder::read_to_end", move || {
+        use std::io::Read;
+        let mut decoder = crate::decoding::StreamingDecoder::new(input.as_slice())
+            .unwrap_or_else(|e| panic!("frame cannot be read: {:?}", e));
+        let mut out = Vec::new();
+        decoder
+            .read_to_end(&mut out)
+            .unwrap_or_else(|e| panic!("frame does not decompress: {:?}", e));
+        out
+    })
+}
+
+/// Decode under `with_watchdog`, returning any header/read error as its `Debug` text.
+#[cfg(test)]
+pub(crate) fn decode_streaming_capture(
+    input: Vec<u8>,
+) -> (Result<(), alloc::string::String>, Vec<u8>) {
+    with_watchdog("StreamingDecoder::read_to_end", move || {
+        use std::io::Read;
+        let mut decoder = match crate::decoding::StreamingDecoder::new(input.as_slice()) {
+            Ok(decoder) => decoder,
+            Err(error) => return (Err(alloc::format!("{error:?}")), Vec::new()),
+        };
+        let mut out = Vec::new();
+        let result = decoder
+            .read_to_end(&mut out)
+            .map(|_| ())
+            .map_err(|error| alloc::format!("{error:?}"));
+        (result, out)
+    })
+}
+
 #[cfg(all(test, not(feature = "std")))]
 impl crate::io_nostd::Read for std::fs::File {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, crate::io_nostd::Error> {
@@ -717,8 +785,11 @@ fn test_streaming_decoder_max_window_size() {
     let mut stream =
         StreamingDecoder::new_with_max_window_size(compressed.as_slice(), 300 * 1024 * 1024)
             .unwrap();
-    let mut result = Vec::new();
-    Read::read_to_end(&mut stream, &mut result).unwrap();
+    let result = crate::tests::with_watchdog("StreamingDecoder::read_to_end", move || {
+        let mut result = Vec::new();
+        Read::read_to_end(&mut stream, &mut result).unwrap();
+        result
+    });
     assert_eq!(result, expected);
 }
 
@@ -2842,58 +2913,67 @@ fn scratch_reset_and_dictionary_init() {
 /// were never called either.
 #[test]
 fn decode_buffer_dictionary_repeats_and_drain_variants() {
-    use crate::decoding::decode_buffer::DecodeBuffer;
-    use crate::decoding::errors::DecodeBufferError;
+    // A mutation that makes `buffer.len()` return 0 turns `repeat` inside the dictionary path
+    // into `repeat(offset=0, ...)`, whose chunk loop never advances. Run the body behind the
+    // shared watchdog so that mutation fails this test quickly instead of hanging the whole
+    // suite until cargo-mutants' timeout.
+    crate::tests::with_watchdog(
+        "decode_buffer_dictionary_repeats_and_drain_variants",
+        || {
+            use crate::decoding::decode_buffer::DecodeBuffer;
+            use crate::decoding::errors::DecodeBufferError;
 
-    // Offset beyond the dictionary: the frame refers to bytes nobody has.
-    let mut buf = DecodeBuffer::new(4096);
-    buf.dict_content.extend_from_slice(b"abc");
-    let err = buf.repeat(10, 2);
-    assert!(
-        matches!(
-            err,
-            Err(DecodeBufferError::NotEnoughBytesInDictionary { got: 3, need: 10 })
-        ),
-        "an offset past the dictionary must be an error, got: {:?}",
-        err
+            // Offset beyond the dictionary: the frame refers to bytes nobody has.
+            let mut buf = DecodeBuffer::new(4096);
+            buf.dict_content.extend_from_slice(b"abc");
+            let err = buf.repeat(10, 2);
+            assert!(
+                matches!(
+                    err,
+                    Err(DecodeBufferError::NotEnoughBytesInDictionary { got: 3, need: 10 })
+                ),
+                "an offset past the dictionary must be an error, got: {:?}",
+                err
+            );
+
+            // Match starts in the dictionary and continues into the output: the dictionary *tail* is
+            // copied first, then the rest is a normal repeat from what just arrived. The dictionary is
+            // longer than the offset on purpose - with `len == offset` both "last bytes" and "first
+            // bytes" would be the whole slice, and a mix-up between them would pass.
+            let mut buf = DecodeBuffer::new(4096);
+            buf.dict_content.extend_from_slice(b"ABCDWXYZ");
+            buf.repeat(4, 6)
+                .expect("match from the dictionary and beyond");
+            assert_eq!(b"WXYZWX", &buf.drain()[..]);
+
+            // Match entirely inside the dictionary: one slice from the tail, nothing repeated.
+            let mut buf = DecodeBuffer::new(4096);
+            buf.dict_content.extend_from_slice(b"ABCDWXYZ");
+            buf.repeat(2, 2).expect("match entirely in the dictionary");
+            assert_eq!(b"YZ", &buf.drain()[..]);
+
+            // The two drain variants: one writes into a writer, the other stops at the window.
+            use std::io::Write;
+            let mut buf = DecodeBuffer::new(8);
+            buf.push(b"0123456789abcdef");
+            let mut sink: Vec<u8> = Vec::new();
+            let written = buf
+                .drain_to_window_size_writer(&mut sink)
+                .expect("flush into the writer");
+            assert_eq!(
+                8, written,
+                "the flush must yield exactly the excess over the window"
+            );
+            assert_eq!(b"01234567", &sink[..]);
+            assert_eq!(8, buf.len(), "the window must remain in the buffer");
+
+            // With nothing above the window the writer variant reports zero and writes nothing.
+            let mut sink: Vec<u8> = Vec::new();
+            assert_eq!(0, buf.drain_to_window_size_writer(&mut sink).unwrap());
+            assert!(sink.is_empty());
+            let _ = sink.flush();
+        },
     );
-
-    // Match starts in the dictionary and continues into the output: the dictionary *tail* is
-    // copied first, then the rest is a normal repeat from what just arrived. The dictionary is
-    // longer than the offset on purpose - with `len == offset` both "last bytes" and "first
-    // bytes" would be the whole slice, and a mix-up between them would pass.
-    let mut buf = DecodeBuffer::new(4096);
-    buf.dict_content.extend_from_slice(b"ABCDWXYZ");
-    buf.repeat(4, 6)
-        .expect("match from the dictionary and beyond");
-    assert_eq!(b"WXYZWX", &buf.drain()[..]);
-
-    // Match entirely inside the dictionary: one slice from the tail, nothing repeated.
-    let mut buf = DecodeBuffer::new(4096);
-    buf.dict_content.extend_from_slice(b"ABCDWXYZ");
-    buf.repeat(2, 2).expect("match entirely in the dictionary");
-    assert_eq!(b"YZ", &buf.drain()[..]);
-
-    // The two drain variants: one writes into a writer, the other stops at the window.
-    use std::io::Write;
-    let mut buf = DecodeBuffer::new(8);
-    buf.push(b"0123456789abcdef");
-    let mut sink: Vec<u8> = Vec::new();
-    let written = buf
-        .drain_to_window_size_writer(&mut sink)
-        .expect("flush into the writer");
-    assert_eq!(
-        8, written,
-        "the flush must yield exactly the excess over the window"
-    );
-    assert_eq!(b"01234567", &sink[..]);
-    assert_eq!(8, buf.len(), "the window must remain in the buffer");
-
-    // With nothing above the window the writer variant reports zero and writes nothing.
-    let mut sink: Vec<u8> = Vec::new();
-    assert_eq!(0, buf.drain_to_window_size_writer(&mut sink).unwrap());
-    assert!(sink.is_empty());
-    let _ = sink.flush();
 }
 
 /// FSE normalisation must tile the table exactly, and the ceiling is a ceiling only when it fits.
@@ -3077,7 +3157,6 @@ fn frame_decoder_dictionary_registration() {
 fn a_block_without_literals_compresses_and_round_trips() {
     extern crate std;
     use crate::encoding::{CompressionLevel, FrameCompressor};
-    use std::io::Read;
 
     let cases: [(&str, alloc::vec::Vec<u8>); 2] = [
         (
@@ -3106,9 +3185,7 @@ fn a_block_without_literals_compresses_and_round_trips() {
             label
         );
 
-        let mut decoder = crate::decoding::StreamingDecoder::new(compressed.as_slice()).unwrap();
-        let mut decoded: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-        decoder.read_to_end(&mut decoded).unwrap();
+        let decoded = crate::tests::decode_streaming_guarded(compressed);
         assert_eq!(source, decoded, "{label}: data must match");
     }
 
@@ -3343,7 +3420,6 @@ fn raw_and_rle_blocks_decode_from_hand_built_frames() {
 fn a_large_text_block_round_trips_through_the_unrolled_sequence_loop() {
     extern crate std;
     use crate::encoding::{CompressionLevel, FrameCompressor};
-    use std::io::Read;
 
     const WORDS: [&str; 8] = [
         "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
@@ -3370,9 +3446,7 @@ fn a_large_text_block_round_trips_through_the_unrolled_sequence_loop() {
         compressor.set_source(source.as_slice());
         compressor.set_drain(&mut compressed);
         compressor.compress();
-        let mut decoder = crate::decoding::StreamingDecoder::new(compressed.as_slice()).unwrap();
-        let mut decoded: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-        decoder.read_to_end(&mut decoded).unwrap();
+        let decoded = crate::tests::decode_streaming_guarded(compressed);
         assert_eq!(source.len(), decoded.len(), "the length must match");
         assert_eq!(source, decoded, "the data must match byte for byte");
     }
@@ -3428,7 +3502,6 @@ fn a_single_symbol_fse_table_builds_and_tiles() {
 fn literals_of_a_single_byte_are_stored_as_rle() {
     extern crate std;
     use crate::encoding::{CompressionLevel, FrameCompressor};
-    use std::io::Read;
 
     // Records whose payload is one repeated byte, separated by a few distinct bytes: the matcher
     // turns the payload into matches, leaving a literals section of a single value.
@@ -3452,9 +3525,7 @@ fn literals_of_a_single_byte_are_stored_as_rle() {
         source.len()
     );
 
-    let mut decoder = crate::decoding::StreamingDecoder::new(compressed.as_slice()).unwrap();
-    let mut decoded: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-    decoder.read_to_end(&mut decoded).unwrap();
+    let decoded = crate::tests::decode_streaming_guarded(compressed);
     assert_eq!(source, decoded, "data must match");
 }
 
@@ -3567,10 +3638,7 @@ fn a_fixed_input_compresses_to_fixed_sizes() {
 
         // The frame still has to decode, or the size assertion above would be satisfied by a
         // compressor that produced garbage.
-        let mut decoder = crate::decoding::StreamingDecoder::new(out.as_slice())
-            .expect("the frame must be read by its own decoder");
-        let mut round: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-        std::io::Read::read_to_end(&mut decoder, &mut round).expect("the frame must decompress");
+        let round = crate::tests::decode_streaming_guarded(out.clone());
         assert_eq!(data, round, "{}: bytes must match", name);
     }
 }
@@ -3639,10 +3707,7 @@ fn incompressible_input_is_stored_raw_at_every_level() {
             data.len()
         );
 
-        let mut decoder = crate::decoding::StreamingDecoder::new(out.as_slice())
-            .expect("the frame must be read by its own decoder");
-        let mut round: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-        std::io::Read::read_to_end(&mut decoder, &mut round).expect("the frame must decompress");
+        let round = crate::tests::decode_streaming_guarded(out.clone());
         assert_eq!(data, round, "{}: bytes must match", name);
     }
 }
@@ -3687,10 +3752,7 @@ fn a_match_after_a_long_unmatched_run_is_still_found() {
             raw
         );
 
-        let mut decoder = crate::decoding::StreamingDecoder::new(out.as_slice())
-            .expect("the frame must be read by its own decoder");
-        let mut round: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-        std::io::Read::read_to_end(&mut decoder, &mut round).expect("the frame must decompress");
+        let round = crate::tests::decode_streaming_guarded(out.clone());
         assert_eq!(data, round, "{}: bytes must match", name);
     }
 }
@@ -3710,11 +3772,9 @@ fn a_match_after_a_long_unmatched_run_is_still_found() {
 /// established, which is the failure mode this project has been bitten by before.
 #[test]
 fn every_decodecorpus_frame_decodes_to_its_original() {
-    use crate::decoding::StreamingDecoder;
     use alloc::format;
     use alloc::vec::Vec;
     use std::fs;
-    use std::io::Read;
 
     const EXPECTED_PAIRS: usize = 101;
 
@@ -3751,22 +3811,11 @@ fn every_decodecorpus_frame_decodes_to_its_original() {
 
         let raw =
             fs::read(frame).unwrap_or_else(|e| panic!("cannot read {}: {e}", frame.display()));
-        let decoded = match StreamingDecoder::new(raw.as_slice()) {
-            Ok(mut decoder) => {
-                let mut out = Vec::new();
-                match decoder.read_to_end(&mut out) {
-                    Ok(_) => out,
-                    Err(e) => {
-                        failures.push(format!("{}: decompression error: {e}", frame.display()));
-                        continue;
-                    }
-                }
-            }
-            Err(e) => {
-                failures.push(format!("{}: cannot read header: {e}", frame.display()));
-                continue;
-            }
-        };
+        let (result, decoded) = crate::tests::decode_streaming_capture(raw);
+        if let Err(error) = result {
+            failures.push(format!("{}: decompression error: {error}", frame.display()));
+            continue;
+        }
 
         total_decoded += decoded.len();
         total_original += original.len();
@@ -3818,11 +3867,9 @@ fn every_decodecorpus_frame_decodes_to_its_original() {
 /// mismatch here means a real byte difference, not a tolerance.
 #[test]
 fn golden_frames_decode_like_the_reference() {
-    use crate::decoding::StreamingDecoder;
     use crate::xxhash64::XxHash64;
     use alloc::format;
     use std::fs;
-    use std::io::Read;
 
     // (frame, decoded size, XXH64 of the reference's output)
     const CASES: &[(&str, usize, u64)] = &[
@@ -3835,12 +3882,7 @@ fn golden_frames_decode_like_the_reference() {
     for (name, expected_len, expected_hash) in CASES {
         let path = format!("./test_fixtures/golden/{name}");
         let raw = fs::read(&path).unwrap_or_else(|e| panic!("no fixture {}: {}", path, e));
-        let mut decoder = StreamingDecoder::new(raw.as_slice())
-            .unwrap_or_else(|e| panic!("{}: header cannot be read: {}", name, e));
-        let mut out = Vec::new();
-        decoder
-            .read_to_end(&mut out)
-            .unwrap_or_else(|e| panic!("{}: cannot decompress: {}", name, e));
+        let out = crate::tests::decode_streaming_guarded(raw);
 
         assert_eq!(
             out.len(),
@@ -3927,10 +3969,8 @@ fn golden_inputs_compress_to_the_reference_frame() {
 /// pins the decoder against data we did not produce and the second pins that we emit such matches.
 #[test]
 fn matches_longer_than_their_offset_decode_to_the_repeating_input() {
-    use crate::decoding::StreamingDecoder;
     use crate::encoding::{CompressionLevel, FrameCompressor};
     use std::fs;
-    use std::io::Read;
 
     const MATCH: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const SIZE: usize = 1 << 18;
@@ -3949,12 +3989,7 @@ fn matches_longer_than_their_offset_decode_to_the_repeating_input() {
         "a frame of 256 KiB of periodic data takes {} bytes - if it grew,          this is no longer a long-match check",
         raw.len()
     );
-    let mut decoder = StreamingDecoder::new(raw.as_slice())
-        .unwrap_or_else(|e| panic!("the reference frame cannot be read: {}", e));
-    let mut decoded = Vec::new();
-    decoder
-        .read_to_end(&mut decoded)
-        .unwrap_or_else(|e| panic!("the reference frame cannot be decompressed: {}", e));
+    let decoded = crate::tests::decode_streaming_guarded(raw);
     assert_eq!(
         expected.len(),
         decoded.len(),
@@ -3979,12 +4014,7 @@ fn matches_longer_than_their_offset_decode_to_the_repeating_input() {
         "our frame took {} bytes: the long match was not found",
         out.len()
     );
-    let mut decoder = StreamingDecoder::new(out.as_slice())
-        .unwrap_or_else(|e| panic!("our frame cannot be read: {}", e));
-    let mut round = Vec::new();
-    decoder
-        .read_to_end(&mut round)
-        .unwrap_or_else(|e| panic!("our frame cannot be decompressed: {}", e));
+    let round = crate::tests::decode_streaming_guarded(out);
     assert_eq!(expected, round, "the round trip through our codec diverged");
 }
 
@@ -4015,18 +4045,10 @@ fn incompressible(count: usize) -> Vec<u8> {
 
 #[cfg(test)]
 fn round_trip(data: &[u8], level: i32) -> Vec<u8> {
-    use crate::decoding::StreamingDecoder;
     use crate::encoding::CompressionLevel;
-    use std::io::Read;
 
     let frame = crate::encoding::compress_to_vec(data, CompressionLevel::numeric(level));
-    let mut decoder = StreamingDecoder::new(frame.as_slice())
-        .unwrap_or_else(|e| panic!("L{level}: frame cannot be read: {}", e));
-    let mut out = Vec::new();
-    decoder
-        .read_to_end(&mut out)
-        .unwrap_or_else(|e| panic!("L{level}: frame cannot be decompressed: {}", e));
-    out
+    crate::tests::decode_streaming_guarded(frame)
 }
 
 /// "Multiple blocks of zeros test", 1 000 000 bytes at level 1.
@@ -4183,10 +4205,7 @@ fn a_full_destination_is_reported_and_never_truncates() {
     let mut sink: Vec<u8> = Vec::new();
     crate::encoding::try_compress(data.as_slice(), &mut sink, CompressionLevel::numeric(1))
         .expect("the Vec has enough space");
-    let mut decoder =
-        crate::decoding::StreamingDecoder::new(sink.as_slice()).expect("the frame must decode");
-    let mut round = Vec::new();
-    std::io::Read::read_to_end(&mut decoder, &mut round).expect("the frame must decompress");
+    let round = crate::tests::decode_streaming_guarded(sink);
     assert_eq!(data, round, "round trip through try_compress diverged");
 }
 
@@ -4207,10 +4226,8 @@ fn a_full_destination_is_reported_and_never_truncates() {
 /// an unrelated one.
 #[test]
 fn the_reference_error_frames_are_refused_with_the_right_reason() {
-    use crate::decoding::StreamingDecoder;
     use alloc::format;
     use std::fs;
-    use std::io::Read;
 
     /// What each frame contains, and the error it has to produce.
     const CASES: &[(&str, &str, &str)] = &[
@@ -4230,13 +4247,8 @@ fn the_reference_error_frames_are_refused_with_the_right_reason() {
         let path = format!("./test_fixtures/golden-errors/{name}");
         let raw = fs::read(&path).unwrap_or_else(|e| panic!("no fixture {}: {}", path, e));
 
-        let mut decoder = StreamingDecoder::new(raw.as_slice())
-            .unwrap_or_else(|e| panic!("{name}: the header must parse, but: {}", e));
-        let mut out = Vec::new();
-        let error = decoder
-            .read_to_end(&mut out)
-            .expect_err(&format!("{}: the frame must be rejected", name));
-        let text = format!("{error:?}");
+        let (error, out) = crate::tests::decode_streaming_capture(raw);
+        let text = error.expect_err(&format!("{}: the frame must be rejected", name));
 
         assert!(
             text.contains(variant),

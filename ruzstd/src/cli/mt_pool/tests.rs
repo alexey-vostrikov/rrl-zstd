@@ -552,3 +552,486 @@ impl Write for FailingSink {
         Ok(())
     }
 }
+#[test]
+fn read_into_fills_exact_slices_and_carries_the_lookahead_byte() {
+    // A short input ends with how many bytes were actually read.
+    let mut source = ScriptedReader::new(vec![ScriptedStep::Data(vec![1, 2])]);
+    let mut buffer = vec![0xEE; 8];
+    let mut pending = None;
+    let (filled, last) = read_into(&mut source, &mut buffer, 2, 4, &mut pending).unwrap();
+    assert_eq!((filled, last, pending), (2, true, None));
+    assert_eq!(buffer, vec![0xEE, 0xEE, 1, 2, 0xEE, 0xEE, 0xEE, 0xEE]);
+
+    // A full job arrives in partial reads, followed by one lookahead byte.
+    let mut source = ScriptedReader::new(vec![
+        ScriptedStep::Data(vec![1, 2]),
+        ScriptedStep::Data(vec![3, 4]),
+        ScriptedStep::Data(vec![9]),
+    ]);
+    let mut buffer = vec![0xEE; 6];
+    let mut pending = None;
+    let (filled, last) = read_into(&mut source, &mut buffer, 1, 4, &mut pending).unwrap();
+    assert_eq!((filled, last, pending), (4, false, Some(9)));
+    assert_eq!(buffer, vec![0xEE, 1, 2, 3, 4, 0xEE]);
+
+    // A carried lookahead byte is the first byte of the next job and is not read again.
+    let mut source = ScriptedReader::new(vec![
+        ScriptedStep::Data(vec![1, 2]),
+        ScriptedStep::Data(vec![7]),
+    ]);
+    let mut buffer = vec![0xEE; 8];
+    let mut pending = Some(0xA5);
+    let (filled, last) = read_into(&mut source, &mut buffer, 0, 3, &mut pending).unwrap();
+    assert_eq!((filled, last, pending), (3, false, Some(7)));
+    assert_eq!(&buffer[..3], &[0xA5, 1, 2]);
+
+    // The pending byte alone can complete a one-byte job at EOF.
+    let mut source = ScriptedReader::new(Vec::new());
+    let mut buffer = vec![0xEE; 4];
+    let mut pending = Some(0x5A);
+    let (filled, last) = read_into(&mut source, &mut buffer, 0, 1, &mut pending).unwrap();
+    assert_eq!((filled, last, pending), (1, true, None));
+    assert_eq!(buffer[0], 0x5A);
+}
+#[test]
+fn read_into_retries_interrupts_and_reports_other_errors() {
+    // Interrupted while filling the job.
+    let mut source = ScriptedReader::new(vec![
+        ScriptedStep::Error(io::ErrorKind::Interrupted),
+        ScriptedStep::Data(vec![1, 2, 3]),
+    ]);
+    let mut buffer = vec![0xEE; 4];
+    let mut pending = None;
+    let (filled, last) = read_into(&mut source, &mut buffer, 0, 3, &mut pending).unwrap();
+    assert_eq!((filled, last, pending), (3, true, None));
+    assert_eq!(&buffer[..3], &[1, 2, 3]);
+
+    // A non-Interrupted error while filling the job.
+    let mut source = ScriptedReader::new(vec![
+        ScriptedStep::Error(io::ErrorKind::Other),
+        ScriptedStep::Data(vec![1, 2, 3]),
+    ]);
+    let mut buffer = vec![0xEE; 4];
+    let mut pending = None;
+    let error = read_into(&mut source, &mut buffer, 0, 3, &mut pending)
+        .expect_err("a read error while filling must be returned");
+    assert!(
+        error.contains("cannot read the input"),
+        "the error must name the input: {}",
+        error
+    );
+
+    // Interrupted while probing for the lookahead byte.
+    let mut source = ScriptedReader::new(vec![
+        ScriptedStep::Data(vec![1, 2]),
+        ScriptedStep::Error(io::ErrorKind::Interrupted),
+        ScriptedStep::Data(vec![9]),
+    ]);
+    let mut buffer = vec![0xEE; 4];
+    let mut pending = None;
+    let (filled, last) = read_into(&mut source, &mut buffer, 0, 2, &mut pending).unwrap();
+    assert_eq!((filled, last, pending), (2, false, Some(9)));
+    assert_eq!(&buffer[..2], &[1, 2]);
+
+    // A non-Interrupted error while probing for the lookahead byte.
+    let mut source = ScriptedReader::new(vec![
+        ScriptedStep::Data(vec![1, 2]),
+        ScriptedStep::Error(io::ErrorKind::Other),
+        ScriptedStep::Data(vec![9]),
+    ]);
+    let mut buffer = vec![0xEE; 4];
+    let mut pending = None;
+    let error = read_into(&mut source, &mut buffer, 0, 2, &mut pending)
+        .expect_err("a read error during lookahead must be returned");
+    assert!(
+        error.contains("cannot read the input"),
+        "the error must name the input: {}",
+        error
+    );
+}
+#[test]
+fn read_next_job_copies_prefix_and_updates_tail_exactly() {
+    let job_size = 8usize;
+    let overlap = 4usize;
+    let data: Vec<u8> = (0..24u8).collect();
+
+    // First job: no prefix, full job plus lookahead, tail taken from its last overlap bytes.
+    let mut tail = vec![0xA1, 0xA2, 0xA3, 0xA4];
+    let mut source = ScriptedReader::new(vec![
+        ScriptedStep::Data(data[..job_size].to_vec()),
+        ScriptedStep::Data(vec![data[job_size]]),
+    ]);
+    let mut pending = None;
+    let job = read_next_job(
+        &mut source,
+        vec![0xCC; overlap + job_size],
+        0,
+        job_size,
+        overlap,
+        &mut tail,
+        &mut pending,
+    )
+    .unwrap();
+    assert_eq!(job.index, 0);
+    assert!(job.first);
+    assert!(!job.last);
+    assert_eq!(job.prefix_len, 0);
+    assert_eq!(job.len, job_size);
+    assert_eq!(&job.buffer[..job_size], &data[..job_size]);
+    assert_eq!(&job.buffer[job_size..], &[0xCC; 4]);
+    assert_eq!(tail, data[4..8]);
+    assert_eq!(pending, Some(data[job_size]));
+
+    // Later, non-last job: the tail is copied into the prefix before the source is read, and the
+    // tail moves to the last overlap bytes of this job's source.
+    let old_tail = vec![0xA1, 0xA2, 0xA3, 0xA4];
+    let mut tail = old_tail.clone();
+    let mut source = ScriptedReader::new(vec![
+        ScriptedStep::Data(data[2..2 + job_size].to_vec()),
+        ScriptedStep::Data(vec![data[2 + job_size]]),
+    ]);
+    let mut pending = None;
+    let job = read_next_job(
+        &mut source,
+        vec![0xCC; overlap + job_size],
+        1,
+        job_size,
+        overlap,
+        &mut tail,
+        &mut pending,
+    )
+    .unwrap();
+    assert_eq!(job.index, 1);
+    assert!(!job.first);
+    assert!(!job.last);
+    assert_eq!(job.prefix_len, overlap);
+    assert_eq!(job.len, job_size);
+    assert_eq!(&job.buffer[..overlap], &old_tail[..]);
+    assert_eq!(
+        &job.buffer[overlap..overlap + job_size],
+        &data[2..2 + job_size]
+    );
+    assert_eq!(tail, data[6..10]);
+    assert_eq!(pending, Some(data[2 + job_size]));
+
+    // A short last job shorter than the overlap must leave the tail untouched: there is no next
+    // job to seed it for.
+    let old_tail = vec![0x91, 0x92, 0x93, 0x94];
+    let mut tail = old_tail.clone();
+    let short = vec![0xE1, 0xE2];
+    let mut source = ScriptedReader::new(vec![ScriptedStep::Data(short.clone())]);
+    let mut pending = None;
+    let job = read_next_job(
+        &mut source,
+        vec![0xCC; overlap + job_size],
+        1,
+        job_size,
+        overlap,
+        &mut tail,
+        &mut pending,
+    )
+    .unwrap();
+    assert!(!job.first);
+    assert!(job.last);
+    assert_eq!(job.prefix_len, overlap);
+    assert_eq!(job.len, 2);
+    assert_eq!(&job.buffer[..overlap], &old_tail[..]);
+    assert_eq!(&job.buffer[overlap..overlap + 2], &short[..]);
+    assert_eq!(tail, old_tail);
+    assert_eq!(pending, None);
+}
+#[test]
+fn stop_on_drop_sets_the_stop_flag() {
+    let queue = Mutex::new(WorkQueue::default());
+    let wake = Condvar::new();
+    {
+        let _stop = StopOnDrop {
+            queue: &queue,
+            wake: &wake,
+        };
+        assert!(!lock(&queue).stop);
+    }
+    assert!(
+        lock(&queue).stop,
+        "dropping StopOnDrop must set the stop flag for waiting workers"
+    );
+}
+#[test]
+fn accept_writes_in_frame_order_recycles_buffers_and_propagates_errors() {
+    let mut out = Recorder::default();
+    let mut buffers: Vec<Vec<u8>> = Vec::new();
+    let mut ready: BTreeMap<usize, CompletedJob> = BTreeMap::new();
+    let mut expected = 0usize;
+
+    accept(
+        (1, Ok(vec![b'b', b'B']), vec![11]),
+        &mut out,
+        &mut buffers,
+        &mut ready,
+        &mut expected,
+    )
+    .unwrap();
+    assert!(out.bytes.is_empty());
+    assert_eq!(expected, 0);
+    assert!(buffers.is_empty());
+    assert_eq!(ready.len(), 1);
+
+    accept(
+        (0, Ok(vec![b'a', b'A']), vec![10]),
+        &mut out,
+        &mut buffers,
+        &mut ready,
+        &mut expected,
+    )
+    .unwrap();
+    assert_eq!(out.bytes, b"aAbB");
+    assert_eq!(expected, 2);
+    assert!(ready.is_empty());
+    assert_eq!(buffers, vec![vec![10], vec![11]]);
+
+    let error = accept(
+        (2, Err("boom".to_string()), vec![12]),
+        &mut out,
+        &mut buffers,
+        &mut ready,
+        &mut expected,
+    )
+    .expect_err("a job error must be returned");
+    assert_eq!(error, "boom");
+    assert_eq!(out.bytes, b"aAbB");
+    assert_eq!(expected, 2);
+    assert_eq!(buffers, vec![vec![10], vec![11]]);
+    assert!(ready.is_empty());
+}
+#[test]
+fn encode_job_prefix_selection_is_golden() {
+    let prefix = source(512);
+    let mut data = prefix.clone();
+    data.extend_from_slice(&source(2048));
+    let config = job_config(prefix.len() + data.len(), false);
+
+    let reference = |bytes: &[u8], prefix: Option<&[u8]>, first: bool, last: bool| -> Vec<u8> {
+        let mut encoder = config.encoder(first);
+        encoder.set_drain(Vec::new());
+        encoder
+            .try_compress_mt_job(bytes, prefix, first, last, None)
+            .expect("the reference job must encode");
+        encoder
+            .take_drain()
+            .expect("the reference encoder must keep its drain")
+    };
+    let with_prefix = reference(&data, Some(&prefix), false, true);
+    let without_prefix = reference(&data, None, false, true);
+    assert_ne!(
+        with_prefix, without_prefix,
+        "the prefix must be observable in the encoded bytes"
+    );
+
+    let mut buffer = prefix.clone();
+    buffer.extend_from_slice(&data);
+    let later = Job {
+        index: 1,
+        first: false,
+        last: true,
+        prefix_len: prefix.len(),
+        len: data.len(),
+        frame_checksum: None,
+        buffer,
+    };
+    let mut reused = config.encoder(false);
+    let actual = encode_job(&config, &later, &mut reused).unwrap();
+    assert_eq!(
+        actual, with_prefix,
+        "a later job must use the previous tail"
+    );
+
+    let zero_prefix = Job {
+        index: 1,
+        first: false,
+        last: true,
+        prefix_len: 0,
+        len: data.len(),
+        frame_checksum: None,
+        buffer: data.clone(),
+    };
+    let mut reused = config.encoder(false);
+    let actual = encode_job(&config, &zero_prefix, &mut reused).unwrap();
+    assert_eq!(
+        actual, without_prefix,
+        "a zero-length prefix must mean no prefix"
+    );
+
+    let mut buffer = prefix.clone();
+    buffer.extend_from_slice(&data);
+    let inconsistent_first = Job {
+        index: 0,
+        first: true,
+        last: true,
+        prefix_len: prefix.len(),
+        len: data.len(),
+        frame_checksum: None,
+        buffer,
+    };
+    let mut reused = config.encoder(true);
+    let actual = encode_job(&config, &inconsistent_first, &mut reused).unwrap();
+    let expected_first = reference(&data, None, true, true);
+    assert_eq!(
+        actual, expected_first,
+        "the first job must ignore a prefix even when the buffer has bytes in front"
+    );
+}
+#[test]
+fn compress_inline_walks_every_job_with_checksum_and_matches_the_frame() {
+    let job_size = 64usize;
+    let overlap = 8usize;
+    for (len, frame_checksum) in [
+        (job_size - 1, false),
+        (job_size, false),
+        (3 * job_size + 17, false),
+        (job_size, true),
+        (3 * job_size + 17, true),
+    ] {
+        let src = source(len);
+        let config = job_config(len, frame_checksum);
+        let expected = expected_mt_frame(&config, &src, job_size, overlap, frame_checksum);
+        let mut out = Recorder::default();
+        let mut reader = io::Cursor::new(src.as_slice());
+        compress_inline(
+            &config,
+            &mut reader,
+            job_size,
+            overlap,
+            frame_checksum,
+            &mut out,
+        )
+        .unwrap_or_else(|error| panic!("len={} checksum={}: {}", len, frame_checksum, error));
+        assert_eq!(
+            out.bytes, expected,
+            "len={} checksum={}: the inline frame is not the job walk",
+            len, frame_checksum
+        );
+        assert_eq!(
+            decode(&out.bytes).expect("the inline frame must decode"),
+            src,
+            "len={} checksum={}: the inline frame lost source bytes",
+            len,
+            frame_checksum
+        );
+    }
+}
+#[test]
+fn a_known_single_job_source_stays_inline_without_worker_threads() {
+    let _guard = pool_lock();
+    for len in [JOB - 1, JOB] {
+        for frame_checksum in [false, true] {
+            let src = source(len);
+            let expected = expected_mt_frame(
+                &job_config(len, frame_checksum),
+                &src,
+                JOB,
+                OVERLAP,
+                frame_checksum,
+            );
+            let source = src.clone();
+            let (seen, bytes, result) = within("inline path", 10, move || {
+                let config = job_config(len, frame_checksum);
+                let mut sink = SamplingSink {
+                    recorder: Recorder::default(),
+                    seen: None,
+                    want: 0,
+                };
+                let mut reader = io::Cursor::new(&source[..]);
+                let result = compress_mt(
+                    &config,
+                    &mut reader,
+                    MtOptions {
+                        job_size: JOB,
+                        overlap: OVERLAP,
+                        workers: 1,
+                        frame_checksum,
+                        source_size: Some(len as u64),
+                    },
+                    &mut sink,
+                );
+                (sink.seen, sink.recorder.bytes, result)
+            });
+            result.unwrap_or_else(|error| {
+                panic!("len={} checksum={}: {}", len, frame_checksum, error)
+            });
+            assert_eq!(
+                seen,
+                Some(0),
+                "len={} checksum={}: a known single-job source must stay inline",
+                len,
+                frame_checksum
+            );
+            assert_eq!(
+                bytes, expected,
+                "len={} checksum={}: the inline frame differs from the job walk",
+                len, frame_checksum
+            );
+            assert_eq!(
+                decode(&bytes).expect("the inline frame must decode"),
+                src,
+                "len={} checksum={}: the inline frame lost source bytes",
+                len,
+                frame_checksum
+            );
+        }
+    }
+}
+#[test]
+fn the_pipeline_completes_and_writes_the_expected_frame() {
+    let _guard = pool_lock();
+    let (stdout, stderr) = probe("pipeline");
+    assert!(
+        stdout.contains("pipeline ok"),
+        "the probe did not report success: stdout={:?} stderr={:?}",
+        stdout,
+        stderr
+    );
+}
+#[test]
+#[ignore]
+fn mt_pool_probe_child() {
+    let scenario = match std::env::var(PROBE_VAR) {
+        Ok(value) => value,
+        Err(_) => return,
+    };
+    println!("@@BEGIN@@");
+    match scenario.as_str() {
+        "pipeline" => {
+            let len = 3 * JOB + 17;
+            let src = source(len);
+            let config = job_config(len, true);
+            let expected = expected_mt_frame(&config, &src, JOB, OVERLAP, true);
+            let mut out = Recorder::default();
+            let mut reader = io::Cursor::new(&src[..]);
+            let result = compress_mt(
+                &config,
+                &mut reader,
+                MtOptions {
+                    job_size: JOB,
+                    overlap: OVERLAP,
+                    workers: 2,
+                    frame_checksum: true,
+                    source_size: None,
+                },
+                &mut out,
+            );
+            assert!(result.is_ok(), "compress_mt failed: {:?}", result);
+            assert_eq!(
+                out.bytes, expected,
+                "the pipeline frame is not the job walk"
+            );
+            assert_eq!(
+                decode(&out.bytes).expect("the pipeline frame must decode"),
+                src,
+                "the pipeline frame lost source bytes"
+            );
+            println!("pipeline ok");
+        }
+        other => panic!("unknown mt_pool probe scenario {:?}", other),
+    }
+    println!("@@END@@");
+}

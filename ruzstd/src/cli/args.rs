@@ -579,14 +579,14 @@ pub fn resolve(options: &mut Options) {
     // `--long` is accepted only where this build can honour it. Both refusals below are by name and
     // with the number, because the alternative is a frame that looks like it used the flag.
     if let Some(window_log) = options.long {
-        const MAX_WINDOW_LOG: u32 = 21;
+        const MAX_WINDOW_LOG: u32 = 27;
         if window_log > MAX_WINDOW_LOG {
             options.long = None;
             options.unsupported.push((
                 "--long",
                 Effect::Frame,
-                "--long above 21 needs a bigger window than this matcher builds (16 blocks of \
-                 128 KiB, window log 21); clamping it would advertise a window the search cannot \
+                "--long above 27 needs a bigger window than this matcher builds (1024 blocks of \
+                 128 KiB, window log 27); clamping it would advertise a window the search cannot \
                  fill, which is a different frame from the reference's",
             ));
         }

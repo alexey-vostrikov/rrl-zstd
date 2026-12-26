@@ -281,17 +281,25 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
     /// derives the LDM parameters from the strategy the way `ZSTD_ldm_adjustParameters` does.
     ///
     /// Two things are still refused rather than approximated, and both abort: a window above
-    /// [`crate::encoding::match_generator::MAX_WINDOW_BLOCKS`] blocks (window log 21, where `--long`
-    /// alone asks for 27), and a strategy the matcher cannot cut into segments - `fast`, `dfast`
-    /// and the optimal parsers. See the assertions below for why each is a refusal and not a
-    /// fallback.
+    /// [`crate::encoding::match_generator::MAX_WINDOW_BLOCKS`] blocks, and a strategy the matcher
+    /// cannot cut into segments - `fast`, `dfast` and the optimal parsers. See the assertions below
+    /// for why each is a refusal and not a fallback.
     pub fn set_long_distance_matching(&mut self, window_log: u32) {
-        // Refused rather than silently weaker, on both counts.
-        //
-        // The window: 16 blocks of 128 KiB is what this matcher can build, i.e. window log 21.
-        // `--long` alone asks for 27, and clamping that would advertise a window the frame header
-        // claims but the search cannot fill - a frame that differs from the reference's while
-        // looking like it honoured the flag.
+        // The window is clamped to the source, as the reference clamps it: `ZSTD_adjustCParams_internal`
+        // does `if (cPar.windowLog > srcLog) cPar.windowLog = srcLog` for any source smaller than its
+        // `maxWindowResize`, so `--long` (27) on a 65 KiB file is a 17-bit window on both sides, not a
+        // 128 MiB one. Without this the frame header advertises a window the input cannot fill and the
+        // frame differs from the reference's before a single byte is compressed - and the matcher's
+        // window-block array is sized from the flag rather than from the input.
+        let window_log = match self.state.src_size {
+            Some(size) if size > 0 => {
+                let src_log = (size - 1).ilog2() + 1;
+                window_log.min(src_log.max(17))
+            }
+            _ => window_log,
+        };
+        // Refused rather than silently weaker: the matcher cannot build a window above its block
+        // array, and clamping that would advertise a window the search cannot fill.
         let blocks = 1usize << window_log.saturating_sub(17);
         assert!(
             blocks <= crate::encoding::match_generator::MAX_WINDOW_BLOCKS,
@@ -307,9 +315,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         assert!(
             !matches!(
                 strategy,
-                crate::encoding::parameters::Strategy::Fast
-                    | crate::encoding::parameters::Strategy::DFast
-                    | crate::encoding::parameters::Strategy::BtOpt
+                crate::encoding::parameters::Strategy::BtOpt
                     | crate::encoding::parameters::Strategy::BtUltra
                     | crate::encoding::parameters::Strategy::BtUltra2
                     | crate::encoding::parameters::Strategy::None
@@ -320,6 +326,13 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
 
         self.state.parameters.window_blocks = blocks;
         self.state.parameters.window_log = 17 + blocks.trailing_zeros();
+        // The window is not the only parameter `--long` moves. The reference re-runs
+        // `ZSTD_adjustCParams_internal` after the window is set by hand, and that pass shrinks
+        // `hashLog` to at most `windowLog + 1`; without it the row table stays sized for the window
+        // the level would have had, which is a real difference and not a memory one - see
+        // [`crate::encoding::parameters::CompressionParameters::with_window_log`].
+        let window_log = self.state.parameters.window_log;
+        self.state.parameters = self.state.parameters.with_window_log(window_log);
         self.state.matcher.set_window_blocks(blocks);
 
         let mut ldm = crate::encoding::ldm::LdmParams::new(self.state.parameters.window_log);

@@ -1,6 +1,7 @@
 //! Utilities for decoding Huff0 encoded huffman data.
 
 use crate::bit_io::BitReaderReversed;
+use crate::common::highest_bit_set;
 use crate::decoding::errors::HuffmanTableError;
 use crate::fse::{FSEDecoder, FSETable};
 use alloc::vec::Vec;
@@ -440,13 +441,6 @@ pub struct Entry {
     symbol: u8,
     /// The number of bits the prefix code occupies.
     num_bits: u8,
-}
-
-/// Assert that the provided value is greater than zero, and returns the
-/// 32 - the number of leading zeros
-fn highest_bit_set(x: u32) -> u32 {
-    assert!(x > 0);
-    u32::BITS - x.leading_zeros()
 }
 
 /// Corrupted table descriptions, one per error the decoder can report.

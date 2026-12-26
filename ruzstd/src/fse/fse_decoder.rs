@@ -1,4 +1,6 @@
+use super::next_position;
 use crate::bit_io::{BitReader, BitReaderReversed};
+use crate::common::highest_bit_set;
 use crate::decoding::errors::{FSEDecoderError, FSETableError};
 use alloc::vec::Vec;
 
@@ -356,20 +358,7 @@ pub struct Entry {
 /// `Accuracy_Log`
 const ACC_LOG_OFFSET: u8 = 5;
 
-fn highest_bit_set(x: u32) -> u32 {
-    assert!(x > 0);
-    u32::BITS - x.leading_zeros()
-}
-
 //utility functions for building the decoding table from probabilities
-/// Calculate the position of the next entry of the table given the current
-/// position and size of the table.
-fn next_position(mut p: usize, table_size: usize) -> usize {
-    p += (table_size >> 1) + (table_size >> 3) + 3;
-    p &= table_size - 1;
-    p
-}
-
 fn calc_baseline_and_numbits(
     num_states_total: u32,
     num_states_symbol: u32,

@@ -1,4 +1,6 @@
+use super::next_position;
 use crate::bit_io::BitWriter;
+use crate::common::highbit;
 use alloc::vec::Vec;
 
 pub(crate) struct FSEEncoder<'output, V: AsMut<Vec<u8>>> {
@@ -483,8 +485,8 @@ fn normalize_counts(
 
 /// `FSE_minTableLog`: the smallest log that can still represent every symbol.
 fn fse_min_table_log(src_size: usize, max_symbol_value: usize) -> u8 {
-    let min_bits_src = highbit32(src_size as u32) as u8 + 1;
-    let min_bits_symbols = highbit32(max_symbol_value as u32) as u8 + 2;
+    let min_bits_src = highbit(src_size as u32) as u8 + 1;
+    let min_bits_symbols = highbit(max_symbol_value as u32) as u8 + 2;
     min_bits_src.min(min_bits_symbols)
 }
 
@@ -492,7 +494,7 @@ fn fse_min_table_log(src_size: usize, max_symbol_value: usize) -> u8 {
 /// table would only spend bits on describing itself.
 fn fse_optimal_table_log(max_table_log: u8, src_size: usize, max_symbol_value: usize) -> u8 {
     const MIN_TABLE_LOG: u8 = 5;
-    let max_bits_src = highbit32((src_size - 1) as u32) as i32 - 2;
+    let max_bits_src = highbit((src_size - 1) as u32) as i32 - 2;
     let mut table_log = max_table_log as i32;
     let min_bits = fse_min_table_log(src_size, max_symbol_value) as i32;
     if max_bits_src < table_log {
@@ -502,22 +504,6 @@ fn fse_optimal_table_log(max_table_log: u8, src_size: usize, max_symbol_value: u
         table_log = min_bits;
     }
     table_log.clamp(MIN_TABLE_LOG as i32, 12) as u8
-}
-
-/// `FSE_highbit32`: the position of the highest set bit, and **zero for zero**.
-///
-/// The reference's version is a table lookup that returns 0 for an input of 0, and its callers
-/// rely on that: `FSE_minTableLog` asks for the high bit of `maxSymbolValue`, which is 0 whenever
-/// the alphabet holds a single symbol - one literal length, one match length, one offset - and a
-/// table for a one-symbol alphabet is legal and has to be built. `u32::ilog2` panics on 0, so the
-/// encoder aborted with "argument of integer logarithm must be positive" on data as ordinary as
-/// text whose blocks all use the same sequence shape.
-fn highbit32(x: u32) -> u32 {
-    if x == 0 {
-        0
-    } else {
-        x.ilog2()
-    }
 }
 
 /// `FSE_normalizeCount`, including the `FSE_normalizeM2` fallback the reference uses
@@ -549,7 +535,7 @@ fn fse_normalize_count(
             // caller bails out. We keep the shape well-defined instead: the symbol owns the whole
             // table. The remainder has to be taken off `still_to_distribute` as well, otherwise
             // the `norm[largest] += still_to_distribute` below doubles this entry and produces a
-            // probability twice the table size, which then underflows the `tableLog - highbit32`
+            // probability twice the table size, which then underflows the `tableLog - highbit`
             // arithmetic while the spread is built.
             norm[s] = 1 << table_log;
             still_to_distribute -= 1 << table_log;
@@ -797,7 +783,7 @@ fn build_table_with_storage(
         let symbol = symbol as usize;
         let next_state = symbol_next[symbol];
         symbol_next[symbol] += 1;
-        // The reference: nbBits = tableLog - highbit32(nextState),
+        // The reference: nbBits = tableLog - highbit(nextState),
         // newState = (nextState << nbBits) - tableSize.
         let num_bits = acc_log - next_state.ilog2() as u8;
         let baseline = ((next_state as usize) << num_bits) - table_size;
@@ -897,14 +883,6 @@ fn build_table_with_storage(
             delta: delta.to_vec(),
         },
     }
-}
-
-/// Calculate the position of the next entry of the table given the current
-/// position and size of the table.
-fn next_position(mut p: usize, table_size: usize) -> usize {
-    p += (table_size >> 1) + (table_size >> 3) + 3;
-    p &= table_size - 1;
-    p
 }
 
 #[cfg(test)]

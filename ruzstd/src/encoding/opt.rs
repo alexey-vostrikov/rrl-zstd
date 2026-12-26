@@ -19,6 +19,8 @@
 //! - the frequency tables survive from block to block and are downscaled rather than reset, so the
 //!   price of a symbol depends on everything compressed before it in the frame.
 
+use crate::common::highbit;
+
 /// `MaxLL`: the largest literal-length code.
 pub(crate) const MAX_LL: usize = 35;
 /// `MaxML`: the largest match-length code.
@@ -81,18 +83,6 @@ pub(crate) fn ml_code(ml_base: u32) -> usize {
         (ml_base.ilog2() + 36) as usize
     } else {
         ML_CODE[ml_base as usize] as usize
-    }
-}
-
-/// `ZSTD_highbit32`, defined at zero as the reference's builtin is: `highbit(0)` is undefined
-/// behaviour there, but every call site reads `x + 1` or guards against zero, and the weights below
-/// rely on `highbit(1) == 0`.
-#[inline(always)]
-fn highbit(value: u32) -> u32 {
-    if value == 0 {
-        0
-    } else {
-        value.ilog2()
     }
 }
 

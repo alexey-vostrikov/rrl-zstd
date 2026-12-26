@@ -436,6 +436,103 @@ pub(crate) struct RawSeq {
     pub(crate) offset: u32,
 }
 
+/// `RawSeqStore_t`: a job's long-match list, consumed one block at a time.
+///
+/// The reference's multithreaded layout generates the LDM sequences for a whole *job* on a serial
+/// thread and hands the same store to `ZSTD_ldm_blockCompress` for every block of that job.
+/// `maybeSplitSequence` truncates a sequence that crosses the block's end and leaves the rest for
+/// the next block, so the store's position and the current sequence's lengths are mutable state.
+pub(crate) struct RawSeqStore {
+    seqs: alloc::vec::Vec<RawSeq>,
+    pos: usize,
+}
+
+impl RawSeqStore {
+    pub(crate) fn new(seqs: alloc::vec::Vec<RawSeq>) -> Self {
+        Self { seqs, pos: 0 }
+    }
+
+    /// Whether every sequence of the job has been handed to a block.
+    ///
+    /// `ZSTD_buildSeqStore` takes the LDM path only while `externSeqStore.pos < size`. Once the
+    /// store is drained the reference calls the ordinary block compressor, with no
+    /// `ZSTD_ldm_limitTableUpdate`/`ZSTD_ldm_fillFastTables` before it. Keeping the LDM fill on
+    /// the drained blocks writes table entries the reference never writes: on a 1 MiB prefix and a
+    /// 2 MiB source at level 1 the block after the last long match filled the slot with position
+    /// 1 048 498, and that changed the chosen offset from 1200 to 621.
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.pos >= self.seqs.len()
+    }
+
+    /// `maybeSplitSequence` + `ZSTD_ldm_skipSequences`, for one block.
+    ///
+    /// Returns the sequences this block can take, in block-relative coordinates. A sequence that
+    /// does not fit is cut at the block's end; when less than `min_match` would remain it becomes
+    /// literals and its tail is folded into the next sequence, exactly as the reference does.
+    pub(crate) fn take_block(
+        &mut self,
+        block_len: usize,
+        min_match: usize,
+    ) -> alloc::vec::Vec<RawSeq> {
+        let mut out = alloc::vec::Vec::new();
+        let mut consumed = 0usize;
+        while consumed < block_len && self.pos < self.seqs.len() {
+            let sequence = self.seqs[self.pos];
+            let span = sequence.lit_length as usize + sequence.match_length as usize;
+            let remaining = block_len - consumed;
+            if remaining >= span {
+                self.pos += 1;
+                out.push(sequence);
+                consumed += span;
+                continue;
+            }
+            let mut partial = sequence;
+            if remaining <= sequence.lit_length as usize {
+                partial.offset = 0;
+            } else {
+                partial.match_length = (remaining - sequence.lit_length as usize) as u32;
+                if (partial.match_length as usize) < min_match {
+                    partial.offset = 0;
+                }
+            }
+            self.skip_sequences(remaining, min_match);
+            if partial.offset != 0 {
+                out.push(partial);
+            }
+            break;
+        }
+        out
+    }
+
+    /// `ZSTD_ldm_skipSequences`: drop `src_size` bytes from the front of the store, mutating the
+    /// sequence it lands in and folding a too-short remainder into its successor.
+    fn skip_sequences(&mut self, mut src_size: usize, min_match: usize) {
+        while src_size > 0 && self.pos < self.seqs.len() {
+            let seq = &mut self.seqs[self.pos];
+            if src_size <= seq.lit_length as usize {
+                seq.lit_length -= src_size as u32;
+                return;
+            }
+            src_size -= seq.lit_length as usize;
+            seq.lit_length = 0;
+            if src_size < seq.match_length as usize {
+                seq.match_length -= src_size as u32;
+                if (seq.match_length as usize) < min_match {
+                    if self.pos + 1 < self.seqs.len() {
+                        let tail = self.seqs[self.pos].match_length;
+                        self.seqs[self.pos + 1].lit_length += tail;
+                    }
+                    self.pos += 1;
+                }
+                return;
+            }
+            src_size -= seq.match_length as usize;
+            seq.match_length = 0;
+            self.pos += 1;
+        }
+    }
+}
+
 /// `ldmEntry_t`: where a `minMatchLength`-byte string starts, plus the top half of its XXH64.
 #[derive(Copy, Clone, Default, Debug)]
 struct LdmEntry {
@@ -533,6 +630,59 @@ impl LdmState {
     /// `window.base`. Entries from earlier blocks stay in the table, which is what makes the match
     /// reach further back than the level's window.
     pub(crate) fn generate(
+        &mut self,
+        window: &[u8],
+        base: usize,
+        block_start: usize,
+        block_end: usize,
+    ) -> alloc::vec::Vec<RawSeq> {
+        self.generate_chunk(window, base, block_start, block_end)
+    }
+
+    /// `ZSTD_ldm_generateSequences` over a whole **job**, in `1 << 20`-byte chunks.
+    ///
+    /// The reference's wrapper is not a formality: it calls the finder once per 1 MiB chunk and
+    /// carries the trailing literals of a chunk into the first sequence of the next one. The
+    /// rolling hash restarts at every chunk, so the split points after a boundary differ from a
+    /// single pass - and in the multithreaded layout this is the call the serial LDM thread makes
+    /// over the whole job, before the block compressor sees any of it. A 2 MiB job has two chunks;
+    /// a 128 KiB single-threaded block has one, which is why the single-threaded frames are
+    /// unchanged by this.
+    pub(crate) fn generate_job(
+        &mut self,
+        window: &[u8],
+        base: usize,
+        start: usize,
+        end: usize,
+    ) -> alloc::vec::Vec<RawSeq> {
+        const MAX_CHUNK_SIZE: usize = 1 << 20;
+        let mut out = alloc::vec::Vec::new();
+        let mut leftover = 0u32;
+        let mut chunk_start = start;
+        while chunk_start < end {
+            let chunk_end = (chunk_start + MAX_CHUNK_SIZE).min(end);
+            let chunk_len = chunk_end - chunk_start;
+            let mut seqs = self.generate_chunk(window, base, chunk_start, chunk_end);
+            let consumed: usize = seqs
+                .iter()
+                .map(|seq| seq.lit_length as usize + seq.match_length as usize)
+                .sum();
+            // The reference's leftover accounting: trailing literals are prepended to the next
+            // chunk's first sequence, or accumulated when a chunk has none.
+            if !seqs.is_empty() {
+                seqs[0].lit_length += leftover;
+                leftover = (chunk_len - consumed) as u32;
+                out.append(&mut seqs);
+            } else {
+                leftover += chunk_len as u32;
+            }
+            chunk_start = chunk_end;
+        }
+        out
+    }
+
+    /// `ZSTD_ldm_generateSequences_internal` for one chunk.
+    fn generate_chunk(
         &mut self,
         window: &[u8],
         base: usize,

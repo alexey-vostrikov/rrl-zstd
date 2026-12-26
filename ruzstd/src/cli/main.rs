@@ -616,7 +616,6 @@ const PARAMETER_OUT_OF_BOUND: &str = "Parameter is out of bound";
 /// no file size to derive the window from, so the caller has to pledge one with `--stream-size`.
 /// The reference prints it as EXM_THROW's `zstd: error 42 : ... ` and exits with 42.
 const PATCH_FROM_STDIN: &str = "Using --patch-from with stdin requires --stream-size";
-
 /// `programs/fileio.c:110`: the window an adaptive run takes when the caller named neither `--long`
 /// nor `--zstd=wlog=`. Eight megabytes, and it does reach the frame - see the note in
 /// `compress_file`.
@@ -2252,6 +2251,10 @@ fn compress(
     // compression. The frame then decodes only when the caller supplies the same dictionary, which
     // is the reference's contract for the flag and why it is legal to write such a frame.
     if let Some((prefix, patch_size)) = patch.take() {
+        // The prefix is history before the window and LDM parameters are derived, because
+        // `ZSTD_adjustCParams_internal` measures the window clamp against `srcSize + dictSize`:
+        // a patch file larger than its source is the case where that sum decides the window.
+        compressor.set_prefix(prefix);
         // `FIO_adjustParamsForPatchFromMode` (`fileio.c:1448`). The window is the bit length of
         // the *source*: a prefix can only be reached as far back as the source's own window
         // allows, so asking for the patch's size would advertise memory the frame cannot use.
@@ -2281,7 +2284,6 @@ fn compress(
         // sets the long-distance parameters first and the window second, and the window it
         // states is the one from the formula - 64 KiB for a 50 KB source.
         compressor.set_window_log(file_window_log);
-        compressor.set_prefix(prefix);
     } else if let Some(path) = &options.dictionary {
         let dictionary = load_dictionary(path)?;
         let id = if options.no_dict_id {

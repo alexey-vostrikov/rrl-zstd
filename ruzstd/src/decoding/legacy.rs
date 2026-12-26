@@ -1763,7 +1763,16 @@ fn read_huffman_table(
     block_index: usize,
     section_offset: u64,
 ) -> Result<usize, Error> {
-    let header = source[0];
+    let header = match source.first() {
+        Some(&header) => header,
+        None => {
+            return Err(Error::Corrupt {
+                block_index,
+                offset: section_offset,
+                reason: "empty legacy Huffman table description",
+            })
+        }
+    };
     if header >= 242 {
         // HUF_readStats: static int l[14] = { 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 127, 128 };
         const RLE_WEIGHT_COUNTS: [usize; 14] = [1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 127, 128];

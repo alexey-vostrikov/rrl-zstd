@@ -20525,4 +20525,1731 @@ mod mutation_debt {
             assert_eq!(expected, got, "add_data boundary scenario {index}");
         }
     }
+    // ---- opt / ldm / btree golden batteries ------------------------------------------------
+
+    fn opt_battery_mixed(len: usize, seed: u64) -> alloc::vec::Vec<u8> {
+        let mut data = battery_xorshift(seed, len);
+        let mut i = 0usize;
+        while i + 160 < len {
+            let src = 16 + (i * 13) % (len / 3);
+            let dst = i + 64;
+            let n = 24 + (i % 73);
+            if dst + n <= len && src + n <= dst {
+                battery_plant(&mut data, dst, src, n);
+            }
+            i += 97;
+        }
+        data
+    }
+
+    fn opt_run_digest(
+        params: &CompressionParameters,
+        blocks: &[&[u8]],
+        setup: impl FnOnce(&mut MatchGeneratorDriver),
+    ) -> u64 {
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+        driver.reset_with(params);
+        setup(&mut driver);
+        let mut acc = 0xcbf2_9ce4_8422_2325u64;
+        for block in blocks {
+            let mut space = driver.get_next_space();
+            space.clear();
+            space.extend_from_slice(block);
+            driver.commit_space(space);
+            let mut seqs = alloc::vec::Vec::new();
+            {
+                let mut cb = |seq: Sequence<'_>| match seq {
+                    Sequence::Triple {
+                        literals,
+                        offset,
+                        match_len,
+                        off_base,
+                    } => seqs.push((literals.len(), offset, match_len, off_base.unwrap_or(0))),
+                    Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0, 0)),
+                };
+                driver.match_generator.start_matching_opt(&mut cb);
+            }
+            acc = fnv(acc, &digest_sequences(&seqs).to_le_bytes());
+            acc = fnv(
+                acc,
+                &all_state_digest(&driver.match_generator).to_le_bytes(),
+            );
+        }
+        acc
+    }
+
+    fn opt_params(
+        strategy: crate::encoding::parameters::Strategy,
+        mls: usize,
+        search_log: u32,
+        target: u32,
+        hash_log: u32,
+        chain_log: u32,
+    ) -> CompressionParameters {
+        let mut params = test_params(
+            strategy,
+            false,
+            Some(hash_log),
+            Some(chain_log),
+            Some(search_log),
+        );
+        params.min_match = mls;
+        params.target_length = Some(target);
+        params
+    }
+
+    #[test]
+    fn opt_battery_pins_parser_state_and_sequences() {
+        use crate::encoding::parameters::Strategy;
+        let random700 = opt_battery_mixed(700, 0x51);
+        let periodic = battery_periodic(0x52, 7, 800);
+        let mixed = opt_battery_mixed(1000, 0x53);
+        let runs = battery_periodic(0x54, 3, 500);
+        let flat = alloc::vec![b'a'; 400];
+        let datasets: [&[u8]; 5] = [&random700, &periodic, &mixed, &runs, &flat];
+        let mut digests = alloc::vec::Vec::new();
+
+        let scenarios: [(Strategy, usize, u32, u32, u32, u32, usize); 20] = [
+            (Strategy::BtOpt, 4, 4, 32, 10, 10, 0),
+            (Strategy::BtOpt, 4, 4, 256, 10, 10, 1),
+            (Strategy::BtOpt, 4, 4, 4095, 10, 10, 2),
+            (Strategy::BtOpt, 4, 4, 0, 10, 10, 2),
+            (Strategy::BtOpt, 3, 6, 64, 10, 10, 2),
+            (Strategy::BtOpt, 4, 0, 16, 10, 10, 2),
+            (Strategy::BtOpt, 4, 8, 128, 10, 10, 4),
+            (Strategy::BtUltra, 4, 4, 32, 10, 10, 0),
+            (Strategy::BtUltra, 4, 4, 64, 10, 10, 2),
+            (Strategy::BtUltra, 4, 4, 256, 10, 10, 1),
+            (Strategy::BtUltra, 4, 4, 10000, 10, 10, 2),
+            (Strategy::BtUltra, 3, 5, 64, 10, 10, 2),
+            (Strategy::BtUltra, 4, 2, 48, 12, 12, 2),
+            (Strategy::BtUltra, 4, 4, 8, 10, 10, 2),
+            (Strategy::BtUltra, 4, 4, 16, 8, 8, 3),
+            (Strategy::BtUltra2, 4, 4, 128, 10, 10, 2),
+            (Strategy::BtUltra2, 4, 4, 32, 10, 10, 0),
+            (Strategy::BtUltra2, 3, 4, 64, 10, 10, 1),
+            (Strategy::BtUltra2, 4, 6, 8, 9, 9, 3),
+            (Strategy::BtUltra2, 4, 4, 256, 10, 10, 4),
+        ];
+        for &(strategy, mls, search_log, target, hash_log, chain_log, ds) in &scenarios {
+            let params = opt_params(strategy, mls, search_log, target, hash_log, chain_log);
+            let acc = opt_run_digest(&params, &[datasets[ds]], |_| {});
+            digests.push(acc);
+        }
+
+        // Multi-block state across three commits.
+        let params = opt_params(Strategy::BtUltra, 4, 4, 64, 10, 10);
+        let block1 = &mixed[..300];
+        let block2 = &mixed[300..650];
+        let block3 = &mixed[650..];
+        digests.push(opt_run_digest(&params, &[block1, block2, block3], |_| {}));
+
+        // Streaming slides: a 256-byte window over 256-byte blocks hits the periodic refill.
+        {
+            let mut params = opt_params(Strategy::BtUltra, 4, 4, 64, 10, 10);
+            params.window_log = 8;
+            let data = battery_periodic(0x56, 9, 256 * 3);
+            let mut driver = MatchGeneratorDriver::new(256, 1);
+            driver.reset_with(&params);
+            let mut acc = 0xcbf2_9ce4_8422_2325u64;
+            for block in [&data[..256], &data[256..512], &data[512..]] {
+                let mut space = driver.get_next_space();
+                space.clear();
+                space.extend_from_slice(block);
+                driver.commit_space(space);
+                let mut seqs = alloc::vec::Vec::new();
+                {
+                    let mut cb = |seq: Sequence<'_>| match seq {
+                        Sequence::Triple {
+                            literals,
+                            offset,
+                            match_len,
+                            off_base,
+                        } => seqs.push((literals.len(), offset, match_len, off_base.unwrap_or(0))),
+                        Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0, 0)),
+                    };
+                    driver.match_generator.start_matching_opt(&mut cb);
+                }
+                acc = fnv(acc, &digest_sequences(&seqs).to_le_bytes());
+                acc = fnv(
+                    acc,
+                    &all_state_digest(&driver.match_generator).to_le_bytes(),
+                );
+            }
+            digests.push(acc);
+        }
+
+        // Attached dictionary tree and history-only dictionary.
+        {
+            let mut dict = battery_periodic(0x57, 11, 360);
+            let phrase = &mixed[120..260];
+            dict[40..180].copy_from_slice(phrase);
+            let source: alloc::vec::Vec<u8> = mixed[..420].to_vec();
+            for (attach, as_dictionary, is_prefix) in [(true, true, false), (false, false, false)] {
+                let params = opt_params(Strategy::BtUltra, 4, 4, 64, 10, 10);
+                let acc = opt_run_digest(&params, &[&source], |driver| {
+                    driver.set_dictionary_parameters(params);
+                    driver.load_dictionary_content(&dict, is_prefix, as_dictionary, attach);
+                });
+                digests.push(acc);
+            }
+        }
+
+        // LDM candidates offered to the optimal parser.
+        {
+            use crate::encoding::ldm::LdmParams;
+            let mut data = battery_periodic(0x58, 33, 700);
+            battery_plant(&mut data, 380, 20, 90);
+            let mut ldm = LdmParams::new(16);
+            ldm.adjust(8);
+            ldm.hash_log = 8;
+            ldm.hash_rate_log = 3;
+            ldm.min_match_length = 16;
+            ldm.bucket_size_log = 2;
+            for (strategy, mls, target) in [
+                (Strategy::BtOpt, 4, 64u32),
+                (Strategy::BtUltra, 4, 64),
+                (Strategy::BtUltra2, 3, 32),
+            ] {
+                let params = opt_params(strategy, mls, 4, target, 10, 10);
+                let acc = opt_run_digest(&params, &[&data], |driver| {
+                    driver.set_ldm(Some(ldm));
+                });
+                digests.push(acc);
+            }
+        }
+
+        // Direct opt_pass with an explicit LDM store, including invalid and boundary sequences.
+        for (strategy, mls) in [(Strategy::BtOpt, 4), (Strategy::BtUltra, 3)] {
+            let params = opt_params(strategy, mls, 4, 64, 10, 10);
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            driver.reset_with(&params);
+            let mut space = driver.get_next_space();
+            space.clear();
+            space.extend_from_slice(&mixed);
+            driver.commit_space(space);
+            let raw = [
+                RawSeq {
+                    lit_length: 10,
+                    match_length: 40,
+                    offset: 32,
+                },
+                RawSeq {
+                    lit_length: 0,
+                    match_length: 20,
+                    offset: 10,
+                },
+                RawSeq {
+                    lit_length: 5,
+                    match_length: 0,
+                    offset: 4,
+                },
+                RawSeq {
+                    lit_length: 4,
+                    match_length: 25,
+                    offset: 23,
+                },
+                RawSeq {
+                    lit_length: 6,
+                    match_length: 18,
+                    offset: 64,
+                },
+                RawSeq {
+                    lit_length: 900,
+                    match_length: 10,
+                    offset: 5,
+                },
+            ];
+            let mut seqs = alloc::vec::Vec::new();
+            {
+                let mut cb = |seq: Sequence<'_>| match seq {
+                    Sequence::Triple {
+                        literals,
+                        offset,
+                        match_len,
+                        off_base,
+                    } => seqs.push((literals.len(), offset, match_len, off_base.unwrap_or(0))),
+                    Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0, 0)),
+                };
+                driver
+                    .match_generator
+                    .opt_pass(&mut cb, Some(raw.as_slice()));
+            }
+            let mut acc = all_state_digest(&driver.match_generator);
+            acc = fnv(acc, &digest_sequences(&seqs).to_le_bytes());
+            digests.push(acc);
+        }
+
+        // Small and empty blocks: the early returns of opt_pass.
+        for len in [1usize, 5, 7, 8, 9, 12] {
+            let data = battery_xorshift(0x59, len);
+            let params = opt_params(Strategy::BtUltra, 4, 4, 64, 10, 10);
+            digests.push(opt_run_digest(&params, &[&data], |_| {}));
+        }
+        // No window and a zero-length window entry.
+        {
+            let mut g = MatchGenerator::new(1024);
+            let mut seqs = alloc::vec::Vec::new();
+            {
+                let mut cb = |seq: Sequence<'_>| match seq {
+                    Sequence::Literals { literals } => seqs.push(literals.len()),
+                    Sequence::Triple { .. } => seqs.push(usize::MAX),
+                };
+                g.opt_pass(&mut cb, None);
+            }
+            digests.push(fnv(
+                all_state_digest(&g),
+                &digest_sequences(&[]).to_le_bytes(),
+            ));
+            assert!(seqs.is_empty());
+            let mut g = MatchGenerator::new(1024);
+            g.window.push(WindowEntry {
+                data: alloc::vec::Vec::new(),
+                suffixes: SuffixStore::with_capacity(16),
+                base_offset: 0,
+            });
+            g.last_entry_len = 0;
+            let mut seqs = alloc::vec::Vec::new();
+            {
+                let mut cb = |seq: Sequence<'_>| match seq {
+                    Sequence::Literals { literals } => seqs.push(literals.len()),
+                    Sequence::Triple { .. } => seqs.push(usize::MAX),
+                };
+                g.opt_pass(&mut cb, None);
+            }
+            assert!(seqs.is_empty());
+            digests.push(all_state_digest(&g));
+        }
+
+        let expected: [u64; 37] = [
+            590240607388367369,
+            4762118430948165298,
+            18273644276635583700,
+            18273644276635583700,
+            5992574715718820655,
+            9005545773336290577,
+            7315301724092094810,
+            590240607388367369,
+            18273644276635583700,
+            4762118430948165298,
+            18273644276635583700,
+            5992574715718820655,
+            7071779161716215198,
+            18273644276635583700,
+            6156321366451059572,
+            18273644276635583700,
+            212158261298180213,
+            12886506089208085874,
+            16326479013648980223,
+            1094334591432220663,
+            13582872245480574219,
+            10911634566279318758,
+            10769659980516049642,
+            11847118128359753094,
+            2018180383737365406,
+            2018180383737365406,
+            3437938873475158065,
+            13413661104705580315,
+            12536904484257927412,
+            14705074950720957840,
+            11968814161777543478,
+            5400253191113503571,
+            11624353150521583102,
+            17149884846401601167,
+            8834055508580783276,
+            2773889772093280931,
+            6260018720094666003,
+        ];
+        assert_eq!(expected.as_slice(), digests.as_slice());
+    }
+
+    fn ldm_fast_call(
+        fast: &mut FastWindow,
+        rep: &mut [u32; 3],
+        ldm: &mut crate::encoding::ldm::LdmState,
+        job: &mut Option<crate::encoding::ldm::RawSeqStore>,
+        min_match: usize,
+    ) -> u64 {
+        let mut seqs = alloc::vec::Vec::new();
+        let cursor = {
+            let mut flat = FlatWindow::Fast(fast);
+            let mut cb = |seq: Sequence<'_>| match seq {
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    off_base,
+                } => seqs.push((literals.len(), offset, match_len, off_base.unwrap_or(0))),
+                Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0, 0)),
+            };
+            MatchGenerator::ldm_over_flat(&mut flat, ldm, job, min_match, rep, &mut cb)
+        };
+        digest_fast_range(fast, *rep, cursor, &seqs)
+    }
+
+    fn ldm_dfast_call(
+        dfast: &mut DFastWindow,
+        rep: &mut [u32; 3],
+        ldm: &mut crate::encoding::ldm::LdmState,
+        job: &mut Option<crate::encoding::ldm::RawSeqStore>,
+        min_match: usize,
+    ) -> u64 {
+        let mut seqs = alloc::vec::Vec::new();
+        let cursor = {
+            let mut flat = FlatWindow::DFast(dfast);
+            let mut cb = |seq: Sequence<'_>| match seq {
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    off_base,
+                } => seqs.push((literals.len(), offset, match_len, off_base.unwrap_or(0))),
+                Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0, 0)),
+            };
+            MatchGenerator::ldm_over_flat(&mut flat, ldm, job, min_match, rep, &mut cb)
+        };
+        digest_dfast_range(dfast, *rep, cursor, &seqs)
+    }
+
+    fn ldm_fast_window_with(
+        data: &[u8],
+        prefix: &[u8],
+        dropped: usize,
+        extra_zeros: usize,
+    ) -> FastWindow {
+        let mut buf = alloc::vec![0u8; extra_zeros];
+        buf.extend_from_slice(prefix);
+        buf.extend_from_slice(data);
+        let mut fast = fast_window_for(buf, dropped, data.len(), 1 << 16);
+        fast.next_to_update = dropped + fast.buf.len() - data.len();
+        fast
+    }
+
+    fn ldm_dfast_window_with(
+        data: &[u8],
+        prefix: &[u8],
+        dropped: usize,
+        extra_zeros: usize,
+        contiguous: bool,
+    ) -> DFastWindow {
+        let mut buf = alloc::vec![0u8; extra_zeros];
+        buf.extend_from_slice(prefix);
+        buf.extend_from_slice(data);
+        let block_start = extra_zeros + prefix.len();
+        let mut dfast = dfast_window_for(buf, dropped, data.len(), 1 << 16, (6, 6));
+        dfast.frame_start = dropped + extra_zeros;
+        dfast.segment_start = dropped + block_start;
+        dfast.frame_opens = false;
+        dfast.contiguous = contiguous;
+        dfast.next_to_update = dropped + block_start;
+        dfast
+    }
+
+    fn ldm_raws(items: &[(u32, u32, u32)]) -> Option<crate::encoding::ldm::RawSeqStore> {
+        Some(crate::encoding::ldm::RawSeqStore::new(
+            items
+                .iter()
+                .map(|&(lit_length, match_length, offset)| RawSeq {
+                    lit_length,
+                    match_length,
+                    offset,
+                })
+                .collect(),
+        ))
+    }
+
+    #[test]
+    fn ldm_battery_pins_flat_and_nonflat_walks() {
+        let data = ldm_data(160);
+        let mut digests = alloc::vec::Vec::new();
+
+        // Fast flat window: valid sequences with literals, zero literals, and tail.
+        for raws in [
+            alloc::vec![(4u32, 10u32, 8u32), (3, 20, 6), (5, 15, 4)],
+            alloc::vec![(0, 8, 4), (0, 12, 9), (0, 5, 5)],
+            alloc::vec![(2, 6, 4), (0, 0, 3), (0, 5, 0), (5, 5, 4)],
+        ] {
+            let mut fast = ldm_fast_window_with(&data, &[], 0, 2);
+            let mut ldm = dummy_ldm();
+            let mut rep = [1u32, 4, 8];
+            let mut job = ldm_raws(&raws);
+            digests.push(ldm_fast_call(&mut fast, &mut rep, &mut ldm, &mut job, 5));
+        }
+        // Exact block end, and > block end (break) for the fast window.
+        {
+            let small = &data[..30];
+            let mut fast = ldm_fast_window_with(small, &[], 0, 2);
+            let mut ldm = dummy_ldm();
+            let mut rep = [1u32, 4, 8];
+            let mut job = ldm_raws(&[(6, 10, 4), (4, 10, 5)]);
+            digests.push(ldm_fast_call(&mut fast, &mut rep, &mut ldm, &mut job, 5));
+            let mut fast = ldm_fast_window_with(small, &[], 0, 2);
+            let mut ldm = dummy_ldm();
+            let mut rep = [1u32, 4, 8];
+            let mut job = ldm_raws(&[(10, 5, 3), (2, 4, 5)]);
+            digests.push(ldm_fast_call(&mut fast, &mut rep, &mut ldm, &mut job, 5));
+            let mut fast = ldm_fast_window_with(small, &[], 0, 2);
+            let mut ldm = dummy_ldm();
+            let mut rep = [1u32, 4, 8];
+            let mut job = ldm_raws(&[(40, 4, 3)]);
+            digests.push(ldm_fast_call(&mut fast, &mut rep, &mut ldm, &mut job, 5));
+        }
+        // Nonzero dropped and a prefix in the buffer.
+        {
+            let prefix = battery_periodic(0x61, 32, 64);
+            let mut fast = ldm_fast_window_with(&data, &prefix, 64, 2);
+            let mut ldm = dummy_ldm();
+            let mut rep = [1u32, 4, 8];
+            let mut job = ldm_raws(&[(4, 12, 20), (8, 9, 7)]);
+            digests.push(ldm_fast_call(&mut fast, &mut rep, &mut ldm, &mut job, 5));
+            let mut fast = ldm_fast_window_with(&data, &prefix, 64, 2);
+            let mut ldm = dummy_ldm();
+            let mut rep = [1u32, 4, 8];
+            let mut job = None;
+            digests.push(ldm_fast_call(&mut fast, &mut rep, &mut ldm, &mut job, 16));
+        }
+        // Job None: generated from a filled table over a repetitive prefix.
+        {
+            let prefix = battery_periodic(0x62, 64, 128);
+            let mut block = battery_periodic(0x62, 64, 256);
+            for k in 0..70 {
+                block[100 + k] = block[20 + k];
+            }
+            let mut fast = ldm_fast_window_with(&block, &prefix, 0, 2);
+            let mut ldm = dummy_ldm();
+            let start = 2 + prefix.len();
+            let end = start + block.len();
+            ldm.fill_hash_table(&fast.buf, 0, 2, start);
+            fast.next_to_update = start;
+            let mut rep = [1u32, 4, 8];
+            let mut job = None;
+            let d1 = ldm_fast_call(&mut fast, &mut rep, &mut ldm, &mut job, 16);
+            let mut buf2 = fast.buf.clone();
+            buf2.extend_from_slice(&block);
+            let mut fast2 = fast_window_for(buf2, 0, block.len(), 1 << 16);
+            fast2.next_to_update = end;
+            let d2 = ldm_fast_call(&mut fast2, &mut rep, &mut ldm, &mut job, 16);
+            digests.push(fnv(d1, &d2.to_le_bytes()));
+        }
+        // Self-generated from periodic data without a prefix table.
+        {
+            let block = battery_periodic(0x63, 48, 320);
+            let mut fast = ldm_fast_window_with(&block, &[], 0, 2);
+            let mut ldm = dummy_ldm();
+            ldm.params.min_match_length = 16;
+            fast.next_to_update = 2;
+            let mut rep = [1u32, 4, 8];
+            let mut job = None;
+            digests.push(ldm_fast_call(&mut fast, &mut rep, &mut ldm, &mut job, 16));
+        }
+
+        // DFast flat window, same shapes.
+        for raws in [
+            alloc::vec![(4u32, 10u32, 8u32), (3, 20, 6), (5, 15, 4)],
+            alloc::vec![(0, 8, 4), (0, 12, 9), (0, 5, 5)],
+            alloc::vec![(2, 6, 4), (0, 0, 3), (0, 5, 0), (5, 5, 4)],
+        ] {
+            let mut dfast = ldm_dfast_window_with(&data, &[], 0, 2, false);
+            let mut ldm = dummy_ldm();
+            let mut rep = [1u32, 4, 8];
+            let mut job = ldm_raws(&raws);
+            digests.push(ldm_dfast_call(&mut dfast, &mut rep, &mut ldm, &mut job, 5));
+        }
+        {
+            let small = &data[..30];
+            for raws in [
+                alloc::vec![(6u32, 10u32, 4u32), (4, 10, 5)],
+                alloc::vec![(10, 5, 3), (2, 4, 5)],
+                alloc::vec![(40, 4, 3)],
+            ] {
+                let mut dfast = ldm_dfast_window_with(small, &[], 0, 2, true);
+                let mut ldm = dummy_ldm();
+                let mut rep = [1u32, 4, 8];
+                let mut job = ldm_raws(&raws);
+                digests.push(ldm_dfast_call(&mut dfast, &mut rep, &mut ldm, &mut job, 5));
+            }
+        }
+        {
+            let prefix = battery_periodic(0x64, 32, 64);
+            let mut dfast = ldm_dfast_window_with(&data, &prefix, 64, 2, false);
+            let mut ldm = dummy_ldm();
+            let mut rep = [1u32, 4, 8];
+            let mut job = ldm_raws(&[(4, 12, 20), (8, 9, 7)]);
+            digests.push(ldm_dfast_call(&mut dfast, &mut rep, &mut ldm, &mut job, 5));
+            let mut dfast = ldm_dfast_window_with(&data, &prefix, 64, 2, true);
+            let mut ldm = dummy_ldm();
+            let mut rep = [1u32, 4, 8];
+            let mut job = None;
+            digests.push(ldm_dfast_call(&mut dfast, &mut rep, &mut ldm, &mut job, 16));
+        }
+        {
+            let prefix = battery_periodic(0x65, 64, 128);
+            let block = battery_periodic(0x65, 64, 256);
+            let mut dfast = ldm_dfast_window_with(&block, &prefix, 0, 2, true);
+            let mut ldm = dummy_ldm();
+            ldm.params.min_match_length = 16;
+            ldm.fill_hash_table(&dfast.buf, 0, 2, 2 + prefix.len());
+            dfast.next_to_update = 2 + prefix.len();
+            let mut rep = [1u32, 4, 8];
+            let mut job = None;
+            digests.push(ldm_dfast_call(&mut dfast, &mut rep, &mut ldm, &mut job, 16));
+        }
+
+        // Non-flat start_matching_with_ldm: row+tree generator with explicit job sequences.
+        for raws in [
+            alloc::vec![(2u32, 6u32, 4u32), (1, 0, 7), (4, 5, 0)],
+            alloc::vec![(4, 12, 8), (0, 9, 4), (6, 10, 5)],
+            alloc::vec![(20, 8, 6), (3, 25, 4)],
+            alloc::vec![(200, 4, 3), (2, 4, 5)],
+            alloc::vec![(10, 12, 4), (0, 20, 0)],
+        ] {
+            let mut g = MatchGenerator::new(1024);
+            let mut row = RowFinder::new(8, 4, 5, 1024);
+            row.prepare();
+            g.row = Some(row);
+            let mut tree = BtTree::new(8, 8, 1024, 16);
+            tree.prepare();
+            g.bt = Some(tree);
+            g.min_match = 5;
+            g.add_data(data.clone(), SuffixStore::with_capacity(512), |_, _| {});
+            g.job_ldm = ldm_raws(&raws);
+            g.ldm = Some(dummy_ldm());
+            let mut seqs = alloc::vec::Vec::new();
+            {
+                let mut cb = |seq: Sequence<'_>| match seq {
+                    Sequence::Triple {
+                        literals,
+                        offset,
+                        match_len,
+                        off_base,
+                    } => seqs.push((literals.len(), offset, match_len, off_base.unwrap_or(0))),
+                    Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0, 0)),
+                };
+                g.start_matching_with_ldm(&mut cb);
+            }
+            let mut acc = all_state_digest(&g);
+            acc = fnv(acc, &digest_sequences(&seqs).to_le_bytes());
+            digests.push(acc);
+        }
+        // Non-flat job None: LDM generates long matches from a table.
+        {
+            let mut repeated = battery_periodic(0x66, 64, 260);
+            for k in 0..90 {
+                repeated[150 + k] = repeated[20 + k];
+            }
+            let mut g = MatchGenerator::new(1024);
+            g.min_match = 5;
+            g.add_data(repeated.clone(), SuffixStore::with_capacity(512), |_, _| {});
+            let mut ldm = dummy_ldm();
+            ldm.params.min_match_length = 16;
+            ldm.fill_hash_table(&g.flat, g.flat_dropped, 2, 2 + 100);
+            g.ldm = Some(ldm);
+            let mut seqs = alloc::vec::Vec::new();
+            {
+                let mut cb = |seq: Sequence<'_>| match seq {
+                    Sequence::Triple {
+                        literals,
+                        offset,
+                        match_len,
+                        off_base,
+                    } => seqs.push((literals.len(), offset, match_len, off_base.unwrap_or(0))),
+                    Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0, 0)),
+                };
+                g.start_matching_with_ldm(&mut cb);
+            }
+            let mut acc = all_state_digest(&g);
+            acc = fnv(acc, &digest_sequences(&seqs).to_le_bytes());
+            digests.push(acc);
+        }
+        // Flat dispatch through start_matching_with_ldm for both fast and dfast.
+        for use_dfast in [false, true] {
+            for raws in [
+                alloc::vec![(4u32, 8u32, 9u32)],
+                alloc::vec![(10, 10, 6), (0, 0, 3), (2, 5, 0)],
+                alloc::vec![(3, 8, 5), (4, 10, 4)],
+                alloc::vec![(300, 5, 2)],
+            ] {
+                let mut g = MatchGenerator::new(1 << 12);
+                if use_dfast {
+                    let mut dfast = DFastWindow::with_hash_logs(1 << 12, 5, 6, 6);
+                    dfast.frame_opens = false;
+                    g.dfast = Some(dfast);
+                } else {
+                    g.fast = Some(FastWindow::with_hash_log_and_step(1 << 12, 5, 6, true, 2));
+                }
+                g.min_match = 5;
+                g.ldm = Some(dummy_ldm());
+                g.job_ldm = ldm_raws(&raws);
+                g.add_data(data.clone(), SuffixStore::with_capacity(64), |_, _| {});
+                if let Some(fast) = g.fast.as_ref() {
+                    g.suffix_idx = fast.buf.len() - fast.cur_len;
+                }
+                let mut seqs = alloc::vec::Vec::new();
+                {
+                    let mut cb = |seq: Sequence<'_>| match seq {
+                        Sequence::Triple {
+                            literals,
+                            offset,
+                            match_len,
+                            off_base,
+                        } => seqs.push((literals.len(), offset, match_len, off_base.unwrap_or(0))),
+                        Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0, 0)),
+                    };
+                    g.start_matching_with_ldm(&mut cb);
+                }
+                let mut acc = all_state_digest(&g);
+                acc = fnv(acc, &digest_sequences(&seqs).to_le_bytes());
+                digests.push(acc);
+            }
+        }
+
+        let expected: [u64; 33] = [
+            4947904491567289854,
+            66108460919159405,
+            13854804860369853328,
+            7409724582146602384,
+            907433007330429741,
+            6327832958745157743,
+            6514002725424237217,
+            6994767823026754558,
+            4849232089949652477,
+            4830857235286125122,
+            6416098507539680873,
+            14567438713515734805,
+            3141765134822108931,
+            12617092638427461432,
+            5254554180948478045,
+            15592926297232697362,
+            4702634772203365559,
+            4965982545945551872,
+            3043974474219509352,
+            5890599849707893946,
+            15292694025814846935,
+            11024217863838179485,
+            3689112725248151089,
+            9980154342129474900,
+            527325095585282266,
+            13537415853497568559,
+            3748389736537746646,
+            15196291736795813864,
+            2456704218803421507,
+            7789817762236743662,
+            18250385909151101885,
+            15881889763536430602,
+            12071711049870110783,
+        ];
+        assert_eq!(expected.as_slice(), digests.as_slice());
+    }
+
+    fn btree_mixed_data(len: usize, seed: u64) -> alloc::vec::Vec<u8> {
+        let mut d = battery_xorshift(seed, len);
+        let mut x = seed ^ 0x1234_5678_9abc_def0;
+        for _ in 0..24 {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let src = 8 + ((x >> 17) as usize) % (len / 3).max(1);
+            let dst = src + 32 + ((x >> 33) as usize) % (len / 3).max(1);
+            let n = 4 + ((x >> 49) as usize) % 72;
+            if dst + n <= len && src + n <= dst {
+                battery_plant(&mut d, dst, src, n);
+            }
+        }
+        d
+    }
+
+    fn bt_ready(hash_log: u32, chain_log: u32, window: usize, window_log: u32) -> BtTree {
+        let mut tree = BtTree::new(hash_log, chain_log, window, window_log);
+        tree.prepare();
+        tree.dict_limit = 0;
+        tree
+    }
+
+    fn gall_run(
+        data: &[u8],
+        tree: &mut BtTree,
+        positions: &[usize],
+        nb: u32,
+        mls: usize,
+        reps: &[[u32; 3]],
+        beat: u32,
+        suff: u32,
+    ) -> u64 {
+        let mut acc = 0xcbf2_9ce4_8422_2325u64;
+        for (i, &pos) in positions.iter().enumerate() {
+            let rep = reps[i % reps.len()];
+            let ll0 = i % 3 == 0;
+            let s = if i % 5 == 0 { suff } else { 100_000 };
+            let mut out = alloc::vec::Vec::new();
+            let n = tree.get_all_matches(data, pos, nb, mls, rep, ll0, beat, s, &mut out);
+            acc = fnv(acc, &(n as u64).to_le_bytes());
+            let triples: alloc::vec::Vec<(u32, u32, u32)> = out
+                .iter()
+                .map(|m| (m.off_base, m.offset, m.length))
+                .collect();
+            acc = fnv(acc, &bt_digest(tree, &triples).to_le_bytes());
+        }
+        acc
+    }
+
+    fn bm_run(
+        data: &[u8],
+        tree: &mut BtTree,
+        positions: &[usize],
+        nb: u32,
+        mls: usize,
+        end_mode: u8,
+    ) -> u64 {
+        let mut acc = 0xcbf2_9ce4_8422_2325u64;
+        for &pos in positions {
+            let end = match end_mode {
+                0 => data.len(),
+                1 => (pos + 50).min(data.len()),
+                2 => (pos + mls).min(data.len()),
+                _ => pos.min(data.len()),
+            };
+            let best = tree.best_match_within(data, pos, end, nb, mls);
+            let pair = best
+                .map(|(o, l)| alloc::vec![o as u32, l as u32])
+                .unwrap_or_default();
+            acc = fnv(acc, &bt_digest(tree, &[]).to_le_bytes());
+            acc = digest_u32s(acc, &pair);
+        }
+        acc
+    }
+
+    #[test]
+    fn btree_battery_pins_get_all_matches_and_best_match() {
+        let d1 = btree_mixed_data(620, 0x71);
+        let d2 = btree_mixed_data(420, 0x72);
+        let d3 = btree_mixed_data(320, 0x73);
+        let per = battery_periodic(0x74, 8, 240);
+        let mut digests = alloc::vec::Vec::new();
+
+        // get_all_matches: dense and sparse walks, budgets, beats, sufficient lengths.
+        let mut tree = bt_ready(8, 8, 1 << 16, 16);
+        let pos: alloc::vec::Vec<usize> = (20..600).step_by(3).collect();
+        digests.push(gall_run(
+            &d1,
+            &mut tree,
+            &pos,
+            16,
+            4,
+            &[[1, 4, 8], [16, 32, 64], [0, 3, 7]],
+            0,
+            1000,
+        ));
+        let mut tree = bt_ready(8, 8, 1 << 16, 16);
+        let pos: alloc::vec::Vec<usize> = (60..220).collect();
+        digests.push(gall_run(
+            &d1,
+            &mut tree,
+            &pos,
+            3,
+            4,
+            &[[1, 4, 8], [0, 0, 0], [500000, 2, 3]],
+            4,
+            12,
+        ));
+        let mut tree = bt_ready(7, 6, 128, 8);
+        let pos: alloc::vec::Vec<usize> = (10..410).collect();
+        digests.push(gall_run(&d2, &mut tree, &pos, 8, 4, &[[1, 8, 16]], 0, 1000));
+        // mls == 3 with HC3, both beats and sufficient lengths.
+        for (beat, suff) in [(0u32, 1000u32), (5, 10)] {
+            let mut tree = bt_ready(7, 7, 1 << 16, 16);
+            let pos: alloc::vec::Vec<usize> = (10..300).step_by(2).collect();
+            digests.push(gall_run(
+                &d3,
+                &mut tree,
+                &pos,
+                8,
+                3,
+                &[[1, 4, 8], [16, 0, 0]],
+                beat,
+                suff,
+            ));
+        }
+        // Dictionary bounds, base shift and trim.
+        {
+            let mut tree = bt_ready(7, 7, 1 << 16, 8);
+            tree.base = 10;
+            tree.dict_limit = 10;
+            tree.dict_low = 12;
+            tree.dict_end = 20;
+            tree.next_to_update = 10;
+            tree.next_to_update3 = 10;
+            let pos: alloc::vec::Vec<usize> = (30..290).step_by(2).collect();
+            digests.push(gall_run(&d3, &mut tree, &pos, 8, 4, &[[1, 4, 8]], 0, 1000));
+        }
+        {
+            let mut tree = bt_ready(7, 7, 1 << 16, 16);
+            let pos: alloc::vec::Vec<usize> = (10..200).step_by(2).collect();
+            let first = gall_run(&d3[..250], &mut tree, &pos, 12, 4, &[[1, 4, 8]], 0, 1000);
+            tree.trim_front(17);
+            let second = gall_run(
+                &d3,
+                &mut tree,
+                &[210, 220, 230, 240, 250, 260],
+                12,
+                4,
+                &[[1, 4, 8]],
+                0,
+                1000,
+            );
+            digests.push(fnv(first, &second.to_le_bytes()));
+        }
+        // Repeat-code directed cases.
+        {
+            let mut data = battery_xorshift(0x75, 300);
+            let period: alloc::vec::Vec<u8> = (0..10u8).map(|i| b'a' + i).collect();
+            for i in 100..220 {
+                data[i] = period[i % 10];
+            }
+            for (reps, ll0, suff) in [
+                (&[[10u32, 20, 30]][..], false, 1000u32),
+                (&[[10u32, 20, 30]][..], true, 1000),
+                (&[[11u32, 20, 30]][..], true, 1000),
+                (&[[0u32, 500, 5]][..], false, 1000),
+                (&[[10u32, 20, 30]][..], false, 10),
+            ] {
+                let mut tree = bt_ready(7, 7, 1 << 16, 16);
+                tree.next_to_update = 180;
+                let mut out = alloc::vec::Vec::new();
+                let n = tree.get_all_matches(&data, 180, 16, 4, reps[0], ll0, 0, suff, &mut out);
+                let triples: alloc::vec::Vec<(u32, u32, u32)> = out
+                    .iter()
+                    .map(|m| (m.off_base, m.offset, m.length))
+                    .collect();
+                let mut acc = fnv(0xcbf2_9ce4_8422_2325u64, &(n as u64).to_le_bytes());
+                acc = fnv(acc, &bt_digest(&tree, &triples).to_le_bytes());
+                digests.push(acc);
+            }
+            // Repeat reaching the end of the buffer returns immediately.
+            let short = data[..220].to_vec();
+            let mut tree = bt_ready(7, 7, 1 << 16, 16);
+            tree.next_to_update = 180;
+            let mut out = alloc::vec::Vec::new();
+            let n =
+                tree.get_all_matches(&short, 180, 16, 4, [10, 20, 30], false, 0, 1000, &mut out);
+            let triples: alloc::vec::Vec<(u32, u32, u32)> = out
+                .iter()
+                .map(|m| (m.off_base, m.offset, m.length))
+                .collect();
+            let mut acc = fnv(0xcbf2_9ce4_8422_2325u64, &(n as u64).to_le_bytes());
+            acc = fnv(acc, &bt_digest(&tree, &triples).to_le_bytes());
+            digests.push(acc);
+        }
+        // Skip, backwards child and too-short tail.
+        {
+            let mut tree = bt_ready(7, 7, 1 << 16, 16);
+            tree.next_to_update = 100;
+            let mut out = alloc::vec::Vec::new();
+            let n = tree.get_all_matches(&d3, 50, 8, 4, [1, 4, 8], false, 0, 1000, &mut out);
+            let mut acc = fnv(0xcbf2_9ce4_8422_2325u64, &(n as u64).to_le_bytes());
+            acc = fnv(acc, &bt_digest(&tree, &[]).to_le_bytes());
+            let n = tree.get_all_matches(&d3, 310, 8, 4, [1, 4, 8], false, 0, 1000, &mut out);
+            acc = fnv(acc, &(n as u64).to_le_bytes());
+            let h = fast_hash(&d3, 100, 4, tree.hash_log);
+            tree.next_to_update = 100;
+            tree.hash[h] = 100;
+            let n = tree.get_all_matches(&d3, 100, 8, 4, [1, 4, 8], false, 0, 1000, &mut out);
+            acc = fnv(acc, &(n as u64).to_le_bytes());
+            tree.next_to_update = 140;
+            let h = fast_hash(&d3, 140, 4, tree.hash_log);
+            tree.hash[h] = 145;
+            let n = tree.get_all_matches(&d3, 140, 8, 4, [1, 4, 8], false, 0, 1000, &mut out);
+            acc = fnv(acc, &(n as u64).to_le_bytes());
+            acc = fnv(acc, &bt_digest(&tree, &[]).to_le_bytes());
+            digests.push(acc);
+        }
+
+        // best_match_within: dense, sparse, small budget, segment end, small ring, mls 3.
+        let mut tree = bt_ready(8, 8, 1 << 16, 16);
+        let pos: alloc::vec::Vec<usize> = (20..600).collect();
+        digests.push(bm_run(&d1, &mut tree, &pos, 16, 4, 0));
+        let mut tree = bt_ready(8, 8, 1 << 16, 16);
+        let pos: alloc::vec::Vec<usize> = (20..600).step_by(7).collect();
+        digests.push(bm_run(&d1, &mut tree, &pos, 3, 4, 0));
+        let mut tree = bt_ready(8, 8, 1 << 16, 16);
+        let pos: alloc::vec::Vec<usize> = (100..420).collect();
+        digests.push(bm_run(&d2, &mut tree, &pos, 2, 4, 1));
+        let mut tree = bt_ready(7, 6, 64, 8);
+        let pos: alloc::vec::Vec<usize> = (10..395).collect();
+        digests.push(bm_run(&d2, &mut tree, &pos, 8, 4, 0));
+        let mut tree = bt_ready(7, 7, 1 << 16, 16);
+        let pos: alloc::vec::Vec<usize> = (10..300).step_by(2).collect();
+        digests.push(bm_run(&d3, &mut tree, &pos, 8, 3, 0));
+        let mut tree = bt_ready(7, 7, 1 << 16, 16);
+        digests.push(bm_run(&d3, &mut tree, &[50, 50, 51, 50, 200], 8, 4, 0));
+        let mut tree = bt_ready(7, 7, 1 << 16, 16);
+        let pos: alloc::vec::Vec<usize> = (10..235).collect();
+        digests.push(bm_run(&per, &mut tree, &pos, 2, 4, 0));
+        // End mode equality and empty end.
+        let mut tree = bt_ready(7, 7, 1 << 16, 16);
+        digests.push(bm_run(&d2, &mut tree, &[60, 61, 62, 200, 300], 8, 4, 2));
+        let mut tree = bt_ready(7, 7, 1 << 16, 16);
+        digests.push(bm_run(&d2, &mut tree, &[60, 61, 62], 8, 4, 3));
+
+        // Directed gain/sentinel case: a short collision incumbent then a longer match.
+        {
+            let mut data = battery_xorshift(0x76, 240);
+            let pos = 180usize;
+            let c1 = 20usize;
+            let c2 = 40usize;
+            let c3 = 80usize;
+            // Candidate 1 shares two bytes, then compares larger than the cursor.
+            data[c1] = data[pos];
+            data[c1 + 1] = data[pos + 1];
+            data[c1 + 2] = data[pos + 2].wrapping_add(1);
+            // Candidate 2 shares ten bytes, then compares smaller.
+            let tail2 = data[pos..pos + 10].to_vec();
+            data[c2..c2 + 10].copy_from_slice(&tail2);
+            data[c2 + 10] = data[pos + 10].wrapping_sub(1);
+            // Candidate 3 shares eleven bytes but is farther away.
+            let tail3 = data[pos..pos + 11].to_vec();
+            data[c3..c3 + 11].copy_from_slice(&tail3);
+            data[c3 + 11] = data[pos + 11].wrapping_sub(1);
+            for nb in [1u32, 2, 3, 8] {
+                let mut tree = bt_ready(7, 7, 1 << 16, 16);
+                tree.next_to_update = 170;
+                let mask = tree.mask;
+                let h = fast_hash(&data, pos, 4, tree.hash_log);
+                tree.hash[h] = c1 as u32;
+                tree.nodes[2 * (c1 & mask)] = c2 as u32;
+                tree.nodes[2 * (c2 & mask)] = c3 as u32;
+                let best = tree.best_match_within(&data, pos, data.len(), nb, 4);
+                let pair = best
+                    .map(|(o, l)| alloc::vec![o as u32, l as u32])
+                    .unwrap_or_default();
+                let mut acc = fnv(
+                    0xcbf2_9ce4_8422_2325u64,
+                    &bt_digest(&tree, &[]).to_le_bytes(),
+                );
+                acc = digest_u32s(acc, &pair);
+                digests.push(acc);
+            }
+            // Only the short collision: best is None while next_to_update still moves.
+            let mut tree = bt_ready(7, 7, 1 << 16, 16);
+            tree.next_to_update = 170;
+            let h = fast_hash(&data, pos, 4, tree.hash_log);
+            tree.hash[h] = c1 as u32;
+            tree.nodes[2 * (c1 & tree.mask)] = 0;
+            let best = tree.best_match_within(&data, pos, data.len(), 8, 4);
+            let mut acc = fnv(
+                0xcbf2_9ce4_8422_2325u64,
+                &bt_digest(&tree, &[]).to_le_bytes(),
+            );
+            acc = fnv(acc, &(best.is_some() as u64).to_le_bytes());
+            digests.push(acc);
+        }
+
+        let expected: [u64; 28] = [
+            13010696381568019117,
+            4254356194385537620,
+            16998597365514394248,
+            3208468923174040490,
+            15492632825345091789,
+            15881928912823393222,
+            1979303780715386351,
+            14762907145570853037,
+            8016144964905826294,
+            8016144964905826294,
+            17668986920850166040,
+            15621933141731468591,
+            15621933141731468591,
+            16562528510022678048,
+            2700993743576063430,
+            15811184725604769546,
+            5281815078274445910,
+            15555223565799043499,
+            3854254699504414853,
+            4582823196247081043,
+            13972608634585960499,
+            6893187765457015210,
+            6259391647033080179,
+            15764773591837059125,
+            15764773591837059125,
+            15764773591837059125,
+            15764773591837059125,
+            11363907890306516,
+        ];
+        assert_eq!(expected.as_slice(), digests.as_slice());
+    }
+
+    #[test]
+    fn btree_battery_pins_descend_and_dict_matches() {
+        let d1 = btree_mixed_data(620, 0x77);
+        let d2 = btree_mixed_data(420, 0x78);
+        let mut digests = alloc::vec::Vec::new();
+
+        // Sequential insert_bt1 over dense positions exercises descend's arithmetic.
+        {
+            let mut tree = bt_ready(8, 8, 1 << 16, 16);
+            let mut acc = 0xcbf2_9ce4_8422_2325u64;
+            for pos in 10..600usize {
+                let step = tree.insert_bt1(&d1, pos, pos, 32, 4, d1.len());
+                acc = fnv(acc, &(step as u64).to_le_bytes());
+                acc = fnv(acc, &bt_digest(&tree, &[]).to_le_bytes());
+            }
+            digests.push(acc);
+        }
+        // target differs from curr and the budget is small.
+        {
+            let mut tree = bt_ready(8, 8, 1 << 16, 16);
+            let mut acc = 0xcbf2_9ce4_8422_2325u64;
+            for pos in (10..580usize).step_by(2) {
+                let step = tree.insert_bt1(&d1, pos, (pos + 7).min(d1.len()), 4, 4, d1.len());
+                acc = fnv(acc, &(step as u64).to_le_bytes());
+                acc = fnv(acc, &bt_digest(&tree, &[]).to_le_bytes());
+            }
+            digests.push(acc);
+        }
+        // Narrow ring and window, varied ends and mls 3.
+        {
+            let mut tree = bt_ready(7, 6, 96, 8);
+            let mut acc = 0xcbf2_9ce4_8422_2325u64;
+            for pos in 10..410usize {
+                let end = (pos + 60).min(d2.len());
+                let step = tree.insert_bt1(&d2, pos, pos, 8, 4, end);
+                acc = fnv(acc, &(step as u64).to_le_bytes());
+                acc = fnv(acc, &bt_digest(&tree, &[]).to_le_bytes());
+            }
+            digests.push(acc);
+        }
+        {
+            let d3 = btree_mixed_data(300, 0x79);
+            for mls in [3usize, 5] {
+                let mut tree = bt_ready(7, 7, 1 << 16, 16);
+                let mut acc = 0xcbf2_9ce4_8422_2325u64;
+                for pos in (10..285usize).step_by(2) {
+                    let step = tree.insert_bt1(&d3, pos, pos, 8, mls, d3.len());
+                    acc = fnv(acc, &(step as u64).to_le_bytes());
+                    acc = fnv(acc, &bt_digest(&tree, &[]).to_le_bytes());
+                }
+                digests.push(acc);
+            }
+        }
+        // Skip formula around 384 and the match-end jump.
+        {
+            let mut data = alloc::vec![0u8; 2000];
+            for (i, b) in data.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(29).wrapping_add(7);
+            }
+            let phrase: alloc::vec::Vec<u8> =
+                (0..520u32).map(|i| (i as u8).wrapping_mul(11)).collect();
+            data[100..620].copy_from_slice(&phrase);
+            for (shift, len) in [
+                (0usize, 382usize),
+                (700, 384),
+                (0, 385),
+                (700, 400),
+                (0, 500),
+            ] {
+                let mut tree = bt_ready(8, 10, 1 << 16, 16);
+                let dst = 620 + shift;
+                data[dst..dst + len].copy_from_slice(&phrase[..len]);
+                let h = fast_hash(&data, dst, 4, tree.hash_log);
+                tree.hash[h] = 100;
+                let step = tree.insert_bt1(&data, dst, dst, 64, 4, dst + len);
+                let mut acc = fnv(0xcbf2_9ce4_8422_2325u64, &(step as u64).to_le_bytes());
+                acc = fnv(acc, &bt_digest(&tree, &[]).to_le_bytes());
+                digests.push(acc);
+            }
+        }
+        // Hand-built chain with both comparison directions and a shared prefix.
+        {
+            let mut tree = bt_ready(7, 7, 1 << 16, 16);
+            let mask = tree.mask;
+            let curr = 150usize;
+            let mut data = alloc::vec![0x20u8; 220];
+            let pattern: alloc::vec::Vec<u8> = (0..40u8).map(|i| b'A' + i).collect();
+            data[curr..curr + 40].copy_from_slice(&pattern);
+            let c1 = 20usize;
+            let c2 = 40usize;
+            let c3 = 60usize;
+            // c1: smaller at byte 6
+            data[c1..c1 + 6].copy_from_slice(&pattern[..6]);
+            data[c1 + 6] = pattern[6].wrapping_sub(1);
+            // c2: larger at byte 10 (reached from c1's odd slot)
+            data[c2..c2 + 10].copy_from_slice(&pattern[..10]);
+            data[c2 + 10] = pattern[10].wrapping_add(1);
+            // c3: sits below c2's even slot, matches through byte 14
+            data[c3..c3 + 14].copy_from_slice(&pattern[..14]);
+            data[c3 + 14] = pattern[14].wrapping_sub(1);
+            tree.nodes[2 * (c1 & mask) + 1] = c2 as u32;
+            tree.nodes[2 * (c2 & mask)] = c3 as u32;
+            for (nb, end) in [
+                (8u32, curr + 40),
+                (2, curr + 40),
+                (3, curr + 40),
+                (8, curr + 16),
+                (8, curr + 15),
+            ] {
+                let mut save_nodes = tree.nodes.clone();
+                let out = tree.descend(&data, curr, c1, nb, 0, curr, end);
+                let mut acc = fnv(
+                    0xcbf2_9ce4_8422_2325u64,
+                    &bt_digest(&tree, &[]).to_le_bytes(),
+                );
+                acc = fnv(acc, &(out.0 as u64).to_le_bytes());
+                acc = fnv(acc, &(out.1 as u64).to_le_bytes());
+                digests.push(acc);
+                tree.nodes = save_nodes;
+                save_nodes = alloc::vec::Vec::new();
+                let _ = save_nodes;
+            }
+            // bt_low stops the descent before the end of the chain.
+            for bt_low in [0usize, c1, c2, curr] {
+                let out = tree.descend(&data, curr, c1, 8, bt_low, curr, curr + 40);
+                let mut acc = fnv(
+                    0xcbf2_9ce4_8422_2325u64,
+                    &bt_digest(&tree, &[]).to_le_bytes(),
+                );
+                acc = fnv(acc, &(out.0 as u64).to_le_bytes());
+                acc = fnv(acc, &(out.1 as u64).to_le_bytes());
+                digests.push(acc);
+            }
+            // window_target shrinks the reach so the loop stops before visiting.
+            {
+                let mut tree2 = bt_ready(7, 7, 32, 8);
+                tree2.nodes[2 * (c1 & mask) + 1] = c2 as u32;
+                tree2.nodes[2 * (c2 & mask)] = c3 as u32;
+                let out = tree2.descend(&data, curr, c1, 8, 0, curr, curr + 40);
+                let mut acc = fnv(
+                    0xcbf2_9ce4_8422_2325u64,
+                    &bt_digest(&tree2, &[]).to_le_bytes(),
+                );
+                acc = fnv(acc, &(out.0 as u64).to_le_bytes());
+                acc = fnv(acc, &(out.1 as u64).to_le_bytes());
+                digests.push(acc);
+            }
+            // Backwards link and empty chain.
+            {
+                let mut tree3 = bt_ready(7, 7, 1 << 16, 16);
+                let out0 = tree3.descend(&data, curr, 0, 8, 0, curr, curr + 40);
+                let mut acc = fnv(
+                    0xcbf2_9ce4_8422_2325u64,
+                    &bt_digest(&tree3, &[]).to_le_bytes(),
+                );
+                acc = fnv(acc, &(out0.0 as u64).to_le_bytes());
+                acc = fnv(acc, &(out0.1 as u64).to_le_bytes());
+                let out1 = tree3.descend(&data, curr, curr, 8, 0, curr, curr + 40);
+                acc = fnv(acc, &(out1.0 as u64).to_le_bytes());
+                acc = fnv(acc, &(out1.1 as u64).to_le_bytes());
+                digests.push(acc);
+            }
+        }
+
+        // get_dict_matches: wide mask, narrow mask, >4096, low boundary, tails, budgets.
+        {
+            let mut dict = battery_xorshift(0x7a, 180);
+            let phrase = b"ABCDEFGH_OLDER_LONGER_TAIL_XYZ";
+            dict[12..12 + phrase.len()].copy_from_slice(phrase);
+            dict[90..101].copy_from_slice(b"ABCDEFGH_OL");
+            let sources: [&[u8]; 4] = [
+                b"ABCDEFGH_OLDER_LONGER_TAIL_XYZ_TAIL",
+                b"ABCDEFGH",
+                b"ABCDEFGH_OLDER",
+                b"ABCDEFGH_OLDER_LONGER_TAIL_XYZ",
+            ];
+            for (si, src) in sources.iter().enumerate() {
+                let mut data = alloc::vec![0u8, 0u8];
+                data.extend_from_slice(&dict);
+                let dict_end = data.len();
+                data.extend_from_slice(src);
+                let iend = data.len();
+                for (hash_log, chain_log, window, wlog) in
+                    [(8u32, 10u32, 1usize << 16, 16u32), (7, 5, 256, 8)]
+                {
+                    let mut tree = bt_ready(hash_log, chain_log, window, wlog);
+                    tree.dict_low = WINDOW_START_INDEX;
+                    tree.dict_end = dict_end;
+                    tree.update_tree(&data, dict_end - 8, 64, 4, dict_end);
+                    let mut out = alloc::vec::Vec::new();
+                    let best = if si % 2 == 0 { 3 } else { 0 };
+                    let nb = if si == 1 { 1 } else { 64 };
+                    tree.get_dict_matches(
+                        &data,
+                        dict_end,
+                        iend,
+                        best,
+                        nb,
+                        4,
+                        tree.dict_low,
+                        tree.dict_end,
+                        &mut out,
+                    );
+                    let triples: alloc::vec::Vec<(u32, u32, u32)> = out
+                        .iter()
+                        .map(|m| (m.off_base, m.offset, m.length))
+                        .collect();
+                    let mut acc = fnv(
+                        0xcbf2_9ce4_8422_2325u64,
+                        &bt_digest(&tree, &triples).to_le_bytes(),
+                    );
+                    acc = fnv(acc, &(out.len() as u64).to_le_bytes());
+                    digests.push(acc);
+                    // Tail prefixes as the source: match reaches iend exactly or short.
+                    for cut in [1usize, 5, 12] {
+                        let mut d2 = data.clone();
+                        let new_end = iend - cut;
+                        let mut out2 = alloc::vec::Vec::new();
+                        tree.get_dict_matches(
+                            &d2,
+                            dict_end,
+                            new_end,
+                            best,
+                            nb,
+                            4,
+                            tree.dict_low,
+                            tree.dict_end,
+                            &mut out2,
+                        );
+                        let triples2: alloc::vec::Vec<(u32, u32, u32)> = out2
+                            .iter()
+                            .map(|m| (m.off_base, m.offset, m.length))
+                            .collect();
+                        let mut acc2 = fnv(
+                            0xcbf2_9ce4_8422_2325u64,
+                            &bt_digest(&tree, &triples2).to_le_bytes(),
+                        );
+                        acc2 = fnv(acc2, &(out2.len() as u64).to_le_bytes());
+                        digests.push(acc2);
+                        d2.clear();
+                    }
+                }
+            }
+        }
+        // Low boundary: the only matching dictionary position sits at dict_low itself.
+        {
+            let dict = b"..QQQQQQQQQQQQQQQQ..";
+            let mut data = alloc::vec![0u8, 0u8];
+            data.extend_from_slice(dict);
+            let dict_end = data.len();
+            data.extend_from_slice(b"QQQQQQQQQQQQQQQQ_TAIL");
+            let mut tree = bt_ready(8, 8, 1 << 16, 16);
+            tree.dict_low = 2;
+            tree.dict_end = dict_end;
+            tree.update_tree(&data, dict_end - 8, 64, 4, dict_end);
+            let mut out = alloc::vec::Vec::new();
+            tree.get_dict_matches(
+                &data,
+                dict_end,
+                data.len(),
+                0,
+                64,
+                4,
+                tree.dict_low,
+                tree.dict_end,
+                &mut out,
+            );
+            let triples: alloc::vec::Vec<(u32, u32, u32)> = out
+                .iter()
+                .map(|m| (m.off_base, m.offset, m.length))
+                .collect();
+            let mut acc = fnv(
+                0xcbf2_9ce4_8422_2325u64,
+                &bt_digest(&tree, &triples).to_le_bytes(),
+            );
+            acc = fnv(acc, &(out.len() as u64).to_le_bytes());
+            digests.push(acc);
+        }
+        // Long match (>4096) triggers the early break.
+        {
+            let mut dict = battery_periodic(0x7b, 64, 4700);
+            dict[4300..4700].fill(b'z');
+            let source: alloc::vec::Vec<u8> = battery_periodic(0x7b, 64, 4300);
+            let mut data = alloc::vec![0u8, 0u8];
+            data.extend_from_slice(&dict);
+            let dict_end = data.len();
+            data.extend_from_slice(&source);
+            data.extend_from_slice(b"tail");
+            let iend = data.len();
+            let mut tree = bt_ready(10, 10, 1 << 16, 16);
+            tree.dict_low = WINDOW_START_INDEX;
+            tree.dict_end = dict_end;
+            tree.update_tree(&data, dict_end - 8, 64, 4, dict_end);
+            let mut out = alloc::vec::Vec::new();
+            tree.get_dict_matches(
+                &data,
+                dict_end,
+                iend,
+                0,
+                64,
+                4,
+                tree.dict_low,
+                tree.dict_end,
+                &mut out,
+            );
+            let triples: alloc::vec::Vec<(u32, u32, u32)> = out
+                .iter()
+                .map(|m| (m.off_base, m.offset, m.length))
+                .collect();
+            let mut acc = fnv(
+                0xcbf2_9ce4_8422_2325u64,
+                &bt_digest(&tree, &triples).to_le_bytes(),
+            );
+            acc = fnv(acc, &(out.len() as u64).to_le_bytes());
+            digests.push(acc);
+        }
+
+        let expected: [u64; 55] = [
+            3937436324318022629,
+            1079894237743682429,
+            1441517151649996027,
+            8214894827216840411,
+            3082053484980288221,
+            11569616206740036578,
+            12142584984818359905,
+            11569616206740036578,
+            13130593670320631756,
+            9819900786647839063,
+            7729746980342518464,
+            7959374046424533728,
+            7729746980342518464,
+            7729746980342518464,
+            7729746980342518464,
+            7729746980342518464,
+            5640174684685921653,
+            5640174684685921653,
+            5640174684685921653,
+            15762989056756828406,
+            8414752923990712841,
+            10513425011080107277,
+            10513425011080107277,
+            10513425011080107277,
+            2622748871914090972,
+            7555217479624770373,
+            7555217479624770373,
+            7555217479624770373,
+            7555217479624770373,
+            15983698871597296265,
+            15983698871597296265,
+            15983698871597296265,
+            15983698871597296265,
+            7555217479624770373,
+            7555217479624770373,
+            7555217479624770373,
+            7555217479624770373,
+            8823363785953752566,
+            8362381437830108311,
+            1705042063360514051,
+            15983698871597296265,
+            7555217479624770373,
+            7555217479624770373,
+            7555217479624770373,
+            7555217479624770373,
+            10513425011080107277,
+            2850503875939901464,
+            16807005317767244472,
+            18079583969150238387,
+            7555217479624770373,
+            7555217479624770373,
+            7555217479624770373,
+            7555217479624770373,
+            10184163393568398805,
+            10005176166823684128,
+        ];
+        assert_eq!(expected.as_slice(), digests.as_slice());
+    }
+
+    #[test]
+    fn boundary_battery_pins_opt_and_btree_edges() {
+        use crate::encoding::parameters::Strategy;
+        let mut digests = alloc::vec::Vec::new();
+
+        // Flat data below the sufficient length: the forward pass walks to the block's last
+        // eight bytes and sees a repeat match at a position with no literals before it.
+        let flat = alloc::vec![b'a'; 400];
+        for strategy in [Strategy::BtOpt, Strategy::BtUltra, Strategy::BtUltra2] {
+            let params = opt_params(strategy, 4, 4, 4095, 10, 10);
+            digests.push(opt_run_digest(&params, &[&flat], |_| {}));
+        }
+        // Periodic repeats with a longer forward pass, non-zero literal length before the match.
+        let periodic = battery_periodic(0x81, 5, 500);
+        for strategy in [Strategy::BtOpt, Strategy::BtUltra] {
+            let params = opt_params(strategy, 4, 4, 4095, 10, 10);
+            digests.push(opt_run_digest(&params, &[&periodic], |_| {}));
+        }
+        // Exact four-byte matches separated by changing delimiter bytes.
+        {
+            let mut data = alloc::vec::Vec::new();
+            for i in 0..90u32 {
+                data.extend_from_slice(b"ABCD");
+                data.push((i as u8).wrapping_mul(37).wrapping_add(11));
+            }
+            for strategy in [Strategy::BtOpt, Strategy::BtUltra] {
+                let params = opt_params(strategy, 4, 4, 4095, 10, 10);
+                digests.push(opt_run_digest(&params, &[&data], |_| {}));
+            }
+        }
+        // Attached dictionary whose first bytes are also the source's first bytes.
+        {
+            let dict = battery_periodic(0x82, 13, 360);
+            let mut source: alloc::vec::Vec<u8> = dict[40..220].to_vec();
+            source.extend_from_slice(&battery_xorshift(0x83, 220));
+            for (attach, as_dictionary) in [(true, true), (false, true)] {
+                let params = opt_params(Strategy::BtUltra, 4, 4, 64, 10, 10);
+                let acc = opt_run_digest(&params, &[&source], |driver| {
+                    driver.set_dictionary_parameters(params);
+                    driver.load_dictionary_content(&dict, false, as_dictionary, attach);
+                });
+                digests.push(acc);
+            }
+        }
+        // Many one-literal sequences across blocks: the literal-length histogram makes a
+        // one-byte literal cheaper than the zero-length one.
+        {
+            let mut block = alloc::vec::Vec::new();
+            for i in 0..70u32 {
+                block.extend_from_slice(b"PHRASE12");
+                block.push((i as u8).wrapping_mul(53).wrapping_add(7));
+            }
+            for strategy in [Strategy::BtUltra, Strategy::BtOpt] {
+                let params = opt_params(strategy, 4, 4, 4095, 10, 10);
+                digests.push(opt_run_digest(
+                    &params,
+                    &[&block[..], &block[..], &block[..], &block[..]],
+                    |_| {},
+                ));
+            }
+        }
+
+        // get_all_matches: three- and four-byte repeats at mls 3 and 4.
+        {
+            for mls in [3usize, 4] {
+                for plen in [3usize, 4] {
+                    let mut data = battery_xorshift(0x84, 160);
+                    let phrase: alloc::vec::Vec<u8> = (0..plen).map(|i| b'X' + i as u8).collect();
+                    data[40..40 + plen].copy_from_slice(&phrase);
+                    data[100..100 + plen].copy_from_slice(&phrase);
+                    data[100 + plen] = phrase[0].wrapping_add(1);
+                    for ll0 in [false, true] {
+                        let mut tree = bt_ready(7, 7, 1 << 16, 16);
+                        tree.next_to_update = 100;
+                        let mut out = alloc::vec::Vec::new();
+                        let reps = if ll0 { [99, 60, 80] } else { [60, 80, 99] };
+                        let n =
+                            tree.get_all_matches(&data, 100, 16, mls, reps, ll0, 0, 1000, &mut out);
+                        let triples: alloc::vec::Vec<(u32, u32, u32)> = out
+                            .iter()
+                            .map(|m| (m.off_base, m.offset, m.length))
+                            .collect();
+                        let mut acc = fnv(0xcbf2_9ce4_8422_2325u64, &(n as u64).to_le_bytes());
+                        acc = fnv(acc, &bt_digest(&tree, &triples).to_le_bytes());
+                        digests.push(acc);
+                    }
+                }
+            }
+        }
+        // get_all_matches: HC3 candidate exactly at sufficient_len, and one byte shorter.
+        {
+            let mut data = battery_xorshift(0x85, 260);
+            let tail = data[100..170].to_vec();
+            data[50..120].copy_from_slice(&tail);
+            let head = data[100..108].to_vec();
+            data[30..38].copy_from_slice(&head);
+            data[38] = 0x20;
+            for suff in [7u32, 8, 9] {
+                let mut tree = bt_ready(7, 7, 1 << 16, 16);
+                tree.next_to_update = 100;
+                tree.hash3 = alloc::vec![0u32; 1 << 10];
+                tree.hash_log3 = 10;
+                tree.next_to_update3 = 100;
+                let h3 = zstd_hash3(&data, 100, 10);
+                tree.hash3[h3] = 30;
+                let h = fast_hash(&data, 100, 3, tree.hash_log);
+                tree.hash[h] = 50;
+                let node50 = 50 & tree.mask;
+                tree.nodes[2 * node50] = 0;
+                tree.nodes[2 * node50 + 1] = 0;
+                let mut out = alloc::vec::Vec::new();
+                let n =
+                    tree.get_all_matches(&data, 100, 16, 3, [0, 0, 0], false, 0, suff, &mut out);
+                let triples: alloc::vec::Vec<(u32, u32, u32)> = out
+                    .iter()
+                    .map(|m| (m.off_base, m.offset, m.length))
+                    .collect();
+                let mut acc = fnv(0xcbf2_9ce4_8422_2325u64, &(n as u64).to_le_bytes());
+                acc = fnv(acc, &bt_digest(&tree, &triples).to_le_bytes());
+                digests.push(acc);
+            }
+        }
+        // descend: two candidates of equal length where the later one extends match_end_idx.
+        {
+            let curr = 160usize;
+            let c1 = curr - 21;
+            let c2 = curr - 15;
+            let pattern: alloc::vec::Vec<u8> = (0..3u8).map(|i| b'k' + i).collect();
+            let mut data = alloc::vec![0x20u8; 260];
+            for i in 0..240 {
+                data[i] = pattern[i % 3];
+            }
+            data[curr + 35] = 0xff;
+            let mut tree = bt_ready(7, 7, 1 << 16, 16);
+            let mask = tree.mask;
+            tree.nodes[2 * (c1 & mask) + 1] = c2 as u32;
+            tree.nodes[2 * (c2 & mask) + 1] = 0;
+            let out = tree.descend(&data, curr, c1, 16, 0, curr, curr + 60);
+            let mut acc = fnv(
+                0xcbf2_9ce4_8422_2325u64,
+                &bt_digest(&tree, &[]).to_le_bytes(),
+            );
+            acc = fnv(acc, &(out.0 as u64).to_le_bytes());
+            acc = fnv(acc, &(out.1 as u64).to_le_bytes());
+            digests.push(acc);
+        }
+        // get_dict_matches: a match just over 4096 followed by a longer dictionary candidate.
+        {
+            let source = battery_xorshift(0x86, 4350);
+            let mut dict = battery_xorshift(0x87, 9000);
+            dict[100..100 + 4300].copy_from_slice(&source[..4300]);
+            dict[4600..4600 + 4100].copy_from_slice(&source[..4100]);
+            let mut data = alloc::vec![0u8, 0u8];
+            data.extend_from_slice(&dict);
+            let dict_end = data.len();
+            data.extend_from_slice(&source);
+            data.extend_from_slice(b"tail");
+            let iend = data.len();
+            let mut tree = bt_ready(10, 15, 1 << 17, 17);
+            tree.dict_low = WINDOW_START_INDEX;
+            tree.dict_end = dict_end;
+            tree.update_tree(&data, dict_end - 8, 64, 4, dict_end);
+            let h = fast_hash(&data, dict_end, 4, tree.hash_log);
+            tree.hash[h] = 4600;
+            let n4600 = 4600 & tree.mask;
+            let n100 = 100 & tree.mask;
+            tree.nodes[2 * n4600] = 100;
+            tree.nodes[2 * n4600 + 1] = 100;
+            tree.nodes[2 * n100] = 0;
+            tree.nodes[2 * n100 + 1] = 0;
+            let mut out = alloc::vec::Vec::new();
+            tree.get_dict_matches(
+                &data,
+                dict_end,
+                iend,
+                0,
+                64,
+                4,
+                tree.dict_low,
+                tree.dict_end,
+                &mut out,
+            );
+            let triples: alloc::vec::Vec<(u32, u32, u32)> = out
+                .iter()
+                .map(|m| (m.off_base, m.offset, m.length))
+                .collect();
+            let mut acc = fnv(
+                0xcbf2_9ce4_8422_2325u64,
+                &bt_digest(&tree, &triples).to_le_bytes(),
+            );
+            acc = fnv(acc, &(out.len() as u64).to_le_bytes());
+            digests.push(acc);
+        }
+
+        let expected: [u64; 24] = [
+            9096940165257979365,
+            9096940165257979365,
+            7888458191397323061,
+            7334181768396679421,
+            13861928509356564890,
+            8661042873070698094,
+            8661042873070698094,
+            13987625002942497796,
+            4850396275108712857,
+            11346491016888445009,
+            11346491016888445009,
+            16328428515609016232,
+            16328428515609016232,
+            17421295453442630402,
+            17421295453442630402,
+            6340749488046812753,
+            6340749488046812753,
+            17421295453442630402,
+            17421295453442630402,
+            3061966392170889654,
+            5079347865826541185,
+            5079347865826541185,
+            318905213188054717,
+            11110447148677832104,
+        ];
+        assert_eq!(expected.as_slice(), digests.as_slice());
+    }
+
+    fn opt_node_digest_node(acc: u64, node: &OptNode) -> u64 {
+        let mut acc = acc;
+        acc = fnv(acc, &node.price.to_le_bytes());
+        acc = fnv(acc, &node.off_base.to_le_bytes());
+        acc = fnv(acc, &node.offset.to_le_bytes());
+        acc = fnv(acc, &node.mlen.to_le_bytes());
+        acc = fnv(acc, &node.litlen.to_le_bytes());
+        acc = digest_u32s(acc, &node.rep);
+        acc
+    }
+
+    #[test]
+    fn opt_forward_refinement_branch_pins_state() {
+        let block = alloc::vec![b'q'; 64];
+        let data = block.clone();
+        let mut model = crate::encoding::opt::PriceModel::new();
+        for _ in 0..200 {
+            model.update_stats(1, b"q", 4, 8);
+        }
+        model.set_base_prices(2);
+        let diff = model.lit_length_price(1, 2) as i32 - model.lit_length_price(0, 2) as i32;
+        assert!(diff < 0);
+        let lit0 = model.literal_price(&block, 0, 2) as i32;
+        let lit1 = model.literal_price(&block, 1, 2) as i32;
+        let p1 = 1000 + lit0 + diff;
+        let with_one = p1 + lit1 + diff;
+        let mut digests = alloc::vec::Vec::new();
+        for second_price in [crate::encoding::opt::MAX_PRICE, with_one - 1] {
+            let mut opt = alloc::vec![OptNode::default(); OPT_NUM + 3];
+            opt[0].price = 1000;
+            opt[0].litlen = 0;
+            opt[0].mlen = 0;
+            opt[0].rep = [1, 4, 8];
+            opt[1].price = p1;
+            opt[1].litlen = 0;
+            opt[1].mlen = 1;
+            opt[1].off_base = 4;
+            opt[1].offset = 1;
+            opt[1].rep = [1, 4, 8];
+            opt[2].price = second_price;
+            let mut matches = alloc::vec::Vec::new();
+            let mut tree = bt_ready(7, 7, 1 << 16, 16);
+            let out = MatchGenerator::opt_forward_pass(
+                &mut tree,
+                &model,
+                &data,
+                &block,
+                0,
+                &mut opt,
+                2,
+                2,
+                4,
+                4,
+                4095,
+                8,
+                0,
+                &mut matches,
+                None,
+                None,
+            );
+            let mut acc = 0xcbf2_9ce4_8422_2325u64;
+            acc = opt_node_digest_node(acc, &opt[1]);
+            acc = opt_node_digest_node(acc, &opt[2]);
+            acc = match out {
+                Some((end, node)) => {
+                    let mut a = fnv(acc, &(end as u64).to_le_bytes());
+                    a = opt_node_digest_node(a, &node);
+                    a
+                }
+                None => fnv(acc, &u64::MAX.to_le_bytes()),
+            };
+            digests.push(acc);
+        }
+        let expected: [u64; 2] = [9114492443627859565, 17492452185925147246];
+        assert_eq!(expected.as_slice(), digests.as_slice());
+    }
 }

@@ -9808,3 +9808,364 @@ mod bt_tree {
         );
     }
 }
+#[cfg(test)]
+mod window_equals_block {
+    use super::*;
+
+    /// One emitted match, in source coordinates.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Emitted {
+        /// Absolute source position where the literals start.
+        start: usize,
+        /// Absolute source position where the match starts.
+        match_start: usize,
+        literals: usize,
+        offset: usize,
+        length: usize,
+    }
+
+    /// A level with `--long=17`: a 131 072-byte window, i.e. one block, so the streaming
+    /// segment boundary falls on every second block.
+    fn window_one_block(level: CompressionLevel, data: &[u8]) -> alloc::vec::Vec<Emitted> {
+        let mut parameters =
+            CompressionParameters::for_size(level, Some(data.len() as u64)).with_window_log(17);
+        parameters.window_blocks = 1;
+        parameters.window_log = 17;
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+        driver.reset_with(&parameters);
+
+        let mut out = alloc::vec::Vec::new();
+        let mut block_start = 0usize;
+        for chunk in data.chunks(SLICE_SIZE) {
+            let mut space = driver.get_next_space_sized(chunk.len());
+            space.clear();
+            space.extend_from_slice(chunk);
+            driver.commit_space(space);
+
+            let mut cursor = block_start;
+            driver.start_matching(|sequence| match sequence {
+                Sequence::Literals { literals } => cursor += literals.len(),
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    ..
+                } => {
+                    let start = cursor;
+                    cursor += literals.len();
+                    out.push(Emitted {
+                        start,
+                        match_start: cursor,
+                        literals: literals.len(),
+                        offset,
+                        length: match_len,
+                    });
+                    cursor += match_len;
+                }
+            });
+            assert_eq!(
+                block_start + chunk.len(),
+                cursor,
+                "the block was fully covered"
+            );
+            block_start += chunk.len();
+        }
+        out
+    }
+
+    fn l14_window_one_block(data: &[u8]) -> alloc::vec::Vec<Emitted> {
+        window_one_block(CompressionLevel::numeric(14), data)
+    }
+
+    fn l1_window_one_block(data: &[u8]) -> alloc::vec::Vec<Emitted> {
+        window_one_block(CompressionLevel::numeric(1), data)
+    }
+
+    /// The first sequence of a one-block-window segment starts one byte in.
+    ///
+    /// This is `ZSTD_compressBlock_lazy_extDict_generic`'s `ip += (ip == prefixStart)`. The
+    /// tempting guard "only do it when the window is wider than a block, otherwise
+    /// `ZSTD_window_enforceMaxDist` has already invalidated the extDict" is false: at the segment
+    /// start `blockEndIdx == maxDistance`, the comparison is strict `>`, and the previous block
+    /// survives as the extDict. On `datagen -g500000`, level 14, `--long=17` the missing skip
+    /// turned the reference's `3 literals, offset 77 345, len 20` at source 262 144 into a
+    /// five-byte match at 262 144 (offset 97 021) followed by an eighteen-byte one at 262 149.
+    ///
+    /// The source here is synthetic but the shape is the same: at the third block's first byte a
+    /// five-byte key matches a nearby position and nothing more, while three bytes in a 32-byte
+    /// pattern matches the previous block. Skipping the first byte makes the parser see the long
+    /// pattern; not skipping it takes the short match and jumps over the pattern.
+    #[test]
+    fn the_first_byte_of_a_one_block_segment_is_a_literal() {
+        const B: usize = SLICE_SIZE;
+        let mut data = alloc::vec![0u8; 4 * B];
+        let mut state = 0x1234_5678u32;
+        for byte in data.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
+
+        // The 32-byte pattern the third block's fourth byte starts with, in the second block.
+        let pattern: alloc::vec::Vec<u8> = (0..32u8)
+            .map(|i| i.wrapping_mul(37).wrapping_add(11))
+            .collect();
+        let pattern_at = 200_000;
+        data[pattern_at..pattern_at + pattern.len()].copy_from_slice(&pattern);
+
+        // A five-byte key, and only five bytes: its fifth byte differs from the pattern's third,
+        // which is where the two alignments meet at the third block's start.
+        let tail_at = 250_000;
+        let tempting = [0x11u8, 0x22, 0x33];
+        data[tail_at..tail_at + 3].copy_from_slice(&tempting);
+        data[tail_at + 3] = pattern[0];
+        data[tail_at + 4] = pattern[1];
+        data[tail_at + 5] = pattern[2] ^ 0xff;
+
+        let boundary = 2 * B;
+        data[boundary..boundary + 3].copy_from_slice(&tempting);
+        data[boundary + 3..boundary + 3 + pattern.len()].copy_from_slice(&pattern);
+
+        let sequences = l14_window_one_block(&data);
+        let first = sequences
+            .iter()
+            .find(|sequence| sequence.match_start >= boundary)
+            .expect("the third block is not all literals");
+
+        assert_eq!(
+            Emitted {
+                start: boundary,
+                match_start: boundary + 3,
+                literals: 3,
+                offset: boundary + 3 - pattern_at,
+                length: pattern.len(),
+            },
+            *first,
+            "the segment must start with the reference's three literals and the long pattern at +3"
+        );
+    }
+
+    /// The fast strategy must not search the first byte of a segment whose prefix starts there.
+    ///
+    /// `ZSTD_compressBlock_fast_noDict_generic` starts with `ip0 += (ip0 == prefixStart)`, and
+    /// with a window of one block `ZSTD_getLowestPrefixIndex(endIndex)` is the block's own first
+    /// byte, so every block after the first takes that skip and the byte never reaches the hash
+    /// table. This test plants a seven-byte key at the third block's first byte and 100 bytes
+    /// later - one of the positions the pair scan probes - with the bytes after the key made
+    /// different. Searching the first byte gives the later copy a candidate at offset 100 and a
+    /// seven-byte match; not searching it leaves the copy unmatched, because the shifted keys
+    /// (`key[1..]` and its copy) hash differently.
+    ///
+    /// On `datagen -g500000`, level 1, `--long=17` the same extra table entry moved the first
+    /// divergence to source 262 325, exactly 181 bytes into the third block: the reference emitted
+    /// 20 literals and a seven-byte match at 262 345, the port 26 literals and a match at 262 351.
+    #[test]
+    fn the_fast_strategy_does_not_search_a_segments_first_byte() {
+        const B: usize = SLICE_SIZE;
+        const KEY: &[u8; 7] = b"FASTBDX";
+        let mut data = alloc::vec![0u8; 3 * B];
+        let mut state = 0x1234_5678u32;
+        for byte in data.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
+        let boundary = 2 * B;
+        let copy = boundary + 100;
+        data[boundary..boundary + KEY.len()].copy_from_slice(KEY);
+        data[copy..copy + KEY.len()].copy_from_slice(KEY);
+        // The eighth byte differs, so the match is exactly seven bytes; the shifted keys
+        // (`key[1..]`, `key[2..]`, ...) also differ, so only the first byte can be the candidate.
+        data[boundary + KEY.len()] = 0x11;
+        data[copy + KEY.len()] = 0x22;
+
+        let sequences = l1_window_one_block(&data);
+        let spurious = sequences
+            .iter()
+            .find(|sequence| sequence.match_start >= boundary && sequence.offset == 100);
+        assert!(
+            spurious.is_none(),
+            "the third block's first byte was searched and became a candidate: {:?}",
+            spurious
+        );
+    }
+
+    /// The fast search bound comes from the block's end, not from the segment's.
+    ///
+    /// `ZSTD_window_enforceMaxDist` sets the bound from the *block* end once per block, and
+    /// `ZSTD_ldm_blockCompress` then hands `ZSTD_compressBlock_fast_noDict_generic` one literal
+    /// segment at a time. Deriving `prefixStart` from the segment's `iend` moves the bound into the
+    /// previous block and lets the segment match bytes the reference has already left outside its
+    /// window. This is the shape measured on `datagen -g1000000 -s4242`, level 1, `--long=17`:
+    /// at the fifth block's first byte the port found a four-byte match at offset 270 where the
+    /// reference had 175 literals.
+    #[test]
+    fn the_fast_segment_bound_is_the_blocks_end_not_the_segments() {
+        const B: usize = SLICE_SIZE;
+        const KEY: &[u8; 7] = b"AAAAAAA";
+        let mut data = alloc::vec![0u8; 3 * B];
+        let mut state = 0x1234_5678u32;
+        for byte in data.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
+
+        // A key in the second block, and the same key 300 bytes into the third. The third block
+        // is the first whose one-block window starts exactly at the block before it.
+        let previous = 2 * B - 1000;
+        let segment_start = 2 * B;
+        let segment_end = segment_start + 500;
+        data[previous..previous + KEY.len()].copy_from_slice(KEY);
+        data[previous + KEY.len()] = 0x11;
+        // A run of the key's byte: the pair scan may step over a single copy, but every position
+        // inside the run is a seven-byte key and the previous block's copy is the only candidate
+        // with a different byte after it.
+        data[segment_start + 2..segment_start + 200].fill(b'A');
+        data[segment_start + 1] = 0x00;
+
+        let mut fast = FastWindow::new(B, 7);
+        for block in data.chunks(B) {
+            fast.append(block, B);
+            fast.cur_len = block.len();
+        }
+        // Register the previous block's key explicitly: this test is about which candidates the
+        // bound admits, not about whether the pair scan happened to probe that exact position.
+        let previous_abs = previous + WINDOW_START_INDEX;
+        let previous_local = previous_abs - fast.dropped;
+        let slot = fast_hash(&fast.buf, previous_local, fast.mls, fast.hlog);
+        fast.table[slot] = (previous_abs + 1) as u32;
+
+        let start = fast.buf.len() - fast.cur_len;
+        let iend = start + (segment_end - segment_start);
+        let mut cursor = fast.dropped + start;
+        let mut matches = alloc::vec::Vec::new();
+        let mut rep = [0u32; 3];
+        MatchGenerator::fast_range_in(&mut fast, &mut rep, start, iend, &mut |sequence| {
+            match sequence {
+                Sequence::Literals { literals } => cursor += literals.len(),
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    ..
+                } => {
+                    cursor += literals.len();
+                    matches.push((cursor, offset, match_len));
+                    cursor += match_len;
+                }
+            }
+        });
+
+        assert!(
+            matches
+                .iter()
+                .all(|&(at, offset, _)| at - offset >= segment_start),
+            "a fast segment matched across the block's window bound: {:?}",
+            matches
+        );
+    }
+
+    /// A `--patch-from` prefix is the source block's extDict, so the lazy loop starts one byte in.
+    ///
+    /// `ZSTD_CCtx_refPrefix` bytes arrive from a different buffer. On the first source block
+    /// `ZSTD_window_update` is therefore non-contiguous: `dictLimit` becomes the block's first
+    /// byte, `lowLimit` stays at the prefix's first byte, and `dictAndPrefixLength == 0` makes
+    /// `ZSTD_compressBlock_lazy_generic` move `ip` to the second byte. A matcher that treats the
+    /// prefix as contiguous searches byte zero instead: at level 5 on the 20 KB and 50 KB fixtures
+    /// that turned the reference's `1 literal, offset 498` into one match at offset 50 000 and a
+    /// frame 4 and 28 bytes too small.
+    ///
+    /// The fixture makes the two cursors take different matches. A five-byte key at the source's
+    /// first byte occurs once in the prefix (position 100), and its shifted copy - the key the
+    /// second byte would hash - occurs once at prefix position 200. The byte before that copy is
+    /// not the source's first byte, so the backwards extension cannot absorb the literal.
+    #[test]
+    fn a_prefix_seeded_before_the_source_makes_the_first_byte_a_literal() {
+        let mut prefix = alloc::vec![0u8; 4096];
+        let mut state = 0x1234_5678u32;
+        for byte in prefix.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
+        let key = [0xFFu8, 0x21, 0x43, 0x65, 0x87];
+        let at_first = 100;
+        let at_second = 200;
+        prefix[at_first..at_first + key.len()].copy_from_slice(&key);
+        prefix[at_first + key.len()] = 0xEE;
+        prefix[at_second - 1] = 0x00;
+        prefix[at_second..at_second + key.len() - 1].copy_from_slice(&key[1..]);
+        prefix[at_second + key.len() - 1] = 0xCC;
+
+        let mut source = alloc::vec![0u8; 64];
+        for byte in source.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
+        source[..key.len()].copy_from_slice(&key);
+        source[key.len()] = 0xDD;
+
+        let parameters =
+            CompressionParameters::for_size(CompressionLevel::numeric(5), Some(1 << 16));
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, parameters.window_blocks);
+        driver.reset_with(&parameters);
+        driver.seed_prefix(&prefix);
+        assert_eq!(
+            Some(prefix.len() + WINDOW_START_INDEX),
+            driver.match_generator.prefix_segment_start,
+            "seed marks where the source begins"
+        );
+
+        let mut space = driver.get_next_space_sized(source.len());
+        space.clear();
+        space.extend_from_slice(&source);
+        driver.commit_space(space);
+        assert!(
+            driver.match_generator.block_opens_segment,
+            "the first source block opens the prefix's extDict segment"
+        );
+
+        let mut cursor = 0usize;
+        let mut first = None;
+        driver.start_matching(|sequence| match sequence {
+            Sequence::Triple {
+                literals,
+                offset,
+                match_len,
+                ..
+            } => {
+                let start = cursor;
+                cursor += literals.len();
+                if first.is_none() {
+                    first = Some((start, literals.len(), offset, match_len));
+                }
+                cursor += match_len;
+            }
+            Sequence::Literals { literals } => cursor += literals.len(),
+        });
+        let (start, literals, offset, match_len) =
+            first.expect("the prefix key must produce a match");
+        assert_eq!(
+            0, start,
+            "the sequence's literals start at the source's first byte"
+        );
+        assert_eq!(1, literals, "the extDict block opens with one literal byte");
+        assert_eq!(
+            prefix.len() + 1 - at_second,
+            offset,
+            "the match after the literal must come from the shifted key"
+        );
+        assert_eq!(
+            key.len() - 1,
+            match_len,
+            "the shifted copy matches four bytes and differs after"
+        );
+    }
+}

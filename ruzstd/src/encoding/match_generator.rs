@@ -23074,4 +23074,1318 @@ mod mutation_debt {
             assert_eq!(2, g.dfast.as_ref().unwrap().segment_start);
         }
     }
+
+    // ---- fifth-pass edge batteries for dfast_range_in / dfast_dict_range_in ----
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_dfast_nodict_hires(
+        buf: alloc::vec::Vec<u8>,
+        dropped: usize,
+        cur_len: usize,
+        window: usize,
+        frame_start: usize,
+        segment_start: usize,
+        contiguous: bool,
+        dict_low: usize,
+        dict_end: usize,
+        rep: [u32; 3],
+        start: usize,
+        iend: usize,
+        seed_longs: &[(usize, usize)],
+        seed_shorts: &[(usize, usize)],
+    ) -> u64 {
+        let mut dfast = dfast_window_for(buf, dropped, cur_len, window, (12, 12));
+        dfast.mls = 5;
+        dfast.frame_start = frame_start;
+        dfast.segment_start = segment_start;
+        dfast.contiguous = contiguous;
+        dfast.frame_opens = false;
+        dfast.dict_low = dict_low;
+        dfast.dict_end = dict_end;
+        for &(query, cand) in seed_longs {
+            let h = fast_hash(&dfast.buf, query - dropped, 8, dfast.hbits_l);
+            dfast.table_long[h] = cand as u32;
+        }
+        for &(query, cand) in seed_shorts {
+            let h = fast_hash(&dfast.buf, query - dropped, dfast.mls, dfast.hbits_s);
+            dfast.table_short[h] = cand as u32;
+        }
+        collect_dfast_range(dfast, rep, start, iend, false).0
+    }
+
+    fn dfast_range_extra_battery() -> alloc::vec::Vec<(&'static str, u64)> {
+        let mut out = alloc::vec::Vec::new();
+        let prefix = battery_xorshift(0xc1, 140);
+        let block = battery_xorshift(0xc2, 220);
+        let block_start = 2 + prefix.len(); // 142
+        let base = || {
+            let mut b = alloc::vec![0u8, 0u8];
+            b.extend_from_slice(&prefix);
+            b.extend_from_slice(&block);
+            b
+        };
+
+        // Rep[0] == 0 reaches the repeat probe only when the strict guard is mutated.
+        {
+            let b = base();
+            let iend = b.len();
+            out.push((
+                "ext_rep0_zero",
+                run_dfast_seeded(
+                    b,
+                    0,
+                    220,
+                    1 << 16,
+                    2,
+                    block_start,
+                    false,
+                    0,
+                    0,
+                    [0, 17, 23],
+                    block_start,
+                    iend,
+                    &[],
+                    &[],
+                ),
+            ));
+        }
+        // Rep offset exactly at the inclusive dict_start bound and one past it.
+        {
+            let mut b = base();
+            battery_plant_buf(&mut b, block_start + 1, 2, 16);
+            let iend = b.len();
+            let off = block_start - 1; // curr + 1 - dict_start with dict_start == 2
+            out.push((
+                "ext_rep0_bound_equal",
+                run_dfast_seeded(
+                    b,
+                    0,
+                    220,
+                    1 << 16,
+                    2,
+                    block_start,
+                    false,
+                    0,
+                    0,
+                    [off as u32, 0, 0],
+                    block_start,
+                    iend,
+                    &[],
+                    &[],
+                ),
+            ));
+        }
+        {
+            let mut b = base();
+            battery_plant_buf(&mut b, block_start + 1, 1, 16);
+            let iend = b.len();
+            let off = block_start; // one past the inclusive bound
+            out.push((
+                "ext_rep0_over_bound",
+                run_dfast_seeded(
+                    b,
+                    0,
+                    220,
+                    1 << 16,
+                    2,
+                    block_start,
+                    false,
+                    0,
+                    0,
+                    [off as u32, 0, 0],
+                    block_start,
+                    iend,
+                    &[],
+                    &[],
+                ),
+            ));
+        }
+        // A long-table candidate below `dropped` must be rejected by `match_long_index >= dropped`.
+        {
+            let mut b = battery_xorshift(0xc3, 240);
+            let dropped = 1000usize;
+            battery_plant_buf(&mut b, 0, 40, 16);
+            let iend = b.len();
+            out.push((
+                "ext_long_below_dropped",
+                run_dfast_seeded(
+                    b,
+                    dropped,
+                    200,
+                    1 << 16,
+                    2,
+                    1010,
+                    false,
+                    0,
+                    0,
+                    [0, 0, 0],
+                    40,
+                    iend,
+                    &[(dropped + 40, 5)],
+                    &[],
+                ),
+            ));
+        }
+        // Long match starting at the anchor: catch-up must not step before it.
+        {
+            let mut b = base();
+            let ip = 200usize;
+            battery_plant_buf(&mut b, 100, ip, 16);
+            b[116] ^= 0x33;
+            b[99] = b[199];
+            let iend = b.len();
+            out.push((
+                "ext_long_catchup_at_anchor",
+                run_dfast_seeded(
+                    b,
+                    0,
+                    220,
+                    1 << 16,
+                    2,
+                    block_start,
+                    false,
+                    0,
+                    0,
+                    [0, 0, 0],
+                    ip,
+                    iend,
+                    &[(ip, 100)],
+                    &[],
+                ),
+            ));
+        }
+        // Catch-up through dict_start and one byte past both floors.
+        {
+            let mut b = base();
+            let ip = 200usize;
+            battery_plant_buf(&mut b, 20, ip, 16);
+            b[36] ^= 0x33;
+            for k in 0..18 {
+                b[19 - k] = b[ip - 1 - k];
+            }
+            b[1] = b[ip - 19];
+            b[0] = b[ip - 20] ^ 0x33;
+            let iend = b.len();
+            out.push((
+                "ext_long_prefix_floor_boundary",
+                run_dfast_seeded(
+                    b,
+                    0,
+                    220,
+                    1 << 16,
+                    2,
+                    block_start,
+                    false,
+                    0,
+                    0,
+                    [0, 0, 0],
+                    150,
+                    iend,
+                    &[(ip, 20)],
+                    &[],
+                ),
+            ));
+        }
+        // Candidate exactly at prefix_start must use prefix_start as its catch-up floor.
+        {
+            let mut b = base();
+            let ip = 200usize;
+            battery_plant_buf(&mut b, 142, ip, 16);
+            b[158] ^= 0x33;
+            for k in 0..8 {
+                b[141 - k] = b[ip - 1 - k];
+            }
+            let iend = b.len();
+            out.push((
+                "ext_long_at_prefix_start",
+                run_dfast_seeded(
+                    b,
+                    0,
+                    220,
+                    1 << 16,
+                    2,
+                    block_start,
+                    false,
+                    0,
+                    0,
+                    [0, 0, 0],
+                    150,
+                    iend,
+                    &[(ip, 142)],
+                    &[],
+                ),
+            ));
+        }
+        // Short match with a long look-ahead at ip+1 and a three-byte backward extension.
+        {
+            let mut b = base();
+            let ip = 200usize;
+            battery_plant_buf(&mut b, 50, ip, 10);
+            b[60] ^= 0x11;
+            battery_plant_buf(&mut b, 80, ip + 1, 16);
+            b[96] ^= 0x22;
+            b[79] = b[200];
+            b[78] = b[199];
+            b[77] = b[198];
+            b[76] = b[197] ^ 0x44;
+            let iend = b.len();
+            out.push((
+                "ext_short_long3_catchup",
+                run_dfast_seeded(
+                    b,
+                    0,
+                    220,
+                    1 << 16,
+                    2,
+                    block_start,
+                    false,
+                    0,
+                    0,
+                    [0, 0, 0],
+                    190,
+                    iend,
+                    &[(ip + 1, 80)],
+                    &[(ip, 50)],
+                ),
+            ));
+        }
+        // Long look-ahead candidate inside the current block (prefix_start floor arm).
+        {
+            let mut b = base();
+            let ip = 200usize;
+            battery_plant_buf(&mut b, 50, ip, 8);
+            b[58] ^= 0x11;
+            battery_plant_buf(&mut b, 160, ip + 1, 16);
+            b[176] ^= 0x22;
+            b[159] = b[200];
+            b[158] = b[199];
+            let iend = b.len();
+            out.push((
+                "ext_short_long3_block_candidate",
+                run_dfast_seeded(
+                    b,
+                    0,
+                    220,
+                    1 << 16,
+                    2,
+                    block_start,
+                    false,
+                    0,
+                    0,
+                    [0, 0, 0],
+                    190,
+                    iend,
+                    &[(ip + 1, 160)],
+                    &[(ip, 50)],
+                ),
+            ));
+        }
+        // Short candidate inside the current block (prefix_start floor arm).
+        {
+            let mut b = base();
+            let ip = 200usize;
+            battery_plant_buf(&mut b, 160, ip, 8);
+            b[168] ^= 0x11;
+            b[159] = b[199];
+            let iend = b.len();
+            out.push((
+                "ext_short_candidate_block",
+                run_dfast_seeded(
+                    b,
+                    0,
+                    220,
+                    1 << 16,
+                    2,
+                    block_start,
+                    false,
+                    0,
+                    0,
+                    [0, 0, 0],
+                    190,
+                    iend,
+                    &[],
+                    &[(ip, 160)],
+                ),
+            ));
+        }
+        // Short candidate exactly at dict_start: strict `> dict_start` rejects it.
+        {
+            let mut b = base();
+            let ip = 200usize;
+            battery_plant_buf(&mut b, 2, ip, 8);
+            b[10] ^= 0x11;
+            let iend = b.len();
+            out.push((
+                "ext_short_at_dict_start",
+                run_dfast_seeded(
+                    b,
+                    0,
+                    220,
+                    1 << 16,
+                    2,
+                    block_start,
+                    false,
+                    0,
+                    0,
+                    [0, 0, 0],
+                    190,
+                    iend,
+                    &[],
+                    &[(ip, 2)],
+                ),
+            ));
+        }
+        // Short look-ahead long3 candidate exactly at dict_start.
+        {
+            let mut b = base();
+            let ip = 200usize;
+            battery_plant_buf(&mut b, 50, ip, 10);
+            b[60] ^= 0x11;
+            battery_plant_buf(&mut b, 2, ip + 1, 8);
+            b[10] ^= 0x22;
+            let iend = b.len();
+            out.push((
+                "ext_short_long3_at_dict_start",
+                run_dfast_seeded(
+                    b,
+                    0,
+                    220,
+                    1 << 16,
+                    2,
+                    block_start,
+                    false,
+                    0,
+                    0,
+                    [0, 0, 0],
+                    200,
+                    iend,
+                    &[(ip + 1, 2)],
+                    &[(ip, 50)],
+                ),
+            ));
+        }
+        // Long3 backward catch-up reaches the anchor exactly; one more step is rejected.
+        {
+            let mut b = base();
+            let ip = 200usize;
+            battery_plant_buf(&mut b, 50, ip, 10);
+            b[60] ^= 0x11;
+            battery_plant_buf(&mut b, 80, ip + 1, 16);
+            b[96] ^= 0x22;
+            b[79] = b[200];
+            b[78] = b[199];
+            b[77] = b[198] ^ 0x33;
+            let iend = b.len();
+            out.push((
+                "ext_short_long3_catchup_to_anchor",
+                run_dfast_seeded(
+                    b,
+                    0,
+                    220,
+                    1 << 16,
+                    2,
+                    block_start,
+                    false,
+                    0,
+                    0,
+                    [0, 0, 0],
+                    200,
+                    iend,
+                    &[(ip + 1, 80)],
+                    &[(ip, 50)],
+                ),
+            ));
+        }
+        // Short candidate below `dropped` must be rejected by `match_index >= dropped`.
+        {
+            let mut b = battery_xorshift(0xc45, 240);
+            let dropped = 1000usize;
+            battery_plant_buf(&mut b, 0, 80, 8);
+            b[8] ^= 0x11;
+            let iend = b.len();
+            out.push((
+                "ext_short_below_dropped",
+                run_dfast_seeded(
+                    b,
+                    dropped,
+                    200,
+                    1 << 16,
+                    2,
+                    1010,
+                    false,
+                    0,
+                    0,
+                    [0, 0, 0],
+                    80,
+                    iend,
+                    &[],
+                    &[(dropped + 80, 5)],
+                ),
+            ));
+        }
+        // Short look-ahead long3 candidate below `dropped`.
+        {
+            let mut b = battery_xorshift(0xc4, 240);
+            let dropped = 1000usize;
+            battery_plant_buf(&mut b, 80, 50, 8);
+            b[58] ^= 0x11;
+            battery_plant_buf(&mut b, 0, 81, 8);
+            let iend = b.len();
+            out.push((
+                "ext_short_long3_below_dropped",
+                run_dfast_seeded(
+                    b,
+                    dropped,
+                    200,
+                    1 << 16,
+                    2,
+                    1010,
+                    false,
+                    0,
+                    0,
+                    [0, 0, 0],
+                    80,
+                    iend,
+                    &[(dropped + 81, 5)],
+                    &[(dropped + 80, dropped + 50)],
+                ),
+            ));
+        }
+        // Second-repeat chase: zero, at-bound and over-bound offsets.
+        {
+            let mut b = base();
+            let ip = 200usize;
+            battery_plant_buf(&mut b, 100, ip, 8);
+            b[108] ^= 0x11;
+            b[191] ^= 0x5a;
+            battery_plant_buf(&mut b, ip + 8, ip - 2, 4);
+            b[ip + 12] ^= 0x66;
+            let iend = b.len();
+            out.push((
+                "ext_chase_offset2_zero",
+                run_dfast_seeded(
+                    b,
+                    0,
+                    220,
+                    1 << 16,
+                    2,
+                    block_start,
+                    false,
+                    0,
+                    0,
+                    [0, 0, 3],
+                    ip,
+                    iend,
+                    &[(ip, 100)],
+                    &[],
+                ),
+            ));
+        }
+        {
+            let mut b = base();
+            let ip = 200usize;
+            battery_plant_buf(&mut b, 100, ip, 8);
+            b[108] ^= 0x11;
+            // After the searched match at ip=200, rep[1] becomes initial rep[0] == 10 and
+            // the chase runs at ip=208; offset_2 == 10 equals (curr - dict_start) when 208-2? no,
+            // choose rep[0] == 10 with dict_start == 2 -> 208 - 2 == 206; use rep[0]=206.
+            let offset2 = (ip + 8) - 2; // current - dict_start with dict_start == 2
+            battery_plant_buf(&mut b, ip + 8, 2, 8);
+            b[ip + 16] ^= 0x11;
+            let iend = b.len();
+            out.push((
+                "ext_chase_offset2_at_bound",
+                run_dfast_seeded(
+                    b,
+                    0,
+                    220,
+                    1 << 16,
+                    2,
+                    block_start,
+                    false,
+                    0,
+                    0,
+                    [offset2 as u32, 7, 3],
+                    ip,
+                    iend,
+                    &[(ip, 100)],
+                    &[],
+                ),
+            ));
+        }
+        {
+            let mut b = base();
+            let ip = 200usize;
+            battery_plant_buf(&mut b, 100, ip, 8);
+            b[108] ^= 0x11;
+            let offset2 = (ip + 8) - 1; // one past current - dict_start
+            battery_plant_buf(&mut b, 1, ip + 8, 8);
+            let iend = b.len();
+            out.push((
+                "ext_chase_offset2_over_bound",
+                run_dfast_seeded(
+                    b,
+                    0,
+                    220,
+                    1 << 16,
+                    2,
+                    block_start,
+                    false,
+                    0,
+                    0,
+                    [offset2 as u32, 7, 3],
+                    ip,
+                    iend,
+                    &[(ip, 100)],
+                    &[],
+                ),
+            ));
+        }
+        // Chase repeat index exactly at `dropped`, below it and with overlap boundaries.
+        {
+            let mut b = battery_xorshift(0xc5, 240);
+            let dropped = 1000usize;
+            let ip = 80usize;
+            battery_plant_buf(&mut b, 50, ip, 8);
+            b[58] ^= 0x11;
+            let offset2 = ip + 8; // at chase ip+8: rep_index == dropped
+            battery_plant_buf(&mut b, 0, ip + 8, 8);
+            b[8] ^= 0x22;
+            let iend = b.len();
+            out.push((
+                "ext_chase_rep_eq_dropped",
+                run_dfast_seeded(
+                    b.clone(),
+                    dropped,
+                    200,
+                    1 << 16,
+                    2,
+                    1010,
+                    false,
+                    0,
+                    0,
+                    [offset2 as u32, 7, 3],
+                    ip,
+                    iend,
+                    &[(dropped + ip, dropped + 50)],
+                    &[],
+                ),
+            ));
+            // One more makes rep_index < dropped, which must break.
+            battery_plant_buf(&mut b, 0, ip + 9, 8);
+            out.push((
+                "ext_chase_rep_below_dropped",
+                run_dfast_seeded(
+                    b,
+                    dropped,
+                    200,
+                    1 << 16,
+                    2,
+                    1010,
+                    false,
+                    0,
+                    0,
+                    [(offset2 + 1) as u32, 7, 3],
+                    ip,
+                    iend,
+                    &[(dropped + ip, dropped + 50)],
+                    &[],
+                ),
+            ));
+        }
+        {
+            let mut b = base();
+            let ip = 200usize;
+            battery_plant_buf(&mut b, 100, ip, 8);
+            b[108] ^= 0x11;
+            // After a match at 200 (len 8), the chase is at ip=208. Put source 3 bytes
+            // before prefix_start and 4 bytes before it to hit the overlap boundary.
+            for (name, src_rel, off) in [
+                ("ext_chase_overlap_reject", block_start - 3, 11usize),
+                ("ext_chase_overlap_accept", block_start - 4, 12),
+            ] {
+                let mut c = b.clone();
+                let src = src_rel;
+                battery_plant_buf(&mut c, ip + 8, src, 8);
+                c[ip + 16] ^= 0x22;
+                let off2 = (ip + 8) - src; // absolute current - src
+                let iend = c.len();
+                let _ = off;
+                out.push((
+                    name,
+                    run_dfast_seeded(
+                        c,
+                        0,
+                        220,
+                        1 << 16,
+                        2,
+                        block_start,
+                        false,
+                        0,
+                        0,
+                        [off2 as u32, 7, 3],
+                        ip,
+                        iend,
+                        &[(ip, 100)],
+                        &[],
+                    ),
+                ));
+            }
+        }
+        // Chase long-table write at ip == ilimit (ip + 8 == iend equality).
+        {
+            let mut b = base();
+            let ip = 200usize;
+            let iend = ip + 16; // after match len 8, chase at ip=208 == ilimit
+            b.truncate(iend);
+            battery_plant_buf(&mut b, 100, ip, 8);
+            b[108] ^= 0x11;
+            b[191] ^= 0x5a;
+            battery_plant_buf(&mut b, ip + 8, ip - 2, 8);
+            let iend_actual = b.len();
+            out.push((
+                "ext_chase_ip8_boundary",
+                run_dfast_seeded(
+                    b,
+                    0,
+                    74,
+                    1 << 16,
+                    2,
+                    block_start,
+                    false,
+                    0,
+                    0,
+                    [10, 7, 3],
+                    ip,
+                    iend_actual,
+                    &[(ip, 100)],
+                    &[],
+                ),
+            ));
+        }
+        // Contiguous and non-contiguous miss steps through a long literal run.
+        {
+            let mut b = alloc::vec![0u8, 0u8];
+            b.extend_from_slice(&prefix);
+            b.extend_from_slice(&battery_xorshift(0xd1, 1200));
+            let iend = b.len();
+            let cur_len = iend - block_start;
+            for (name, contiguous) in [
+                ("ext_miss_contiguous_run", true),
+                ("ext_miss_step_run", false),
+            ] {
+                out.push((
+                    name,
+                    run_dfast_seeded(
+                        b.clone(),
+                        0,
+                        cur_len,
+                        1 << 16,
+                        2,
+                        block_start,
+                        contiguous,
+                        0,
+                        0,
+                        [0, 0, 0],
+                        block_start,
+                        iend,
+                        &[],
+                        &[],
+                    ),
+                ));
+            }
+        }
+        // A match ending exactly at ilimit takes the insertion block (ip <= ilimit equality).
+        {
+            let mut b = base();
+            let start = 150usize;
+            let ip = 194usize;
+            let iend = ip + 16; // 210; ilimit = 202
+            b.truncate(iend);
+            battery_plant_buf(&mut b, 100, ip, 8);
+            b[108] ^= 0x11;
+            b[193] = b[99] ^ 0x55;
+            let iend_actual = b.len();
+            out.push((
+                "ext_match_ends_at_ilimit",
+                run_dfast_seeded(
+                    b,
+                    0,
+                    68,
+                    1 << 16,
+                    2,
+                    block_start,
+                    false,
+                    0,
+                    0,
+                    [0, 0, 0],
+                    start,
+                    iend_actual,
+                    &[(ip, 100)],
+                    &[],
+                ),
+            ));
+        }
+        // A match ending exactly at iend leaves anchor == iend: no empty literal sequence.
+        {
+            let mut b = base();
+            let start = 150usize;
+            let ip = 194usize;
+            b.truncate(210);
+            battery_plant_buf(&mut b, 100, ip, 16);
+            b[193] = b[99] ^ 0x55;
+            let iend = b.len();
+            out.push((
+                "ext_long_match_to_end_empty_literals",
+                run_dfast_seeded(
+                    b,
+                    0,
+                    68,
+                    1 << 16,
+                    2,
+                    block_start,
+                    false,
+                    0,
+                    0,
+                    [0, 0, 0],
+                    start,
+                    iend,
+                    &[(ip, 100)],
+                    &[],
+                ),
+            ));
+        }
+        // Exact read bound in the no-dict branch with no current block: the mutated branch
+        // would emit literals where the else arm emits nothing.
+        {
+            let b = battery_xorshift(0xc6, 10);
+            let iend = b.len();
+            out.push((
+                "nodict_exact_read_boundary_zero_block",
+                run_dfast_nodict_hires(
+                    b,
+                    0,
+                    0,
+                    1 << 16,
+                    2,
+                    2,
+                    false,
+                    0,
+                    0,
+                    [0, 0, 0],
+                    2,
+                    iend,
+                    &[],
+                    &[],
+                ),
+            ));
+        }
+        // Short candidate exactly at window_low and a catch-up that crosses window_low.
+        {
+            let mut b = battery_xorshift(0xc7, 262);
+            let ip = 100usize;
+            for k in 0..40 {
+                b[ip + k] = (k as u8).wrapping_mul(13).wrapping_add(7);
+            }
+            let window = 237usize; // iend(262) - window = 25 == short candidate
+            battery_plant_buf(&mut b, 25, ip, 10);
+            b[35] = b[ip + 10] ^ 0x55;
+            let iend = b.len();
+            out.push((
+                "nodict_short_at_window_low",
+                run_dfast_nodict_hires(
+                    b,
+                    0,
+                    260,
+                    window,
+                    2,
+                    2,
+                    false,
+                    0,
+                    0,
+                    [0, 0, 0],
+                    96,
+                    iend,
+                    &[],
+                    &[(ip, 25)],
+                ),
+            ));
+        }
+        {
+            let mut b = battery_xorshift(0xc8, 262);
+            let ip = 100usize;
+            for k in 0..40 {
+                b[ip + k] = (k as u8).wrapping_mul(17).wrapping_add(3);
+            }
+            let window = 236usize; // window_low == 26
+            battery_plant_buf(&mut b, 30, ip, 12);
+            b[42] = b[ip + 12] ^ 0x55;
+            for k in 0..4 {
+                b[29 - k] = b[ip - 1 - k];
+            }
+            b[25] = b[ip - 5];
+            let iend = b.len();
+            out.push((
+                "nodict_long_catchup_window_floor",
+                run_dfast_nodict_hires(
+                    b,
+                    0,
+                    260,
+                    window,
+                    2,
+                    2,
+                    false,
+                    0,
+                    0,
+                    [0, 0, 0],
+                    90,
+                    iend,
+                    &[(ip, 30)],
+                    &[],
+                ),
+            ));
+        }
+        // Short match and long look-ahead with equal raw lengths: the short one stays.
+        {
+            let mut b = battery_xorshift(0xc9, 262);
+            let ip = 100usize;
+            for k in 0..40 {
+                b[ip + k] = (k as u8).wrapping_mul(19).wrapping_add(5);
+            }
+            battery_plant_buf(&mut b, 50, ip, 12);
+            b[62] = b[ip + 12] ^ 0x55;
+            battery_plant_buf(&mut b, 80, ip + 1, 12);
+            b[92] = b[ip + 13] ^ 0x66;
+            let iend = b.len();
+            out.push((
+                "nodict_lookahead_equal_lengths",
+                run_dfast_nodict_hires(
+                    b,
+                    0,
+                    260,
+                    1 << 16,
+                    2,
+                    2,
+                    false,
+                    0,
+                    0,
+                    [0, 0, 0],
+                    96,
+                    iend,
+                    &[(ip + 1, 80)],
+                    &[(ip, 50)],
+                ),
+            ));
+        }
+        // Long contiguous and non-contiguous literal runs, plus a match after the step has
+        // grown past four, and one ending exactly at ilimit.
+        {
+            let mut data = battery_xorshift(0xca, 1400);
+            battery_plant(&mut data, 300, 1200, 24);
+            data[324] ^= 0x77;
+            battery_plant(&mut data, 770, 700, 16);
+            data[786] ^= 0x66;
+            let mut b = alloc::vec![0u8, 0u8];
+            b.extend_from_slice(&data);
+            let iend = b.len();
+            out.push((
+                "nodict_miss_long_contiguous",
+                run_dfast_nodict_hires(
+                    b.clone(),
+                    0,
+                    data.len(),
+                    1 << 16,
+                    2,
+                    2,
+                    true,
+                    0,
+                    0,
+                    [0, 0, 0],
+                    2,
+                    iend,
+                    &[],
+                    &[],
+                ),
+            ));
+            out.push((
+                "nodict_miss_long_step",
+                run_dfast_nodict_hires(
+                    b,
+                    0,
+                    data.len(),
+                    1 << 16,
+                    2,
+                    2,
+                    false,
+                    0,
+                    0,
+                    [0, 0, 0],
+                    2,
+                    iend,
+                    &[],
+                    &[],
+                ),
+            ));
+        }
+        {
+            let mut data = battery_xorshift(0xcb, 1400);
+            battery_plant(&mut data, 300, 770, 20);
+            data[320] ^= 0x77;
+            let mut b = alloc::vec![0u8, 0u8];
+            b.extend_from_slice(&data);
+            let iend = b.len();
+            out.push((
+                "nodict_step_four_match",
+                run_dfast_nodict_hires(
+                    b,
+                    0,
+                    data.len(),
+                    1 << 16,
+                    2,
+                    2,
+                    false,
+                    0,
+                    0,
+                    [0, 0, 0],
+                    2,
+                    iend,
+                    &[(770, 300)],
+                    &[],
+                ),
+            ));
+        }
+        // First repeat still valid while the second is saved and restored; catches the
+        // `saved1 != 0 && rep[0] != 0` guard at cleanup.
+        {
+            let mut data = battery_xorshift(0xcc, 180);
+            battery_plant(&mut data, 120, 40, 24);
+            let mut b = alloc::vec![0u8, 0u8];
+            b.extend_from_slice(&data);
+            let iend = b.len();
+            out.push((
+                "nodict_saved_second_with_valid_first",
+                run_dfast_nodict_hires(
+                    b,
+                    0,
+                    data.len(),
+                    64,
+                    2,
+                    2,
+                    false,
+                    0,
+                    0,
+                    [10, 200, 300],
+                    12,
+                    iend,
+                    &[],
+                    &[],
+                ),
+            ));
+        }
+        // Match ending exactly at ilimit in the no-dict loop (ip <= ilimit equality).
+        {
+            let mut b = battery_xorshift(0xcd, 220);
+            let start = 150usize;
+            let ip = 150usize;
+            let iend = ip + 12; // ilimit = ip + 4
+            b.truncate(iend);
+            battery_plant_buf(&mut b, 100, ip, 4);
+            b[104] ^= 0x11;
+            let iend_actual = b.len();
+            out.push((
+                "nodict_match_ends_at_ilimit",
+                run_dfast_nodict_hires(
+                    b,
+                    0,
+                    160,
+                    1 << 16,
+                    2,
+                    2,
+                    false,
+                    0,
+                    0,
+                    [0, 0, 0],
+                    start,
+                    iend_actual,
+                    &[],
+                    &[(ip, 100)],
+                ),
+            ));
+        }
+        out
+    }
+
+    fn dfast_dict_range_extra_battery() -> alloc::vec::Vec<(&'static str, u64)> {
+        let mut out = alloc::vec::Vec::new();
+        let dict = battery_xorshift(0xb1, 64);
+        let block_base = battery_xorshift(0xb2, 220);
+        let mk = |extra: &[u8]| {
+            let mut b = alloc::vec![0u8, 0u8];
+            b.extend_from_slice(&dict);
+            b.extend_from_slice(&block_base);
+            b.extend_from_slice(extra);
+            b
+        };
+
+        // Repeat candidate exactly at dict_low (inclusive filter boundary).
+        {
+            let mut b = mk(&[]);
+            let bs = 66usize;
+            battery_plant_buf(&mut b, bs + 1, 2, 16);
+            let iend = b.len();
+            let off = (bs + 1 - 2) as u32;
+            out.push((
+                "dict_repeat_at_dict_low",
+                run_dfast_dict_buf(
+                    b,
+                    0,
+                    220,
+                    1 << 16,
+                    2,
+                    66,
+                    2,
+                    2,
+                    [off, 0, 0],
+                    bs,
+                    iend,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                ),
+            ));
+        }
+        // Dropped buffer with a narrow window: block_end_abs drives prefix_lowest_abs.
+        {
+            let mut b = battery_xorshift(0xb4, 240);
+            let ip = 200usize;
+            let cand = 160usize;
+            battery_plant_buf(&mut b, cand, ip, 16);
+            b[cand + 16] ^= 0x77;
+            for k in 0..8 {
+                b[cand - 1 - k] = b[ip - 1 - k];
+            }
+            let iend = b.len();
+            let dropped = 1000usize;
+            out.push((
+                "dict_dropped_narrow_window",
+                run_dfast_dict_buf(
+                    b,
+                    dropped,
+                    200,
+                    100,
+                    1010,
+                    1010,
+                    1000,
+                    1010,
+                    [100000, 100000, 100000],
+                    190,
+                    iend,
+                    &[(dropped + ip, dropped + cand)],
+                    &[],
+                    &[],
+                    &[],
+                ),
+            ));
+        }
+        // Long source candidate exactly at prefix_lowest_abs with a floor boundary catch-up.
+        {
+            let mut b = mk(&[]);
+            let ip = 140usize;
+            let cand = 66usize;
+            battery_plant_buf(&mut b, cand, ip, 16);
+            b[cand + 16] ^= 0x77;
+            for k in 0..8 {
+                b[cand - 1 - k] = b[ip - 1 - k];
+            }
+            let iend = b.len();
+            out.push((
+                "dict_long_at_prefix_lowest_floor",
+                run_dfast_dict_buf(
+                    b,
+                    0,
+                    220,
+                    1 << 16,
+                    2,
+                    66,
+                    2,
+                    2,
+                    [100000, 100000, 100000],
+                    100,
+                    iend,
+                    &[(ip, cand)],
+                    &[],
+                    &[],
+                    &[],
+                ),
+            ));
+        }
+        // Long source candidate below prefix_lowest_abs must be rejected.
+        {
+            let mut b = mk(&[]);
+            let ip = 140usize;
+            let cand = 64usize;
+            battery_plant_buf(&mut b, cand, ip, 16);
+            b[cand + 16] ^= 0x77;
+            let iend = b.len();
+            out.push((
+                "dict_long_below_prefix_lowest",
+                run_dfast_dict_buf(
+                    b,
+                    0,
+                    220,
+                    1 << 16,
+                    2,
+                    66,
+                    2,
+                    2,
+                    [100000, 100000, 100000],
+                    100,
+                    iend,
+                    &[(ip, cand)],
+                    &[],
+                    &[],
+                    &[],
+                ),
+            ));
+        }
+        // Short source candidate at prefix_lowest_abs (routed to dictionary path).
+        {
+            let mut b = mk(&[]);
+            let ip = 140usize;
+            let cand = 68usize;
+            battery_plant_buf(&mut b, cand, ip, 8);
+            b[cand + 8] ^= 0x77;
+            let iend = b.len();
+            out.push((
+                "dict_short_above_prefix_lowest",
+                run_dfast_dict_buf(
+                    b,
+                    0,
+                    220,
+                    1 << 16,
+                    2,
+                    66,
+                    2,
+                    2,
+                    [100000, 100000, 100000],
+                    100,
+                    iend,
+                    &[],
+                    &[(ip, cand)],
+                    &[],
+                    &[],
+                ),
+            ));
+        }
+        // A long source match ending at iend leaves anchor == iend.
+        {
+            let mut b = mk(&[]);
+            let start = 250usize;
+            let ip = 258usize;
+            let cand = 200usize;
+            battery_plant_buf(&mut b, cand, ip, 28);
+            b[cand - 1] ^= 0x55;
+            let iend = b.len();
+            out.push((
+                "dict_long_match_to_end_empty_literals",
+                run_dfast_dict_buf(
+                    b,
+                    0,
+                    220,
+                    1 << 16,
+                    2,
+                    66,
+                    2,
+                    2,
+                    [100000, 100000, 100000],
+                    start,
+                    iend,
+                    &[(ip, cand)],
+                    &[],
+                    &[],
+                    &[],
+                ),
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn dfast_range_extra_edges_pin_sequences_and_tables() {
+        let got = dfast_range_extra_battery();
+        let want: [(&str, u64); 36] = [
+            ("ext_rep0_zero", 914328003656305215u64),
+            ("ext_rep0_bound_equal", 15337038066453771563u64),
+            ("ext_rep0_over_bound", 758347495788847135u64),
+            ("ext_long_below_dropped", 17344338528921018393u64),
+            ("ext_long_catchup_at_anchor", 6719550041588738818u64),
+            ("ext_long_prefix_floor_boundary", 12585555737297960668u64),
+            ("ext_long_at_prefix_start", 472513060416890011u64),
+            ("ext_short_long3_catchup", 13930979833801012855u64),
+            ("ext_short_long3_block_candidate", 5412168245278767727u64),
+            ("ext_short_candidate_block", 5596283230036075268u64),
+            ("ext_short_at_dict_start", 13688607320684598700u64),
+            ("ext_short_long3_at_dict_start", 6894676269852454814u64),
+            ("ext_short_long3_catchup_to_anchor", 11017569556958185319u64),
+            ("ext_short_below_dropped", 11639358587995414787u64),
+            ("ext_short_long3_below_dropped", 6214460931775350228u64),
+            ("ext_chase_offset2_zero", 8396462396607391118u64),
+            ("ext_chase_offset2_at_bound", 17562430582496118758u64),
+            ("ext_chase_offset2_over_bound", 3978710874715376627u64),
+            ("ext_chase_rep_eq_dropped", 7182848671988381763u64),
+            ("ext_chase_rep_below_dropped", 7682878407979937389u64),
+            ("ext_chase_overlap_reject", 7692398871371588257u64),
+            ("ext_chase_overlap_accept", 5142921732733818015u64),
+            ("ext_chase_ip8_boundary", 14245737293493152152u64),
+            ("ext_miss_contiguous_run", 2685373901952210721u64),
+            ("ext_miss_step_run", 4169658117373571600u64),
+            ("ext_match_ends_at_ilimit", 11044494282300827821u64),
+            (
+                "ext_long_match_to_end_empty_literals",
+                10430714251302744575u64,
+            ),
+            (
+                "nodict_exact_read_boundary_zero_block",
+                17915607565203296126u64,
+            ),
+            ("nodict_short_at_window_low", 12272131961626767112u64),
+            ("nodict_long_catchup_window_floor", 982716338139884781u64),
+            ("nodict_lookahead_equal_lengths", 15822912340407322247u64),
+            ("nodict_miss_long_contiguous", 16737996701600225214u64),
+            ("nodict_miss_long_step", 13177610359150648892u64),
+            ("nodict_step_four_match", 9556602579721153079u64),
+            (
+                "nodict_saved_second_with_valid_first",
+                3832835334655673945u64,
+            ),
+            ("nodict_match_ends_at_ilimit", 8416972131092871022u64),
+        ];
+        assert_eq!(want.len(), got.len());
+        for ((name, value), &(wname, wval)) in got.iter().zip(want.iter()) {
+            assert_eq!(wname, *name, "battery name");
+            assert_eq!(wval, *value, "dfast range extra {name}");
+        }
+    }
+
+    #[test]
+    fn dfast_dict_range_extra_edges_pin_sequences_and_tables() {
+        let got = dfast_dict_range_extra_battery();
+        let want: [(&str, u64); 6] = [
+            ("dict_repeat_at_dict_low", 3700143759052696484u64),
+            ("dict_dropped_narrow_window", 15248596426408569391u64),
+            ("dict_long_at_prefix_lowest_floor", 11098900441222817264u64),
+            ("dict_long_below_prefix_lowest", 15316257249099848678u64),
+            ("dict_short_above_prefix_lowest", 15633121022772905369u64),
+            (
+                "dict_long_match_to_end_empty_literals",
+                1385921839061067417u64,
+            ),
+        ];
+        assert_eq!(want.len(), got.len());
+        for ((name, value), &(wname, wval)) in got.iter().zip(want.iter()) {
+            assert_eq!(wname, *name, "battery name");
+            assert_eq!(wval, *value, "dfast dict extra {name}");
+        }
+    }
 }

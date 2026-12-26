@@ -104,9 +104,10 @@ impl core::fmt::Display for EncodingError {
             EncodingError::Destination(error) => {
                 write!(f, "the sink refused the write: {error}")
             }
-            EncodingError::InvalidDirective(message) => {
-                write!(f, "invalid directive: {message}")
-            }
+            // The message is the reference's own error name for the resets that carry one
+            // (`Operation not authorized at current processing stage`), so it is printed as it
+            // is: a prefix here would make a comparison against the reference's text fail.
+            EncodingError::InvalidDirective(message) => write!(f, "{message}"),
             EncodingError::SourceSize(message) => write!(f, "{message}"),
         }
     }

@@ -5,9 +5,10 @@
 //! and utilities that can be used to decode a frame.
 
 use super::frame;
+use crate::common::MAX_BLOCK_SIZE;
 use crate::decoding;
 use crate::decoding::dictionary::Dictionary;
-use crate::decoding::errors::FrameDecoderError;
+use crate::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
 use crate::decoding::scratch::DecoderScratch;
 use crate::io::{Error, Read, Write};
 use alloc::collections::BTreeMap;
@@ -116,6 +117,37 @@ pub struct FrameDecoder {
     state: Option<FrameDecoderState>,
     dicts: BTreeMap<u32, Dictionary>,
     max_window_size: u64,
+    /// Input accepted by [`FrameDecoder::decompress_chunk`] that is not decoded yet.
+    chunk_pending: Vec<u8>,
+    /// Payload bytes left to discard from a skippable frame split across chunk calls.
+    chunk_skip_remaining: usize,
+}
+
+/// What one [`FrameDecoder::decompress_chunk`] call did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DecompressChunkResult {
+    /// Input bytes accepted by the decoder this call.
+    ///
+    /// The chunk API owns the bytes it accepts: it keeps an unfinished frame or block in
+    /// `remaining` rather than asking the caller to resubmit them.
+    pub read: usize,
+    /// Bytes written into the output buffer.
+    pub written: usize,
+    /// Input bytes still held inside the decoder at the end of the call.
+    ///
+    /// Includes bytes buffered by earlier calls. A value above zero does not by itself mean the
+    /// input is bad: it may be a partial header or block, or decoded output waiting for space.
+    pub remaining: usize,
+    /// Whether at least one zstd frame ended during this call.
+    ///
+    /// Skippable frames are not counted: they carry no content, so they are not a frame boundary a
+    /// consumer of the decoded stream can observe. This is `frames_finished != 0`.
+    pub frame_finished: bool,
+    /// How many zstd frames ended during this call.
+    ///
+    /// A large input chunk can contain several frames; this is what lets a consumer count every
+    /// boundary even when they fall in one call.
+    pub frames_finished: usize,
 }
 
 struct FrameDecoderState {
@@ -195,6 +227,8 @@ impl FrameDecoder {
             state: None,
             dicts: BTreeMap::new(),
             max_window_size: DEFAULT_MAX_WINDOW_SIZE,
+            chunk_pending: Vec::new(),
+            chunk_skip_remaining: 0,
         }
     }
 
@@ -618,6 +652,170 @@ impl FrameDecoder {
         }
     }
 
+    /// Decode the next piece of a stream from explicit input and output buffers.
+    ///
+    /// This is the chunk-oriented counterpart of `ZSTD_decompressStream`: the caller decides how
+    /// much input to offer and how much room the output has, and the decoder keeps whatever it
+    /// cannot use yet. `input` may be any size, including one byte; it does not have to contain a
+    /// whole header, block, or frame. Concatenated frames are decoded in order, and skippable frames
+    /// are consumed inside the decoder - a `SkipFrame` is never surfaced to the caller.
+    ///
+    /// An incomplete input is not an error: the call succeeds, returns `remaining > 0`, and the
+    /// caller feeds more bytes later. Only malformed data is an error. When the caller knows the
+    /// source has ended, [`Self::at_frame_boundary`] distinguishes a clean end of stream from a
+    /// frame that was cut off.
+    ///
+    /// The returned [`DecompressChunkResult`] reports how much input this call accepted, how much
+    /// output it wrote, how much input is still buffered, and whether a frame ended.
+    ///
+    /// Do not mix this API with [`Self::decode_blocks`], [`Self::decode_from_to`], or
+    /// [`Self::decode_all`] on the same decoder: those take their input from a reader and do not
+    /// know about this method's pending bytes.
+    pub fn decompress_chunk(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<DecompressChunkResult, FrameDecoderError> {
+        if output.is_empty() {
+            return Ok(DecompressChunkResult {
+                read: 0,
+                written: 0,
+                remaining: self.chunk_pending.len(),
+                frame_finished: false,
+                frames_finished: 0,
+            });
+        }
+
+        // `Vec::take` lets the processing code borrow the pending bytes while calling `&mut self`
+        // methods. It is put back even when a malformed input turns into an error.
+        let mut pending = core::mem::take(&mut self.chunk_pending);
+        pending.extend_from_slice(input);
+        let read = input.len();
+        let mut written = 0;
+        let mut frames_finished = 0;
+        let outcome =
+            self.decompress_chunk_inner(&mut pending, output, &mut written, &mut frames_finished);
+        self.chunk_pending = pending;
+        outcome.map(|()| DecompressChunkResult {
+            read,
+            written,
+            remaining: self.chunk_pending.len(),
+            frame_finished: frames_finished != 0,
+            frames_finished,
+        })
+    }
+
+    fn decompress_chunk_inner(
+        &mut self,
+        pending: &mut Vec<u8>,
+        output: &mut [u8],
+        written: &mut usize,
+        frames_finished: &mut usize,
+    ) -> Result<(), FrameDecoderError> {
+        use crate::decoding::errors::ReadFrameHeaderError as HeaderError;
+
+        loop {
+            // Hand over anything the current frame has released. While a frame is open the
+            // decoder retains its window; after it ends the remainder becomes available.
+            if self.state.is_some() && self.can_collect() > 0 {
+                let n = self
+                    .read(&mut output[*written..])
+                    .map_err(FrameDecoderError::FailedToDrainDecodebuffer)?;
+                *written += n;
+                if *written == output.len() {
+                    return Ok(());
+                }
+            }
+
+            // A skippable frame cut by a chunk boundary: discard exactly the declared payload.
+            if self.chunk_skip_remaining > 0 {
+                let take = self.chunk_skip_remaining.min(pending.len());
+                pending.drain(..take);
+                self.chunk_skip_remaining -= take;
+                if self.chunk_skip_remaining > 0 {
+                    return Ok(());
+                }
+                continue;
+            }
+
+            // The last block was decoded but its checksum has not arrived yet. Normally the
+            // preflight below waits for the whole last block, checksum included; this also covers
+            // a decoder handed over from `decode_from_to`, which can stop just before it.
+            if matches!(&self.state, Some(state) if state.frame_finished) && !self.is_finished() {
+                if pending.len() < 4 {
+                    return Ok(());
+                }
+                let chksum = u32::from_le_bytes(pending[..4].try_into().expect("length checked"));
+                if let Some(state) = self.state.as_mut() {
+                    state.check_sum = Some(chksum);
+                    state.bytes_read_counter += 4;
+                }
+                pending.drain(..4);
+                continue;
+            }
+
+            let in_frame = matches!(&self.state, Some(state) if !state.frame_finished);
+            if in_frame {
+                let checksum = self.content_checksum_flag();
+                if !pending_has_full_block(pending, checksum) {
+                    return Ok(());
+                }
+                let bytes_before = pending.len();
+                let was_finished = self.is_finished();
+                let mut source = &pending[..];
+                self.decode_blocks(&mut source, BlockDecodingStrategy::UptoBlocks(1))?;
+                let consumed = bytes_before - source.len();
+                pending.drain(..consumed);
+                if !was_finished && self.is_finished() {
+                    *frames_finished += 1;
+                }
+                continue;
+            }
+
+            // Between frames. An empty buffer is a pause, not an error; a complete header starts
+            // the next frame and a complete skippable header sets the discard counter.
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let bytes_before = pending.len();
+            let mut source = &pending[..];
+            match self.reset(&mut source) {
+                Ok(()) => {
+                    let consumed = bytes_before - source.len();
+                    pending.drain(..consumed);
+                }
+                Err(FrameDecoderError::ReadFrameHeaderError(HeaderError::SkipFrame {
+                    length,
+                    ..
+                })) => {
+                    let consumed = bytes_before - source.len();
+                    pending.drain(..consumed);
+                    self.chunk_skip_remaining = length as usize;
+                }
+                Err(FrameDecoderError::ReadFrameHeaderError(error))
+                    if frame_header_needs_more_input(&error) =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Whether the chunk decoder is between frames with no buffered input left.
+    ///
+    /// After a source reaches end of file, this is the clean-EOF test: `true` means every frame
+    /// was complete, `false` means the source stopped in the middle of a header, block, checksum,
+    /// or skippable payload.
+    pub fn at_frame_boundary(&self) -> bool {
+        self.chunk_skip_remaining == 0 && self.chunk_pending.is_empty() && self.is_finished()
+    }
+
+    /// Input bytes currently buffered by [`Self::decompress_chunk`].
+    pub fn buffered_chunk_input(&self) -> usize {
+        self.chunk_pending.len()
+    }
+
     /// Decode multiple frames into the output slice.
     ///
     /// `input` must contain an exact number of frames.
@@ -697,6 +895,46 @@ impl FrameDecoder {
                 Err(e)
             }
         }
+    }
+}
+
+/// Whether `pending` starts with a complete block (and the checksum, if it is the last one).
+///
+/// The block decoder reads bodies with `read_exact`, so handing it a partial body would consume
+/// bytes and then fail. Waiting here keeps an incomplete chunk a pause instead of an error.
+/// A reserved type or an impossible size is reported as ready: the decoder then produces the
+/// precise block-header error without waiting for bytes that can never make the block legal.
+fn pending_has_full_block(pending: &[u8], checksum: bool) -> bool {
+    if pending.len() < 3 {
+        return false;
+    }
+    let header = u32::from_le_bytes([pending[0], pending[1], pending[2], 0]);
+    let block_type = (header >> 1) & 0x3;
+    let last_block = header & 0x1 != 0;
+    let block_size = header >> 3;
+    if block_type == 3 || block_size > MAX_BLOCK_SIZE {
+        return true;
+    }
+    let body = if block_type == 1 {
+        // RLE stores one byte no matter how large the regenerated block is.
+        1
+    } else {
+        block_size as usize
+    };
+    let needed = 3 + body + if last_block && checksum { 4 } else { 0 };
+    pending.len() >= needed
+}
+
+/// A frame header error that only means "the header is not all here yet".
+fn frame_header_needs_more_input(error: &ReadFrameHeaderError) -> bool {
+    let is_eof = |error: &crate::io::Error| error.kind() == crate::io::ErrorKind::UnexpectedEof;
+    match error {
+        ReadFrameHeaderError::MagicNumberReadError(error)
+        | ReadFrameHeaderError::FrameDescriptorReadError(error)
+        | ReadFrameHeaderError::WindowDescriptorReadError(error)
+        | ReadFrameHeaderError::DictionaryIdReadError(error)
+        | ReadFrameHeaderError::FrameContentSizeReadError(error) => is_eof(error),
+        _ => false,
     }
 }
 

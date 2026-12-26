@@ -29,6 +29,23 @@
 //! (`remaining == 0`) the session is closed, and the next `Continue`, `Flush` or `End` begins a new
 //! frame - which is exactly what `ZSTD_compressStream2` does after `ZSTD_e_end` returns 0.
 //!
+//! # Resetting a frame in progress
+//!
+//! [`CompressStream::reset`] is the reference's `ZSTD_CCtx_reset`. `ResetDirective::SessionOnly`
+//! abandons the frame without closing it: bytes already handed to the caller stay there, but
+//! everything still held - buffered source, queued output, the header and the pledge - is dropped,
+//! and the next `compress_chunk` begins a new frame from its header. That frame is byte-for-byte
+//! the frame a fresh [`CompressStream::new`] of the same level writes, which is the property the
+//! tests compare rather than a size. The abandoned frame is left truncated in the caller's output,
+//! so it can only be decoded as a prefix (or not at all if nothing was emitted); the bytes that
+//! were never emitted do not come back as a frame of their own.
+//!
+//! `ResetDirective::Parameters` is refused while a frame is in progress, with the reference's
+//! literal [`RESET_PARAMETERS_ERROR`]. The refusal is not damage: the same frame can be continued,
+//! or abandoned with `SessionOnly`. Once no frame is in progress - including just after an `End`
+//! whose last byte has been handed over - it resets parameters and level to the defaults of a fresh
+//! [`CompressStream::new`], and cannot fail.
+//!
 //! # `remaining`, progress, and termination
 //!
 //! `remaining` answers "how much still has to leave this encoder before the directive I just gave
@@ -108,6 +125,40 @@ pub enum EndDirective {
     /// Emit the rest and close the frame. Anything handed over after this starts a new frame.
     End,
 }
+
+/// What a [`CompressStream::reset`] call resets, `ZSTD_ResetDirective`.
+///
+/// The three modes are the reference's, measured through `ZSTD_CCtx_reset` rather than inferred
+/// from the header comment:
+///
+/// * [`SessionOnly`](Self::SessionOnly) abandons the frame in progress. Already written bytes stay
+///   with the caller, everything the encoder still held is dropped, and the next `compress_chunk`
+///   starts a new frame. It never fails - the reference accepts it in the middle of a frame.
+/// * [`Parameters`](Self::Parameters) puts the context's parameters and level back to their
+///   defaults. It is refused while a frame is in progress or while a closed frame's tail is still
+///   waiting to be handed over, with [`RESET_PARAMETERS_ERROR`], and that refusal changes nothing:
+///   the frame can be continued or abandoned afterwards. Once no frame is in progress it always
+///   succeeds, which includes the reset the reference performs itself when an `End` completes.
+/// * [`SessionAndParameters`](Self::SessionAndParameters) does the session reset first, so it is
+///   never refused - the parameter stage is reached only after the context is back at init.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetDirective {
+    /// Abandon the session (the frame in progress), keeping parameters and level.
+    SessionOnly,
+    /// Reset the parameters and level to their defaults; refused mid-frame.
+    Parameters,
+    /// Abandon the session, then reset the parameters.
+    SessionAndParameters,
+}
+
+/// The reference's name for `ZSTD_error_stage_wrong`, which is what
+/// [`ZSTD_CCtx_reset`](https://facebook.github.io/zstd/zstd_manual.html) answers for a parameter
+/// reset in the middle of a frame.
+///
+/// Measured against `libzstd.a` 1.6.0 with `scripts/reference/streamreturn.c`:
+/// `reset p` after a 100 000-byte `Continue` prints this exact text, and the context still accepts
+/// input afterwards. It is a literal, not a paraphrase, because a caller may match on it.
+pub const RESET_PARAMETERS_ERROR: &str = "Operation not authorized at current processing stage";
 
 /// What one [`CompressStream::compress_chunk`] call did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,6 +362,46 @@ impl CompressStream {
     pub fn set_mt_layout(&mut self, enabled: bool) {
         self.mt_layout = enabled;
         self.inner.set_mt_layout(enabled);
+    }
+
+    /// Reset the context, `ZSTD_CCtx_reset`.
+    ///
+    /// See [`ResetDirective`] for the three modes. `SessionOnly` is the way to abandon a frame that
+    /// cannot or must not be finished: the input that was accepted but never encoded is dropped,
+    /// and the next [`Self::compress_chunk`] starts a new frame from its header. Parameters and
+    /// level survive it. `Parameters` and `SessionAndParameters` put the context back to the
+    /// defaults [`Self::new`] gives, including the default compression level; `Parameters` is
+    /// refused with [`RESET_PARAMETERS_ERROR`] while a frame is in progress.
+    ///
+    /// # After a rejected reset
+    ///
+    /// A refused `Parameters` reset is an operation refusal, not a broken context. Nothing has
+    /// changed, so the caller may keep feeding the frame it was writing or call
+    /// `reset(SessionOnly)` to abandon it.
+    pub fn reset(&mut self, directive: ResetDirective) -> Result<(), EncodingError> {
+        if matches!(
+            directive,
+            ResetDirective::SessionOnly | ResetDirective::SessionAndParameters
+        ) {
+            self.inner.stream_reset_session();
+            self.consumed = 0;
+        }
+        if matches!(
+            directive,
+            ResetDirective::Parameters | ResetDirective::SessionAndParameters
+        ) {
+            if self.inner.stream_mid_frame() {
+                return Err(EncodingError::InvalidDirective(RESET_PARAMETERS_ERROR));
+            }
+            // `ZSTD_CCtxParams_reset`: parameters and level go back to the defaults of a fresh
+            // context. `stream_start` re-establishes the empty source and drain that `new` did.
+            let mut inner = FrameCompressor::new(CompressionLevel::Default);
+            inner.stream_start();
+            self.inner = inner;
+            self.mt_layout = false;
+            self.consumed = 0;
+        }
+        Ok(())
     }
 
     /// Compress as much of `input` as it can, write what it can into `output`, and report both.

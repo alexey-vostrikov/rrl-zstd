@@ -3487,6 +3487,7 @@ impl HashChain {
     ///
     /// `mls` is `MAX(4, MIN(6, minMatch))` here, so only 4, 5 and 6 occur. The reference's
     /// `ZSTD_hashPtr` has no `case 3`: a row asking for three bytes is hashed with four.
+    #[inline(always)]
     fn hash_ptr(data: &[u8], idx: usize, hash_log: u32, mls: usize) -> usize {
         const PRIME4: u32 = 2_654_435_761;
         const PRIME5: u64 = 889_523_592_379;
@@ -3526,6 +3527,7 @@ impl HashChain {
     ///
     /// `lazy_skipping` is the reference's own escape: once the loop has skipped more than
     /// `kLazySkippingStep` bytes without a match, only the searched positions are inserted.
+    #[inline(always)]
     fn insert_and_find_first(
         &mut self,
         data: &[u8],
@@ -4764,6 +4766,7 @@ impl MatchGenerator {
     /// the loop abandon a five-byte tree match to take a four-byte match through the *third*
     /// repeat offset two bytes later, which the reference never considers: the two streams diverge
     /// there and 1 613 sequence lines apart thereafter.
+    #[inline(always)]
     fn first_repeat_candidate_at(&self, pos: usize, literals_len: usize) -> Option<(usize, usize)> {
         let offset = crate::encoding::offset_history::repeat_offsets(self.rep, literals_len as u32)
             [0] as usize;
@@ -5253,6 +5256,7 @@ impl MatchGenerator {
     /// `iend = src + srcSize`. Ours walks to the end of the entry, so when
     /// `ZSTD_ldm_blockCompress` compresses the literals between two long matches as a segment of
     /// their own, the end has to be told separately.
+    #[inline(always)]
     fn block_end(&self) -> usize {
         match self.segment_end {
             Some(end) => end,

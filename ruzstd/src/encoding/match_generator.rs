@@ -13477,6 +13477,7 @@ mod greedy_golden {
         }
     }
 }
+
 #[cfg(test)]
 mod mutation_debt {
     use super::*;
@@ -15419,5 +15420,1585 @@ mod mutation_debt {
             g
         };
         assert_eq!(85, g.extend_backwards(4, 90));
+    }
+
+    #[test]
+    fn gain_and_register_upto_edges() {
+        for (offset, len, expected) in [
+            (1usize, 5usize, 5 * 4 - 1i64),
+            (3, 10, 10 * 4 - 2),
+            (4, 10, 10 * 4 - 2),
+            (8, 10, 10 * 4 - 3),
+        ] {
+            assert_eq!(expected, MatchGenerator::gain(offset, len));
+        }
+
+        // Boundary: index + 5 == data_len inserts; one more stops.
+        let data = b"abcdeabcde".to_vec();
+        let mut g = MatchGenerator::new(1024);
+        g.window.push(WindowEntry {
+            data: data.clone(),
+            suffixes: SuffixStore::with_capacity(64),
+            base_offset: 0,
+        });
+        g.suffixes_placeholder();
+        g.insert_idx = 5;
+        g.chain_depth = 0;
+        g.register_upto(6, false);
+        let suffixes = &g.window.last().unwrap().suffixes;
+        assert!(
+            suffixes.get_key(suffixes.short_key(&data[5..])).is_some(),
+            "position 5 with exactly five bytes left must be indexed"
+        );
+        assert_eq!(6, g.insert_idx);
+
+        let mut g = MatchGenerator::new(1024);
+        g.window.push(WindowEntry {
+            data: data.clone(),
+            suffixes: SuffixStore::with_capacity(64),
+            base_offset: 0,
+        });
+        g.insert_idx = 6;
+        g.chain_depth = 0;
+        g.register_upto(9, false);
+        let suffixes = &g.window.last().unwrap().suffixes;
+        assert!(
+            suffixes.slots.iter().all(|&s| s == 0),
+            "fewer than five bytes left inserts nothing"
+        );
+        assert_eq!(9, g.insert_idx);
+
+        // chain_depth 0 vs 1: the chain slot is only written when chained.
+        let data2 = b"abcdeabcdeXYZ".to_vec();
+        let mut g = MatchGenerator::new(1024);
+        g.window.push(WindowEntry {
+            data: data2.clone(),
+            suffixes: SuffixStore::with_capacity(64),
+            base_offset: 0,
+        });
+        g.insert_idx = 0;
+        g.chain_depth = 0;
+        g.register_upto(7, false);
+        assert!(g
+            .window
+            .last()
+            .unwrap()
+            .suffixes
+            .chain
+            .iter()
+            .all(|&c| c == 0));
+        let mut g = MatchGenerator::new(1024);
+        g.window.push(WindowEntry {
+            data: data2.clone(),
+            suffixes: SuffixStore::with_capacity(64),
+            base_offset: 0,
+        });
+        g.insert_idx = 0;
+        g.chain_depth = 1;
+        g.register_upto(7, false);
+        assert!(
+            g.window
+                .last()
+                .unwrap()
+                .suffixes
+                .chain
+                .iter()
+                .any(|&c| c != 0),
+            "chained registration writes the chain link"
+        );
+    }
+
+    trait Placeholder {
+        fn suffixes_placeholder(&self) {}
+    }
+    impl Placeholder for MatchGenerator {}
+
+    #[test]
+    fn store_match_chases_repeats_only_within_the_tail() {
+        let data = alloc::vec![b'a'; 100];
+        let mut g = MatchGenerator::new(1024);
+        g.window.push(WindowEntry {
+            data: data.clone(),
+            suffixes: SuffixStore::with_capacity(64),
+            base_offset: 0,
+        });
+        g.suffix_store_searched = false;
+        g.rep = [1, 1, 1];
+        g.segment_end = Some(data.len());
+        g.suffix_idx = 0;
+        g.last_idx_in_sequence = 0;
+        let mut seqs = alloc::vec::Vec::new();
+        g.store_match(
+            &mut |seq| match seq {
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    ..
+                } => seqs.push((literals.len(), offset, match_len)),
+                Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0)),
+            },
+            2,
+            4,
+            10,
+            false,
+            false,
+        );
+        assert_eq!([(2, 4, 10)], seqs.as_slice());
+        assert_eq!(12, g.suffix_idx);
+        assert_eq!(12, g.last_idx_in_sequence);
+        assert_eq!(Some(12), g.segment_end.map(|_| g.insert_idx));
+
+        // chase_reps=false returns before the chase even when chunk == match_len.
+        let data = alloc::vec![b'a'; 100];
+        let mut g = MatchGenerator::new(1024);
+        g.window.push(WindowEntry {
+            data: data.clone(),
+            suffixes: SuffixStore::with_capacity(64),
+            base_offset: 0,
+        });
+        g.suffix_store_searched = false;
+        g.rep = [1, 1, 1];
+        g.segment_end = Some(20);
+        g.suffix_idx = 0;
+        g.last_idx_in_sequence = 0;
+        let mut seqs = alloc::vec::Vec::new();
+        g.store_match(
+            &mut |seq| match seq {
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    ..
+                } => seqs.push((literals.len(), offset, match_len)),
+                Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0)),
+            },
+            2,
+            4,
+            10,
+            false,
+            false,
+        );
+        assert_eq!(1, seqs.len());
+
+        // remaining == search_tail (8): the chase runs and emits the repeat.
+        let data = alloc::vec![b'a'; 100];
+        let mut g = MatchGenerator::new(1024);
+        g.window.push(WindowEntry {
+            data: data.clone(),
+            suffixes: SuffixStore::with_capacity(64),
+            base_offset: 0,
+        });
+        g.suffix_store_searched = false;
+        g.rep = [1, 1, 1];
+        g.segment_end = Some(20);
+        g.suffix_idx = 0;
+        g.last_idx_in_sequence = 0;
+        let mut seqs = alloc::vec::Vec::new();
+        g.store_match(
+            &mut |seq| match seq {
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    ..
+                } => seqs.push((literals.len(), offset, match_len)),
+                Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0)),
+            },
+            2,
+            4,
+            10,
+            true,
+            false,
+        );
+        assert_eq!(
+            2,
+            seqs.len(),
+            "exactly eight bytes left must still be chased"
+        );
+        assert_eq!(12 + 8, g.suffix_idx);
+
+        // remaining 7: below search_tail, no chase.
+        let data = alloc::vec![b'a'; 100];
+        let mut g = MatchGenerator::new(1024);
+        g.window.push(WindowEntry {
+            data: data.clone(),
+            suffixes: SuffixStore::with_capacity(64),
+            base_offset: 0,
+        });
+        g.suffix_store_searched = false;
+        g.rep = [1, 1, 1];
+        g.segment_end = Some(19);
+        g.suffix_idx = 0;
+        g.last_idx_in_sequence = 0;
+        let mut seqs = alloc::vec::Vec::new();
+        g.store_match(
+            &mut |seq| match seq {
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    ..
+                } => seqs.push((literals.len(), offset, match_len)),
+                Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0)),
+            },
+            2,
+            4,
+            10,
+            true,
+            false,
+        );
+        assert_eq!(1, seqs.len(), "seven bytes left is inside the tail");
+
+        // A rep chase longer than MAX_MATCH_LEN stops after the first chunk.
+        let data = alloc::vec![b'a'; 140_000];
+        let mut g = MatchGenerator::new(1 << 20);
+        g.window.push(WindowEntry {
+            data: data.clone(),
+            suffixes: SuffixStore::with_capacity(64),
+            base_offset: 0,
+        });
+        g.suffix_store_searched = false;
+        g.rep = [1, 1, 1];
+        g.segment_end = Some(data.len());
+        g.suffix_idx = 0;
+        g.last_idx_in_sequence = 0;
+        let mut seqs = alloc::vec::Vec::new();
+        g.store_match(
+            &mut |seq| match seq {
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    ..
+                } => seqs.push((literals.len(), offset, match_len)),
+                Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0)),
+            },
+            2,
+            4,
+            10,
+            true,
+            false,
+        );
+        assert_eq!(2, seqs.len());
+        assert_eq!(MAX_MATCH_LEN, seqs[1].2);
+    }
+
+    #[test]
+    fn dfast_dict_insert_writes_the_catch_up_slots() {
+        let buf: alloc::vec::Vec<u8> = (0..48u32)
+            .map(|i| (i as u8).wrapping_mul(23).wrapping_add(7))
+            .collect();
+        for (dropped, curr, ip) in [(0usize, 10usize, 20usize), (5, 10, 20)] {
+            let mut table_long = alloc::vec![0u32; 1 << 6];
+            let mut table_short = alloc::vec![0u32; 1 << 6];
+            MatchGenerator::dfast_dict_insert(
+                &mut table_long,
+                &mut table_short,
+                &buf,
+                dropped,
+                curr,
+                ip,
+                6,
+                6,
+                5,
+            );
+            let mut expected_long = alloc::vec![0u32; 1 << 6];
+            let mut expected_short = alloc::vec![0u32; 1 << 6];
+            let insert = curr + 2;
+            let l = insert - dropped;
+            expected_long[fast_hash(&buf, l, 8, 6)] = (insert + 1) as u32;
+            expected_short[fast_hash(&buf, l, 5, 6)] = (insert + 1) as u32;
+            let l2 = ip - 2 - dropped;
+            expected_long[fast_hash(&buf, l2, 8, 6)] = (ip - 1) as u32;
+            let l3 = ip - 1 - dropped;
+            expected_short[fast_hash(&buf, l3, 5, 6)] = ip as u32;
+            assert_eq!(expected_long, table_long, "long dropped={dropped}");
+            assert_eq!(expected_short, table_short, "short dropped={dropped}");
+        }
+        // Insert candidate out of range and ip below 2 + dropped: no writes.
+        let mut table_long = alloc::vec![0u32; 1 << 6];
+        let mut table_short = alloc::vec![0u32; 1 << 6];
+        MatchGenerator::dfast_dict_insert(
+            &mut table_long,
+            &mut table_short,
+            &buf,
+            5,
+            44,
+            6,
+            6,
+            6,
+            5,
+        );
+        assert!(table_long.iter().all(|&w| w == 0));
+        assert!(table_short.iter().all(|&w| w == 0));
+    }
+
+    fn fast_window_for(
+        buf: alloc::vec::Vec<u8>,
+        dropped: usize,
+        cur_len: usize,
+        window: usize,
+    ) -> FastWindow {
+        let mut fast = FastWindow::with_hash_log_and_step(window, 5, 6, true, 2);
+        fast.buf = buf;
+        fast.dropped = dropped;
+        fast.cur_len = cur_len;
+        fast.mls = 5;
+        fast.min_emit = 5;
+        fast.table = alloc::vec![0u32; 1 << 6];
+        fast
+    }
+
+    fn digest_fast_range(
+        fast: &FastWindow,
+        rep: [u32; 3],
+        cursor: usize,
+        seqs: &[(usize, usize, usize, u32)],
+    ) -> u64 {
+        let mut acc = 0xcbf2_9ce4_8422_2325u64;
+        acc = fnv(acc, &fast.buf);
+        acc = digest_u32s(acc, &fast.table);
+        acc = digest_u32s(acc, &fast.dict_table);
+        for value in [
+            fast.dropped as u64,
+            fast.dict_hlog as u64,
+            fast.hlog as u64,
+            fast.mls as u64,
+            fast.min_emit as u64,
+            fast.step_size as u64,
+            fast.window as u64,
+            fast.sized as u64,
+            fast.fixed_mls as u64,
+            fast.cur_len as u64,
+            fast.next_to_update as u64,
+            fast.dict_low as u64,
+            fast.dict_end as u64,
+            cursor as u64,
+        ] {
+            acc = fnv(acc, &value.to_le_bytes());
+        }
+        acc = digest_u32s(acc, &rep);
+        for &(l, o, m, b) in seqs {
+            acc = fnv(acc, &(l as u64).to_le_bytes());
+            acc = fnv(acc, &(o as u64).to_le_bytes());
+            acc = fnv(acc, &(m as u64).to_le_bytes());
+            acc = fnv(acc, &(b as u64).to_le_bytes());
+        }
+        acc
+    }
+
+    fn collect_fast_range(
+        mut fast: FastWindow,
+        rep_in: [u32; 3],
+        start: usize,
+        iend: usize,
+        dict: bool,
+    ) -> (u64, alloc::vec::Vec<(usize, usize, usize, u32)>) {
+        let mut rep = rep_in;
+        let mut seqs = alloc::vec::Vec::new();
+        let cursor = {
+            let mut cb = |seq: Sequence<'_>| match seq {
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    off_base,
+                } => seqs.push((literals.len(), offset, match_len, off_base.unwrap_or(0))),
+                Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0, 0)),
+            };
+            if dict {
+                MatchGenerator::fast_dict_range_in(&mut fast, &mut rep, start, iend, &mut cb)
+            } else {
+                MatchGenerator::fast_range_in(&mut fast, &mut rep, start, iend, &mut cb)
+            }
+        };
+        (digest_fast_range(&fast, rep, cursor, &seqs), seqs)
+    }
+
+    #[test]
+    fn fast_range_direct_cases_pin_sequences_and_tables() {
+        let mut digests = alloc::vec::Vec::new();
+        // 1. Plain block with planted repeats.
+        let mut data: alloc::vec::Vec<u8> = (0..120u32).map(|i| (i % 37) as u8).collect();
+        for k in 0..24 {
+            data[70 + k] = data[10 + k];
+        }
+        let mut buf = alloc::vec![0u8, 0u8];
+        buf.extend_from_slice(&data);
+        let fast = fast_window_for(buf, 0, data.len(), 1 << 16);
+        let (d, seqs) = collect_fast_range(fast, [1, 4, 8], 2, 2 + data.len(), false);
+        assert!(!seqs.is_empty());
+        digests.push(d);
+
+        // 2. Periodic data with nonzero repeat history.
+        let data: alloc::vec::Vec<u8> = b"abc".iter().copied().cycle().take(99).collect();
+        let mut buf = alloc::vec![0u8, 0u8];
+        buf.extend_from_slice(&data);
+        let fast = fast_window_for(buf, 0, data.len(), 1 << 16);
+        let (d, _) = collect_fast_range(fast, [3, 6, 12], 2, 2 + data.len(), false);
+        digests.push(d);
+
+        // 3. Short segment below the hash-read bound: trailing literals only.
+        let mut buf = alloc::vec![0u8, 0u8];
+        buf.extend_from_slice(b"abcdefgh");
+        let fast = fast_window_for(buf, 0, 8, 1 << 16);
+        let (d, seqs) = collect_fast_range(fast, [1, 4, 8], 2, 10, false);
+        assert_eq!(1, seqs.len());
+        digests.push(d);
+
+        // 4. extDict window: dropped far enough that the periodic refill prefix is active.
+        let data: alloc::vec::Vec<u8> = b"abcd".iter().copied().cycle().take(24).collect();
+        let fast = fast_window_for(data, 66, 20, 32);
+        let (d, _) = collect_fast_range(fast, [4, 8, 16], 4, 24, false);
+        digests.push(d);
+
+        // 5. Attached dictionary: the source starts with a phrase stored in the dict table.
+        let phrase = b"PHRASE_12345";
+        let mut buf = alloc::vec![0u8, 0u8];
+        let mut dictionary: alloc::vec::Vec<u8> =
+            (0..24u32).map(|i| (i as u8).wrapping_mul(7)).collect();
+        dictionary[4..4 + phrase.len()].copy_from_slice(phrase);
+        buf.extend_from_slice(&dictionary);
+        let dict_end = buf.len();
+        buf.extend_from_slice(phrase);
+        buf.extend_from_slice(b"0123456789");
+        let block_start = dict_end;
+        let mut fast = fast_window_for(buf.clone(), 0, buf.len() - block_start, 1 << 16);
+        let total_hlog = fast.hlog + 8;
+        fast.dict_hlog = total_hlog;
+        fast.dict_table = alloc::vec![0u32; 1 << (total_hlog - 8)];
+        let abs = 2 + 4;
+        let hash = fast_hash(&fast.buf, abs, fast.mls, total_hlog) as u32;
+        fast.dict_table[(hash >> 8) as usize] = ((abs as u32) << 8) | (hash & 0xff);
+        fast.dict_low = WINDOW_START_INDEX;
+        fast.dict_end = dict_end;
+        let (d, seqs) = collect_fast_range(fast, [1, 4, 8], block_start, buf.len(), true);
+        assert!(seqs
+            .iter()
+            .any(|&(_, off, len, _)| off == block_start - abs && len >= 8));
+        digests.push(d);
+
+        assert_eq!(0x771a_1ec4_8632_0826u64, digests[0], "fast range case 1");
+        assert_eq!(0x9454_c5d5_b710_dc9eu64, digests[1], "fast range case 2");
+        assert_eq!(0x6aa0_9454_84c8_79aeu64, digests[2], "fast range case 3");
+        assert_eq!(0xc483_a971_9e82_eab4u64, digests[3], "fast range case 4");
+        assert_eq!(0xb874_2f5b_a239_2e54u64, digests[4], "fast range case 5");
+    }
+
+    fn dfast_window_for(
+        buf: alloc::vec::Vec<u8>,
+        dropped: usize,
+        cur_len: usize,
+        window: usize,
+        hbits: (u32, u32),
+    ) -> DFastWindow {
+        let mut dfast = DFastWindow::with_hash_logs(window, 5, hbits.0, hbits.1);
+        dfast.buf = buf;
+        dfast.dropped = dropped;
+        dfast.cur_len = cur_len;
+        dfast.mls = 5;
+        dfast.table_long = alloc::vec![0u32; 1 << hbits.0];
+        dfast.table_short = alloc::vec![0u32; 1 << hbits.1];
+        dfast
+    }
+
+    fn digest_dfast_range(
+        dfast: &DFastWindow,
+        rep: [u32; 3],
+        cursor: usize,
+        seqs: &[(usize, usize, usize, u32)],
+    ) -> u64 {
+        let mut acc = 0xcbf2_9ce4_8422_2325u64;
+        acc = fnv(acc, &dfast.buf);
+        acc = digest_u32s(acc, &dfast.table_long);
+        acc = digest_u32s(acc, &dfast.table_short);
+        acc = digest_u32s(acc, &dfast.dict_table_long);
+        acc = digest_u32s(acc, &dfast.dict_table_short);
+        for value in [
+            dfast.dropped as u64,
+            dfast.dict_hbits_l as u64,
+            dfast.dict_hbits_s as u64,
+            dfast.hbits_l as u64,
+            dfast.hbits_s as u64,
+            dfast.mls as u64,
+            dfast.window as u64,
+            dfast.cur_len as u64,
+            dfast.next_to_update as u64,
+            dfast.dict_low as u64,
+            dfast.dict_end as u64,
+            dfast.segment_start as u64,
+            dfast.contiguous as u64,
+            dfast.frame_start as u64,
+            dfast.frame_opens as u64,
+            cursor as u64,
+        ] {
+            acc = fnv(acc, &value.to_le_bytes());
+        }
+        acc = digest_u32s(acc, &rep);
+        for &(l, o, m, b) in seqs {
+            acc = fnv(acc, &(l as u64).to_le_bytes());
+            acc = fnv(acc, &(o as u64).to_le_bytes());
+            acc = fnv(acc, &(m as u64).to_le_bytes());
+            acc = fnv(acc, &(b as u64).to_le_bytes());
+        }
+        acc
+    }
+
+    fn collect_dfast_range(
+        mut dfast: DFastWindow,
+        rep_in: [u32; 3],
+        start: usize,
+        iend: usize,
+        dict: bool,
+    ) -> (u64, alloc::vec::Vec<(usize, usize, usize, u32)>) {
+        let mut rep = rep_in;
+        let mut seqs = alloc::vec::Vec::new();
+        let cursor = {
+            let mut cb = |seq: Sequence<'_>| match seq {
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    off_base,
+                } => seqs.push((literals.len(), offset, match_len, off_base.unwrap_or(0))),
+                Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0, 0)),
+            };
+            if dict {
+                MatchGenerator::dfast_dict_range_in(&mut dfast, &mut rep, start, iend, &mut cb)
+            } else {
+                MatchGenerator::dfast_range_in(&mut dfast, &mut rep, start, iend, &mut cb)
+            }
+        };
+        (digest_dfast_range(&dfast, rep, cursor, &seqs), seqs)
+    }
+
+    #[test]
+    fn dfast_range_direct_cases_pin_sequences_and_tables() {
+        let mut digests = alloc::vec::Vec::new();
+        // 1. Plain block, planted repeat for the long table.
+        let mut data: alloc::vec::Vec<u8> = (0..120u32).map(|i| (i % 41) as u8).collect();
+        for k in 0..32 {
+            data[70 + k] = data[8 + k];
+        }
+        let mut buf = alloc::vec![0u8, 0u8];
+        buf.extend_from_slice(&data);
+        let mut dfast = dfast_window_for(buf, 0, data.len(), 1 << 16, (6, 6));
+        dfast.frame_start = 2;
+        dfast.segment_start = 2;
+        dfast.frame_opens = false;
+        dfast.contiguous = false;
+        let (d, _) = collect_dfast_range(dfast, [1, 4, 8], 2, 2 + data.len(), false);
+        digests.push(d);
+
+        // 2. Short segment below the hash-read bound.
+        let mut buf = alloc::vec![0u8, 0u8];
+        buf.extend_from_slice(b"abcdefgh");
+        let mut dfast = dfast_window_for(buf, 0, 8, 1 << 16, (6, 6));
+        dfast.frame_start = 2;
+        dfast.segment_start = 2;
+        dfast.frame_opens = false;
+        let (d, seqs) = collect_dfast_range(dfast, [1, 4, 8], 2, 10, false);
+        assert_eq!(1, seqs.len());
+        digests.push(d);
+
+        // 3. extDict: segment_start is ahead of dict_start, with a repeat into the old segment.
+        let mut buf = alloc::vec![0u8, 0u8];
+        let prefix = b"0123456789abcdef";
+        buf.extend_from_slice(prefix);
+        buf.extend_from_slice(b"0123456789abcdef");
+        buf.extend_from_slice(b"_tail_data_more_stuff_1234567890");
+        let block_start = 2 + prefix.len();
+        let mut dfast = dfast_window_for(buf.clone(), 0, buf.len() - block_start, 100, (6, 6));
+        dfast.frame_start = 2;
+        dfast.segment_start = block_start;
+        dfast.frame_opens = false;
+        dfast.contiguous = false;
+        let (d, _) = collect_dfast_range(dfast, [16, 4, 8], block_start, buf.len(), false);
+        digests.push(d);
+
+        // 4. Dictionary: both tagged tables point at a phrase in the dictionary part.
+        let phrase = b"PHRASE_12345";
+        let mut buf = alloc::vec![0u8, 0u8];
+        let mut dictionary: alloc::vec::Vec<u8> =
+            (0..20u32).map(|i| (i as u8).wrapping_mul(9)).collect();
+        dictionary[4..4 + phrase.len()].copy_from_slice(phrase);
+        buf.extend_from_slice(&dictionary);
+        let dict_end = buf.len();
+        buf.extend_from_slice(phrase);
+        buf.extend_from_slice(b"0123456789");
+        let block_start = dict_end;
+        let mut dfast = dfast_window_for(buf.clone(), 0, buf.len() - block_start, 1 << 16, (6, 6));
+        let total_l = dfast.hbits_l + 8;
+        let total_s = dfast.hbits_s + 8;
+        dfast.dict_hbits_l = total_l;
+        dfast.dict_hbits_s = total_s;
+        dfast.dict_table_long = alloc::vec![0u32; 1 << (total_l - 8)];
+        dfast.dict_table_short = alloc::vec![0u32; 1 << (total_s - 8)];
+        let abs = 2 + 4;
+        let hl = fast_hash(&dfast.buf, abs, 8, total_l) as u32;
+        dfast.dict_table_long[(hl >> 8) as usize] = ((abs as u32) << 8) | (hl & 0xff);
+        let hs = fast_hash(&dfast.buf, abs, 5, total_s) as u32;
+        dfast.dict_table_short[(hs >> 8) as usize] = ((abs as u32) << 8) | (hs & 0xff);
+        dfast.dict_low = WINDOW_START_INDEX;
+        dfast.dict_end = dict_end;
+        dfast.frame_start = 2;
+        dfast.segment_start = WINDOW_START_INDEX;
+        dfast.frame_opens = false;
+        dfast.contiguous = false;
+        let (d, seqs) = collect_dfast_range(dfast, [1, 4, 8], block_start, buf.len(), true);
+        assert!(seqs
+            .iter()
+            .any(|&(_, off, len, _)| off == block_start - abs && len >= 8));
+        digests.push(d);
+
+        assert_eq!(0x3a46_49e0_ace1_707eu64, digests[0], "dfast range case 1");
+        assert_eq!(0x7aac_cb0d_490d_0bdeu64, digests[1], "dfast range case 2");
+        assert_eq!(0x323b_84ac_2235_9bf8u64, digests[2], "dfast range case 3");
+        assert_eq!(0x6d99_0436_6e5f_52e8u64, digests[3], "dfast range case 4");
+    }
+
+    // ---- dictionary-content load probes -----------------------------------------------------
+
+    fn test_params(
+        strategy: crate::encoding::parameters::Strategy,
+        row_finder: bool,
+        hash_log: Option<u32>,
+        chain_log: Option<u32>,
+        search_log: Option<u32>,
+    ) -> CompressionParameters {
+        CompressionParameters {
+            window_blocks: 1,
+            min_match: 5,
+            chain_depth: search_log.map_or(0, |s| ((1u16 << s) - 1) as u8),
+            strategy,
+            hash_log,
+            chain_log,
+            search_log,
+            target_length: Some(0),
+            row_finder,
+            row_finder_locked: row_finder,
+            block_splitter: false,
+            window_log: 16,
+        }
+    }
+
+    fn load_content_dict() -> alloc::vec::Vec<u8> {
+        (0..96u32)
+            .map(|i| ((i * 17 + (i / 7) * 3) % 61) as u8)
+            .collect()
+    }
+
+    fn fast_state_digest(generator: &MatchGenerator) -> u64 {
+        let mut acc = 0xcbf2_9ce4_8422_2325u64;
+        acc = fnv(acc, &generator.flat);
+        acc = digest_u32s(acc, &generator.rep);
+        for value in [
+            generator.flat_dropped as u64,
+            generator.suffix_idx as u64,
+            generator.last_idx_in_sequence as u64,
+            generator.insert_idx as u64,
+            generator.dictionary_start as u64,
+            generator.dictionary_end as u64,
+            generator.source_start as u64,
+            generator.prefix_segment_start.map_or(0, |v| v as u64),
+        ] {
+            acc = fnv(acc, &value.to_le_bytes());
+        }
+        if let Some(fast) = generator.fast.as_ref() {
+            acc = fnv(acc, &fast.buf);
+            acc = digest_u32s(acc, &fast.table);
+            acc = digest_u32s(acc, &fast.dict_table);
+            for value in [
+                fast.dropped as u64,
+                fast.dict_hlog as u64,
+                fast.hlog as u64,
+                fast.mls as u64,
+                fast.cur_len as u64,
+                fast.next_to_update as u64,
+                fast.dict_low as u64,
+                fast.dict_end as u64,
+                fast.sized as u64,
+            ] {
+                acc = fnv(acc, &value.to_le_bytes());
+            }
+        }
+        if let Some(dfast) = generator.dfast.as_ref() {
+            acc = fnv(acc, &dfast.buf);
+            acc = digest_u32s(acc, &dfast.table_long);
+            acc = digest_u32s(acc, &dfast.table_short);
+            acc = digest_u32s(acc, &dfast.dict_table_long);
+            acc = digest_u32s(acc, &dfast.dict_table_short);
+            for value in [
+                dfast.dropped as u64,
+                dfast.dict_hbits_l as u64,
+                dfast.dict_hbits_s as u64,
+                dfast.hbits_l as u64,
+                dfast.hbits_s as u64,
+                dfast.mls as u64,
+                dfast.cur_len as u64,
+                dfast.next_to_update as u64,
+                dfast.dict_low as u64,
+                dfast.dict_end as u64,
+                dfast.segment_start as u64,
+                dfast.frame_start as u64,
+            ] {
+                acc = fnv(acc, &value.to_le_bytes());
+            }
+        }
+        if let Some(row) = generator.row.as_ref() {
+            acc = fnv(acc, &generator.row_buf);
+            acc = digest_u32s(acc, &row.slots);
+            acc = fnv(acc, &row.tags);
+            for value in [
+                row.base as u64,
+                row.next_to_insert as u64,
+                row.dict_low as u64,
+                row.dict_end as u64,
+            ] {
+                acc = fnv(acc, &value.to_le_bytes());
+            }
+        }
+        if let Some(tree) = generator.bt.as_ref() {
+            acc = fnv(acc, &generator.bt_buf);
+            acc = fnv(acc, &bt_digest(tree, &[]).to_le_bytes());
+            for value in [
+                tree.base as u64,
+                tree.next_to_update as u64,
+                tree.dict_low as u64,
+                tree.dict_end as u64,
+            ] {
+                acc = fnv(acc, &value.to_le_bytes());
+            }
+        }
+        if let Some(tree) = generator.bt_dict.as_ref() {
+            acc = fnv(acc, &bt_digest(tree, &[]).to_le_bytes());
+            for value in [
+                tree.base as u64,
+                tree.next_to_update as u64,
+                tree.dict_low as u64,
+                tree.dict_end as u64,
+            ] {
+                acc = fnv(acc, &value.to_le_bytes());
+            }
+        }
+        if let Some(chain) = generator.hc.as_ref() {
+            acc = digest_u32s(acc, &chain.hash);
+            acc = digest_u32s(acc, &chain.chain);
+            for value in [
+                chain.next_to_update as u64,
+                chain.dict_low as u64,
+                chain.dict_end as u64,
+            ] {
+                acc = fnv(acc, &value.to_le_bytes());
+            }
+        }
+        acc
+    }
+
+    #[test]
+    fn load_dictionary_content_pins_every_strategy_state() {
+        use crate::encoding::parameters::Strategy;
+        let content = load_content_dict();
+        let mut digests = alloc::vec::Vec::new();
+
+        // Fast: plain dictionary, prefix, attached CDict and history-only.
+        for (is_prefix, as_dictionary, attach, dict_hlog) in [
+            (false, true, false, 0u32),
+            (true, true, false, 0),
+            (false, true, true, 6),
+            (false, false, true, 6),
+            (false, false, false, 0),
+        ] {
+            let params = test_params(Strategy::Fast, false, Some(10), Some(10), Some(4));
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            driver.reset_with(&params);
+            driver.set_dictionary_table_hash_log(dict_hlog);
+            driver.set_dictionary_table_chain_log(dict_hlog);
+            driver.load_dictionary_content(&content, is_prefix, as_dictionary, attach);
+            digests.push(fast_state_digest(&driver.match_generator));
+        }
+        // DFast: same grid.
+        for (is_prefix, as_dictionary, attach, dict_hlog) in [
+            (false, true, false, 0u32),
+            (true, true, false, 0),
+            (false, true, true, 6),
+            (false, false, true, 6),
+            (false, false, false, 0),
+        ] {
+            let params = test_params(Strategy::DFast, false, Some(10), Some(10), Some(4));
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            driver.reset_with(&params);
+            driver.set_dictionary_table_hash_log(dict_hlog);
+            driver.set_dictionary_table_chain_log(dict_hlog);
+            driver.load_dictionary_content(&content, is_prefix, as_dictionary, attach);
+            digests.push(fast_state_digest(&driver.match_generator));
+        }
+        // Row finder: dictionary and history.
+        for (is_prefix, as_dictionary) in [(false, true), (true, true), (false, false)] {
+            let params = test_params(
+                Strategy::Lazy { depth: 2 },
+                true,
+                Some(10),
+                Some(10),
+                Some(4),
+            );
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            driver.reset_with(&params);
+            driver.load_dictionary_content(&content, is_prefix, as_dictionary, false);
+            digests.push(fast_state_digest(&driver.match_generator));
+        }
+        // Tree: plain dictionary, history, and attached CDict tree.
+        for (is_prefix, as_dictionary, attach) in [
+            (false, true, false),
+            (false, false, false),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            let params = test_params(Strategy::BtLazy2, false, Some(10), Some(10), Some(4));
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            driver.reset_with(&params);
+            driver.set_dictionary_parameters(params);
+            driver.load_dictionary_content(&content, is_prefix, as_dictionary, attach);
+            digests.push(fast_state_digest(&driver.match_generator));
+        }
+        // Hash chain: dictionary and history.
+        for (is_prefix, as_dictionary) in [(false, true), (true, true), (false, false)] {
+            let params = test_params(
+                Strategy::Lazy { depth: 1 },
+                false,
+                Some(10),
+                Some(10),
+                Some(4),
+            );
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            driver.reset_with(&params);
+            driver.load_dictionary_content(&content, is_prefix, as_dictionary, false);
+            digests.push(fast_state_digest(&driver.match_generator));
+        }
+        // Empty content is a no-op.
+        let params = test_params(Strategy::Fast, false, Some(10), Some(10), Some(4));
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+        driver.reset_with(&params);
+        let before = fast_state_digest(&driver.match_generator);
+        driver.load_dictionary_content(&[], false, true, false);
+        assert_eq!(before, fast_state_digest(&driver.match_generator));
+
+        let expected = [
+            0xbc5b_8fef_5ef7_c52fu64,
+            0xbc5b_8fef_5ef7_c52fu64,
+            0x5821_65c0_efaf_3854u64,
+            0x158e_d88b_d73d_890fu64,
+            0x158e_d88b_d73d_890fu64,
+            0x9270_f331_173b_2c4eu64,
+            0x9270_f331_173b_2c4eu64,
+            0xf386_6049_9fc1_5541u64,
+            0x1586_7a03_cc47_c72eu64,
+            0x1586_7a03_cc47_c72eu64,
+            0x2a60_839b_d257_a658u64,
+            0x6130_77d1_2142_2b5eu64,
+            0x83eb_21da_bed2_2646u64,
+            0xa468_9d5d_5163_b874u64,
+            0xf8cb_792c_14e6_55dau64,
+            0x062d_ee9f_66ed_9d54u64,
+            0x4906_1cf6_2333_482au64,
+            0x40fd_59db_6e13_f72du64,
+            0x334a_fbb2_3891_e78fu64,
+            0x9a7f_f922_4b4c_ae87u64,
+        ];
+        assert_eq!(expected.len(), digests.len());
+        for (index, (expected, got)) in expected.iter().zip(digests.iter()).enumerate() {
+            assert_eq!(expected, got, "load dictionary scenario {index}");
+        }
+    }
+
+    #[test]
+    fn load_dictionary_content_fills_the_ldm_table_from_each_buffer() {
+        use crate::encoding::ldm::LdmParams;
+        use crate::encoding::parameters::Strategy;
+        let content: alloc::vec::Vec<u8> = (0..300u32)
+            .map(|i| ((i * 29 + (i / 13) * 7) % 97) as u8)
+            .collect();
+        let mut digests = alloc::vec::Vec::new();
+        for (strategy, id) in [
+            (Strategy::Fast, 1u8),
+            (Strategy::DFast, 2),
+            (Strategy::Lazy { depth: 1 }, 4),
+        ] {
+            let params = test_params(strategy, false, Some(10), Some(10), Some(4));
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            driver.reset_with(&params);
+            let mut ldm_params = LdmParams::new(16);
+            ldm_params.adjust(id);
+            ldm_params.hash_log = 10;
+            ldm_params.hash_rate_log = 4;
+            ldm_params.min_match_length = 16;
+            ldm_params.bucket_size_log = 2;
+            driver.set_ldm(Some(ldm_params));
+            driver.load_dictionary_content(&content, false, true, false);
+            let generator = &mut driver.match_generator;
+            let (buf, base, start) = if let Some(fast) = generator.fast.as_ref() {
+                (fast.buf.clone(), fast.dropped, fast.buf.len())
+            } else if let Some(dfast) = generator.dfast.as_ref() {
+                (dfast.buf.clone(), dfast.dropped, dfast.buf.len())
+            } else {
+                (
+                    generator.flat.clone(),
+                    generator.flat_dropped,
+                    generator.flat.len(),
+                )
+            };
+            let mut ext = buf;
+            ext.extend_from_slice(&content);
+            let end = ext.len();
+            let mut ldm = generator.ldm.take().expect("ldm installed");
+            let seqs = ldm.generate(&ext, base, start, end);
+            generator.ldm = Some(ldm);
+            let mut acc = 0xcbf2_9ce4_8422_2325u64;
+            for seq in &seqs {
+                acc = fnv(acc, &seq.lit_length.to_le_bytes());
+                acc = fnv(acc, &seq.match_length.to_le_bytes());
+                acc = fnv(acc, &seq.offset.to_le_bytes());
+            }
+            digests.push(acc);
+        }
+        for (index, digest) in digests.iter().enumerate() {
+            assert_eq!(
+                13059130379418209245u64, *digest,
+                "ldm fill scenario {index}"
+            );
+        }
+    }
+
+    // ---- add_data / commit_flat_window probes ------------------------------------------------
+
+    fn all_state_digest(generator: &MatchGenerator) -> u64 {
+        let mut acc = fast_state_digest(generator);
+        for entry in &generator.window {
+            acc = fnv(acc, &entry.data);
+            acc = fnv(acc, &(entry.base_offset as u64).to_le_bytes());
+            acc = digest_u32s(acc, &entry.suffixes.slots);
+            acc = digest_u32s(acc, &entry.suffixes.chain);
+        }
+        acc = fnv(acc, &generator.concat_window);
+        for value in [
+            generator.max_window_size as u64,
+            generator.window_size as u64,
+            generator.last_entry_len as u64,
+            generator.window_low_limit as u64,
+            generator.window_dict_limit as u64,
+            generator.block_opens_frame as u64,
+            generator.block_opens_segment as u64,
+            generator.streaming_slides as u64,
+            generator.stream_segments_exact as u64,
+            generator.stream_segment_pos as u64,
+            generator.stream_segment_pending_opens as u64,
+            generator.rep[0] as u64,
+            generator.rep[1] as u64,
+            generator.rep[2] as u64,
+            generator.ldm.is_some() as u64,
+            generator.window.len() as u64,
+        ] {
+            acc = fnv(acc, &value.to_le_bytes());
+        }
+        acc
+    }
+
+    fn dummy_ldm() -> crate::encoding::ldm::LdmState {
+        use crate::encoding::ldm::LdmParams;
+        let mut params = LdmParams::new(16);
+        params.adjust(5);
+        params.hash_log = 10;
+        params.hash_rate_log = 4;
+        params.min_match_length = 16;
+        params.bucket_size_log = 2;
+        crate::encoding::ldm::LdmState::new(params)
+    }
+
+    fn add_block(generator: &mut MatchGenerator, byte: u8, len: usize) {
+        let data: alloc::vec::Vec<u8> = (0..len)
+            .map(|i| byte.wrapping_add((i as u8).wrapping_mul(7)))
+            .collect();
+        generator.add_data(data, SuffixStore::with_capacity(1024), |_, _| {});
+        if let Some(last) = generator.window.last() {
+            generator.suffix_idx = last.data.len();
+        }
+    }
+
+    #[test]
+    fn add_data_and_commit_flat_window_pin_block_bookkeeping() {
+        let mut digests = alloc::vec::Vec::new();
+
+        // Row finder: trimming, catch-up, dictionary invalidation, slides.
+        let mut g = MatchGenerator::new(512);
+        g.source_start = WINDOW_START_INDEX;
+        let mut row = RowFinder::new(8, 4, 5, 512);
+        row.dict_low = 2;
+        row.dict_end = 100;
+        g.row = Some(row);
+        let mut acc = 0xcbf2_9ce4_8422_2325u64;
+        for block in 0..4u8 {
+            add_block(&mut g, 17 + block, 400);
+            acc = fnv(acc, &all_state_digest(&g).to_le_bytes());
+        }
+        digests.push(acc);
+
+        // Tree path: same blocks, tree trimming and catch-up.
+        let mut g = MatchGenerator::new(512);
+        g.source_start = WINDOW_START_INDEX;
+        let mut tree = BtTree::new(8, 8, 512, 9);
+        tree.prepare();
+        tree.dict_low = 2;
+        tree.dict_end = 100;
+        g.bt = Some(tree);
+        let mut acc = 0xcbf2_9ce4_8422_2325u64;
+        for block in 0..4u8 {
+            add_block(&mut g, 33 + block, 400);
+            acc = fnv(acc, &all_state_digest(&g).to_le_bytes());
+        }
+        digests.push(acc);
+
+        // Hash chain path: flat trim moves the chain cursor, dict validity clears.
+        let mut g = MatchGenerator::new(512);
+        g.source_start = WINDOW_START_INDEX;
+        let mut hc = HashChain::new(8, 8, 5, 4, 9);
+        hc.dict_low = 2;
+        hc.dict_end = 100;
+        g.hc = Some(hc);
+        let mut acc = 0xcbf2_9ce4_8422_2325u64;
+        for block in 0..4u8 {
+            add_block(&mut g, 51 + block, 400);
+            acc = fnv(acc, &all_state_digest(&g).to_le_bytes());
+        }
+        digests.push(acc);
+
+        // Row+tree sliding window: three 64-byte blocks hit the exact refill boundary.
+        let mut g = MatchGenerator::new(64);
+        g.source_start = WINDOW_START_INDEX;
+        g.row = Some(RowFinder::new(8, 4, 5, 64));
+        let mut tree = BtTree::new(8, 8, 64, 6);
+        tree.prepare();
+        g.bt = Some(tree);
+        let mut acc = 0xcbf2_9ce4_8422_2325u64;
+        for block in 0..3u8 {
+            add_block(&mut g, 70 + block, 64);
+            acc = fnv(acc, &all_state_digest(&g).to_le_bytes());
+        }
+        digests.push(acc);
+
+        // Flat fast window: block trims, dictionary validity, LDM cursor nudges,
+        // exact-segment-opens and streaming slides.
+        for sliding in [false, true] {
+            let mut g = MatchGenerator::new(64);
+            g.source_start = WINDOW_START_INDEX;
+            g.streaming_slides = sliding;
+            let mut fast = FastWindow::with_hash_log_and_step(64, 5, 6, true, 2);
+            fast.dict_low = 2;
+            fast.dict_end = 80;
+            fast.next_to_update = 2;
+            g.fast = Some(fast);
+            g.ldm = Some(dummy_ldm());
+            let mut acc = 0xcbf2_9ce4_8422_2325u64;
+            for block in 0..5u8 {
+                add_block(&mut g, 90 + block, 64);
+                acc = fnv(acc, &all_state_digest(&g).to_le_bytes());
+            }
+            digests.push(acc);
+        }
+        // Fast window with a long block to hit the >384 catch-up branch.
+        let mut g = MatchGenerator::new(512);
+        g.source_start = WINDOW_START_INDEX;
+        let mut fast = FastWindow::with_hash_log_and_step(512, 5, 6, true, 2);
+        fast.next_to_update = 2;
+        g.fast = Some(fast);
+        g.ldm = Some(dummy_ldm());
+        let mut acc = 0xcbf2_9ce4_8422_2325u64;
+        for block in 0..2u8 {
+            add_block(&mut g, 120 + block, 400);
+            acc = fnv(acc, &all_state_digest(&g).to_le_bytes());
+        }
+        digests.push(acc);
+
+        // Flat dfast window: trims, contiguous flag, dictionary validity and segment opens.
+        for sliding in [false, true] {
+            let mut g = MatchGenerator::new(64);
+            g.source_start = WINDOW_START_INDEX;
+            g.streaming_slides = sliding;
+            let mut dfast = DFastWindow::with_hash_logs(64, 5, 6, 6);
+            dfast.dict_low = 2;
+            dfast.dict_end = 80;
+            dfast.next_to_update = 2;
+            g.dfast = Some(dfast);
+            g.ldm = Some(dummy_ldm());
+            let mut acc = 0xcbf2_9ce4_8422_2325u64;
+            for block in 0..5u8 {
+                add_block(&mut g, 140 + block, 64);
+                acc = fnv(acc, &all_state_digest(&g).to_le_bytes());
+            }
+            digests.push(acc);
+        }
+        // DFast with a long block to hit the >384 catch-up branch.
+        let mut g = MatchGenerator::new(512);
+        g.source_start = WINDOW_START_INDEX;
+        let mut dfast = DFastWindow::with_hash_logs(512, 5, 6, 6);
+        dfast.next_to_update = 2;
+        g.dfast = Some(dfast);
+        g.ldm = Some(dummy_ldm());
+        let mut acc = 0xcbf2_9ce4_8422_2325u64;
+        for block in 0..2u8 {
+            add_block(&mut g, 170 + block, 400);
+            acc = fnv(acc, &all_state_digest(&g).to_le_bytes());
+        }
+        digests.push(acc);
+
+        // `stream_segments_exact` consumes and clears the pending-opens flag.
+        let mut g = MatchGenerator::new(64);
+        g.source_start = WINDOW_START_INDEX;
+        g.stream_segments_exact = true;
+        g.stream_segment_pending_opens = true;
+        g.fast = Some(FastWindow::with_hash_log_and_step(64, 5, 6, true, 2));
+        g.ldm = Some(dummy_ldm());
+        let mut acc = 0xcbf2_9ce4_8422_2325u64;
+        for block in 0..2u8 {
+            add_block(&mut g, 190 + block, 64);
+            acc = fnv(acc, &all_state_digest(&g).to_le_bytes());
+        }
+        digests.push(acc);
+
+        // A valid generator dictionary suppresses flat trimming and is cleared past its span.
+        let mut g = MatchGenerator::new(64);
+        g.source_start = WINDOW_START_INDEX;
+        g.dictionary_start = 2;
+        g.dictionary_end = 30;
+        let mut fast = FastWindow::with_hash_log_and_step(64, 5, 6, true, 2);
+        fast.next_to_update = 2;
+        fast.dict_low = 2;
+        fast.dict_end = 30;
+        g.fast = Some(fast);
+        let mut acc = 0xcbf2_9ce4_8422_2325u64;
+        for block in 0..3u8 {
+            add_block(&mut g, 210 + block, 40);
+            acc = fnv(acc, &all_state_digest(&g).to_le_bytes());
+        }
+        digests.push(acc);
+
+        let expected = [
+            0xd58b_67cf_5c36_ae4bu64,
+            0xf899_e644_78c4_4108u64,
+            0xceaf_a2e5_c852_30c1u64,
+            0x8e2d_c661_dfe1_9d4eu64,
+            0x929e_7c7a_e2db_2f1cu64,
+            0x190c_c277_e5e1_b56eu64,
+            0x378e_3c10_9311_f8c5u64,
+            0x798a_5be0_abbf_8ebau64,
+            0xae33_5850_caed_10bau64,
+            0x3d05_6613_423e_8e16u64,
+            0x6528_0718_164f_0b9bu64,
+            0xf1aa_ef71_fae6_4c75u64,
+        ];
+        assert_eq!(expected.len(), digests.len());
+        for (index, (expected, got)) in expected.iter().zip(digests.iter()).enumerate() {
+            assert_eq!(expected, got, "add_data scenario {index}");
+        }
+    }
+
+    // ---- LDM over flat and non-flat direct probes -------------------------------------------
+
+    fn digest_sequences(seqs: &[(usize, usize, usize, u32)]) -> u64 {
+        let mut acc = 0xcbf2_9ce4_8422_2325u64;
+        for &(l, o, m, b) in seqs {
+            acc = fnv(acc, &(l as u64).to_le_bytes());
+            acc = fnv(acc, &(o as u64).to_le_bytes());
+            acc = fnv(acc, &(m as u64).to_le_bytes());
+            acc = fnv(acc, &(b as u64).to_le_bytes());
+        }
+        acc
+    }
+
+    fn ldm_data(len: usize) -> alloc::vec::Vec<u8> {
+        let mut data: alloc::vec::Vec<u8> = (0..len)
+            .map(|i| ((i * 37 + (i / 9) * 5) % 113) as u8)
+            .collect();
+        if len >= 128 {
+            for k in 0..48 {
+                data[90 + k] = data[20 + k];
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn ldm_over_flat_handles_valid_and_invalid_long_matches() {
+        let data = ldm_data(64);
+        let mut buf = alloc::vec![0u8, 0u8];
+        buf.extend_from_slice(&data);
+        let mut fast = fast_window_for(buf, 0, data.len(), 1 << 16);
+        let mut rep = [1u32, 4, 8];
+        let mut ldm = dummy_ldm();
+        let mut job = Some(crate::encoding::ldm::RawSeqStore::new(alloc::vec![
+            RawSeq {
+                lit_length: 4,
+                match_length: 10,
+                offset: 8,
+            },
+            RawSeq {
+                lit_length: 2,
+                match_length: 0,
+                offset: 5,
+            },
+            RawSeq {
+                lit_length: 2,
+                match_length: 5,
+                offset: 0,
+            },
+            RawSeq {
+                lit_length: 3,
+                match_length: 5,
+                offset: 4,
+            },
+        ]));
+        let mut seqs = alloc::vec::Vec::new();
+        let cursor = {
+            let mut flat = FlatWindow::Fast(&mut fast);
+            let mut cb = |seq: Sequence<'_>| match seq {
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    off_base,
+                } => seqs.push((literals.len(), offset, match_len, off_base.unwrap_or(0))),
+                Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0, 0)),
+            };
+            MatchGenerator::ldm_over_flat(&mut flat, &mut ldm, &mut job, 4, &mut rep, &mut cb)
+        };
+        let mut acc = digest_fast_range(&fast, rep, cursor, &[]);
+        acc = fnv(acc, &digest_sequences(&seqs).to_le_bytes());
+        assert_eq!(
+            1,
+            seqs.iter()
+                .filter(|&&(_, o, m, _)| o == 8 && m == 10)
+                .count()
+        );
+        assert_eq!(
+            1,
+            seqs.iter()
+                .filter(|&&(_, o, m, _)| o == 4 && m == 5)
+                .count()
+        );
+
+        // dfast flat window with a single long match.
+        let data2 = ldm_data(64);
+        let mut buf2 = alloc::vec![0u8, 0u8];
+        buf2.extend_from_slice(&data2);
+        let mut dfast = dfast_window_for(buf2, 0, data2.len(), 1 << 16, (6, 6));
+        dfast.frame_start = 2;
+        dfast.segment_start = 2;
+        let mut rep2 = [1u32, 4, 8];
+        let mut ldm2 = dummy_ldm();
+        let mut job2 = Some(crate::encoding::ldm::RawSeqStore::new(alloc::vec![
+            RawSeq {
+                lit_length: 5,
+                match_length: 7,
+                offset: 6,
+            }
+        ]));
+        let mut seqs2 = alloc::vec::Vec::new();
+        let cursor2 = {
+            let mut flat = FlatWindow::DFast(&mut dfast);
+            let mut cb = |seq: Sequence<'_>| match seq {
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    off_base,
+                } => seqs2.push((literals.len(), offset, match_len, off_base.unwrap_or(0))),
+                Sequence::Literals { literals } => seqs2.push((literals.len(), 0, 0, 0)),
+            };
+            MatchGenerator::ldm_over_flat(&mut flat, &mut ldm2, &mut job2, 4, &mut rep2, &mut cb)
+        };
+        let mut acc2 = digest_dfast_range(&dfast, rep2, cursor2, &[]);
+        acc2 = fnv(acc2, &digest_sequences(&seqs2).to_le_bytes());
+        assert_eq!(
+            1,
+            seqs2
+                .iter()
+                .filter(|&&(_, o, m, _)| o == 6 && m == 7)
+                .count()
+        );
+
+        // job None: LDM generates the sequences from a pre-filled hash table.
+        let data3 = ldm_data(200);
+        let mut buf3 = alloc::vec![0u8, 0u8];
+        buf3.extend_from_slice(&data3);
+        let mut fast3 = fast_window_for(buf3, 0, data3.len(), 1 << 16);
+        let mut ldm3 = dummy_ldm();
+        ldm3.fill_hash_table(&fast3.buf, 0, 2, 200);
+        let mut rep3 = [1u32, 4, 8];
+        let mut job3 = None;
+        let mut seqs3 = alloc::vec::Vec::new();
+        let cursor3 = {
+            let mut flat = FlatWindow::Fast(&mut fast3);
+            let mut cb = |seq: Sequence<'_>| match seq {
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    off_base,
+                } => seqs3.push((literals.len(), offset, match_len, off_base.unwrap_or(0))),
+                Sequence::Literals { literals } => seqs3.push((literals.len(), 0, 0, 0)),
+            };
+            MatchGenerator::ldm_over_flat(&mut flat, &mut ldm3, &mut job3, 16, &mut rep3, &mut cb)
+        };
+        let mut acc3 = digest_fast_range(&fast3, rep3, cursor3, &[]);
+        acc3 = fnv(acc3, &digest_sequences(&seqs3).to_le_bytes());
+
+        let expected = [
+            0x7aad_679f_7cd3_0cebu64,
+            0x663a_92e2_918a_a790u64,
+            0x25cf_251a_ec13_8743u64,
+        ];
+        assert_eq!(expected, [acc, acc2, acc3]);
+    }
+
+    #[test]
+    fn start_matching_with_ldm_nonflat_and_flat_cases() {
+        let data = ldm_data(120);
+        let mut generator = MatchGenerator::new(1024);
+        generator.add_data(data.clone(), SuffixStore::with_capacity(256), |_, _| {});
+        generator.job_ldm = Some(crate::encoding::ldm::RawSeqStore::new(alloc::vec![
+            RawSeq {
+                lit_length: 2,
+                match_length: 6,
+                offset: 4,
+            },
+            RawSeq {
+                lit_length: 1,
+                match_length: 0,
+                offset: 7,
+            },
+            RawSeq {
+                lit_length: 4,
+                match_length: 5,
+                offset: 0,
+            },
+        ]));
+        let mut seqs = alloc::vec::Vec::new();
+        let mut cb = |seq: Sequence<'_>| match seq {
+            Sequence::Triple {
+                literals,
+                offset,
+                match_len,
+                off_base,
+            } => seqs.push((literals.len(), offset, match_len, off_base.unwrap_or(0))),
+            Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0, 0)),
+        };
+        generator.start_matching_with_ldm(&mut cb);
+        let mut acc = all_state_digest(&generator);
+        acc = fnv(acc, &digest_sequences(&seqs).to_le_bytes());
+        assert!(seqs.iter().any(|&(_, o, m, _)| o == 4 && m == 6));
+
+        // Non-flat with job None: LDM generates from a filled table over a repeated block.
+        let data2 = ldm_data(240);
+        let mut generator2 = MatchGenerator::new(1024);
+        generator2.add_data(data2.clone(), SuffixStore::with_capacity(512), |_, _| {});
+        let mut ldm = dummy_ldm();
+        ldm.fill_hash_table(&generator2.flat, generator2.flat_dropped, 2, 200);
+        generator2.ldm = Some(ldm);
+        let mut seqs2 = alloc::vec::Vec::new();
+        let mut cb2 = |seq: Sequence<'_>| match seq {
+            Sequence::Triple {
+                literals,
+                offset,
+                match_len,
+                off_base,
+            } => seqs2.push((literals.len(), offset, match_len, off_base.unwrap_or(0))),
+            Sequence::Literals { literals } => seqs2.push((literals.len(), 0, 0, 0)),
+        };
+        generator2.start_matching_with_ldm(&mut cb2);
+        let mut acc2 = all_state_digest(&generator2);
+        acc2 = fnv(acc2, &digest_sequences(&seqs2).to_le_bytes());
+
+        // Flat fast path through the dispatch, with a job store.
+        let mut generator3 = MatchGenerator::new(1 << 16);
+        generator3.fast = Some(FastWindow::with_hash_log_and_step(1 << 16, 5, 6, true, 2));
+        generator3.ldm = Some(dummy_ldm());
+        generator3.job_ldm = Some(crate::encoding::ldm::RawSeqStore::new(alloc::vec![
+            RawSeq {
+                lit_length: 4,
+                match_length: 8,
+                offset: 9,
+            }
+        ]));
+        generator3.add_data(data.clone(), SuffixStore::with_capacity(64), |_, _| {});
+        let mut seqs3 = alloc::vec::Vec::new();
+        let mut cb3 = |seq: Sequence<'_>| match seq {
+            Sequence::Triple {
+                literals,
+                offset,
+                match_len,
+                off_base,
+            } => seqs3.push((literals.len(), offset, match_len, off_base.unwrap_or(0))),
+            Sequence::Literals { literals } => seqs3.push((literals.len(), 0, 0, 0)),
+        };
+        generator3.start_matching_with_ldm(&mut cb3);
+        let mut acc3 = all_state_digest(&generator3);
+        acc3 = fnv(acc3, &digest_sequences(&seqs3).to_le_bytes());
+        assert!(seqs3.iter().any(|&(_, o, m, _)| o == 9 && m == 8));
+
+        let expected = [
+            0xdac1_8057_ef83_e2f2u64,
+            0x1a56_6081_d2f8_2a67u64,
+            0xe5b5_57d1_48a2_64f6u64,
+        ];
+        assert_eq!(expected, [acc, acc2, acc3]);
+    }
+
+    // ---- optimal parser golden cases --------------------------------------------------------
+
+    fn opt_test_data(len: usize) -> alloc::vec::Vec<u8> {
+        let mut data: alloc::vec::Vec<u8> = (0..len)
+            .map(|i| ((i * 13 + (i / 29) * 41) % 67) as u8)
+            .collect();
+        if len >= 160 {
+            let phrase = b"alpha beta gamma delta epsilon zeta eta theta 0123456789";
+            data[20..60].copy_from_slice(&phrase[..40]);
+            let first: alloc::vec::Vec<u8> = data[20..60].to_vec();
+            data[100..140].copy_from_slice(&first);
+            let head: alloc::vec::Vec<u8> = data[20..40].to_vec();
+            data[140..160].copy_from_slice(&head);
+        }
+        data
+    }
+
+    #[test]
+    fn optimal_parser_golden_cases_pin_sequences_and_state() {
+        use crate::encoding::parameters::Strategy;
+        let data = opt_test_data(300);
+        let mut digests = alloc::vec::Vec::new();
+        for (strategy, target) in [
+            (Strategy::BtOpt, 32u32),
+            (Strategy::BtOpt, 256),
+            (Strategy::BtUltra, 128),
+            (Strategy::BtUltra2, 128),
+        ] {
+            let mut params = test_params(strategy, false, Some(10), Some(10), Some(4));
+            params.min_match = 4;
+            params.target_length = Some(target);
+            let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 1);
+            driver.reset_with(&params);
+            let mut space = driver.get_next_space();
+            space.clear();
+            space.extend_from_slice(&data);
+            driver.commit_space(space);
+            let mut seqs = alloc::vec::Vec::new();
+            {
+                let mut cb = |seq: Sequence<'_>| match seq {
+                    Sequence::Triple {
+                        literals,
+                        offset,
+                        match_len,
+                        off_base,
+                    } => seqs.push((literals.len(), offset, match_len, off_base.unwrap_or(0))),
+                    Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0, 0)),
+                };
+                driver.match_generator.start_matching_opt(&mut cb);
+            }
+            let mut acc = all_state_digest(&driver.match_generator);
+            acc = fnv(acc, &digest_sequences(&seqs).to_le_bytes());
+            digests.push(acc);
+        }
+        let expected = [
+            0x9177_48fa_0b4d_4728u64,
+            0x9177_48fa_0b4d_4728u64,
+            0xddae_c520_cea5_b048u64,
+            0xddae_c520_cea5_b048u64,
+        ];
+        assert_eq!(expected.as_slice(), digests.as_slice());
+    }
+    #[test]
+    fn next_sequence_impl_pending_long_and_tail_literals() {
+        // A pending chunk equal to MAX_MATCH_LEN is the last one: no zero-length remainder may
+        // be queued. `chunk < remaining` must stay strict.
+        let data = alloc::vec![b'x'; MAX_MATCH_LEN + 8];
+        let mut g = MatchGenerator::new(1 << 20);
+        g.add_data(data.clone(), SuffixStore::with_capacity(1024), |_, _| {});
+        g.block_opens_frame = false;
+        g.block_opens_segment = false;
+        g.suffix_idx = 1;
+        g.last_idx_in_sequence = 1;
+        g.pending_long = Some((1, MAX_MATCH_LEN, 1));
+        let mut seqs = alloc::vec::Vec::new();
+        {
+            let mut cb = |seq: Sequence<'_>| match seq {
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    off_base,
+                } => seqs.push((literals.len(), offset, match_len, off_base.unwrap_or(0))),
+                Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0, 0)),
+            };
+            assert!(g.next_sequence(&mut cb));
+            assert_eq!(None, g.pending_long);
+            assert!(g.next_sequence(&mut cb));
+            assert!(!g.next_sequence(&mut cb));
+        }
+        assert_eq!(2, seqs.len());
+        assert_eq!((0, 1, MAX_MATCH_LEN), (seqs[0].0, seqs[0].1, seqs[0].2));
+        assert_eq!((7, 0, 0), (seqs[1].0, seqs[1].1, seqs[1].2));
+        assert_eq!(data.len(), g.suffix_idx);
+
+        // A pending chunk longer than MAX_MATCH_LEN leaves the remainder queued and a second
+        // call emits it with zero literals.
+        let mut g = MatchGenerator::new(1 << 20);
+        g.add_data(data.clone(), SuffixStore::with_capacity(1024), |_, _| {});
+        g.block_opens_frame = false;
+        g.block_opens_segment = false;
+        g.suffix_idx = 1;
+        g.last_idx_in_sequence = 1;
+        g.pending_long = Some((1, MAX_MATCH_LEN + 5, 2));
+        let mut seqs = alloc::vec::Vec::new();
+        {
+            let mut cb = |seq: Sequence<'_>| match seq {
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    off_base,
+                } => seqs.push((literals.len(), offset, match_len, off_base.unwrap_or(0))),
+                Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0, 0)),
+            };
+            assert!(g.next_sequence(&mut cb));
+            assert_eq!(Some((1, 5, 2)), g.pending_long);
+            assert!(g.next_sequence(&mut cb));
+        }
+        assert_eq!(2, seqs.len());
+        assert_eq!((0, 1, MAX_MATCH_LEN), (seqs[0].0, seqs[0].1, seqs[0].2));
+        assert_eq!((0, 1, 5), (seqs[1].0, seqs[1].1, seqs[1].2));
+
+        // At suffix_idx == block_end with an unconsumed literal prefix the tail literals are
+        // emitted once, then the next call ends the block.
+        let small = alloc::vec![b'y'; 12];
+        let mut g = MatchGenerator::new(1024);
+        g.add_data(small.clone(), SuffixStore::with_capacity(64), |_, _| {});
+        g.block_opens_frame = false;
+        g.block_opens_segment = false;
+        g.suffix_idx = 12;
+        g.last_idx_in_sequence = 2;
+        let mut seqs = alloc::vec::Vec::new();
+        {
+            let mut cb = |seq: Sequence<'_>| match seq {
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    off_base,
+                } => seqs.push((literals.len(), offset, match_len, off_base.unwrap_or(0))),
+                Sequence::Literals { literals } => seqs.push((literals.len(), 0, 0, 0)),
+            };
+            assert!(g.next_sequence(&mut cb));
+            assert!(!g.next_sequence(&mut cb));
+        }
+        assert_eq!([(10, 0, 0, 0)], seqs.as_slice());
     }
 }

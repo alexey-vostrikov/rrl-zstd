@@ -12,7 +12,7 @@
 //!   silent pass-through - `every_documented_key_is_classified` reads the reference's own help text
 //!   from `docs/zstd-cli-1.4.8-help.txt` and checks the table against it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// `--format`: which container to write.
 ///
@@ -182,11 +182,12 @@ pub const SUPPORT: &[Support] = &[
         Effect::Result,
         "not implemented; the output path is <input>.zst next to the input",
     ),
-    no(
-        "--output-dir-mirror",
-        Effect::Result,
-        "not implemented; the output path is <input>.zst next to the input",
-    ),
+    // `--output-dir-mirror` is implemented: the input's own path is reproduced under the root.
+    ok("--output-dir-mirror"),
+    // `--max`: the reference's extreme parameter row. Accepted as level 22 with `--ultra`, which is
+    // byte-identical to the reference for a source no larger than a window; the LDM half is absent
+    // and `docs/cli-parity.md` says so against `compression/levels.sh`.
+    ok("--max"),
     ok("--check"),
     ok("--no-check"),
     ok("--"),
@@ -309,6 +310,49 @@ pub const SUPPORT: &[Support] = &[
 /// The classification of a key, with `#` placeholders and `--no-`/`[no-]` handled by the caller.
 pub fn support_for(key: &str) -> Option<&'static Support> {
     SUPPORT.iter().find(|entry| entry.key == key)
+}
+
+/// `init_cLevel` (`zstdcli.c:793`): the level `ZSTD_CLEVEL` asks for, if it asks for a valid one.
+///
+/// The grammar is the reference's, and narrow on purpose: an optional `-` or `+`, then decimal
+/// digits, then end of string. Anything else - the empty string, a lone sign, `3a7`, a value past
+/// `UINT32_MAX` - is ignored with a sentence at display level 2 and the default level 3 is kept. The
+/// sign says which family: `-10` is `--fast=10`, `+19` is `-19`, and unsigned reads as positive.
+fn apply_environment_level(options: &mut Options) {
+    const NAME: &str = "ZSTD_CLEVEL";
+    let Some(raw) = std::env::var_os(NAME) else {
+        return;
+    };
+    let text = raw.to_string_lossy().into_owned();
+    let (sign, digits) = match text.strip_prefix('-') {
+        Some(rest) => (-1, rest),
+        None => (1, text.strip_prefix('+').unwrap_or(&text)),
+    };
+    // A value past the reference's 32-bit reader is its own sentence, not the general one.
+    let parsed = if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        digits.parse::<u32>().ok()
+    } else {
+        None
+    };
+    match parsed {
+        Some(abs) => {
+            let signed = sign * abs as i64;
+            options.level = if signed < 0 {
+                Level::Fast((-signed) as i32)
+            } else {
+                Level::Numeric(signed as i32)
+            };
+        }
+        None if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) => {
+            // All digits, but past `UINT32_MAX`: `readU32FromCharChecked` overflowed.
+            options.verbatim.push(format!(
+                "Ignore environment variable setting {NAME}={text}: numeric value too large "
+            ));
+        }
+        None => options.verbatim.push(format!(
+            "Ignore environment variable setting {NAME}={text}: not a valid integer value "
+        )),
+    }
 }
 
 /// `--[no-]progress`: the reference's `FIO_progressSetting_e`.
@@ -473,6 +517,13 @@ pub struct Options {
     pub fake_stderr_is_console: bool,
     /// `--output-dir-flat`: every output goes into this directory, without the input's own path.
     pub output_dir: Option<PathBuf>,
+    /// Whether the program was invoked under the gzip name, which is what makes `--best` and
+    /// `-n`/`--no-name` meaningful (`zstdcli.c:1043`). They are refused under any other name,
+    /// because the reference's `--best` lives inside that `exeNameMatch` block.
+    pub gzip_name: bool,
+    /// Set when `--rm` (or a name preset that implies it) was switched off because the output is
+    /// the console; the reference says so at display level 3.
+    pub stdout_rm_note: bool,
     /// `--output-dir-mirror`: the input's own path is reproduced under this root, so `a/b/x`
     /// becomes `ROOT/a/b/x.zst`.
     pub output_dir_mirror: Option<PathBuf>,
@@ -489,6 +540,11 @@ pub struct Options {
     pub files: Vec<PathBuf>,
     /// Keys accepted with no effect, already worded for the user.
     pub notes: Vec<String>,
+    /// Lines printed exactly as written, at display level 2 and above.
+    ///
+    /// The reference prints its `ZSTD_CLEVEL` diagnostics with a bare `DISPLAYLEVEL(2, ...)`, with
+    /// no `Warning :` prefix and no `zstd: `, so they cannot go through `warnings` or `notes`.
+    pub verbatim: Vec<String>,
     /// `Warning :` lines, one per key whose value had to be corrected. Kept apart from `notes`
     /// because the reference gives them a different prefix and a different severity.
     pub warnings: Vec<String>,
@@ -501,6 +557,7 @@ impl Default for Options {
         Self {
             mode: Mode::Compress,
             level: Level::default(),
+            verbatim: Vec::new(),
             format: OutputFormat::default(),
             ultra: false,
             long: None,
@@ -526,6 +583,8 @@ impl Default for Options {
             file_count: 0,
             dictionary: None,
             output_dir: None,
+            gzip_name: false,
+            stdout_rm_note: false,
             output_dir_mirror: None,
             exclude_compressed: false,
             memory_limit: None,
@@ -602,6 +661,21 @@ pub fn apply_name_presets(options: &mut Options, program: &std::ffi::OsStr) {
     let name = name.strip_suffix(".exe").unwrap_or(&name);
     match name {
         "unzstd" => options.mode = Mode::Decompress,
+        // The family presets, from `zstdcli.c:965-976`: each name sets a suffix, a compression
+        // type and whether the source is removed, and the two gzip names also set level 6 - gzip's
+        // own default, not zstd's 3. `exeNameMatch` compares a prefix, so `gzip.exe` and `gzip2`
+        // would both match; the names are listed explicitly because that is what a shell symlink
+        // is called here, and a name this does not recognise keeps zstd's behaviour.
+        "gzip" => {
+            options.format = OutputFormat::Gzip;
+            options.level = Level::Numeric(6);
+            options.remove_source = true;
+            options.gzip_name = true;
+        }
+        "gunzip" => {
+            options.mode = Mode::Decompress;
+            options.remove_source = true;
+        }
         "zstdcat" | "zcat" | "gzcat" => {
             options.mode = Mode::Decompress;
             options.to_stdout = true;
@@ -611,6 +685,29 @@ pub fn apply_name_presets(options: &mut Options, program: &std::ffi::OsStr) {
             options.pass_through = Some(true);
             // The reference sets its display level to 1 here, which is one `-q`.
             options.quiet = options.quiet.max(1);
+        }
+        "lzma" => {
+            options.format = OutputFormat::Lzma;
+            options.remove_source = true;
+        }
+        "unlzma" => {
+            options.mode = Mode::Decompress;
+            options.format = OutputFormat::Lzma;
+            options.remove_source = true;
+        }
+        "xz" => {
+            options.format = OutputFormat::Xz;
+            options.remove_source = true;
+        }
+        "unxz" => {
+            options.mode = Mode::Decompress;
+            options.format = OutputFormat::Xz;
+            options.remove_source = true;
+        }
+        "lz4" => options.format = OutputFormat::Lz4,
+        "unlz4" => {
+            options.mode = Mode::Decompress;
+            options.format = OutputFormat::Lz4;
         }
         _ => {}
     }
@@ -630,6 +727,10 @@ pub fn parse_named<I: IntoIterator<Item = std::ffi::OsString>>(
 ) -> Result<Options, ParseError> {
     let mut options = Options::default();
     apply_name_presets(&mut options, program);
+    // `init_cLevel` (`zstdcli.c:793`): the environment picks the starting level, and any `-#` or
+    // `--fast` on the command line overrides it, because those assign `options.level` later in the
+    // loop.
+    apply_environment_level(&mut options);
     let mut args: Vec<std::ffi::OsString> = args.into_iter().collect();
     args.reverse();
     // A stack, so `-o` can take the next argument without an index to thread through.
@@ -692,6 +793,16 @@ impl Options {
 }
 
 pub fn resolve(options: &mut Options) {
+    // `zstdcli.c:1603`: a run whose output is the console does not remove its sources - `--rm`,
+    // and the presets that imply it (the `gzip`, `xz` and `lzma` names), are switched off, and the
+    // note is printed at level 3. Measured: without this, `gzip -c file` deleted `file`, which is
+    // what `compression/basic.sh` catches by testing that the input still exists afterwards.
+    if options.remove_source
+        && (options.to_stdout || options.output.as_deref() == Some(Path::new("-")))
+    {
+        options.remove_source = false;
+        options.stdout_rm_note = true;
+    }
     // The ceilings are checked from the top of the axis down, and `--ultra` decides which one
     // applies: without it 19 is the maximum even if the number says 22 or 99.
     // The second sentence is the reference's, verbatim, including its trailing space. It is printed
@@ -783,6 +894,25 @@ fn apply_long(
             options.level = Level::Fast(acceleration);
         }
         "ultra" => options.ultra = true,
+        // `--best` under the gzip name only (`zstdcli.c:1044`): `-9`, gzip's own ceiling.
+        "best" if options.gzip_name => options.level = Level::Numeric(9),
+        // `--no-name`: accepted and ignored, because this gzip member never carries FNAME - the
+        // reference's does not either, which is what `gzip-compat.sh` greps for.
+        "no-name" if options.gzip_name => (),
+        // `--max` (`zstdcli.c:1066`): `ultra = 1`, `ldmFlag = 1`, and `setMaxCompression` - the
+        // extreme row for every parameter. On a 64-bit build the reference applies it; only a 32-bit
+        // one refuses.
+        //
+        // The level is 22 with `--ultra` implied, which is byte-identical to the reference's `--max`
+        // for a source the size of a window or smaller (measured on `datagen`'s default 64 KiB).
+        // The long-distance matcher half is not engaged: this engine's LDM still differs from the
+        // reference's at the btultra2 search level 22 uses, so a larger source would compress
+        // differently. `docs/cli-parity.md` records that against `compression/levels.sh` rather than
+        // letting the flag look fully honoured.
+        "max" => {
+            options.ultra = true;
+            options.level = Level::Numeric(22);
+        }
         "rm" => options.remove_source = true,
         "check" => options.checksum_flag = Some(true),
         "no-check" => options.checksum_flag = Some(false),
@@ -1057,6 +1187,10 @@ fn apply_short(
             'C' => options.checksum_flag = Some(true),
             'f' => options.force = true,
             'k' => (), // preserve the source: our behaviour already
+            // `-n`/`--no-name`: gzip's "do not store the original filename". Only the gzip name
+            // knows the key (`zstdcli.c:1044`), and the reference ignores it - its gzip member
+            // never carries FNAME, which the flag comparison in `gzip-compat.sh` checks.
+            'n' if options.gzip_name => (),
             'q' => options.quiet = options.quiet.saturating_add(1),
             'v' => options.verbose = options.verbose.saturating_add(1),
             'r' => options.recursive = true,

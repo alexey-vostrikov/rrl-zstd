@@ -1531,13 +1531,25 @@ fn compress_literals(
         return None;
     }
 
+    // `HUF_compress_internal`'s first move when the dictionary table is `valid` and the caller
+    // passed `HUF_flags_preferRepeat`: encode with the old table immediately. It comes before the
+    // RLE check, the sample heuristic and the histogram heuristic, so a small run is treeless even
+    // when its histogram would have refused a new table. That is the whole point of a validated
+    // dictionary table: its description is already paid for. Measured on the 15-literal first
+    // block of `NetworkManager.service` at level 1: the reference writes a treeless section of 12
+    // bytes, and applying the `largest <= (len >> 7) + 4` test first stored them raw.
+    let valid_prefer_repeat = huf_repeat == crate::encoding::frame_compressor::HufRepeat::Valid
+        && strategy.reference_index() < 4
+        && literals.len() <= 1024
+        && last_table.is_some();
+
     // RLE comes *after* the size floor, not before it. `ZSTD_compressLiterals` reaches the RLE form
     // only through `HUF_compress` returning 1, so a run shorter than `ZSTD_minLiteralsToCompress`
     // is stored raw even when every byte is identical - and the type byte is what shows it: on a
     // 20 MB input the final block holds one literal, we wrote `0x09` (type 01, RLE) where the
     // reference writes `0x08` (type 00, raw). A Huffman table over a one-symbol histogram has a
     // zero-length code, so RLE is the only compression left at that size.
-    if literals.iter().all(|&byte| byte == literals[0]) {
+    if !valid_prefer_repeat && literals.iter().all(|&byte| byte == literals[0]) {
         rle_literals(literals, writer);
         return None;
     }
@@ -1567,7 +1579,10 @@ fn compress_literals(
     const SUSPECT_LITERAL_RATIO: usize = 20;
     let suspect_uncompressible =
         num_sequences == 0 || literals.len() / num_sequences >= SUSPECT_LITERAL_RATIO;
-    if suspect_uncompressible && literals.len() >= SUSPECT_SAMPLE_SIZE * SUSPECT_SAMPLE_RATIO {
+    if !valid_prefer_repeat
+        && suspect_uncompressible
+        && literals.len() >= SUSPECT_SAMPLE_SIZE * SUSPECT_SAMPLE_RATIO
+    {
         let largest_begin = largest_count(&literals[..SUSPECT_SAMPLE_SIZE]);
         let largest_end = largest_count(&literals[literals.len() - SUSPECT_SAMPLE_SIZE..]);
         if largest_begin + largest_end <= ((2 * SUSPECT_SAMPLE_SIZE) >> 7) + 4 {
@@ -1589,7 +1604,7 @@ fn compress_literals(
     // `HUF_compress_internal` (`huf_compress.c:1387`), immediately after the histogram and before
     // any table work: "heuristic : probably not compressible enough". Uniform-looking data cannot
     // pay for a table description, and the check is one comparison.
-    if largest <= (literals.len() >> 7) + 4 {
+    if !valid_prefer_repeat && largest <= (literals.len() >> 7) + 4 {
         raw_literals(literals, writer);
         return None;
     }

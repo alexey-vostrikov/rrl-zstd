@@ -19,16 +19,19 @@
 //!   implement; level 15 is the deepest that runs.
 //! * **`--no-check` is refused.** The XXH64 checksum is compiled into the frame (`hash` feature),
 //!   so dropping it would produce different bytes.
-//! * **There is no multithreading.** `-T#`, `--threads`, `--jobsize`/`-B`, `--auto-threads` and
-//!   `--rsyncable` are accepted exactly as a reference build without `ZSTD_MULTITHREAD` accepts
-//!   them: the frame stays single-threaded, `-T` above zero prints
-//!   `Note : multi-threading is disabled`, and `--rsyncable` with an explicitly single-threaded run
-//!   is refused with the reference's sentence. `docs/cli-parity.md` states the same.
+//! * **The threading flags are real workers over a fixed layout.** The default and every `-T#`
+//!   (including `-T0`, which asks the reference for auto) write the reference's multithreaded job
+//!   layout; `-T#` is how many jobs may run at once (unset is one, `-T0` is the machine's
+//!   parallelism), and `--single-thread` writes the single-threaded layout. The frame does not
+//!   depend on the worker count: jobs are written in job order, never in completion order.
+//!   `-B`/`--jobsize` sets the MT job size, and `--rsyncable` with an explicitly single-threaded
+//!   run is refused with the reference's sentence. See `docs/mt-layout.md`.
 
 mod args;
 mod bench;
 mod format;
 mod list;
+mod mt_pool;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::CString;
@@ -184,13 +187,10 @@ fn main() -> ExitCode {
     // `-T2 -c f` prints nothing, `-T2 -f f -o out` prints the note in a no-MT build and nothing in
     // the shipped one.
     if options.mode == Mode::Compress {
-        if matches!(options.threads, Some(threads) if threads > 0) && run_level(&options) >= 2 {
-            eprintln!("Note : multi-threading is disabled ");
-        }
-        if options.block_size.is_some()
-            && options.effective_threads() == 0
-            && run_level(&options) >= 2
-        {
+        // The shipped reference is a `ZSTD_MULTITHREAD` build: it prints no "multi-threading is
+        // disabled" line, and `-T0` is auto rather than zero. The job-size note is the one that
+        // survives, and only for an explicitly single-threaded run.
+        if options.block_size.is_some() && options.single_thread && run_level(&options) >= 2 {
             eprintln!("Setting block size is useless in single-thread mode ");
         }
     }
@@ -2291,6 +2291,13 @@ fn compress(
         };
         compressor.set_dictionary(dictionary.content, id);
     }
+    // The reference's default: a build with `ZSTD_MULTITHREAD` starts at one worker
+    // (`init_nbWorkers = 1`), so its default frame is the MT job layout, not the single-threaded
+    // one. `-T0` and `--single-thread` are the only spellings that select the latter.
+    compressor.set_mt_layout(!options.single_thread);
+    // `-B`/`--jobsize`: `ZSTD_c_jobSize`, ignored by the single-threaded path exactly as the
+    // reference ignores it (and says so on stderr).
+    compressor.set_job_size(options.block_size.unwrap_or(0));
     let read_count = Rc::new(Cell::new(0u64));
     let written_count = Rc::new(Cell::new(0u64));
     // The source is held behind a switch so the run can close it at the reference's point in the
@@ -2301,10 +2308,34 @@ fn compress(
         reader,
         Rc::clone(&read_count),
     )) as Box<dyn Read>)));
-    compressor.set_source(SourceHandle::new(Rc::clone(&source_cell)));
     let mut target = Counting::new(target, Rc::clone(&written_count));
-    compressor.set_drain(&mut target);
-    compressor.compress();
+    if options.single_thread {
+        compressor.set_source(SourceHandle::new(Rc::clone(&source_cell)));
+        compressor.set_drain(&mut target);
+        compressor.compress();
+    } else {
+        // The MT layout is a function of the source and the parameters, so the pool only needs
+        // the source and the job plan. It reads one job at a time - the next while the workers
+        // compress the previous ones - and hashes the checksum over the bytes as they arrive, so
+        // neither the whole input nor a second pass over it exists. `-T1` and the default run the
+        // same jobs, so the frame does not depend on the worker count.
+        let mut source = SourceHandle::new(Rc::clone(&source_cell));
+        let (job_size, overlap) = compressor.mt_job_plan();
+        let config = compressor.mt_job_config();
+        mt_pool::compress_mt(
+            &config,
+            &mut source,
+            mt_pool::MtOptions {
+                job_size,
+                overlap,
+                workers: options.worker_count() as usize,
+                frame_checksum: compressor.content_checksum_enabled(),
+                source_size,
+            },
+            &mut target,
+        )?;
+        drop(source);
+    }
     target
         .flush()
         .map_err(|error| format!("cannot flush: {error}"))?;

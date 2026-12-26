@@ -596,8 +596,14 @@ pub struct Options {
     /// `-S`: benchmark each named file separately instead of as one set.
     pub bench_separate: bool,
     /// `-T#`/`--threads`: the requested worker count, or `None` when only the reference's default
-    /// applies. A build without `ZSTD_MULTITHREAD` still accepts the number; this port does the same.
+    /// applies. The frame layout does not depend on the number - the layout is the same for every
+    /// count, and only the number of jobs in flight changes. The field also feeds the reference's
+    /// messages and the `-T0`/`--single-thread` distinction.
     pub threads: Option<u32>,
+    /// `--single-thread`, as opposed to `-T0`. The reference treats them differently: `-T0` asks
+    /// for as many workers as the machine has, so it is the MT layout with real workers, while
+    /// `--single-thread` really means zero workers and the single-threaded frame.
+    pub single_thread: bool,
     /// Whether `-T`/`--threads` last asked for a count other than one. `--single-thread` also stores
     /// zero in [`Self::threads`] but does not set this: the reference's decompression warning keys
     /// on `setThreads_non1`, which only the two thread-count spellings touch.
@@ -730,6 +736,7 @@ impl Default for Options {
             bench_decode_only: false,
             bench_separate: false,
             threads: None,
+            single_thread: false,
             threads_non1: false,
             rsyncable: false,
             adapt: None,
@@ -767,7 +774,33 @@ impl Options {
     /// `ZSTD_MULTITHREAD` defaults `init_nbWorkers` to 1 and stores whatever `-T` asked for, so an
     /// unset count is one worker and only an explicit 0 (`-T0`, `--single-thread`) means none.
     pub fn effective_threads(&self) -> u32 {
-        self.threads.unwrap_or(1)
+        // `-T0` is "auto", not "none": the reference resolves it to the machine's core count, so
+        // any run that did not spell `--single-thread` has at least one worker. The number itself
+        // never reaches the frame; it only decides which of the two layouts is written.
+        if self.single_thread {
+            0
+        } else {
+            1
+        }
+    }
+
+    /// The number of worker threads this run asks for.
+    ///
+    /// The layout does not depend on it, but the time does: the reference's build starts at one
+    /// worker (`init_nbWorkers = 1`), `-T0` resolves to the machine's parallelism, and `-T#` is
+    /// the number itself. `--single-thread` is zero and selects the single-threaded frame, which
+    /// has no jobs to run.
+    pub fn worker_count(&self) -> u32 {
+        if self.single_thread {
+            return 0;
+        }
+        match self.threads {
+            None => 1,
+            Some(0) => std::thread::available_parallelism()
+                .map(|count| count.get() as u32)
+                .unwrap_or(1),
+            Some(count) => count,
+        }
     }
 
     /// Whether `--rsyncable` names the one combination `FIO_setRsyncable` refuses.
@@ -1205,7 +1238,10 @@ fn apply_long(
         "no-content-size" => options.content_size = Some(false),
         "row-match-finder" => options.row_match_finder = Some(true),
         "no-row-match-finder" => options.row_match_finder = Some(false),
-        "single-thread" => options.threads = Some(0),
+        "single-thread" => {
+            options.single_thread = true;
+            options.threads = Some(0);
+        }
         "rsyncable" => options.rsyncable = true,
         "threads" => {
             let raw = match &value {
@@ -1213,6 +1249,7 @@ fn apply_long(
                 None => value_or_next(rest, "--threads")?,
             };
             let threads = read_u32("--threads", &raw)?;
+            options.single_thread = false;
             options.threads = Some(threads);
             options.threads_non1 = threads != 1;
         }
@@ -1494,6 +1531,7 @@ fn apply_short(
             'T' => {
                 let threads = take_value(rest)?;
                 let threads = read_u32("-T", &threads)?;
+                options.single_thread = false;
                 options.threads = Some(threads);
                 options.threads_non1 = threads != 1;
             }

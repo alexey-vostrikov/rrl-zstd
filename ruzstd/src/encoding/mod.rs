@@ -45,7 +45,7 @@ pub mod stream;
 #[cfg(feature = "instrumentation")]
 pub use blocks::compressed::seqdump;
 
-pub use frame_compressor::FrameCompressor;
+pub use frame_compressor::{FrameCompressor, MtJobConfig};
 pub use match_generator::MatchGeneratorDriver;
 
 /// The matcher's deterministic counters, for measuring what a change costs without timing it.
@@ -91,6 +91,61 @@ impl core::fmt::Display for EncodingError {
                 write!(f, "the sink refused the write: {error}")
             }
         }
+    }
+}
+
+/// The frame's content checksum: XXH64 of the source, low 32 bits.
+///
+/// A ZSTDMT job sees only its slice of the source, so the job that closes the frame cannot derive
+/// this from its own bytes. A caller running jobs on threads computes it over the whole source and
+/// passes it to [`FrameCompressor::try_compress_mt_job`] on the last job. A caller that reads the
+/// source in pieces uses [`ContentChecksum`] instead, so the hash is one pass with the read rather
+/// than a second pass over the data.
+#[cfg(feature = "hash")]
+pub fn content_checksum(data: &[u8]) -> u32 {
+    let mut checksum = ContentChecksum::new();
+    checksum.update(data);
+    checksum.finish()
+}
+
+/// [`content_checksum`] over a source that arrives in pieces.
+///
+/// XXH64 is incremental, and the source's pieces are hashed in the order they are read, so
+/// `new().update(a).update(b)` is the same digest as [`content_checksum`] of `a` followed by `b`.
+/// This is what lets a streaming caller avoid a separate pass over the whole input: the bytes are
+/// hashed once, while the reader already holds them.
+#[cfg(feature = "hash")]
+#[derive(Clone)]
+pub struct ContentChecksum {
+    hasher: crate::xxhash64::XxHash64,
+}
+
+#[cfg(feature = "hash")]
+impl ContentChecksum {
+    /// A checksum with the seed every zstd frame uses (`0`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            hasher: crate::xxhash64::XxHash64::with_seed(0),
+        }
+    }
+
+    /// Feed the next run of source bytes.
+    pub fn update(&mut self, data: &[u8]) {
+        self.hasher.write(data);
+    }
+
+    /// The digest of everything fed so far, as the frame stores it.
+    #[must_use]
+    pub fn finish(&self) -> u32 {
+        self.hasher.finish() as u32
+    }
+}
+
+#[cfg(feature = "hash")]
+impl Default for ContentChecksum {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -404,6 +459,24 @@ pub trait Matcher {
     fn seed_prefix(&mut self, content: &[u8]) {
         self.seed_dictionary(content);
     }
+
+    /// Bytes from the immediately preceding job, contiguous with the source that follows.
+    ///
+    /// ZSTDMT's worker gets the tail of the previous job as a prefix. Unlike `--patch-from` that
+    /// prefix is physically adjacent to the job's source in the round buffer, so the reference's
+    /// `ZSTD_window_update` sees a contiguous segment: the bytes are ordinary history, not a
+    /// dictionary whose whole body stays valid. The default is the dictionary seed, which is the
+    /// right shape for a matcher with no distinct history path.
+    fn seed_history(&mut self, content: &[u8]) {
+        self.seed_dictionary(content);
+    }
+
+    /// Whether the reference's CLI input buffer slides at `window + blockSize` boundaries.
+    ///
+    /// `true` is the historical behaviour and emulates the single-threaded CLI; `false` is a
+    /// contiguous range, which is what a ZSTDMT job (and a one-shot call) hands the encoder. A
+    /// matcher with no window bookkeeping has nothing to do.
+    fn set_streaming_slides(&mut self, _enabled: bool) {}
 }
 
 #[derive(PartialEq, Eq, Debug)]

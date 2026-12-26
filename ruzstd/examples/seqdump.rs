@@ -76,6 +76,11 @@ fn main() {
     if let Some(window_log) = window_log {
         compressor.set_window_log(window_log);
     }
+    // `RRL_MT=1` dumps the ZSTDMT job layout, whose one-job case is the reference's one-shot
+    // frame. Kept as an environment switch so `scripts/seqparity.sh` can compare either layout.
+    if std::env::var_os("RRL_MT").is_some() {
+        compressor.set_mt_layout(true);
+    }
     if args.iter().skip(2).any(|arg| arg == "no-row-match-finder") {
         compressor.set_row_match_finder(Some(false));
     }

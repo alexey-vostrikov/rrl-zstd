@@ -3859,3 +3859,132 @@ fn the_reference_error_frames_are_refused_with_the_right_reason() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------------------
+// The block splitter's expansion protection (`test_blockSplitter_incompressibleExpansionProtection`
+// in the reference's `fuzzer.c`).
+// ---------------------------------------------------------------------------------------------------
+
+/// `RDG_rand` from the reference's `programs/datagen.c`: one LCG step, the result shifted down so
+/// callers see 27 bits.
+#[cfg(test)]
+fn rdg_rand(seed: &mut u32) -> u32 {
+    const PRIME1: u32 = 2_654_435_761;
+    const PRIME2: u32 = 2_246_822_519;
+    let mut rand32 = *seed;
+    rand32 = rand32.wrapping_mul(PRIME1);
+    rand32 ^= PRIME2;
+    rand32 = rand32.rotate_left(13);
+    *seed = rand32;
+    rand32 >> 5
+}
+
+/// One literal from `RDG_genChar`.
+///
+/// With `matchProba = litProba = 0` the reference's literal distribution table degenerates to the
+/// identity over its 8 192 slots - every slot gets weight 1 and the character cycles 0..255 - so
+/// `ldt[id]` is `id % 256`, and `id` is a 13-bit mask of a fresh draw. That is the low byte of the
+/// same draw, which is what this returns. Cross-checked byte for byte against the reference's
+/// `datagen` for 262 144 bytes and seed 1.
+#[cfg(test)]
+fn rdg_gen_char(seed: &mut u32) -> u8 {
+    (rdg_rand(seed) & 255) as u8
+}
+
+/// `RDG_randLength`: fifteen times out of sixteen a short run, otherwise a long one.
+#[cfg(test)]
+fn rdg_rand_length(seed: &mut u32) -> usize {
+    if rdg_rand(seed) & 7 != 0 {
+        (rdg_rand(seed) & 0xF) as usize
+    } else {
+        (rdg_rand(seed) & 0x1FF) as usize + 0xF
+    }
+}
+
+/// `RDG_genBuffer` with `matchProba = 0`, which is what the splitter test fills its buffer with:
+/// pure noise, so every chunk is incompressible.
+#[cfg(test)]
+fn rdg_gen_buffer(size: usize, seed: u32) -> Vec<u8> {
+    let mut seed = seed;
+    let mut out = alloc::vec![0u8; size];
+    let mut pos = 0usize;
+    if size > 0 {
+        out[0] = rdg_gen_char(&mut seed);
+        pos = 1;
+    }
+    while pos < size {
+        // `if (RDG_rand15Bits(seedPtr) < matchProba32)` - the draw is spent even though the branch
+        // is never taken with `matchProba = 0`. Leaving it out shifts every following byte, which is
+        // how this port was wrong the first time.
+        let _ = rdg_rand(&mut seed) & 0x7FFF;
+        let length = rdg_rand_length(&mut seed);
+        let end = (pos + length).min(size);
+        while pos < end {
+            out[pos] = rdg_gen_char(&mut seed);
+            pos += 1;
+        }
+    }
+    out
+}
+
+/// The input of the reference's `test_blockSplitter_incompressibleExpansionProtection`.
+///
+/// 256 KiB of noise - two full blocks - cut into 8 KiB chunks. In every chunk each 43rd byte has its
+/// high bit set, and the chunks alternate between setting it and clearing it. The reference's
+/// comment says the pattern "targets the fastest _byChunk variant's sampling" and that it was
+/// "manually checked that, without the @savings protection, it would over-split": this is not a
+/// check that random data happens not to split, it is a pattern chosen to fool the sampler.
+#[cfg(test)]
+fn incompressible_sampling_trap() -> Vec<u8> {
+    const CHUNK: usize = 8 * 1024;
+    const SAMPLING_RATE: usize = 43;
+    let mut data = rdg_gen_buffer(256 * 1024, 1);
+    for (chunk_nb, chunk) in data.chunks_mut(CHUNK).enumerate() {
+        let add_or_remove = chunk_nb % 2;
+        for byte in chunk.iter_mut().step_by(SAMPLING_RATE) {
+            if add_or_remove == 1 {
+                *byte &= 0x80;
+            } else {
+                *byte |= 0x80;
+            }
+        }
+    }
+    data
+}
+
+/// The splitter must not cut a block of incompressible data, because a cut costs block headers and
+/// buys nothing: the reference guards the split with "@savings" - `savings < 3` on the frame so far
+/// keeps the block whole - and this pattern exists precisely to get past the sampler.
+///
+/// The reference compresses this input to 262 159 bytes with `ZSTD_c_blockSplitterLevel` forced to 1
+/// (no split) and to 3 (sample43) alike - measured both ways on its own library. Its frame carries
+/// no `contentSize`, and ours does, which is the 4 bytes between its 262 159 and our 262 163.
+///
+/// Checked by removing the guard rather than asserted: with `savings >= 3` taken out of
+/// `frame_compressor.rs`, this input compresses to 262 208 at level 3 instead of 262 163 - the split
+/// adds block headers and buys nothing. The reference moves the same way with its own guard gone
+/// (262 159 -> 262 207), so the guard is the thing under test and this assertion fails without it.
+#[test]
+fn the_splitter_does_not_split_incompressible_data() {
+    let input = incompressible_sampling_trap();
+    assert_eq!(input.len(), 262_144);
+    for level in [1, 3, 5, 9, 13] {
+        let frame = crate::encoding::compress_to_vec(
+            input.as_slice(),
+            crate::encoding::CompressionLevel::numeric(level),
+        );
+        assert_eq!(
+            frame.len(),
+            262_163,
+            "L{level}: frame is {} bytes instead of 262 163 - the splitter cut an incompressible block",
+            frame.len()
+        );
+        // The frame still has to be right: a splitter that keeps the size by corrupting the data
+        // would pass the size check alone.
+        let decoded = round_trip(&input, level);
+        assert_eq!(
+            decoded, input,
+            "L{level}: round trip through our codec diverged"
+        );
+    }
+}

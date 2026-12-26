@@ -346,6 +346,12 @@ impl Options {
 
 /// Parse `argv` (without the program name), the way `zstdcli.c` does.
 pub fn parse<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Result<Options, String> {
+    #[cfg(test)]
+    pub fn parse<I: IntoIterator<Item = std::ffi::OsString>>(
+        args: I,
+    ) -> Result<Options, ParseError> {
+        parse_named(std::ffi::OsStr::new("zstd"), args)
+    }
     let mut options = Options::default();
     let mut args: Vec<std::ffi::OsString> = args.into_iter().collect();
     args.reverse();
@@ -706,7 +712,7 @@ mod tests {
         assert_eq!(Level::Fast(999), parsed(&["--fast=200000", "f"]).level);
         // A number that does not fit is an error with the reference's own sentence.
         let error = parse([std::ffi::OsString::from("-5000000000")]).unwrap_err();
-        assert!(error.contains("overflows 32-bit"), "{}", error);
+        assert!(error.message().contains("overflows 32-bit"), "{}", error);
         // Zero acceleration is not a level.
         assert!(parse([std::ffi::OsString::from("--fast=0")]).is_err());
         // `-0` is the reference's "default level", which resolves to level 3's row.
@@ -722,7 +728,6 @@ mod tests {
             (vec!["--adapt", "f"], "--adapt"),
             (vec!["-B1024", "f"], "-B"),
             (vec!["--rsyncable", "f"], "--rsyncable"),
-            (vec!["--no-check", "f"], "--no-check"),
             (vec!["--compress-literals", "f"], "--compress-literals"),
             (
                 vec!["--no-compress-literals", "f"],
@@ -740,12 +745,14 @@ mod tests {
     /// `-T#` and `-M#` do not change the frame, so they are accepted; the run says so on stderr.
     #[test]
     fn keys_without_an_observable_effect_are_accepted() {
-        let options = parsed(&["-T4", "-M100", "--sparse", "f"]);
+        let options = parsed(&["-T4", "-M1G", "--sparse", "f"]);
         assert!(options.refusals().is_empty());
+        // `-M` is enforced now rather than recorded: it resolves to a window ceiling.
+        assert_eq!(Some(1 << 30), options.memory_limit);
         let mut seen: Vec<&str> = options.unsupported.iter().map(|(key, _, _)| *key).collect();
         seen.sort_unstable();
-        // Sorted by byte: `--` sorts before `-M` and `-T` because its second byte is `-`.
-        assert_eq!(vec!["--sparse", "-M", "-T"], seen);
+        // Sorted by byte: `--` sorts before `-T` because its second byte is `-`.
+        assert_eq!(vec!["--sparse", "-T"], seen);
         assert!(options
             .unsupported
             .iter()

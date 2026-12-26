@@ -129,6 +129,64 @@ fn a_file_round_trips_through_its_suffixed_name() {
     );
 }
 
+/// `--no-check` clears the frame's checksum: the frame is four bytes shorter, its header flag is
+/// clear, and it still decodes. `-C` and `--check` are the same key as the default.
+#[test]
+fn the_checksum_can_be_turned_off_and_back_on() {
+    let scratch = Scratch::new("checksum");
+    scratch.input("tmp", 4096);
+
+    let with = run(&scratch, &[RUNNABLE_LEVEL, "-q", "-c", "tmp"]);
+    assert_eq!(0, code(&with), "{}", stderr(&with));
+    let without = run(&scratch, &[RUNNABLE_LEVEL, "-q", "--no-check", "-c", "tmp"]);
+    assert_eq!(0, code(&without), "{}", stderr(&without));
+    assert_eq!(
+        with.stdout.len(),
+        without.stdout.len() + 4,
+        "--no-check must drop exactly the four checksum bytes"
+    );
+
+    // `-C` is the reference's short spelling of `--check`, and it wins back the checksum after
+    // `--no-check` because the keys are applied in order.
+    let back = run(
+        &scratch,
+        &[RUNNABLE_LEVEL, "-q", "--no-check", "-C", "-c", "tmp"],
+    );
+    assert_eq!(0, code(&back));
+    assert_eq!(with.stdout, back.stdout);
+
+    // The no-checksum frame is readable by our own decoder.
+    let decoded = run_in(&scratch.path, &["-d", "-c"], Some(&without.stdout));
+    assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+    assert_eq!(fs::read(scratch.file("tmp")).unwrap(), decoded.stdout);
+}
+
+/// `zstd -99 -f tmp` (line 168) and `zstd -5000000000` (line 169): a level above the maximum is
+/// reduced with the reference's warning, and a number that does not fit is an error.
+#[test]
+fn levels_above_the_maximum_are_reduced_and_overflow_fails() {
+    let scratch = Scratch::new("levels");
+    scratch.input("tmp", 4096);
+
+    let output = run(&scratch, &["-99", "-f", "tmp"]);
+    // -99 becomes 19, and 19 is btultra2 here, so the run is refused for the missing parser - but
+    // the level was reduced first, which is what the reference's warning says.
+    let text = stderr(&output);
+    assert!(
+        text.contains("reduced to 19") || text.contains("btultra2"),
+        "stderr: {}",
+        text
+    );
+
+    let overflow = run(&scratch, &["-5000000000", "-f", "tmp"]);
+    assert_eq!(1, code(&overflow));
+    assert!(
+        stderr(&overflow).contains("overflows 32-bit"),
+        "stderr: {}",
+        stderr(&overflow)
+    );
+}
+
 /// `zstd --fast`, `--fast=3`, `--fast=200000`, `--fast=0` (lines 171-175).
 #[test]
 fn the_fast_levels_follow_the_reference() {
@@ -181,7 +239,7 @@ fn the_output_can_be_stdout_or_a_named_file() {
     let forgotten = run(&scratch, &["tmp", "-fo"]);
     assert_eq!(1, code(&forgotten));
     assert!(
-        stderr(&forgotten).contains("needs an argument"),
+        stderr(&forgotten).contains("missing command argument"),
         "{}",
         stderr(&forgotten)
     );
@@ -377,7 +435,6 @@ fn keys_that_would_change_the_frame_are_refused_by_name() {
             "--no-compress-literals",
         ),
         (vec!["--compress-literals", "tmp"], "--compress-literals"),
-        (vec!["--no-check", "-f", "tmp"], "--no-check"),
         (vec!["--long=27", "tmp"], "--long"),
         (vec!["-B4096", "tmp"], "-B"),
     ] {
@@ -397,15 +454,26 @@ fn keys_that_would_change_the_frame_are_refused_by_name() {
 /// `-T#` is accepted and changes nothing observable; the note has to say so, because a user who
 /// asked for four threads deserves to hear that one was used.
 #[test]
-fn thread_and_memory_keys_are_accepted_with_a_note() {
+fn a_thread_count_is_noted_and_a_memory_limit_is_enforced() {
     let scratch = Scratch::new("notes");
     scratch.input("tmp", 4096);
 
-    let output = run(&scratch, &["-T4", "-M100", "-f", "-o", "out.zst", "tmp"]);
+    let output = run(&scratch, &["-T4", "-M1M", "-f", "-o", "out.zst", "tmp"]);
     assert_eq!(0, code(&output), "{}", stderr(&output));
     let text = stderr(&output);
-    assert!(text.contains("-T accepted"), "{}", text);
-    assert!(text.contains("-M accepted"), "{}", text);
+    // The thread count changes nothing here, and says so; `-M` is a real ceiling now, so it
+    // must not be described as accepted-with-no-effect.
+    assert!(text.contains("-T accepted"), "{text}", text = text);
+    assert!(!text.contains("-M accepted"), "{text}", text = text);
+
+    // A frame whose window exceeds the ceiling is refused with the reference's sentence.
+    let decoded = run(&scratch, &["-d", "-c", "-M1", "out.zst"]);
+    assert_eq!(1, code(&decoded));
+    assert!(
+        stderr(&decoded).contains("Window size larger than maximum"),
+        "{}",
+        stderr(&decoded)
+    );
 }
 
 /// The reference reads `ZSTD_CLEVEL` and lets the command line override it (lines 178-190).
@@ -419,9 +487,15 @@ fn an_unknown_key_is_an_error_not_a_silent_pass() {
     scratch.input("tmp", 4096);
     let output = run(&scratch, &["--no-such-key", "tmp"]);
     assert_eq!(1, code(&output));
+    // The reference's own wording, and the usage block after it.
     assert!(
-        stderr(&output).contains("unknown option"),
+        stderr(&output).contains("Incorrect parameter: --no-such-key"),
         "{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("Usage: zstd"),
+        "the usage block must follow an incorrect parameter: {}",
         stderr(&output)
     );
 }

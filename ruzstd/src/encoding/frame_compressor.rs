@@ -860,6 +860,43 @@ mod tests {
         assert_eq!(mock_data, decoded);
     }
 
+    /// `--no-check` must produce the frame the reference produces: header flag clear, and no
+    /// trailing four bytes. Compressing the same data twice and diffing the lengths pins both.
+    #[cfg(feature = "hash")]
+    #[test]
+    fn the_checksum_flag_can_be_cleared() {
+        let data = b"the checksum is four bytes at the end of the frame, and a flag in the header";
+        let with = {
+            let mut out = Vec::new();
+            let mut compressor = FrameCompressor::new(super::CompressionLevel::Numeric(
+                crate::encoding::NumericLevel::new(3).unwrap(),
+            ));
+            compressor.set_source(&data[..]);
+            compressor.set_drain(&mut out);
+            compressor.compress();
+            out
+        };
+        let without = {
+            let mut out = Vec::new();
+            let mut compressor = FrameCompressor::new(super::CompressionLevel::Numeric(
+                crate::encoding::NumericLevel::new(3).unwrap(),
+            ));
+            compressor.set_content_checksum(false);
+            compressor.set_source(&data[..]);
+            compressor.set_drain(&mut out);
+            compressor.compress();
+            out
+        };
+        // Four bytes shorter, and the header's descriptor differs in one bit.
+        assert_eq!(with.len(), without.len() + 4);
+        assert_ne!(with[4], without[4]);
+        // The no-checksum frame is still a valid frame for our own decoder.
+        let mut decoder = FrameDecoder::new();
+        let mut decoded = Vec::with_capacity(data.len());
+        decoder.decode_all_to_vec(&without, &mut decoded).unwrap();
+        assert_eq!(&data[..], decoded.as_slice());
+    }
+
     #[cfg(feature = "hash")]
     #[test]
     fn checksum_two_frames_reused_compressor() {

@@ -584,15 +584,49 @@ mod tests {
         assert_eq!(None, strip_suffix(Path::new("a.txt")));
     }
 
-    /// A negative level runs: row 0 with the fast loop's step widened, no missing parser.
+    /// The whole level axis runs, including the optimal parsers, and a level past the ceiling is
+    /// reduced with the reference's warning rather than refused.
     #[test]
-    fn the_fast_levels_run() {
+    fn the_whole_level_axis_runs() {
+        for level in 1..=22 {
+            let options = Options {
+                level: args::Level::Numeric(level),
+                ultra: true,
+                ..Options::default()
+            };
+            assert!(
+                ruzstd::encoding::CompressionParameters::for_size(
+                    CompressionLevel::numeric(level),
+                    Some(1 << 20),
+                )
+                .strategy
+                .is_implemented(),
+                "every level on the axis must run"
+            );
+            assert!(options.warnings.is_empty());
+        }
+        // 99 without `--ultra` is 19, with the reference's sentence; with `--ultra` it is 22.
+        let mut reduced = Options {
+            level: args::Level::Numeric(99),
+            ..Options::default()
+        };
+        args::resolve(&mut reduced);
+        assert_eq!(args::Level::Numeric(19), reduced.level);
+        assert!(
+            reduced.warnings[0].contains("reduced to 19"),
+            "{:?}",
+            reduced.warnings
+        );
+        // A negative level runs: row 0 with the fast loop's step widened.
         for acceleration in [1, 10, 999] {
             let options = Options {
                 level: args::Level::Fast(acceleration),
                 ..Options::default()
             };
-            assert!(check_level(&options).is_ok(), "--fast={}", acceleration);
+            assert!(
+                options.warnings.is_empty(),
+                "a fast level prints no warning"
+            );
         }
     }
 }

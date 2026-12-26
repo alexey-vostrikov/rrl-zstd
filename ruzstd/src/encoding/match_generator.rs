@@ -19,6 +19,29 @@ use super::Sequence;
 /// it rather than repeating the number.
 pub(crate) const MIN_MATCH_LEN: usize = 5;
 
+/// How many bytes before the end of a block the generic match loop stops searching.
+///
+/// The reference bounds its loop by `ilimit = iend - 8` in every strategy that walks it
+/// (`zstd_lazy.c` line 1571, `zstd_fast.c` line 207, `zstd_double_fast.c` line 122), where 8 is
+/// `HASH_READ_SIZE`: the search reads two words and a repeat test reads a word at `ip+1`, so the
+/// last eight bytes are not a position it can probe. We stopped only once fewer than `min_match`
+/// bytes remained, which is 4 to 7 depending on the level, and therefore searched up to four bytes
+/// deeper than the reference. On the 8.6 MB log at level 13 that is the sequence at 2 097 147: five
+/// bytes remain, the reference ends the block there and emits them as tail literals, we find a
+/// five-byte match and take it.
+///
+/// Never below `min_match`, so a level whose key is longer than eight (none today) still cannot
+/// read past the block.
+const SEARCH_TAIL: usize = 8;
+
+/// Longest match the tree descent keeps looking past.
+///
+/// Kept from the port's first version: the reference has no such shortcut in
+/// `ZSTD_DUBT_findBestMatch`, and removing it was measured - zero bytes moved on the 8.6 MB log at
+/// levels 13 and 15, so it is not what makes the two streams diverge at 2 125 307. A match longer
+/// than this ends the descent because no caller can use one.
+const BT_SUFFICIENT_LEN: usize = 1 << 12;
+
 /// Shortest match the lazy loops accept, whatever `minMatch` the row carries.
 ///
 /// The reference separates the two ideas: `minMatch` (`mls`) is the length of the hash key, while
@@ -486,7 +509,30 @@ const fn fast_step_size(target_length: Option<u32>) -> usize {
 /// Kept at the reference's value rather than the 13 [`FAST_STEP_SHIFT`] uses. A port with a
 /// different step would scan different positions and stop being comparable with the original, and
 /// the fast strategy's 13 was measured for its own loop.
-const DFAST_STEP_SHIFT: usize = 8;
+const DFAST_STEP_INCR: usize = 1 << 8;
+
+/// Print one insertion into a match-finder table, when `INS_TRACE` is set.
+///
+/// The parity work needs the stream of *writes*, not the stream of sequences: two encoders can visit
+/// the same positions and still disagree, because one of them put a candidate in a table the other
+/// did not. Reading that difference out of a 400 KB diff is guesswork - three attempts at it here
+/// produced three wrong hypotheses. A trace names the extra or missing write directly.
+#[inline(always)]
+fn ins_trace(tag: &str, table: &str, idx: usize) {
+    #[cfg(feature = "instrumentation")]
+    {
+        if std::env::var_os("INS_TRACE").is_some() {
+            std::eprintln!("INS {} {} {}", tag, table, idx);
+        }
+    }
+    #[cfg(not(feature = "instrumentation"))]
+    {
+        // A release build must not pay a `getenv` per table write: this sits in the hottest loop
+        // the dfast strategy has, and the trace exists to be compared against the reference's, not
+        // to run in production.
+        let _ = (tag, table, idx);
+    }
+}
 
 /// Bits of the long (eight-byte key) table in [`DFastWindow`]: `hashLog` of the reference's dfast
 /// row, `ZSTD_getCParams(3, 8_600_000, 0)` in zstd 1.4.8.
@@ -526,6 +572,277 @@ fn fast_hash(buf: &[u8], at: usize, mls: usize, hlog: u32) -> usize {
     (((value << (64 - shift)).wrapping_mul(prime)) >> (64 - hlog)) as usize
 }
 
+/// `ZSTD_hashPtrSalted`: the same key hash as [`fast_hash`], with the reference's salt folded in.
+///
+/// The row finder is the only caller. The difference from the unsalted form is a single `xor`, and
+/// where it sits decides which row a key lands in - so it cannot be skipped and cannot be applied
+/// afterwards. `ZSTD_hash4` salts and multiplies in 32-bit arithmetic; the five-byte and longer
+/// forms stay 64-bit.
+///
+/// The salt is `0x835892b4bb2cae74` for a fresh context, derived in `docs/row-finder-1.6.0.md` and
+/// checked against the built reference.
+#[inline(always)]
+fn salted_hash(buf: &[u8], at: usize, mls: usize, hlog: u32, salt: u64) -> usize {
+    if mls <= 4 {
+        let value = read32(buf, at) as u64;
+        let mixed = (value.wrapping_mul(2_654_435_761) ^ (salt as u32 as u64)) as u32;
+        return (mixed >> (32 - hlog)) as usize;
+    }
+    let mut word = [0u8; 8];
+    let take = FAST_HASH_READ.min(buf.len() - at);
+    word[..take].copy_from_slice(&buf[at..at + take]);
+    let value = u64::from_le_bytes(word);
+    let (prime, shift) = match mls {
+        5 => (889_523_592_379u64, 40),
+        6 => (227_718_039_650_203, 48),
+        8 => (0xCF1B_BCDC_B7A5_6463, 64),
+        _ => (58_295_818_150_454_627, 56),
+    };
+    ((((value << (64 - shift)).wrapping_mul(prime)) ^ salt) >> (64 - hlog)) as usize
+}
+
+// Staged port: the structure and its hashes are complete and tested, the search path does not call
+// them yet - that is the next change, which routes `greedy`, `lazy` and `lazy2` (levels 5..12) here
+// and stops `store_match` from filling the suffix store for them. Allowed dead until then rather
+// than left out: the salted hash is the piece whose bugs are silent, so it is pinned by tests first.
+#[allow(dead_code)]
+/// The salt a fresh match state starts with (`ZSTD_advanceHashSalt` from a zero start).
+///
+/// One frame keeps one salt: the value is advanced on a reset and consumed at the next one, so
+/// within a frame the rows are filled by the same mapping throughout.
+pub(crate) const ROW_HASH_SALT: u64 = 0x8358_92b4_bb2c_ae74;
+
+// Staged port: the structure and its hashes are complete and tested, the search path does not call
+// them yet - that is the next change, which routes `greedy`, `lazy` and `lazy2` (levels 5..12) here
+// and stops `store_match` from filling the suffix store for them. Allowed dead until then rather
+// than left out: the salted hash is the piece whose bugs are silent, so it is pinned by tests first.
+#[allow(dead_code)]
+/// `ZSTD_ROW_HASH_TAG_BITS`: the low eight bits of the row hash form the tag.
+const ROW_HASH_TAG_BITS: u32 = 8;
+
+// Staged port: the structure and its hashes are complete and tested, the search path does not call
+// them yet - that is the next change, which routes `greedy`, `lazy` and `lazy2` (levels 5..12) here
+// and stops `store_match` from filling the suffix store for them. Allowed dead until then rather
+// than left out: the salted hash is the piece whose bugs are silent, so it is pinned by tests first.
+#[allow(dead_code)]
+/// `kSkipThreshold` / `kMaxMatchStartPositionsToUpdate` / `kMaxMatchEndPositionsToUpdate`.
+const ROW_SKIP_THRESHOLD: usize = 384;
+// Staged port: the structure and its hashes are complete and tested, the search path does not call
+// them yet - that is the next change, which routes `greedy`, `lazy` and `lazy2` (levels 5..12) here
+// and stops `store_match` from filling the suffix store for them. Allowed dead until then rather
+// than left out: the salted hash is the piece whose bugs are silent, so it is pinned by tests first.
+#[allow(dead_code)]
+const ROW_MATCH_START_POSITIONS: usize = 96;
+// Staged port: the structure and its hashes are complete and tested, the search path does not call
+// them yet - that is the next change, which routes `greedy`, `lazy` and `lazy2` (levels 5..12) here
+// and stops `store_match` from filling the suffix store for them. Allowed dead until then rather
+// than left out: the salted hash is the piece whose bugs are silent, so it is pinned by tests first.
+#[allow(dead_code)]
+const ROW_MATCH_END_POSITIONS: usize = 32;
+
+// Staged port: the structure and its hashes are complete and tested, the search path does not call
+// them yet - that is the next change, which routes `greedy`, `lazy` and `lazy2` (levels 5..12) here
+// and stops `store_match` from filling the suffix store for them. Allowed dead until then rather
+// than left out: the salted hash is the piece whose bugs are silent, so it is pinned by tests first.
+#[allow(dead_code)]
+/// The row-based match finder of 1.6.0: `ZSTD_RowFindBestMatch` and its insertion.
+///
+/// Rows of up to 64 slots, one per position, tagged with the low byte of the hash. A search reads
+/// the tag row as a bitmask and tries the slots whose tag matches, newest first, so one comparison
+/// of 64 bytes replaces a walk down a chain. Levels 5..12 use it; the chain table is not allocated
+/// for them at all in the reference.
+///
+/// Positions are absolute, counted from the start of the frame, and `base` says where the buffer
+/// begins - the same arrangement the tree uses, and for the same reason: trimming the buffer must
+/// not invalidate the table.
+struct RowFinder {
+    /// `hashLog`: the table has `1 << hashLog` slots in total.
+    hash_log: u32,
+    /// `rowLog = BOUNDED(4, searchLog, 6)`: 16, 32 or 64 slots per row.
+    row_log: u32,
+    /// Key length, `MIN(minMatch, 6)` - the row hash caps at six bytes.
+    mls: usize,
+    row_mask: usize,
+    /// `groupWidth = 64 / rowEntries`: how many byte-tags share one 64-bit group.
+    group_width: usize,
+    /// Absolute position of the buffer's first byte.
+    base: usize,
+    /// How far back a candidate may sit: the frame's window.
+    window: usize,
+    /// Sorted by row: `slots[row * row_entries + slot]`.
+    slots: Vec<u32>,
+    /// Tags, aligned with `slots`. Byte 0 of each row is the row's write cursor, not a tag.
+    tags: Vec<u8>,
+    /// The reference's `ms->nextToUpdate` for this structure.
+    next_to_insert: usize,
+}
+
+// Staged port: the structure and its hashes are complete and tested, the search path does not call
+// them yet - that is the next change, which routes `greedy`, `lazy` and `lazy2` (levels 5..12) here
+// and stops `store_match` from filling the suffix store for them. Allowed dead until then rather
+// than left out: the salted hash is the piece whose bugs are silent, so it is pinned by tests first.
+#[allow(dead_code)]
+impl RowFinder {
+    fn new(hash_log: u32, search_log: u32, mls: usize, window: usize) -> Self {
+        let row_log = search_log.clamp(4, 6);
+        Self {
+            hash_log,
+            row_log,
+            mls: mls.min(6),
+            row_mask: (1usize << row_log) - 1,
+            group_width: 64 >> row_log,
+            base: 0,
+            window,
+            slots: Vec::new(),
+            tags: Vec::new(),
+            next_to_insert: 0,
+        }
+    }
+
+    fn prepare(&mut self) {
+        let count = 1usize << self.hash_log;
+        if self.slots.len() != count {
+            self.slots = alloc::vec![0; count];
+            self.tags = alloc::vec![0; count];
+        } else {
+            self.slots.fill(0);
+            self.tags.fill(0);
+        }
+        self.next_to_insert = 0;
+    }
+
+    fn trim_front(&mut self, amount: usize) {
+        self.base += amount;
+    }
+
+    /// `hBits = rowHashLog + ZSTD_ROW_HASH_TAG_BITS`, where `rowHashLog = hashLog - rowLog`.
+    ///
+    /// The eight tag bits are carried on top of the row bits, not taken out of them: hashing with
+    /// the full `hashLog` instead shifts every key into a different row, which fills the rows
+    /// differently and is invisible until the sequence stream is compared.
+    #[allow(dead_code)]
+    fn hash_bits(&self) -> u32 {
+        self.hash_log - self.row_log + ROW_HASH_TAG_BITS
+    }
+
+    /// `ZSTD_row_nextIndex`: the write cursor cycles backwards and never returns slot 0.
+    fn next_index(&mut self, row: usize) -> usize {
+        let cursor = self.tags[row] as usize & self.row_mask;
+        let mut next = (cursor.wrapping_sub(1)) & self.row_mask;
+        if next == 0 {
+            next = self.row_mask;
+        }
+        self.tags[row] = next as u8;
+        next
+    }
+
+    /// Write one absolute position into its row.
+    fn insert(&mut self, data: &[u8], pos: usize) {
+        let local = pos - self.base;
+        if local + self.mls > data.len() {
+            return;
+        }
+        let hash = salted_hash(data, local, self.mls, self.hash_bits(), ROW_HASH_SALT);
+        let row = (hash >> ROW_HASH_TAG_BITS) << self.row_log;
+        let tag = (hash & 0xFF) as u8;
+        let slot = self.next_index(row);
+        self.slots[row + slot] = pos as u32;
+        self.tags[row + slot] = tag;
+        counters::tree_insert();
+    }
+
+    /// `ZSTD_row_update_internal`: bring `next_to_insert` up to `target`, exclusive.
+    ///
+    /// A long span is registered at its head and its tail only - 96 positions at the start, 32
+    /// before the cursor - which is the reference's answer to a match that walked over hundreds of
+    /// bytes: those positions stay findable, but the row is not filled with them.
+    fn update_internal(&mut self, data: &[u8], target: usize, skipping: bool) {
+        let mut idx = self.next_to_insert.max(self.base);
+        if skipping {
+            self.next_to_insert = target;
+            return;
+        }
+        let span = target.saturating_sub(idx);
+        if span > ROW_SKIP_THRESHOLD {
+            let head_end = (idx + ROW_MATCH_START_POSITIONS).min(target);
+            while idx < head_end {
+                self.insert(data, idx);
+                idx += 1;
+            }
+            idx = target.saturating_sub(ROW_MATCH_END_POSITIONS);
+        }
+        while idx < target {
+            self.insert(data, idx);
+            idx += 1;
+        }
+        self.next_to_insert = target;
+    }
+
+    /// `ZSTD_RowFindBestMatch` for `noDict`: best match at `pos`, then insert `pos`.
+    ///
+    /// The candidates are the slots whose tag equals the key's tag, newest first. The first one
+    /// older than the window ends the scan, exactly like the reference's `break` on `lowLimit`.
+    fn search(
+        &mut self,
+        data: &[u8],
+        pos: usize,
+        nb_attempts: u32,
+        skipping: bool,
+    ) -> Option<(usize, usize)> {
+        self.update_internal(data, pos, skipping);
+        let local = pos - self.base;
+        if local + self.mls > data.len() {
+            return None;
+        }
+        let hash = salted_hash(data, local, self.mls, self.hash_bits(), ROW_HASH_SALT);
+        let row = (hash >> ROW_HASH_TAG_BITS) << self.row_log;
+        let tag = (hash & 0xFF) as u8;
+        let low = pos
+            .saturating_sub(self.window.saturating_sub(1))
+            .max(self.base);
+
+        let cursor = self.tags[row] as usize & self.row_mask;
+        let mut best: Option<(usize, usize)> = None;
+        let mut budget = nb_attempts;
+        let mut step = 0usize;
+        while step <= self.row_mask && budget > 0 {
+            // Newest first: `tags[row]` is the slot written last, and the entries behind it are
+            // older by one slot each, wrapping. Slot 0 holds the cursor and is skipped.
+            let slot = cursor.wrapping_sub(step) & self.row_mask;
+            step += 1;
+            if slot == 0 {
+                continue;
+            }
+            if self.tags[row + slot] != tag {
+                continue;
+            }
+            let candidate = self.slots[row + slot] as usize;
+            if candidate < low {
+                break;
+            }
+            budget -= 1;
+            counters::tree_node();
+            if candidate >= pos {
+                continue;
+            }
+            let length = count_forward(data, self.base, pos, candidate, self.base + data.len());
+            if length >= self.mls {
+                let offset = pos - candidate;
+                let better = match best {
+                    None => true,
+                    Some((o, l)) => length > l || (length == l && offset < o),
+                };
+                if better {
+                    best = Some((offset, length));
+                }
+            }
+        }
+        self.insert(data, pos);
+        self.next_to_insert = pos + 1;
+        best
+    }
+}
+
 /// Four bytes at `at` as a little-endian word.
 #[inline(always)]
 fn read32(buf: &[u8], at: usize) -> u32 {
@@ -546,7 +863,8 @@ fn read64(buf: &[u8], at: usize) -> u64 {
 /// time. `end` is the end of the current block: a match may not run into bytes that do
 /// not exist yet.
 #[inline(always)]
-fn count_forward(buf: &[u8], a: usize, b: usize, end: usize) -> usize {
+fn count_forward(buf: &[u8], base: usize, a: usize, b: usize, end: usize) -> usize {
+    let (a, b, end) = (a - base, b - base, end - base);
     // `saturating_sub`, not `-`: a tree descent can reach a position whose guaranteed common length
     // carries it to or past `end`, and the reference's `ZSTD_count` clamps there with a pointer
     // comparison (`pIn < pInLimit`) rather than trusting its caller. Subtracting instead panics in
@@ -829,11 +1147,20 @@ struct BtTree {
     /// `ms->nextToUpdate`: first position not yet in the tree. Positions below it are inserted by
     /// whichever probe comes next, exactly like `ZSTD_updateTree_internal`.
     next_to_update: usize,
+    /// Absolute position of `bt_buf[0]`.
+    ///
+    /// Every stored position - in `hash`, in `nodes`, and `next_to_update` - is absolute, counted
+    /// from the start of the frame. Trimming `bt_buf` therefore only advances this number: the
+    /// tables never have to be rewritten and the tree never has to be rebuilt. The alternative,
+    /// which this replaces, was to clear the tables on every trim, and that was not merely slower
+    /// (8 million words zeroed per trim) - it also changed the output: on the 8.6 MB log level 13
+    /// went from 18 385 differing sequences to 2 522 and level 15 from 359 to 26 once trimming
+    /// stopped being an event, and level 13's frame dropped 478 942 -> 478 687.
+    ///
+    /// Zero means "empty" in both tables, so position zero of a frame is never stored - the same
+    /// convention the tables already had when positions were buffer-relative.
+    base: usize,
 }
-
-/// The reference's `ZSTD_OPT_NUM`: a match longer than this ends the descent, because no caller
-/// can use one - `ZSTD_insertBtAndGetAllMatches` breaks on the same constant.
-const BT_SUFFICIENT_LEN: usize = 1 << 12;
 
 // The reference marks an unsorted node by writing `ZSTD_DUBT_UNSORTED_MARK` (the value 1) into its
 // odd slot, and accepts the ambiguity: "it's still possible to have nextPtr[1] ==
@@ -858,6 +1185,7 @@ impl BtTree {
             mask: 0,
             reach: window_bytes.saturating_sub(1),
             next_to_update: 0,
+            base: 0,
         }
     }
 
@@ -876,12 +1204,23 @@ impl BtTree {
         let nodes = (1usize << self.chain_log).max(SLICE_SIZE.next_power_of_two());
         if self.nodes.len() != 2 * nodes {
             self.nodes = alloc::vec![0; 2 * nodes];
+            // Twice the reference's pair count. Narrowing this to `(nodes >> 1) - 1` made the
+            // stream WORSE, not closer (8.6 MB log level 13: 18 386 differences became 28 835 and
+            // the first moved from 2 125 307 to 2 097 937, level 15 from 360 to 18 334): the wider
+            // ring was compensating for something else in the descent, so it stays until that is
+            // found and fixed.
             self.mask = nodes - 1;
         } else {
             self.nodes.fill(0);
         }
         // The ring may be larger than the window (`windowLog = chainLog - 1` for the tree rows), and
         // a descent must not run past the frame's window even though the ring would allow it.
+        //
+        // Both ways of narrowing this to the reference's `btMask = (1 << (chainLog - 1)) - 1` were
+        // measured and both made the stream worse, not closer: narrowing the ring's addressing took
+        // level 13 on the 8.6 MB log from 18 386 differing sequences to 28 835, and narrowing only
+        // the descent's bound (`btLow`) took it to 21 629. So the deeper descent is compensating for
+        // something else in the tree, and this is not the place to fix it.
         self.reach = self.reach.min(self.mask);
         let words = nodes.div_ceil(64);
         if self.unsorted.len() != words {
@@ -898,17 +1237,15 @@ impl BtTree {
         self.next_to_update = 0;
     }
 
-    /// Empty the tree without resizing it, for a window that has been rebased.
+    /// Drop `amount` bytes from the front of the tree's view of the stream.
     ///
-    /// The ring is addressed by positions inside one contiguous buffer. When that buffer is trimmed
-    /// its indices move, so every stored position becomes meaningless at once - and the reference
-    /// avoids the problem by never reindexing, because its window buffer is the frame's own. Here
-    /// the buffer is ours, so the tree is restarted at the trim instead of carrying stale indices.
-    fn reset(&mut self) {
-        self.nodes.fill(0);
-        self.unsorted.fill(0);
-        self.hash.fill(0);
-        self.next_to_update = 0;
+    /// The tables are untouched: every stored position is absolute, so only the mapping from a
+    /// position to an index in `bt_buf` moves. This replaces clearing and rebuilding the ring on
+    /// every trim - 8 million words at level 13 - and, more importantly, it keeps what the tree
+    /// learned: the reference never has to forget either, because its window buffer is the frame's
+    /// own and its indices never move.
+    fn trim_front(&mut self, amount: usize) {
+        self.base += amount;
     }
 
     /// The descent shared by [`Self::insert_one`] and [`Self::insert_dubt1`].
@@ -923,7 +1260,7 @@ impl BtTree {
         match_index_in: usize,
         nb_compares: u32,
     ) -> (usize, usize) {
-        let iend = data.len();
+        let iend = self.base + data.len();
         let mut match_index = match_index_in;
         let mut common_smaller = 0usize;
         let mut common_larger = 0usize;
@@ -933,8 +1270,10 @@ impl BtTree {
         let mut larger_ptr = Some((true, curr & self.mask));
         let mut match_end_idx = curr + 8 + 1;
         let mut best_length = 8usize;
-        // The reference's `btLow`: nodes further back than the node array are out of reach.
-        let bt_low = curr.saturating_sub(self.reach);
+        // The reference's `btLow`: nodes further back than the node array are out of reach. Also
+        // never below `base`: bytes trimmed out of `bt_buf` cannot be read, and a stale node that
+        // still points there must end the descent rather than index past the buffer.
+        let bt_low = curr.saturating_sub(self.reach).max(self.base);
 
         let mut budget = nb_compares;
         while budget > 0 && match_index > bt_low {
@@ -949,8 +1288,13 @@ impl BtTree {
             counters::tree_node();
             let node = match_index & self.mask;
             let mut match_length = common_smaller.min(common_larger);
-            let counted =
-                count_forward(data, curr + match_length, match_index + match_length, iend);
+            let counted = count_forward(
+                data,
+                self.base,
+                curr + match_length,
+                match_index + match_length,
+                iend,
+            );
             counters::tree_compared(counted);
             match_length += counted;
 
@@ -966,7 +1310,8 @@ impl BtTree {
                 break;
             }
 
-            if data[match_index + match_length] < data[curr + match_length] {
+            if data[match_index + match_length - self.base] < data[curr + match_length - self.base]
+            {
                 if let Some(slot) = smaller_ptr {
                     self.set(slot, match_index as u32);
                 }
@@ -1048,7 +1393,7 @@ impl BtTree {
     /// positions no search would ever ask about.
     fn update_dubt(&mut self, data: &[u8], target: usize) {
         counters::tree_catchup(target.saturating_sub(self.next_to_update));
-        let iend = data.len();
+        let iend = self.base + data.len();
         let mut idx = self.next_to_update;
         while idx < target {
             // The hash reads eight bytes; the reference asserts `ip <= iend - 8` and never asks
@@ -1056,7 +1401,7 @@ impl BtTree {
             if idx + 8 > iend {
                 break;
             }
-            let h = fast_hash(data, idx, MIN_MATCH_LEN, self.hash_log);
+            let h = fast_hash(data, idx - self.base, MIN_MATCH_LEN, self.hash_log);
             let match_index = self.hash[h];
             self.hash[h] = idx as u32;
             let node = idx & self.mask;
@@ -1139,13 +1484,13 @@ impl BtTree {
         // `ZSTD_updateDUBT` rather than a full descent per position: see [`Self::update_dubt`].
         self.update_dubt(data, pos);
 
-        let iend = data.len();
+        let iend = self.base + data.len();
         if pos + MIN_MATCH_LEN > iend {
             return None;
         }
-        let h = fast_hash(data, pos, MIN_MATCH_LEN, self.hash_log);
+        let h = fast_hash(data, pos - self.base, MIN_MATCH_LEN, self.hash_log);
         let head = self.hash[h] as usize;
-        let bt_low = pos.saturating_sub(self.reach);
+        let bt_low = pos.saturating_sub(self.reach).max(self.base);
 
         // 1. Walk to the far end of the run of unsorted candidates that share this bucket, leaving
         //    a reversed chain behind in their odd slots so step 3 can sort them oldest-first.
@@ -1204,7 +1549,13 @@ impl BtTree {
             counters::tree_node();
             let node = match_index & self.mask;
             let mut match_length = common_smaller.min(common_larger);
-            let counted = count_forward(data, pos + match_length, match_index + match_length, iend);
+            let counted = count_forward(
+                data,
+                self.base,
+                pos + match_length,
+                match_index + match_length,
+                iend,
+            );
             counters::tree_compared(counted);
             match_length += counted;
 
@@ -1225,7 +1576,7 @@ impl BtTree {
                 }
             }
 
-            if data[match_index + match_length] < data[pos + match_length] {
+            if data[match_index + match_length - self.base] < data[pos + match_length - self.base] {
                 if let Some(slot) = smaller_ptr {
                     self.set(slot, match_index as u32);
                 }
@@ -1262,7 +1613,23 @@ impl BtTree {
         // cheaper: on repetitive data it is what stops the search from re-finding the same run
         // from eight different alignments and emitting it as a chain of short matches.
         debug_assert!(match_end_idx > pos + 8);
-        self.next_to_update = (match_end_idx.saturating_sub(8)).max(pos + 1);
+        // The reference has no sorted-mark to clear here: its descent writes `*smallerPtr` and
+        // `*largerPtr` - slots 0 and 1 of the nodes it passes - so the `ZSTD_DUBT_UNSORTED_MARK`
+        // that `ZSTD_updateDUBT` left in slot 1 is overwritten by a real link and the node counts
+        // as sorted. Ours keeps the flag in a bitmap, where nothing overwrites it, so the position
+        // just searched stayed marked and every later search collected it into the batch-sort stack
+        // again. That is the difference behind `insertDUBT1` running 820 933 times against the
+        // reference's 529 235, and it is what rebuilt the tree differently.
+        self.mark_sorted(pos);
+        // `ms->nextToUpdate = matchEndIdx - 8;` - exactly that, with no floor at `pos + 1`.
+        //
+        // The floor looked harmless and is not: `matchEndIdx` is `matchIndex + matchLength` of the
+        // best candidate seen, which can sit well below `pos`, so the reference's value can land
+        // *behind* the position it just searched. Its `ZSTD_BtFindBestMatch` then opens with
+        // `if (ip < base + nextToUpdate) return 0` and skips those positions - the catch-up
+        // insertion never runs for them, and they never enter the tree. Flooring at `pos + 1`
+        // declared them done instead, so our `update_dubt` inserted them on the next call.
+        self.next_to_update = match_end_idx.saturating_sub(8);
         best
     }
 }
@@ -1696,6 +2063,20 @@ pub(crate) struct MatchGenerator {
     /// writer maintains them, so that the matches chosen here can be written as
     /// repeat codes. See [`crate::encoding::offset_history`].
     rep: [u32; 3],
+    /// First position of the current window entry whose suffix is not registered yet.
+    ///
+    /// The reference's `ms->nextToUpdate`, for the suffix tables. Registration is a catch-up: the
+    /// next search registers everything from here up to its own position, so a position the search
+    /// step jumped over is still findable afterwards. Ours used to register only the position the
+    /// cursor stood on, which lost exactly those.
+    insert_idx: usize,
+    /// The reference's `ms->lazySkipping`.
+    ///
+    /// Entered when the probe step exceeds eight bytes - which happens after roughly two kilobytes
+    /// without a match - and left when a sequence is stored. While it is set, the catch-up
+    /// registers **one** position and then declares the rest done (`nextToUpdate = target`), so a
+    /// long incompressible stretch does not fill the tables with positions nothing will find.
+    lazy_skipping: bool,
     /// State of the fast strategy, present only when the level uses it.
     ///
     /// The other levels search through `window`, which keeps the suffix store and the
@@ -1742,6 +2123,8 @@ impl MatchGenerator {
             lazy_depth: 0,
             greedy: false,
             min_match: MIN_MATCH_LEN,
+            insert_idx: 0,
+            lazy_skipping: false,
             chain_depth: 0,
             rep: crate::encoding::offset_history::INITIAL_REP_OFFSETS,
             fast: None,
@@ -1758,6 +2141,8 @@ impl MatchGenerator {
         self.concat_window.clear();
         self.suffix_idx = 0;
         self.last_idx_in_sequence = 0;
+        self.insert_idx = 0;
+        self.lazy_skipping = false;
         self.pending_long = None;
         self.rep = crate::encoding::offset_history::INITIAL_REP_OFFSETS;
         self.fast = None;
@@ -1801,7 +2186,7 @@ impl MatchGenerator {
             if let Some((offset, remaining)) = self.pending_long.take() {
                 let chunk = remaining.min(MAX_MATCH_LEN);
                 #[cfg(debug_assertions)]
-                self.debug_check_match(offset, chunk);
+                self.debug_check_match(self.suffix_idx, offset, chunk);
                 self.suffix_idx += chunk;
                 self.last_idx_in_sequence = self.suffix_idx;
                 crate::encoding::offset_history::code_offset(&mut self.rep, offset as u32, 0);
@@ -1831,9 +2216,11 @@ impl MatchGenerator {
                 }
             }
 
-            // If the remaining data is smaller than the minimum match length we can stop and return a Literals{}
+            // Same tail bound as the reference: it loops `while (ip < ilimit)` with
+            // `ilimit = iend - 8`, so the last position it searches leaves exactly eight bytes - the
+            // comparison is against the bound, not against the level's key length.
             let data_slice = &data_slice[self.suffix_idx..];
-            if data_slice.len() < self.min_match {
+            if data_slice.len() <= SEARCH_TAIL.max(self.min_match) {
                 let last_idx_in_sequence = self.last_idx_in_sequence;
                 self.last_idx_in_sequence = last_entry.data.len();
                 self.suffix_idx = last_entry.data.len();
@@ -1872,8 +2259,10 @@ impl MatchGenerator {
             // and the follow-on loop after each sequence, and adding the three-at-the-cursor probe
             // that the lazy levels use would make this something the reference does not have.
             let candidate = if self.greedy {
+                // Greedy runs the reference's depth-0 pre-test separately above
+                // (`GREEDY_REP_AHEAD`), so its table candidate starts at the cursor.
                 self.hash_candidate_at::<SIMPLE>(self.suffix_idx)
-                    .map(|(offset, len)| (offset, len, true))
+                    .map(|(offset, len)| (self.suffix_idx, offset, len, true))
             } else {
                 self.candidate_at::<SIMPLE>(self.suffix_idx, literals_len)
             };
@@ -1889,17 +2278,20 @@ impl MatchGenerator {
             let candidate = if SIMPLE || self.lazy_depth == 0 {
                 candidate
             } else {
-                candidate.map(|(off, len, hashed)| {
+                candidate.map(|(start, off, len, hashed)| {
                     let mut off = off;
                     let mut len = len;
                     let mut hashed = hashed;
-                    let mut best_pos = self.suffix_idx;
+                    // The reference's `start`: the position the winning candidate begins at. A
+                    // repeat found one byte ahead starts there, so the adoption below must begin
+                    // from it rather than from the cursor.
+                    let mut best_pos = start;
                     let mut ip = self.suffix_idx;
                     let data_len = self.window.last().unwrap().data.len();
                     'lookahead: loop {
                         // The same tail bound as the main scan: candidates and
                         // registrations below MIN_MATCH_LEN would read past the slice.
-                        if ip + self.min_match >= data_len {
+                        if ip + SEARCH_TAIL.max(self.min_match) >= data_len {
                             break 'lookahead;
                         }
                         ip += 1;
@@ -1936,7 +2328,7 @@ impl MatchGenerator {
                                 continue 'lookahead;
                             }
                         }
-                        if self.lazy_depth >= 2 && ip + self.min_match < data_len {
+                        if self.lazy_depth >= 2 && ip + SEARCH_TAIL.max(self.min_match) < data_len {
                             ip += 1;
                             let lits = ip - self.last_idx_in_sequence;
                             let cur_hb = if hashed { hb(off) } else { 0 };
@@ -1967,24 +2359,23 @@ impl MatchGenerator {
                         }
                         break 'lookahead;
                     }
-                    if best_pos > self.suffix_idx {
-                        // The bytes between the cursor and the adopted position become
-                        // literals; they still register as suffixes.
-                        let last_entry = self.window.last_mut().unwrap();
-                        while self.suffix_idx < best_pos {
-                            last_entry.suffixes.insert(
-                                &last_entry.data[self.suffix_idx..],
-                                self.suffix_idx,
-                                self.chain_depth > 0,
-                            );
-                            self.suffix_idx += 1;
-                        }
+                    if start > self.suffix_idx {
+                        // The candidate starts a byte into the literals. The position at the old
+                        // cursor is already registered - the table search ran from it - so the walk
+                        // below must not write it a second time.
+                        self.suffix_idx = start;
                     }
-                    (off, len, hashed)
+                    if best_pos > self.suffix_idx {
+                        // The bytes between the cursor and the adopted position become literals;
+                        // the catch-up registers them.
+                        self.register_upto(best_pos, false);
+                        self.suffix_idx = best_pos;
+                    }
+                    (best_pos, off, len, hashed)
                 })
             };
 
-            if let Some((offset, mut match_len, hashed)) = candidate {
+            if let Some((mut start, offset, mut match_len, hashed)) = candidate {
                 if hashed {
                     // The budget is the literal run as it stands *now*. The lookahead above may
                     // have moved the cursor forward, and the run it started from is stale by then;
@@ -1996,31 +2387,23 @@ impl MatchGenerator {
                         // now starts `back` earlier and ends at the same place.
                         self.suffix_idx -= back;
                         match_len += back;
+                        // The match now starts where the catch-up stopped, not where the search
+                        // found it; `store_match` takes the start explicitly.
+                        start = self.suffix_idx;
                     }
                 }
                 #[cfg(debug_assertions)]
-                self.debug_check_match(offset, match_len);
-                self.store_match(
-                    handle_sequence,
-                    self.suffix_idx,
-                    offset,
-                    match_len,
-                    chase_reps,
-                );
+                self.debug_check_match(start, offset, match_len);
+                self.store_match(handle_sequence, start, offset, match_len, chase_reps);
                 return true;
             }
 
-            let WindowEntry { data, suffixes, .. } = self.window.last_mut().unwrap();
-            // Overwrite unconditionally: the *most recent* occurrence of a key is the
-            // one that yields the smallest offset, and a small offset is both cheaper
-            // to encode and likely to hit one of the three repeat-offset codes.
+            // The catch-up: register everything since the last search, so a position the step
+            // below jumps over stays findable. While skipping, only one position is registered and
+            // the rest are declared done - the reference's `lazySkipping`.
             #[cfg(all(test, feature = "std"))]
             probe_stats::bump();
-            suffixes.insert(
-                &data[self.suffix_idx..],
-                self.suffix_idx,
-                self.chain_depth > 0,
-            );
+            self.register_upto(self.suffix_idx, self.lazy_skipping);
             // The reference's step when the probe found nothing
             // (`ZSTD_compressBlock_lazy_generic`: `ip += ((ip-anchor) >> kSearchStrength) + 1`
             // with `kSearchStrength` 8). The further the cursor has travelled since the last
@@ -2029,14 +2412,23 @@ impl MatchGenerator {
             // level-3 scan drops from 442 ms to a few ms, and the output there is a raw block
             // either way.
             //
-            // The bytes the step jumps over are *not* registered, exactly as in the reference,
-            // which only inserts the positions it probes. Registering them would cost the walk
-            // this step exists to avoid.
+            // The bytes the step jumps over are registered by the catch-up above on the next
+            // search, which is what the reference does - `while (idx < target)` - so a position it
+            // jumped past stays findable. That was a deliberate divergence here until the skipping
+            // mode arrived: without it the denser chain was measured net worse on the corpus (+400
+            // bytes), because it also surfaced worse candidates. With the mode, the reference's own
+            // behaviour applies: only the first position of a skipped span is registered, and only
+            // while the step stays small.
             //
-            // Clamped to the block end: the loop's own bound checks expect a position at most
-            // one past the last byte, and `&data[self.suffix_idx..]` above would panic otherwise.
+            // Clamped to the block end: the loop's own bound checks expect a position at most one
+            // past the last byte.
             let step = ((self.suffix_idx - self.last_idx_in_sequence) >> 8) + 1;
-            self.suffix_idx = (self.suffix_idx + step).min(data.len());
+            // `ms->lazySkipping = step > kLazySkippingStep;` with `kLazySkippingStep` 8: once the
+            // step exceeds eight bytes the scan has gone about two kilobytes without a match, and
+            // from here the tables stop receiving every position.
+            self.lazy_skipping = step > 8;
+            let block_end = self.window.last().unwrap().data.len();
+            self.suffix_idx = (self.suffix_idx + step).min(block_end);
         }
     }
 
@@ -2063,8 +2455,13 @@ impl MatchGenerator {
         chase_reps: bool,
     ) {
         // Register the whole match body, including the part past the chunk we emit now: the
-        // continuation sequences refer to the same periodic data.
-        self.add_suffixes_till(match_start + match_len);
+        // continuation sequences refer to the same periodic data. Through the catch-up, so the span
+        // between the last search and the match start - which a skipping step may have jumped over
+        // - is covered as well. The reference gets the same set lazily, from the next search's
+        // catch-up, which lands past the match end; registering it here is the eager equivalent.
+        self.register_upto(match_start + match_len, false);
+        // `if (ms->lazySkipping) { ... ms->lazySkipping = 0; }` - a match ends the skipping stretch.
+        self.lazy_skipping = false;
 
         // All literals that were not included between this match and the last are now included here
         let last_entry = self.window.last().unwrap();
@@ -2099,7 +2496,7 @@ impl MatchGenerator {
                 break;
             };
             let chunk = len.min(MAX_MATCH_LEN);
-            self.add_suffixes_till(self.suffix_idx + chunk);
+            self.register_upto(self.suffix_idx + chunk, false);
             self.suffix_idx += chunk;
             self.last_idx_in_sequence = self.suffix_idx;
             // Zero literals: the history rotates the way the reference's explicit swap does
@@ -2121,18 +2518,42 @@ impl MatchGenerator {
     /// so it only loses to a hashed match that is clearly longer. The third tuple
     /// element records which won: the reference extends a hashed match backwards
     /// into the literals, and does not extend a repeat match.
+    /// The depth-0 decision of the reference, in its own order.
+    ///
+    /// `ZSTD_compressBlock_lazy_generic` opens with `const BYTE* start = ip + 1` and tests **the
+    /// first repeat offset one byte ahead**:
+    ///
+    /// ```c
+    /// if ((offset_1 > 0) & (MEM_read32(ip+1-offset_1) == MEM_read32(ip+1))) {
+    ///     matchLength = ZSTD_count(ip+1+4, ip+1+4-offset_1, iend) + 4;
+    /// }
+    /// ```
+    ///
+    /// and only then searches the table at `ip`, replacing that candidate when it is strictly
+    /// longer (`if (ml2 > matchLength)`). Asking at the cursor instead - which is what this
+    /// function used to do, through `repeat_candidate_at(pos, ..)` - misses every repeat that
+    /// starts one byte on. The cursor then walks to that byte, the cost of the sequence is not
+    /// paid at the earlier position, and the lazy lookahead probes a position the reference never
+    /// reaches: on the 400 KB log at level 13 that is the extra search at byte 3999, the extra
+    /// tree insertion it makes, and the longer match at 4041 that follows from it.
+    ///
+    /// Returns `(start, offset, len, hashed)`. `start` is part of the answer now because a repeat
+    /// found one byte ahead produces a match that starts there, not at the cursor.
     fn candidate_at<const SIMPLE: bool>(
         &mut self,
         pos: usize,
         literals_len: usize,
-    ) -> Option<(usize, usize, bool)> {
-        let repeat_candidate = self.repeat_candidate_at::<SIMPLE>(pos, literals_len);
+    ) -> Option<(usize, usize, usize, bool)> {
+        let repeat_candidate = self.first_repeat_candidate_at(pos + 1, literals_len + 1);
         let hashed_candidate = if self.bt.is_some() {
             self.bt_candidate_at(pos)
         } else {
             self.hash_candidate_at::<SIMPLE>(pos)
         };
+        // `combine` keeps the reference's tie rule: a table match must be *strictly* longer to
+        // displace the repeat, which is what its `>` says over there.
         Self::combine(repeat_candidate, hashed_candidate)
+            .map(|(offset, len, hashed)| (if hashed { pos } else { pos + 1 }, offset, len, hashed))
     }
 
     /// Prefer the repeat candidate unless the hashed one is longer than the slack allows.
@@ -2174,7 +2595,10 @@ impl MatchGenerator {
         // `bt_buf`. Everything before this block is history the tree may point into.
         let block_start = bt_buf.len().checked_sub(window.last()?.data.len())?;
         counters::probe();
-        let found = tree.best_match(bt_buf, block_start + pos, nb_compares);
+        // The tree stores absolute positions; `pos` is an index into this block, and the block
+        // starts at `block_start` inside `bt_buf`, which itself starts at `base`.
+        let absolute = tree.base + block_start + pos;
+        let found = tree.best_match(bt_buf, absolute, nb_compares);
         counters::trace(pos, &alloc::format!("tree {:?}", found));
         found
     }
@@ -2320,54 +2744,12 @@ impl MatchGenerator {
     fn first_repeat_candidate_at(&self, pos: usize, literals_len: usize) -> Option<(usize, usize)> {
         let offset = crate::encoding::offset_history::repeat_offsets(self.rep, literals_len as u32)
             [0] as usize;
-        if offset == 0 || offset > pos {
+        if offset == 0 {
             return None;
         }
         let len = self.count_match_back_at(pos, offset);
         counters::trace(pos, &alloc::format!("rep1 off={} len={}", offset, len));
         (len >= MATCH_ACCEPT_LEN).then_some((offset, len))
-    }
-
-    /// Best match that can be written as a repeat code.
-    ///
-    /// `of` 1..=3 address the history directly only when the literal run is not
-    /// empty; with an empty run the reference shifts by one, and history[0] ends
-    /// up with no code at all. Those are exactly the offsets considered here, so
-    /// every match returned can actually be encoded cheaply.
-    fn repeat_candidate_at<const SIMPLE: bool>(
-        &self,
-        pos: usize,
-        literals_len: usize,
-    ) -> Option<(usize, usize)> {
-        let mut candidate: Option<(usize, usize)> = None;
-        // The three history entries are often equal - the writer rotates them on every
-        // repeat code. Counting the same offset twice costs a full comparison for
-        // nothing, and the answer is identical.
-        let mut seen = [usize::MAX; 3];
-        let mut seen_len = 0;
-        for offset in crate::encoding::offset_history::repeat_offsets(self.rep, literals_len as u32)
-        {
-            let offset = offset as usize;
-            // A repeat candidate stays inside the current block. Reaching across a
-            // block boundary is legal (the window allows it) but measured worse on
-            // both axes: on the 1.1 MB book it cost 6.6 M instructions and produced a
-            // 28 bytes *larger* frame, because such a match wins on length and then
-            // disrupts the local match structure that the next sequences would use.
-            if offset > pos {
-                continue;
-            }
-            if seen[..seen_len].contains(&offset) {
-                continue;
-            }
-            seen[seen_len] = offset;
-            seen_len += 1;
-            let match_len = self.count_match_back_at(pos, offset);
-            counters::trace(pos, &alloc::format!("rep off={} len={}", offset, match_len));
-            if match_len >= MATCH_ACCEPT_LEN {
-                candidate = Self::better(candidate, (offset, match_len));
-            }
-        }
-        candidate
     }
 
     /// Absorb the bytes before the cursor into the match when the same bytes also
@@ -2400,28 +2782,6 @@ impl MatchGenerator {
             let index = (entry.base_offset + pos) as isize - distance as isize;
             (index >= 0 && (index as usize) < entry.data.len()).then(|| entry.data[index as usize])
         })
-    }
-
-    /// Keeps the match with the better *gain*, not simply the longer one.
-    ///
-    /// A match costs `len * 4` bits worth of literals but pays `log2(offset + 1)`
-    /// bits for the offset, so a match two bytes longer at an offset eight times
-    /// further away is a loss. Choosing by length alone made the matcher prefer long
-    /// distant matches over the pair of short nearby ones the reference assembles from
-    /// cheap repeat codes: our average match length was 10.06 against the reference's
-    /// 8.94, while the reference covered 33 KB more of the file.
-    fn better(
-        current: Option<(usize, usize)>,
-        candidate: (usize, usize),
-    ) -> Option<(usize, usize)> {
-        match current {
-            Some((offset, len))
-                if Self::gain(offset, len) >= Self::gain(candidate.0, candidate.1) =>
-            {
-                Some((offset, len))
-            }
-            _ => Some(candidate),
-        }
     }
 
     /// What a match is worth: the literals it saves, minus the bits its offset costs.
@@ -2485,9 +2845,9 @@ impl MatchGenerator {
     /// even in our own tests, because the encoder and decoder would be wrong in
     /// matching ways only if they shared the bug.
     #[cfg(debug_assertions)]
-    fn debug_check_match(&self, offset: usize, match_len: usize) {
+    fn debug_check_match(&self, match_start: usize, offset: usize, match_len: usize) {
         let last = self.window.last().unwrap();
-        let unprocessed = last.data.len() - self.suffix_idx;
+        let unprocessed = last.data.len() - match_start;
         if self.concat_window.len() < unprocessed + offset + match_len {
             // The bytes we matched against are outside the retained window.
             return;
@@ -2495,7 +2855,7 @@ impl MatchGenerator {
         let start = self.concat_window.len() - unprocessed - offset;
         debug_assert_eq!(
             &self.concat_window[start..start + match_len],
-            &last.data[self.suffix_idx..self.suffix_idx + match_len],
+            &last.data[match_start..match_start + match_len],
             "match at offset {offset} does not describe the data"
         );
     }
@@ -2783,6 +3143,14 @@ impl MatchGenerator {
         // A block too short to hold a key cannot match anything; it is all literals.
         if cur_len > FAST_HASH_READ {
             let ilimit = iend - FAST_HASH_READ;
+            // The reference's window is fixed for the whole block: `ZSTD_window_enforceMaxDist`
+            // sets `lowLimit = blockEnd - maxDist`, where `blockEnd` is the end of the block, not
+            // the position being searched. Measuring from the cursor instead - `at + window >= ip`
+            // - lets the low edge of the window drift forward with `ip`, so early in a block this
+            // accepts candidates up to one block further back than the reference does. Measured on
+            // a 4 MB input at level 3: the first divergence was at 2 103 735, where this took a
+            // candidate 2 024 739 bytes back that the reference had already dropped.
+            let window_low = iend.saturating_sub(window);
             let mut ip = start;
             let mut anchor = start;
 
@@ -2818,7 +3186,7 @@ impl MatchGenerator {
                     // though the buffer holds more than it.
                     if let Some(source) = (ip + 1)
                         .checked_sub(rep[0] as usize)
-                        .filter(|source| *source + window > ip)
+                        .filter(|source| *source >= window_low)
                     {
                         if ip + 5 <= iend && read32(&buf, source) == read32(&buf, ip + 1) {
                             // One byte of catch-up, as the reference does with
@@ -2836,7 +3204,7 @@ impl MatchGenerator {
                                 src -= 1;
                                 len += 1;
                             }
-                            len += count_forward(&buf, src + len, at + len, iend);
+                            len += count_forward(&buf, 0, src + len, at + len, iend);
                             if len >= min_emit {
                                 matched = Some((at, rep[0] as usize, len));
                             }
@@ -2877,7 +3245,7 @@ impl MatchGenerator {
                             src -= 1;
                             len += 1;
                         }
-                        len += count_forward(&buf, src + len, at + len, iend);
+                        len += count_forward(&buf, 0, src + len, at + len, iend);
                         if len >= min_emit {
                             matched = Some((at, at - src, len));
                         }
@@ -2919,7 +3287,7 @@ impl MatchGenerator {
                         if ip + 4 > iend || read32(&buf, source) != read32(&buf, ip) {
                             break;
                         }
-                        let len = 4 + count_forward(&buf, source + 4, ip + 4, iend);
+                        let len = 4 + count_forward(&buf, 0, source + 4, ip + 4, iend);
                         let h = fast_hash(&buf, ip, mls, hlog);
                         table[h] = (dropped + ip) as u32;
                         let offset = rep[1] as usize;
@@ -3028,7 +3396,19 @@ impl MatchGenerator {
                 }};
             }
 
+            // The reference's window is fixed for the whole block: `ZSTD_window_enforceMaxDist`
+            // sets `lowLimit = blockEnd - maxDist`. Measuring from the cursor instead lets the low
+            // edge drift forward with `ip` and accept candidates up to one block further back than
+            // the reference at the start of a block.
+            let window_low = iend.saturating_sub(window);
+            // The reference's step is not a function of the literal run: it starts at one after
+            // every stored match and grows by one every `kStepIncr` positions walked, so the loop
+            // walks consecutive bytes at first and sparser ones only in long literal runs.
+            let mut step: usize = 1;
+            let mut next_step = ip + DFAST_STEP_INCR;
+
             while ip < ilimit {
+                let ip1 = ip + step;
                 let h2 = fast_hash(&buf, ip, 8, hbits_l);
                 let h = fast_hash(&buf, ip, mls, hbits_s);
                 let curr = dropped + ip;
@@ -3038,16 +3418,22 @@ impl MatchGenerator {
                 // `hashLong[h2] = hashSmall[h] = curr`.
                 table_long[h2] = curr as u32;
                 table_short[h] = curr as u32;
+                ins_trace("curr", "L", curr);
+                ins_trace("curr", "S", curr);
 
                 // (match start, offset, length) of the sequence to store, if any.
                 let mut found: Option<(usize, usize, usize)> = None;
+                // Whether the sequence came from the repeat offset rather than from a table. The
+                // reference distinguishes the two: a repeat match jumps straight to
+                // `_match_stored` and never runs the `ip1` registration that `_match_found` does.
+                let mut from_rep = false;
 
                 // 1. The first repeat offset, one byte ahead.
                 let rep0 = rep[0] as usize;
                 if rep0 > 0 && ip + 5 <= iend {
                     if let Some(source) = (ip + 1)
                         .checked_sub(rep0)
-                        .filter(|source| *source + window > ip)
+                        .filter(|source| *source >= window_low)
                     {
                         if read32(&buf, source) == read32(&buf, ip + 1) {
                             // Stored whatever its length: the reference's check is one word
@@ -3059,8 +3445,9 @@ impl MatchGenerator {
                             // is not "one byte less than a match", it is a different search
                             // trajectory, and the next candidate the tables offer is a far,
                             // five-byte one. See `the_four_byte_repeat_offset_is_a_sequence`.
-                            let len = 4 + count_forward(&buf, source + 4, ip + 5, iend);
+                            let len = 4 + count_forward(&buf, 0, source + 4, ip + 5, iend);
                             found = Some((ip + 1, rep0, len));
+                            from_rep = true;
                         }
                     }
                 }
@@ -3070,10 +3457,10 @@ impl MatchGenerator {
                 if found.is_none() && match_index_l > dropped {
                     let at = match_index_l - dropped;
                     if at + FAST_HASH_READ <= iend
-                        && at + window >= ip
+                        && at >= window_low
                         && read64(&buf, at) == read64(&buf, ip)
                     {
-                        let mut len = 8 + count_forward(&buf, at + 8, ip + 8, iend);
+                        let mut len = 8 + count_forward(&buf, 0, at + 8, ip + 8, iend);
                         let offset = ip - at;
                         let mut at = at;
                         let mut match_start = ip;
@@ -3091,48 +3478,46 @@ impl MatchGenerator {
                 // first"; only when that misses is the short candidate the one stored.
                 if found.is_none() && match_index_s > dropped {
                     let short_at = match_index_s - dropped;
-                    if short_at + window >= ip && read32(&buf, short_at) == read32(&buf, ip) {
+                    if short_at >= window_low && read32(&buf, short_at) == read32(&buf, ip) {
+                        // The short candidate's length is needed before the one-ahead probe can
+                        // decide anything: `_search_next_long` takes the long match at `ip1` only
+                        // `if (l1len > mLength)`. Taking it whenever its eight-byte pre-check
+                        // passes - which is what this did - throws away a longer short match. On
+                        // the 400 KB log at level 3 that is position 5267: the short table holds a
+                        // 24-byte candidate at offset 432, the long table offers 23 bytes at
+                        // offset 189 one byte on, and the reference keeps the former.
+                        // The comparison is made on the raw lengths, before any backward
+                        // extension - that is the reference's order: `l1len` and `mLength` are both
+                        // plain `ZSTD_count` results, and the catch-up runs once, on the winner.
+                        let mut at = short_at;
+                        let mut match_start = ip;
+                        let mut len = 4 + count_forward(&buf, 0, at + 4, ip + 4, iend);
+
                         let h3 = fast_hash(&buf, ip + 1, 8, hbits_l);
                         let match_index_l3 = table_long[h3] as usize;
                         table_long[h3] = (curr + 1) as u32;
-                        let mut long_one_ahead = false;
                         if match_index_l3 > dropped {
                             let at3 = match_index_l3 - dropped;
                             if at3 + FAST_HASH_READ <= iend
-                                && at3 + window > ip
+                                && at3 >= window_low
                                 && read64(&buf, at3) == read64(&buf, ip + 1)
                             {
-                                let mut len = 8 + count_forward(&buf, at3 + 8, ip + 9, iend);
-                                let mut at3 = at3;
-                                let mut match_start = ip + 1;
-                                let offset = match_start - at3;
-                                while match_start > anchor
-                                    && at3 > 0
-                                    && buf[match_start - 1] == buf[at3 - 1]
-                                {
-                                    match_start -= 1;
-                                    at3 -= 1;
-                                    len += 1;
+                                let l1 = 8 + count_forward(&buf, 0, at3 + 8, ip + 9, iend);
+                                if l1 > len {
+                                    match_start = ip + 1;
+                                    at = at3;
+                                    len = l1;
                                 }
-                                found = Some((match_start, offset, len));
-                                long_one_ahead = true;
                             }
                         }
-                        if !long_one_ahead {
-                            let mut at = short_at;
-                            let mut match_start = ip;
-                            let mut len = 4 + count_forward(&buf, at + 4, ip + 4, iend);
-                            let offset = ip - at;
-                            while match_start > anchor
-                                && at > 0
-                                && buf[match_start - 1] == buf[at - 1]
-                            {
-                                match_start -= 1;
-                                at -= 1;
-                                len += 1;
-                            }
-                            found = Some((match_start, offset, len));
+
+                        while match_start > anchor && at > 0 && buf[match_start - 1] == buf[at - 1]
+                        {
+                            match_start -= 1;
+                            at -= 1;
+                            len += 1;
                         }
+                        found = Some((match_start, match_start - at, len));
                     }
                 }
 
@@ -3141,11 +3526,28 @@ impl MatchGenerator {
                     // 4. Nothing: step, further the longer the literal run has grown. The
                     // reference's `((ip-anchor) >> kSearchStrength) + 1`, and nothing else - the
                     // dfast loop does not read `targetLength`, which its rows carry as zero.
-                    let step = ((ip - anchor) >> DFAST_STEP_SHIFT) + 1;
-                    counters::skipped(step - 1);
-                    ip += step;
+                    let next_ip = ip + step;
+                    if next_ip >= next_step {
+                        step += 1;
+                        next_step += DFAST_STEP_INCR;
+                    }
+                    counters::skipped(next_ip - ip - 1);
+                    ip = next_ip;
                     continue;
                 };
+
+                // `if (step < 4) hashLong[hl1] = ip1` - the reference registers the position it
+                // skipped past on the way here, but only while the step is small enough that the
+                // position still lies behind the match this sequence is about to cover. Without
+                // it the table loses a candidate the reference keeps: on the 400 KB log at level 3
+                // this is the first insertion-stream difference (reference inserts `ip1` at 99,
+                // this did not) and it is why the 21-byte match at position 478 was found at
+                // offset 258 here against the reference's 151.
+                if !from_rep && step < 4 && ip1 + FAST_HASH_READ <= iend {
+                    let h1 = fast_hash(&buf, ip1, 8, hbits_l);
+                    table_long[h1] = (dropped + ip1) as u32;
+                    ins_trace("ip1", "L", dropped + ip1);
+                }
 
                 emit!(match_start, offset, len);
                 ip = match_start + len;
@@ -3157,18 +3559,28 @@ impl MatchGenerator {
                     // position, which the one-byte-ahead paths have moved past, and the original
                     // keeps it for exactly this reason.
                     let to_insert = curr - dropped + 2;
+                    // The order of the four writes is the reference's, and it is not cosmetic:
+                    // `curr+2` and `ip-2` can hash to the same long slot, and then the later write
+                    // is the one that survives. Writing `curr+2` into the short table between them
+                    // would leave a different long-table content in exactly that case.
                     if to_insert + FAST_HASH_READ <= iend {
                         let h = fast_hash(&buf, to_insert, 8, hbits_l);
                         table_long[h] = (dropped + to_insert) as u32;
-                        let h = fast_hash(&buf, to_insert, mls, hbits_s);
-                        table_short[h] = (dropped + to_insert) as u32;
+                        ins_trace("curr+2", "L", dropped + to_insert);
                     }
                     if ip >= 2 && ip - 2 + FAST_HASH_READ <= iend {
                         let h = fast_hash(&buf, ip - 2, 8, hbits_l);
                         table_long[h] = (dropped + ip - 2) as u32;
+                        ins_trace("ip-2", "L", dropped + ip - 2);
+                    }
+                    if to_insert + FAST_HASH_READ <= iend {
+                        let h = fast_hash(&buf, to_insert, mls, hbits_s);
+                        table_short[h] = (dropped + to_insert) as u32;
+                        ins_trace("curr+2", "S", dropped + to_insert);
                     }
                     let h = fast_hash(&buf, ip - 1, mls, hbits_s);
                     table_short[h] = (dropped + ip - 1) as u32;
+                    ins_trace("ip-1", "S", dropped + ip - 1);
 
                     // `_storeSequence2`: the second repeat offset usually continues the match the
                     // previous one ended with. Each continuation is a sequence with no literals,
@@ -3185,18 +3597,29 @@ impl MatchGenerator {
                         if ip + 4 > iend || read32(&buf, source) != read32(&buf, ip) {
                             break;
                         }
-                        let len = 4 + count_forward(&buf, source + 4, ip + 4, iend);
+                        let len = 4 + count_forward(&buf, 0, source + 4, ip + 4, iend);
+                        #[cfg(feature = "instrumentation")]
+                        if std::env::var_os("REP_TRACE").is_some() {
+                            std::eprintln!("REPCHASE {} {} off2={}", dropped + ip, len, offset_2);
+                        }
+                        // Short table first, then long - the reference's order in the repeat
+                        // chase (`hashSmall[...]` then `hashLong[...]`).
+                        let h = fast_hash(&buf, ip, mls, hbits_s);
+                        table_short[h] = (dropped + ip) as u32;
+                        ins_trace("rep", "S", dropped + ip);
                         if ip + FAST_HASH_READ <= iend {
                             let h = fast_hash(&buf, ip, 8, hbits_l);
                             table_long[h] = (dropped + ip) as u32;
+                            ins_trace("rep", "L", dropped + ip);
                         }
-                        let h = fast_hash(&buf, ip, mls, hbits_s);
-                        table_short[h] = (dropped + ip) as u32;
                         emit!(ip, offset_2, len);
                         ip += len;
                         anchor = ip;
                     }
                 }
+
+                step = 1;
+                next_step = ip + DFAST_STEP_INCR;
             }
 
             if anchor < iend {
@@ -3228,15 +3651,42 @@ impl MatchGenerator {
 
     /// Process bytes and add the suffixes to the suffix store up to a specific index
     #[inline(always)]
-    fn add_suffixes_till(&mut self, idx: usize) {
-        let start = self.suffix_idx;
+    /// Register every suffix from [`Self::insert_idx`] up to `end` (exclusive), then declare them
+    /// done.
+    ///
+    /// This is `ZSTD_insertAndFindFirstIndex_internal`'s catch-up loop, and the `skipping` argument
+    /// is its `lazySkipping` flag: while it is set the loop returns after the first position and
+    /// still moves `insert_idx` to `end`, so the bytes that were jumped over never enter the tables
+    /// at all. That is deliberate in the reference - it keeps an incompressible stretch from filling
+    /// the chain with positions no search will ask about - and it is why a table built while
+    /// skipping is sparser than one built byte by byte.
+    ///
+    /// Unlike [`Self::add_suffixes_till`] this starts at the cursor recorded by the last call, not
+    /// at `self.suffix_idx`, so the span a search step jumped over is covered.
+    fn register_upto(&mut self, end: usize, skipping: bool) {
+        let start = self.insert_idx;
+        if start >= end {
+            return;
+        }
         let WindowEntry { data, suffixes, .. } = self.window.last_mut().unwrap();
+        // The bound is the block, not `end`: a key needs `MIN_MATCH_LEN` bytes to be read, and the
+        // reference asserts that of `target` alone - every index below it is inserted regardless.
+        // Taking `end` as the bound instead left the last five positions of every catch-up
+        // unregistered, which is a five-position lag on the whole table.
+        let data_len = data.len();
         let mut index = start;
-        while index + MIN_MATCH_LEN <= idx {
+        while index < end {
+            if index + MIN_MATCH_LEN > data_len {
+                break;
+            }
             suffixes.insert(&data[index..], index, self.chain_depth > 0);
             counters::suffix_insert();
             index += 1;
+            if skipping {
+                break;
+            }
         }
+        self.insert_idx = end;
     }
 
     /// Skip matching for the whole current window entry
@@ -3246,11 +3696,13 @@ impl MatchGenerator {
             // their buffer and simply will not be searched (an RLE block has nothing to find).
             self.suffix_idx = 0;
             self.last_idx_in_sequence = 0;
+            self.insert_idx = 0;
+            self.lazy_skipping = false;
             self.pending_long = None;
             return;
         }
         let len = self.window.last().unwrap().data.len();
-        self.add_suffixes_till(len);
+        self.register_upto(len, false);
         self.suffix_idx = len;
         self.last_idx_in_sequence = len;
         // The space is going to be stored raw; nothing may be pending into it.
@@ -3284,6 +3736,8 @@ impl MatchGenerator {
         }
         self.suffix_idx = 0;
         self.last_idx_in_sequence = 0;
+        self.insert_idx = 0;
+        self.lazy_skipping = false;
         self.pending_long = None;
     }
 
@@ -3323,23 +3777,21 @@ impl MatchGenerator {
         // `log.txt` (ZSTD-1.26.11).
         if let Some(tree) = self.bt.as_mut() {
             self.bt_buf.extend_from_slice(&data);
-            // Trimmed lazily - two windows of slack, then cut back to one - and the ring is
-            // restarted with the trim rather than rebased.
+            // Trimmed lazily - two windows of slack, then cut back to one. The slack is two
+            // windows rather than one block because the trim copies the survivors down; once per
+            // window's worth of input that is a fraction of a percent of the work, once per block
+            // it was not.
             //
-            // The slack is two windows and not one block for a measured reason: restarting the ring
-            // clears `1 << chainLog` nodes and `1 << hashLog` buckets, which at level 13 is 8
-            // million words. With one block of slack that happened on *every* block - the buffer is
-            // over the limit as soon as the block is appended - and level 13 on a 20 MB file went
-            // from seconds to minutes. Once per window's worth of input it is a fraction of a
-            // percent of the work.
+            // The trim no longer touches the tree: every position it stores is absolute, so
+            // dropping bytes from the front only advances its `base`. Clearing the tables instead
+            // cost 8 million words per trim and, worse, changed the output - it threw away
+            // everything the tree had learned about the window it was still allowed to search.
             let limit = 2 * self.max_window_size;
             if self.bt_buf.len() > limit {
                 let excess = self.bt_buf.len() - self.max_window_size;
                 self.bt_buf.drain(..excess);
-                tree.reset();
+                tree.trim_front(excess);
                 counters::tree_trim();
-                // Every surviving position is gone from the tree and must be added again.
-                counters::tree_reinsert_many(self.bt_buf.len());
             }
         }
         self.window.push(WindowEntry {
@@ -3350,6 +3802,8 @@ impl MatchGenerator {
         self.window_size += len;
         self.suffix_idx = 0;
         self.last_idx_in_sequence = 0;
+        self.insert_idx = 0;
+        self.lazy_skipping = false;
     }
 
     /// Reserve space for a new window entry
@@ -4929,6 +5383,7 @@ mod salted_hash_values {
         );
     }
 }
+
 #[cfg(test)]
 mod match_verification {
     use super::*;

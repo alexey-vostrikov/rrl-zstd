@@ -101,14 +101,12 @@ impl Strategy {
     /// parameters translate exactly and the matcher refuses loudly - see
     /// [`super::match_generator`]'s panic message.
     pub const fn is_implemented(self) -> bool {
-        // All three optimal parsers are refused: the parser and its price model are ported, and the
-        // model matches the reference's own numbers exactly, but the sequence stream still diverges
-        // (level 16 on the 400 KB log: 6 283 sequences against 5 727, first difference at byte 710).
-        // A level that emits a quietly different frame is worse than one that refuses to run.
-        !matches!(
-            self,
-            Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2
-        )
+        // `btopt` runs the optimal parser for real and matches the reference byte for byte on the
+        // 400 KB log at levels 16 and 17. `btultra` and `btultra2` stay refused: levels 18..22 ask
+        // for `minMatch == 3`, which needs the reference's HC3 table (`ZSTD_insertAndFindFirstIndexHash3`)
+        // that this port does not have - see `min_match_floor`. A level that emits a quietly
+        // different frame is worse than one that refuses to run.
+        !matches!(self, Strategy::BtUltra | Strategy::BtUltra2)
     }
 
     /// The lookahead depth the search loop reads, `0` for everything but [`Strategy::Lazy`].
@@ -117,6 +115,35 @@ impl Strategy {
     /// why level 1 and level 0 share a specialised instantiation of it.
     ///
     /// [`Strategy::BtLazy2`] answers 2: it runs the same lookahead, and only its search differs.
+    /// The reference's `optLevel` argument to `ZSTD_compressBlock_opt_generic`: 0 for `btopt`
+    /// (`zstd_opt.c:1448`), 2 for `btultra2` (`:1457`), and 1 for `btultra` in between.
+    pub const fn opt_level(self) -> u8 {
+        match self {
+            Strategy::BtOpt => 0,
+            Strategy::BtUltra => 1,
+            Strategy::BtUltra2 => 2,
+            _ => 0,
+        }
+    }
+
+    /// Whether the post-block splitter applies, `ZSTD_resolveBlockSplitterMode`: `strategy >= btopt`
+    /// and `windowLog >= 17`. Encoded on the strategy alone because `windowLog` is checked by the
+    /// caller that owns the parameters.
+    pub const fn uses_block_splitter(self) -> bool {
+        matches!(
+            self,
+            Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2
+        )
+    }
+
+    /// Whether this strategy runs the optimal parser rather than the lazy loop.
+    pub const fn uses_opt_parser(self) -> bool {
+        matches!(
+            self,
+            Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2
+        )
+    }
+
     pub const fn lazy_depth(self) -> u8 {
         match self {
             Strategy::Lazy { depth } => depth,
@@ -1512,7 +1539,8 @@ mod tests {
     }
 
     /// Which levels run depends on the source size, because the four rows disagree: at 8.6 MB
-    /// levels 10 to 15 are `lazy2`/`btlazy2`, while at 1 KiB level 11 is already `btopt`.
+    /// levels 10 to 15 are `lazy2`/`btlazy2`, while at 1 KiB level 11 is already `btopt` - and
+    /// `btopt` runs now, so that band answers `true` on both sides.
     ///
     /// This is why "level 16 and above needs the optimal parser" is wrong as a rule about numbers,
     /// and why the refusal lives on the resolved strategy rather than on `NumericLevel`.
@@ -1531,7 +1559,16 @@ mod tests {
                 level
             );
         }
-        for level in 16..=22i32 {
+        // Levels 16 and 17 are `btopt`, which this crate now runs: the refusal moved up to the two
+        // parsers that still need `minMatch == 3` and its HC3 table.
+        for level in 16..=17i32 {
+            assert!(
+                large(level).strategy.is_implemented(),
+                "level {} at 8.6 MB is btopt and must run",
+                level
+            );
+        }
+        for level in 18..=22i32 {
             assert!(
                 !large(level).strategy.is_implemented(),
                 "level {} at 8.6 MB names a parser this crate lacks",
@@ -1540,7 +1577,10 @@ mod tests {
         }
         // The disagreeing band: the same levels at 1 KiB are optimal parsers from 11 on.
         assert!(tiny(10).strategy.is_implemented(), "level 10 at 1 KiB");
-        assert!(!tiny(11).strategy.is_implemented(), "level 11 at 1 KiB");
+        assert!(
+            tiny(11).strategy.is_implemented(),
+            "level 11 at 1 KiB is btopt, which runs"
+        );
         // A strategy is always named, never substituted: 22 is `btultra2` everywhere.
         assert_eq!(large(22).strategy, Strategy::BtUltra2);
         assert_eq!(tiny(22).strategy, Strategy::BtUltra2);

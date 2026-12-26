@@ -48,6 +48,38 @@ pub(crate) const INITIAL_REP_OFFSETS: [u32; 3] = [1, 4, 8];
 ///
 /// An offset of zero has no encoding at all; it is a bug in the matcher and panics rather than
 /// producing a block that decodes into garbage.
+/// `ZSTD_updateRep` (`zstd_compress_internal.h:849`): apply one sequence's `offBase` to the history
+/// and report the offset it resolved to.
+///
+/// The optimal parser is the reason this exists next to [`code_offset`]. A lazy search only ever
+/// produces `REPCODE1_TO_OFFBASE`, so `code_offset` can answer "code 1" without knowing which entry
+/// the parser's `ll0` picked. The optimal parser prices all three repeats and writes the code it
+/// chose verbatim, `repCode - ll0 + 1`, so codes 2 and 3 reach this layer and mean "the second and
+/// third repeat **in the order the parser tried them**" - `rep[1]`, `rep[2]` when there are
+/// literals, `rep[2]`, `rep[0]-1` when there are not.
+pub(crate) fn update_rep(rep: &mut [u32; 3], off_base: u32, ll0: bool) -> u32 {
+    if off_base > 3 {
+        let offset = off_base - 3;
+        *rep = [offset, rep[0], rep[1]];
+        return offset;
+    }
+    let rep_code = off_base - 1 + u32::from(ll0);
+    if rep_code == 0 {
+        // `offBase == 1` with literals: the cheapest code, and the only one that leaves the
+        // history untouched.
+        return rep[0];
+    }
+    let current_offset = if rep_code == 3 {
+        rep[0] - 1
+    } else {
+        rep[rep_code as usize]
+    };
+    rep[2] = if rep_code >= 2 { rep[1] } else { rep[2] };
+    rep[1] = rep[0];
+    rep[0] = current_offset;
+    current_offset
+}
+
 pub(crate) fn code_offset(rep: &mut [u32; 3], offset: u32, lit_len: u32, is_rep: bool) -> u32 {
     let [r0, r1, r2] = *rep;
     assert!(

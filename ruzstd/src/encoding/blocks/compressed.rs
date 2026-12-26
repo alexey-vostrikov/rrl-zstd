@@ -2,6 +2,7 @@ use alloc::vec::Vec;
 
 use crate::{
     bit_io::BitWriter,
+    common::MAX_BLOCK_SIZE,
     encoding::frame_compressor::CompressState,
     encoding::offset_history::code_offset,
     encoding::{Matcher, Sequence},
@@ -46,17 +47,26 @@ pub mod seqdump {
 }
 
 /// A block of [`crate::common::BlockType::Compressed`]
-pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec<u8>) {
-    // Both buffers live in the state and are reused across blocks.
-    let mut literals_vec = core::mem::take(&mut state.literals);
-    let mut sequences = core::mem::take(&mut state.sequences);
-    let mut codes = core::mem::take(&mut state.codes);
-    literals_vec.clear();
-    sequences.clear();
+/// One pass of the matcher: fills the block's literal buffer and sequence list.
+///
+/// Split out of [`compress_block`] so one match pass can feed several encoded partitions: the
+/// reference matches once per block and then divides the resulting seqStore
+/// (`ZSTD_compressBlock_splitBlock`), which is only possible if collection and encoding are
+/// separate steps.
+fn collect_sequences<M: Matcher>(
+    state: &mut CompressState<M>,
+    literals_out: &mut Vec<u8>,
+    sequences: &mut Vec<crate::blocks::sequence_section::Sequence>,
+) {
     let mut rep_offsets = state.rep_offsets;
+    // `prevCBlock->entropy` in the reference: the table in force before this block. `compress_literals`
+    // below replaces `last_huff_table` with what this block writes, so the snapshot has to be taken
+    // before it - the splitter prices its chunks against the *previous* block's table.
+    #[allow(unused_variables)]
+    let prev_huff_table = state.last_huff_table.clone();
     state.matcher.start_matching(|seq| match seq {
         Sequence::Literals { literals } => {
-            literals_vec.extend_from_slice(literals);
+            literals_out.extend_from_slice(literals);
             // The reference's `ZSTD_generateSequences` reports the literals that close a block as
             // a sequence of their own, with a zero offset and a zero match length. Not reporting
             // them here made every stream that does not end a block on a match look shifted by the
@@ -72,7 +82,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             match_len,
             off_base,
         } => {
-            literals_vec.extend_from_slice(literals);
+            literals_out.extend_from_slice(literals);
             let ll = literals.len() as u32;
             // The matcher's code is authoritative - it is the reference's `offBase`, produced where
             // the match was found. Deriving it here from the distance needs a repeat history that
@@ -100,9 +110,18 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
         }
     });
     state.rep_offsets = rep_offsets;
+}
 
-    // literals section
-
+/// Write one block's literal and sequence sections. No block header - that is the caller's job.
+///
+/// Takes the codes rather than deriving them, so a partition is encoded from the same `SeqCode`
+/// list the splitter priced.
+fn write_payload<M: Matcher>(
+    state: &mut CompressState<M>,
+    literals: &[u8],
+    codes: &[SeqCode],
+    output: &mut Vec<u8>,
+) {
     let mut writer = BitWriter::from(output);
     // Whether to try Huffman at all is decided inside `compress_literals`, which keeps the
     // reference's own bound (`srcSize <= 63`, or 6 with a reusable table) and then, above it,
@@ -112,7 +131,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
     #[cfg(feature = "instrumentation")]
     let lit_start_len = writer.index() / 8;
     if let Some(table) = compress_literals(
-        &literals_vec,
+        literals,
         state.last_huff_table.as_ref(),
         state.parameters.strategy,
         &mut writer,
@@ -122,19 +141,17 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
 
     // sequences section
 
-    if sequences.is_empty() {
+    if codes.is_empty() {
         writer.write_bits(0u8, 8);
     } else {
-        encode_seqnum(sequences.len(), &mut writer);
+        encode_seqnum(codes.len(), &mut writer);
 
         // Each sequence needs three FSE symbols plus the extra bits that go with
         // them, and both the table choice and the bit stream need them. One pass
         // computes everything; the previous version derived the codes here and then
         // re-derived the extra bits inside `encode_sequences`, doing the same
         // match on the same numbers twice for every sequence.
-        seq_codes_into(&sequences, &mut codes);
-
-        let hist = Histograms::of(&codes);
+        let hist = Histograms::of(codes);
         let (first_ll, first_ml, first_of) = match codes.first() {
             Some(code) => (code.ll, code.ml, code.of),
             None => (0, 0, 0),
@@ -170,7 +187,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             Some(&*state.fse_tables.ll_default),
             LL_DEFAULT_LOG,
             &Stream {
-                codes: &codes,
+                codes,
                 counts: &hist.ll,
                 most_frequent: hist.ll_max,
                 first: first_ll,
@@ -185,7 +202,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             Some(&*state.fse_tables.ml_default),
             ML_DEFAULT_LOG,
             &Stream {
-                codes: &codes,
+                codes,
                 counts: &hist.ml,
                 most_frequent: hist.ml_max,
                 first: first_ml,
@@ -206,7 +223,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             of_default,
             OF_DEFAULT_LOG,
             &Stream {
-                codes: &codes,
+                codes,
                 counts: &hist.of,
                 most_frequent: hist.of_max,
                 first: first_of,
@@ -246,7 +263,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
         encode_table(&of_mode, &mut writer);
         encode_table(&ml_mode, &mut writer);
 
-        encode_sequences(&codes, &ll_mode, &ml_mode, &of_mode, &mut writer);
+        encode_sequences(codes, &ll_mode, &ml_mode, &of_mode, &mut writer);
 
         // A later `Repeat` may only refer to a table this block emitted itself: the
         // reference cancels its repeat mode on `Predefined` and `Rle`, and a decoder
@@ -274,9 +291,212 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
         }
     }
     writer.flush();
+}
 
-    // Back to the state, keeping capacity - that is the point of holding them there.
-    state.literals = literals_vec;
+/// Encode a block as several partitions, the reference's `ZSTD_compressBlock_splitBlock`.
+///
+/// Always writes the block: one encoded block when the splitter cuts nothing, or one block per
+/// partition when it does. The caller must not follow this with another `compress_block` - the
+/// match pass has already happened.
+///
+/// Everything here follows `ZSTD_compressBlock_splitBlock_internal` (`zstd_compress.c:4232`), and
+/// the one part worth calling out is the pair of repcode histories. A partition that goes out raw
+/// or RLE moves the *decoder's* offset history but not the encoder's, so `cRep` (what the seqStore
+/// implies) and `dRep` (what the decoder will have) are simulated side by side, and a repcode that
+/// they disagree on is rewritten to the full offset it means (`ZSTD_seqStore_resolveOffCodes`).
+pub fn compress_block_split<M: Matcher>(
+    state: &mut CompressState<M>,
+    last_block: bool,
+    output: &mut Vec<u8>,
+) -> Option<usize> {
+    use crate::encoding::block_header::BlockHeader;
+
+    if !state.parameters.strategy.uses_block_splitter() {
+        return None;
+    }
+
+    let mut literals = core::mem::take(&mut state.literals);
+    let mut sequences = core::mem::take(&mut state.sequences);
+    let mut codes = core::mem::take(&mut state.codes);
+    literals.clear();
+    sequences.clear();
+
+    let prev_table = state.last_huff_table.clone();
+    let block_src = state.matcher.get_last_space().to_vec();
+    collect_sequences(state, &mut literals, &mut sequences);
+
+    // Literal offsets per sequence, which the splitter prices against and the emission slices by.
+    let mut lit_offsets = alloc::vec::Vec::with_capacity(sequences.len() + 1);
+    let mut src_offsets = alloc::vec::Vec::with_capacity(sequences.len() + 1);
+    let mut lits = 0usize;
+    let mut srcs = 0usize;
+    lit_offsets.push(0usize);
+    src_offsets.push(0usize);
+    for sequence in sequences.iter() {
+        lits += sequence.ll as usize;
+        srcs += (sequence.ll + sequence.ml) as usize;
+        lit_offsets.push(lits);
+        src_offsets.push(srcs);
+    }
+
+    seq_codes_into(&sequences, &mut codes);
+    let splits = derive_block_splits(
+        &literals,
+        &codes,
+        &state.fse_tables,
+        prev_table.as_ref(),
+        state.parameters.strategy,
+        &lit_offsets,
+    );
+
+    if splits.is_empty() {
+        // Single block: same rule the caller applies, but from the pass already done. Collecting
+        // again would advance the matcher's cursor twice.
+        let mut payload = alloc::vec::Vec::new();
+        write_payload(state, &literals, &codes, &mut payload);
+        let src_len = block_src.len();
+        let usable = !payload.is_empty()
+            && payload.len() < src_len
+            && payload.len() <= MAX_BLOCK_SIZE as usize;
+        if usable {
+            BlockHeader {
+                last_block,
+                block_type: crate::blocks::block::BlockType::Compressed,
+                block_size: payload.len() as u32,
+            }
+            .serialize(output);
+            output.extend_from_slice(&payload);
+        } else {
+            BlockHeader {
+                last_block,
+                block_type: crate::blocks::block::BlockType::Raw,
+                block_size: src_len as u32,
+            }
+            .serialize(output);
+            output.extend_from_slice(&block_src);
+        }
+        state.literals = literals;
+        state.sequences = sequences;
+        state.codes = codes;
+        return None;
+    }
+
+    // `partitions` ends with the block end, as the reference's array does.
+    let mut partitions: alloc::vec::Vec<usize> = splits.iter().map(|&p| p as usize).collect();
+    partitions.push(sequences.len());
+
+    let start = output.len();
+    let nb_seq = sequences.len();
+    // `dRep` and `cRep` both start from the history the matcher left behind, which is what
+    // `zc->blockState.prevCBlock->rep` holds when the splitter runs.
+    let mut d_rep = state.rep_offsets;
+    let mut c_rep = state.rep_offsets;
+    let mut seq_start = 0usize;
+
+    for (index, &seq_end) in partitions.iter().enumerate() {
+        let is_last = index + 1 == partitions.len();
+        // `ZSTD_deriveSeqStoreChunk`: a chunk that reaches the end of the block also owns the
+        // trailing literals, the ones no sequence accounts for. Without this the last partition is
+        // short by that many bytes - three of them in the 8.6 MB log's block at 4 612 098 - and the
+        // decoder would stop short of the block end.
+        let (src_end, lit_end) = if is_last {
+            (block_src.len(), literals.len())
+        } else {
+            (src_offsets[seq_end], lit_offsets[seq_end])
+        };
+        let src_bytes = src_end - src_offsets[seq_start];
+        let lit_slice = &literals[lit_offsets[seq_start]..lit_end];
+        let src_slice = &block_src[src_offsets[seq_start]..src_end];
+        let d_rep_before = d_rep;
+
+        // `ZSTD_seqStore_resolveOffCodes` over this partition: rewrite repcodes the two histories
+        // disagree on, and advance both.
+        for sequence in sequences[seq_start..seq_end].iter_mut() {
+            let ll0 = sequence.ll == 0;
+            let mut off_base = sequence.of;
+            if off_base <= 3 {
+                let d_raw = resolve_repcode(&d_rep, off_base, ll0);
+                let c_raw = resolve_repcode(&c_rep, off_base, ll0);
+                if d_raw != c_raw {
+                    off_base = c_raw + 3;
+                    sequence.of = off_base;
+                }
+            }
+            crate::encoding::offset_history::update_rep(&mut d_rep, off_base, ll0);
+            crate::encoding::offset_history::update_rep(&mut c_rep, sequence.of, ll0);
+        }
+        seq_codes_into(&sequences[seq_start..seq_end], &mut codes);
+
+        let mut payload = alloc::vec::Vec::new();
+        if !codes.is_empty() {
+            write_payload(state, lit_slice, &codes, &mut payload);
+        }
+
+        // `ZSTD_minGain`: a partition that does not pay for itself goes out raw, and the decoder's
+        // history then skips it entirely.
+        let min_log = if state.parameters.strategy.reference_index() >= 8 {
+            state.parameters.strategy.reference_index() - 1
+        } else {
+            6
+        };
+        let max_c_size = src_bytes.saturating_sub((src_bytes >> min_log) + 2);
+        let usable = !payload.is_empty()
+            && payload.len() < max_c_size
+            && payload.len() <= MAX_BLOCK_SIZE as usize;
+
+        let this_last = last_block && is_last;
+        if usable {
+            BlockHeader {
+                last_block: this_last,
+                block_type: crate::blocks::block::BlockType::Compressed,
+                block_size: payload.len() as u32,
+            }
+            .serialize(output);
+            output.extend_from_slice(&payload);
+        } else {
+            BlockHeader {
+                last_block: this_last,
+                block_type: crate::blocks::block::BlockType::Raw,
+                block_size: src_slice.len() as u32,
+            }
+            .serialize(output);
+            output.extend_from_slice(src_slice);
+            // `*dRep = dRepOriginal`: the decoder never saw this partition's sequences.
+            d_rep = d_rep_before;
+        }
+
+        seq_start = seq_end;
+        let _ = nb_seq;
+    }
+
+    state.rep_offsets = d_rep;
+    state.literals = literals;
+    state.sequences = sequences;
+    state.codes = codes;
+    Some(output.len() - start)
+}
+
+/// `ZSTD_resolveRepcodeToRawOffset`: the offset a repcode stands for in a given history.
+fn resolve_repcode(rep: &[u32; 3], off_base: u32, ll0: bool) -> u32 {
+    let adjusted = off_base - 1 + u32::from(ll0);
+    if adjusted == 3 {
+        // Only reachable with `ll0`: code 2 with no literals means `rep[0] - 1`.
+        return rep[0] - 1;
+    }
+    rep[adjusted as usize]
+}
+
+/// Collect and encode as a single block.
+pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec<u8>) {
+    let mut literals = core::mem::take(&mut state.literals);
+    let mut sequences = core::mem::take(&mut state.sequences);
+    let mut codes = core::mem::take(&mut state.codes);
+    literals.clear();
+    sequences.clear();
+    collect_sequences(state, &mut literals, &mut sequences);
+    seq_codes_into(&sequences, &mut codes);
+    write_payload(state, &literals, &codes, output);
+    state.literals = literals;
     state.sequences = sequences;
     state.codes = codes;
 }
@@ -1054,6 +1274,415 @@ fn compress_literals(
     } else {
         None
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Post-block splitter: `ZSTD_deriveBlockSplits` from `zstd_compress.c:4210`.
+//
+// The reference has two splitter stages and this crate only had the first. `presplit.rs` cuts the
+// *input* into 8 KiB chunks before matching; this one cuts the finished sequence store, and only
+// for `strategy >= btopt` with `windowLog >= 17` (`ZSTD_resolveBlockSplitterMode`). On the 8.6 MB
+// log at levels 16 and 17 the sequence stream is identical to the reference's and the frames still
+// differ by 22 and 56 bytes: this stage is the whole remainder.
+// ---------------------------------------------------------------------------------------------
+
+/// `MIN_SEQUENCES_BLOCK_SPLITTING`: below this a half is not worth pricing.
+const MIN_SEQUENCES_BLOCK_SPLITTING: usize = 300;
+/// `ZSTD_MAX_NB_BLOCK_SPLITS`: a 128 KiB block of 3-byte matches has enough sequences for more.
+const MAX_NB_BLOCK_SPLITS: usize = 196;
+/// `LONGNBSEQ`: above this the sequence count is written in three bytes.
+#[allow(dead_code)]
+const LONG_NB_SEQ: usize = 0x7F00;
+
+/// `ZSTD_estimateBlockSize_literal` (`zstd_compress.c:4490`).
+///
+/// Note what `set_basic` returns: the raw run's own length, with **no** section header added, while
+/// every compressed branch pays `3 + (>=1 KiB) + (>=16 KiB)` plus six bytes for the four-stream jump
+/// table. Getting that asymmetry wrong shifts every comparison by a few bytes per chunk and picks
+/// different cut points.
+#[allow(dead_code)]
+fn estimate_literals(
+    literals: &[u8],
+    last_table: Option<&huff0_encoder::HuffmanTable>,
+    // The estimator's literal thresholds are flat - 63 - while the encoder's depend on the
+    // strategy. Kept in the signature so a caller cannot forget that this is the *estimate*.
+    _strategy: crate::encoding::parameters::Strategy,
+) -> usize {
+    let lit_size = literals.len();
+    let header = 3 + usize::from(lit_size >= 1024) + usize::from(lit_size >= 16384);
+
+    if literals.is_empty() {
+        return lit_size; // `set_basic`: nothing to write but the run itself
+    }
+    if literals.iter().all(|&b| b == literals[0]) {
+        return 1; // `set_rle`
+    }
+    // `ZSTD_buildBlockEntropyStats_literals` refuses to attempt a tree at or below
+    // `COMPRESS_LITERALS_SIZE_MIN` (63) - the flat value, not the encoder's `8 << min(9 - strat, 3)`.
+    if lit_size <= 63 {
+        return lit_size;
+    }
+
+    let mut counts = [0u32; 256];
+    let mut max_symbol = 0usize;
+    for &byte in literals {
+        counts[byte as usize] += 1;
+        max_symbol = max_symbol.max(byte as usize);
+    }
+    // `heuristic: likely not compressible`
+    let largest = counts.iter().copied().max().unwrap_or(0) as usize;
+    if largest <= (lit_size >> 7) + 4 {
+        return lit_size;
+    }
+
+    let candidate = huff0_encoder::HuffmanTable::build_from_data(literals);
+    // `if (repeat == HUF_repeat_check && !HUF_validateCTable(...)) repeat = HUF_repeat_none;`
+    //
+    // This is the rule this estimate was missing, and it is not the same question as `covers()`:
+    // the reference validates against the chunk's *histogram* and first demands that the previous
+    // table's header covers the chunk's widest symbol. Measured at L16 on a 4.7 MB input, the
+    // chunk of 1 788 literals: the reference refuses the repeat here, we accepted it and priced a
+    // description-free 1 037 bytes against the reference's 1 027 + 39.
+    let reusable = last_table.filter(|table| table.validate(&counts, max_symbol));
+
+    let description = candidate.description_len();
+    let new_size = candidate.estimated_compressed_size(&counts);
+    // `if (newCSize + hSize >= srcSize)` -> `set_basic`: a table that does not pay for itself is
+    // never written, and the run goes out raw.
+    let new_total = description.map_or(usize::MAX, |d| d + new_size);
+    if new_total >= lit_size {
+        return lit_size;
+    }
+
+    let (payload, description) = match reusable {
+        Some(previous) => {
+            let old_size = previous.estimated_compressed_size(&counts);
+            let h_size = description.unwrap_or(0);
+            // `oldCSize < srcSize && (oldCSize <= hSize + newCSize || hSize + 12 >= srcSize)`
+            if old_size < lit_size && (old_size <= h_size + new_size || h_size + 12 >= lit_size) {
+                (old_size, 0)
+            } else {
+                (new_size, h_size)
+            }
+        }
+        None => (new_size, description.unwrap_or(0)),
+    };
+
+    description + payload + if lit_size < 256 { 0 } else { 6 } + header
+}
+
+#[allow(dead_code)]
+fn estimate_stream(
+    mode: &FseTableMode<'_>,
+    norm_log: u8,
+    counts: &[u32; 256],
+    codes: &[SeqCode],
+    extra: impl Fn(&SeqCode) -> u32,
+) -> usize {
+    let max = counts.iter().rposition(|&c| c > 0).unwrap_or(0);
+    let bits = match mode {
+        FseTableMode::Rle(_) => 0,
+        // `ZSTD_crossEntropyCost` against the RFC 8878 distribution this mode carries.
+        FseTableMode::Predefined(table) => cross_entropy_cost(table, norm_log, counts, max),
+        FseTableMode::RepeateLast(table) => {
+            // `ZSTD_fseBitCost` returns an error when the table cannot encode a symbol at all; the
+            // reference then falls back to ten bits per sequence.
+            fse_bit_cost(table, counts, max).unwrap_or(codes.len() * 10)
+        }
+        FseTableMode::Encoded(table) => {
+            fse_bit_cost(table, counts, max).unwrap_or(codes.len() * 10)
+        }
+    };
+    let extra_bits: u32 = codes.iter().map(&extra).sum();
+    (bits + extra_bits as usize) >> 3
+}
+
+/// `ZSTD_estimateBlockSize_sequences` (`zstd_compress.c:4518`).
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
+fn estimate_sequences(
+    counts: &Histograms,
+    codes: &[SeqCode],
+    fse_tables: &crate::encoding::frame_compressor::FseTables,
+    strategy: crate::encoding::parameters::Strategy,
+) -> usize {
+    if codes.is_empty() {
+        return 1; // a single zero byte: "no sequences"
+    }
+    let nb_seq = codes.len();
+    let header = 1 + 1 + usize::from(nb_seq >= 128) + usize::from(nb_seq >= LONG_NB_SEQ);
+
+    let (compare_costs, dynamic_mult) = cost_comparison(strategy);
+    let (first, last) = (&codes[0], codes.last().expect("checked non-empty"));
+    let of_default = codes
+        .iter()
+        .all(|c| c.of as usize <= 28)
+        .then_some(&*fse_tables.of_default);
+
+    let ll_mode = choose_table(
+        fse_tables.ll_previous.as_ref(),
+        Some(&*fse_tables.ll_default),
+        LL_DEFAULT_LOG,
+        &Stream {
+            codes,
+            counts: &counts.ll,
+            most_frequent: counts.ll_max,
+            first: first.ll,
+            last: last.ll,
+        },
+        9,
+        compare_costs,
+        dynamic_mult,
+    );
+    let ml_mode = choose_table(
+        fse_tables.ml_previous.as_ref(),
+        Some(&*fse_tables.ml_default),
+        ML_DEFAULT_LOG,
+        &Stream {
+            codes,
+            counts: &counts.ml,
+            most_frequent: counts.ml_max,
+            first: first.ml,
+            last: last.ml,
+        },
+        9,
+        compare_costs,
+        dynamic_mult,
+    );
+    let of_mode = choose_table(
+        fse_tables.of_previous.as_ref(),
+        of_default,
+        OF_DEFAULT_LOG,
+        &Stream {
+            codes,
+            counts: &counts.of,
+            most_frequent: counts.of_max,
+            first: first.of,
+            last: last.of,
+        },
+        8,
+        compare_costs,
+        dynamic_mult,
+    );
+
+    let mut total = header;
+    total += estimate_stream(&of_mode, OF_DEFAULT_LOG, &counts.of, codes, |c| {
+        c.of_bits as u32
+    });
+    total += estimate_stream(&ll_mode, LL_DEFAULT_LOG, &counts.ll, codes, |c| {
+        c.ll_bits as u32
+    });
+    total += estimate_stream(&ml_mode, ML_DEFAULT_LOG, &counts.ml, codes, |c| {
+        c.ml_bits as u32
+    });
+    // The table descriptions of the streams that write one.
+    for mode in [&of_mode, &ll_mode, &ml_mode] {
+        if let FseTableMode::Encoded(table) = mode {
+            total += table_description_bytes(table);
+        }
+    }
+    total
+}
+
+/// `FSE_writeNCount`'s output length in bytes: what a written table description costs.
+///
+/// The reference carries this number in `fseMetadata->fseTablesSize`; it is not derivable from the
+/// distribution alone, so it has to be measured the way the writer will.
+#[allow(dead_code)]
+fn table_description_bytes(table: &FSETable) -> usize {
+    let mut probs = [0i32; 256];
+    for (symbol, slot) in probs.iter_mut().enumerate() {
+        *slot = table.probability(symbol);
+    }
+    description_bits(&probs, table.acc_log()).div_ceil(8)
+}
+
+/// The table choice's two switch values, which depend only on the strategy.
+#[allow(dead_code)]
+fn cost_comparison(strategy: crate::encoding::parameters::Strategy) -> (bool, usize) {
+    use crate::encoding::parameters::Strategy;
+    match strategy {
+        Strategy::Fast => (false, 9),
+        Strategy::DFast => (false, 8),
+        Strategy::Greedy => (false, 7),
+        Strategy::Lazy { .. } => (true, 9),
+        Strategy::BtLazy2 | Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => (true, 9),
+        Strategy::None => (false, 9),
+    }
+}
+
+/// `ZSTD_estimateBlockSize`: the three-byte block header is part of the estimate.
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
+fn estimate_block_size(
+    literals: &[u8],
+    codes: &[SeqCode],
+    fse_tables: &crate::encoding::frame_compressor::FseTables,
+    last_huff_table: Option<&huff0_encoder::HuffmanTable>,
+    strategy: crate::encoding::parameters::Strategy,
+) -> usize {
+    let counts = Histograms::of(codes);
+    let seq_size = estimate_sequences(&counts, codes, fse_tables, strategy);
+    let lit_size_est = estimate_literals(literals, last_huff_table, strategy);
+    #[cfg(feature = "instrumentation")]
+    if std::env::var_os("CMP").is_some() && matches!(codes.len(), 1909 | 954 | 477 | 478 | 955) {
+        std::eprintln!(
+            "CMPO nbSeq={} lit={} litSize={} seqSize={}",
+            codes.len(),
+            lit_size_est,
+            literals.len(),
+            seq_size
+        );
+    }
+    seq_size + lit_size_est + 3
+}
+
+/// `ZSTD_deriveBlockSplitsHelper` (`zstd_compress.c:4172`): price the two halves against the whole
+/// and recurse while the halves are cheaper.
+///
+/// The order matters and is the reference's: left half first, then the cut point, then the right
+/// half. That is what makes `partitions` ascending.
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
+fn derive_splits_helper(
+    splits: &mut alloc::vec::Vec<u32>,
+    start: usize,
+    end: usize,
+    seq_lit_offsets: &[usize],
+    literals: &[u8],
+    codes: &[SeqCode],
+    fse_tables: &crate::encoding::frame_compressor::FseTables,
+    last_huff_table: Option<&huff0_encoder::HuffmanTable>,
+    strategy: crate::encoding::parameters::Strategy,
+) {
+    if end - start < MIN_SEQUENCES_BLOCK_SPLITTING || splits.len() >= MAX_NB_BLOCK_SPLITS {
+        return;
+    }
+    let mid = (start + end) / 2;
+    let e0 = estimate_chunk(
+        start,
+        end,
+        seq_lit_offsets,
+        literals,
+        codes,
+        fse_tables,
+        last_huff_table,
+        strategy,
+    );
+    let e1 = estimate_chunk(
+        start,
+        mid,
+        seq_lit_offsets,
+        literals,
+        codes,
+        fse_tables,
+        last_huff_table,
+        strategy,
+    );
+    let e2 = estimate_chunk(
+        mid,
+        end,
+        seq_lit_offsets,
+        literals,
+        codes,
+        fse_tables,
+        last_huff_table,
+        strategy,
+    );
+    #[cfg(feature = "instrumentation")]
+    if std::env::var_os("SPLIT2").is_some() {
+        std::eprintln!("EST {} {} {} {} {}", start, end, e0, e1, e2);
+    }
+    if e1 + e2 < e0 {
+        derive_splits_helper(
+            splits,
+            start,
+            mid,
+            seq_lit_offsets,
+            literals,
+            codes,
+            fse_tables,
+            last_huff_table,
+            strategy,
+        );
+        if splits.len() >= MAX_NB_BLOCK_SPLITS {
+            return;
+        }
+        splits.push(mid as u32);
+        derive_splits_helper(
+            splits,
+            mid,
+            end,
+            seq_lit_offsets,
+            literals,
+            codes,
+            fse_tables,
+            last_huff_table,
+            strategy,
+        );
+    }
+}
+
+/// `ZSTD_deriveSeqStoreChunk` reduced to what the estimate needs: the literals and the codes of
+/// `[start, end)`.
+///
+/// The literals of a chunk are contiguous in the block's literal buffer, and a chunk that reaches
+/// the end of the block also carries the trailing literals that no sequence accounts for.
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
+fn estimate_chunk(
+    start: usize,
+    end: usize,
+    seq_lit_offsets: &[usize],
+    literals: &[u8],
+    codes: &[SeqCode],
+    fse_tables: &crate::encoding::frame_compressor::FseTables,
+    last_huff_table: Option<&huff0_encoder::HuffmanTable>,
+    strategy: crate::encoding::parameters::Strategy,
+) -> usize {
+    let lit_start = seq_lit_offsets[start];
+    let lit_end = if end == codes.len() {
+        literals.len()
+    } else {
+        seq_lit_offsets[end]
+    };
+    estimate_block_size(
+        &literals[lit_start..lit_end],
+        &codes[start..end],
+        fse_tables,
+        last_huff_table,
+        strategy,
+    )
+}
+
+/// `ZSTD_deriveBlockSplits` (`zstd_compress.c:4210`): the cut points, ascending, and the block end
+/// appended by the caller.
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
+pub(crate) fn derive_block_splits(
+    literals: &[u8],
+    codes: &[SeqCode],
+    fse_tables: &crate::encoding::frame_compressor::FseTables,
+    last_huff_table: Option<&huff0_encoder::HuffmanTable>,
+    strategy: crate::encoding::parameters::Strategy,
+    seq_lit_offsets: &[usize],
+) -> alloc::vec::Vec<u32> {
+    let mut splits = alloc::vec::Vec::new();
+    if codes.len() <= 4 {
+        return splits;
+    }
+    derive_splits_helper(
+        &mut splits,
+        0,
+        codes.len(),
+        seq_lit_offsets,
+        literals,
+        codes,
+        fse_tables,
+        last_huff_table,
+        strategy,
+    );
+    splits
 }
 
 #[cfg(test)]

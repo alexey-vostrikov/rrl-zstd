@@ -706,4 +706,97 @@ mod tests {
         assert_eq!(bit_weight(9), 3 * BITCOST_MULTIPLIER);
         assert_eq!(frac_weight(9), 3 * BITCOST_MULTIPLIER + ((10 << 8) >> 3));
     }
+    /// The dictionary's entropy tables are the first block's model, and they override even the
+    /// predefined scheme a tiny source would otherwise select. The seed is built here by hand so
+    /// the four sections can be checked one by one; `from_entropy` is exercised by the formatted
+    /// dictionary frame tests.
+    #[test]
+    fn a_dictionary_seed_replaces_all_four_first_block_tables() {
+        let mut seed = DictionaryPriceSeed {
+            lit_freq: [0; 256],
+            lit_length_freq: [0; MAX_LL + 1],
+            match_length_freq: [0; MAX_ML + 1],
+            off_code_freq: [0; MAX_OFF + 1],
+        };
+        seed.lit_freq[b'a' as usize] = 7;
+        seed.lit_freq[b'b' as usize] = 3;
+        seed.lit_length_freq[2] = 5;
+        seed.match_length_freq[9] = 11;
+        seed.off_code_freq[4] = 13;
+
+        let mut model = PriceModel::new();
+        model.set_dictionary_seed(Some(seed));
+        // Four bytes would select the predefined table without a seed; the seed must win.
+        model.rescale_freqs(b"abab", 1);
+        assert!(!model.is_predef(), "dictionary tables override predefined");
+        assert_eq!((10, 5, 11, 13), model.sums(), "sums of four sections");
+        // The literal histogram is the seed's exactly: `a` six bits, `b` eight bits, after the
+        // base price is recomputed from these sums.
+        let expected_base = super::weight(model.sums().0, 1);
+        assert_eq!(expected_base, model.base_prices().0);
+
+        // And the seed is consumed by the first block: `reset_frame` clears it, so the next frame
+        // builds its histogram from its own source.
+        model.reset_frame();
+        model.rescale_freqs(b"abab", 1);
+        assert_eq!(
+            2,
+            model.sums().0,
+            "second frame counts literals on its own: two different symbols after downscale"
+        );
+    }
+
+    /// Raw literals are priced at eight bits each and are never folded into the histogram. The
+    /// branch is a setting rather than data, so a test that only compresses text cannot reach it.
+    #[test]
+    fn raw_literals_bypass_the_histogram_in_cost_and_update() {
+        let mut model = PriceModel::new();
+        model.set_compressed_literals(false);
+        model.rescale_freqs(b"etaoin shrdlu", 1);
+        assert_eq!(0, model.sums().0, "raw literals do not fill the histogram");
+        assert_eq!(
+            3 * 8 * BITCOST_MULTIPLIER,
+            model.raw_literals_cost(b"abc", 1),
+            "raw literal costs eight bits"
+        );
+
+        let before = model.sums();
+        model.update_stats(4, b"abc", 5, 7);
+        assert_eq!(
+            0,
+            model.sums().0,
+            "update_stats does not count raw literals"
+        );
+        // The three sequence sections still move: the flag is about literals only.
+        assert_eq!(before.1 + 1, model.sums().1);
+        assert_eq!(before.2 + 1, model.sums().2);
+        assert_eq!(before.3 + 1, model.sums().3);
+
+        // A dynamic model with compressed literals does charge the histogram, for contrast.
+        let mut compressed = PriceModel::new();
+        compressed.rescale_freqs(b"etaoin shrdlu", 1);
+        let before = compressed.sums().0;
+        compressed.update_stats(4, b"abc", 5, 7);
+        assert_eq!(before + 3 * LITFREQ_ADD, compressed.sums().0);
+    }
+
+    /// The non-predefined literal-length price is a table lookup plus a base-price delta; every
+    /// code is visited so a wrong table entry cannot hide behind the few lengths a frame emits.
+    #[test]
+    fn every_literal_length_price_is_the_table_lookup_plus_the_base() {
+        let mut model = PriceModel::new();
+        model.rescale_freqs(b"etaoin shrdlu", 1);
+        assert!(!model.is_predef());
+        for length in 0..=MAX_LL as u32 {
+            let code = ll_code(length);
+            let expected = (u32::from(LL_BITS[code]) * BITCOST_MULTIPLIER)
+                .wrapping_add(model.base_prices().1)
+                .wrapping_sub(super::weight(model.lit_length_freq[code], 1));
+            assert_eq!(
+                expected,
+                model.lit_length_price(length, 1),
+                "literal length price {length}"
+            );
+        }
+    }
 }

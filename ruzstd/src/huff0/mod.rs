@@ -10,17 +10,23 @@ pub mod huff0_encoder;
 ///
 /// Encodes the data with a table built from that data
 /// Decodes the result again by first decoding the table and then the data
-/// Asserts that the decoded data equals the input
+/// Asserts that the decoded data equals the input.
+///
+/// Returns the number of symbols that were round-tripped, and `0` for the inputs the
+/// helper deliberately declines (shorter than two bytes, a single repeated byte, a table
+/// the encoder cannot describe). The count is what lets a caller assert that a case was
+/// actually exercised: with the plain `()` return, every early exit here is invisible and
+/// a mutation that turns "round-trip this" into "do nothing" keeps the suite green.
 #[cfg(any(test, feature = "fuzz_exports"))]
-pub fn round_trip(data: &[u8]) {
+pub fn round_trip(data: &[u8]) -> usize {
     use crate::bit_io::{BitReaderReversed, BitWriter};
     use alloc::vec::Vec;
 
     if data.len() < 2 {
-        return;
+        return 0;
     }
     if data.iter().all(|x| *x == data[0]) {
-        return;
+        return 0;
     }
     let mut writer = BitWriter::new();
     let encoder_table = huff0_encoder::HuffmanTable::build_from_data(data);
@@ -29,7 +35,7 @@ pub fn round_trip(data: &[u8]) {
     if !encoder.encode(data, true) {
         // The reference refuses to describe such a weight table as well and stores
         // the literals raw instead; there is nothing to round-trip here.
-        return;
+        return 0;
     }
     let encoded = writer.dump();
     let mut decoder_table = HuffmanTable::new();
@@ -57,13 +63,36 @@ pub fn round_trip(data: &[u8]) {
         decoder.next_state(&mut br);
     }
     assert_eq!(&decoded, data);
+    data.len()
 }
 
 #[test]
 fn roundtrip() {
     use alloc::vec::Vec;
-    round_trip(&[1, 1, 1, 1, 2, 3]);
-    round_trip(&[1, 1, 1, 1, 2, 3, 5, 45, 12, 90]);
+    assert_eq!(
+        round_trip(&[1, 1, 1, 1, 2, 3]),
+        6,
+        "a six-byte mixed input must be round-tripped, not skipped"
+    );
+    assert_eq!(
+        round_trip(&[1, 1, 1, 1, 2, 3, 5, 45, 12, 90]),
+        10,
+        "a ten-byte mixed input must be round-tripped, not skipped"
+    );
+    assert_eq!(
+        round_trip(&[0, 1]),
+        2,
+        "the two-symbol input sits exactly on the length guard and must not be skipped"
+    );
+    // These four bytes end with exactly seven zero padding bits, so the end-marker scan consumes
+    // eight. Eight is legal (`> 8` is the corruption test); `>=` or `==` here would reject a
+    // stream the encoder itself produced. Found by scanning every input length.
+    let padded: alloc::vec::Vec<u8> = (0..4).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+    assert_eq!(
+        round_trip(&padded),
+        4,
+        "seven padding zeros before the end marker are legal"
+    );
 
     for size in 2..512 {
         use alloc::vec;

@@ -916,6 +916,133 @@ fn huffman() {
     assert_eq!(table.codes[5], (1, 4));
 }
 
+/// `huf_optimal_table_log` lowers the table log for a short source from the source-size
+/// bound, not from the alphabet. A power of two is where `src_size - 1` and `src_size` differ:
+/// `highbit32(1023) = 9` asks for 8 bits, and shifting that one byte either way asks for 9.
+#[test]
+fn the_optimal_table_log_answers_the_source_size() {
+    assert_eq!(8, huf_optimal_table_log(1024, 15));
+    assert_eq!(7, huf_optimal_table_log(300, 15));
+    assert_eq!(5, huf_optimal_table_log(64, 15));
+    assert_eq!(5, huf_optimal_table_log(4, 1));
+    // A one-byte source is RLE and the alphabet bound is the floor.
+    assert_eq!(5, huf_optimal_table_log(1, 0));
+}
+
+/// The optimal-depth probe walks `min_table_log ..= 11` and keeps the table with the smallest
+/// `description + payload`. On a skewed input it must land on this table, not on a different
+/// depth the probe's bookkeeping would pick if its comparisons drifted.
+#[test]
+fn the_optimal_probe_builds_the_skewed_table() {
+    let mut data = alloc::vec::Vec::new();
+    for (sym, reps) in [
+        (0u8, 100usize),
+        (1, 50),
+        (2, 25),
+        (3, 12),
+        (4, 6),
+        (5, 3),
+        (6, 2),
+        (7, 1),
+    ] {
+        for _ in 0..reps {
+            data.push(sym);
+        }
+    }
+    let table = HuffmanTable::build_from_data_optimal(&data);
+    assert_eq!(
+        alloc::vec![
+            (1, 1),
+            (1, 2),
+            (1, 3),
+            (1, 4),
+            (0, 6),
+            (1, 6),
+            (2, 6),
+            (3, 6)
+        ],
+        table.codes
+    );
+}
+
+/// `HUF_getNbBitsFromCTable`: the code length the optimal parser prices a symbol with.
+///
+/// `huffman` asserts the `(code, length)` pairs themselves, but nothing read the accessor, so
+/// replacing its body with `0` or `1` survived the whole suite: a flat cost only changes which
+/// sequences the parser prefers, never whether the frame decodes.
+#[test]
+fn the_code_length_accessor_agrees_with_the_table() {
+    let table = HuffmanTable::build_from_weights(&[2, 2, 2, 1, 1]);
+    let lengths: alloc::vec::Vec<u32> = (0..5).map(|symbol| table.nb_bits(symbol)).collect();
+    assert_eq!(alloc::vec![2, 2, 2, 3, 3], lengths);
+
+    let table = HuffmanTable::build_from_weights(&[4, 3, 2, 0, 1, 1]);
+    let lengths: alloc::vec::Vec<u32> = (0..6).map(|symbol| table.nb_bits(symbol)).collect();
+    assert_eq!(alloc::vec![1, 2, 3, 0, 4, 4], lengths);
+
+    assert_eq!(
+        0,
+        table.nb_bits(7),
+        "a symbol the table does not name has no code length"
+    );
+}
+
+/// `HuffmanTable::validate`: the table has to answer the histogram, not just itself.
+///
+/// Two independent rules and a length check are joined by `&&`, and nothing called the
+/// predicate, so `-> false`, `-> true` and `&&` -> `||` all survived.
+#[test]
+fn validate_answers_the_histogram_it_is_given() {
+    let table = HuffmanTable::build_from_weights(&[2, 2, 2, 1, 1]);
+
+    let mut counts = [0u32; 256];
+    counts[0] = 3;
+    counts[4] = 7;
+    assert!(table.validate(&counts, 4), "every used symbol has a code");
+
+    counts[5] = 1;
+    assert!(
+        !table.validate(&counts, 5),
+        "a histogram wider than the table must fail"
+    );
+
+    let table = HuffmanTable::build_from_weights(&[4, 3, 2, 0, 1, 1]);
+    let mut counts = [0u32; 256];
+    counts[3] = 5;
+    assert!(
+        !table.validate(&counts, 3),
+        "a used symbol with a zero-length code must fail"
+    );
+
+    assert!(
+        table.validate(&[0u32; 256], 5),
+        "an empty histogram asks for nothing"
+    );
+}
+
+/// Exactly 128 weights still go through the raw packing: the header is `128 + 127 = 255`, the
+/// last value the one-byte field can hold. `weights.len() > 128` -> `>=` sends this case to the
+/// FSE description instead, which no test looked at because every table it wrote was shorter.
+///
+/// The description drops the last weight (the decoder implies it), so a 129-symbol table is
+/// what gives the writer 128 weights. The first 128 are all 1, so an FSE description of them
+/// would be degenerate and the writer must fall back to the raw nibbles; the last one, 8, makes
+/// the Kraft sum `128 * 1 + 2^7 = 256`, a full code.
+#[test]
+fn exactly_128_written_weights_still_fit_the_raw_description() {
+    let mut weights = alloc::vec![1usize; 128];
+    weights.push(8);
+    let table = HuffmanTable::build_from_weights(&weights);
+    let mut writer = BitWriter::new();
+    {
+        let mut encoder = HuffmanEncoder::new(&table, &mut writer);
+        assert!(encoder.write_table());
+    }
+    let bytes = writer.dump();
+    assert_eq!(255, bytes[0], "128 weights are named as 128 + 127");
+    assert_eq!(65, bytes.len(), "one header byte plus 128 four-bit weights");
+}
+
 /// Distributes weights that add up to a clean power of two
 #[cfg(test)]
 fn distribute_weights(amount: usize) -> Vec<usize> {
@@ -1133,20 +1260,26 @@ mod weight_table_regressions {
     }
 
     /// Round-trips one huffman block through our own decoder.
-    fn round_trips(data: &[u8]) -> bool {
+    ///
+    /// `None` means the input was skipped (too short, a single repeated byte, or a table the
+    /// encoder declines) and says nothing about the decoder. `Some(true)` is the only answer
+    /// that has checked something, so callers compare against `Some(true)` rather than against
+    /// `true`: a helper that silently turns "do nothing" into success cannot be distinguished
+    /// otherwise.
+    fn round_trips(data: &[u8]) -> Option<bool> {
         if data.len() < 2 || data.iter().all(|x| *x == data[0]) {
-            return true;
+            return None;
         }
         let mut writer = BitWriter::new();
         let encoder_table = HuffmanTable::build_from_data(data);
         let mut encoder = HuffmanEncoder::new(&encoder_table, &mut writer);
         if !encoder.encode(data, true) {
-            return true;
+            return None;
         }
         let encoded = writer.dump();
         let mut decoder_table = super::super::huff0_decoder::HuffmanTable::new();
         let Ok(table_bytes) = decoder_table.build_decoder(&encoded) else {
-            return false;
+            return Some(false);
         };
         let mut br = BitReaderReversed::new(&encoded[table_bytes as usize..]);
         let mut skipped = 0;
@@ -1164,7 +1297,7 @@ mod weight_table_regressions {
             decoded.push(decoder.decode_symbol());
             decoder.next_state(&mut br);
         }
-        decoded == data
+        Some(decoded == data)
     }
 
     /// Deterministic LCG, so the failing cases are reproducible.
@@ -1179,6 +1312,15 @@ mod weight_table_regressions {
         }
     }
 
+    /// The generator behind the skewed inputs is fixed: a changed seed or shift would silently
+    /// move every "skewed" test to different data while the assertions stayed green.
+    #[test]
+    fn the_lcg_sequence_is_fixed() {
+        let mut rng = Lcg(0x1234_5678);
+        let values: alloc::vec::Vec<u64> = (0..3).map(|_| rng.next()).collect();
+        assert_eq!(alloc::vec![1703320802, 1150396665, 80925908], values);
+    }
+
     /// Ascending and uniform histograms produce near-uniform weight streams; those
     /// used to hit a degenerate FSE table (`p == table_size`) whose stream carries
     /// zero bits per symbol, so no decoder could find its end.
@@ -1186,14 +1328,54 @@ mod weight_table_regressions {
     fn uniform_and_ascending_histograms() {
         for size in 2..512usize {
             let uniform = alloc::vec![123u8; size];
-            assert!(round_trips(&uniform), "uniform size {size}", size = size);
-            let ascending: Vec<u8> = (0..size).map(|x| x as u8).collect();
-            assert!(
-                round_trips(&ascending),
-                "ascending size {size}",
+            assert_eq!(
+                None,
+                round_trips(&uniform),
+                "uniform size {size} is declined, not checked",
                 size = size
             );
+            let ascending: Vec<u8> = (0..size).map(|x| x as u8).collect();
+            let got = round_trips(&ascending);
+            assert_ne!(
+                Some(false),
+                got,
+                "ascending size {size} must decode",
+                size = size
+            );
+            // A 256-symbol alphabet has no weight table the encoder will describe, so the
+            // helper declines it; every size below has to actually run.
+            if size < 256 {
+                assert_eq!(
+                    Some(true),
+                    got,
+                    "ascending size {size} must be checked, not skipped",
+                    size = size
+                );
+            }
         }
+    }
+
+    /// The reference check has to fail on a frame the reference rejects, otherwise
+    /// `reference_decodes` returning a constant `true` is indistinguishable from a real answer.
+    /// A byte flipped in the middle of a frame is either a checksum error or a different payload;
+    /// either way the answer is `false`.
+    #[test]
+    fn the_reference_rejects_a_corrupted_frame() {
+        let literals = b"the reference must reject this corrupted frame";
+        let blob = compress_to_vec(literals.as_slice(), CompressionLevel::Fastest);
+        let mut corrupted = blob.clone();
+        let at = corrupted.len() / 2;
+        corrupted[at] ^= 0xFF;
+        assert!(
+            !reference_decodes(&corrupted, literals),
+            "a corrupted frame must not be reported as decoded"
+        );
+        // A valid frame that decodes to other bytes must fail too: the helper has to compare
+        // the output, not only the exit status.
+        assert!(
+            !reference_decodes(&blob, b"not what the frame holds"),
+            "a frame for different bytes must not be reported as decoded"
+        );
     }
 
     /// Skewed literal histograms (the shape of the Huffman weight table with a

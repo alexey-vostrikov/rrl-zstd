@@ -386,3 +386,37 @@ fn calc_baseline_and_numbits(
         ((index_shifted * slice_width), num_bits as u8)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `reset` is what a reused scratch table calls between blocks (`decoding/scratch.rs`) and
+    /// what `huff0_decoder` calls before reading a new table. An empty body would leave the
+    /// previous probabilities and decode table in place, and nothing in the suite asked the
+    /// table what it still held after a reset.
+    #[test]
+    fn reset_empties_the_table_and_its_state() {
+        let probs = &[0i32, 0, -1, 3, 2, 2, (1 << 6) - 8];
+        let mut table = FSETable::new(255);
+        table.build_from_probabilities(6, probs).unwrap();
+        assert!(!table.decode.is_empty());
+        assert!(!table.symbol_probabilities.is_empty());
+        assert_eq!(6, table.accuracy_log);
+
+        table.reset();
+        assert!(table.decode.is_empty(), "the decode table must be empty");
+        assert!(
+            table.symbol_probabilities.is_empty(),
+            "the probabilities must be empty"
+        );
+        assert!(
+            table.symbol_counter.is_empty(),
+            "the counters must be empty"
+        );
+        assert_eq!(0, table.accuracy_log);
+
+        table.build_from_probabilities(6, probs).unwrap();
+        assert!(!table.decode.is_empty(), "a reset table can be built again");
+    }
+}

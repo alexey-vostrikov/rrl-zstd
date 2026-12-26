@@ -360,3 +360,101 @@ fn create_raw_dict_from_dir_walks_subdirectories_and_bounds_the_result() {
     fs::remove_dir_all(&deep_only_root).expect("cleanup deep");
     fs::remove_dir_all(&top_only_root).expect("cleanup top");
 }
+
+/// A formatted dictionary's entropy tables, and their place in the first block.
+///
+/// The defect this pins was measured, not read: `-D` with `ruzstd/test_fixtures/bigdict` produced
+/// frames 80-300 bytes larger than the reference on all nine cells, because `set_dictionary`
+/// installed only the content. The same bytes with the magic removed are a raw dictionary, and
+/// then the tables are genuinely absent; the two frames must differ, and the formatted one must
+/// be smaller. This also exercises the streaming entry point: its frame must be the one-shot
+/// frame byte for byte.
+#[test]
+fn formatted_dictionary_loads_its_entropy_tables() {
+    extern crate std;
+    use crate::decoding::dictionary::Dictionary;
+    use crate::decoding::FrameDecoder;
+    use crate::encoding::stream::{CompressStream, EndDirective};
+    use crate::encoding::{CompressionLevel, FrameCompressor};
+    use alloc::vec::Vec;
+    use std::fs;
+
+    let dictionary = fs::read("./test_fixtures/bigdict/dictionary")
+        .expect("bigdict dictionary in the repository");
+    let source = fs::read("./test_fixtures/bigdict/ModemManager.service").expect("source");
+    // The *same* content without tables: the raw dictionary this crate's old path made from a
+    // formatted file. Using it rather than `dictionary[4..]` means the two frames differ only in
+    // the entropy tables, so a missing table load makes them identical.
+    let parsed = Dictionary::decode_dict(&dictionary).expect("the dictionary parses");
+    let id = parsed.id;
+    let raw_content = parsed.dict_content.clone();
+
+    let one_shot = |dictionary: &[u8], id: Option<u32>| -> Vec<u8> {
+        let level = CompressionLevel::numeric(1);
+        let mut compressor = FrameCompressor::with_source_size(level, source.len() as u64);
+        compressor.set_dictionary(dictionary.to_vec(), id);
+        let mut out = Vec::new();
+        compressor.set_source(source.as_slice());
+        compressor.set_drain(&mut out);
+        compressor.compress();
+        out
+    };
+
+    let formatted = one_shot(&dictionary, Some(id));
+    let raw = one_shot(&raw_content, None);
+    assert!(
+        formatted.len() < raw.len(),
+        "formatted dictionary tables are not involved: {} bytes versus {} for the same content without tables",
+        formatted.len(),
+        raw.len()
+    );
+
+    // The formatted frame must still decode with the dictionary attached, from its tables.
+    let mut decoder = FrameDecoder::new();
+    decoder
+        .add_dict(Dictionary::decode_dict(&dictionary).expect("the dictionary parses"))
+        .expect("dictionary registration");
+    let mut decoded = alloc::vec![0u8; source.len() + 64];
+    let written = decoder
+        .decode_all(&formatted, &mut decoded)
+        .expect("frame with a formatted dictionary decodes");
+    assert_eq!(source, decoded[..written], "the contents must match");
+
+    // The streaming path applies the same tables. Feed uneven chunks so a block boundary is not
+    // the caller's chunking, then close with End; the frame must equal the one-shot frame.
+    let mut stream =
+        CompressStream::with_pledged_size(CompressionLevel::numeric(1), source.len() as u64);
+    stream.set_dictionary(dictionary.clone(), Some(id));
+    let mut frame = Vec::new();
+    let mut chunk = Vec::new();
+    let sizes = [1usize, 7, 31, 127, 409];
+    let mut position = 0usize;
+    for size in sizes.iter().copied().chain(core::iter::repeat(97)) {
+        if position >= source.len() {
+            break;
+        }
+        let end = (position + size).min(source.len());
+        chunk.clear();
+        chunk.extend_from_slice(&source[position..end]);
+        position = end;
+        let mut out = [0u8; 4096];
+        let progress = stream
+            .compress_chunk(&chunk, &mut out, EndDirective::Continue)
+            .expect("stream continuation");
+        frame.extend_from_slice(&out[..progress.written]);
+    }
+    loop {
+        let mut out = [0u8; 4096];
+        let progress = stream
+            .compress_chunk(&[], &mut out, EndDirective::End)
+            .expect("end of stream");
+        frame.extend_from_slice(&out[..progress.written]);
+        if progress.remaining == 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        formatted, frame,
+        "stream with the same dictionary must give the same frame as one-shot"
+    );
+}

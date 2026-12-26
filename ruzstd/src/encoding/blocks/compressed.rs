@@ -2282,6 +2282,9 @@ mod table_choice {
         let last = codes.last().map(|code| code.ll).unwrap_or(0);
         choose_table(
             previous,
+            // These tests model a table from an earlier block of the same frame, which is
+            // `FSE_repeat_check`: still a candidate, still priced.
+            crate::encoding::frame_compressor::FseRepeat::Check,
             default,
             default_log,
             &super::Stream {
@@ -2473,6 +2476,7 @@ mod section_direct {
             matcher: MatchGeneratorDriver::new(SLICE_SIZE, parameters.window_blocks),
             parameters,
             last_huff_table: None,
+            huf_repeat: crate::encoding::frame_compressor::HufRepeat::None,
             huff_cache: None,
             fse_cache: [None, None, None],
             fse_tables: FseTables::new(),
@@ -2485,6 +2489,7 @@ mod section_direct {
             compressed_literals: true,
             history: None,
             dictionary_id: None,
+            dictionary_table_hash_log: None,
             blocks_written: 0,
             target_c_block_size: 0,
             ldm_hash_log: 0,

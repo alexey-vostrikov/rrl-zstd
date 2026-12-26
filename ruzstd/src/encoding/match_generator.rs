@@ -1671,7 +1671,8 @@ impl BtTree {
     fn update_tree(&mut self, data: &[u8], target: usize, nb_compares: u32, mls: usize) {
         let mut idx = self.next_to_update;
         while idx < target {
-            idx += self.insert_bt1(data, idx, nb_compares, mls);
+            let step = self.insert_bt1(data, idx, nb_compares, mls);
+            idx += step;
         }
         self.next_to_update = target;
     }
@@ -1708,7 +1709,19 @@ impl BtTree {
     ) -> usize {
         out.clear();
         let iend = self.base + data.len();
-        // `ZSTD_updateTree_internal`, which `ZSTD_btGetAllMatches_internal` does first: the forward
+        // `ZSTD_btGetAllMatches_internal`, `zstd_opt.c:886`: `if (ip < base + ms->nextToUpdate)
+        // return 0;  /* skipped area */`. This crate was missing it, and the damage is not an
+        // extra search - the descent of that search re-inserts the node and its tail
+        // `*smallerPtr = *largerPtr = 0` wipes the children the first search had just written.
+        // Measured at L16 on the 8.6 MB log, position 1 003 250: the first search stored
+        // `smaller=397865`, the repeat wiped it to 0, and the position stopped being reachable
+        // from the bucket - 40 000 positions later that cost the whole 49-byte match at 1853176.
+        if curr < self.next_to_update {
+            counters::tree_skip();
+            counters::tree_ahead(self.next_to_update - curr);
+            return 0;
+        }
+        // `ZSTD_updateTree_internal`, which `ZSTD_btGetAllMatches_internal` does next: the forward
         // pass skips positions when it steps over literals, and this fills them in.
         self.update_tree(data, curr, nb_compares, mls);
         if curr + mls > iend {
@@ -2253,9 +2266,8 @@ impl MatchGeneratorDriver {
         // Left off on purpose: the parser runs, but its stream diverges from the reference
         // (level 16, 400 KB log: first difference at 106). `is_implemented` refuses these levels so
         // the failure stays loud; turning this on is the switch to flip once the divergence is fixed.
-        self.match_generator.bt_opt = false;
-        let _ = &parameters.strategy;
-        self.match_generator.opt_level = 0;
+        self.match_generator.bt_opt = parameters.strategy.uses_opt_parser();
+        self.match_generator.opt_level = parameters.strategy.opt_level();
         self.match_generator.opt_target_length = parameters.target_length.unwrap_or(0);
         self.match_generator.bt = if parameters.strategy.uses_bt_tree() {
             Some(BtTree::new(
@@ -3753,18 +3765,11 @@ impl MatchGenerator {
                         if with_one < with_more && with_one < opt[cur + 1].price {
                             let previous = cur - previous_match.mlen as usize;
                             let mut new_reps = opt[previous].rep;
-                            if let Some(offset) = offset_from_off_base(
-                                &new_reps,
+                            crate::encoding::offset_history::update_rep(
+                                &mut new_reps,
                                 previous_match.off_base,
                                 opt[previous].litlen == 0,
-                            ) {
-                                crate::encoding::offset_history::code_offset(
-                                    &mut new_reps,
-                                    offset,
-                                    1,
-                                    previous_match.off_base <= 3,
-                                );
-                            }
+                            );
                             opt[cur + 1] = previous_match;
                             opt[cur + 1].rep = new_reps;
                             opt[cur + 1].litlen = 1;
@@ -3782,17 +3787,12 @@ impl MatchGenerator {
             if opt[cur].litlen == 0 {
                 let previous = cur - opt[cur].mlen as usize;
                 let mut reps = opt[previous].rep;
-                if let Some(offset) =
-                    offset_from_off_base(&reps, opt[cur].off_base, opt[previous].litlen == 0)
-                {
-                    crate::encoding::offset_history::code_offset(
-                        &mut reps,
-                        offset,
-                        opt[previous].litlen,
-                        opt[cur].off_base <= 3,
-                    );
-                    opt[cur].rep = reps;
-                }
+                crate::encoding::offset_history::update_rep(
+                    &mut reps,
+                    opt[cur].off_base,
+                    opt[previous].litlen == 0,
+                );
+                opt[cur].rep = reps;
             }
 
             if ip + cur > ilimit {
@@ -4121,8 +4121,11 @@ impl MatchGenerator {
                     iend
                 );
                 let literals = &block[anchor..anchor + ll as usize];
-                let is_rep = off_base <= 3;
-                crate::encoding::offset_history::code_offset(&mut rep, offset, ll, is_rep);
+                // `ZSTD_updateRep`, not the lazy rule: the parser writes codes 1..3 and they select
+                // the first, second or third repeat *in the order it tried them*.
+                let resolved =
+                    crate::encoding::offset_history::update_rep(&mut rep, off_base, ll == 0);
+                debug_assert_eq!(resolved, offset);
                 price_model.update_stats(ll, literals, off_base, ml);
                 handle_sequence(Sequence::Triple {
                     literals,

@@ -1,7 +1,10 @@
 use crate::{
     common::MAX_BLOCK_SIZE,
     encoding::{
-        block_header::BlockHeader, blocks::compress_block, frame_compressor::CompressState, Matcher,
+        block_header::BlockHeader,
+        blocks::{compress_block, compressed::compress_block_split},
+        frame_compressor::CompressState,
+        Matcher,
     },
 };
 use alloc::vec::Vec;
@@ -41,6 +44,13 @@ pub fn compress_fastest<M: Matcher>(
         // Compress as a standard compressed block
         let mut compressed = Vec::new();
         state.matcher.commit_space(uncompressed_data);
+        // Strategies with the post-block splitter own the whole block: one match pass, then either
+        // one encoded block or one per partition. They must not fall through to `compress_block`,
+        // which would run the matcher a second time.
+        if state.parameters.strategy.uses_block_splitter() {
+            compress_block_split(state, last_block, output);
+            return;
+        }
         compress_block(state, &mut compressed);
         let compressed_size = compressed.len();
         // If compression does not shrink the block, store it raw instead.

@@ -507,6 +507,13 @@ fn set_max_height(nodes: &mut [Node], last_non_null: usize, max_nb_bits_in: u32)
     max_nb_bits
 }
 
+/// `Clone` because the splitter needs the table that was current *before* the block is emitted.
+///
+/// The reference keeps that as `prevCBlock->entropy` and only swaps the new one in at the end of
+/// the block (`ZSTD_blockState_confirmRepcodesAndEntropyTables`), so an estimate taken mid-block
+/// must see the previous table, never the one this block has just written. A snapshot is that
+/// state; without it a 74-symbol table was compared where the reference compares 49.
+#[derive(Clone)]
 pub struct HuffmanTable {
     /// Index is the symbol, values are the bitstring in the lower bits of the u32 and the amount of bits in the u8
     codes: Vec<(u32, u8)>,
@@ -637,6 +644,29 @@ impl HuffmanTable {
             let index = byte as usize;
             index < self.codes.len() && self.codes[index].1 > 0
         })
+    }
+
+    /// `HUF_validateCTable` (`huf_compress.c`): can this table encode every symbol that occurs in
+    /// `counts`?
+    ///
+    /// Two rules, and the first one is why [`Self::covers`] is not a substitute:
+    ///
+    /// * `header.maxSymbolValue < maxSymbolValue` fails outright. A table built from a narrow
+    ///   alphabet cannot describe a wider one even if by luck every byte maps to a live code.
+    /// * every symbol with a non-zero count must have a non-zero code width.
+    ///
+    /// [`Self::covers`] answers the second question against raw bytes, which cannot tell "this
+    /// symbol does not occur" from "this symbol has a zero-length code" - and the reference asks
+    /// against the histogram, symbol by symbol, exactly as written here.
+    pub fn validate(&self, counts: &[u32; 256], max_symbol: usize) -> bool {
+        let ok = !self.codes.is_empty()
+            && self.codes.len() > max_symbol
+            && counts
+                .iter()
+                .take(max_symbol + 1)
+                .enumerate()
+                .all(|(symbol, &count)| count == 0 || self.codes[symbol].1 > 0);
+        ok
     }
 
     /// Bytes this table's description takes, or `None` when the weights have no legal description.

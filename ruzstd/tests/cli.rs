@@ -979,9 +979,9 @@ fn keys_that_would_change_the_frame_are_refused_by_name() {
     }
 }
 
-/// A build of the reference without `ZSTD_MULTITHREAD` accepts `-T` and says there are no threads.
-/// This port does the same: the note is the reference's sentence, and `-M` remains a real ceiling
-/// rather than an accepted-with-no-effect key.
+/// `-T` chooses the multithreaded frame layout without a thread pool, `-T0` is auto rather than
+/// zero, and `--single-thread` is the only spelling that selects the single-threaded layout. `-M`
+/// remains a real ceiling rather than an accepted-with-no-effect key.
 #[test]
 fn a_thread_count_is_noted_and_a_memory_limit_is_enforced() {
     let scratch = Scratch::new("notes");
@@ -991,8 +991,8 @@ fn a_thread_count_is_noted_and_a_memory_limit_is_enforced() {
     assert_eq!(0, code(&output), "{}", stderr(&output));
     let text = stderr(&output);
     assert!(
-        text.contains("Note : multi-threading is disabled "),
-        "{}",
+        !text.contains("multi-threading is disabled"),
+        "the shipped reference is an MT build and prints no such note: {}",
         text
     );
     assert!(!text.contains("-T accepted"), "{}", text);
@@ -1007,10 +1007,17 @@ fn a_thread_count_is_noted_and_a_memory_limit_is_enforced() {
         stderr(&decoded)
     );
 
-    // A job size without workers is the reference's other note, not a refusal.
+    // `-T0` is auto, so a job size is used; the note belongs to `--single-thread` alone.
     let job = run(
         &scratch,
-        &["-T0", "--jobsize=1M", "-f", "-o", "job.zst", "tmp"],
+        &[
+            "--single-thread",
+            "--jobsize=1M",
+            "-f",
+            "-o",
+            "job.zst",
+            "tmp",
+        ],
     );
     assert_eq!(0, code(&job), "{}", stderr(&job));
     assert!(
@@ -1054,10 +1061,49 @@ fn a_thread_count_is_noted_and_a_memory_limit_is_enforced() {
     let to_file = run(&scratch, &["-T2", "-f", "-o", "noted.zst", "tmp"]);
     assert_eq!(0, code(&to_file), "{}", stderr(&to_file));
     assert!(
-        stderr(&to_file).contains("Note : multi-threading is disabled "),
+        !stderr(&to_file).contains("multi-threading is disabled"),
         "{}",
         stderr(&to_file)
     );
+}
+
+/// The worker count is a speed knob, not a layout knob: `-T1`, `-T2`, `-T4`, `-T8` and a count
+/// above the core count all write the same frame, byte for byte, on a source with several jobs.
+///
+/// This is the property the pool depends on: jobs may finish in any order, but they are written in
+/// job order, so the concatenation is the same frame the sequential layout produced. Writing by
+/// completion would still pass a single-threaded test and fail this one.
+#[test]
+fn the_frame_does_not_depend_on_the_worker_count() {
+    let scratch = Scratch::new("workers-frame");
+    // 17 MiB at level 3: the job size is 8 MiB, so there are three jobs (8 + 8 + 1 MiB) and the
+    // last one is short - the smallest arrangement that exercises the ordered writer.
+    scratch.input("tmp", 17 * 1024 * 1024 + 12_345);
+    let mut frame: Option<Vec<u8>> = None;
+    for threads in ["1", "2", "4", "8", "64"] {
+        let flag = format!("-T{threads}");
+        let name = format!("t{threads}.zst");
+        let output = run(&scratch, &["-3", &flag, "-f", "-q", "-o", &name, "tmp"]);
+        assert_eq!(0, code(&output), "{}", stderr(&output));
+        let bytes = fs::read(scratch.file(&name)).expect("read frame");
+        match &frame {
+            None => frame = Some(bytes),
+            Some(expected) => assert_eq!(
+                *expected, bytes,
+                "-T{threads} must write the same frame as -T1 (cmp, not size)"
+            ),
+        }
+    }
+    // Repeated runs of the pool are deterministic as well, not just equal across counts.
+    for repeat in 0..2 {
+        let name = format!("repeat{repeat}.zst");
+        let output = run(&scratch, &["-3", "-T4", "-f", "-q", "-o", &name, "tmp"]);
+        assert_eq!(0, code(&output), "{}", stderr(&output));
+        assert_eq!(
+            frame.as_ref().unwrap(),
+            &fs::read(scratch.file(&name)).expect("read repeat frame")
+        );
+    }
 }
 
 /// The reference reads `ZSTD_CLEVEL` and lets the command line override it (lines 178-190).
@@ -2158,7 +2204,13 @@ fn a_failed_decode_leaves_the_fifo_in_place() {
 /// The reference's compression of `file` at `--fast=N`.
 fn reference_frame(reference: &Path, dir: &Path, file: &str, acceleration: i32) -> Vec<u8> {
     let output = Command::new(reference)
-        .args([&format!("--fast={}", acceleration), "-q", "-c", file])
+        .args([
+            "--single-thread",
+            &format!("--fast={}", acceleration),
+            "-q",
+            "-c",
+            file,
+        ])
         .current_dir(dir)
         .stdin(Stdio::null())
         .output()
@@ -2192,7 +2244,13 @@ fn fast_levels_above_999_match_the_reference_on_periodic_input() {
         for acceleration in [999, 1000, 1024, 2000, 10_000, 131_072] {
             let ours = run(
                 &scratch,
-                &[&format!("--fast={}", acceleration), "-q", "-c", &name],
+                &[
+                    "--single-thread",
+                    &format!("--fast={}", acceleration),
+                    "-q",
+                    "-c",
+                    &name,
+                ],
             );
             assert_eq!(
                 0,
@@ -2251,7 +2309,13 @@ fn fast_levels_above_999_match_the_reference_on_non_periodic_input() {
         for acceleration in [999, 1000, 1024, 2000, 10_000, 131_072] {
             let ours = run(
                 &scratch,
-                &[&format!("--fast={}", acceleration), "-q", "-c", &name],
+                &[
+                    "--single-thread",
+                    &format!("--fast={}", acceleration),
+                    "-q",
+                    "-c",
+                    &name,
+                ],
             );
             assert_eq!(
                 0,

@@ -216,6 +216,17 @@ impl FSETable {
         states.states.iter().min_by_key(|st| st.index).unwrap()
     }
 
+    /// `FSE_getMaxNbBits`: the padded cost of `symbol`, in whole bits.
+    ///
+    /// `deltaNbBits` is the same constant the transition arithmetic uses; the reference's
+    /// `FSE_getMaxNbBits` rounds `deltaNbBits + (1 << 16) - 1` up by sixteen places. A symbol with
+    /// zero probability gets the table's `tableLog + 1`, which is the fake cost the comment on
+    /// `FSE_getMaxNbBits` promises and the optimal parser's dictionary seeding relies on.
+    pub(crate) fn max_nb_bits(&self, symbol: u8) -> u32 {
+        let (delta_nb_bits, _) = self.fast.delta[symbol as usize];
+        (delta_nb_bits + ((1 << 16) - 1)) >> 16
+    }
+
     pub fn acc_log(&self) -> u8 {
         self.table_size.ilog2() as u8
     }

@@ -508,6 +508,20 @@ pub trait Matcher {
     /// matches inside the dictionary. A matcher with no search of its own has nothing to seed.
     fn seed_dictionary(&mut self, _content: &[u8]) {}
 
+    /// The entropy tables of a formatted dictionary, for a matcher whose first block prices
+    /// against them (`ZSTD_rescaleFreqs`' `HUF_repeat_valid` branch).
+    ///
+    /// `None` clears any seed a previous frame installed. A raw-content dictionary has no tables
+    /// and passes `None`; so does a formatted one whose Huffman table is not `HUF_repeat_valid`.
+    fn set_dictionary_entropy_tables(
+        &mut self,
+        _huff: Option<&crate::huff0::huff0_encoder::HuffmanTable>,
+        _ll: Option<&crate::fse::fse_encoder::FSETable>,
+        _ml: Option<&crate::fse::fse_encoder::FSETable>,
+        _of: Option<&crate::fse::fse_encoder::FSETable>,
+    ) {
+    }
+
     /// The CDict's `hashLog`, when the bytes seeded by [`Self::seed_dictionary`] came from a
     /// formatted `-D` and the reference would attach its tables rather than copy them.
     ///
@@ -516,6 +530,18 @@ pub trait Matcher {
     /// context's `hashLog` after the source-only adjustment. A matcher without a dictionary table
     /// ignores this.
     fn set_dictionary_table_hash_log(&mut self, _hash_log: u32) {}
+
+    /// The CDict's `chainLog`, for a two-table strategy (`dfast`).
+    ///
+    /// A matcher without a second dictionary table ignores this.
+    fn set_dictionary_table_chain_log(&mut self, _chain_log: u32) {}
+
+    /// The CDict's whole parameter row, when the strategy's dictionary search has its own tree.
+    fn set_dictionary_parameters(
+        &mut self,
+        _parameters: crate::encoding::parameters::CompressionParameters,
+    ) {
+    }
 
     /// `ZSTD_CCtx_refPrefix`: bytes appended as a *non-contiguous* history.
     ///

@@ -495,6 +495,13 @@ pub(crate) struct CompressState<M: Matcher> {
     /// alone while the CDict's row was chosen for the dictionary. Kept here so the matcher can
     /// build the dictionary table at the CDict's width even after `parameters` was narrowed.
     pub(crate) dictionary_table_hash_log: Option<u32>,
+    /// The CDict's `chainLog`, for the two-table strategies (`dfast`). Same reasoning as
+    /// `dictionary_table_hash_log`: the attached table belongs to the CDict's row, not to the
+    /// source-only row the working parameters were narrowed to.
+    pub(crate) dictionary_table_chain_log: Option<u32>,
+    /// The CDict's whole parameter row, for strategies whose dictionary search is a tree: the
+    /// attached tree has to be built at the CDict's widths, not the source-only widths.
+    pub(crate) dictionary_parameters: Option<crate::encoding::parameters::CompressionParameters>,
     /// `ZSTD_c_targetCBlockSize`, zero when the parameter is not set.
     ///
     /// A non-zero value asks the block encoder to divide one match pass into blocks whose
@@ -549,6 +556,8 @@ pub struct MtJobConfig {
     ldm_hash_rate_log: u32,
     dictionary_id: Option<u32>,
     dictionary_table_hash_log: Option<u32>,
+    dictionary_table_chain_log: Option<u32>,
+    dictionary_parameters: Option<crate::encoding::parameters::CompressionParameters>,
     window_size: usize,
     ldm: Option<crate::encoding::ldm::LdmParams>,
     history: Option<History>,
@@ -575,6 +584,8 @@ impl MtJobConfig {
         job.state.ldm_hash_rate_log = self.ldm_hash_rate_log;
         job.state.dictionary_id = self.dictionary_id;
         job.state.dictionary_table_hash_log = self.dictionary_table_hash_log;
+        job.state.dictionary_table_chain_log = self.dictionary_table_chain_log;
+        job.state.dictionary_parameters = self.dictionary_parameters;
         // The parameters alone cannot express every window `set_window_log`/`--long` can set, so
         // the bytes the matcher actually got are copied rather than recomputed. Do this before
         // `set_ldm`: rebuilding the matcher drops the LDM table, which must be sized for this
@@ -633,6 +644,8 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
                 history: None,
                 dictionary_id: None,
                 dictionary_table_hash_log: None,
+                dictionary_table_chain_log: None,
+                dictionary_parameters: None,
                 blocks_written: 0,
                 target_c_block_size: 0,
                 ldm_hash_log: 0,
@@ -752,6 +765,8 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             ldm_hash_rate_log: self.state.ldm_hash_rate_log,
             dictionary_id: self.state.dictionary_id,
             dictionary_table_hash_log: self.state.dictionary_table_hash_log,
+            dictionary_table_chain_log: self.state.dictionary_table_chain_log,
+            dictionary_parameters: self.state.dictionary_parameters,
             window_size: self.state.matcher.window_size() as usize,
             ldm: self.state.matcher.ldm_params(),
             history: self.state.history.as_ref().map(|history| match history {
@@ -1081,33 +1096,70 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             self.compression_level,
             Some(total),
         );
+        // `ZSTD_createCDict` resolves its row with `srcSizeHint` unknown and `+ 500` added to the
+        // dictionary size (`ZSTD_getCParamRowSize`, `ZSTD_cpm_createCDict`). For a source small
+        // enough to attach, the two rows coincide; for a larger source they do not, and the copy
+        // path uses the CDict's widths, not the source+dict sum's.
+        let dict_row = crate::encoding::parameters::CompressionParameters::for_size(
+            self.compression_level,
+            Some(dict_size as u64 + 500),
+        );
         // `ZSTD_shouldAttachDict`: below the strategy's cutoff the reference does not copy the
         // CDict's tables; it points the working context at the CDict's match state and adjusts the
         // source's own parameters for the source alone (`ZSTD_cpm_attachDict`). Above it, the
         // tables are copied and the ordinary `srcSize + dictSize` row governs.
-        // Only `fast` has the attached-dictionary search here so far. The other strategies still
-        // take the copy-shaped path (dictionary in the working table, `srcSize + dictSize` row);
-        // narrowing their source parameters without a separate dictionary search made their
-        // frames worse, so the cutoff is not claimed for them.
-        let cutoff = 8 * 1024;
-        let attach =
-            outer.strategy == crate::encoding::parameters::Strategy::Fast && src_size <= cutoff;
-        let parameters = if attach {
-            let mut parameters =
-                crate::encoding::parameters::CompressionParameters::for_size_attached_dictionary(
-                    self.compression_level,
-                    src_size,
-                );
-            // `ZSTD_adjustCParams_internal` adjusts the window and table widths, not `minMatch`;
-            // that number comes from the CDict's row (the dictionary-size row), which is the
-            // outer one. On a 409-byte source the source-only row says 5 and the CDict says 6,
-            // and the reference searches with 6.
-            parameters.min_match = outer.min_match;
-            parameters
-        } else {
-            outer.with_window_log_and_dict(outer.window_log, dict_size)
+        // The cutoffs are the reference's `attachDictSizeCutoffs` for the strategies wired to an
+        // attached search here: `fast` 8 KiB, `dfast` 16 KiB, `btultra2` 8 KiB. The tree path
+        // (`btultra`/`btopt`/`btultra2`) is searched as `btultra_dictMatchState` by the reference:
+        // `btultra2` has no `dictMatchState` block compressor of its own, and its extra seeding
+        // pass requires "no dictionary", so it never runs on these frames.
+        let attach = match outer.strategy {
+            crate::encoding::parameters::Strategy::Fast => src_size <= 8 * 1024,
+            crate::encoding::parameters::Strategy::DFast => src_size <= 16 * 1024,
+            crate::encoding::parameters::Strategy::BtUltra2 => src_size <= 8 * 1024,
+            _ => false,
         };
-        self.state.dictionary_table_hash_log = attach.then_some(outer.hash_log.unwrap_or(0));
+        let parameters = if attach {
+            if outer.strategy.uses_bt_tree() {
+                // Start from the source's own row for the table widths, then take the numbers
+                // `ZSTD_adjustCParams_internal` does not touch from the CDict row: `searchLog`,
+                // `minMatch`, `targetLength` and the strategy. The attached example (409 bytes,
+                // level 19) is hashLog/chainLog/windowLog 11/11/10 from the source row against
+                // 17/17/16 on the CDict; using the source row for those would have shrunk the
+                // dictionary's table too.
+                let mut parameters =
+                    crate::encoding::parameters::CompressionParameters::for_size_attached_dictionary(
+                        self.compression_level,
+                        src_size,
+                    );
+                parameters.search_log = dict_row.search_log;
+                parameters.min_match = dict_row.min_match;
+                parameters.target_length = dict_row.target_length;
+                parameters
+            } else {
+                let mut parameters =
+                    crate::encoding::parameters::CompressionParameters::for_size_attached_dictionary(
+                        self.compression_level,
+                        src_size,
+                    );
+                // `ZSTD_adjustCParams_internal` adjusts the window and table widths, not
+                // `minMatch`; that number comes from the CDict's row (the dictionary-size row),
+                // which is the outer one. On a 409-byte source the source-only row says 5 and the
+                // CDict says 6, and the reference searches with 6.
+                parameters.min_match = dict_row.min_match;
+                parameters
+            }
+        } else {
+            // `ZSTD_resetCCtx_byCopyingCDict`: the working tables keep the CDict's row (chosen for
+            // the dictionary's size), and only `windowLog` is taken from the source+dict row.
+            let mut parameters = dict_row;
+            parameters.window_log = outer.window_log;
+            parameters.window_blocks = outer.window_blocks;
+            parameters
+        };
+        self.state.dictionary_table_hash_log = attach.then_some(dict_row.hash_log.unwrap_or(0));
+        self.state.dictionary_table_chain_log = attach.then_some(dict_row.chain_log.unwrap_or(0));
+        self.state.dictionary_parameters = attach.then_some(dict_row);
         Self::set_matcher_window(&mut self.state.matcher, &parameters);
         self.state.parameters = parameters;
     }
@@ -1124,6 +1176,8 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         // `ZSTD_CCtx_refPrefix` clears every dictionary the context had; the id is part of that.
         self.state.dictionary_id = None;
         self.state.dictionary_table_hash_log = None;
+        self.state.dictionary_table_chain_log = None;
+        self.state.dictionary_parameters = None;
     }
 
     /// The window a patch reader needs, in bytes, from the reference's `windowLog`.
@@ -1228,6 +1282,8 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 history: None,
                 dictionary_id: None,
                 dictionary_table_hash_log: None,
+                dictionary_table_chain_log: None,
+                dictionary_parameters: None,
                 blocks_written: 0,
                 target_c_block_size: 0,
                 ldm_hash_log: 0,
@@ -1749,6 +1805,12 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         if let Some(hash_log) = self.state.dictionary_table_hash_log {
             self.state.matcher.set_dictionary_table_hash_log(hash_log);
         }
+        if let Some(chain_log) = self.state.dictionary_table_chain_log {
+            self.state.matcher.set_dictionary_table_chain_log(chain_log);
+        }
+        if let Some(parameters) = self.state.dictionary_parameters {
+            self.state.matcher.set_dictionary_parameters(parameters);
+        }
         // `ZSTD_loadDictionaryContent`: the dictionary goes into the match state before the first
         // block, as history. Only its tail matters when it is longer than the window - an offset
         // can never reach past the window, so the bytes the search cannot address are dropped
@@ -1813,6 +1875,17 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // through the ordinary block path; nothing special marks the second block, and a reused
         // compressor cannot carry them into its next frame because the reset above clears them.
         if let Some(dictionary) = dictionary_entropy {
+            // `ZSTD_rescaleFreqs`' `HUF_repeat_valid` branch: a dictionary whose weight table
+            // covers all 256 symbols seeds the optimal parser's statistics. The raw-content and
+            // `Check` cases leave the ordinary source/base seeding in place.
+            if dictionary.huf_repeat == HufRepeat::Valid {
+                self.state.matcher.set_dictionary_entropy_tables(
+                    Some(&dictionary.huff),
+                    Some(&dictionary.ll),
+                    Some(&dictionary.ml),
+                    Some(&dictionary.of),
+                );
+            }
             self.state.last_huff_table = Some(dictionary.huff);
             self.state.huf_repeat = dictionary.huf_repeat;
             self.state.rep_offsets = dictionary.rep_offsets;

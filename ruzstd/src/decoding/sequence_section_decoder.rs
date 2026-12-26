@@ -669,6 +669,15 @@ fn rle_sequence_tables_decode_without_state_updates() {
         result
     );
 }
+
+/// Mutation-debt tests for the sequence section decoder.
+///
+/// These build the sequence section by hand: table distributions are built directly into the
+/// scratch, and the reversed bit stream is packed from the exact bits the format reads (padding
+/// zeros, the `1` end marker, then the FSE initial states, sequence extras and state updates in
+/// the order the decoder consumes them). The expected sequences are computed from the FSE tables
+/// and the format's code tables, so a change in update order, a skipped update, or arithmetic in
+/// the value lookup shows up as a different sequence rather than being hidden by a round trip.
 #[cfg(test)]
 mod mutation_debt {
     use super::*;

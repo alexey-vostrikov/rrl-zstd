@@ -2345,6 +2345,7 @@ mod reference_hash {
         );
     }
 }
+
 #[cfg(test)]
 mod match_back {
     use super::*;
@@ -2506,6 +2507,7 @@ mod match_back {
         assert_eq!(0, two.count_match_back_at(3, 9), "and beyond both records");
     }
 }
+
 #[cfg(test)]
 mod fast_strategy {
     use super::*;
@@ -2852,6 +2854,7 @@ mod fast_strategy {
         }
     }
 }
+
 #[cfg(test)]
 mod match_verification {
     use super::*;
@@ -2933,6 +2936,7 @@ mod match_verification {
         conservative.debug_check_match(5, 3);
     }
 }
+
 #[cfg(test)]
 mod lazy_strategy {
     use super::fast_strategy::{digest, inputs, sequences_at};
@@ -3103,6 +3107,7 @@ mod lazy_strategy {
         }
     }
 }
+
 #[cfg(test)]
 mod window_eviction {
     use super::*;

@@ -1039,6 +1039,7 @@ mod reference_vectors {
         }
     }
 }
+
 #[cfg(test)]
 mod table_description {
     use super::*;

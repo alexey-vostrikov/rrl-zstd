@@ -399,6 +399,18 @@ fn highest_bit_set(x: u32) -> u32 {
     assert!(x > 0);
     u32::BITS - x.leading_zeros()
 }
+
+/// Corrupted table descriptions, one per error the decoder can report.
+///
+/// The error *types* were covered only by `errors_messages.rs`, which formats them; whether the
+/// decoder actually raises them on bad input was not tested anywhere. That matters more than it
+/// sounds: a check that is wrong or missing does not produce a wrong message, it produces a frame
+/// that decodes into garbage, or a panic on truncated input.
+///
+/// Each byte string below is the shortest one found by searching random tables (200 000 tries)
+/// for the variant it names, and is written out as a literal so the test does not depend on a
+/// generator. That search is also why the list has a hole - see the note on
+/// `NotEnoughBytesToDecompressWeights`.
 #[cfg(test)]
 mod corrupted_tables {
     use super::*;

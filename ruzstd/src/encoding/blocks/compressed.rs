@@ -2882,6 +2882,7 @@ mod section_direct {
         );
     }
 }
+
 #[cfg(test)]
 mod mutation_debt {
     use super::*;
@@ -4873,6 +4874,108 @@ mod mutation_debt {
             st.rep_offsets,
             [1, 1, 4],
             "the second partition's repeat code was rewritten to the full offset 4"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn golden_split_frames_match_the_reference_byte_for_byte() {
+        use crate::encoding::{CompressionLevel, FrameCompressor};
+        use crate::xxhash64::XxHash64;
+        let readme: &[u8] = include_bytes!("../../../../corpus/README.md");
+        let acl: &[u8] = include_bytes!("../../../../corpus/acl-single-domain-1818.bin");
+        let inf: &[u8] = include_bytes!("../../../../corpus/gpo-gpttmpl.inf");
+        let rnd: &[u8] = include_bytes!("../../../../corpus/random-016k.bin");
+        fn rep_to(data: &[u8], len: usize) -> Vec<u8> {
+            (0..len).map(|i| data[i % data.len()]).collect()
+        }
+        let mut mixed = Vec::new();
+        for _ in 0..8 {
+            mixed.extend(rep_to(readme, 4096));
+            mixed.extend(rep_to(acl, 4096));
+            mixed.extend(rep_to(inf, 4096));
+            mixed.extend(rep_to(rnd, 4096));
+        }
+        let cases: [(&str, Vec<u8>, &[(i32, usize, u64)]); 4] = [
+            (
+                "readme+acl",
+                [rep_to(readme, 65536), rep_to(acl, 65536)].concat(),
+                &[
+                    (16, 4895, 0xbbc3_00d6_b4f8_efb3),
+                    (17, 4895, 0xbbc3_00d6_b4f8_efb3),
+                    (19, 4899, 0x74d0_5c17_a228_f8c4),
+                ],
+            ),
+            (
+                "acl+inf",
+                [rep_to(acl, 65536), rep_to(inf, 65536)].concat(),
+                &[
+                    (16, 3193, 0x67e8_bd49_a835_deab),
+                    (17, 3193, 0x67e8_bd49_a835_deab),
+                    (19, 3199, 0x6073_84c5_90c3_f1eb),
+                ],
+            ),
+            (
+                "readme+rnd",
+                [rep_to(readme, 65536), rep_to(rnd, 65536)].concat(),
+                &[
+                    (16, 19212, 0xf4ab_234c_ad6e_b599),
+                    (17, 19212, 0xf4ab_234c_ad6e_b599),
+                    (19, 19167, 0x9d38_176e_307d_16bb),
+                ],
+            ),
+            (
+                "mixed4",
+                mixed,
+                &[
+                    (16, 7371, 0x495a_2fdc_66c2_893a),
+                    (17, 7371, 0x495a_2fdc_66c2_893a),
+                    (19, 7392, 0xb029_e394_84b8_4f4f),
+                ],
+            ),
+        ];
+        for (name, data, levels) in &cases {
+            for &(level, expected_len, expected_hash) in *levels {
+                let mut out = Vec::new();
+                let mut compressor = FrameCompressor::with_source_size(
+                    CompressionLevel::numeric(level),
+                    data.len() as u64,
+                );
+                compressor.set_source(data.as_slice());
+                compressor.set_drain(&mut out);
+                compressor.compress();
+                let mut hasher = XxHash64::with_seed(0);
+                hasher.write(&out);
+                assert_eq!(out.len(), expected_len, "{name} L{level}");
+                assert_eq!(hasher.finish(), expected_hash, "{name} L{level}");
+            }
+        }
+    }
+
+    #[cfg(feature = "instrumentation")]
+    #[test]
+    fn seqdump_push_and_take_are_a_drainable_log() {
+        let _ = seqdump::take();
+        seqdump::push(1, 2, 3, 4);
+        seqdump::push(5, 6, 7, 8);
+        assert_eq!(seqdump::take(), alloc::vec![(1, 2, 3, 4), (5, 6, 7, 8)]);
+        assert!(seqdump::take().is_empty());
+
+        // `collect_sequences` records repcodes <= 3 in the rep column, 0 for full offsets,
+        // and closes a match-ending block with a zero-length sequence.
+        let m = MockMatcher {
+            space: alloc::vec![b'a'; 10],
+            lits: alloc::vec![b'a'; 4],
+            seqs: alloc::vec![(1, 3, 1), (1, 3, 4)],
+            tail: 2,
+        };
+        let mut st = mock_state(19, m, 0);
+        let mut literals = Vec::new();
+        let mut sequences = Vec::new();
+        collect_sequences(&mut st, &mut literals, &mut sequences);
+        assert_eq!(
+            seqdump::take(),
+            alloc::vec![(1, 4, 3, 1), (1, 4, 3, 0), (2, 0, 0, 0)]
         );
     }
 }

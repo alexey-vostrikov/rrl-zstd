@@ -3074,14 +3074,10 @@ fn literals_of_a_single_byte_are_stored_as_rle() {
 /// size, and improving the encoder is expected to update the table deliberately.
 ///
 /// The frames were checked against zstd 1.4.8: it decompresses all four and returns the input.
-#[test]
-fn a_fixed_input_compresses_to_fixed_sizes() {
-    use crate::encoding::{CompressionLevel, FrameCompressor};
+/// The golden input, shared with the size probe in the matcher's tests.
+#[cfg(test)]
+pub(crate) fn golden_input() -> alloc::vec::Vec<u8> {
     use std::format;
-
-    // Deterministic and structured: repeated words, a number every seventh word, a newline every
-    // fortieth. Written out rather than generated from the encoder's own constants, so a change
-    // to those constants moves only one side of the comparison.
     let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
     let words = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
     let mut state: u64 = 12_345;
@@ -3098,12 +3094,32 @@ fn a_fixed_input_compresses_to_fixed_sizes() {
             data.push(b'\n');
         }
     }
+    data
+}
+
+#[test]
+fn a_fixed_input_compresses_to_fixed_sizes() {
+    use crate::encoding::{CompressionLevel, FrameCompressor};
+
+    // Deterministic and structured: repeated words, a number every seventh word, a newline every
+    // fortieth. Written out rather than generated from the encoder's own constants, so a change
+    // to those constants moves only one side of the comparison.
+    let data = golden_input();
     assert_eq!(
         3859,
         data.len(),
         "the input must be the same one the sizes were taken on"
     );
 
+    // `default` moved to 847, `better` and `best` to 794, when the immediate-repeat-offset loop
+    // after a sequence was ported: it is a large win where matches are long and periodic
+    // (`log.txt` level 3 -33 %) and costs a couple of bytes on this short structured input.
+    //
+    // `default` moved to 845, `better` and `best` to 793, when the catch-up before a match was
+    // given the literal run as it stands after the lookahead instead of the value from before it
+    // (see `extend_backwards` at the call site). 845 is what the reference produces on this input
+    // (`zstd 1.4.8`, `wlog=17`), so the crate now matches it here rather than trailing it by 17.
+    //
     // `default` moved 863 -> 862 when `sort_symbols` was fixed to compare against the
     // predecessor instead of the free slot below it (see that function). Huffman assigns the same
     // number of bits either way - the tree costs what the histogram costs - but which symbol gets
@@ -3112,9 +3128,9 @@ fn a_fixed_input_compresses_to_fixed_sizes() {
     // reference's; see `docs/mutation-baseline.md` and the note next to the sort.
     let cases = [
         ("fastest", CompressionLevel::Fastest, 927usize),
-        ("default", CompressionLevel::Default, 862),
-        ("better", CompressionLevel::Better, 806),
-        ("best", CompressionLevel::Best, 806),
+        ("default", CompressionLevel::Default, 847),
+        ("better", CompressionLevel::Better, 794),
+        ("best", CompressionLevel::Best, 794),
     ];
 
     for (name, level, expected) in cases {

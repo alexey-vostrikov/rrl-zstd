@@ -262,6 +262,7 @@ impl CompressionParameters {
 mod tests {
     use super::*;
     use crate::encoding::match_generator::{DEFAULT_WINDOW_BLOCKS, MIN_MATCH_LEN};
+    use core::convert::TryFrom;
 
     /// The table, spelled out. `from_level` is a transcription of what the encoder did before this
     /// type existed, so the test asserts the transcription rather than deriving it from the same
@@ -284,6 +285,7 @@ mod tests {
             (CompressionLevel::Default, 5, 4, Strategy::Lazy { depth: 2 }),
             (CompressionLevel::Better, 5, 24, Strategy::Lazy { depth: 2 }),
             (CompressionLevel::Best, 5, 24, Strategy::Lazy { depth: 2 }),
+            (CompressionLevel::Greedy, 5, 3, Strategy::Greedy),
         ];
         for (level, min_match, chain_depth, strategy) in cases {
             let p = CompressionParameters::from_level(level);
@@ -297,19 +299,24 @@ mod tests {
         }
     }
 
-    /// The unimplemented knobs stay absent, per level, so that a parameter search is told "does not
-    /// apply" instead of reading a zero and reporting a configuration it never ran.
+    /// The named levels keep the reference's extra columns absent, per level, so a parameter
+    /// search is told "does not apply" instead of reading a zero and reporting a configuration it
+    /// never ran. Numeric levels are the ones that fill them; see
+    /// `every_numeric_row_matches_the_reference_dump`.
     #[test]
-    fn the_unimplemented_knobs_are_reported_absent_not_zero() {
+    fn the_named_levels_report_the_reference_columns_absent() {
         for level in [
             CompressionLevel::Uncompressed,
             CompressionLevel::Fastest,
             CompressionLevel::Default,
+            CompressionLevel::Greedy,
+            CompressionLevel::DoubleFast,
             CompressionLevel::Better,
             CompressionLevel::Best,
         ] {
             let p = CompressionParameters::from_level(level);
             assert_eq!(None, p.hash_log, "{level:?}: hash_log");
+            assert_eq!(None, p.chain_log, "{level:?}: chain_log");
             assert_eq!(None, p.search_log, "{level:?}: search_log");
             assert_eq!(None, p.target_length, "{level:?}: target_length");
         }
@@ -326,6 +333,37 @@ mod tests {
         assert_eq!(0, fastest.strategy.lazy_depth());
         assert!(!uncompressed.strategy.uses_fast_window());
         assert!(fastest.strategy.uses_fast_window());
+    }
+
+    /// Greedy shares `lazy_depth` 0 with the fast strategy and with the no-op one, so the depth
+    /// cannot say which loop runs. Anything that went by the depth alone - a parameter search
+    /// reporting the strategy, or the matcher choosing its loop - would run the fast loop for the
+    /// greedy level, which is a different table and a different search entirely.
+    #[test]
+    fn greedy_is_neither_fast_nor_lazy_at_depth_zero() {
+        let greedy = CompressionParameters::from_level(CompressionLevel::Greedy);
+        assert!(greedy.strategy.is_greedy());
+        assert_eq!(0, greedy.strategy.lazy_depth());
+        assert!(!greedy.strategy.uses_fast_window());
+        assert!(
+            greedy.chain_depth > 0,
+            "greedy walks the chain; a depth of zero would be the fast loop"
+        );
+        for level in [
+            CompressionLevel::Uncompressed,
+            CompressionLevel::Fastest,
+            CompressionLevel::Default,
+            CompressionLevel::Better,
+            CompressionLevel::Best,
+        ] {
+            assert!(
+                !CompressionParameters::from_level(level)
+                    .strategy
+                    .is_greedy(),
+                "{:?} is not greedy",
+                level
+            );
+        }
     }
 
     /// The boundaries are inclusive on the smaller side, exactly as the reference's comparisons
@@ -372,23 +410,37 @@ mod tests {
     /// allocates from the header, so advertising 256 KiB for a 1.5 KB frame is a cost with no
     /// benefit.
     #[test]
-    fn the_window_is_capped_by_the_source() {
+    fn the_window_follows_the_source_size_up_to_the_reference_cap() {
         let base = CompressionParameters::from_level(CompressionLevel::Default);
         let small = CompressionParameters::for_size(CompressionLevel::Default, Some(1500));
         let exact = CompressionParameters::for_size(
             CompressionLevel::Default,
             Some(super::super::match_generator::SLICE_SIZE as u64),
         );
-        let big = CompressionParameters::for_size(CompressionLevel::Default, Some(1 << 30));
+        // `ZSTD_getCParams`: `windowLog = min(log2(srcSize), 21)` for level 3. Sixteen 128 KiB
+        // blocks is 2 MiB, i.e. windowLog 21.
+        let two_meg = CompressionParameters::for_size(CompressionLevel::Default, Some(2 << 20));
+        let huge = CompressionParameters::for_size(CompressionLevel::Default, Some(1 << 30));
 
         assert_eq!(1, small.window_blocks, "a 1.5 KB source needs one block");
         assert_eq!(1, exact.window_blocks, "one block of source is one block");
         assert_eq!(
-            base.window_blocks, big.window_blocks,
-            "a huge source keeps the level's window, it does not grow it"
+            16, two_meg.window_blocks,
+            "2 MiB of source is sixteen blocks"
+        );
+        assert_eq!(
+            16, huge.window_blocks,
+            "the cap holds, the window does not grow further"
         );
 
-        // Unknown size keeps the level's window rather than guessing.
+        // Level 1 caps at windowLog 19, four blocks, as the reference's level 1 does.
+        assert_eq!(
+            4,
+            CompressionParameters::for_size(CompressionLevel::Fastest, Some(1 << 30)).window_blocks
+        );
+
+        // Unknown size keeps the level's window rather than guessing: the header's window is a
+        // promise the decoder pays for, and an undeclared size is not evidence of a large source.
         assert_eq!(
             base.window_blocks,
             CompressionParameters::for_size(CompressionLevel::Default, None).window_blocks
@@ -403,6 +455,8 @@ mod tests {
             CompressionLevel::Uncompressed,
             CompressionLevel::Fastest,
             CompressionLevel::Default,
+            CompressionLevel::Greedy,
+            CompressionLevel::DoubleFast,
             CompressionLevel::Better,
             CompressionLevel::Best,
         ] {
@@ -414,12 +468,44 @@ mod tests {
             );
             assert_eq!(base.strategy, sized.strategy, "{level:?}: strategy");
             assert_eq!(base.hash_log, sized.hash_log, "{level:?}: hash_log");
+            assert_eq!(base.chain_log, sized.chain_log, "{level:?}: chain_log");
             assert_eq!(base.search_log, sized.search_log, "{level:?}: search_log");
             assert_eq!(
                 base.target_length, sized.target_length,
                 "{level:?}: target_length"
             );
         }
+    }
+
+    /// The dfast row, spelled out: `ZSTD_getCParams(3, 8_600_000, 0)` and
+    /// `(3, 20_600_000, 0)` on the 1.4.8 tree both return
+    /// `windowLog 21, hashLog 17, chainLog 16, searchLog 1, minMatch 5, targetLength 0`, i.e. the
+    /// `{ 21, 16, 17, 1, 5, 0, ZSTD_dfast }` row of `ZSTD_defaultCParameters`.
+    ///
+    /// The numbers that land in [`CompressionParameters`] are the ones the matcher reads: the
+    /// minimum match (which dfast also uses as its short-table key length) and the window. The two
+    /// table sizes are constants of the strategy - `zstd_double_fast.c` takes them from `hashLog`
+    /// and `chainLog`, and they differ - so they are asserted where they live, in
+    /// `match_generator`.
+    #[test]
+    fn the_dfast_level_carries_the_reference_level_three_row() {
+        let base = CompressionParameters::from_level(CompressionLevel::DoubleFast);
+        assert_eq!(Strategy::DFast, base.strategy);
+        assert_eq!(5, base.min_match, "minMatch of the level-3 dfast row");
+        assert_eq!(
+            0, base.chain_depth,
+            "dfast has no chain: a depth here would put it on the suffix-store path"
+        );
+        assert_eq!(0, base.strategy.lazy_depth());
+        assert!(!base.strategy.uses_fast_window());
+        assert!(base.strategy.uses_dfast_window());
+        assert!(!base.strategy.is_greedy());
+
+        // windowLog 21 is sixteen 128 KiB blocks, and the source size caps it exactly as it caps
+        // the other levels at that window.
+        let large = CompressionParameters::for_size(CompressionLevel::DoubleFast, Some(1 << 30));
+        assert_eq!(16, large.window_blocks, "windowLog 21");
+        assert_eq!(5, large.min_match);
     }
 
     /// A minimum match below the format's floor would ask the encoder for sequences it cannot write.
@@ -429,6 +515,8 @@ mod tests {
             CompressionLevel::Uncompressed,
             CompressionLevel::Fastest,
             CompressionLevel::Default,
+            CompressionLevel::Greedy,
+            CompressionLevel::DoubleFast,
             CompressionLevel::Better,
             CompressionLevel::Best,
         ] {
@@ -438,5 +526,49 @@ mod tests {
                 level
             );
         }
+        // The numeric rows that ask for 4 are the reason this floor is a divergence rather
+        // than a transcription: every one of them must land on 5 here.
+        for level in 1..=9u8 {
+            for size in [
+                1024u64, 16384, 100_000, 131_072, 200_000, 262_144, 8_600_000,
+            ] {
+                let params =
+                    CompressionParameters::for_size(CompressionLevel::numeric(level), Some(size));
+                assert!(
+                    params.min_match >= MIN_MATCH_LEN,
+                    "level {level} at {size}: min_match {} is below the format floor",
+                    params.min_match
+                );
+            }
+        }
+    }
+
+    /// The number is either a level or an error; there is no third answer.
+    #[test]
+    fn numeric_levels_outside_one_to_nine_are_refused() {
+        for level in [0u8, 10, 19, 255] {
+            assert_eq!(None, NumericLevel::new(level), "level {level} was accepted");
+            assert_eq!(
+                Err(super::super::InvalidCompressionLevel(level)),
+                NumericLevel::try_from(level),
+                "level {level} must be reported, not rounded"
+            );
+        }
+        assert_eq!(Some(1), NumericLevel::new(1).map(NumericLevel::get));
+        assert_eq!(Some(9), NumericLevel::new(9).map(NumericLevel::get));
+        assert_eq!(Some(7), CompressionLevel::numeric(7).number());
+        assert_eq!(None, CompressionLevel::Fastest.number());
+    }
+
+    #[test]
+    #[should_panic(expected = "outside 1..=9")]
+    fn numeric_level_zero_panics_instead_of_falling_back() {
+        let _ = CompressionLevel::numeric(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "outside 1..=9")]
+    fn numeric_level_ten_panics_instead_of_falling_back() {
+        let _ = CompressionLevel::numeric(10);
     }
 }

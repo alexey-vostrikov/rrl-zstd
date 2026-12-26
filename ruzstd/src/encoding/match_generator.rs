@@ -3080,7 +3080,7 @@ mod lazy_strategy {
             8067464498975055173,
             12375347140294547078,
             7280651916326247401,
-            17650295724279082144,
+            10837279225483886139,
             7801306236697433686,
             13940018054987131042,
             16288606683250889084,
@@ -3103,6 +3103,137 @@ mod lazy_strategy {
                 index
             );
         }
+    }
+
+    /// The greedy strategy is a fourth loop, not a different name for the lazy one.
+    ///
+    /// A round trip cannot see the difference - every one of these sequence lists decodes back to
+    /// the same bytes - so the witness is the sequences themselves, and there are three of them,
+    /// each of which fails if greedy stops being greedy:
+    ///
+    /// - the sequences of the whole grid hash to one digest, pinned below;
+    /// - greedy and lazy2 disagree on 7 of the 91 inputs, and on `aaaaabaaaaabaaaaabaaaaab` they
+    ///   disagree about every byte. Greedy takes the reference's `start = ip + 1` repeat test on
+    ///   the very first position, where the history still holds the frame's initial offset 1, so
+    ///   it emits a four-byte match after one literal and then continues through the second repeat
+    ///   offset; lazy2 skips that one position and emits the single 18-byte match at offset 6.
+    ///   Wiring greedy to `Strategy::Lazy { depth: 0 }` would make this list `[(6, 18, 6)]`;
+    /// - greedy emits a zero-literal continuation on 10 of the inputs: the `check immediate
+    ///   repcode` loop is wired into this path, not only into the lazy one.
+    ///
+    /// The numbers are measured on the working implementation, like the fast and lazy grid
+    /// digests; a deliberate change to the matcher updates them.
+    #[test]
+    fn the_greedy_strategy_is_not_the_lazy_one() {
+        let all = inputs();
+        let mut differ = 0;
+        let mut continuations = 0;
+        let mut acc: u64 = 0xcbf2_9ce4_8422_2325;
+        for data in &all {
+            let greedy = sequences_at(data, CompressionLevel::Greedy);
+            if greedy != sequences_at(data, CompressionLevel::Better) {
+                differ += 1;
+            }
+            if greedy
+                .iter()
+                .any(|(literals, match_len, _)| *literals == 0 && *match_len > 0)
+            {
+                continuations += 1;
+            }
+            acc ^= digest(&greedy);
+            acc = acc.wrapping_mul(0x100_0000_01b3);
+        }
+
+        assert_eq!(91, all.len(), "the input grid changed");
+        assert_eq!(
+            2_475_631_624_120_615_048u64, acc,
+            "greedy sequences over the grid changed"
+        );
+        assert_eq!(
+            7, differ,
+            "greedy and lazy2 now diverge on a different number of inputs"
+        );
+        assert_eq!(
+            10, continuations,
+            "greedy stopped extending the match via the second repeat offset"
+        );
+
+        assert_eq!(
+            &[(1, 4, 1), (2, 4, 1), (0, 13, 6)],
+            sequences_at(b"aaaaabaaaaabaaaaabaaaaab", CompressionLevel::Greedy).as_slice(),
+            "the repeat offset check for a position ahead or the continuation loop did not work"
+        );
+    }
+
+    /// The dfast strategy is a fifth loop, not the fast one under another name.
+    ///
+    /// The reference separates them by state and by search order: `ZSTD_compressBlock_fast` has
+    /// one table keyed on `mls` bytes and probes the position and the next one with it, while
+    /// `ZSTD_compressBlock_doubleFast_generic` keeps a long (eight-byte) table *and* a short
+    /// (`mls`-byte) one, prefers the long candidate, and only lets a short-table hit open a second
+    /// look at the long table one byte further on. None of that is visible in a round trip - both
+    /// decode to the same bytes - so the witness is the sequence list:
+    ///
+    /// - the sequences of the whole grid hash to one digest, pinned below;
+    /// - dfast and fast disagree on 28 of the 91 inputs;
+    /// - dfast continues a match through the second repeat offset with no literals on 9 of them;
+    /// - `ABCDExxxABCDEQQQABCDEZZZyyyy` is a match only the *short* table finds: the eight-byte
+    ///   keys of the two occurrences differ at the seventh byte, and fast (whose key is `mls`
+    ///   bytes, 6 or 7) misses it entirely while dfast emits a five-byte match at offset 8;
+    /// - `0123456789012345678` shows the reference's `ip += (dictAndPrefixLength == 0)`: with no
+    ///   prefix the first position is stepped over and never hashed, so the nine-byte match at
+    ///   offset 10 that the fast loop finds does not exist here.
+    ///
+    /// Wiring `Strategy::DFast` to [`FastWindow`], or to one table, makes every one of these fail.
+    #[test]
+    fn the_dfast_strategy_is_not_the_fast_one() {
+        let all = inputs();
+        let mut differ = 0;
+        let mut continuations = 0;
+        let mut acc: u64 = 0xcbf2_9ce4_8422_2325;
+        for data in &all {
+            let dfast = sequences_at(data, CompressionLevel::DoubleFast);
+            if dfast != sequences_at(data, CompressionLevel::Fastest) {
+                differ += 1;
+            }
+            if dfast
+                .iter()
+                .any(|(literals, match_len, _)| *literals == 0 && *match_len > 0)
+            {
+                continuations += 1;
+            }
+            acc ^= digest(&dfast);
+            acc = acc.wrapping_mul(0x100_0000_01b3);
+        }
+
+        assert_eq!(91, all.len(), "the input grid changed");
+        assert_eq!(
+            17_408_222_788_298_527_144u64, acc,
+            "dfast sequences over the grid changed"
+        );
+        assert_eq!(
+            28, differ,
+            "dfast and fast now diverge on a different number of inputs"
+        );
+        assert_eq!(
+            9, continuations,
+            "dfast stopped extending the match via the second repeat offset"
+        );
+
+        assert_eq!(
+            &[(16, 5, 8), (7, 0, 0)],
+            sequences_at(
+                b"ABCDExxxABCDEQQQABCDEZZZyyyy",
+                CompressionLevel::DoubleFast
+            )
+            .as_slice(),
+            "the short table stopped finding a match that fast does not have"
+        );
+        assert_eq!(
+            &[(19, 0, 0)],
+            sequences_at(b"0123456789012345678", CompressionLevel::DoubleFast).as_slice(),
+            "the first position of the frame stopped being skipped"
+        );
     }
 
     /// What the lookahead check does *not* cover, stated so it is not mistaken for debt later.
@@ -3129,17 +3260,17 @@ mod lazy_strategy {
             (
                 "624-byte descriptor",
                 include_bytes!("../../tests/fixtures/fast-delegated-020.bin"),
-                5625212712742393815,
+                10479253704501200376,
             ),
             (
                 "1508-byte descriptor",
                 include_bytes!("../../tests/fixtures/fast-delegated-050.bin"),
-                4064465996749432673,
+                17078387986630209668,
             ),
             (
                 "GPO template",
                 include_bytes!("../../tests/fixtures/fast-gpttmpl.inf"),
-                11094875629629519770,
+                17441891992879107883,
             ),
         ];
         for (name, bytes, expected) in cases {

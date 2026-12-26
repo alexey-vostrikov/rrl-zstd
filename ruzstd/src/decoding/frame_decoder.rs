@@ -5,6 +5,7 @@
 //! and utilities that can be used to decode a frame.
 
 use super::frame;
+use super::frame::FrameFormat;
 use crate::common::MAX_BLOCK_SIZE;
 use crate::decoding;
 use crate::decoding::dictionary::Dictionary;
@@ -25,6 +26,30 @@ use core::convert::TryInto;
 /// See [ZSTD_d_maxWindowLog](https://github.com/facebook/zstd/wiki/Using-libzstd-in-a-memory-constrained-environment#zstd_d_maxwindowlog)
 /// for compatibility concerns.
 pub const DEFAULT_MAX_WINDOW_SIZE: u64 = 1024 * 1024 * 128;
+
+/// Input buffer size for a streaming decode, in bytes: the reference's `ZSTD_DStreamInSize()`.
+///
+/// This is `ZSTD_BLOCKSIZE_MAX + 3` - one maximum-size block (128 KiB) plus the three-byte block
+/// header, so a whole block can arrive in one input buffer and a caller never has to split a block
+/// header from its body. The encoder's `ZSTD_CStreamInSize()` is different: it is exactly
+/// `ZSTD_BLOCKSIZE_MAX`, because the encoder emits the header itself.
+///
+/// The size is 131 075; a test pins it against the literal.
+pub const fn decode_stream_in_size() -> usize {
+    MAX_BLOCK_SIZE as usize + 3
+}
+
+/// Output buffer size for a streaming decode, in bytes: the reference's `ZSTD_DStreamOutSize()`.
+///
+/// This is exactly `ZSTD_BLOCKSIZE_MAX` (128 KiB = 131 072), one decoded block, so a caller that
+/// offers a buffer of this size always has room for the next block. It is not the encoder's
+/// `ZSTD_CStreamOutSize()`, which is a `ZSTD_compressBound` (131 591 in 1.6.0) because the
+/// encoder's output includes headers and incompressible data can grow.
+///
+/// The size is 131 072; a test pins it against the literal.
+pub const fn decode_stream_out_size() -> usize {
+    MAX_BLOCK_SIZE as usize
+}
 
 /// Low level Zstandard decoder that can be used to decompress frames with fine control over when and how many bytes are decoded.
 ///
@@ -117,6 +142,7 @@ pub struct FrameDecoder {
     state: Option<FrameDecoderState>,
     dicts: BTreeMap<u32, Dictionary>,
     max_window_size: u64,
+    format: FrameFormat,
     /// Input accepted by [`FrameDecoder::decompress_chunk`] that is not decoded yet.
     chunk_pending: Vec<u8>,
     /// Payload bytes left to discard from a skippable frame split across chunk calls.
@@ -170,8 +196,9 @@ impl FrameDecoderState {
     fn new(
         source: impl Read,
         max_window_size: u64,
+        format: FrameFormat,
     ) -> Result<FrameDecoderState, FrameDecoderError> {
-        let (frame, header_size) = frame::read_frame_header(source)?;
+        let (frame, header_size) = frame::read_frame_header_with_format(source, format)?;
         let window_size = frame.window_size()?;
         Self::check_window_size(window_size, max_window_size)?;
         Ok(FrameDecoderState {
@@ -185,8 +212,13 @@ impl FrameDecoderState {
         })
     }
 
-    fn reset(&mut self, source: impl Read, max_window_size: u64) -> Result<(), FrameDecoderError> {
-        let (frame_header, header_size) = frame::read_frame_header(source)?;
+    fn reset(
+        &mut self,
+        source: impl Read,
+        max_window_size: u64,
+        format: FrameFormat,
+    ) -> Result<(), FrameDecoderError> {
+        let (frame_header, header_size) = frame::read_frame_header_with_format(source, format)?;
         let window_size = frame_header.window_size()?;
         Self::check_window_size(window_size, max_window_size)?;
 
@@ -227,6 +259,7 @@ impl FrameDecoder {
             state: None,
             dicts: BTreeMap::new(),
             max_window_size: DEFAULT_MAX_WINDOW_SIZE,
+            format: FrameFormat::Zstd1,
             chunk_pending: Vec::new(),
             chunk_skip_remaining: 0,
         }
@@ -251,6 +284,26 @@ impl FrameDecoder {
         self.max_window_size
     }
 
+    /// Select the frame format the decoder expects: `ZSTD_DCtx_setFormat` in the reference.
+    ///
+    /// The default is [`FrameFormat::Zstd1`]. [`FrameFormat::Zstd1Magicless`] reads a frame that
+    /// starts at its header descriptor, with no four-byte magic number. The format is used when
+    /// the next header is parsed - by [`Self::init`], [`Self::reset`], or the next frame inside
+    /// [`Self::decompress_chunk`] - so calling it after a frame is open does not change that
+    /// frame; call it before the first reset.
+    ///
+    /// A frame in the other format is refused, not guessed at: the decoder cannot tell a
+    /// magicless frame from arbitrary bytes, which is why the reference requires the caller to
+    /// state it.
+    pub fn set_format(&mut self, format: FrameFormat) {
+        self.format = format;
+    }
+
+    /// The frame format this decoder expects. See [`Self::set_format`].
+    pub fn format(&self) -> FrameFormat {
+        self.format
+    }
+
     /// init() will allocate all needed buffers if it is the first time this decoder is used
     /// else they just reset these buffers with not further allocations
     ///
@@ -271,11 +324,15 @@ impl FrameDecoder {
         use FrameDecoderError as err;
         let state = match &mut self.state {
             Some(s) => {
-                s.reset(source, self.max_window_size)?;
+                s.reset(source, self.max_window_size, self.format)?;
                 s
             }
             None => {
-                self.state = Some(FrameDecoderState::new(source, self.max_window_size)?);
+                self.state = Some(FrameDecoderState::new(
+                    source,
+                    self.max_window_size,
+                    self.format,
+                )?);
                 self.state.as_mut().unwrap()
             }
         };

@@ -597,6 +597,36 @@ mod tests {
     use super::*;
     use crate::args::Level;
 
+    /// Run a test body on a worker thread and fail the process if it has not finished in 90 s.
+    ///
+    /// `find_decompressed_size`/`frame_size` walk frame headers with progress loops; a mutation
+    /// that turns the progress into a spin would otherwise hang this unit-test binary until
+    /// cargo-mutants' timeout and be reported as TIMEOUT instead of CAUGHT. A panic in the worker
+    /// is re-raised unchanged in the test thread; a timeout exits the process with 101 so the
+    /// harness stops without waiting on other stuck tests.
+    fn with_deadline<T, F>(what: &'static str, f: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            let _ = sender.send(result);
+        });
+        match receiver.recv_timeout(Duration::from_secs(90)) {
+            Ok(Ok(value)) => value,
+            Ok(Err(payload)) => std::panic::resume_unwind(payload),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                eprintln!("{what}: did not finish within 90 s (deadline)");
+                std::process::exit(101);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("{}: worker thread sent no result", what)
+            }
+        }
+    }
+
     /// A single-segment frame whose header states `fcs` and whose only block is an empty raw one.
     /// This is the shape of the reference's `overflow1.zst`/`overflow2.zst`.
     fn frame_with_fcs(fcs: u64) -> Vec<u8> {
@@ -623,83 +653,102 @@ mod tests {
 
     #[test]
     fn frame_sizes_sum_and_skippables_contribute_zero() {
-        let mut input = four_byte_frame();
-        input.extend_from_slice(&skippable(&[0u8; 16]));
-        input.extend_from_slice(&four_byte_frame());
-        assert_eq!(8, find_decompressed_size(&input).expect("a known size"));
+        with_deadline(
+            "frame_sizes_sum_and_skippables_contribute_zero",
+            move || {
+                let mut input = four_byte_frame();
+                input.extend_from_slice(&skippable(&[0u8; 16]));
+                input.extend_from_slice(&four_byte_frame());
+                assert_eq!(8, find_decompressed_size(&input).expect("a known size"));
 
-        let mut two = four_byte_frame();
-        two.extend_from_slice(&four_byte_frame());
-        assert_eq!(8, find_decompressed_size(&two).expect("two frames"));
+                let mut two = four_byte_frame();
+                two.extend_from_slice(&four_byte_frame());
+                assert_eq!(8, find_decompressed_size(&two).expect("two frames"));
+            },
+        );
     }
 
     /// A frame without a content-size field is the reference's `ZSTD_CONTENTSIZE_UNKNOWN`.
     #[test]
     fn a_frame_without_a_size_is_refused() {
-        let input = [0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00, 0x01, 0x00, 0x00];
-        let error = find_decompressed_size(&input).unwrap_err();
-        assert_eq!(32, error.code);
-        assert_eq!(
-            "Decompressed size cannot be determined: cannot benchmark",
-            error.message
-        );
+        with_deadline("a_frame_without_a_size_is_refused", move || {
+            let input = [0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00, 0x01, 0x00, 0x00];
+            let error = find_decompressed_size(&input).unwrap_err();
+            assert_eq!(32, error.code);
+            assert_eq!(
+                "Decompressed size cannot be determined: cannot benchmark",
+                error.message
+            );
+        });
     }
 
     #[test]
     fn truncated_input_is_an_assessment_error() {
-        let mut input = frame_with_fcs(4);
-        input.truncate(input.len() - 1);
-        let error = find_decompressed_size(&input).unwrap_err();
-        assert_eq!(32, error.code);
-        assert_eq!(
-            "Error while trying to assess decompressed size: data may be invalid",
-            error.message
-        );
+        with_deadline("truncated_input_is_an_assessment_error", move || {
+            let mut input = frame_with_fcs(4);
+            input.truncate(input.len() - 1);
+            let error = find_decompressed_size(&input).unwrap_err();
+            assert_eq!(32, error.code);
+            assert_eq!(
+                "Error while trying to assess decompressed size: data may be invalid",
+                error.message
+            );
+        });
     }
 
     /// The sum is checked before it is added: `overflow1.zst` alone is representable, the second
     /// frame pushes the total past `usize::MAX`.
     #[test]
     fn a_decoded_size_sum_overflow_is_refused_before_it_is_added() {
-        let first = frame_with_fcs(u64::MAX - 255);
-        let second = frame_with_fcs(272);
-        let mut buffer = first.clone();
-        buffer.extend_from_slice(&second);
+        with_deadline(
+            "a_decoded_size_sum_overflow_is_refused_before_it_is_added",
+            move || {
+                let first = frame_with_fcs(u64::MAX - 255);
+                let second = frame_with_fcs(272);
+                let mut buffer = first.clone();
+                buffer.extend_from_slice(&second);
 
-        let options = Options {
-            quiet: 2,
-            ..Options::default()
-        };
-        let error = bench_decode_only(&options, &buffer, &[first.len(), second.len()], "two files")
-            .unwrap_err();
-        assert_eq!(32, error.code);
-        assert_eq!(
-            "decompressed size is too large for local system",
-            error.message
+                let options = Options {
+                    quiet: 2,
+                    ..Options::default()
+                };
+                let error =
+                    bench_decode_only(&options, &buffer, &[first.len(), second.len()], "two files")
+                        .unwrap_err();
+                assert_eq!(32, error.code);
+                assert_eq!(
+                    "decompressed size is too large for local system",
+                    error.message
+                );
+            },
         );
     }
 
     /// A zero decoded size is the reference's zero-capacity decode, which fails as Error 30.
     #[test]
     fn zero_output_capacity_is_a_decompression_error() {
-        let empty = frame_with_fcs(0);
-        let options = Options {
-            quiet: 2,
-            ..Options::default()
-        };
-        let error = bench_decode_only(&options, &empty, &[empty.len()], "empty").unwrap_err();
-        assert_eq!(30, error.code);
-        assert_eq!("decompression error", error.message);
+        with_deadline("zero_output_capacity_is_a_decompression_error", move || {
+            let empty = frame_with_fcs(0);
+            let options = Options {
+                quiet: 2,
+                ..Options::default()
+            };
+            let error = bench_decode_only(&options, &empty, &[empty.len()], "empty").unwrap_err();
+            assert_eq!(30, error.code);
+            assert_eq!("decompression error", error.message);
+        });
     }
 
     #[test]
     fn a_known_size_decodes_into_exactly_that_much() {
-        let frame = four_byte_frame();
-        let options = Options {
-            quiet: 2,
-            ..Options::default()
-        };
-        bench_decode_only(&options, &frame, &[frame.len()], "raw").expect("four bytes decode");
+        with_deadline("a_known_size_decodes_into_exactly_that_much", move || {
+            let frame = four_byte_frame();
+            let options = Options {
+                quiet: 2,
+                ..Options::default()
+            };
+            bench_decode_only(&options, &frame, &[frame.len()], "raw").expect("four bytes decode");
+        });
     }
 
     fn two_byte_frame() -> Vec<u8> {
@@ -713,7 +762,7 @@ mod tests {
         let raw = (u32::from(len) << 3) | 1;
         let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x20, len];
         frame.extend_from_slice(&raw.to_le_bytes()[..3]);
-        frame.extend(std::iter::repeat(b'A').take(usize::from(len)));
+        frame.extend(std::iter::repeat_n(b'A', usize::from(len)));
         frame
     }
 
@@ -1221,112 +1270,122 @@ mod tests {
 
     #[test]
     fn find_decompressed_size_walks_and_rejects_boundaries() {
-        assert_eq!(4, find_decompressed_size(&four_byte_frame()).unwrap());
-        assert_eq!(2, find_decompressed_size(&two_byte_frame()).unwrap());
-        assert_eq!(100, find_decompressed_size(&rle_frame()).unwrap());
-        assert_eq!(3, find_decompressed_size(&multi_block_frame()).unwrap());
-        assert_eq!(4, find_decompressed_size(&checksum_byte_frame()).unwrap());
+        with_deadline(
+            "find_decompressed_size_walks_and_rejects_boundaries",
+            move || {
+                assert_eq!(4, find_decompressed_size(&four_byte_frame()).unwrap());
+                assert_eq!(2, find_decompressed_size(&two_byte_frame()).unwrap());
+                assert_eq!(100, find_decompressed_size(&rle_frame()).unwrap());
+                assert_eq!(3, find_decompressed_size(&multi_block_frame()).unwrap());
+                assert_eq!(4, find_decompressed_size(&checksum_byte_frame()).unwrap());
 
-        let mut mixed = four_byte_frame();
-        mixed.extend_from_slice(&skippable(&[]));
-        mixed.extend_from_slice(&skippable(&[7, 8, 9]));
-        mixed.extend_from_slice(&two_byte_frame());
-        assert_eq!(6, find_decompressed_size(&mixed).unwrap());
-        assert_eq!(0, find_decompressed_size(&skippable(&[])).unwrap());
-        assert_eq!(0, find_decompressed_size(&skippable(&[1, 2, 3])).unwrap());
+                let mut mixed = four_byte_frame();
+                mixed.extend_from_slice(&skippable(&[]));
+                mixed.extend_from_slice(&skippable(&[7, 8, 9]));
+                mixed.extend_from_slice(&two_byte_frame());
+                assert_eq!(6, find_decompressed_size(&mixed).unwrap());
+                assert_eq!(0, find_decompressed_size(&skippable(&[])).unwrap());
+                assert_eq!(0, find_decompressed_size(&skippable(&[1, 2, 3])).unwrap());
 
-        let error = find_decompressed_size(&skippable(&[1, 2, 3])[..7]).unwrap_err();
-        assert_eq!(32, error.code);
-        assert_eq!(
-            "Error while trying to assess decompressed size: data may be invalid",
-            error.message
-        );
-        let mut truncated_skippable = vec![0x50, 0x2a, 0x4d, 0x18, 5, 0, 0, 0];
-        truncated_skippable.extend_from_slice(&[0, 0]);
-        assert_eq!(
-            32,
-            find_decompressed_size(&truncated_skippable)
-                .unwrap_err()
-                .code
-        );
-        assert_eq!(
-            32,
-            find_decompressed_size(&reserved_block_frame())
-                .unwrap_err()
-                .code
-        );
-        assert_eq!(32, find_decompressed_size(&[0u8; 8]).unwrap_err().code);
-        let mut trailing = four_byte_frame();
-        trailing.push(0);
-        assert_eq!(32, find_decompressed_size(&trailing).unwrap_err().code);
-        let mut overflow = frame_with_fcs(u64::MAX);
-        overflow.extend_from_slice(&four_byte_frame());
-        let error = find_decompressed_size(&overflow).unwrap_err();
-        assert_eq!(32, error.code);
-        assert_eq!(
-            "Error while trying to assess decompressed size: data may be invalid",
-            error.message
+                let error = find_decompressed_size(&skippable(&[1, 2, 3])[..7]).unwrap_err();
+                assert_eq!(32, error.code);
+                assert_eq!(
+                    "Error while trying to assess decompressed size: data may be invalid",
+                    error.message
+                );
+                let mut truncated_skippable = vec![0x50, 0x2a, 0x4d, 0x18, 5, 0, 0, 0];
+                truncated_skippable.extend_from_slice(&[0, 0]);
+                assert_eq!(
+                    32,
+                    find_decompressed_size(&truncated_skippable)
+                        .unwrap_err()
+                        .code
+                );
+                assert_eq!(
+                    32,
+                    find_decompressed_size(&reserved_block_frame())
+                        .unwrap_err()
+                        .code
+                );
+                assert_eq!(32, find_decompressed_size(&[0u8; 8]).unwrap_err().code);
+                let mut trailing = four_byte_frame();
+                trailing.push(0);
+                assert_eq!(32, find_decompressed_size(&trailing).unwrap_err().code);
+                let mut overflow = frame_with_fcs(u64::MAX);
+                overflow.extend_from_slice(&four_byte_frame());
+                let error = find_decompressed_size(&overflow).unwrap_err();
+                assert_eq!(32, error.code);
+                assert_eq!(
+                    "Error while trying to assess decompressed size: data may be invalid",
+                    error.message
+                );
+            },
         );
     }
 
     #[test]
     fn frame_size_walks_raw_rle_multi_block_and_checksum_frames() {
-        let raw = four_byte_frame();
-        let (header, header_size) = header_of(&raw);
-        assert_eq!(raw.len(), frame_size(&raw, header_size, &header).unwrap());
+        with_deadline(
+            "frame_size_walks_raw_rle_multi_block_and_checksum_frames",
+            move || {
+                let raw = four_byte_frame();
+                let (header, header_size) = header_of(&raw);
+                assert_eq!(raw.len(), frame_size(&raw, header_size, &header).unwrap());
 
-        let two = two_byte_frame();
-        let (header, header_size) = header_of(&two);
-        assert_eq!(two.len(), frame_size(&two, header_size, &header).unwrap());
+                let two = two_byte_frame();
+                let (header, header_size) = header_of(&two);
+                assert_eq!(two.len(), frame_size(&two, header_size, &header).unwrap());
 
-        let rle = rle_frame();
-        let (header, header_size) = header_of(&rle);
-        assert_eq!(10, frame_size(&rle, header_size, &header).unwrap());
+                let rle = rle_frame();
+                let (header, header_size) = header_of(&rle);
+                assert_eq!(10, frame_size(&rle, header_size, &header).unwrap());
 
-        let multi = multi_block_frame();
-        let (header, header_size) = header_of(&multi);
-        assert_eq!(15, frame_size(&multi, header_size, &header).unwrap());
+                let multi = multi_block_frame();
+                let (header, header_size) = header_of(&multi);
+                assert_eq!(15, frame_size(&multi, header_size, &header).unwrap());
 
-        let empty = frame_with_fcs(4);
-        let (header, header_size) = header_of(&empty);
-        assert_eq!(16, frame_size(&empty, header_size, &header).unwrap());
+                let empty = frame_with_fcs(4);
+                let (header, header_size) = header_of(&empty);
+                assert_eq!(16, frame_size(&empty, header_size, &header).unwrap());
 
-        let checksum = checksum_byte_frame();
-        let (header, header_size) = header_of(&checksum);
-        assert_eq!(17, frame_size(&checksum, header_size, &header).unwrap());
-        let error = frame_size(&checksum[..16], header_size, &header).unwrap_err();
-        assert_eq!(32, error.code);
-        assert_eq!(
-            "Error while trying to assess decompressed size: data may be invalid",
-            error.message
-        );
+                let checksum = checksum_byte_frame();
+                let (header, header_size) = header_of(&checksum);
+                assert_eq!(17, frame_size(&checksum, header_size, &header).unwrap());
+                let error = frame_size(&checksum[..16], header_size, &header).unwrap_err();
+                assert_eq!(32, error.code);
+                assert_eq!(
+                    "Error while trying to assess decompressed size: data may be invalid",
+                    error.message
+                );
 
-        let reserved = reserved_block_frame();
-        let (header, header_size) = header_of(&reserved);
-        assert_eq!(
-            32,
-            frame_size(&reserved, header_size, &header)
-                .unwrap_err()
-                .code
-        );
+                let reserved = reserved_block_frame();
+                let (header, header_size) = header_of(&reserved);
+                assert_eq!(
+                    32,
+                    frame_size(&reserved, header_size, &header)
+                        .unwrap_err()
+                        .code
+                );
 
-        let truncated_frame = four_byte_frame();
-        let truncated = &truncated_frame[..6];
-        let (header, header_size) = header_of(truncated);
-        assert_eq!(
-            32,
-            frame_size(truncated, header_size, &header)
-                .unwrap_err()
-                .code
-        );
+                let truncated_frame = four_byte_frame();
+                let truncated = &truncated_frame[..6];
+                let (header, header_size) = header_of(truncated);
+                assert_eq!(
+                    32,
+                    frame_size(truncated, header_size, &header)
+                        .unwrap_err()
+                        .code
+                );
 
-        let oversized = oversized_block();
-        let (header, header_size) = header_of(&oversized);
-        assert_eq!(
-            32,
-            frame_size(&oversized, header_size, &header)
-                .unwrap_err()
-                .code
+                let oversized = oversized_block();
+                let (header, header_size) = header_of(&oversized);
+                assert_eq!(
+                    32,
+                    frame_size(&oversized, header_size, &header)
+                        .unwrap_err()
+                        .code
+                );
+            },
         );
     }
 
@@ -1349,25 +1408,30 @@ mod tests {
 
     #[test]
     fn decoded_size_equal_to_remaining_capacity_falls_through_to_the_zero_check() {
-        let first = frame_with_fcs(usize::MAX as u64 - 5);
-        let second = frame_with_fcs(5);
-        let third = frame_with_fcs(0);
-        let mut buffer = first.clone();
-        buffer.extend_from_slice(&second);
-        buffer.extend_from_slice(&third);
-        let options = Options {
-            quiet: 2,
-            ..Options::default()
-        };
-        let error = bench_decode_only(
-            &options,
-            &buffer,
-            &[first.len(), second.len(), third.len()],
-            "boundary",
-        )
-        .unwrap_err();
-        assert_eq!(30, error.code);
-        assert_eq!("decompression error", error.message);
+        with_deadline(
+            "decoded_size_equal_to_remaining_capacity_falls_through_to_the_zero_check",
+            move || {
+                let first = frame_with_fcs(usize::MAX as u64 - 5);
+                let second = frame_with_fcs(5);
+                let third = frame_with_fcs(0);
+                let mut buffer = first.clone();
+                buffer.extend_from_slice(&second);
+                buffer.extend_from_slice(&third);
+                let options = Options {
+                    quiet: 2,
+                    ..Options::default()
+                };
+                let error = bench_decode_only(
+                    &options,
+                    &buffer,
+                    &[first.len(), second.len(), third.len()],
+                    "boundary",
+                )
+                .unwrap_err();
+                assert_eq!(30, error.code);
+                assert_eq!("decompression error", error.message);
+            },
+        );
     }
 
     #[test]
@@ -1427,19 +1491,24 @@ mod tests {
 
     #[test]
     fn run_reports_errors_from_decode_only_benchmarks() {
-        let scratch = Scratch::new("run-invalid");
-        let file = scratch.write("bad", b"notaframe");
-        let options = Options {
-            quiet: 2,
-            bench_seconds: 0,
-            bench_decode_only: true,
-            ..Options::default()
-        };
-        let error = run(&options, &[file]).unwrap_err();
-        assert_eq!(32, error.code);
-        assert_eq!(
-            "Error while trying to assess decompressed size: data may be invalid",
-            error.message
+        with_deadline(
+            "run_reports_errors_from_decode_only_benchmarks",
+            move || {
+                let scratch = Scratch::new("run-invalid");
+                let file = scratch.write("bad", b"notaframe");
+                let options = Options {
+                    quiet: 2,
+                    bench_seconds: 0,
+                    bench_decode_only: true,
+                    ..Options::default()
+                };
+                let error = run(&options, &[file]).unwrap_err();
+                assert_eq!(32, error.code);
+                assert_eq!(
+                    "Error while trying to assess decompressed size: data may be invalid",
+                    error.message
+                );
+            },
         );
     }
 
@@ -1506,8 +1575,8 @@ mod tests {
     #[test]
     fn bench_files_prints_the_level_one_header_and_uses_file_names() {
         let scratch = Scratch::new("bench-files");
-        let a = scratch.write("a", &vec![b'A'; 50]);
-        let b = scratch.write("b", &vec![b'B'; 70]);
+        let a = scratch.write("a", &[b'A'; 50]);
+        let b = scratch.write("b", &[b'B'; 70]);
         let env = [("P_A", a.to_str().unwrap()), ("P_B", b.to_str().unwrap())];
 
         let options = probe_section("bench_files_options", &env, None);
@@ -1552,40 +1621,50 @@ mod tests {
 
     #[test]
     fn run_without_files_benchmarks_synthetic_and_separate_does_not_skip_it() {
-        let text = probe_section("run_separate_no_files", &[], None);
-        assert!(
-            text.contains("bench 1.6.0 : input 8 bytes, 0 seconds, 0 KB chunks"),
-            "{}",
-            text
-        );
-        assert!(
-            text.contains(
-                "ERR:32:Error while trying to assess decompressed size: data may be invalid"
-            ),
-            "{}",
-            text
+        with_deadline(
+            "run_without_files_benchmarks_synthetic_and_separate_does_not_skip_it",
+            move || {
+                let text = probe_section("run_separate_no_files", &[], None);
+                assert!(
+                    text.contains("bench 1.6.0 : input 8 bytes, 0 seconds, 0 KB chunks"),
+                    "{}",
+                    text
+                );
+                assert!(
+                text.contains(
+                    "ERR:32:Error while trying to assess decompressed size: data may be invalid"
+                ),
+                "{}",
+                text
+            );
+            },
         );
     }
 
     #[test]
     fn decode_only_reports_exact_sizes_and_plausible_speeds() {
-        let text = probe_section("decode_only_lines", &[], None);
-        let lines = report_lines(&text);
-        assert_eq!(3, lines.len(), "{}", text);
-        assert!(lines[0].contains(" 318 (0.943) "), "{:?}", lines[0]);
-        assert!(lines[0].contains("   0.00 MB/s "), "{:?}", lines[0]);
-        assert!(lines[0].ends_with("  dec"), "{:?}", lines[0]);
-        assert!(lines[1].ends_with("  one"), "{:?}", lines[1]);
-        assert!(lines[2].ends_with("  big"), "{:?}", lines[2]);
-        for line in lines {
-            let (compression, decompression) = speeds(line);
-            assert_eq!(0.0, compression, "{:?}", line);
-            assert!(
-                decompression > 0.0 && decompression < 1000.0,
-                "decompression speed is not plausible: {:?}",
-                line
-            );
-        }
+        with_deadline(
+            "decode_only_reports_exact_sizes_and_plausible_speeds",
+            move || {
+                let text = probe_section("decode_only_lines", &[], None);
+                let lines = report_lines(&text);
+                assert_eq!(3, lines.len(), "{}", text);
+                assert!(lines[0].contains(" 318 (0.943) "), "{:?}", lines[0]);
+                assert!(lines[0].contains("   0.00 MB/s "), "{:?}", lines[0]);
+                assert!(lines[0].ends_with("  dec"), "{:?}", lines[0]);
+                assert!(lines[1].ends_with("  one"), "{:?}", lines[1]);
+                assert!(lines[2].ends_with("  big"), "{:?}", lines[2]);
+                for line in lines {
+                    let (compression, decompression) = speeds(line);
+                    assert_eq!(0.0, compression, "{:?}", line);
+                    assert!(
+                        decompression > 0.0 && decompression < 1000.0,
+                        "decompression speed is not plausible: {:?}",
+                        line
+                    );
+                }
+            },
+        );
     }
 
     #[test]
@@ -1626,7 +1705,11 @@ mod tests {
             let expected = 100.0 / compressed;
             assert!(
                 (ratio - expected).abs() < 0.0006,
-                "ratio {ratio} should be 100/{compressed} = {expected} in {line:?}"
+                "ratio {} should be 100/{} = {} in {:?}",
+                ratio,
+                compressed,
+                expected,
+                line
             );
         }
         for line in lines {
@@ -1646,62 +1729,72 @@ mod tests {
 
     #[test]
     fn synthetic_is_deterministic_and_honours_block_size() {
-        let text = probe_section("synthetic_generator", &[], None);
-        let lines = report_lines(&text);
-        assert_eq!(3, lines.len(), "{}", text);
-        let sizes: Vec<u64> = lines
-            .iter()
-            .map(|line| line.split_whitespace().nth(1).unwrap().parse().unwrap())
-            .collect();
-        assert_eq!(
-            vec![GENERATOR_64, GENERATOR_512, GENERATOR_1000],
-            sizes,
-            "{}",
-            text
-        );
-        assert_eq!(3, text.matches("bench 1.6.0").count(), "{}", text);
+        with_deadline(
+            "synthetic_is_deterministic_and_honours_block_size",
+            move || {
+                let text = probe_section("synthetic_generator", &[], None);
+                let lines = report_lines(&text);
+                assert_eq!(3, lines.len(), "{}", text);
+                let sizes: Vec<u64> = lines
+                    .iter()
+                    .map(|line| line.split_whitespace().nth(1).unwrap().parse().unwrap())
+                    .collect();
+                assert_eq!(
+                    vec![GENERATOR_64, GENERATOR_512, GENERATOR_1000],
+                    sizes,
+                    "{}",
+                    text
+                );
+                assert_eq!(3, text.matches("bench 1.6.0").count(), "{}", text);
 
-        let chunks = probe_section("synthetic_chunks", &[], None);
-        assert!(
-            chunks.contains("bench 1.6.0 : input 2048 bytes, 0 seconds, 2 KB chunks"),
-            "{}",
-            chunks
-        );
+                let chunks = probe_section("synthetic_chunks", &[], None);
+                assert!(
+                    chunks.contains("bench 1.6.0 : input 2048 bytes, 0 seconds, 2 KB chunks"),
+                    "{}",
+                    chunks
+                );
 
-        let quiet = probe_section("synthetic_quiet", &[], None);
-        assert!(
-            quiet.is_empty(),
-            "display level 0 prints nothing: {:?}",
-            quiet
+                let quiet = probe_section("synthetic_quiet", &[], None);
+                assert!(
+                    quiet.is_empty(),
+                    "display level 0 prints nothing: {:?}",
+                    quiet
+                );
+            },
         );
     }
 
     #[test]
     fn synthetic_guard_chooses_block_size_or_ten_megabytes() {
-        let text = probe_section("synthetic_guards", &[], None);
-        assert!(
-            text.contains("bench 1.6.0 : input 8 bytes, 0 seconds, 0 KB chunks"),
-            "{}",
-            text
-        );
-        assert!(
-            text.contains(
-                "SMALL:32:Error while trying to assess decompressed size: data may be invalid"
-            ),
-            "{}",
-            text
-        );
-        assert!(
-            text.contains("bench 1.6.0 : input 10000000 bytes, 0 seconds, 0 KB chunks"),
-            "{}",
-            text
-        );
-        assert!(
-            text.contains(
-                "ZERO:32:Error while trying to assess decompressed size: data may be invalid"
-            ),
-            "{}",
-            text
+        with_deadline(
+            "synthetic_guard_chooses_block_size_or_ten_megabytes",
+            move || {
+                let text = probe_section("synthetic_guards", &[], None);
+                assert!(
+                    text.contains("bench 1.6.0 : input 8 bytes, 0 seconds, 0 KB chunks"),
+                    "{}",
+                    text
+                );
+                assert!(
+                text.contains(
+                    "SMALL:32:Error while trying to assess decompressed size: data may be invalid"
+                ),
+                "{}",
+                text
+            );
+                assert!(
+                    text.contains("bench 1.6.0 : input 10000000 bytes, 0 seconds, 0 KB chunks"),
+                    "{}",
+                    text
+                );
+                assert!(
+                text.contains(
+                    "ZERO:32:Error while trying to assess decompressed size: data may be invalid"
+                ),
+                "{}",
+                text
+            );
+            },
         );
     }
 

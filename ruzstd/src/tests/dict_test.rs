@@ -457,7 +457,7 @@ fn formatted_dictionary_loads_its_entropy_tables() {
 }
 
 /// Deterministic pseudo-random source used to pin the exact bytes of the raw dictionary builder.
-#[cfg(all(feature = "dict_builder", feature = "std"))]
+#[cfg(all(test, feature = "dict_builder", feature = "std"))]
 fn raw_dict_source_5000() -> alloc::vec::Vec<u8> {
     use alloc::vec::Vec;
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -699,8 +699,7 @@ fn finalize_dictionary_pins_layout_padding_and_id() {
             );
             let parsed = Dictionary::decode_dict(&dict)
                 .unwrap_or_else(|e| panic!("content.len()={} does not parse: {:?}", len, e));
-            let mut expected_content = Vec::new();
-            expected_content.resize(8usize.saturating_sub(len), 0);
+            let mut expected_content = alloc::vec![0u8; 8usize.saturating_sub(len)];
             expected_content.extend_from_slice(&content);
             assert_eq!(expected_content, parsed.dict_content);
             assert_eq!([1, 4, 8], parsed.offset_hist);

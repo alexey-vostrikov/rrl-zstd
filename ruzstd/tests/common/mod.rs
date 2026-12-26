@@ -29,7 +29,7 @@ where
             std::process::exit(101);
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            panic!("{what}: worker thread sent no result")
+            panic!("{}: worker thread sent no result", what)
         }
     }
 }

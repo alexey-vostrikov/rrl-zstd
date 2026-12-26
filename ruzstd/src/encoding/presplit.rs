@@ -349,10 +349,12 @@ mod tests {
     /// past to cross the threshold. The reference returns the whole block here too.
     #[test]
     fn a_uniform_block_is_not_split() {
-        let mut block = alloc::vec![0u8; 128 << 10];
-        fill_uniform(&mut block);
-        let mut splitter = PreSplitter::new();
-        assert_eq!(splitter.split_block(&block, 4), 128 << 10);
+        crate::tests::with_watchdog("a_uniform_block_is_not_split", || {
+            let mut block = alloc::vec![0u8; 128 << 10];
+            fill_uniform(&mut block);
+            let mut splitter = PreSplitter::new();
+            assert_eq!(splitter.split_block(&block, 4), 128 << 10);
+        });
     }
 
     /// `fromBorders` pins the same two blocks against the reference's own answers.
@@ -386,17 +388,22 @@ mod tests {
     /// automatic path can derive - the coarse levels sample less but see the same discontinuity.
     #[test]
     fn a_content_change_splits_in_the_middle_at_every_level() {
-        let mut block = alloc::vec![0u8; 128 << 10];
-        fill_switch(&mut block);
-        for level in 1..=4u8 {
-            let mut splitter = PreSplitter::new();
-            assert_eq!(
-                splitter.split_block(&block, level),
-                64 << 10,
-                "split level {}",
-                level
-            );
-        }
+        crate::tests::with_watchdog(
+            "a_content_change_splits_in_the_middle_at_every_level",
+            || {
+                let mut block = alloc::vec![0u8; 128 << 10];
+                fill_switch(&mut block);
+                for level in 1..=4u8 {
+                    let mut splitter = PreSplitter::new();
+                    assert_eq!(
+                        splitter.split_block(&block, level),
+                        64 << 10,
+                        "split level {}",
+                        level
+                    );
+                }
+            },
+        );
     }
 
     /// `splitLevels[]`, checked variant by variant against the reference's own table
@@ -445,13 +452,15 @@ mod tests {
     /// comparison - both are properties the block loop relies on.
     #[test]
     fn a_split_lands_on_a_chunk_boundary_inside_the_block() {
-        let mut block = alloc::vec![0u8; 128 << 10];
-        fill_switch(&mut block);
-        let mut splitter = PreSplitter::new();
-        let split = splitter.split_block(&block, 4);
-        assert!(split < block.len(), "changing content must produce a split");
-        assert_eq!(split % CHUNK_SIZE, 0);
-        assert!(split >= CHUNK_SIZE);
+        crate::tests::with_watchdog("a_split_lands_on_a_chunk_boundary_inside_the_block", || {
+            let mut block = alloc::vec![0u8; 128 << 10];
+            fill_switch(&mut block);
+            let mut splitter = PreSplitter::new();
+            let split = splitter.split_block(&block, 4);
+            assert!(split < block.len(), "changing content must produce a split");
+            assert_eq!(split % CHUNK_SIZE, 0);
+            assert!(split >= CHUNK_SIZE);
+        });
     }
 
     /// A block whose first and last 512-byte border segments are all `A`/`B`, and whose middle
@@ -533,26 +542,31 @@ mod tests {
     /// reference's `ZSTD_splitBlock` on the same bytes.
     #[test]
     fn the_chunk_walk_decrements_the_penalty_and_stops_it_at_zero() {
-        let mut block = alloc::vec![0u8; 128 << 10];
-        let q = 2 * CHUNK_SIZE;
-        fill_chunks_ab(&mut block, &[(q + CHUNK_SIZE / 2, q + CHUNK_SIZE)]);
-        for level in 1..=4u8 {
-            let mut splitter = PreSplitter::new();
-            assert_eq!(
-                splitter.split_block(&block, level),
-                16 << 10,
-                "level {}",
-                level
-            );
-        }
+        crate::tests::with_watchdog(
+            "the_chunk_walk_decrements_the_penalty_and_stops_it_at_zero",
+            || {
+                let mut block = alloc::vec![0u8; 128 << 10];
+                let q = 2 * CHUNK_SIZE;
+                fill_chunks_ab(&mut block, &[(q + CHUNK_SIZE / 2, q + CHUNK_SIZE)]);
+                for level in 1..=4u8 {
+                    let mut splitter = PreSplitter::new();
+                    assert_eq!(
+                        splitter.split_block(&block, level),
+                        16 << 10,
+                        "level {}",
+                        level
+                    );
+                }
 
-        let five = 5 * CHUNK_SIZE;
-        fill_chunks_ab(&mut block, &[(five + 4750, five + CHUNK_SIZE)]);
-        let mut splitter = PreSplitter::new();
-        assert_eq!(
-            splitter.split_block(&block, 4),
-            128 << 10,
-            "penalty must not go below zero"
+                let five = 5 * CHUNK_SIZE;
+                fill_chunks_ab(&mut block, &[(five + 4750, five + CHUNK_SIZE)]);
+                let mut splitter = PreSplitter::new();
+                assert_eq!(
+                    splitter.split_block(&block, 4),
+                    128 << 10,
+                    "penalty must not go below zero"
+                );
+            },
         );
     }
 
@@ -561,35 +575,40 @@ mod tests {
     /// `16383/16384/16385` at the second, and a single trailing `B` at 131071 is not a cut.
     #[test]
     fn the_chunk_walk_cuts_around_chunk_boundaries_like_the_reference() {
-        let mut block = alloc::vec![0u8; 128 << 10];
-        for &(at, expected) in &[
-            (0usize, 128 << 10),
-            (8191, 8 << 10),
-            (8192, 8 << 10),
-            (8193, 8 << 10),
-            (16383, 16 << 10),
-            (16384, 16 << 10),
-            (16385, 16 << 10),
-            (24576, 24 << 10),
-            (32768, 32 << 10),
-            (57344, 56 << 10),
-            (122879, 120 << 10),
-            (122880, 120 << 10),
-            (131071, 128 << 10),
-            (131072, 128 << 10),
-        ] {
-            block.fill(b'A');
-            if at < block.len() {
-                block[at..].fill(b'B');
-            }
-            let mut splitter = PreSplitter::new();
-            assert_eq!(
-                splitter.split_block(&block, 4),
-                expected,
-                "change at {}",
-                at
-            );
-        }
+        crate::tests::with_watchdog(
+            "the_chunk_walk_cuts_around_chunk_boundaries_like_the_reference",
+            || {
+                let mut block = alloc::vec![0u8; 128 << 10];
+                for &(at, expected) in &[
+                    (0usize, 128 << 10),
+                    (8191, 8 << 10),
+                    (8192, 8 << 10),
+                    (8193, 8 << 10),
+                    (16383, 16 << 10),
+                    (16384, 16 << 10),
+                    (16385, 16 << 10),
+                    (24576, 24 << 10),
+                    (32768, 32 << 10),
+                    (57344, 56 << 10),
+                    (122879, 120 << 10),
+                    (122880, 120 << 10),
+                    (131071, 128 << 10),
+                    (131072, 128 << 10),
+                ] {
+                    block.fill(b'A');
+                    if at < block.len() {
+                        block[at..].fill(b'B');
+                    }
+                    let mut splitter = PreSplitter::new();
+                    assert_eq!(
+                        splitter.split_block(&block, 4),
+                        expected,
+                        "change at {}",
+                        at
+                    );
+                }
+            },
+        );
     }
 
     /// The `by_chunks` loop only compares complete 8 KiB chunks: the exact `len == CHUNK_SIZE`
@@ -598,36 +617,41 @@ mod tests {
     /// the three-chunk boundary are checked as well.
     #[test]
     fn the_chunk_walk_handles_chunk_size_boundaries_and_odd_lengths() {
-        const C: usize = CHUNK_SIZE;
-        let make = |len: usize, switch: usize| {
-            let mut block = alloc::vec![b'A'; len];
-            let start = switch * C;
-            if start < len {
-                let end = core::cmp::min(start + C, len);
-                block[start..end].fill(b'B');
-            }
-            block
-        };
-        for &(len, switch, expected) in &[
-            (C, 1usize, C),
-            (C + 1, 1, C + 1),
-            (2 * C - 1, 1, 2 * C - 1),
-            (2 * C, 1, C),
-            (2 * C + 1, 1, C),
-            (3 * C - 1, 2, 3 * C - 1),
-            (3 * C, 2, 2 * C),
-            (3 * C + 1, 2, 2 * C),
-        ] {
-            let block = make(len, switch);
-            let mut splitter = PreSplitter::new();
-            assert_eq!(
-                splitter.split_block(&block, 4),
-                expected,
-                "length {}, change in chunk {}",
-                len,
-                switch
-            );
-        }
+        crate::tests::with_watchdog(
+            "the_chunk_walk_handles_chunk_size_boundaries_and_odd_lengths",
+            || {
+                const C: usize = CHUNK_SIZE;
+                let make = |len: usize, switch: usize| {
+                    let mut block = alloc::vec![b'A'; len];
+                    let start = switch * C;
+                    if start < len {
+                        let end = core::cmp::min(start + C, len);
+                        block[start..end].fill(b'B');
+                    }
+                    block
+                };
+                for &(len, switch, expected) in &[
+                    (C, 1usize, C),
+                    (C + 1, 1, C + 1),
+                    (2 * C - 1, 1, 2 * C - 1),
+                    (2 * C, 1, C),
+                    (2 * C + 1, 1, C),
+                    (3 * C - 1, 2, 3 * C - 1),
+                    (3 * C, 2, 2 * C),
+                    (3 * C + 1, 2, 2 * C),
+                ] {
+                    let block = make(len, switch);
+                    let mut splitter = PreSplitter::new();
+                    assert_eq!(
+                        splitter.split_block(&block, 4),
+                        expected,
+                        "length {}, change in chunk {}",
+                        len,
+                        switch
+                    );
+                }
+            },
+        );
     }
 
     /// `distance`, `merge` and `clear` on fingerprints with hand-filled counts. The L1 distance is

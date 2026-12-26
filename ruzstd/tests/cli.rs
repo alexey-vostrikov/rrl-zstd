@@ -77,6 +77,11 @@ fn run_program(program: &Path, dir: &Path, args: &[&str], stdin: Option<&[u8]>) 
     run_program_env(program, dir, args, stdin, &[])
 }
 
+/// How long one child process may run before the suite calls it stuck. The slowest CLI test
+/// finishes in a few seconds; a pool mutation leaves the process waiting on a worker or a condvar
+/// forever, and that has to fail the test rather than sit until the 300 s runner ceiling.
+const RUN_DEADLINE_SECS: u64 = 20;
+
 /// The same, with `ZSTD_CLEVEL` explicitly removed and the given environment applied. The removal
 /// is not cosmetic: a developer with the variable exported would otherwise change every frame the
 /// suite writes.
@@ -99,89 +104,127 @@ fn run_program_env(
     // end-of-file rather than inherit the test runner's terminal.
     command.stdin(Stdio::piped());
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    run_command_bounded(command, args, stdin, RUN_DEADLINE_SECS)
+}
+
+/// Run `program` with `args` in `dir`, feeding `stdin` from its own thread, with a deadline.
+///
+/// A mutation can turn a listing walk into an endless seek loop or leave the worker pool waiting
+/// forever on a result. Killing the child and exiting 101 turns that hang into a failed test in
+/// seconds instead of a 300 s runner timeout, and exiting the test process stops any other test's
+/// stuck child from holding the suite open as well.
+fn run_bounded(
+    program: &Path,
+    dir: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    seconds: u64,
+) -> Output {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(dir)
+        .env_remove("ZSTD_CLEVEL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    run_command_bounded(command, args, stdin, seconds)
+}
+
+/// The bounded run with a file as the child's standard input. An open directory arrives at the
+/// child as a descriptor whose reads fail with EISDIR, which is how a pool run is made to fail on
+/// its first source read while its workers are already waiting.
+fn run_bounded_stdin_file(
+    program: &Path,
+    dir: &Path,
+    args: &[&str],
+    stdin_path: &Path,
+    seconds: u64,
+) -> Output {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(dir)
+        .env_remove("ZSTD_CLEVEL")
+        .stdin(Stdio::from(
+            fs::File::open(stdin_path).expect("the stdin file must open"),
+        ))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    run_command_bounded(command, args, None, seconds)
+}
+
+/// The common bounded runner: drains both pipes, writes `stdin` on its own thread, polls
+/// `try_wait` every 20 ms, and on expiry kills the child, names it and exits 101.
+fn run_command_bounded(
+    mut command: Command,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    seconds: u64,
+) -> Output {
     let mut child = command.spawn().expect("the binary must spawn");
-    let mut child_stdin = child.stdin.take().expect("piped stdin");
-    // The payload is written from its own thread while `wait_with_output` drains stdout and
-    // stderr. Writing it inline deadlocks as soon as both pipes fill: the child stops reading
-    // because its output cannot leave, and this thread stops writing because its input cannot
-    // enter. `adapt_gives_the_frame_the_reference_window` feeds a 2 MiB frame that way and hung
-    // the whole suite for minutes rather than failing.
-    let output = std::thread::scope(|scope| {
+    let child_stdin = child.stdin.take();
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    std::thread::scope(|scope| {
         let writer = scope.spawn(move || {
-            if let Some(bytes) = stdin {
-                use std::io::Write;
-                // A refusal test feeds stdin to a binary that is supposed to reject its
-                // arguments and exit immediately (`--patch-from` with no `--stream-size` is
-                // code 42). Whether the write lands before that exit is a race: under a
-                // loaded test run the child wins, the pipe closes, and `write_all` returns
-                // BrokenPipe. That is the refusal happening, not a failure of this helper -
-                // the test asserts on the exit code and the message, which still arrive.
-                if let Err(error) = child_stdin.write_all(bytes) {
-                    assert_eq!(
-                        std::io::ErrorKind::BrokenPipe,
-                        error.kind(),
-                        "writing stdin failed: {}",
-                        error
-                    );
+            if let Some(mut child_stdin) = child_stdin {
+                if let Some(bytes) = stdin {
+                    use std::io::Write;
+                    // A refusal test feeds stdin to a binary that is supposed to reject its
+                    // arguments and exit immediately (`--patch-from` with no `--stream-size` is
+                    // code 42). Whether the write lands before that exit is a race: under a
+                    // loaded test run the child wins, the pipe closes, and `write_all` returns
+                    // BrokenPipe. That is the refusal happening, not a failure of this helper -
+                    // the test asserts on the exit code and the message, which still arrive.
+                    if let Err(error) = child_stdin.write_all(bytes) {
+                        assert_eq!(
+                            std::io::ErrorKind::BrokenPipe,
+                            error.kind(),
+                            "writing stdin failed: {}",
+                            error
+                        );
+                    }
                 }
+                // Closed here rather than at drop: a `-d` with no input must see end-of-file,
+                // not wait.
+                drop(child_stdin);
             }
-            // Closed here rather than at drop: a `-d` with no input must see end-of-file, not wait.
-            drop(child_stdin);
         });
-        let output = child.wait_with_output().expect("the binary must finish");
-        writer.join().expect("the stdin writer must not panic");
-        output
-    });
-    output
+        let out_reader = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut stdout, &mut bytes).expect("read child stdout");
+            bytes
+        });
+        let err_reader = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut stderr, &mut bytes).expect("read child stderr");
+            bytes
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("wait for binary") {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                eprintln!("child did not finish within {seconds}s: {args:?}");
+                std::process::exit(101);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let _ = writer.join();
+        Output {
+            status,
+            stdout: out_reader.join().expect("stdout reader"),
+            stderr: err_reader.join().expect("stderr reader"),
+        }
+    })
 }
 
 fn run(scratch: &Scratch, args: &[&str]) -> Output {
     run_in(&scratch.path, args, None)
-}
-
-/// Run the binary with a deadline. A mutation can turn the listing walk into an endless seek loop;
-/// killing the child turns that hang into a failing test instead of a runner timeout.
-fn run_bounded(scratch: &Scratch, args: &[&str]) -> Output {
-    let mut child = Command::new(zstd())
-        .args(args)
-        .current_dir(&scratch.path)
-        .env_remove("ZSTD_CLEVEL")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the binary must spawn");
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let out_reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut stdout, &mut bytes).unwrap();
-        bytes
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut stderr, &mut bytes).unwrap();
-        bytes
-    });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("wait for binary") {
-            break status;
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = out_reader.join();
-            let _ = err_reader.join();
-            panic!("listing did not finish within 10s: {:?}", args);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    };
-    Output {
-        status,
-        stdout: out_reader.join().expect("stdout reader"),
-        stderr: err_reader.join().expect("stderr reader"),
-    }
 }
 
 fn code(output: &Output) -> i32 {
@@ -1286,6 +1329,132 @@ fn the_frame_does_not_depend_on_the_worker_count() {
     }
 }
 
+/// The worker pool is a client path too: a file and a pipe with several jobs, run at `-T1`,
+/// `-T2` and `-T4` under a deadline. The job layout (`-B512K`) gives three full jobs and one short
+/// last job, so the coordinator's buffer pool, job-index counter, ordered writer and tail copy all
+/// execute, and the frame stays identical across worker counts.
+#[test]
+fn the_multithreaded_pool_writes_file_and_pipe_jobs_under_a_deadline() {
+    let scratch = Scratch::new("mt-pool-bounded");
+    let len = 3 * 512 * 1024 + 123;
+    let path = scratch.input("big", len);
+    let data = fs::read(&path).unwrap();
+
+    let mut file_frames = Vec::new();
+    for threads in ["1", "2", "4"] {
+        let flag = format!("-T{threads}");
+        let output = run_bounded(
+            Path::new(zstd()),
+            &scratch.path,
+            &["-1", "-B512K", &flag, "-q", "-c", "big"],
+            None,
+            20,
+        );
+        assert_eq!(0, code(&output), "-T{threads} file: {}", stderr(&output));
+        file_frames.push(output.stdout);
+    }
+    assert_eq!(
+        file_frames[0], file_frames[1],
+        "-T2 must write the same frame as -T1 for a file"
+    );
+    assert_eq!(
+        file_frames[0], file_frames[2],
+        "-T4 must write the same frame as -T1 for a file"
+    );
+    let decoded = run_bounded(
+        Path::new(zstd()),
+        &scratch.path,
+        &["-d", "-q", "-c"],
+        Some(&file_frames[2]),
+        20,
+    );
+    assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+    assert_eq!(
+        data, decoded.stdout,
+        "the file frame must decode to the input"
+    );
+
+    let mut pipe_frames = Vec::new();
+    for threads in ["1", "2", "4"] {
+        let flag = format!("-T{threads}");
+        let output = run_bounded(
+            Path::new(zstd()),
+            &scratch.path,
+            &["-1", "-B512K", &flag, "-q", "-c"],
+            Some(&data),
+            20,
+        );
+        assert_eq!(0, code(&output), "-T{threads} pipe: {}", stderr(&output));
+        pipe_frames.push(output.stdout);
+    }
+    assert_eq!(
+        pipe_frames[0], pipe_frames[1],
+        "-T2 must write the same frame as -T1 for a pipe"
+    );
+    assert_eq!(
+        pipe_frames[0], pipe_frames[2],
+        "-T4 must write the same frame as -T1 for a pipe"
+    );
+    let decoded = run_bounded(
+        Path::new(zstd()),
+        &scratch.path,
+        &["-d", "-q", "-c"],
+        Some(&pipe_frames[2]),
+        20,
+    );
+    assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+    assert_eq!(
+        data, decoded.stdout,
+        "the pipe frame must decode to the input"
+    );
+}
+
+/// A pool run that fails mid-frame must wake and join its workers rather than leaving them waiting
+/// on the work queue. A large incompressible output fails inside the ordered writer on `/dev/full`;
+/// a directory on standard input fails on the coordinator's first source read while two workers
+/// are already spawned. Both exits go through `StopOnDrop`, and both are bounded so a mutation
+/// that forgets to stop the pool fails the test instead of hanging it.
+#[test]
+fn the_multithreaded_pool_stops_workers_on_output_and_input_errors() {
+    let scratch = Scratch::new("mt-pool-errors");
+    let mut state = 0x1234_5678u32;
+    let noisy: Vec<u8> = (0..1_200_000)
+        .map(|_| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 8) as u8
+        })
+        .collect();
+    fs::write(scratch.file("noisy"), &noisy).unwrap();
+
+    let write_failure = run_bounded(
+        Path::new(zstd()),
+        &scratch.path,
+        &["-T2", "-B512K", "-1", "-f", "noisy", "-o", "/dev/full"],
+        None,
+        20,
+    );
+    assert_eq!(1, code(&write_failure), "{}", stderr(&write_failure));
+    assert!(
+        stderr(&write_failure).contains("cannot write the output"),
+        "{}",
+        stderr(&write_failure)
+    );
+
+    let input_failure = run_bounded_stdin_file(
+        Path::new(zstd()),
+        &scratch.path,
+        &["-T2", "-B512K", "-q", "-c", "-"],
+        &scratch.path,
+        20,
+    );
+    assert_eq!(1, code(&input_failure), "{}", stderr(&input_failure));
+    assert!(
+        stderr(&input_failure).contains("cannot read the input"),
+        "{}",
+        stderr(&input_failure)
+    );
+}
+
 /// The reference reads `ZSTD_CLEVEL` and lets the command line override it (lines 178-190).
 ///
 /// This build does not read the variable, and says so by failing rather than by compressing at a
@@ -1726,22 +1895,7 @@ fn progress_is_printed_only_when_asked_for_or_on_a_console() {
     let data = scratch.input("in.bin", 70000);
     let bytes = fs::read(&data).unwrap();
 
-    let run_stdin = |args: &[&str]| {
-        let mut command = Command::new(zstd());
-        command.args(args).current_dir(&scratch.path);
-        command.stdin(Stdio::piped());
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = command.spawn().expect("spawn");
-        use std::io::Write as _;
-        child
-            .stdin
-            .as_mut()
-            .expect("stdin")
-            .write_all(&bytes)
-            .expect("write");
-        drop(child.stdin.take());
-        child.wait_with_output().expect("wait")
-    };
+    let run_stdin = |args: &[&str]| run_in(&scratch.path, args, Some(&bytes));
 
     // Redirected stderr, no flag: the summary may appear, the meter must not.
     let quiet = run_stdin(&[]);
@@ -1997,7 +2151,13 @@ fn listing_walks_the_frame_chain_and_refuses_short_headers() {
 
     // No frame at all: incomplete, not "zero frames, fine".
     fs::write(scratch.file("empty.zst"), []).unwrap();
-    let empty = run_bounded(&scratch, &["-l", "empty.zst"]);
+    let empty = run_bounded(
+        Path::new(zstd()),
+        &scratch.path,
+        &["-l", "empty.zst"],
+        None,
+        10,
+    );
     assert_eq!(1, code(&empty), "an empty file is a failure");
     assert!(
         stderr(&empty).contains("incomplete"),
@@ -2011,7 +2171,13 @@ fn listing_walks_the_frame_chain_and_refuses_short_headers() {
         let mut short = vec![0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0];
         short.truncate(taken);
         fs::write(scratch.file("short.zst"), &short).unwrap();
-        let output = run_bounded(&scratch, &["-l", "short.zst"]);
+        let output = run_bounded(
+            Path::new(zstd()),
+            &scratch.path,
+            &["-l", "short.zst"],
+            None,
+            10,
+        );
         assert_eq!(1, code(&output), "{taken} bytes: failure");
         assert!(
             stderr(&output).contains("incomplete"),
@@ -2031,7 +2197,13 @@ fn listing_walks_the_frame_chain_and_refuses_short_headers() {
         [0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0],
     )
     .unwrap();
-    let zero = run_bounded(&scratch, &["-l", "zero.zst"]);
+    let zero = run_bounded(
+        Path::new(zstd()),
+        &scratch.path,
+        &["-l", "zero.zst"],
+        None,
+        10,
+    );
     assert_eq!(0, code(&zero), "{}", stderr(&zero));
     let row = String::from_utf8_lossy(&zero.stdout).into_owned();
     assert!(
@@ -2047,7 +2219,13 @@ fn listing_walks_the_frame_chain_and_refuses_short_headers() {
         [0x50, 0x2a, 0x4d, 0x18, 0xf8, 0xff, 0xff, 0xff],
     )
     .unwrap();
-    let large = run_bounded(&scratch, &["-l", "large.zst"]);
+    let large = run_bounded(
+        Path::new(zstd()),
+        &scratch.path,
+        &["-l", "large.zst"],
+        None,
+        10,
+    );
     assert_eq!(1, code(&large), "beyond 2^32 is a failure");
     assert!(
         stderr(&large).contains("seeked to position 4294967296"),
@@ -4352,6 +4530,53 @@ fn bench_error_levels_and_multi_file_summaries_are_exact() {
         stderr(&to_stdout).contains(" 2 files compressed :"),
         "{}",
         stderr(&to_stdout)
+    );
+}
+
+/// `-b -d` walks each frame's header and block headers to find the decoded size before timing a
+/// decode; the compression `-b` path benches the level range through `measure`.
+///
+/// A mutation that never advances the size walk (`position += frame_size` -> `*=`, or `frame_size`
+/// -> `Ok(0)`) turns this into an endless loop, so both runs carry the shared 20 s deadline. The
+/// `-i1` decode benchmark executes the positive-budget `measure` loop, and `-b1 -e1` hits the
+/// equality boundary of `level_range`.
+#[test]
+fn bench_walks_frame_sizes_and_measures_under_a_deadline() {
+    let scratch = Scratch::new("bench-walk");
+    scratch.input("src", 20_000);
+    let compressed = run(&scratch, &["-q", "-f", "src", "-o", "src.zst"]);
+    assert_eq!(0, code(&compressed), "{}", stderr(&compressed));
+
+    let decoded = run_bounded(
+        Path::new(zstd()),
+        &scratch.path,
+        &["-b", "-d", "-i1", "-q", "src.zst"],
+        None,
+        20,
+    );
+    assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+    let text = String::from_utf8_lossy(&decoded.stdout);
+    assert!(
+        text.contains("bench 1.6.0 : input ")
+            && text.contains(" 1 seconds")
+            && text.contains("-0 "),
+        "decode benchmark row: {:?}",
+        text
+    );
+
+    let level = run_bounded(
+        Path::new(zstd()),
+        &scratch.path,
+        &["-b1", "-e1", "-i0", "-q", "src"],
+        None,
+        20,
+    );
+    assert_eq!(0, code(&level), "{}", stderr(&level));
+    let row = String::from_utf8_lossy(&level.stdout);
+    assert!(
+        row.contains("bench 1.6.0 : input 20000 bytes, 0 seconds") && row.contains("-1 "),
+        "compression benchmark row: {:?}",
+        row
     );
 }
 

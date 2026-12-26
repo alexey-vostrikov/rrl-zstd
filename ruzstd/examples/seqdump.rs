@@ -38,8 +38,11 @@ fn main() {
     compressor.compress();
 
     let mut text = String::new();
-    for (literals, offset, match_len) in seqdump::take() {
-        text.push_str(&format!("{} {} {}\n", literals, offset, match_len));
+    // Four columns, matching `ZSTD_Sequence`: the last one is the repcode, or 0 for a full offset.
+    // Three columns could not show a stream that reported the same offsets and coded a third of
+    // them as repcodes the reference never writes.
+    for (literals, offset, match_len, rep) in seqdump::take() {
+        text.push_str(&format!("{} {} {} {}\n", literals, offset, match_len, rep));
     }
     print!("{text}");
     eprintln!("FRAME_SIZE={}", out.len());

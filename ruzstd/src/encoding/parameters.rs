@@ -133,6 +133,30 @@ impl Strategy {
         }
     }
 
+    /// The reference's `ZSTD_strategy` number: `fast` 1 through `btultra2` 9, zero for "none".
+    ///
+    /// Needed wherever the reference indexes on the number rather than on behaviour:
+    /// `splitLevels[]` in `ZSTD_optimalBlockSize`, `ZSTD_minLiteralsToCompress`, and the
+    /// `strategy < ZSTD_lazy` test that turns on `HUF_flags_preferRepeat`. This crate's enum has
+    /// its own order because `Lazy { depth }` covers two of the reference's values, so the
+    /// translation has to be explicit - comparing our discriminants would put `Greedy` above
+    /// `Lazy` and silently give greedy the lazy levels' literals threshold.
+    pub const fn reference_index(self) -> u32 {
+        match self {
+            Strategy::None => 0,
+            Strategy::Fast => 1,
+            Strategy::DFast => 2,
+            // `greedy`: the same loop as `lazy` with no lookahead.
+            Strategy::Greedy | Strategy::Lazy { depth: 0 } => 3,
+            Strategy::Lazy { depth: 1 } => 4,
+            Strategy::Lazy { .. } => 5,
+            Strategy::BtLazy2 => 6,
+            Strategy::BtOpt => 7,
+            Strategy::BtUltra => 8,
+            Strategy::BtUltra2 => 9,
+        }
+    }
+
     /// Whether this strategy searches a binary tree rather than a bucket chain.
     ///
     /// The one question the matcher asks to pick its search; the loop above it is shared, so
@@ -336,6 +360,31 @@ struct ReferenceRow {
     min_match: u32,
     target_length: u32,
     strategy: ReferenceStrategy,
+}
+
+/// The shortest match a row's search can actually be asked for.
+///
+/// `ZSTD_MINMATCH_MIN` is 3, but a three-byte key needs the reference's `ZSTD_hash3`, and that is not
+/// ported - `match_generator`'s `fast_hash` panics on a three-byte key instead of hashing it with
+/// another width's prime. Four is therefore the floor for the optimal parsers, which is exactly what
+/// level 17 asks for.
+///
+/// Every other strategy's search is written around `MIN_MATCH_LEN` - the fast loop and `dfast` read
+/// their keys with that constant rather than with `mls` - so those rows keep five even where a
+/// small-source row of the reference asks for four. That is a known, recorded divergence for tiny
+/// inputs, not an oversight: honouring four there would need those loops to take their key width from
+/// the row, which is a change to measure on its own.
+const fn min_match_floor(strategy: Strategy) -> u32 {
+    match strategy {
+        // Level 17 is `btopt` with `minMatch` 4, and the reference's four-byte search is what this
+        // port has. Three is the reference's own floor and `fast_hash` now implements `ZSTD_hash3`,
+        // but a three-byte *search* also needs the reference's HC3 table (`ZSTD_hash3` on a second
+        // index that `mls == 3` populates) - without it a three-byte key finds far fewer matches
+        // than the reference, which is why levels 18..22 stay refused. The floor therefore stays at
+        // four so nothing silently runs that search; see `Strategy::is_implemented`.
+        Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 => 4,
+        _ => super::match_generator::MIN_MATCH_LEN as u32,
+    }
 }
 
 /// Shorthand for the table below, so each row stays one line and reads like the C source.
@@ -632,12 +681,8 @@ impl CompressionParameters {
             }
         };
 
-        // The format's floor, not the row's number, when the row asks for 4.
-        let min_match = if row.min_match < super::match_generator::MIN_MATCH_LEN as u32 {
-            super::match_generator::MIN_MATCH_LEN
-        } else {
-            row.min_match as usize
-        };
+        // Computed below, once the strategy is known: the floor depends on it.
+        let row_min_match = row.min_match;
 
         // `nbAttempts = 1 << searchLog` counts the bucket head too, so the number of older entries
         // this store walks is one less. The field is a byte and the deepest row asks for 511
@@ -666,6 +711,12 @@ impl CompressionParameters {
             ReferenceStrategy::BtUltra => (Strategy::BtUltra, chain_depth),
             ReferenceStrategy::BtUltra2 => (Strategy::BtUltra2, chain_depth),
         };
+        let floor = min_match_floor(strategy);
+        let min_match = if row_min_match < floor {
+            floor
+        } else {
+            row_min_match
+        } as usize;
 
         Self {
             window_blocks,

@@ -23,17 +23,22 @@ pub mod seqdump {
     use alloc::vec::Vec;
     use std::sync::Mutex;
 
-    /// `(literals, offset, match_len)`, in emission order.
-    pub static SEQS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
+    /// `(literals, offset, match_len, rep)`, in emission order.
+    ///
+    /// `rep` is the `offBase` when it names a repcode and 0 when it is a full offset - the same
+    /// convention `ZSTD_Sequence.rep` uses, so the reference's own dump compares column for column.
+    /// Without it a port can report an identical offset and length stream while coding a third of
+    /// the offset symbols differently; that is exactly how a repcode divergence stayed invisible.
+    pub static SEQS: Mutex<Vec<(u32, u32, u32, u32)>> = Mutex::new(Vec::new());
 
-    pub fn push(literals: u32, offset: u32, match_len: u32) {
+    pub fn push(literals: u32, offset: u32, match_len: u32, rep: u32) {
         if let Ok(mut seqs) = SEQS.lock() {
-            seqs.push((literals, offset, match_len));
+            seqs.push((literals, offset, match_len, rep));
         }
     }
 
     #[must_use]
-    pub fn take() -> Vec<(u32, u32, u32)> {
+    pub fn take() -> Vec<(u32, u32, u32, u32)> {
         SEQS.lock()
             .map(|mut seqs| core::mem::take(&mut *seqs))
             .unwrap_or_default()
@@ -59,18 +64,34 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             // at 1 572 860, where the two encoders were emitting the same four literals and only
             // one of them said so.
             #[cfg(feature = "instrumentation")]
-            seqdump::push(literals.len() as u32, 0, 0);
+            seqdump::push(literals.len() as u32, 0, 0, 0);
         }
         Sequence::Triple {
             literals,
             offset,
             match_len,
+            off_base,
         } => {
             literals_vec.extend_from_slice(literals);
             let ll = literals.len() as u32;
-            let of = code_offset(&mut rep_offsets, offset as u32, ll);
+            // The matcher's code is authoritative - it is the reference's `offBase`, produced where
+            // the match was found. Deriving it here from the distance needs a repeat history that
+            // evolves exactly like the matcher's; it does not, across block boundaries, which cost
+            // the decoder a desynchronised history. `None` is only the hand-built test sequences.
+            let of = match off_base {
+                Some(code) => {
+                    let _ = &mut rep_offsets;
+                    code
+                }
+                None => code_offset(&mut rep_offsets, offset as u32, ll, false),
+            };
             #[cfg(feature = "instrumentation")]
-            seqdump::push(ll, offset as u32, match_len as u32);
+            seqdump::push(
+                ll,
+                offset as u32,
+                match_len as u32,
+                if of <= 3 { of } else { 0 },
+            );
             sequences.push(crate::blocks::sequence_section::Sequence {
                 ll,
                 ml: match_len as u32,
@@ -88,9 +109,14 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
     // still rolls back to raw literals when the table does not pay for itself. Skipping the
     // attempt below that bound is not the same as skipping the rollback: it saves the histogram,
     // the sort and the table description, which the size test then throws away.
-    if let Some(table) =
-        compress_literals(&literals_vec, state.last_huff_table.as_ref(), &mut writer)
-    {
+    #[cfg(feature = "instrumentation")]
+    let lit_start_len = writer.index() / 8;
+    if let Some(table) = compress_literals(
+        &literals_vec,
+        state.last_huff_table.as_ref(),
+        state.parameters.strategy,
+        &mut writer,
+    ) {
         state.last_huff_table.replace(table);
     }
 
@@ -148,6 +174,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
                 counts: &hist.ll,
                 most_frequent: hist.ll_max,
                 first: first_ll,
+                last: codes.last().map_or(0, |c| c.ll),
             },
             9,
             compare_costs,
@@ -162,6 +189,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
                 counts: &hist.ml,
                 most_frequent: hist.ml_max,
                 first: first_ml,
+                last: codes.last().map_or(0, |c| c.ml),
             },
             9,
             compare_costs,
@@ -182,12 +210,36 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
                 counts: &hist.of,
                 most_frequent: hist.of_max,
                 first: first_of,
+                last: codes.last().map_or(0, |c| c.of),
             },
             8,
             compare_costs,
             dynamic_mult,
         );
 
+        #[cfg(feature = "instrumentation")]
+        let _modes_trace = {
+            fn name(m: &FseTableMode<'_>) -> &'static str {
+                match m {
+                    FseTableMode::Predefined(_) => "pre",
+                    FseTableMode::Rle(_) => "rle",
+                    FseTableMode::RepeateLast(_) => "rep",
+                    FseTableMode::Encoded(_) => "new",
+                }
+            }
+            let byte = encode_fse_table_modes(&ll_mode, &ml_mode, &of_mode);
+            std::eprintln!(
+                "MODES nb={} mode=0x{:02x} ll={} ml={} of={} rep_ll={} rep_ml={} rep_of={}",
+                codes.len(),
+                byte,
+                name(&ll_mode),
+                name(&ml_mode),
+                name(&of_mode),
+                state.fse_tables.ll_previous.is_some(),
+                state.fse_tables.ml_previous.is_some(),
+                state.fse_tables.of_previous.is_some(),
+            );
+        };
         writer.write_bits(encode_fse_table_modes(&ll_mode, &ml_mode, &of_mode), 8);
 
         encode_table(&ll_mode, &mut writer);
@@ -387,6 +439,10 @@ struct Stream<'a> {
     most_frequent: u32,
     /// The symbol of the first sequence.
     first: u8,
+    /// The symbol of the *last* sequence. `ZSTD_buildCTable` takes one occurrence of it out of the
+    /// histogram before normalising, because the last symbol is written by the state initialisation
+    /// rather than by a transition.
+    last: u8,
 }
 
 /// `kInverseProbabilityLog256` from `zstd_compress_sequences.c`: `-log2(p / 256)` in
@@ -449,36 +505,44 @@ fn cross_entropy_cost(table: &FSETable, norm_log: u8, counts: &[u32; 256], max: 
 
 /// `ZSTD_fseBitCost`: the bits `counts` would take with `table`, or `None` when the
 /// table gives some symbol a probability of zero and cannot encode it at all.
+///
+/// The cost is not `tableLog - log2(probability)`. The reference reads it off the symbol's
+/// compression transform (`symbolTT.deltaNbBits`) and interpolates linearly inside the
+/// interval, which is an approximation of the real cost and differs from it by a few
+/// thousandths of a bit per symbol. On 288 sequences that is tens of bits, which is enough to
+/// pick a different table than the reference picks.
 fn fse_bit_cost(table: &FSETable, counts: &[u32; 256], max: usize) -> Option<usize> {
-    let log = table.acc_log() as usize;
-    // `FSE_bitCost` works from the state transitions; the same number falls out of the
-    // slot count: `tableLog - log2(probability)`. The fixed point is 1/256 of a bit, and
-    // the shift keeps the probability inside the 256-entry table when `tableLog` exceeds
-    // eight.
-    let shift = 8i32 - log as i32;
+    let log = table.acc_log() as u32;
+    let table_size = 1u32 << log;
+    let bad_cost = (log + 1) << 8;
     let mut cost: u64 = 0;
     for (symbol, &count) in counts.iter().enumerate().take(max + 1) {
         if count == 0 {
             continue;
         }
         let probability = table.probability(symbol);
-        let slots = if probability < 0 {
-            1
-        } else {
-            probability as usize
+        // `FSE_buildCTable`'s symbol transformation table, from the normalised count. `0` means
+        // the table has no slot for the symbol at all and the reference prices it at
+        // `tableLog + 1` bits, which can never pass the check below; `-1` and `1` share the
+        // "one slot" transform.
+        let delta_nb_bits = match probability {
+            0 => return None,
+            1 | -1 => (log << 16).wrapping_sub(table_size),
+            _ => {
+                let max_bits_out = log - (probability as u32 - 1).ilog2();
+                let min_state_plus = (probability as u32) << max_bits_out;
+                (max_bits_out << 16).wrapping_sub(min_state_plus)
+            }
         };
-        let norm = if shift >= 0 {
-            slots << shift as usize
-        } else {
-            slots >> (-shift) as usize
-        };
-        if norm == 0 || norm > 255 {
-            // Either the table has no slot for this symbol (it cannot encode it), or the
-            // symbol's slot count is the whole table, which no block reaching this code
-            // has - a single-symbol block is answered by RLE earlier.
+        let min_nb_bits = delta_nb_bits >> 16;
+        let threshold = (min_nb_bits + 1) << 16;
+        let delta_from_threshold = threshold.wrapping_sub(delta_nb_bits.wrapping_add(table_size));
+        let normalized = (delta_from_threshold << 8) >> log;
+        let bit_cost = (min_nb_bits + 1) * 256 - normalized;
+        if bit_cost >= bad_cost {
             return None;
         }
-        cost += count as u64 * INVERSE_PROBABILITY_LOG_256[norm] as u64;
+        cost += count as u64 * bit_cost as u64;
     }
     Some((cost >> 8) as usize)
 }
@@ -533,7 +597,16 @@ fn choose_table<'a>(
             // built at the end, and only if this option wins - on small blocks the predefined or
             // repeat table usually does, and building a table to measure it and then discarding it
             // was a third of the encode.
-            let (probs, acc_log) = normalize_histogram(stream.counts, max_log, false);
+            // `ZSTD_NCountCost` normalises the *undiminished* histogram - unlike
+            // `ZSTD_buildCTable`, which drops one occurrence of the last symbol. The estimate is
+            // only ever compared against other estimates, so it answers a slightly different
+            // question than the build does, and that is the reference's behaviour.
+            let (probs, acc_log) = normalize_histogram(stream.counts, max_log, false, None);
+            // `compressedCost = (NCountCost << 3) + ZSTD_entropyCost(...)`: the description is
+            // rounded up to whole bytes before being priced, because `FSE_writeNCount` returns a
+            // byte count. Pricing the exact bits made the encoded option look up to seven bits
+            // cheaper than the reference thinks it is, which is enough to lose a comparison it
+            // wins.
             let compressed =
                 description_bits(&probs, acc_log) + entropy_cost(stream.counts, max, nb_seq);
             let basic = cross_entropy_cost(default, default_log, stream.counts, max);
@@ -552,6 +625,14 @@ fn choose_table<'a>(
                 None if basic <= compressed => return FseTableMode::Predefined(default),
                 _ => {}
             }
+            // The estimate above asked what a table built from the *undiminished* histogram would
+            // cost; the table written to the frame is built from the diminished one, because
+            // `ZSTD_buildCTable` normalises a count with the last symbol's occurrence removed. Two
+            // different distributions, and using the estimate's one here wrote a description the
+            // reference never writes - a single differing bit in the first byte, and a frame that
+            // was one byte short.
+            let (probs, acc_log) =
+                normalize_histogram(stream.counts, max_log, false, Some(stream.last));
             return FseTableMode::Encoded(build_table_from_probabilities(&probs, acc_log));
         }
 
@@ -565,7 +646,12 @@ fn choose_table<'a>(
         }
     }
 
-    FseTableMode::Encoded(build_table_from_histogram(stream.counts, max_log, false))
+    FseTableMode::Encoded(build_table_from_histogram(
+        stream.counts,
+        max_log,
+        false,
+        Some(stream.last),
+    ))
 }
 
 fn encode_table(mode: &FseTableMode<'_>, writer: &mut BitWriter<&mut Vec<u8>>) {
@@ -626,6 +712,20 @@ fn encode_sequences(
     write_state(of_mode, of_state, writer);
     write_state(ll_mode, ll_state, writer);
 
+    #[cfg(feature = "instrumentation")]
+    {
+        std::eprintln!(
+            "EST nbSeq={} ll_log={} ml_log={} of_log={} llv={:?} mlv={:?} ofv={:?} at_bit={}",
+            codes.len(),
+            ll_mode.table().map_or(0, |t| t.table_size.ilog2()),
+            ml_mode.table().map_or(0, |t| t.table_size.ilog2()),
+            of_mode.table().map_or(0, |t| t.table_size.ilog2()),
+            ll_state,
+            ml_state,
+            of_state,
+            writer.misaligned()
+        );
+    }
     let bits_to_fill = writer.misaligned();
     if bits_to_fill == 0 {
         writer.write_bits(1u32, 8);
@@ -804,6 +904,7 @@ fn write_uncompressed_literals(
 fn compress_literals(
     literals: &[u8],
     last_table: Option<&huff0_encoder::HuffmanTable>,
+    strategy: crate::encoding::parameters::Strategy,
     writer: &mut BitWriter<&mut Vec<u8>>,
 ) -> Option<huff0_encoder::HuffmanTable> {
     let reset_idx = writer.index();
@@ -835,27 +936,63 @@ fn compress_literals(
     // Measured on a 172-byte ACL descriptor, where the whole fixed cost is 18 us: this is
     // where a large part of it sat. `literals.len() == 0` and the all-equal case are handled
     // above, so the comparison happens only for a run that could have been compressed.
-    let min_lit_size = if last_table.is_some() { 6 } else { 63 };
-    if literals.len() <= min_lit_size {
+    // `ZSTD_minLiteralsToCompress`: `8 << min(9 - strategy, 3)`, which falls from 64 bytes at the
+    // fast and greedy strategies to 8 at `btultra2`, because a slower parser emits fewer and more
+    // skewed literal runs. It used to be a flat 63 - the `fast` row's value - which made every
+    // level above `greedy` skip compression on runs the reference compresses.
+    //
+    // The reference also has a 6-byte floor, but only when `HUF_repeat_valid`, and that state is
+    // unreachable in the frame path: a block that writes a new table leaves `HUF_repeat_check`
+    // behind, and a reuse leaves the previous value untouched - `ZSTD_compressLiterals` writes
+    // `nextHuf->repeatMode` only in the `set_compressed` branch. Measured on nine frames (400 KB,
+    // 1 MB, 2 MB at levels 5, 9, 13): `repeatMode` is 0 on the first block and 1 on every other,
+    // never 2. `valid` comes from a dictionary that ships a validated table, which this port does
+    // not support. Treating "a table exists" as `valid` applied a 6-byte threshold to runs the
+    // reference weighs against 64, and cost the last block of the 1 MB frame at level 5: 58
+    // literals went out treeless in 30 bytes where the reference writes them raw in 58, a 27-byte
+    // frame difference that had been misread as a matcher defect.
+    //
+    // The comparison is `<`, not `<=`: a run of exactly the threshold is attempted.
+    let shift = core::cmp::min(9 - strategy.reference_index(), 3);
+    let min_lit_size = 8usize << shift;
+    if literals.len() < min_lit_size {
         raw_literals(literals, writer);
         return None;
     }
 
-    let new_encoder_table = huff0_encoder::HuffmanTable::build_from_data(literals);
+    let mut counts = [0u32; 256];
+    for &byte in literals {
+        counts[byte as usize] += 1;
+    }
 
-    let (encoder_table, new_table) = if let Some(_table) = last_table {
-        if let Some(diff) = _table.can_encode(&new_encoder_table) {
-            // TODO this is a very simple heuristic, maybe we should try to do better
-            if diff > 5 || !_table.covers(literals) {
-                (&new_encoder_table, true)
-            } else {
-                (_table, false)
+    // `HUF_flags_preferRepeat` is set by `ZSTD_compressLiterals` when the strategy is below
+    // `ZSTD_lazy` and the run is at most 1 KiB: on such a run the table description is a large
+    // part of the cost, so the reference reuses the previous table whenever it can encode the
+    // bytes at all, without pricing anything. Above that it compares estimates.
+    let prefer_repeat = strategy.reference_index() < 4 && literals.len() <= 1024;
+    let reusable = last_table.filter(|table| table.covers(literals));
+
+    let new_encoder_table = huff0_encoder::HuffmanTable::build_from_data(literals);
+    let (encoder_table, new_table) = match reusable {
+        Some(previous) if prefer_repeat => (previous, false),
+        Some(previous) => match new_encoder_table.description_len() {
+            Some(description) => {
+                let old_size = previous.estimated_compressed_size(&counts);
+                let new_size = new_encoder_table.estimated_compressed_size(&counts);
+                // `oldSize <= hSize + newSize`: the old table wins when reusing it costs no more
+                // than describing a new one and paying for its payload. `hSize + 12 >= srcSize` is
+                // the reference's second way out - a description that eats the run is never worth
+                // writing.
+                if old_size <= description + new_size || description + 12 >= literals.len() {
+                    (previous, false)
+                } else {
+                    (&new_encoder_table, true)
+                }
             }
-        } else {
-            (&new_encoder_table, true)
-        }
-    } else {
-        (&new_encoder_table, true)
+            // No legal description: only the previous table can carry these literals.
+            None => (previous, false),
+        },
+        None => (&new_encoder_table, true),
     };
 
     if new_table {
@@ -894,10 +1031,21 @@ fn compress_literals(
     }
     let encoded_len = (writer.index() - index_before) / 8;
     writer.change_bits(size_index, encoded_len as u64, size_bits);
-    let total_len = (writer.index() - reset_idx) / 8;
 
-    // If encoded len is bigger than the raw literals we are better off just writing the raw literals here
-    if total_len >= literals.len() {
+    // `ZSTD_minGain`: `(srcSize >> minlog) + 2`, where `minlog` is 6 below `btultra` and one less
+    // than the strategy number above it. The reference stores the literals raw when the compressed
+    // payload comes within that margin of the run itself - `cLitSize >= srcSize - minGain`. The
+    // margin exists because a compressed run still costs its header; comparing the payload against
+    // the run with no margin was a byte-level difference on short runs.
+    let minlog = if strategy.reference_index() >= 8 {
+        strategy.reference_index() - 1
+    } else {
+        6
+    };
+    let min_gain = (literals.len() >> minlog) + 2;
+
+    // If the payload is too close to the run, raw literals are cheaper.
+    if encoded_len + min_gain >= literals.len() {
         writer.reset_to(reset_idx);
         raw_literals(literals, writer);
         None

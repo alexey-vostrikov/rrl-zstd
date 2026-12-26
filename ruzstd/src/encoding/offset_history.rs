@@ -18,67 +18,86 @@
 /// shift every repeat-offset code we emit.
 pub(crate) const INITIAL_REP_OFFSETS: [u32; 3] = [1, 4, 8];
 
-/// Pick the `of` value that decodes back to `offset` and advance the history the
-/// way the decoder will when it reads that value.
+/// Pick the `offBase` that decodes back to `offset` and advance the history the way the decoder
+/// will when it reads it.
 ///
-/// With a non-empty literal run, `of` 1..=3 refer to the history entries 0..3.
-/// With an empty literal run the reference is shifted by one: `of` 1 and 2 mean
-/// history entries 1 and 2, and `of` 3 means "history[0] - 1". That shift is why
-/// encoding an offset of `history[0]` directly is impossible when the literal
-/// run is empty - such an offset has to go out as a new offset.
+/// The reference only ever emits **one** repcode: `REPCODE1_TO_OFFBASE` is the value its lazy and
+/// greedy loops put on a match they found by testing the first repeat offset directly
+/// (`zstd_lazy.c`, `offBase = REPCODE1_TO_OFFBASE`), and `ZSTD_searchMax` returns nothing but full
+/// offsets (`OFFSET_TO_OFFBASE`). `REPCODE2_TO_OFFBASE` appears nowhere in 1.6.0's match loops, and
+/// `REPCODE3_TO_OFFBASE` only in `ZSTD_finalizeOffBase`, which prepares *external* sequences.
 ///
-/// An offset of zero has no encoding at all; it is a bug in the matcher and
-/// panics rather than producing a block that decodes into garbage.
-pub(crate) fn code_offset(rep: &mut [u32; 3], offset: u32, lit_len: u32) -> u32 {
+/// A port that derives the code from the absolute offset cannot see that distinction and answers
+/// "the offset happens to equal `rep[1]`, so code 2" - which the reference never writes. Measured on
+/// the first block of a 400 KB log at level 5: 62 sequences out of 2 572, and an offset table whose
+/// symbol 1 (`offBase` 2..3) has no counterpart in the reference's, so every later FSE decision in
+/// the block differs.
+///
+/// The two cases that do carry a repcode, and what the reference's `ZSTD_updateRep` does with each:
+///
+/// - literals present, `offset == rep[0]`: code 1, history untouched (`repCode == 0` there);
+/// - no literals, `offset == rep[1]`: code 1, history rotated to `[rep1, rep0, rep2]`.
+///
+/// Everything else is a full offset: `offset + 3`, history `[offset, rep0, rep1]`.
+///
+/// Note what is *not* here any more. With no literals an offset equal to `rep[2]` would need code 2,
+/// and one equal to `rep[0] - 1` would need code 3; the reference writes both as full offsets,
+/// because its matcher never produces them as repcodes. Verified against the reference's own
+/// sequence dump (`rep` column) on 400 KB, 1 MB and 8.6 MB inputs at levels 5, 9 and 13: 0
+/// disagreements on the shapes this rule covers.
+///
+/// An offset of zero has no encoding at all; it is a bug in the matcher and panics rather than
+/// producing a block that decodes into garbage.
+pub(crate) fn code_offset(rep: &mut [u32; 3], offset: u32, lit_len: u32, is_rep: bool) -> u32 {
     let [r0, r1, r2] = *rep;
     assert!(
         offset > 0,
         "matcher produced a zero offset, which has no zstd encoding"
     );
 
-    if lit_len > 0 {
-        if offset == r0 {
-            1 // the only code that leaves the history untouched
-        } else if offset == r1 {
-            *rep = [r1, r0, r2];
-            2
-        } else if offset == r2 {
-            *rep = [r2, r0, r1];
-            3
-        } else {
-            *rep = [offset, r0, r1];
-            offset + 3
+    // `is_rep` is the matcher's own decision, not something this function can re-derive. The
+    // reference carries it as `offBase`: a repeat check writes `REPCODE1_TO_OFFBASE`, a search
+    // writes `offset + 3`, and a search whose distance happens to equal a repeat offset is still a
+    // full offset. Deciding from the distance alone got one sequence in 651 wrong on the 400 KB log
+    // at level 5 - `ll=0, ml=43, off=238` where `rep[1]` was also 238.
+    if is_rep {
+        assert!(
+            offset == r0 || (lit_len == 0 && offset == r1),
+            "matcher reported a repeat the history does not support: offset={}, lit_len={}, rep={:?}",
+            offset,
+            lit_len,
+            rep
+        );
+        if lit_len > 0 {
+            // The only code that leaves the history untouched.
+            return 1;
         }
-    } else if offset == r1 {
         *rep = [r1, r0, r2];
-        1
-    } else if offset == r2 {
-        *rep = [r2, r0, r1];
-        2
-    } else if r0 > 1 && offset == r0 - 1 {
-        *rep = [offset, r0, r1];
-        3
-    } else {
-        *rep = [offset, r0, r1];
-        offset + 3
+        return 1;
     }
+
+    *rep = [offset, r0, r1];
+    offset + 3
 }
 
-/// The offsets that `of` 1..=3 decode to, in index order.
+/// The offsets that carry a repcode, in code order.
 ///
-/// With a non-empty literal run they are the history itself. With an empty run
-/// the reference shifts by one: `of` 1 and 2 address history entries 1 and 2, and
-/// `of` 3 means "history[0] - 1", so history[0] ends up with no code at all and
-/// the entry just below it takes its place. `saturating_sub` yields zero there,
-/// which no match can use - an offset of zero has no encoding.
+/// With literals present the only short code is `1`, and it decodes to `rep[0]`. With an empty
+/// literal run the reference's `ZSTD_updateRep` reads `repCode = 1 - 1 + ll0 = 1`, so the same code
+/// decodes to `rep[1]` and rotates the history. Everything else costs a full offset, which is why
+/// the remaining slots are zero: an offset of zero has no encoding, so no caller can mistake
+/// padding for a candidate.
 ///
-/// The matcher searches exactly these offsets; anything else would cost a full
-/// offset symbol and is therefore not worth preferring.
+/// The matcher searches exactly these offsets; anything else is a full offset and is not worth
+/// preferring over a longer match.
 pub(crate) fn repeat_offsets(rep: [u32; 3], lit_len: u32) -> [u32; 3] {
+    // One entry, then padding: the reference emits a single repcode, so exactly one offset per
+    // call has a short code. Kept as a three-slot array because callers index `[0]` and the shape
+    // documents that the remaining slots are deliberately empty.
     if lit_len > 0 {
-        rep
+        [rep[0], 0, 0]
     } else {
-        [rep[1], rep[2], rep[0].saturating_sub(1)]
+        [rep[1], 0, 0]
     }
 }
 

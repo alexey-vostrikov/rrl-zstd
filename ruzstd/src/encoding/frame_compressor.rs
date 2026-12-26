@@ -376,31 +376,44 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // one before its end. The reference reads the source afresh at the cut; a `Read` cannot be
         // rewound, so the tail is carried and the next block tops it up to a full 128 KiB.
         let mut carried: Vec<u8> = Vec::new();
+        // Named only for the tree dump below, which is instrumentation-only: a block counter that
+        // exists in release builds would be dead weight there.
+        #[cfg(feature = "instrumentation")]
+        let mut block_index = 0usize;
         // The reference's `savings`: source bytes consumed minus compressed bytes produced, over the
         // whole frame. `ZSTD_optimalBlockSize` only splits once the frame has saved at least three
         // bytes, which is why the first block of every frame stays whole.
         let mut savings: i64 = 0;
         // The splitter keeps two 4 KiB tables; built only for the strategies that use it, so a level
-        // that never splits does not pay to zero them on every frame.
-        let split_level = crate::encoding::presplit::split_level(self.state.parameters.strategy);
+        // that never splits does not pay to zero them on every frame. `PreSplit` also carries the
+        // `FromBorders` case, which is not ported: it stands for a strategy the reference does
+        // split, so pretending it never splits (a bare `None`) would hide the divergence.
+        let presplit_mode =
+            crate::encoding::presplit::presplit_mode(self.state.parameters.strategy);
+        let split_level = match presplit_mode {
+            crate::encoding::presplit::PreSplit::ByChunks(level) => Some(level),
+            crate::encoding::presplit::PreSplit::Never
+            | crate::encoding::presplit::PreSplit::FromBorders => None,
+        };
         let mut splitter = split_level.map(|_| crate::encoding::presplit::PreSplitter::new());
         loop {
             // Read a single block's worth of uncompressed data from the input
             let carried_len = carried.len();
+            // The reference's `blockSize = min(128 KB, remaining)`, where `remaining` counts from
+            // the current position - carry and unread source together. Sizing the buffer from the
+            // carry alone is wrong: after a cut the carry can be longer than what the pledge still
+            // leaves, and a buffer of `max(pledge_left, carry)` fills up to the carry without
+            // reading anything, so the block comes out short and the next one is never split.
             let mut uncompressed_data = match remaining {
                 Some(left) => {
-                    // `left` is the pledge, `SLICE_SIZE` the block limit; the smaller decides how
-                    // big the buffer is. Written as a comparison rather than a cast chain because
-                    // the crate denies trivial casts and a `u64 as usize` would also truncate on a
-                    // 32-bit target. The carry may exceed what the pledge leaves, and it has to fit.
-                    let wanted = if left < SLICE_SIZE as u64 {
-                        left as usize
-                    } else {
-                        SLICE_SIZE
-                    };
-                    self.state
-                        .matcher
-                        .get_next_space_sized(wanted.max(carried_len))
+                    let room = SLICE_SIZE.saturating_sub(carried_len);
+                    let wanted = carried_len
+                        + if left < room as u64 {
+                            left as usize
+                        } else {
+                            room
+                        };
+                    self.state.matcher.get_next_space_sized(wanted)
                 }
                 None if carried_len == 0 => self.state.matcher.get_next_space(),
                 None => self.state.matcher.get_next_space_sized(SLICE_SIZE),
@@ -490,9 +503,20 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             }
             // `savings += blockSize - cSize`, with `cSize` including the block header - the loop
             // above wrote header and payload into `output`.
+            #[cfg(feature = "instrumentation")]
+            if let Some(prefix) = std::env::var_os("TREEDUMP") {
+                let mut path = prefix.to_string_lossy().into_owned();
+                path.push_str(&alloc::format!("_b{}.bin", block_index));
+                self.state.matcher.debug_dump_tree(&path);
+            }
             savings += read_bytes as i64 - output.len() as i64;
             drain.write_all(output).unwrap();
             output.clear();
+            // A bare `cfg` cannot annotate an expression statement, hence the block.
+            #[cfg(feature = "instrumentation")]
+            {
+                block_index += 1;
+            }
             if last_block {
                 break;
             }

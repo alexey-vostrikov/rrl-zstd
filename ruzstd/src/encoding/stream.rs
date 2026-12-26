@@ -496,6 +496,40 @@ impl CompressStream {
 
 #[cfg(test)]
 mod tests {
+    //! Streaming tests: what needs the reference, and why there is no fixture directory.
+    //!
+    //! # Which tests need the reference
+    //!
+    //! These compile one of the C oracles in `scripts/reference/` against `libzstd.a` (or, for the
+    //! two-frame case, run the cached reference CLI):
+    //!
+    //! * `a_flush_is_decodable_before_the_frame_ends`
+    //! * `stream_directive_profiles_match_the_reference`
+    //! * `stream_return_values_match_the_reference`
+    //! * `continue_after_a_complete_end_starts_a_new_frame`
+    //! * `the_documented_loop_terminates_for_all_buffer_sizes`
+    //! * `a_pledge_never_silently_truncates_the_source`
+    //! * `pledged_frames_match_the_reference_in_both_layouts`
+    //! * `pledged_zero_and_unknown_are_different_frames`
+    //!
+    //! The oracle is built locally by `cc`; nothing here uses the network and no test invokes
+    //! `/usr/bin/zstd`. Without `libzstd.a` these tests panic and name every path they searched,
+    //! which is the hard failure the gate requires (task 5.4) - they never skip. Everything else,
+    //! including `random_splits_and_flushes_decode_to_the_source`, needs neither the reference nor
+    //! a container.
+    //!
+    //! # Why `ruzstd/tests/fixtures/stream/` is absent by decision, not omission
+    //!
+    //! The task allowed either committed frames or a written argument. The argument wins: an oracle
+    //! built from `libzstd.a` is the reference implementation itself and can be re-run for any
+    //! source, level, chunk schedule and buffer size, while a committed frame is a snapshot nobody
+    //! can re-derive or attribute afterwards - it is indistinguishable from bytes our own encoder
+    //! wrote, which is exactly the self-test this suite must avoid. A fixture would add value only
+    //! where `libzstd.a` is absent but reference bytes are still wanted; that is deliberately not a
+    //! supported mode (absence is a hard failure), and adding one now would create a quiet
+    //! second-class path around the gate. If the reference ever leaves CI, regenerate fixtures with
+    //! a script that records the source, level, schedule and library version; do not freeze frames
+    //! from an unknown build.
     use super::*;
     use crate::encoding::FrameCompressor;
     // `read_to_end` comes from the `Read` trait, which is not in scope by default here.
@@ -962,6 +996,191 @@ mod tests {
         data
     }
 
+    /// A seedable SplitMix64. `incompressible` uses the same generator; the seed is a parameter
+    /// here so a failed layout can be replayed from the number printed in the assertion.
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            (self.next() % bound as u64) as usize
+        }
+    }
+
+    /// One random schedule: each entry is the next input length and the directive issued after it.
+    type Layout = Vec<(usize, EndDirective)>;
+
+    /// Split `len` bytes into random pieces and decide a directive for each piece.
+    ///
+    /// Most pieces are shorter than a block, so the encoder has to carry a partial block from one
+    /// call to the next; a few are larger than a block, so one call can also make several blocks.
+    /// A `Flush` falls roughly on every third cut. At least one is forced: a layout without one
+    /// would leave the flush contract untested for that layout, and the fixed seed chose it by
+    /// accident rather than by intent.
+    fn random_layout(rng: &mut SplitMix64, len: usize) -> Layout {
+        let mut steps = Layout::new();
+        let mut left = len;
+        while left > 0 {
+            let piece = if rng.below(16) == 0 {
+                1 + rng.below(200_000)
+            } else {
+                1 + rng.below(16_384)
+            }
+            .min(left);
+            let dir = if rng.below(3) == 0 {
+                EndDirective::Flush
+            } else {
+                EndDirective::Continue
+            };
+            steps.push((piece, dir));
+            left -= piece;
+        }
+        if !steps
+            .iter()
+            .any(|(_, dir)| matches!(dir, EndDirective::Flush))
+        {
+            let middle = steps.len() / 2;
+            steps[middle].1 = EndDirective::Flush;
+        }
+        steps
+    }
+
+    /// The schedule in the same `c:123;f:45` form the C oracles take, so a failure can be pasted
+    /// into `streamseq` and compared with the reference by hand.
+    fn layout_text(layout: &[(usize, EndDirective)]) -> String {
+        let mut text = String::new();
+        for (i, (len, dir)) in layout.iter().enumerate() {
+            if i > 0 {
+                text.push(';');
+            }
+            let dir = match dir {
+                EndDirective::Continue => 'c',
+                EndDirective::Flush => 'f',
+                EndDirective::End => 'e',
+            };
+            text.push_str(&alloc::format!("{dir}:{len}"));
+        }
+        text
+    }
+
+    /// A frame driven by a random schedule.
+    ///
+    /// A `Flush` in the schedule is only a directive to the encoder; the test keeps the whole
+    /// frame and decodes it once. A truncated flush prefix cannot be checked through
+    /// `StreamingDecoder`: while a frame is open the wrapper retains a whole window of decoded
+    /// history, so a prefix shorter than that window yields zero bytes even though the block in
+    /// it is complete (the reference CLI, which does no such retention, outputs those bytes from
+    /// the same truncated frame). Decodability of a prefix is therefore asserted against the
+    /// reference in `a_flush_is_decodable_before_the_frame_ends`, where both sides hold the same
+    /// frame; here the closed frame is the judge.
+    fn random_frame(
+        level: CompressionLevel,
+        data: &[u8],
+        layout: &[(usize, EndDirective)],
+        out_size: usize,
+    ) -> Vec<u8> {
+        assert_eq!(
+            layout.iter().map(|(len, _)| len).sum::<usize>(),
+            data.len(),
+            "layout must cover the entire source"
+        );
+        let mut encoder = CompressStream::new(level);
+        let mut output = alloc::vec![0u8; out_size];
+        let mut frame = Vec::new();
+        let mut fed = 0usize;
+        for &(len, dir) in layout {
+            feed_profile(
+                &mut encoder,
+                &data[fed..fed + len],
+                &mut output,
+                dir,
+                &mut frame,
+            );
+            fed += len;
+        }
+        // The last random directive may be a `Flush`; the acceptance is a *closed* frame, so the
+        // `End` below is always issued, even when the source ended exactly on a block boundary.
+        feed_profile(
+            &mut encoder,
+            &[],
+            &mut output,
+            EndDirective::End,
+            &mut frame,
+        );
+        frame
+    }
+
+    /// Random splits and flushes, with a fixed seed: the closed frame decodes to the source.
+    ///
+    /// This is the one streaming property the reference oracle cannot express cheaply: the oracle
+    /// would need the same random schedule, and a failure would still have to be decoded to say
+    /// what was lost. Here the source is the expectation and our own decoder is the judge, so the
+    /// test needs neither `libzstd.a` nor `/usr/bin/zstd` and runs without a container oracle.
+    ///
+    /// Every layout is a `(length, directive)` schedule in the same `c:1234;f:99` form the C
+    /// oracles take. The seed, the layout index and the full schedule are in every assertion
+    /// message; the generator is seeded from the index alone, so a failure is reproduced by
+    /// rerunning the test, and the schedule can be pasted into `streamseq` to compare frames.
+    #[test]
+    fn random_splits_and_flushes_decode_to_the_source() {
+        const SEED: u64 = 0x5EED_5EED_1F6E_0B0B;
+        const LAYOUTS: usize = 100;
+        // Two blocks and a remainder, but smaller than the buffer-size test's 3 MiB: 200 layouts
+        // over a multi-megabyte source would spend the whole suite budget on level 5. The point is
+        // the schedule, not the source size, and 300 000 bytes still crosses two block boundaries.
+        let data = source(300_000);
+        for level_number in [1i32, 5] {
+            let level = CompressionLevel::numeric(level_number);
+            for layout_index in 0..LAYOUTS {
+                let seed = SEED ^ (layout_index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let mut rng = SplitMix64::new(seed);
+                let layout = random_layout(&mut rng, data.len());
+                let out_size = [4096usize, 16_384, 65_536, 131_591][rng.below(4)];
+                let frame = random_frame(level, &data, &layout, out_size);
+                let describe = || {
+                    alloc::format!(
+                        "seed {SEED:#018x} (layout seeded with {seed:#018x}), level {level_number}, layout {layout_index}, output {out_size}: {}",
+                        layout_text(&layout)
+                    )
+                };
+
+                // The closed frame: every byte, through our own decoder.
+                let mut decoder = crate::decoding::StreamingDecoder::new(&frame[..])
+                    .unwrap_or_else(|error| {
+                        panic!("{}: frame cannot be read: {error}", describe())
+                    });
+                let mut decoded = Vec::new();
+                decoder.read_to_end(&mut decoded).unwrap_or_else(|error| {
+                    panic!("{}: frame does not decode: {error}", describe())
+                });
+                if decoded != data {
+                    let at = decoded
+                        .iter()
+                        .zip(&data)
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(decoded.len().min(data.len()));
+                    panic!(
+                        "{}: frame decoded to {} bytes out of {}, first mismatch at byte {at}",
+                        describe(),
+                        decoded.len(),
+                        data.len()
+                    );
+                }
+            }
+        }
+    }
+
     /// The frame does not depend on how the caller cut its input or its output.
     ///
     /// This is the whole contract: block boundaries are the encoder's, not the caller's. A port that
@@ -1132,6 +1351,16 @@ mod tests {
     /// continues, and a `Continue` that has to consume a whole block out of a larger piece.
     /// `read` is deliberately not compared: this port takes the whole input slice while the
     /// reference stops at its internal buffer target, so only the return contract is asserted.
+    ///
+    /// # It also catches a lost buffer tail
+    ///
+    /// The acceptance asked whether this test, rather than a new one, can catch an encoder that
+    /// drops the source still buffered between `compress_chunk` calls. It can. With `stream_push`
+    /// temporarily mutated to keep only the newest chunk, "continues under 7-byte output
+    /// pressure" fails at step 2 with the reference returning 176 and this port 0. The random-split
+    /// test also catches that mutation by decoding (109 215 of 300 000 bytes), but no separate
+    /// tail-loss test was added: this profile already pins it, and a second test would only repeat
+    /// the same assertion.
     #[test]
     fn stream_return_values_match_the_reference() {
         let oracle = streamreturn_oracle();
@@ -1374,14 +1603,12 @@ mod tests {
     /// Deterministic bytes with no exploitable repetition: a SplitMix64 stream, so neighbouring
     /// 128 KiB blocks share no matches and the encoder must store the block raw.
     fn incompressible(len: usize) -> Vec<u8> {
-        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        // The same SplitMix64 the random-split test seeds explicitly; the initial state here is
+        // the generator's first increment, so the byte stream is the one these tests always had.
+        let mut rng = SplitMix64::new(0x9E37_79B9_7F4A_7C15);
         let mut data = Vec::with_capacity(len);
         for _ in 0..len {
-            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            data.push((z ^ (z >> 31)) as u8);
+            data.push(rng.next() as u8);
         }
         data
     }
@@ -1943,6 +2170,676 @@ mod tests {
             0,
             second_frame[4] & 0x20,
             "second frame must not declare a size"
+        );
+    }
+
+    /// Run a `streamreturn` script against the reference and keep both its stdout and its frame.
+    ///
+    /// Unlike [`oracle_return_trace`], this does not reject `err:` lines: the reset tests need the
+    /// reference's reset refusal and its text, and they need the frame the context goes on to
+    /// write after that refusal.
+    fn oracle_script(
+        oracle: &Path,
+        level: i32,
+        data: &[u8],
+        outcap: usize,
+        script: &str,
+    ) -> (String, Vec<u8>) {
+        let serial = PROFILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(alloc::format!(
+            "ruzstd-stream-reset-{}-{}",
+            std::process::id(),
+            serial
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("oracle working directory");
+        let input = dir.join("input.bin");
+        let output = dir.join("frame.zst");
+        std::fs::write(&input, data).expect("writing oracle input");
+        let result = Command::new(oracle)
+            .arg(alloc::format!("{level}"))
+            .arg(&input)
+            .arg(&output)
+            .arg(alloc::format!("{outcap}"))
+            .arg(script)
+            .output()
+            .expect("running streamreturn");
+        assert!(
+            result.status.success(),
+            "streamreturn {:?} exited with {:?}: {}",
+            script,
+            result.status.code(),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let text = String::from_utf8(result.stdout).expect("streamreturn output");
+        let frame = std::fs::read(&output).expect("oracle frame");
+        let _ = std::fs::remove_dir_all(&dir);
+        (text, frame)
+    }
+
+    /// The same three-call schedule used by the reset tests, on a fresh encoder of `level`.
+    fn reset_fresh_frame(level: CompressionLevel, data: &[u8]) -> Vec<u8> {
+        let mut encoder = CompressStream::new(level);
+        let mut out = alloc::vec![0u8; 1 << 20];
+        let mut frame = Vec::new();
+        feed_profile(
+            &mut encoder,
+            data,
+            &mut out,
+            EndDirective::Continue,
+            &mut frame,
+        );
+        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut frame);
+        frame
+    }
+
+    /// `reset(SessionOnly)` drops everything not yet handed over and writes no junk frame.
+    ///
+    /// The 100 000 buffered bytes of the abandoned frame never left the encoder, so the output
+    /// after the reset contains one frame and nothing else; decoding it as a whole must succeed and
+    /// yield only the second piece. This is the acceptance's "the abandoned frame carries no data"
+    /// case, and the reference reports the same empty output before the reset
+    /// (`scripts/reference/streamreturn.c`, script `c:100000;r:s;c:1000;e:0`).
+    #[test]
+    fn session_reset_drops_unflushed_input_without_a_junk_frame() {
+        let level = CompressionLevel::numeric(3);
+        let first = source(100_000);
+        let second = pledged_payload(7_000);
+        let mut encoder = CompressStream::new(level);
+        let mut out = alloc::vec![0u8; 1 << 20];
+        let mut frame = Vec::new();
+        feed_profile(
+            &mut encoder,
+            &first,
+            &mut out,
+            EndDirective::Continue,
+            &mut frame,
+        );
+        assert!(
+            frame.is_empty(),
+            "100 000 bytes must remain in the buffer rather than be emitted as a frame"
+        );
+
+        encoder
+            .reset(ResetDirective::SessionOnly)
+            .expect("session reset in the middle of a frame does not fail");
+
+        feed_profile(
+            &mut encoder,
+            &second,
+            &mut out,
+            EndDirective::Continue,
+            &mut frame,
+        );
+        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut frame);
+
+        assert_eq!(
+            reset_fresh_frame(level, &second),
+            frame,
+            "frame after reset(SessionOnly) must match the frame of a fresh context"
+        );
+        assert_eq!(
+            second,
+            decode_fully(&frame),
+            "only the second chunk must decode from the output"
+        );
+    }
+
+    /// A frame that already emitted blocks is left truncated; the next frame is clean.
+    ///
+    /// This is the two-frame shape of the acceptance: the first frame's bytes are complete blocks
+    /// without a last block or checksum, so it decodes only as a prefix; the second frame decodes
+    /// on its own to the second piece. Splitting at the byte boundary the reset was issued at is
+    /// what lets the decoder be the judge of each side.
+    #[test]
+    fn session_reset_mid_frame_leaves_a_truncated_prefix_and_a_clean_next_frame() {
+        let level = CompressionLevel::numeric(3);
+        // The decoder keeps one window of an open frame's history before it releases bytes, and
+        // this level's unknown-size window is 2 MiB. Three megabytes therefore leave about a
+        // megabyte of the truncated frame that it can hand back before it reports the missing end.
+        let first = source(3_000_000);
+        let second = pledged_payload(50_000);
+        let mut encoder = CompressStream::new(level);
+        let mut out = alloc::vec![0u8; 1 << 20];
+        let mut abandoned = Vec::new();
+        feed_profile(
+            &mut encoder,
+            &first,
+            &mut out,
+            EndDirective::Continue,
+            &mut abandoned,
+        );
+        assert!(!abandoned.is_empty(), "full blocks must have been emitted");
+        let boundary = abandoned.len();
+
+        encoder
+            .reset(ResetDirective::SessionOnly)
+            .expect("session reset in the middle of a frame does not fail");
+        let mut next = Vec::new();
+        feed_profile(
+            &mut encoder,
+            &second,
+            &mut out,
+            EndDirective::Continue,
+            &mut next,
+        );
+        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut next);
+
+        assert_eq!(
+            reset_fresh_frame(level, &second),
+            next,
+            "second frame must be the frame of a fresh context at the same level"
+        );
+        assert_eq!(
+            second,
+            decode_fully(&next),
+            "second frame decodes completely"
+        );
+
+        // The abandoned prefix is a frame with no end: the decoder yields a prefix of the first
+        // piece and then reports the truncation. What it must not do is yield bytes of the second
+        // frame - the boundary is a frame boundary, not an arbitrary cut.
+        let mut decoder = crate::decoding::StreamingDecoder::new(&abandoned[..boundary])
+            .expect("header of the truncated frame is readable");
+        let mut decoded = Vec::new();
+        let read = decoder.read_to_end(&mut decoded);
+        assert!(
+            read.is_err(),
+            "truncated frame must produce an error at the end"
+        );
+        assert!(
+            !decoded.is_empty(),
+            "truncated frame must yield at least the start of the first chunk"
+        );
+        assert!(
+            decoded.len() < first.len() && first.starts_with(&decoded),
+            "truncated frame must yield the start of the first chunk, got {} bytes",
+            decoded.len()
+        );
+    }
+
+    /// `reset(Parameters)` mid-frame is refused with the reference's literal and changes nothing.
+    ///
+    /// Two continuations are checked from the refuse point: continuing the same frame must produce
+    /// exactly the frame an untouched encoder would have produced, and `SessionOnly` must still be
+    /// able to abandon it. Both are the task's "the context stays usable" requirement.
+    #[test]
+    fn reset_parameters_mid_frame_is_refused_and_leaves_the_context_usable() {
+        let level = CompressionLevel::numeric(5);
+        let data = source(101_000);
+        let split = 100_000;
+
+        let control = {
+            let mut encoder = CompressStream::new(level);
+            let mut out = alloc::vec![0u8; 1 << 20];
+            let mut frame = Vec::new();
+            feed_profile(
+                &mut encoder,
+                &data,
+                &mut out,
+                EndDirective::Continue,
+                &mut frame,
+            );
+            feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut frame);
+            frame
+        };
+
+        let mut encoder = CompressStream::new(level);
+        let mut out = alloc::vec![0u8; 1 << 20];
+        let mut frame = Vec::new();
+        feed_profile(
+            &mut encoder,
+            &data[..split],
+            &mut out,
+            EndDirective::Continue,
+            &mut frame,
+        );
+        let error = encoder
+            .reset(ResetDirective::Parameters)
+            .expect_err("reset(Parameters) in the middle of a frame must be rejected");
+        match &error {
+            EncodingError::InvalidDirective(message) => assert_eq!(
+                RESET_PARAMETERS_ERROR, *message,
+                "failure literal must match the reference one"
+            ),
+            other => panic!("expected InvalidDirective, got {:?}", other),
+        }
+        assert!(
+            alloc::format!("{error}").contains(RESET_PARAMETERS_ERROR),
+            "error text must carry the reference literal: {}",
+            error
+        );
+
+        // Path one: keep the frame. The refused reset must not have moved a byte.
+        feed_profile(
+            &mut encoder,
+            &data[split..],
+            &mut out,
+            EndDirective::Continue,
+            &mut frame,
+        );
+        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut frame);
+        assert_eq!(control, frame, "failure must not change the frame");
+
+        // Path two: abandon the frame after the refusal. The next frame must be fresh.
+        let mut encoder = CompressStream::new(level);
+        let mut out = alloc::vec![0u8; 1 << 20];
+        let mut frame = Vec::new();
+        feed_profile(
+            &mut encoder,
+            &data[..split],
+            &mut out,
+            EndDirective::Continue,
+            &mut frame,
+        );
+        assert!(encoder.reset(ResetDirective::Parameters).is_err());
+        encoder
+            .reset(ResetDirective::SessionOnly)
+            .expect("session reset after failure must work");
+        let second = pledged_payload(9_000);
+        let mut next = Vec::new();
+        feed_profile(
+            &mut encoder,
+            &second,
+            &mut out,
+            EndDirective::Continue,
+            &mut next,
+        );
+        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut next);
+        assert_eq!(
+            reset_fresh_frame(level, &second),
+            next,
+            "after failure and session reset the new frame must be fresh"
+        );
+    }
+
+    /// `reset(Parameters)` is accepted once no frame is in progress, including after `End`.
+    #[test]
+    fn reset_parameters_after_end_resets_to_the_default_context() {
+        let original = CompressionLevel::numeric(5);
+        let first = source(40_000);
+        let second = pledged_payload(12_000);
+
+        // Before any frame, the parameter reset is allowed and leaves the default context.
+        let mut untouched = CompressStream::new(CompressionLevel::numeric(9));
+        untouched
+            .reset(ResetDirective::Parameters)
+            .expect("parameter reset before a frame");
+        let mut fresh_frame = Vec::new();
+        let mut out = alloc::vec![0u8; 1 << 20];
+        feed_profile(
+            &mut untouched,
+            &second,
+            &mut out,
+            EndDirective::Continue,
+            &mut fresh_frame,
+        );
+        feed_profile(
+            &mut untouched,
+            &[],
+            &mut out,
+            EndDirective::End,
+            &mut fresh_frame,
+        );
+        assert_eq!(
+            reset_fresh_frame(CompressionLevel::Default, &second),
+            fresh_frame,
+            "parameter reset before a frame must give the default context"
+        );
+
+        let mut encoder = CompressStream::new(original);
+        let mut out = alloc::vec![0u8; 1 << 20];
+        let mut frame = Vec::new();
+        feed_profile(
+            &mut encoder,
+            &first,
+            &mut out,
+            EndDirective::Continue,
+            &mut frame,
+        );
+        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut frame);
+        assert_eq!(first, decode_fully(&frame), "first frame closed");
+
+        encoder
+            .reset(ResetDirective::Parameters)
+            .expect("after a closed frame parameters are reset");
+
+        let mut next = Vec::new();
+        feed_profile(
+            &mut encoder,
+            &second,
+            &mut out,
+            EndDirective::Continue,
+            &mut next,
+        );
+        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut next);
+        assert_eq!(
+            reset_fresh_frame(CompressionLevel::Default, &second),
+            next,
+            "reset(Parameters) must return the context to the default level"
+        );
+        assert_eq!(second, decode_fully(&next));
+
+        // A closed frame whose tail has not left the encoder yet is still "in progress": the
+        // reference is in its flush stage and refuses the parameter reset (measured with
+        // `streamreturn` and a 64-byte output slice).
+        let mut encoder = CompressStream::new(original);
+        let mut small = alloc::vec![0u8; 64];
+        let mut progress = encoder
+            .compress_chunk(&first, &mut small, EndDirective::Continue)
+            .expect("input accepted");
+        assert_eq!(0, progress.written, "small output hides the block");
+        progress = encoder
+            .compress_chunk(&[], &mut small, EndDirective::End)
+            .expect("End accepted");
+        assert_ne!(0, progress.remaining, "frame tail has not been emitted yet");
+        let error = encoder
+            .reset(ResetDirective::Parameters)
+            .expect_err("unclosed tail is still an ongoing frame");
+        assert_eq!(RESET_PARAMETERS_ERROR, alloc::format!("{error}"));
+        encoder
+            .reset(ResetDirective::SessionOnly)
+            .expect("the session can be reset in this state too");
+    }
+
+    /// `reset(SessionAndParameters)` is never refused: the session reset reaches init first.
+    #[test]
+    fn reset_session_and_parameters_mid_frame_is_accepted() {
+        let level = CompressionLevel::numeric(5);
+        let first = source(60_000);
+        let second = pledged_payload(8_000);
+        let mut encoder = CompressStream::new(level);
+        let mut out = alloc::vec![0u8; 1 << 20];
+        let mut frame = Vec::new();
+        feed_profile(
+            &mut encoder,
+            &first,
+            &mut out,
+            EndDirective::Continue,
+            &mut frame,
+        );
+        encoder
+            .reset(ResetDirective::SessionAndParameters)
+            .expect("session+parameters in the middle of a frame does not fail");
+        let mut next = Vec::new();
+        feed_profile(
+            &mut encoder,
+            &second,
+            &mut out,
+            EndDirective::Continue,
+            &mut next,
+        );
+        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut next);
+        assert_eq!(
+            reset_fresh_frame(CompressionLevel::Default, &second),
+            next,
+            "session+parameters must produce a frame of the default context"
+        );
+        assert_eq!(second, decode_fully(&next));
+    }
+
+    /// A rejected `compress_chunk` leaves a context that `reset(SessionOnly)` makes workable again.
+    ///
+    /// Two real input-side failures are covered: an empty output slice, which is this port's
+    /// `WouldBlock` (`ZSTD_error_dstSize_tooSmall` in the reference), and a pledge mismatch, the
+    /// reference's `Src size is incorrect`. Neither may poison the encoder; the session reset is
+    /// the operation the task names for recovering from them.
+    #[test]
+    fn session_reset_after_a_failed_chunk_restores_a_working_context() {
+        let level = CompressionLevel::numeric(5);
+        let second = pledged_payload(5_000);
+
+        for failure in 0..2 {
+            let mut encoder = if failure == 0 {
+                CompressStream::new(level)
+            } else {
+                CompressStream::with_pledged_size(level, 10)
+            };
+            let mut out = alloc::vec![0u8; 1 << 20];
+            match failure {
+                0 => {
+                    let error = encoder
+                        .compress_chunk(b"data", &mut [], EndDirective::Continue)
+                        .expect_err("an empty output must be rejected");
+                    assert!(
+                        matches!(
+                            &error,
+                            EncodingError::Destination(io) if io.kind() == ErrorKind::WouldBlock
+                        ),
+                        "expected WouldBlock, got {}",
+                        error
+                    );
+                }
+                _ => {
+                    // Pledge ten, feed five, then end with zero: the total is not the pledge, so
+                    // the reference's `Src size is incorrect` check rejects the `End`.
+                    encoder
+                        .compress_chunk(b"12345", &mut out, EndDirective::Continue)
+                        .expect("input within the pledge");
+                    let error = encoder
+                        .compress_chunk(&[], &mut out, EndDirective::End)
+                        .expect_err("End on a wrong total must be rejected");
+                    assert!(
+                        alloc::format!("{error}").contains("Src size is incorrect"),
+                        "expected Src size is incorrect, got {}",
+                        error
+                    );
+                }
+            }
+
+            encoder
+                .reset(ResetDirective::SessionOnly)
+                .expect("session reset must bring the context back to work");
+            let mut frame = Vec::new();
+            feed_profile(
+                &mut encoder,
+                &second,
+                &mut out,
+                EndDirective::Continue,
+                &mut frame,
+            );
+            feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut frame);
+            // `with_pledged_size` chose a parameter row for 10 bytes, and `SessionOnly` keeps
+            // parameters: the fresh side is the same row with no pledge, not a level-resolved one.
+            let expected = if failure == 0 {
+                reset_fresh_frame(level, &second)
+            } else {
+                let parameters = *encoder.parameters();
+                let mut fresh = CompressStream::with_parameters(parameters, None);
+                let mut out = alloc::vec![0u8; 1 << 20];
+                let mut frame = Vec::new();
+                feed_profile(
+                    &mut fresh,
+                    &second,
+                    &mut out,
+                    EndDirective::Continue,
+                    &mut frame,
+                );
+                feed_profile(&mut fresh, &[], &mut out, EndDirective::End, &mut frame);
+                frame
+            };
+            assert_eq!(
+                expected, frame,
+                "after an input error (variant {}) the frame must be fresh",
+                failure
+            );
+            assert_eq!(second, decode_fully(&frame));
+        }
+    }
+
+    /// The reset modes are measured against `ZSTD_CCtx_reset`, not inferred.
+    ///
+    /// `session_only` keeps parameters, so the frame after it is compared byte for byte with the
+    /// reference's - both the size and the bytes. `parameters` mid-frame must answer the exact
+    /// `stage_wrong` text and leave the frame untouched; when it is accepted (after a complete
+    /// `End`) our default row is the crate's named `Default`, which is not the reference's numeric
+    /// level 3, so that mode is compared against our own fresh default context instead of bytes.
+    /// The oracle still proves the reference accepts it there and writes a frame.
+    #[test]
+    fn reset_directives_match_the_reference() {
+        let oracle = streamreturn_oracle();
+        let level = CompressionLevel::numeric(3);
+        let data = source(200_000);
+        // The script consumes the source strictly in order: after `c:100000` the next step takes
+        // data[100000..101000], not data[0..1000].
+        let piece = &data[100_000..101_000];
+        let outcap = 400_000;
+
+        // session_only in the middle of a frame that has emitted nothing.
+        let (text, reference) = oracle_script(&oracle, 3, &data, outcap, "c:100000;r:s;c:1000;e:0");
+        assert!(text.contains("reset s ret ok"), "reference: {}", text);
+        let mut encoder = CompressStream::new(level);
+        let mut out = alloc::vec![0u8; outcap];
+        let mut ours = Vec::new();
+        feed_profile(
+            &mut encoder,
+            &data[..100_000],
+            &mut out,
+            EndDirective::Continue,
+            &mut ours,
+        );
+        assert!(
+            ours.is_empty(),
+            "nothing must have been emitted before the reset"
+        );
+        encoder
+            .reset(ResetDirective::SessionOnly)
+            .expect("session_only");
+        feed_profile(
+            &mut encoder,
+            piece,
+            &mut out,
+            EndDirective::Continue,
+            &mut ours,
+        );
+        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut ours);
+        assert_eq!(
+            reference,
+            ours,
+            "frame after reset(session_only) diverged from the reference ({} vs {})",
+            ours.len(),
+            reference.len()
+        );
+
+        // parameters mid-frame: the reference's exact error, and the same frame afterwards.
+        let (text, reference) = oracle_script(&oracle, 3, &data, outcap, "c:100000;r:p;c:1000;e:0");
+        assert!(
+            text.contains("reset p ret err:Operation not authorized at current processing stage"),
+            "reference did not confirm the failure text: {}",
+            text
+        );
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("call ") && line.contains(" dir e ")),
+            "reference must continue the frame after failure: {}",
+            text
+        );
+        let mut encoder = CompressStream::new(level);
+        let mut ours = Vec::new();
+        feed_profile(
+            &mut encoder,
+            &data[..100_000],
+            &mut out,
+            EndDirective::Continue,
+            &mut ours,
+        );
+        let error = encoder
+            .reset(ResetDirective::Parameters)
+            .expect_err("reference rejects this reset");
+        assert_eq!(RESET_PARAMETERS_ERROR, alloc::format!("{error}"));
+        feed_profile(
+            &mut encoder,
+            piece,
+            &mut out,
+            EndDirective::Continue,
+            &mut ours,
+        );
+        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut ours);
+        assert_eq!(
+            reference,
+            ours,
+            "frame after reset(parameters) failure diverged from the reference ({} vs {})",
+            ours.len(),
+            reference.len()
+        );
+
+        // session_and_parameters mid-frame is accepted; the next frame is the fresh default one.
+        let (text, _) = oracle_script(&oracle, 3, &data, outcap, "c:100000;r:a;c:1000;e:0");
+        assert!(text.contains("reset a ret ok"), "reference: {}", text);
+        let mut encoder = CompressStream::new(level);
+        let mut ours = Vec::new();
+        feed_profile(
+            &mut encoder,
+            &data[..100_000],
+            &mut out,
+            EndDirective::Continue,
+            &mut ours,
+        );
+        encoder
+            .reset(ResetDirective::SessionAndParameters)
+            .expect("session_and_parameters");
+        feed_profile(
+            &mut encoder,
+            piece,
+            &mut out,
+            EndDirective::Continue,
+            &mut ours,
+        );
+        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut ours);
+        assert_eq!(
+            reset_fresh_frame(CompressionLevel::Default, piece),
+            ours,
+            "session+parameters must produce a frame of the default context"
+        );
+
+        // parameters after a complete frame: the reference accepts it and writes a frame.
+        let (text, reference) =
+            oracle_script(&oracle, 3, &data, outcap, "c:100000;e:0;r:p;c:1000;e:0");
+        assert!(text.contains("reset p ret ok"), "reference: {}", text);
+        assert_eq!(
+            2,
+            text.lines()
+                .filter(|line| line.starts_with("call ") && line.contains(" dir e "))
+                .count(),
+            "reference must write a second frame after reset(parameters): {}",
+            text
+        );
+        assert!(
+            !reference.is_empty(),
+            "reference must have written something"
+        );
+        let mut encoder = CompressStream::new(level);
+        let mut ours = Vec::new();
+        feed_profile(
+            &mut encoder,
+            &data[..100_000],
+            &mut out,
+            EndDirective::Continue,
+            &mut ours,
+        );
+        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut ours);
+        encoder
+            .reset(ResetDirective::Parameters)
+            .expect("after a closed frame parameters are reset");
+        feed_profile(
+            &mut encoder,
+            piece,
+            &mut out,
+            EndDirective::Continue,
+            &mut ours,
+        );
+        feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut ours);
+        let fresh = reset_fresh_frame(CompressionLevel::Default, piece);
+        let first_frame = reset_fresh_frame(level, &data[..100_000]);
+        assert_eq!(
+            first_frame.as_slice(),
+            &ours[..first_frame.len()],
+            "first frame must remain in the output unchanged"
+        );
+        assert_eq!(
+            fresh.as_slice(),
+            &ours[first_frame.len()..],
+            "second frame must be a frame of the default context and follow the first immediately"
         );
     }
 }

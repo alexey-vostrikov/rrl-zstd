@@ -1425,6 +1425,59 @@ fn a_header_too_short_for_a_magic_is_unknown() {
     assert_eq!("zstd: two: unknown header \n", stderr(&output));
 }
 
+/// A frame followed by fewer than four bytes leaves a tail that cannot be a magic: the reference
+/// calls that `unknown header`, and four or more unrecognised bytes `unsupported format`. The
+/// difference is the tail's length, and both sentences end with the trailing space the scripts
+/// compare.
+#[test]
+fn a_tail_after_a_frame_is_unknown_short_and_unsupported_long() {
+    let scratch = Scratch::new("tail-after-frame");
+    // An empty zstd frame: magic, frame header descriptor 0x20, a single zero byte.
+    const FRAME: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x00, 0x01, 0x00, 0x00];
+    for (name, tail, expected) in [
+        ("one", &b"Q"[..], "zstd: one: unknown header \n"),
+        ("three", &b"QQQ"[..], "zstd: three: unknown header \n"),
+        ("four", &b"QQQQ"[..], "zstd: four: unsupported format \n"),
+        (
+            "eight",
+            &b"QQQQQQQQ"[..],
+            "zstd: eight: unsupported format \n",
+        ),
+    ] {
+        let mut stream = FRAME.to_vec();
+        stream.extend_from_slice(tail);
+        fs::write(scratch.file(name), &stream).unwrap();
+        let output = run(&scratch, &["-d", "-c", name]);
+        assert_eq!(1, code(&output), "{name}: {}", stderr(&output));
+        assert_eq!(expected, stderr(&output), "{name}");
+    }
+}
+
+/// `-f` still copies a tail it cannot decode, and `--test` still refuses it - the change is which
+/// sentence the refusal uses, not whether pass-through happens.
+#[test]
+fn pass_through_and_test_keep_their_meaning_after_a_frame() {
+    let scratch = Scratch::new("tail-modes");
+    const FRAME: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x00, 0x01, 0x00, 0x00];
+    // One byte and four bytes take the two branches whose wording differs.
+    for (name, tail, refused) in [
+        ("short", &b"Q"[..], "zstd: short: unknown header \n"),
+        ("long", &b"QQQQ"[..], "zstd: long: unsupported format \n"),
+    ] {
+        let mut stream = FRAME.to_vec();
+        stream.extend_from_slice(tail);
+        fs::write(scratch.file(name), &stream).unwrap();
+
+        let copied = run(&scratch, &["-d", "-f", "-c", name]);
+        assert_eq!(0, code(&copied), "{name}: {}", stderr(&copied));
+        assert_eq!(tail, copied.stdout.as_slice(), "{name}: the tail is copied");
+
+        let tested = run(&scratch, &["-d", "-t", name]);
+        assert_eq!(1, code(&tested), "{name}: {}", stderr(&tested));
+        assert_eq!(refused, stderr(&tested), "{name}");
+    }
+}
+
 /// xz and lzma are recognised - the reference links liblzma and decodes them - and this crate has no
 /// LZMA2 codec, so the answer names the format and the way out instead of claiming the file is not
 /// A file the magic test recognises but this build cannot decode must still be named as an xz

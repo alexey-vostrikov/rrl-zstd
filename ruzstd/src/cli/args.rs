@@ -255,9 +255,9 @@ pub const SUPPORT: &[Support] = &[
     // With `zlib` the flag is honoured for `zstd` and `gzip`; the other values are refused by the
     // parser, which can name the value the user actually asked for. Without it, gzip is refusable
     // here with the flag itself as the reason.
-    #[cfg(any(feature = "zlib", feature = "lz4"))]
+    #[cfg(any(feature = "zlib", feature = "lz4", feature = "lzma"))]
     ok("--format"),
-    #[cfg(not(any(feature = "zlib", feature = "lz4")))]
+    #[cfg(not(any(feature = "zlib", feature = "lz4", feature = "lzma")))]
     no(
         "--format",
         Effect::Frame,
@@ -1151,8 +1151,18 @@ mod tests {
     #[test]
     fn format_values_are_either_written_or_named() {
         assert!(parse([std::ffi::OsString::from("--format=zstd"), "f".into()]).is_ok());
-        assert_eq!(vec!["--format"], refused(&["--format=xz", "f"]));
-        assert_eq!(vec!["--format"], refused(&["--format=lzma", "f"]));
+        #[cfg(feature = "lzma")]
+        {
+            assert_eq!(OutputFormat::Xz, parsed(&["--format=xz", "f"]).format);
+            assert_eq!(OutputFormat::Lzma, parsed(&["--format=lzma", "f"]).format);
+            assert!(parsed(&["--format=xz", "f"]).refusals().is_empty());
+            assert!(parsed(&["--format=lzma", "f"]).refusals().is_empty());
+        }
+        #[cfg(not(feature = "lzma"))]
+        {
+            assert_eq!(vec!["--format"], refused(&["--format=xz", "f"]));
+            assert_eq!(vec!["--format"], refused(&["--format=lzma", "f"]));
+        }
         #[cfg(feature = "zlib")]
         {
             let options = parsed(&["--format=gzip", "f"]);
@@ -1171,12 +1181,13 @@ mod tests {
         assert_eq!(vec!["--format"], refused(&["--format=lz4", "f"]));
     }
 
-    /// `xz` and `lzma` are not a compile-time switch a user forgot to flip: there is no LZMA2 codec
-    /// in this crate (the `lzma` feature refuses to build at all), so they are refused as
-    /// unimplemented rather than as "disabled". A typo is a different matter and must not be called
-    /// unimplemented - that would suggest the value exists somewhere.
+    /// With the feature off, `xz` and `lzma` are refusals that name the missing codec - not a flag
+    /// the user forgot, and not "unimplemented": `xz-core` exists, it is simply not compiled in.
+    /// With it on, both values parse into a format. A typo is a different matter again and must not
+    /// be called a missing codec - that would suggest the value exists somewhere.
     #[test]
-    fn xz_and_lzma_are_refused_as_unimplemented() {
+    fn format_values_name_what_is_missing() {
+        #[cfg(not(feature = "lzma"))]
         for value in ["xz", "lzma"] {
             let options = parsed(&[&format!("--format={value}"), "f"]);
             let refusals = options.refusals();
@@ -1185,10 +1196,9 @@ mod tests {
                 refusals.iter().map(|(key, _, _)| *key).collect::<Vec<_>>()
             );
             let why = refusals[0].2;
-            assert!(why.contains("unimplemented"), "{}: {}", value, why);
             assert!(
-                why.contains("LZMA2"),
-                "{} must name what is missing: {}",
+                why.contains("not compiled in"),
+                "{}: the reason must name the build, not a missing codec: {}",
                 value,
                 why
             );
@@ -1199,12 +1209,26 @@ mod tests {
                 "a different container changes the bytes, not just the outcome"
             );
         }
+        #[cfg(feature = "lzma")]
+        for (value, expected) in [("xz", OutputFormat::Xz), ("lzma", OutputFormat::Lzma)] {
+            let options = parsed(&[&format!("--format={value}"), "f"]);
+            assert_eq!(
+                expected, options.format,
+                "{} must select its container",
+                value
+            );
+            assert!(
+                options.refusals().is_empty(),
+                "{} is written, so nothing may be refused",
+                value
+            );
+        }
         let typo = parsed(&["--format=ztsd", "f"]);
         let why = typo.refusals()[0].2;
         assert!(why.contains("unknown value"), "{}", why);
         assert!(
-            !why.contains("unimplemented"),
-            "a typo is not an unimplemented codec: {}",
+            !why.contains("unimplemented") && !why.contains("not compiled in"),
+            "a typo is not a missing codec: {}",
             why
         );
     }

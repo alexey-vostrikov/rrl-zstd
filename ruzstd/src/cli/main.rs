@@ -2761,6 +2761,11 @@ fn decompress_inner(
                         "Dictionary mismatch",
                     ));
                 }
+                Err(error @ FrameDecoderError::UnsupportedLegacyVersion { .. }) => {
+                    // The magic was recognised, the version is not implemented. Keep the named
+                    // error instead of folding it into `not a zstd frame`.
+                    return Err(format!("{} : {error} ", input.display()));
+                }
                 Err(error) => return Err(format!("not a zstd frame: {error}")),
             };
             // This loop owns the frame boundary: it checks each frame's checksum and decides what
@@ -2822,10 +2827,9 @@ enum Detected {
 fn detect(head: &[u8]) -> Detected {
     if head.len() >= 4 {
         let magic = [head[0], head[1], head[2], head[3]];
-        let zstd = magic == [0x28, 0xb5, 0x2f, 0xfd];
         // A skippable frame is zstd's too: the reference hands it to the same decoder, which skips it.
-        let skippable = magic[1..] == [0x2a, 0x4d, 0x18] && (0x50..=0x5f).contains(&magic[0]);
-        if zstd || skippable {
+        let skippable = is_skippable_magic(magic);
+        if is_zstd_magic(magic) || skippable {
             return Detected::Zstd;
         }
         if magic == [0x04, 0x22, 0x4d, 0x18] || magic == [0x02, 0x21, 0x4c, 0x18] {
@@ -3039,13 +3043,28 @@ fn frame_head(reader: &mut impl BufRead) -> Result<FrameHead, String> {
         return Ok(FrameHead::TooShort);
     }
     let magic = [head[0], head[1], head[2], head[3]];
-    let zstd = magic == [0x28, 0xb5, 0x2f, 0xfd];
-    let skippable = magic[1..] == [0x2a, 0x4d, 0x18] && (0x50..=0x5f).contains(&magic[0]);
-    Ok(if zstd || skippable {
+    Ok(if is_zstd_magic(magic) || is_skippable_magic(magic) {
         FrameHead::Frame
     } else {
         FrameHead::Unsupported
     })
+}
+
+/// Whether the four bytes are zstd's magic: v1.x, one of the six legacy versions, or v0.1.
+///
+/// The legacy frames are handed to the decoder rather than refused here: the decoder recognises
+/// them by number and answers `UnsupportedLegacyVersion`, which is more useful than the CLI's
+/// generic `unsupported format`. v0.8 is not listed separately because its magic is v1.x's.
+fn is_zstd_magic(magic: [u8; 4]) -> bool {
+    // Little-endian v1.x and v0.7..v0.2: the last three bytes are shared.
+    let framed = magic[1..] == [0xb5, 0x2f, 0xfd] && (0x22..=0x28).contains(&magic[0]);
+    // v0.1 is big-endian on the wire.
+    framed || magic == [0xfd, 0x2f, 0xb5, 0x1e]
+}
+
+/// Whether the four bytes are one of the 16 skippable-frame magics.
+fn is_skippable_magic(magic: [u8; 4]) -> bool {
+    magic[1..] == [0x2a, 0x4d, 0x18] && (0x50..=0x5f).contains(&magic[0])
 }
 
 /// `-l`: what the frame header says, without decoding the blocks.

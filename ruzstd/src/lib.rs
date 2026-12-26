@@ -38,6 +38,9 @@ pub mod decoding;
 #[cfg(feature = "dict_builder")]
 #[cfg_attr(docsrs, doc(cfg(feature = "dict_builder")))]
 pub mod dictionary;
+/// The encoder. It needs `hash`: the hash tables are how it finds matches, so a build without
+/// that feature has only the decoder rather than an encoder that cannot run.
+#[cfg(feature = "hash")]
 pub mod encoding;
 
 pub(crate) mod blocks;

@@ -7,6 +7,10 @@ pub(crate) mod frame_header;
 /// Behind `zlib` because it is only reachable through that format.
 #[cfg(feature = "zlib")]
 pub mod gzip;
+
+/// zlib's deflate, copied into this crate; behind `zlib` for the same reason as [`gzip`].
+#[cfg(feature = "zlib")]
+pub mod deflate;
 pub(crate) mod ldm;
 #[cfg(feature = "instrumentation")]
 pub use ldm::print_block_sequences;

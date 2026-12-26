@@ -14,6 +14,18 @@
 
 use std::path::PathBuf;
 
+/// `--format`: which container to write.
+///
+/// The reference writes zstd by default and switches to a gzip member around zlib's deflate when
+/// asked; `--format=xz` and `--format=lzma` are refused because this crate has no such codec.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum OutputFormat {
+    #[default]
+    Zstd,
+    /// `--format=gzip`: the `zlib` feature's deflate inside a gzip member.
+    Gzip,
+}
+
 /// What the run is for - the reference's `g_decompress`, `g_testMode`, `g_listMode` and friends.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -235,6 +247,12 @@ pub const SUPPORT: &[Support] = &[
         Effect::Frame,
         "forcing literal mode changes the frame, and is not implemented",
     ),
+    // With `zlib` the flag is honoured for `zstd` and `gzip`; the other values are refused by the
+    // parser, which can name the value the user actually asked for. Without it, gzip is refusable
+    // here with the flag itself as the reason.
+    #[cfg(feature = "zlib")]
+    ok("--format"),
+    #[cfg(not(feature = "zlib"))]
     no(
         "--format",
         Effect::Frame,
@@ -307,6 +325,8 @@ pub fn support_for(key: &str) -> Option<&'static Support> {
 pub struct Options {
     pub mode: Mode,
     pub level: Level,
+    /// `--format`: the container to write.
+    pub format: OutputFormat,
     pub ultra: bool,
     /// `--long[=N]`: `windowLog` for the long-distance matcher, `None` when the flag is absent.
     ///
@@ -358,6 +378,7 @@ impl Default for Options {
         Self {
             mode: Mode::Compress,
             level: Level::default(),
+            format: OutputFormat::default(),
             ultra: false,
             long: None,
             to_stdout: false,
@@ -673,11 +694,21 @@ fn apply_long(
                 Some(value) => value,
                 None => value_or_next(rest, "--format")?,
             };
-            if format == "zstd" {
-                // The only format this build writes; the reference's default, stated explicitly.
-                note(options, "--format=zstd", "this is the only format written");
-            } else {
-                record(options, "--format");
+            match format.as_str() {
+                // The reference's default, stated explicitly.
+                "zstd" => note(options, "--format=zstd", "this is the default format"),
+                #[cfg(feature = "zlib")]
+                "gzip" => options.format = OutputFormat::Gzip,
+                #[cfg(not(feature = "zlib"))]
+                "gzip" => record(options, "--format"),
+                // A named refusal rather than the table's general one: `--format` is honoured, the
+                // *value* is what this build cannot deliver, and a user who asked for xz must not
+                // be told the flag itself is missing.
+                _ => options.unsupported.push((
+                    "--format",
+                    Effect::Frame,
+                    "only zstd and gzip are written; xz and lzma are other codecs",
+                )),
             }
         }
         // `parseCoverParameters` / `parseFastCoverParameters` accept `k=`, `d=`, `steps=`, `split=`,

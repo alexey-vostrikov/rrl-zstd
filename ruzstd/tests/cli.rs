@@ -292,7 +292,13 @@ fn decompression_needs_a_recognised_suffix() {
         "a name with no .zst suffix must be refused"
     );
     assert!(
-        stderr(&no_suffix).contains("not a .zst"),
+        stderr(&no_suffix).contains("unknown suffix"),
+        "{}",
+        stderr(&no_suffix)
+    );
+    // The message lists what was expected, as the reference's `suffixListStr` does.
+    assert!(
+        stderr(&no_suffix).contains(".zst") && stderr(&no_suffix).contains(".xz"),
         "{}",
         stderr(&no_suffix)
     );
@@ -688,12 +694,15 @@ fn a_header_too_short_for_a_magic_is_unknown() {
 
 /// xz and lzma are recognised - the reference links liblzma and decodes them - and this crate has no
 /// LZMA2 codec, so the answer names the format and the way out instead of claiming the file is not
-/// compressed.
+/// A file the magic test recognises but this build cannot decode must still be named as an xz
+/// stream, not reported as a bad magic. With the `lzma` feature the same bytes are a *truncated*
+/// xz stream, so the complaint moves from "no codec" to "the stream is cut short" - which is the
+/// honest answer, and the point of the test is that it is never `BadMagicNumber`.
 #[test]
 fn an_xz_file_is_named_rather_than_mistaken_for_zstd() {
     let scratch = Scratch::new("xz-refusal");
-    // The first two bytes are what `FIO_determineCompressedFormat` matches; the rest need not be a
-    // valid stream for the dispatch to be the thing under test.
+    // The first six bytes are the xz magic `FIO_determineCompressedFormat` matches; the stream after
+    // them is not valid, which is fine - dispatch is the thing under test.
     fs::write(
         scratch.file("a.xz"),
         [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x01, 0x02],
@@ -703,20 +712,62 @@ fn an_xz_file_is_named_rather_than_mistaken_for_zstd() {
     assert_eq!(1, code(&output));
     let message = stderr(&output);
     assert!(
-        message.contains("LZMA2"),
-        "the codec must be named: {}",
-        message
-    );
-    assert!(
-        message.contains("xz"),
-        "the way out must be named: {}",
-        message
-    );
-    assert!(
         !message.contains("BadMagicNumber"),
         "a recognised format must not be reported as a bad magic: {}",
         message
     );
+    #[cfg(not(feature = "lzma"))]
+    {
+        assert!(
+            message.contains("LZMA2"),
+            "the missing codec must be named: {}",
+            message
+        );
+        assert!(
+            message.contains("xz"),
+            "the way out must be named: {}",
+            message
+        );
+    }
+    #[cfg(feature = "lzma")]
+    {
+        // Eight bytes of magic followed by half a block: the decoder is entered and rejects it.
+        assert!(
+            message.contains("premature lzma end")
+                || message.contains("truncated")
+                || message.contains("corrupt"),
+            "a truncated xz stream must be reported as such: {}",
+            message
+        );
+    }
+}
+
+/// `--format=xz` and `--format=lzma` end to end: the frame this build writes must come back as the
+/// same bytes through its own decoder, and `-t` must accept it without writing anything.
+#[cfg(feature = "lzma")]
+#[test]
+fn xz_and_lzma_round_trip_through_the_cli() {
+    let scratch = Scratch::new("lzma-round-trip");
+    let payload = b"xz and lzma, written here and read back here\n".repeat(300);
+    fs::write(scratch.file("plain"), &payload).unwrap();
+
+    for format in ["xz", "lzma"] {
+        let name = format!("plain.{format}");
+        let packed = run(
+            &scratch,
+            &["-q", &format!("--format={format}"), "-6", "-c", "plain"],
+        );
+        assert_eq!(0, code(&packed), "{}", stderr(&packed));
+        assert!(packed.stdout.len() > 13, "even a short stream has a header");
+        fs::write(scratch.file(&name), &packed.stdout).unwrap();
+
+        let unpacked = run(&scratch, &["-d", "-c", &name]);
+        assert_eq!(0, code(&unpacked), "{}", stderr(&unpacked));
+        assert_eq!(payload.as_slice(), unpacked.stdout.as_slice(), "{format}");
+
+        let tested = run(&scratch, &["-t", &name]);
+        assert_eq!(0, code(&tested), "-t on {}: {}", name, stderr(&tested));
+    }
 }
 
 /// `-f` with output on standard output is what enables pass-through (`overwrite && dst == stdout`),

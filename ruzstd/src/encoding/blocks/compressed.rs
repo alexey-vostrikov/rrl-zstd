@@ -424,15 +424,39 @@ fn compress_literals(
 mod table_choice {
     use super::{choose_table, FseTableMode};
     use crate::fse::fse_encoder::build_table_from_data;
+    use alloc::vec::Vec;
 
     /// A stream of one repeated symbol needs no table at all.
     #[test]
     fn one_symbol_chooses_rle() {
         let codes = [7u8; 500];
-        match choose_table(None, &codes, 9) {
+        match choose_table(None, None, 6, &codes, 9) {
             FseTableMode::Rle(symbol) => assert_eq!(symbol, 7),
             _ => panic!("expected an RLE table for a single-symbol stream"),
         }
+    }
+
+    /// A block with a handful of sequences cannot pay for a description, so the
+    /// default distribution is used - the reference's rule for the fast strategy.
+    #[test]
+    fn few_sequences_choose_the_default_table() {
+        let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
+        let codes = [1u8, 2, 3, 1, 2, 3, 1, 2];
+        assert!(matches!(
+            choose_table(None, Some(&default), 6, &codes, 9),
+            FseTableMode::Predefined(_)
+        ));
+    }
+
+    /// A block big enough to amortise a description builds its own table.
+    #[test]
+    fn many_sequences_build_a_table() {
+        let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
+        let codes: Vec<u8> = (0..300).map(|i| (i % 5) as u8).collect();
+        assert!(matches!(
+            choose_table(None, Some(&default), 6, &codes, 9),
+            FseTableMode::Encoded(_)
+        ));
     }
 
     /// A table that already knows every symbol of the block is repeated instead of
@@ -440,9 +464,10 @@ mod table_choice {
     #[test]
     fn known_symbols_repeat_the_previous_table() {
         let previous = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 9, false);
+        let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
         let codes = [1u8, 2, 3, 1, 2, 3];
         assert!(matches!(
-            choose_table(Some(&previous), &codes, 9),
+            choose_table(Some(&previous), Some(&default), 6, &codes, 9),
             FseTableMode::RepeateLast(_)
         ));
     }
@@ -452,9 +477,10 @@ mod table_choice {
     #[test]
     fn unseen_symbol_builds_a_new_table() {
         let previous = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 9, false);
-        let codes = [1u8, 2, 9];
+        let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
+        let codes: Vec<u8> = (0..300).map(|i| [1u8, 2, 9][i % 3]).collect();
         assert!(matches!(
-            choose_table(Some(&previous), &codes, 9),
+            choose_table(Some(&previous), Some(&default), 6, &codes, 9),
             FseTableMode::Encoded(_)
         ));
     }

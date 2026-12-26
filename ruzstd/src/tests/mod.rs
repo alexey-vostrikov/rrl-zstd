@@ -744,6 +744,100 @@ fn test_max_window_size_clamped_to_format_maximum() {
     assert_eq!(decoder.max_window_size(), MAX_WINDOW_SIZE);
 }
 
+/// A single-segment frame takes its window from `Frame_Content_Size`, a full `u64` with no
+/// 32-bit bound. That path must hit `check_window_size` before it reserves anything, on both the
+/// first-frame (`FrameDecoderState::new`) and later-frame (`FrameDecoderState::reset`) paths.
+///
+/// `u64::MAX` is deliberate: an implementation that allocated before checking would fail on the
+/// capacity calculation immediately instead of quietly using an enormous amount of memory.
+#[test]
+fn single_segment_window_is_checked_before_allocation() {
+    use crate::common::{MAGIC_NUM, MAX_WINDOW_SIZE};
+    use crate::decoding::errors::FrameDecoderError;
+    use crate::decoding::{FrameDecoder, DEFAULT_MAX_WINDOW_SIZE};
+
+    // Magic, descriptor with the 8-byte content-size flag and Single_Segment_flag, then the
+    // content size. With Single_Segment_flag set there is no Window_Descriptor byte; the content
+    // size *is* the window.
+    fn frame_with_content_size(size: u64) -> Vec<u8> {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&MAGIC_NUM.to_le_bytes());
+        frame.push(0b1110_0000);
+        frame.extend_from_slice(&size.to_le_bytes());
+        frame
+    }
+
+    // Above the default limit and above 2^32: the content-size field can name it even though a
+    // Window_Descriptor cannot.
+    let over_default = (1u64 << 40) + 1;
+    assert!(over_default > DEFAULT_MAX_WINDOW_SIZE);
+    assert!(over_default > u64::from(u32::MAX));
+
+    for &claimed in &[over_default, u64::MAX] {
+        let frame = frame_with_content_size(claimed);
+
+        // First frame: `reset` has no state yet and goes through `FrameDecoderState::new`.
+        let mut decoder = FrameDecoder::new();
+        let result = decoder.reset(frame.as_slice());
+        assert!(
+            matches!(
+                result,
+                Err(FrameDecoderError::WindowSizeTooBig { requested, max })
+                    if requested == claimed && max == DEFAULT_MAX_WINDOW_SIZE
+            ),
+            "first frame with a {} byte single-segment window: {:?}",
+            claimed,
+            result
+        );
+        assert_eq!(
+            0,
+            decoder.content_size(),
+            "a rejected header must not leave an initialised state"
+        );
+
+        // Later frame: a small single-segment header initialises the decoder, then the huge one
+        // must be refused by `FrameDecoderState::reset` without disturbing that state.
+        let mut decoder = FrameDecoder::new();
+        decoder
+            .reset(frame_with_content_size(32).as_slice())
+            .expect("small single-segment header");
+        let result = decoder.reset(frame.as_slice());
+        assert!(
+            matches!(
+                result,
+                Err(FrameDecoderError::WindowSizeTooBig { requested, max })
+                    if requested == claimed && max == DEFAULT_MAX_WINDOW_SIZE
+            ),
+            "later frame with a {} byte single-segment window: {:?}",
+            claimed,
+            result
+        );
+        assert_eq!(
+            32,
+            decoder.content_size(),
+            "a rejected later frame must leave the previous header in place"
+        );
+    }
+
+    // The content-size field can also exceed the format's own 3.75 TB maximum. Even after the
+    // caller raises the limit as far as the API allows, the declared value must be compared
+    // whole rather than truncated to a smaller type.
+    let over_format = MAX_WINDOW_SIZE + 1;
+    let frame = frame_with_content_size(over_format);
+    let mut decoder = FrameDecoder::new();
+    decoder.set_max_window_size(u64::MAX);
+    let result = decoder.reset(frame.as_slice());
+    assert!(
+        matches!(
+            result,
+            Err(FrameDecoderError::WindowSizeTooBig { requested, max })
+                if requested == over_format && max == MAX_WINDOW_SIZE
+        ),
+        "single-segment window above the format maximum: {:?}",
+        result
+    );
+}
+
 /// Frame header with a 1 MiB window, which makes Block_Maximum_Size 128 KiB.
 #[cfg(test)]
 const FRAME_HEADER_1MIB_WINDOW: [u8; 6] = [0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x50];

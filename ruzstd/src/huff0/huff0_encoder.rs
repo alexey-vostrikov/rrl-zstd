@@ -27,11 +27,12 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
     ///
     /// Returns `false` when the requested table description has no legal
     /// representation; the caller is then expected to store the literals raw.
+    #[cfg(any(test, feature = "fuzz_exports"))]
     pub fn encode(&mut self, data: &[u8], with_table: bool) -> bool {
         if with_table && !self.write_table() {
             return false;
         }
-        Self::encode_stream(self.table, self.writer, data);
+        self.encode_payload(data);
         true
     }
 

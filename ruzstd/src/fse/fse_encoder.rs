@@ -837,7 +837,10 @@ pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
         #[cfg(any(test, feature = "fuzz_exports"))]
         states,
         table_size,
-        fast: FastEncoding { state_table, delta },
+        fast: FastEncoding {
+            state_table: state_table[..table_size].to_vec(),
+            delta: delta.to_vec(),
+        },
     }
 }
 

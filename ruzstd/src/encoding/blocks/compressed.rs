@@ -939,6 +939,7 @@ fn ncount_bits(table: &FSETable) -> usize {
     writer.index()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn choose_table<'a>(
     previous: Option<&'a FSETable>,
     default: Option<&'a FSETable>,
@@ -2157,6 +2158,7 @@ mod table_choice {
             max_log,
             compare_costs,
             dynamic_mult,
+            &mut None,
         )
     }
 
@@ -2335,6 +2337,8 @@ mod section_direct {
             matcher: MatchGeneratorDriver::new(SLICE_SIZE, parameters.window_blocks),
             parameters,
             last_huff_table: None,
+            huff_cache: None,
+            fse_cache: [None, None, None],
             fse_tables: FseTables::new(),
             rep_offsets: crate::encoding::offset_history::INITIAL_REP_OFFSETS,
             rep_start: crate::encoding::offset_history::INITIAL_REP_OFFSETS,

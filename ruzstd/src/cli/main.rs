@@ -2724,17 +2724,20 @@ fn decompress_inner(
             skips += 1;
             continue;
         }
-        // Every turn is a frame: the reference re-runs its magic check inside the loop, so a frame
-        // followed by bytes that are not one ends in `unsupported format`, not in a decoder error.
-        // The peek comes before the decoder touches the input, because a decoder consumes what it
-        // read as a magic.
-        if frames > 0 && !starts_with_a_frame(&mut reader)? {
-            if passes_through && !test_only {
-                written += io::copy(&mut reader, &mut target)
-                    .map_err(|error| format!("cannot copy: {error}"))?;
-                break;
+        // Every turn is a frame: the reference re-runs its magic check inside the loop, and it has
+        // two different refusals for a head that is not a frame. Fewer than four bytes cannot be a
+        // magic at all, so it says `unknown header`; four or more unrecognised bytes are
+        // `unsupported format`. The peek comes before the decoder touches the input, because a
+        // decoder consumes what it read as a magic.
+        if frames > 0 {
+            if let Some(refusal) = frame_head(&mut reader)?.refusal() {
+                if passes_through && !test_only {
+                    written += io::copy(&mut reader, &mut target)
+                        .map_err(|error| format!("cannot copy: {error}"))?;
+                    break;
+                }
+                return Err(refusal.to_string());
             }
-            return Err("unsupported format ".to_string());
         }
         {
             let stream = StreamingDecoder::new_with_decoder(&mut reader, &mut decoder);
@@ -2757,6 +2760,9 @@ fn decompress_inner(
                 }
                 Err(error) => return Err(format!("not a zstd frame: {error}")),
             };
+            // This loop owns the frame boundary: it checks each frame's checksum and decides what
+            // follows it. The decoder must stop there rather than walking the whole chain itself.
+            stream.set_multi_frame(false);
             written += io::copy(&mut stream, &mut target)
                 .map_err(|error| format!("cannot write: {error}"))?;
         }
@@ -2995,22 +3001,48 @@ fn skippable_payload(head: &[u8]) -> Option<u64> {
     ])))
 }
 
+/// What the bytes at the head of the input say about the next thing to decode.
+#[derive(Clone, Copy)]
+enum FrameHead {
+    /// A zstd frame or a skippable frame: hand the bytes to the decoder.
+    Frame,
+    /// Four or more bytes that are not a magic this build knows: `unsupported format`.
+    Unsupported,
+    /// Fewer than four bytes, so it cannot be a magic at all: `unknown header`.
+    TooShort,
+}
+
+impl FrameHead {
+    /// The reference's sentence for a head that is not a frame, trailing space included.
+    fn refusal(self) -> Option<&'static str> {
+        match self {
+            Self::Frame => None,
+            Self::Unsupported => Some("unsupported format "),
+            Self::TooShort => Some("unknown header "),
+        }
+    }
+}
+
 /// The frame magics a decoder accepts: zstd itself, or a skippable frame, which the reference also
 /// passes through instead of refusing.
 ///
 /// `fill_buf` is a peek - it does not consume - so the decision leaves the input intact for either
 /// the decoder or the copy.
-fn starts_with_a_frame(reader: &mut impl BufRead) -> Result<bool, String> {
+fn frame_head(reader: &mut impl BufRead) -> Result<FrameHead, String> {
     let head = reader
         .fill_buf()
         .map_err(|error| format!("cannot read: {error}"))?;
     if head.len() < 4 {
-        return Ok(false);
+        return Ok(FrameHead::TooShort);
     }
     let magic = [head[0], head[1], head[2], head[3]];
     let zstd = magic == [0x28, 0xb5, 0x2f, 0xfd];
     let skippable = magic[1..] == [0x2a, 0x4d, 0x18] && (0x50..=0x5f).contains(&magic[0]);
-    Ok(zstd || skippable)
+    Ok(if zstd || skippable {
+        FrameHead::Frame
+    } else {
+        FrameHead::Unsupported
+    })
 }
 
 /// `-l`: what the frame header says, without decoding the blocks.

@@ -251,6 +251,25 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         compressor.state.src_size = Some(src_size);
         compressor
     }
+
+    /// The parameters this compressor will use.
+    ///
+    /// A caller that measures many blocks with one compressor needs them: `paramgrill` reports the
+    /// set it measured, and re-deriving it from the level would describe a different row.
+    pub fn parameters(&self) -> &crate::encoding::parameters::CompressionParameters {
+        &self.state.parameters
+    }
+
+    /// The pledge for the *next* source, when one compressor is reused across sources of different
+    /// lengths.
+    ///
+    /// [`Self::with_source_size`] fixes the pledge for the frame the compressor was built for. A
+    /// benchmark over blocks of different lengths reuses the compressor and changes the pledge per
+    /// block, which is what the reference does with one `ZSTD_CCtx` and
+    /// `ZSTD_CCtx_setPledgedSrcSize`. `None` goes back to the unknown-size path described there.
+    pub fn set_source_size(&mut self, src_size: Option<u64>) {
+        self.state.src_size = src_size;
+    }
 }
 
 impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {

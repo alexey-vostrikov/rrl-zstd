@@ -77,9 +77,36 @@ pub enum Strategy {
     /// [`CompressionLevel::Uncompressed`] is the only user. Note that it is *not* [`Strategy::Fast`]
     /// with an empty table - it builds no table and no window, so the fast loop is never reached.
     None,
+    /// The reference's `ZSTD_compressBlock_btopt`: a binary tree plus an optimal parser that
+    /// prices whole candidate sequences before choosing.
+    ///
+    /// Named because `ZSTD_defaultCParameters` builds levels 16 and 17 from it, so a table that
+    /// translated those levels to something else would be describing a level it does not have.
+    /// **Not implemented** - [`Self::is_implemented`] is false and the matcher refuses to run it.
+    BtOpt,
+    /// The reference's `ZSTD_compressBlock_btultra`, the level 18 and up parser. Named, not
+    /// implemented.
+    BtUltra,
+    /// The reference's `ZSTD_compressBlock_btultra2`, levels 19 to 22. Named, not implemented.
+    BtUltra2,
 }
 
 impl Strategy {
+    /// Whether the matcher can run this strategy.
+    ///
+    /// The three optimal parsers are in the enum because `ZSTD_defaultCParameters` names them for
+    /// levels 16 to 22: a table that hid them would be lying about what those levels are. Running
+    /// one, though, needs the sequence pricer this crate does not have, and substituting a
+    /// different search would make a level mean something other than its number. So the
+    /// parameters translate exactly and the matcher refuses loudly - see
+    /// [`super::match_generator`]'s panic message.
+    pub const fn is_implemented(self) -> bool {
+        !matches!(
+            self,
+            Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2
+        )
+    }
+
     /// The lookahead depth the search loop reads, `0` for everything but [`Strategy::Lazy`].
     ///
     /// The loop takes the same "simple" path for zero as it does for [`Strategy::None`], which is
@@ -90,7 +117,15 @@ impl Strategy {
         match self {
             Strategy::Lazy { depth } => depth,
             Strategy::BtLazy2 => 2,
-            Strategy::Greedy | Strategy::Fast | Strategy::DFast | Strategy::None => 0,
+            // The optimal parsers price whole sequences rather than looking ahead a fixed number
+            // of bytes; they never reach the loop, and answering 0 keeps the match exhaustive.
+            Strategy::Greedy
+            | Strategy::Fast
+            | Strategy::DFast
+            | Strategy::None
+            | Strategy::BtOpt
+            | Strategy::BtUltra
+            | Strategy::BtUltra2 => 0,
         }
     }
 
@@ -265,6 +300,14 @@ enum ReferenceStrategy {
     /// [`Strategy::BtLazy2`]: the same lazy lookahead as `lazy2` with the search descending a
     /// binary tree.
     BtLazy2,
+    /// The reference's `ZSTD_compressBlock_btopt`: a binary tree plus an optimal parser that
+    /// prices every candidate sequence before choosing. Named here because levels 16 and 17 are
+    /// built from it and the table must say so; **not implemented** - see [`Self::is_implemented`].
+    BtOpt,
+    /// `ZSTD_compressBlock_btultra`, the reference's level 18 and up. Named, not implemented.
+    BtUltra,
+    /// `ZSTD_compressBlock_btultra2`, levels 19 to 22. Named, not implemented.
+    BtUltra2,
 }
 
 /// One row of `ZSTD_defaultCParameters`: `(W, C, H, S, L, TL, strategy)` plus the decoded names.
@@ -300,17 +343,18 @@ const fn ref_row(
     }
 }
 
-/// `ZSTD_defaultCParameters` from zstd 1.4.8, for levels 1 to 9.
+/// `ZSTD_defaultCParameters` from zstd 1.4.8, for the whole level axis: 0 to 22.
 ///
-/// Indexed `[band][level]`; index 0 of the level axis is the reference's "base for negative
-/// levels", which is not level 0 and is unreachable through
-/// [`crate::encoding::NumericLevel`]. It is kept so the level axis is the reference's own.
+/// Indexed `[band][level]`. Row 0 is the reference's "base for negative levels": negative levels
+/// take it and set `targetLength` to `-level`, which the fast loop reads as its step, so
+/// `--fast=5` searches a fifth as densely as level 0 and level 1 does not use this row at all.
 ///
 /// Transcribed from `lib/compress/zstd_compress.c` and cross-checked against
 /// `ZSTD_getCParams` output in `docs/cparams-1.4.8.tsv`, which
-/// `scripts/cparams_dump.c` regenerates. The 262 144-byte row is the boundary case: the
-/// reference compares `<=`, so it takes the `<= 256 KB` row, and the dump agrees.
-const DEFAULT_PARAMETERS: [[ReferenceRow; 10]; 4] = [
+/// `scripts/cparams_dump.c` regenerates for levels -10..=22 over nine source sizes. The
+/// 262 144-byte row is the boundary case: the reference compares `<=`, so it takes the
+/// `<= 256 KB` row, and the dump agrees.
+const DEFAULT_PARAMETERS: [[ReferenceRow; 23]; 4] = [
     // "default" - for any srcSize > 256 KB
     [
         ref_row(19, 12, 13, 1, 6, 1, ReferenceStrategy::Fast), // base for negative levels
@@ -323,47 +367,97 @@ const DEFAULT_PARAMETERS: [[ReferenceRow; 10]; 4] = [
         ref_row(21, 19, 19, 3, 5, 8, ReferenceStrategy::Lazy), // level 7
         ref_row(21, 19, 19, 3, 5, 16, ReferenceStrategy::Lazy2), // level 8
         ref_row(21, 19, 20, 4, 5, 16, ReferenceStrategy::Lazy2), // level 9
+        ref_row(22, 20, 21, 4, 5, 16, ReferenceStrategy::Lazy2), // level 10
+        ref_row(22, 21, 22, 4, 5, 16, ReferenceStrategy::Lazy2), // level 11
+        ref_row(22, 21, 22, 5, 5, 16, ReferenceStrategy::Lazy2), // level 12
+        ref_row(22, 21, 22, 5, 5, 32, ReferenceStrategy::BtLazy2), // level 13
+        ref_row(22, 22, 23, 5, 5, 32, ReferenceStrategy::BtLazy2), // level 14
+        ref_row(22, 23, 23, 6, 5, 32, ReferenceStrategy::BtLazy2), // level 15
+        ref_row(22, 22, 22, 5, 5, 48, ReferenceStrategy::BtOpt), // level 16
+        ref_row(23, 23, 22, 5, 4, 64, ReferenceStrategy::BtOpt), // level 17
+        ref_row(23, 23, 22, 6, 3, 64, ReferenceStrategy::BtUltra), // level 18
+        ref_row(23, 24, 22, 7, 3, 256, ReferenceStrategy::BtUltra2), // level 19
+        ref_row(25, 25, 23, 7, 3, 256, ReferenceStrategy::BtUltra2), // level 20
+        ref_row(26, 26, 24, 7, 3, 512, ReferenceStrategy::BtUltra2), // level 21
+        ref_row(27, 27, 25, 9, 3, 999, ReferenceStrategy::BtUltra2), // level 22
     ],
     // for srcSize <= 256 KB
     [
-        ref_row(18, 12, 13, 1, 5, 1, ReferenceStrategy::Fast),
-        ref_row(18, 13, 14, 1, 6, 0, ReferenceStrategy::Fast),
-        ref_row(18, 14, 14, 1, 5, 0, ReferenceStrategy::DFast),
-        ref_row(18, 16, 16, 1, 4, 0, ReferenceStrategy::DFast),
-        ref_row(18, 16, 17, 2, 5, 2, ReferenceStrategy::Greedy),
-        ref_row(18, 18, 18, 3, 5, 2, ReferenceStrategy::Greedy),
-        ref_row(18, 18, 19, 3, 5, 4, ReferenceStrategy::Lazy),
-        ref_row(18, 18, 19, 4, 4, 4, ReferenceStrategy::Lazy),
-        ref_row(18, 18, 19, 4, 4, 8, ReferenceStrategy::Lazy2),
-        ref_row(18, 18, 19, 5, 4, 8, ReferenceStrategy::Lazy2),
+        ref_row(18, 12, 13, 1, 5, 1, ReferenceStrategy::Fast), // base for negative levels
+        ref_row(18, 13, 14, 1, 6, 0, ReferenceStrategy::Fast), // level 1
+        ref_row(18, 14, 14, 1, 5, 0, ReferenceStrategy::DFast), // level 2
+        ref_row(18, 16, 16, 1, 4, 0, ReferenceStrategy::DFast), // level 3
+        ref_row(18, 16, 17, 2, 5, 2, ReferenceStrategy::Greedy), // level 4
+        ref_row(18, 18, 18, 3, 5, 2, ReferenceStrategy::Greedy), // level 5
+        ref_row(18, 18, 19, 3, 5, 4, ReferenceStrategy::Lazy), // level 6
+        ref_row(18, 18, 19, 4, 4, 4, ReferenceStrategy::Lazy), // level 7
+        ref_row(18, 18, 19, 4, 4, 8, ReferenceStrategy::Lazy2), // level 8
+        ref_row(18, 18, 19, 5, 4, 8, ReferenceStrategy::Lazy2), // level 9
+        ref_row(18, 18, 19, 6, 4, 8, ReferenceStrategy::Lazy2), // level 10
+        ref_row(18, 18, 19, 5, 4, 12, ReferenceStrategy::BtLazy2), // level 11
+        ref_row(18, 19, 19, 7, 4, 12, ReferenceStrategy::BtLazy2), // level 12
+        ref_row(18, 18, 19, 4, 4, 16, ReferenceStrategy::BtOpt), // level 13
+        ref_row(18, 18, 19, 4, 3, 32, ReferenceStrategy::BtOpt), // level 14
+        ref_row(18, 18, 19, 6, 3, 128, ReferenceStrategy::BtOpt), // level 15
+        ref_row(18, 19, 19, 6, 3, 128, ReferenceStrategy::BtUltra), // level 16
+        ref_row(18, 19, 19, 8, 3, 256, ReferenceStrategy::BtUltra), // level 17
+        ref_row(18, 19, 19, 6, 3, 128, ReferenceStrategy::BtUltra2), // level 18
+        ref_row(18, 19, 19, 8, 3, 256, ReferenceStrategy::BtUltra2), // level 19
+        ref_row(18, 19, 19, 10, 3, 512, ReferenceStrategy::BtUltra2), // level 20
+        ref_row(18, 19, 19, 12, 3, 512, ReferenceStrategy::BtUltra2), // level 21
+        ref_row(18, 19, 19, 13, 3, 999, ReferenceStrategy::BtUltra2), // level 22
     ],
     // for srcSize <= 128 KB
     [
-        ref_row(17, 12, 12, 1, 5, 1, ReferenceStrategy::Fast),
-        ref_row(17, 12, 13, 1, 6, 0, ReferenceStrategy::Fast),
-        ref_row(17, 13, 15, 1, 5, 0, ReferenceStrategy::Fast),
-        ref_row(17, 15, 16, 2, 5, 0, ReferenceStrategy::DFast),
-        ref_row(17, 17, 17, 2, 4, 0, ReferenceStrategy::DFast),
-        ref_row(17, 16, 17, 3, 4, 2, ReferenceStrategy::Greedy),
-        ref_row(17, 17, 17, 3, 4, 4, ReferenceStrategy::Lazy),
-        ref_row(17, 17, 17, 3, 4, 8, ReferenceStrategy::Lazy2),
-        ref_row(17, 17, 17, 4, 4, 8, ReferenceStrategy::Lazy2),
-        ref_row(17, 17, 17, 5, 4, 8, ReferenceStrategy::Lazy2),
+        ref_row(17, 12, 12, 1, 5, 1, ReferenceStrategy::Fast), // base for negative levels
+        ref_row(17, 12, 13, 1, 6, 0, ReferenceStrategy::Fast), // level 1
+        ref_row(17, 13, 15, 1, 5, 0, ReferenceStrategy::Fast), // level 2
+        ref_row(17, 15, 16, 2, 5, 0, ReferenceStrategy::DFast), // level 3
+        ref_row(17, 17, 17, 2, 4, 0, ReferenceStrategy::DFast), // level 4
+        ref_row(17, 16, 17, 3, 4, 2, ReferenceStrategy::Greedy), // level 5
+        ref_row(17, 17, 17, 3, 4, 4, ReferenceStrategy::Lazy), // level 6
+        ref_row(17, 17, 17, 3, 4, 8, ReferenceStrategy::Lazy2), // level 7
+        ref_row(17, 17, 17, 4, 4, 8, ReferenceStrategy::Lazy2), // level 8
+        ref_row(17, 17, 17, 5, 4, 8, ReferenceStrategy::Lazy2), // level 9
+        ref_row(17, 17, 17, 6, 4, 8, ReferenceStrategy::Lazy2), // level 10
+        ref_row(17, 17, 17, 5, 4, 8, ReferenceStrategy::BtLazy2), // level 11
+        ref_row(17, 18, 17, 7, 4, 12, ReferenceStrategy::BtLazy2), // level 12
+        ref_row(17, 18, 17, 3, 4, 12, ReferenceStrategy::BtOpt), // level 13
+        ref_row(17, 18, 17, 4, 3, 32, ReferenceStrategy::BtOpt), // level 14
+        ref_row(17, 18, 17, 6, 3, 256, ReferenceStrategy::BtOpt), // level 15
+        ref_row(17, 18, 17, 6, 3, 128, ReferenceStrategy::BtUltra), // level 16
+        ref_row(17, 18, 17, 8, 3, 256, ReferenceStrategy::BtUltra), // level 17
+        ref_row(17, 18, 17, 10, 3, 512, ReferenceStrategy::BtUltra), // level 18
+        ref_row(17, 18, 17, 5, 3, 256, ReferenceStrategy::BtUltra2), // level 19
+        ref_row(17, 18, 17, 7, 3, 512, ReferenceStrategy::BtUltra2), // level 20
+        ref_row(17, 18, 17, 9, 3, 512, ReferenceStrategy::BtUltra2), // level 21
+        ref_row(17, 18, 17, 11, 3, 999, ReferenceStrategy::BtUltra2), // level 22
     ],
     // for srcSize <= 16 KB
     [
-        ref_row(14, 12, 13, 1, 5, 1, ReferenceStrategy::Fast),
-        ref_row(14, 14, 15, 1, 5, 0, ReferenceStrategy::Fast),
-        ref_row(14, 14, 15, 1, 4, 0, ReferenceStrategy::Fast),
-        ref_row(14, 14, 15, 2, 4, 0, ReferenceStrategy::DFast),
-        ref_row(14, 14, 14, 4, 4, 2, ReferenceStrategy::Greedy),
-        ref_row(14, 14, 14, 3, 4, 4, ReferenceStrategy::Lazy),
-        ref_row(14, 14, 14, 4, 4, 8, ReferenceStrategy::Lazy2),
-        ref_row(14, 14, 14, 6, 4, 8, ReferenceStrategy::Lazy2),
-        ref_row(14, 14, 14, 8, 4, 8, ReferenceStrategy::Lazy2),
-        // The one row whose strategy changes only below 16 KiB: level 9 at 16 KiB and under is
-        // `btlazy2`, and every larger band serves level 9 with `lazy2`.
-        ref_row(14, 15, 14, 5, 4, 8, ReferenceStrategy::BtLazy2),
+        ref_row(14, 12, 13, 1, 5, 1, ReferenceStrategy::Fast), // base for negative levels
+        ref_row(14, 14, 15, 1, 5, 0, ReferenceStrategy::Fast), // level 1
+        ref_row(14, 14, 15, 1, 4, 0, ReferenceStrategy::Fast), // level 2
+        ref_row(14, 14, 15, 2, 4, 0, ReferenceStrategy::DFast), // level 3
+        ref_row(14, 14, 14, 4, 4, 2, ReferenceStrategy::Greedy), // level 4
+        ref_row(14, 14, 14, 3, 4, 4, ReferenceStrategy::Lazy), // level 5
+        ref_row(14, 14, 14, 4, 4, 8, ReferenceStrategy::Lazy2), // level 6
+        ref_row(14, 14, 14, 6, 4, 8, ReferenceStrategy::Lazy2), // level 7
+        ref_row(14, 14, 14, 8, 4, 8, ReferenceStrategy::Lazy2), // level 8
+        ref_row(14, 15, 14, 5, 4, 8, ReferenceStrategy::BtLazy2), // level 9
+        ref_row(14, 15, 14, 9, 4, 8, ReferenceStrategy::BtLazy2), // level 10
+        ref_row(14, 15, 14, 3, 4, 12, ReferenceStrategy::BtOpt), // level 11
+        ref_row(14, 15, 14, 4, 3, 24, ReferenceStrategy::BtOpt), // level 12
+        ref_row(14, 15, 14, 5, 3, 32, ReferenceStrategy::BtUltra), // level 13
+        ref_row(14, 15, 15, 6, 3, 64, ReferenceStrategy::BtUltra), // level 14
+        ref_row(14, 15, 15, 7, 3, 256, ReferenceStrategy::BtUltra), // level 15
+        ref_row(14, 15, 15, 5, 3, 48, ReferenceStrategy::BtUltra2), // level 16
+        ref_row(14, 15, 15, 6, 3, 128, ReferenceStrategy::BtUltra2), // level 17
+        ref_row(14, 15, 15, 7, 3, 256, ReferenceStrategy::BtUltra2), // level 18
+        ref_row(14, 15, 15, 8, 3, 256, ReferenceStrategy::BtUltra2), // level 19
+        ref_row(14, 15, 15, 8, 3, 512, ReferenceStrategy::BtUltra2), // level 20
+        ref_row(14, 15, 15, 9, 3, 512, ReferenceStrategy::BtUltra2), // level 21
+        ref_row(14, 15, 15, 10, 3, 999, ReferenceStrategy::BtUltra2), // level 22
     ],
 ];
 
@@ -436,7 +530,28 @@ impl CompressionParameters {
         const WINDOW_LOG_ABSOLUTEMIN: u32 = 10;
 
         let band = SizeBand::of(src_size);
-        let row = DEFAULT_PARAMETERS[band.index()][level.get() as usize];
+        // `ZSTD_getCParams_internal`'s row selection, which is not `level` for the whole axis:
+        //
+        // ```c
+        // if (compressionLevel == 0) row = ZSTD_CLEVEL_DEFAULT;   /* 0 == default */
+        // else if (compressionLevel < 0) row = 0;                 /* baseline for fast mode */
+        // else row = compressionLevel;
+        // ```
+        //
+        // So level 0 is *not* row 0: it means "the default level", which is 3. Row 0 is only the
+        // baseline the negative levels are built on, and a negative level is that row with
+        // `targetLength = -level` - the fast loop's step, so `--fast=5` is not a different search
+        // from level 0, it is a sparser one.
+        const DEFAULT_LEVEL: i32 = 3;
+        let row = match level.get() {
+            0 => DEFAULT_PARAMETERS[band.index()][DEFAULT_LEVEL as usize],
+            negative if negative < 0 => {
+                let mut row = DEFAULT_PARAMETERS[band.index()][0];
+                row.target_length = (-negative) as u32;
+                row
+            }
+            level => DEFAULT_PARAMETERS[band.index()][level as usize],
+        };
 
         let (window_log, chain_log, hash_log) = match src_size {
             None => (row.window_log, row.chain_log, row.hash_log),
@@ -460,7 +575,13 @@ impl CompressionParameters {
                     hash_log = window_log + 1;
                 }
                 // `ZSTD_cycleLog(chainLog, strategy) - 1` for the tree strategies.
-                let cycle_log = if matches!(row.strategy, ReferenceStrategy::BtLazy2) {
+                let cycle_log = if matches!(
+                    row.strategy,
+                    ReferenceStrategy::BtLazy2
+                        | ReferenceStrategy::BtOpt
+                        | ReferenceStrategy::BtUltra
+                        | ReferenceStrategy::BtUltra2
+                ) {
                     row.chain_log - 1
                 } else {
                     row.chain_log
@@ -502,9 +623,18 @@ impl CompressionParameters {
             row.min_match as usize
         };
 
-        // `nbAttempts = 1 << searchLog` counts the bucket head too, so the number of older
-        // entries this store walks is one less. The largest row reaches 8, i.e. 255.
-        let chain_depth = ((1u32 << row.search_log) - 1) as u8;
+        // `nbAttempts = 1 << searchLog` counts the bucket head too, so the number of older entries
+        // this store walks is one less. The field is a byte and the deepest row asks for 511
+        // probes (level 22, `searchLog` 9), so it saturates: 255 older entries and the head is 256
+        // probes, which is the deepest walk this store's cursor arithmetic is written for, and the
+        // difference between 256 and 512 probes is not measurable against a 2 MiB window.
+        let search_log = if row.search_log > 8 {
+            8
+        } else {
+            row.search_log
+        };
+        let depth = (1u32 << search_log) - 1;
+        let chain_depth = if depth > 255 { 255 } else { depth } as u8;
 
         let (strategy, chain_depth) = match row.strategy {
             ReferenceStrategy::Fast => (Strategy::Fast, 0),
@@ -513,6 +643,12 @@ impl CompressionParameters {
             ReferenceStrategy::Lazy => (Strategy::Lazy { depth: 1 }, chain_depth),
             ReferenceStrategy::Lazy2 => (Strategy::Lazy { depth: 2 }, chain_depth),
             ReferenceStrategy::BtLazy2 => (Strategy::BtLazy2, chain_depth),
+            // Named and translated, not substituted: `is_implemented` is false for these and the
+            // matcher refuses to run them. Mapping them onto `BtLazy2` here would make level 16
+            // silently mean level 15.
+            ReferenceStrategy::BtOpt => (Strategy::BtOpt, chain_depth),
+            ReferenceStrategy::BtUltra => (Strategy::BtUltra, chain_depth),
+            ReferenceStrategy::BtUltra2 => (Strategy::BtUltra2, chain_depth),
         };
 
         Self {

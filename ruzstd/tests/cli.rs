@@ -936,6 +936,195 @@ fn pass_through_covers_standard_input() {
     assert!(stderr(&refused).contains("unsupported format "));
 }
 
+/// `--progress` prints a meter even when stderr is redirected; without it, nothing.
+///
+/// The reference decides this twice: `zstdcli.c` turns `auto` into `never` when stderr is not a
+/// console, and `SHOULD_DISPLAY_SUMMARY()` widens the summary to level 1 when progress is forced.
+/// `--fake-stderr-is-console` is its own test hook for the first half, so both halves are pinned
+/// here rather than left to the shell scripts.
+#[test]
+fn progress_is_printed_only_when_asked_for_or_on_a_console() {
+    let scratch = Scratch::new("progress-meter");
+    let data = scratch.input("in.bin", 70000);
+    let bytes = fs::read(&data).unwrap();
+
+    let run_stdin = |args: &[&str]| {
+        let mut command = Command::new(zstd());
+        command.args(args).current_dir(&scratch.path);
+        command.stdin(Stdio::piped());
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().expect("spawn");
+        use std::io::Write as _;
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(&bytes)
+            .expect("write");
+        drop(child.stdin.take());
+        child.wait_with_output().expect("wait")
+    };
+
+    // Redirected stderr, no flag: the summary may appear, the meter must not.
+    let quiet = run_stdin(&[]);
+    assert_eq!(0, code(&quiet), "{}", stderr(&quiet));
+    assert!(
+        !stderr(&quiet).contains("Read:"),
+        "without the flag, the indicator is not printed to a truncated stderr: {}",
+        stderr(&quiet)
+    );
+
+    // `--progress`: the meter appears even though stderr is a pipe.
+    let loud = run_stdin(&["--progress"]);
+    assert_eq!(0, code(&loud), "{}", stderr(&loud));
+    let text = stderr(&loud);
+    assert!(text.contains("Read:"), "expected the indicator: {}", text);
+    assert!(
+        text.contains("/*stdout*\\") || text.contains("stdout"),
+        "the summary must name the sink: {}",
+        text
+    );
+
+    // The console hook only matters where a summary would print at all, so these two cases write to
+    // a file: with standard output the level drops to one and the reference prints nothing, hook or
+    // no hook (`progress.sh` expects exactly that for "compress pipe to pipe").
+    let to_file = |args: &[&str]| {
+        let mut full = args.to_vec();
+        full.extend_from_slice(&["-f", "in.bin", "-o", "out.zst"]);
+        run(&scratch, &full)
+    };
+
+    // `--no-progress` with the console hook: the meter stays away, the summary does not.
+    let refused = to_file(&["--no-progress", "--fake-stderr-is-console"]);
+    assert_eq!(0, code(&refused), "{}", stderr(&refused));
+    assert!(
+        !stderr(&refused).contains("Read:"),
+        "--no-progress must remove the indicator: {}",
+        stderr(&refused)
+    );
+    assert!(
+        stderr(&refused).contains("out.zst"),
+        "the summary remains, though: {}",
+        stderr(&refused)
+    );
+
+    // And with the hook alone the meter is back, which is what makes the flag meaningful.
+    let console = to_file(&["--fake-stderr-is-console"]);
+    assert_eq!(0, code(&console), "{}", stderr(&console));
+    assert!(
+        stderr(&console).contains("Read:"),
+        "--fake-stderr-is-console must enable the indicator: {}",
+        stderr(&console)
+    );
+}
+
+/// The output carries the source's permissions and modification time.
+///
+/// `FIO_compressFilename_dstFile` creates the destination unreadable to others and then calls
+/// `UTIL_setFDStat`, so the archive is as private as what it holds and can be compared against the
+/// source by timestamp. `source-identity.sh` leans on the mode half: its last case changes the
+/// source to `0600` inside the open, and the output has to follow, not the `0644` it was created
+/// with.
+#[test]
+fn the_output_takes_the_source_permissions_and_time() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new("transfer-stat");
+    let input = scratch.input("private.bin", 4000);
+    fs::set_permissions(&input, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let source = fs::metadata(&input).expect("stat source");
+
+    let output = run(&scratch, &["-q", "private.bin", "-o", "private.zst"]);
+    assert_eq!(0, code(&output), "{}", stderr(&output));
+
+    let produced = fs::metadata(scratch.file("private.zst")).expect("stat output");
+    assert_eq!(
+        0o600,
+        produced.permissions().mode() & 0o777,
+        "the output must inherit the source permissions"
+    );
+    assert_eq!(
+        source.modified().expect("mtime"),
+        produced.modified().expect("mtime"),
+        "and its modification time"
+    );
+}
+
+/// `-l` walks the whole chain of frames, skipping skippable ones by their declared length.
+///
+/// The listing is a header walk, so its edge cases are all about boundaries: an empty file has no
+/// frame at all, a skippable header shorter than its eight bytes cannot say how far to skip, and a
+/// header that declares a payload past the end of the file is refused with the position it would
+/// have sought to - the reference prints that number and the suite greps for it.
+///
+/// Taken from `basic/list-short-skippable.sh`, which covers both magic bounds and every truncated
+/// length; here the boundaries are pinned once and the numbers checked, because the script already
+/// covers the exhaustive matrix.
+#[test]
+fn listing_walks_the_frame_chain_and_refuses_short_headers() {
+    let scratch = Scratch::new("list-skippable");
+
+    // No frame at all: incomplete, not "zero frames, fine".
+    fs::write(scratch.file("empty.zst"), []).unwrap();
+    let empty = run(&scratch, &["-l", "empty.zst"]);
+    assert_eq!(1, code(&empty), "an empty file is a failure");
+    assert!(
+        stderr(&empty).contains("incomplete"),
+        "an empty file must name the reason: {}",
+        stderr(&empty)
+    );
+
+    // A skippable header cut anywhere short of eight bytes: incomplete, and - this is the part the
+    // script greps for separately - it must not use the length it did get as if it were complete.
+    for taken in 1..8usize {
+        let mut short = vec![0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0];
+        short.truncate(taken);
+        fs::write(scratch.file("short.zst"), &short).unwrap();
+        let output = run(&scratch, &["-l", "short.zst"]);
+        assert_eq!(1, code(&output), "{taken} bytes: failure");
+        assert!(
+            stderr(&output).contains("incomplete"),
+            "{taken} bytes: {}",
+            stderr(&output)
+        );
+        assert!(
+            !stderr(&output).contains("seeked to position"),
+            "{} bytes: the length from an incomplete header must not be used",
+            taken
+        );
+    }
+
+    // A complete eight-byte header with no payload is a frame the walk steps over.
+    fs::write(
+        scratch.file("zero.zst"),
+        [0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0],
+    )
+    .unwrap();
+    let zero = run(&scratch, &["-l", "zero.zst"]);
+    assert_eq!(0, code(&zero), "{}", stderr(&zero));
+    let row = String::from_utf8_lossy(&zero.stdout).into_owned();
+    assert!(
+        row.contains("zero.zst") && row.contains('1'),
+        "a zero-length skippable frame must appear in the counter line: {}",
+        row
+    );
+
+    // A payload that ends exactly at 2^32: the reference answers with the position, which is the
+    // signed-64-bit seek fix its own comment asks to preserve.
+    fs::write(
+        scratch.file("large.zst"),
+        [0x50, 0x2a, 0x4d, 0x18, 0xf8, 0xff, 0xff, 0xff],
+    )
+    .unwrap();
+    let large = run(&scratch, &["-l", "large.zst"]);
+    assert_eq!(1, code(&large), "beyond 2^32 is a failure");
+    assert!(
+        stderr(&large).contains("seeked to position 4294967296"),
+        "the position must be stated: {}",
+        stderr(&large)
+    );
+}
+
 /// A skippable frame is a length and that many bytes to ignore: it is walked past, it is not an
 /// error, and a frame after it is still decoded.
 #[test]

@@ -1435,6 +1435,85 @@ mod tests {
         );
     }
 
+    /// The steps, driven by hand, write the same frame as the blocking call.
+    ///
+    /// This is what pulling the state out of `try_compress` is for: the frame can now be stopped
+    /// between blocks. A caller that does so must not get different bytes, so the two paths are
+    /// compared on a source wide enough for several blocks - one block would pass even if the
+    /// state that matters (the carried tail, `savings`, the table carried between blocks) were
+    /// lost, which is exactly the state now held in `FrameRun`.
+    #[test]
+    fn the_steps_write_the_same_frame_as_the_blocking_call() {
+        use crate::encoding::{CompressionLevel, FrameCompressor};
+
+        // Three blocks and a bit, with repetition so matches cross block boundaries.
+        let mut data = alloc::vec::Vec::new();
+        for i in 0..20000usize {
+            data.extend_from_slice(
+                alloc::format!("row {} of the stepping test\n", i % 37).as_bytes(),
+            );
+        }
+        assert!(
+            data.len() > 3 * 128 * 1024,
+            "we need an input spanning several blocks, otherwise the test checks nothing"
+        );
+
+        for level in [
+            CompressionLevel::Fastest,
+            CompressionLevel::Default,
+            CompressionLevel::Better,
+        ] {
+            // The blocking call.
+            let mut blocking: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+            let mut compressor = FrameCompressor::new(level);
+            compressor.set_source(data.as_slice());
+            compressor.set_drain(&mut blocking);
+            compressor.compress();
+
+            // The same frame, one step at a time.
+            let mut stepwise: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+            let mut compressor = FrameCompressor::new(level);
+            compressor.set_source(data.as_slice());
+            compressor.set_drain(&mut stepwise);
+            compressor.begin_frame().expect("header");
+            loop {
+                let (block, last_block) = compressor
+                    .read_block(true)
+                    .expect("block")
+                    .expect("the blocking path always ends its input");
+                if compressor.encode_block(block, last_block).expect("encode") {
+                    break;
+                }
+            }
+            compressor.finish_frame().expect("checksum");
+
+            assert_eq!(
+                blocking, stepwise,
+                "a step-by-step pass at {level:?} must produce the same frame"
+            );
+
+            // The same compressor again: a second frame must not inherit the first one's carried
+            // tail, split level or `savings`. This is what resetting `FrameRun` in `begin_frame`
+            // buys, and it is the failure mode a reused encoder has.
+            let mut again: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+            {
+                let mut compressor = FrameCompressor::new(level);
+                compressor.set_source(data.as_slice());
+                compressor.set_drain(&mut again);
+                compressor.compress();
+                // Reuse: same object, same source, a fresh drain for the second frame.
+                let mut second: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+                compressor.set_source(data.as_slice());
+                compressor.set_drain(&mut second);
+                compressor.compress();
+                assert_eq!(
+                    again, second,
+                    "a second frame on the same compressor at {level:?} must match the first"
+                );
+            }
+        }
+    }
+
     /// A multi-block frame marks only its last block, and the frame says how many blocks it has.
     ///
     /// `compress` reads block by block and sets `last_block` when the source returns zero bytes;

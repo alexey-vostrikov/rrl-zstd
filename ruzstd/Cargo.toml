@@ -32,6 +32,10 @@ alloc = { version = "1.0.0", optional = true, package = "rustc-std-workspace-all
 
 [dev-dependencies]
 criterion = "0.5"
+# `O_NONBLOCK` for the FIFO tests: a read end opened without it blocks in `open` until a writer
+# arrives, which is exactly the test failure mode it exists to rule out. Dev-only: it is not part
+# of the binary or of the library build.
+libc = "0.2"
 rand = { version = "0.8.5", features = ["small_rng"] }
 zstd = "0.13.2"
 

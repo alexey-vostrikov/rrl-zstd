@@ -847,7 +847,11 @@ impl RowFinder {
         Self {
             hash_log,
             row_log,
-            mls: mls.min(6),
+            // `BOUNDED(4, ms->cParams.minMatch, 6)` in `ZSTD_compressBlock_lazy_generic`: the row
+            // search starts its `ml` at `4 - 1` and never reports a shorter match, so a value
+            // below four has no meaning there. The parameter table already floors these
+            // strategies at four; the clamp makes the search's pre-check total on its own.
+            mls: mls.clamp(4, 6),
             row_mask: (1usize << row_log) - 1,
             group_width: 64 >> row_log,
             base: 0,
@@ -901,6 +905,11 @@ impl RowFinder {
     }
 
     /// Write one absolute position into its row.
+    ///
+    /// Inlined into the update loops: it has two callers and is the body of both loops, and the
+    /// reference's `ZSTD_row_update_internalImpl` keeps the table pointers and `mls` hoisted
+    /// across its iterations. As a call it reloaded every field and paid a frame per position.
+    #[inline(always)]
     fn insert(&mut self, data: &[u8], pos: usize) {
         let local = pos - self.base;
         if local + self.mls > data.len() {
@@ -999,48 +1008,106 @@ impl RowFinder {
         };
 
         let cursor = self.tags[row] as usize & self.row_mask;
+        // The reference compares sixteen tags per instruction (`ZSTD_row_getMatchMask`); this
+        // compared one byte per slot. On the 65 520-byte ACL descriptor the rows are filled with
+        // repeats of the same keys - about twenty tag hits per 32-slot search - so the per-slot
+        // arithmetic, the `slot == 0` test and the bounds check ran 32 times to find those hits.
+        // Eight tags are compared per word: XOR against a word of the tag, then the exact
+        // zero-byte mask, which gives one bit per slot. Only the set bits are visited.
+        let entries = self.row_mask + 1;
+        let tag_word = u64::from(tag) * 0x0101_0101_0101_0101;
+        let mut matches = 0u64;
+        let mut word = 0usize;
+        while word < entries / 8 {
+            let x = read64(&self.tags, row + word * 8) ^ tag_word;
+            // `(x & 0x7f..) + 0x7f..` carries into each zero byte's high bit; OR-ing `x` keeps the
+            // high bit of every non-zero byte, so the complement marks exactly the zero bytes.
+            let t = (x & 0x7F7F_7F7F_7F7F_7F7F).wrapping_add(0x7F7F_7F7F_7F7F_7F7F) | x;
+            let zero = !t & 0x8080_8080_8080_8080;
+            // Gather the eight high bits into one bit per byte, low byte first: the portable
+            // form of `ZSTD_row_getSSEMask`'s `_mm_movemask_epi8`.
+            let high = zero & 0x8080_8080_8080_8080;
+            matches |= (high.wrapping_mul(0x0002_0408_1020_4081) >> 56) << (word * 8);
+            word += 1;
+        }
+        // Slot 0 holds the row's write cursor, not a tag; `next_index` never writes a position
+        // there. `ZSTD_row_getMatchMask` includes it and the reference drops the match whose
+        // `matchPos` lands on it.
+        matches &= !1u64;
+        // Newest first: the entry at `cursor` is the freshest and older ones follow at
+        // `cursor+1`, `cursor+2`, wrapping, so the scan is a rotation of the mask by `cursor`.
+        // The rotation has to stay inside `entries` bits - `u64::rotate_right` would move a low
+        // bit past a 16- or 32-slot row into a slot that does not exist.
+        let row_bits = if entries == 64 {
+            u64::MAX
+        } else {
+            (1u64 << entries) - 1
+        };
+        let matches = if cursor == 0 {
+            matches
+        } else {
+            (matches >> cursor) | (matches << (entries - cursor))
+        } & row_bits;
+
         let mut best: Option<(usize, usize)> = None;
+        // `ml` in `ZSTD_RowFindBestMatch`: the longest match found so far, starting at `4 - 1`.
+        // It prunes candidates with the reference's four-byte pre-check even before the first
+        // match reaches `mls`.
+        let mut best_len = 3usize;
+        // How far a match may run: `iLimit - ip`. A candidate that reaches it cannot be beaten,
+        // which is the reference's `if (ip+currentMl == iLimit) break`.
+        let max_len = end.saturating_sub(pos);
         let mut budget = nb_attempts;
-        let mut step = 0usize;
-        while step <= self.row_mask && budget > 0 {
-            // Newest first, and the direction matters because `budget` is finite: `next_index`
-            // writes the slot *below* the cursor, so the entry at `cursor` is the freshest and
-            // older ones follow at `cursor+1`, `cursor+2`, wrapping. Walking the other way spends
-            // the whole budget on the oldest entries in the row - on the 400 KB log that turned a
-            // 23-byte match at offset 160 into a 27-byte one at 1 757 at level 6, because the far
-            // candidate was among the eight we looked at and none of the eight the reference did.
-            let slot = cursor.wrapping_add(step) & self.row_mask;
-            step += 1;
-            if slot == 0 {
-                continue;
-            }
-            if self.tags[row + slot] != tag {
-                continue;
-            }
+        let mut rest = matches;
+        while rest != 0 && budget > 0 {
+            // Bit `b` of the rotated mask is the slot at `cursor + b`, wrapping.
+            let bit = rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            let slot = cursor.wrapping_add(bit) & self.row_mask;
             let candidate = self.slots[row + slot] as usize;
             if candidate < low {
                 break;
             }
             budget -= 1;
             counters::tree_node();
-            if candidate >= pos {
-                continue;
+            // `ZSTD_RowFindBestMatch` only asserts this (`assert(matchIndex < curr)`): every
+            // position in the table was inserted before the cursor reached it, and the search
+            // inserts the cursor itself after the loop. The test was a branch per candidate on a
+            // row that offers about twenty, so it stays as a debug assertion.
+            debug_assert!(candidate < pos);
+            // The reference's cheap gate before its count: `MEM_read32(match + ml - 3) ==
+            // MEM_read32(ip + ml - 3)`. A candidate that disagrees inside the last four bytes of
+            // the best match cannot be longer than it, so the word-at-a-time count is skipped.
+            // This row is filled with repeats of the same keys - about twenty tag hits per search
+            // on the 65 520-byte ACL descriptor - and every one of them used to be counted in full.
+            //
+            // `best_len < max_len` holds because `best_len` is a match length, and a match
+            // that reached `max_len` breaks the loop below. Only the first candidates in a segment
+            // shorter than four bytes fail it, and there no candidate can be accepted anyway.
+            let probe = best_len - 3;
+            if best_len < max_len {
+                let cursor_local = pos - self.base;
+                let candidate_local = candidate - self.base;
+                if read32(data, cursor_local + probe) != read32(data, candidate_local + probe) {
+                    continue;
+                }
             }
             // `ZSTD_RowFindBestMatch(ms, ip, iend, ...)`: the end is the caller's, not the buffer's.
             // Inside an LDM segment that is the sequence's `litLength`, and a match that ran past
             // it would swallow the literals of the long match that follows - on the 1 MiB text at
             // level 9 that turned a 43-byte match at 5183 into a 51-byte one.
             let length = count_forward(data, self.base, pos, candidate, end);
-            if length >= self.mls {
-                let offset = pos - candidate;
-                // Strictly longer, as the reference tests it (`if (currentMl > ml)` in
-                // `ZSTD_RowFindBestMatch`). Preferring the smaller offset on a tie - which is what
-                // this did - picks a different source than the reference whenever two candidates
-                // reach the same length, and the two are then coded with different offset codes:
-                // on the 8.6 MB log at level 7, block 2097152..2211840, a 265-byte match at
-                // 2 125 307 came through 83 035 in the reference and through 28 669 here.
-                if best.is_none_or(|(_, l)| length > l) {
-                    best = Some((offset, length));
+            // Strictly longer, as the reference tests it (`if (currentMl > ml)` in
+            // `ZSTD_RowFindBestMatch`). Preferring the smaller offset on a tie - which is what
+            // this did - picks a different source than the reference whenever two candidates
+            // reach the same length, and the two are then coded with different offset codes:
+            // on the 8.6 MB log at level 7, block 2097152..2211840, a 265-byte match at
+            // 2 125 307 came through 83 035 in the reference and through 28 669 here.
+            if length > best_len {
+                best_len = length;
+                best = Some((pos - candidate, length));
+                if best_len == max_len {
+                    break;
                 }
             }
         }
@@ -1048,7 +1115,9 @@ impl RowFinder {
         // twice. The bounds check `insert` performs is the one two lines up.
         self.insert_hashed(hash, pos);
         self.next_to_insert = pos + 1;
-        best
+        // The reference's caller applies `minMatch` to the returned length; `best` above tracks
+        // every improvement from four bytes so the pre-check can prune, so the filter is here.
+        best.filter(|(_, length)| *length >= self.mls)
     }
 }
 
@@ -1255,9 +1324,14 @@ impl Default for OptNode {
 }
 
 /// Four bytes at `at` as a little-endian word.
+///
+/// One four-byte load, not four bounds-checked byte loads: the four-index form cost 44 458 Ir on
+/// `acl-foreign-domains-111.bin` at level 1, more than the whole hash function, because each index
+/// carries its own check. The slice form checks the range once and the compiler turns the
+/// `try_into` into a single unaligned read, the same shape `read64` already had.
 #[inline(always)]
 fn read32(buf: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
+    u32::from_le_bytes(<[u8; 4]>::try_from(&buf[at..at + 4]).expect("four bytes"))
 }
 
 /// Eight bytes at `at` as a little-endian word, the reference's `MEM_read64`.
@@ -2967,7 +3041,13 @@ impl MatchGeneratorDriver {
         self.match_generator.hc =
             if parameters.strategy.supports_row_finder() && !parameters.row_finder {
                 match (parameters.hash_log, parameters.chain_log) {
-                    (Some(hash_log), Some(chain_log)) => Some(HashChain::new(hash_log, chain_log)),
+                    (Some(hash_log), Some(chain_log)) => Some(HashChain::new(
+                        hash_log,
+                        chain_log,
+                        min_match.min(6),
+                        parameters.search_log.unwrap_or(0),
+                        parameters.window_log,
+                    )),
                     _ => None,
                 }
             } else {
@@ -3423,6 +3503,13 @@ pub(crate) struct HashChain {
     chain: alloc::vec::Vec<u32>,
     hash_log: u32,
     chain_log: u32,
+    /// `MAX(4, MIN(6, minMatch))`, the key width of every hash this chain takes. Fixed for the
+    /// life of the frame, so the hot paths read it from the struct instead of re-deriving it.
+    mls: usize,
+    /// `1 << windowLog`: how far back a candidate may sit.
+    max_distance: usize,
+    /// `1 << searchLog`: how many chain entries a search walks, the bucket head included.
+    attempts: u32,
     next_to_update: u32,
     /// Absolute start of the frame's dictionary, or zero when the frame has none.
     dict_low: usize,
@@ -3432,12 +3519,21 @@ pub(crate) struct HashChain {
 }
 
 impl HashChain {
-    pub(crate) fn new(hash_log: u32, chain_log: u32) -> Self {
+    pub(crate) fn new(
+        hash_log: u32,
+        chain_log: u32,
+        mls: usize,
+        search_log: u32,
+        window_log: u32,
+    ) -> Self {
         Self {
             hash: alloc::vec![0; 1usize << hash_log],
             chain: alloc::vec![0; 1usize << chain_log],
             hash_log,
             chain_log,
+            mls,
+            max_distance: 1usize << window_log,
+            attempts: 1u32 << search_log,
             next_to_update: WINDOW_START_INDEX as u32,
             dict_low: 0,
             dict_end: 0,
@@ -3499,27 +3595,36 @@ impl HashChain {
         // single load; the buffer survives only for the last few bytes of a block, where four or
         // eight bytes are not there to read.
         //
-        // Reading eight bytes for the four-byte case is safe for the same reason: `word(4) as u32`
-        // kept the low four anyway, and the short tail still takes what it took.
-        let word = |_n: usize| -> u64 {
-            match data.get(idx..).and_then(|tail| tail.first_chunk::<8>()) {
-                Some(chunk) => u64::from_le_bytes(*chunk),
-                None => {
-                    let mut buf = [0u8; 8];
-                    let take = 8.min(data.len().saturating_sub(idx));
-                    buf[..take].copy_from_slice(&data[idx..idx + take]);
-                    u64::from_le_bytes(buf)
-                }
-            }
+        // Reading eight bytes for the four-byte case is safe for the same reason: the hash uses
+        // only the low four.
+        let word = match data.get(idx..).and_then(|tail| tail.first_chunk::<8>()) {
+            Some(chunk) => u64::from_le_bytes(*chunk),
+            // Out of line and cold: every position the catch-up inserts has eight bytes ahead of
+            // it (the caller stops the scan at `block_end - 8`), so this arm is only reachable
+            // from a dictionary or a segment whose tail the mirror does not extend. Left inline,
+            // its `saturating_sub`/`min`/`copy_from_slice` arithmetic stayed in the instruction
+            // stream of the catch-up loop on every iteration - eight instructions per inserted
+            // byte for code that never runs.
+            None => Self::hash_tail_word(data, idx),
         };
         match mls {
             4 => {
-                let u = word(4) as u32;
+                let u = word as u32;
                 (u.wrapping_mul(PRIME4) >> (32 - hash_log)) as usize
             }
-            5 => (((word(5) << 24).wrapping_mul(PRIME5)) >> (64 - hash_log)) as usize,
-            _ => (((word(6) << 16).wrapping_mul(PRIME6)) >> (64 - hash_log)) as usize,
+            5 => (((word << 24).wrapping_mul(PRIME5)) >> (64 - hash_log)) as usize,
+            _ => (((word << 16).wrapping_mul(PRIME6)) >> (64 - hash_log)) as usize,
         }
+    }
+
+    /// The eight-byte word at `idx` when the slice has fewer than eight bytes left there.
+    #[cold]
+    #[inline(never)]
+    fn hash_tail_word(data: &[u8], idx: usize) -> u64 {
+        let mut buf = [0u8; 8];
+        let take = 8.min(data.len().saturating_sub(idx));
+        buf[..take].copy_from_slice(&data[idx..idx + take]);
+        u64::from_le_bytes(buf)
     }
 
     /// `ZSTD_insertAndFindFirstIndex_internal` (`zstd_lazy.c:630`): catch up the table to `target`
@@ -3533,22 +3638,33 @@ impl HashChain {
         data: &[u8],
         base: usize,
         target: usize,
-        mls: usize,
         lazy_skipping: bool,
     ) -> Option<usize> {
-        let mask = (1u32 << self.chain_log) - 1;
+        // Both masks come from the slices' own lengths, so the compiler can see that every index
+        // below is in range and drop the bounds checks. They are the same masks the logs describe:
+        // the tables are allocated with exactly `1 << log` entries. Masking a hash that is already
+        // narrower than the table is a no-op.
+        let chain_mask = self.chain.len() - 1;
+        let hash_mask = self.hash.len() - 1;
+        let hash_log = self.hash_log;
+        let mls = self.mls;
+        // Split borrows: two `self.field` accesses inside the loop let the compiler reload the
+        // chain's base pointer after every store (registers were too tight to keep it), one
+        // instruction per inserted byte.
+        let chain = &mut self.chain;
+        let hash = &mut self.hash;
         let mut idx = self.next_to_update as usize;
         while idx < target {
-            let h = Self::hash_ptr(data, idx - base, self.hash_log, mls);
-            self.chain[idx & mask as usize] = self.hash[h];
-            self.hash[h] = idx as u32;
+            let h = Self::hash_ptr(data, idx - base, hash_log, mls) & hash_mask;
+            chain[idx & chain_mask] = hash[h];
+            hash[h] = idx as u32;
             idx += 1;
             if lazy_skipping {
                 break;
             }
         }
         self.next_to_update = target as u32;
-        let h = Self::hash_ptr(data, target - base, self.hash_log, mls);
+        let h = Self::hash_ptr(data, target - base, self.hash_log, self.mls) & hash_mask;
         match self.hash[h] {
             0 => None,
             encoded => Some(encoded as usize),
@@ -3567,16 +3683,20 @@ impl HashChain {
         data: &[u8],
         base: usize,
         curr: usize,
-        mls: usize,
-        search_log: u32,
-        window_log: u32,
         lowest_valid: usize,
         dictionary_loaded: bool,
         lazy_skipping: bool,
     ) -> Option<(usize, usize)> {
-        let chain_size = 1u32 << self.chain_log;
+        let ip = curr;
+        // The insert comes first, before anything the search needs after it is computed. Those
+        // values would otherwise stay live across the catch-up loop and force the compiler to
+        // spill the chain and hash base pointers, one reload per inserted position.
+        let mut match_index = self.insert_and_find_first(data, base, curr, lazy_skipping)?;
+        // From the table, not the log: the same number, and the compiler can then prove the
+        // chain index below is in range.
+        let chain_size = self.chain.len() as u32;
         let chain_mask = chain_size - 1;
-        let max_distance = 1usize << window_log;
+        let max_distance = self.max_distance;
         // `ZSTD_HcFindBestMatch`: `lowLimit = isDictionary ? lowestValid : withinMaxDistance`.
         // While a dictionary is loaded the whole of it stays reachable, however far back it sits.
         let within = if dictionary_loaded {
@@ -3589,53 +3709,75 @@ impl HashChain {
         let low_limit = within;
         // `U32 const minChain = curr > chainSize ? curr - chainSize : 0;`
         let min_chain = (curr as u32).saturating_sub(chain_size);
-        let mut attempts = 1u32 << search_log;
+        let mut attempts = self.attempts;
         // `size_t ml = 4 - 1;` - a candidate has to beat three bytes to become the incumbent.
         let mut ml = 3usize;
         let mut best: Option<(usize, usize)> = None;
         let iend = base + data.len();
-        let ip = curr;
-        let mut match_index = self.insert_and_find_first(data, base, curr, mls, lazy_skipping)?;
-        while match_index >= low_limit && attempts > 0 {
+        let chain = &self.chain;
+        // The cursor's probe word depends on `ml`, not on the candidate, so it is read once and
+        // refreshed only when a candidate improves `ml`. The prefix ends four bytes past that
+        // word; every candidate sits below the cursor, so its word is inside the same prefix.
+        let mut ip_rel = ip - base + ml - 3;
+        let mut probe_prefix = data;
+        let mut ip_word = 0u32;
+        let mut probe_ok = false;
+        if ip_rel + 4 <= data.len() {
+            probe_prefix = &data[..ip_rel + 4];
+            ip_word = u32::from_le_bytes(data[ip_rel..ip_rel + 4].try_into().unwrap());
+            probe_ok = true;
+        }
+        loop {
+            if attempts == 0 || match_index < low_limit {
+                break;
+            }
+            attempts -= 1;
             let match_pos = match_index;
-            let current_ml = if match_pos < curr {
+            // Every entry in the chain sits below the cursor: the catch-up inserts only positions
+            // below `target`, and the bucket can hold nothing newer. Stating the (never false)
+            // condition here also tells the compiler that the candidate's word lies inside the
+            // prefix the cursor's word was read from, so its slice needs no second range check.
+            if match_pos >= curr {
+                break;
+            }
+            let current_ml = {
                 // `MEM_read32(match + ml - 3) == MEM_read32(ip + ml - 3)`: a four-byte window
                 // ending at `ml`, which is exactly the byte the candidate must improve on.
-                //
-                // Read as one `first_chunk`, not through a buffer: the previous form allocated a
-                // `[u8; 4]`, clamped with `saturating_sub`/`min` and copied into it, twice per
-                // chain step, in the hot loop of `lazy`/`lazy2` - 12.8% of a 4 068-byte level-5
-                // run was in `hc_candidate_at` and the read that follows it. `first_chunk` is one
-                // length check and one four-byte load.
-                let word = |at: usize| -> Option<[u8; 4]> {
-                    data.get(at - base..)
-                        .and_then(|s| s.first_chunk::<4>())
-                        .copied()
-                };
-                match (word(ip + ml - 3), word(match_pos + ml - 3)) {
-                    (Some(ip_word), Some(match_word)) if ip_word == match_word => {
+                let match_rel = match_pos - base + ml - 3;
+                if probe_ok {
+                    let match_word = u32::from_le_bytes(
+                        probe_prefix[match_rel..match_rel + 4].try_into().unwrap(),
+                    );
+                    if ip_word == match_word {
                         count_forward(data, base, ip, match_pos, iend)
+                    } else {
+                        0
                     }
-                    _ => 0,
+                } else {
+                    0
                 }
-            } else {
-                0
             };
             if current_ml > ml {
                 ml = current_ml;
+                ip_rel = ip - base + ml - 3;
+                probe_ok = false;
+                if ip_rel + 4 <= data.len() {
+                    probe_prefix = &data[..ip_rel + 4];
+                    ip_word = u32::from_le_bytes(data[ip_rel..ip_rel + 4].try_into().unwrap());
+                    probe_ok = true;
+                }
                 best = Some((curr - match_pos, current_ml));
                 if ip + current_ml == iend {
                     break;
                 }
             }
-            attempts -= 1;
             if match_index <= min_chain as usize {
                 break;
             }
-            match_index = self.chain[match_index & chain_mask as usize] as usize;
-            if match_index == 0 {
-                break;
-            }
+            // Position zero is the tables' empty sentinel, and `low_limit` is never below
+            // `WINDOW_START_INDEX` (2), so the loop condition above already rejects it. The
+            // reference has no separate zero test either.
+            match_index = chain[match_index & chain_mask as usize] as usize;
         }
         // The reference leaves `ml` at `MINMATCH - 1` when nothing beat three bytes, and its
         // caller tests `matchLength < 4` before using the result. Reporting only a real match is
@@ -3673,6 +3815,11 @@ pub(crate) struct MatchGenerator {
     /// mirror corresponds to source position `flat_dropped`.
     flat_dropped: usize,
     window_size: usize,
+    /// `window.last().data.len()`, kept here because the block loops ask for it once per
+    /// searched position and resolving the last `Vec` of a vector of structs is a multiply and
+    /// a bounds check each time. Only [`Self::reserve`] can remove entries, and it removes from
+    /// the front, so the last entry's length changes only when one is pushed.
+    last_entry_len: usize,
     #[cfg(debug_assertions)]
     concat_window: Vec<u8>,
     /// Index in the last slice that we already processed
@@ -3875,6 +4022,7 @@ impl MatchGenerator {
             flat: Vec::new(),
             flat_dropped: 0,
             window_size: 0,
+            last_entry_len: 0,
             #[cfg(debug_assertions)]
             concat_window: Vec::new(),
             suffix_idx: 0,
@@ -3918,6 +4066,7 @@ impl MatchGenerator {
 
     fn reset(&mut self, mut reuse_space: impl FnMut(Vec<u8>, SuffixStore)) {
         self.window_size = 0;
+        self.last_entry_len = 0;
         // The contiguous mirror is frame state: its positions are absolute frame positions, and
         // `window_low_limit`/`window_dict_limit` are computed from them. A reused compressor that
         // kept them would start the next frame with the previous frame's boundary offsets - the
@@ -4591,7 +4740,6 @@ impl MatchGenerator {
     /// The mirror rather than the block entry, because the reference compares inside one
     /// contiguous buffer and the chain's positions are frame-absolute.
     fn hc_candidate_at(&mut self, pos: usize) -> Option<(usize, usize)> {
-        let mls = self.min_match.min(6);
         let lazy_skipping = self.lazy_skipping;
         // `ms->window.lowLimit`, which the reference initialises to `ZSTD_WINDOW_START_INDEX` at
         // the start of a frame and only ever raises. The reserved prefix is not data, and the
@@ -4608,8 +4756,6 @@ impl MatchGenerator {
         } else {
             self.flat_dropped.max(WINDOW_START_INDEX)
         };
-        let search_log = self.search_log;
-        let window_log = self.window_log;
         // `pos` is block-relative and every table here is absolute, which is the same conversion
         // `count_match_back_at` does one way and `commit_flat_window` the other. Passing it
         // through unchanged was invisible while the window held one block - the two spaces
@@ -4619,15 +4765,12 @@ impl MatchGenerator {
         //
         // Measured with `--no-row-match-finder` at level 5, which is the only way to reach this
         // path above a 14-bit window: one block decodes, two do not.
-        let block_len = self.window.last().map_or(0, |entry| entry.data.len());
+        let block_len = self.last_entry_len;
         let cursor = self.flat_dropped + self.flat.len() - block_len + pos;
         self.hc.as_mut()?.find_best(
             &self.flat,
             self.flat_dropped,
             cursor,
-            mls,
-            search_log,
-            window_log,
             lowest_valid,
             dictionary_loaded,
             lazy_skipping,
@@ -4771,6 +4914,31 @@ impl MatchGenerator {
         let offset = crate::encoding::offset_history::repeat_offsets(self.rep, literals_len as u32)
             [0] as usize;
         if offset == 0 {
+            return None;
+        }
+        // The reference tests four bytes before counting anything:
+        //
+        // ```c
+        // if ((offset_1 > 0) & (MEM_read32(ip) == MEM_read32(ip - offset_1))) {
+        //     matchLength = ZSTD_count(ip+4, ip+4-offset_1, iend) + 4;
+        // }
+        // ```
+        //
+        // A mismatch in that word means the count can only be shorter than the four bytes a
+        // candidate needs, so the answer is `None` either way. Testing it here rather than inside
+        // [`Self::count_match_back_at`] keeps the common miss out of a function call that has to
+        // resolve the window entry, the mirror indices and a variable-length pre-check: on the
+        // 4 068-byte ACL descriptor that call was 80 instructions per position, and almost every
+        // position misses.
+        let last = self.window.last()?;
+        if self.block_end().saturating_sub(pos) < MATCH_ACCEPT_LEN {
+            return None;
+        }
+        let cursor_idx = self.flat.len() - (last.data.len() - pos);
+        let source_idx = cursor_idx.checked_sub(offset)?;
+        let cursor_word = self.flat.get(cursor_idx..)?.first_chunk::<4>()?;
+        let source_word = self.flat.get(source_idx..)?.first_chunk::<4>()?;
+        if cursor_word != source_word {
             return None;
         }
         let len = self.count_match_back_at(pos, offset);
@@ -5260,7 +5428,7 @@ impl MatchGenerator {
     fn block_end(&self) -> usize {
         match self.segment_end {
             Some(end) => end,
-            None => self.window.last().map_or(0, |entry| entry.data.len()),
+            None => self.last_entry_len,
         }
     }
 
@@ -7659,11 +7827,13 @@ impl MatchGenerator {
                 }
             }
         }
+        let entry_len = data.len();
         self.window.push(WindowEntry {
             data,
             suffixes,
             base_offset: 0,
         });
+        self.last_entry_len = entry_len;
         self.window_size += len;
         self.suffix_idx = 0;
         self.last_idx_in_sequence = 0;
@@ -7747,6 +7917,7 @@ impl MatchGenerator {
         assert!(self.max_window_size >= amount);
         while self.window_size + amount > self.max_window_size {
             let removed = self.window.remove(0);
+            self.last_entry_len = self.window.last().map_or(0, |entry| entry.data.len());
             self.window_size -= removed.data.len();
             #[cfg(debug_assertions)]
             self.concat_window.drain(0..removed.data.len());

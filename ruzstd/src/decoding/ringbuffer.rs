@@ -514,66 +514,6 @@ impl RingBuffer {
         self.tail = (self.tail + fill_length) % self.cap;
         Ok(())
     }
-
-    #[allow(dead_code)]
-    /// This function is functionally the same as [RingBuffer::extend_from_within_unchecked],
-    /// but it does not contain any branching operations.
-    ///
-    /// SAFETY:
-    /// Needs start + len <= self.len()
-    /// And more then len reserved space
-    pub unsafe fn extend_from_within_unchecked_branchless(&mut self, start: usize, len: usize) {
-        // data slices in raw parts
-        let ((s1_ptr, s1_len), (s2_ptr, s2_len)) = self.data_slice_parts();
-
-        debug_assert!(len <= s1_len + s2_len, "{} > {} + {}", len, s1_len, s2_len);
-
-        // calc the actually wanted slices in raw parts
-        let start_in_s1 = usize::min(s1_len, start);
-        let end_in_s1 = usize::min(s1_len, start + len);
-        let m1_ptr = s1_ptr.add(start_in_s1);
-        let m1_len = end_in_s1 - start_in_s1;
-
-        debug_assert!(end_in_s1 <= s1_len);
-        debug_assert!(start_in_s1 <= s1_len);
-
-        let start_in_s2 = start.saturating_sub(s1_len);
-        let end_in_s2 = start_in_s2 + (len - m1_len);
-        let m2_ptr = s2_ptr.add(start_in_s2);
-        let m2_len = end_in_s2 - start_in_s2;
-
-        debug_assert!(start_in_s2 <= s2_len);
-        debug_assert!(end_in_s2 <= s2_len);
-
-        debug_assert_eq!(len, m1_len + m2_len);
-
-        // the free slices, must hold: f1_len + f2_len >= m1_len + m2_len
-        let ((f1_ptr, f1_len), (f2_ptr, f2_len)) = self.free_slice_parts();
-
-        debug_assert!(f1_len + f2_len >= m1_len + m2_len);
-
-        // calc how many from where bytes go where
-        let m1_in_f1 = usize::min(m1_len, f1_len);
-        let m1_in_f2 = m1_len - m1_in_f1;
-        let m2_in_f1 = usize::min(f1_len - m1_in_f1, m2_len);
-        let m2_in_f2 = m2_len - m2_in_f1;
-
-        debug_assert_eq!(m1_len, m1_in_f1 + m1_in_f2);
-        debug_assert_eq!(m2_len, m2_in_f1 + m2_in_f2);
-        debug_assert!(f1_len >= m1_in_f1 + m2_in_f1);
-        debug_assert!(f2_len >= m1_in_f2 + m2_in_f2);
-        debug_assert_eq!(len, m1_in_f1 + m2_in_f1 + m1_in_f2 + m2_in_f2);
-
-        debug_assert!(self.buf.as_ptr().add(self.cap) > f1_ptr.add(m1_in_f1 + m2_in_f1));
-        debug_assert!(self.buf.as_ptr().add(self.cap) > f2_ptr.add(m1_in_f2 + m2_in_f2));
-
-        debug_assert!((m1_in_f2 > 0) ^ (m2_in_f1 > 0) || (m1_in_f2 == 0 && m2_in_f1 == 0));
-
-        copy_with_checks(
-            m1_ptr, m2_ptr, f1_ptr, f2_ptr, m1_in_f1, m2_in_f1, m1_in_f2, m2_in_f2,
-        );
-        self.tail = (self.tail + len) % self.cap;
-    }
 }
 
 impl Drop for RingBuffer {
@@ -654,149 +594,10 @@ unsafe fn copy_bytes_overshooting(
     );
 }
 
-#[allow(dead_code)]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn copy_without_checks(
-    m1_ptr: *const u8,
-    m2_ptr: *const u8,
-    f1_ptr: *mut u8,
-    f2_ptr: *mut u8,
-    m1_in_f1: usize,
-    m2_in_f1: usize,
-    m1_in_f2: usize,
-    m2_in_f2: usize,
-) {
-    f1_ptr.copy_from_nonoverlapping(m1_ptr, m1_in_f1);
-    f1_ptr
-        .add(m1_in_f1)
-        .copy_from_nonoverlapping(m2_ptr, m2_in_f1);
-
-    f2_ptr.copy_from_nonoverlapping(m1_ptr.add(m1_in_f1), m1_in_f2);
-    f2_ptr
-        .add(m1_in_f2)
-        .copy_from_nonoverlapping(m2_ptr.add(m2_in_f1), m2_in_f2);
-}
-
-#[allow(dead_code)]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn copy_with_checks(
-    m1_ptr: *const u8,
-    m2_ptr: *const u8,
-    f1_ptr: *mut u8,
-    f2_ptr: *mut u8,
-    m1_in_f1: usize,
-    m2_in_f1: usize,
-    m1_in_f2: usize,
-    m2_in_f2: usize,
-) {
-    if m1_in_f1 != 0 {
-        f1_ptr.copy_from_nonoverlapping(m1_ptr, m1_in_f1);
-    }
-    if m2_in_f1 != 0 {
-        f1_ptr
-            .add(m1_in_f1)
-            .copy_from_nonoverlapping(m2_ptr, m2_in_f1);
-    }
-
-    if m1_in_f2 != 0 {
-        f2_ptr.copy_from_nonoverlapping(m1_ptr.add(m1_in_f1), m1_in_f2);
-    }
-    if m2_in_f2 != 0 {
-        f2_ptr
-            .add(m1_in_f2)
-            .copy_from_nonoverlapping(m2_ptr.add(m2_in_f1), m2_in_f2);
-    }
-}
-
-#[allow(dead_code)]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn copy_with_nobranch_check(
-    m1_ptr: *const u8,
-    m2_ptr: *const u8,
-    f1_ptr: *mut u8,
-    f2_ptr: *mut u8,
-    m1_in_f1: usize,
-    m2_in_f1: usize,
-    m1_in_f2: usize,
-    m2_in_f2: usize,
-) {
-    let case = (m1_in_f1 > 0) as usize
-        | (((m2_in_f1 > 0) as usize) << 1)
-        | (((m1_in_f2 > 0) as usize) << 2)
-        | (((m2_in_f2 > 0) as usize) << 3);
-
-    match case {
-        0 => {}
-
-        // one bit set
-        1 => {
-            f1_ptr.copy_from_nonoverlapping(m1_ptr, m1_in_f1);
-        }
-        2 => {
-            f1_ptr.copy_from_nonoverlapping(m2_ptr, m2_in_f1);
-        }
-        4 => {
-            f2_ptr.copy_from_nonoverlapping(m1_ptr, m1_in_f2);
-        }
-        8 => {
-            f2_ptr.copy_from_nonoverlapping(m2_ptr, m2_in_f2);
-        }
-
-        // two bit set
-        3 => {
-            f1_ptr.copy_from_nonoverlapping(m1_ptr, m1_in_f1);
-            f1_ptr
-                .add(m1_in_f1)
-                .copy_from_nonoverlapping(m2_ptr, m2_in_f1);
-        }
-        5 => {
-            f1_ptr.copy_from_nonoverlapping(m1_ptr, m1_in_f1);
-            f2_ptr.copy_from_nonoverlapping(m1_ptr.add(m1_in_f1), m1_in_f2);
-        }
-        6 => core::hint::unreachable_unchecked(),
-        7 => core::hint::unreachable_unchecked(),
-        9 => {
-            f1_ptr.copy_from_nonoverlapping(m1_ptr, m1_in_f1);
-            f2_ptr.copy_from_nonoverlapping(m2_ptr, m2_in_f2);
-        }
-        10 => {
-            f1_ptr.copy_from_nonoverlapping(m2_ptr, m2_in_f1);
-            f2_ptr.copy_from_nonoverlapping(m2_ptr.add(m2_in_f1), m2_in_f2);
-        }
-        12 => {
-            f2_ptr.copy_from_nonoverlapping(m1_ptr, m1_in_f2);
-            f2_ptr
-                .add(m1_in_f2)
-                .copy_from_nonoverlapping(m2_ptr, m2_in_f2);
-        }
-
-        // three bit set
-        11 => {
-            f1_ptr.copy_from_nonoverlapping(m1_ptr, m1_in_f1);
-            f1_ptr
-                .add(m1_in_f1)
-                .copy_from_nonoverlapping(m2_ptr, m2_in_f1);
-            f2_ptr.copy_from_nonoverlapping(m2_ptr.add(m2_in_f1), m2_in_f2);
-        }
-        13 => {
-            f1_ptr.copy_from_nonoverlapping(m1_ptr, m1_in_f1);
-            f2_ptr.copy_from_nonoverlapping(m1_ptr.add(m1_in_f1), m1_in_f2);
-            f2_ptr
-                .add(m1_in_f2)
-                .copy_from_nonoverlapping(m2_ptr, m2_in_f2);
-        }
-        14 => core::hint::unreachable_unchecked(),
-        15 => core::hint::unreachable_unchecked(),
-        _ => core::hint::unreachable_unchecked(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::RingBuffer;
+    use alloc::vec::Vec;
 
     #[test]
     fn smoke() {
@@ -936,5 +737,112 @@ mod tests {
         rb.extend_from_within(0, 4);
         assert_eq!(b"11", rb.as_slices().0);
         assert_eq!(b"111111", rb.as_slices().1);
+    }
+
+    /// `push_back` and `get` against a plain `Vec` that does the same thing.
+    ///
+    /// Both were `#[allow(dead_code)]` with no caller anywhere in the crate, so neither had ever
+    /// run. They are kept rather than deleted because `get` answers `None` outside the readable
+    /// range - a contract a caller depends on, not a copy of another function.
+    ///
+    /// Written against a model instead of `cap`/`tail`: the ring grows its capacity on demand and
+    /// keeps one slot as a sentinel, so an assertion on the internal indices would encode today's
+    /// growth policy rather than the behaviour. The loop is long enough to wrap the buffer
+    /// several times over, which is the case that matters.
+    #[test]
+    fn push_back_and_get_match_a_plain_vec_across_wraps() {
+        let mut rb = RingBuffer::new();
+        rb.reserve(4);
+        let mut model: Vec<u8> = Vec::new();
+
+        for i in 0..200u32 {
+            let byte = (i % 251) as u8;
+            rb.push_back(byte);
+            model.push(byte);
+            assert_eq!(model.len(), rb.len(), "length after push_back {i}");
+
+            // Every readable index still holds what the model says, and one past the end is
+            // `None` rather than a byte from the free region or a panic.
+            for (idx, want) in model.iter().enumerate() {
+                assert_eq!(Some(*want), rb.get(idx), "get({idx}) after push_back {i}");
+            }
+            assert_eq!(None, rb.get(model.len()), "get(len) must be None");
+            assert_eq!(
+                None,
+                rb.get(usize::MAX - 1),
+                "get(far past the end) must be None"
+            );
+        }
+    }
+
+    /// `extend` with an empty slice must not touch capacity or length.
+    ///
+    /// The early return exists because `reserve(0)` followed by a null source pointer would
+    /// still go through the copy arithmetic; the corpus never passes an empty slice, so the
+    /// branch had never run.
+    #[test]
+    fn extending_with_an_empty_slice_changes_nothing() {
+        let mut rb = RingBuffer::new();
+        rb.reserve(8);
+        let cap = rb.cap;
+        rb.extend(b"abc");
+        rb.extend(b"");
+
+        assert_eq!(3, rb.len());
+        assert_eq!(
+            cap, rb.cap,
+            "an empty extend must not reallocate the buffer"
+        );
+        assert_eq!(b"abc", rb.as_slices().0);
+    }
+
+    /// The guard in `extend_from_within` is the only thing keeping the unsafe callee honest.
+    ///
+    /// Without it the copy reads past the readable range, so the panic is part of the contract
+    /// and not an accident.
+    #[test]
+    #[should_panic(expected = "must respect start")]
+    fn extend_from_within_rejects_a_range_past_the_end() {
+        let mut rb = RingBuffer::new();
+        rb.reserve(16);
+        rb.extend(b"0123456789");
+        // 8 + 4 = 12 > len 10: one byte short of the bound.
+        rb.extend_from_within(8, 4);
+    }
+
+    /// `extend_from_reader` splits the destination when the free region wraps.
+    ///
+    /// The single-copy branch runs for every decode corpus file; the split one only when the
+    /// ring has already wrapped, which is why it sat at 0% while the crate was at 91%.
+    #[test]
+    fn extend_from_reader_fills_across_the_wrap() {
+        let mut rb = RingBuffer::new();
+        rb.reserve(15);
+        assert_eq!(17, rb.cap);
+        rb.extend(b"0123456789");
+        // head = 2, tail = 10. Nine bytes lie free before `head`, but one slot is the sentinel,
+        // so eight are usable - and only seven of those sit before the end of the buffer.
+        rb.drop_first_n(2);
+        assert_eq!(8, rb.free());
+
+        let mut src: &[u8] = b"abcdefgh";
+        rb.extend_from_reader(&mut src, 8)
+            .expect("reader has 8 bytes");
+
+        assert_eq!(16, rb.len());
+        // Seven bytes land before the end of the buffer, the eighth wraps to the start.
+        assert_eq!(b"23456789abcdefg", rb.as_slices().0);
+        assert_eq!(b"h", rb.as_slices().1);
+        assert_eq!(Some(b'h'), rb.get(15));
+
+        // A reader too short for the request is an error, not a short fill that still claims the
+        // bytes: the length must stay where the last successful read left it.
+        let mut short: &[u8] = b"xy";
+        let err = rb.extend_from_reader(&mut short, 5);
+        assert!(
+            err.is_err(),
+            "not enough bytes from the reader must be an error"
+        );
+        assert_eq!(16, rb.len(), "a failed read must not lengthen the buffer");
     }
 }

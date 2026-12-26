@@ -861,6 +861,8 @@ pub mod decode_corpus;
 pub mod dict_test;
 #[cfg(feature = "std")]
 pub mod encode_corpus;
+#[cfg(test)]
+pub mod errors_messages;
 pub mod fuzz_regressions;
 
 #[cfg(feature = "std")]
@@ -870,4 +872,464 @@ fn verbose_disabled() {
     // A constant can only be checked at compile time: the original `assert_eq!(VERBOSE, false)`
     // was a runtime test of something no run can change.
     const { assert!(!VERBOSE) };
+}
+
+/// The accessor set on `StreamingDecoder`, and the `read` path that reports a broken frame.
+///
+/// Five of these are one-line wrappers and the error arm is the only branch in `read` that the
+/// corpus never takes: every file there decodes, so a frame that fails halfway was never tried.
+/// The accessors are not busywork - they are the only way for a caller to get the reader back
+/// without dropping the decoder, and a wrapper that returns the wrong field is invisible.
+#[test]
+fn streaming_decoder_accessors_and_the_error_path() {
+    use std::fs;
+    use std::io::Read;
+
+    let content = fs::read("./decodecorpus_files/z000088.zst").unwrap();
+
+    let mut stream = crate::decoding::StreamingDecoder::new(&content[..]).unwrap();
+    // `new` already consumed the frame header, so the reader is shorter than the file by that
+    // much - what matters is that both accessors name the same reader.
+    assert!(
+        stream.get_ref().len() < content.len(),
+        "init must read the header, otherwise the reader has not moved"
+    );
+    assert_eq!(
+        stream.get_ref().len(),
+        stream.get_mut().len(),
+        "get_ref and get_mut returned different readers"
+    );
+
+    let mut out: Vec<u8> = Vec::new();
+    Read::read_to_end(&mut stream, &mut out).unwrap();
+    assert!(!out.is_empty(), "corpus frame failed to decode");
+    assert!(
+        stream.decoder.is_finished(),
+        "after read_to_end the frame must be complete"
+    );
+
+    // into_parts hands back both halves; the decoder must still report the frame as done.
+    let (reader, decoder) = stream.into_parts();
+    assert!(decoder.is_finished());
+    assert!(
+        reader.len() <= content.len(),
+        "reader from into_parts is longer than the original frame"
+    );
+
+    // into_inner and into_frame_decoder are the two one-at-a-time variants.
+    let stream = crate::decoding::StreamingDecoder::new(&content[..]).unwrap();
+    let inner = stream.into_inner();
+    assert!(
+        inner.len() < content.len() && !inner.is_empty(),
+        "into_inner returned a reader that does not match the one init read from"
+    );
+
+    let stream = crate::decoding::StreamingDecoder::new(&content[..]).unwrap();
+    let decoder = stream.into_frame_decoder();
+    assert!(
+        !decoder.is_finished(),
+        "before reading, the frame cannot be considered complete"
+    );
+
+    // A frame cut in half: the header parses, the payload does not. `read` must surface the
+    // decoder's error rather than reporting a clean end of stream - a silent `Ok(0)` here would
+    // look like a truncated file that is simply shorter than expected.
+    let truncated = &content[..content.len() / 2];
+    let mut broken = crate::decoding::StreamingDecoder::new(truncated).expect("header is intact");
+    let mut sink: Vec<u8> = Vec::new();
+    let err = Read::read_to_end(&mut broken, &mut sink);
+    assert!(err.is_err(), "a truncated frame must be a read error");
+}
+
+/// Header parsing at every length prefix the format defines, including the short reads.
+///
+/// The three width forms (1 byte, 2 bytes, 4 bytes) each have their own "not enough bytes" guard,
+/// and none of them had ever fired: the corpus has valid headers only, so a truncated one was
+/// never parsed. A guard that is wrong here turns a truncated block into a slice panic further
+/// down, where the cause is no longer visible.
+#[test]
+fn sequences_header_length_forms_and_their_truncation_guards() {
+    use crate::blocks::sequence_section::{ModeType, SequencesHeader};
+    use crate::decoding::errors::SequencesHeaderParseError;
+
+    // 1 byte form: 1..=127 sequences, then one byte of modes.
+    assert_eq!(
+        2,
+        SequencesHeader::new().parse_from_header(&[1, 0]).unwrap()
+    );
+    assert_eq!(
+        2,
+        SequencesHeader::new()
+            .parse_from_header(&[127, 0b1110_1000])
+            .unwrap()
+    );
+    // Truncated right after the count byte.
+    assert!(matches!(
+        SequencesHeader::new().parse_from_header(&[1]),
+        Err(SequencesHeaderParseError::NotEnoughBytes {
+            need_at_least: 2,
+            got: 1
+        })
+    ));
+
+    // 2 byte form: (first - 128) << 8 + second sequences, then one byte of modes.
+    assert_eq!(
+        3,
+        SequencesHeader::new()
+            .parse_from_header(&[128, 1, 0])
+            .unwrap()
+    );
+    // Its truncation guard, before and after the count is known to be non-zero.
+    assert!(matches!(
+        SequencesHeader::new().parse_from_header(&[128]),
+        Err(SequencesHeaderParseError::NotEnoughBytes {
+            need_at_least: 2,
+            got: 1
+        })
+    ));
+    assert!(matches!(
+        SequencesHeader::new().parse_from_header(&[128, 1]),
+        Err(SequencesHeaderParseError::NotEnoughBytes {
+            need_at_least: 3,
+            got: 2
+        })
+    ));
+    // The 2 byte form can encode zero too (first byte 128, second 0), and then there is no
+    // modes byte at all, so two bytes are enough. Without this the caller would be asked for a
+    // third byte that the writer never emitted.
+    let mut two_byte_zero = SequencesHeader::new();
+    assert_eq!(
+        2,
+        two_byte_zero.parse_from_header(&[128, 0]).unwrap(),
+        "zero sequence count requires no mode byte"
+    );
+    assert!(
+        two_byte_zero.modes.is_none(),
+        "with zero count there are no modes"
+    );
+    assert_eq!(0, two_byte_zero.num_sequences);
+
+    // 4 byte form: 0x7F00 + little endian u16, then modes.
+    assert_eq!(
+        4,
+        SequencesHeader::new()
+            .parse_from_header(&[255, 0, 0, 0])
+            .unwrap()
+    );
+    assert!(matches!(
+        SequencesHeader::new().parse_from_header(&[255, 0, 0]),
+        Err(SequencesHeaderParseError::NotEnoughBytes {
+            need_at_least: 4,
+            got: 3
+        })
+    ));
+
+    // The mode byte is split into three independent two-bit fields, read from the top down.
+    // `CompressionModes::parse` is private, so the modes come from a parsed header - which is
+    // also the only way a caller ever gets them.
+    let mut mixed = SequencesHeader::new();
+    mixed.parse_from_header(&[1, 0b11_10_01_00]).unwrap();
+    let modes = mixed
+        .modes
+        .expect("modes must be present with a non-zero count");
+    assert!(matches!(modes.ll_mode(), ModeType::Repeat));
+    assert!(matches!(modes.of_mode(), ModeType::FSECompressed));
+    assert!(matches!(modes.ml_mode(), ModeType::RLE));
+
+    let mut all_predefined = SequencesHeader::new();
+    all_predefined.parse_from_header(&[1, 0]).unwrap();
+    let modes = all_predefined.modes.expect("modes");
+    assert!(matches!(modes.ll_mode(), ModeType::Predefined));
+    assert!(matches!(modes.of_mode(), ModeType::Predefined));
+    assert!(matches!(modes.ml_mode(), ModeType::Predefined));
+}
+
+/// `decode_mode` is public and takes a raw `u8`; the four legal values are the only ones the
+/// format can produce, so anything else is a programming error and must not be silently mapped.
+#[test]
+#[should_panic(expected = "This can never happen")]
+fn decode_mode_rejects_a_value_above_three() {
+    crate::blocks::sequence_section::CompressionModes::decode_mode(4);
+}
+
+/// `Sequence`'s `Display` is the only human-readable rendering of a decoded sequence.
+///
+/// It is used when a caller prints a sequence, and nothing else checks the field order; swapping
+/// LL and ML here would read as a plausible message with the numbers in the wrong places.
+#[test]
+fn sequence_display_names_all_three_fields() {
+    use crate::blocks::sequence_section::Sequence;
+    use alloc::format;
+
+    let seq = Sequence {
+        ll: 7,
+        ml: 11,
+        of: 42,
+    };
+    assert_eq!(format!("{seq}"), "LL: 7, ML: 11, OF: 42");
+}
+
+/// Malformed Huffman weight headers, frozen as the error each one produces.
+///
+/// `read_weights` has a dozen separate guards - empty source, header longer than the input, a
+/// weight above the format limit, no weights at all - and the corpus contains none of them,
+/// because a valid file never reaches one. Each guard is the difference between a clear error
+/// and a slice panic deep inside a decoder, so they are worth pinning one by one.
+///
+/// The expectations were recorded from one run, not written by hand: which guard fires first
+/// depends on the order of checks in the function, and hand-written guesses were wrong on
+/// `one-zero` and `header-128-only`.
+#[cfg(test)]
+const EXPECTED_HUFF0: &[(&str, &str)] = &[
+    ("empty", "SourceIsEmpty"),
+    (
+        "one-zero",
+        "FSETableError(GetBitsError(NotEnoughRemainingBits { requested: 4, remaining: 0 }))",
+    ),
+    (
+        "one-one",
+        "NotEnoughBytesForWeights { got_bytes: 0, expected_bytes: 1 }",
+    ),
+    (
+        "header-1-only",
+        "NotEnoughBytesForWeights { got_bytes: 0, expected_bytes: 1 }",
+    ),
+    (
+        "header-127-only",
+        "NotEnoughBytesForWeights { got_bytes: 0, expected_bytes: 127 }",
+    ),
+    (
+        "header-128-only",
+        "NotEnoughBytesInSource { got: 0, need: 1 }",
+    ),
+    ("header-136", "NotEnoughBytesInSource { got: 2, need: 5 }"),
+    ("header-200", "NotEnoughBytesInSource { got: 4, need: 37 }"),
+    ("header-255", "NotEnoughBytesInSource { got: 8, need: 64 }"),
+    ("raw-one-weight", "Ok(2)"),
+    ("raw-two-weights", "Ok(3)"),
+    ("raw-short", "NotEnoughBytesInSource { got: 1, need: 7 }"),
+    (
+        "four-stream",
+        "FSETableError(AccLogTooBig { got: 20, max: 6 })",
+    ),
+    ("zero-weight", "MissingWeights"),
+    ("all-high", "NotEnoughBytesInSource { got: 2, need: 4 }"),
+    ("leftover-3", "Ok(3)"),
+    ("leftover-5", "Ok(4)"),
+    ("deep-weights", "WeightBiggerThanMaxNumBits { got: 12 }"),
+];
+
+#[test]
+fn huffman_weight_headers_report_the_expected_error() {
+    use crate::huff0::HuffmanTable;
+    use alloc::format;
+
+    let cases = inputs();
+    assert_eq!(cases.len(), EXPECTED_HUFF0.len(), "number of cases changed");
+    for ((label, data), (want_label, want)) in cases.iter().zip(EXPECTED_HUFF0) {
+        assert_eq!(label, want_label);
+        let mut table = HuffmanTable::new();
+        let got = match table.build_decoder(data) {
+            Ok(n) => format!("Ok({n})"),
+            Err(e) => format!("{e:?}"),
+        };
+        assert_eq!(got, *want, "input {label}");
+    }
+}
+
+#[cfg(test)]
+fn inputs() -> alloc::vec::Vec<(&'static str, alloc::vec::Vec<u8>)> {
+    alloc::vec![
+        ("empty", alloc::vec![]),
+        ("one-zero", alloc::vec![0u8]),
+        ("one-one", alloc::vec![1u8]),
+        ("header-1-only", alloc::vec![1u8]),
+        ("header-127-only", alloc::vec![127u8]),
+        ("header-128-only", alloc::vec![128u8]),
+        ("header-136", alloc::vec![136u8, 0, 0]),
+        ("header-200", alloc::vec![200u8, 0, 0, 0, 0]),
+        ("header-255", alloc::vec![255u8, 0, 0, 0, 0, 0, 0, 0, 0]),
+        ("raw-one-weight", alloc::vec![128u8, 0x10]),
+        ("raw-two-weights", alloc::vec![130u8, 0x10, 0x20]),
+        ("raw-short", alloc::vec![140u8, 0x10]),
+        (
+            "four-stream",
+            alloc::vec![5u8, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0]
+        ),
+        // Weights whose sum forces a leftover that is not a power of two, and a max_bits above
+        // the format limit - both are properties of the weight vector, not of the bit stream.
+        ("zero-weight", alloc::vec![128u8, 0x00]),
+        ("all-high", alloc::vec![134u8, 0xFF, 0xF0]),
+        ("leftover-3", alloc::vec![131u8, 0x11, 0x10]),
+        ("leftover-5", alloc::vec![132u8, 0x11, 0x22, 0x00]),
+        (
+            "deep-weights",
+            alloc::vec![140u8, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC]
+        ),
+    ]
+}
+
+#[cfg(test)]
+fn fse_inputs() -> alloc::vec::Vec<(&'static str, alloc::vec::Vec<u8>, u8)> {
+    alloc::vec![
+        ("empty", alloc::vec![], 6),
+        ("one-zero", alloc::vec![0u8], 6),
+        ("one-ff", alloc::vec![0xFFu8], 6),
+        ("acc-log-zero", alloc::vec![0x1Fu8], 6),
+        ("short-second", alloc::vec![0x00u8, 0x00], 6),
+        ("tiny-max", alloc::vec![0x00u8, 0xFF], 0),
+    ]
+}
+
+#[cfg(test)]
+fn fse_probs() -> alloc::vec::Vec<(&'static str, u8, alloc::vec::Vec<i32>)> {
+    alloc::vec![
+        ("acc-log-zero", 0, alloc::vec![1, 1]),
+        ("sum-mismatch", 3, alloc::vec![1, 1]),
+        ("too-many", 8, alloc::vec![1; 256]),
+        ("one-symbol", 5, alloc::vec![32]),
+        ("sum-mismatch-3", 3, alloc::vec![3, 3]),
+        ("sum-mismatch-1", 4, alloc::vec![1, 2, 3]),
+        ("too-many-300", 8, alloc::vec![1; 300]),
+        ("mostly-zero", 5, alloc::vec![0, 0, 32]),
+    ]
+}
+
+/// Malformed FSE tables, frozen as the error each input produces.
+///
+/// Two entry points: `build_decoder` reads a table from a bit stream, `build_from_probabilities`
+/// takes a distribution directly. Both had unexecuted guards - the accuracy log above the
+/// caller's limit, a zero accuracy log, too many symbols.
+///
+/// One guard is deliberately absent from this table: `ProbabilityCounterMismatch`. Every
+/// distribution reached through the public API is normalised before the sum is compared, so the
+/// guard is unreachable from outside the module; a test for it would need to call a private
+/// function, and a private-function test would pass on code no caller can break.
+#[cfg(test)]
+const EXPECTED_FSE_STREAM: &[(&str, &str)] = &[
+    (
+        "empty",
+        "GetBitsError(NotEnoughRemainingBits { requested: 4, remaining: 0 })",
+    ),
+    (
+        "one-zero",
+        "GetBitsError(NotEnoughRemainingBits { requested: 6, remaining: 4 })",
+    ),
+    ("one-ff", "AccLogTooBig { got: 20, max: 6 }"),
+    ("acc-log-zero", "AccLogTooBig { got: 20, max: 6 }"),
+    (
+        "short-second",
+        "GetBitsError(NotEnoughRemainingBits { requested: 5, remaining: 2 })",
+    ),
+    ("tiny-max", "AccLogTooBig { got: 5, max: 0 }"),
+];
+
+#[cfg(test)]
+const EXPECTED_FSE_PROBS: &[(&str, &str)] = &[
+    ("acc-log-zero", "AccLogIsZero"),
+    ("sum-mismatch", "Ok"),
+    ("too-many", "Ok"),
+    ("one-symbol", "Ok"),
+    ("sum-mismatch-3", "Ok"),
+    ("sum-mismatch-1", "Ok"),
+    ("too-many-300", "TooManySymbols { got: 300 }"),
+    ("mostly-zero", "Ok"),
+];
+
+#[test]
+fn fse_table_errors_match_their_inputs() {
+    use crate::fse::FSETable;
+    use alloc::format;
+    use alloc::string::ToString;
+
+    for ((label, data, max_log), (want_label, want)) in fse_inputs().iter().zip(EXPECTED_FSE_STREAM)
+    {
+        assert_eq!(label, want_label);
+        let mut table = FSETable::new(255);
+        let got = match table.build_decoder(data, *max_log) {
+            Ok(n) => format!("Ok({n})"),
+            Err(e) => format!("{e:?}"),
+        };
+        assert_eq!(got, *want, "stream {label}");
+    }
+
+    for ((label, acc_log, probs), (want_label, want)) in fse_probs().iter().zip(EXPECTED_FSE_PROBS)
+    {
+        assert_eq!(label, want_label);
+        let mut table = FSETable::new(255);
+        let got = match table.build_from_probabilities(*acc_log, probs) {
+            Ok(()) => "Ok".to_string(),
+            Err(e) => format!("{e:?}"),
+        };
+        assert_eq!(got, *want, "distribution {label}");
+    }
+}
+
+/// `FrameDecoder`'s counters, and the two ways `decode_all` can refuse to finish.
+///
+/// The counters answer 0 / 0 / `true` before a frame is initialised - a state no corpus test
+/// exercises, because they all call `init` first. Getting that wrong makes a caller loop forever
+/// on a decoder that has nothing to do, so the empty state is worth pinning explicitly.
+///
+/// `decode_all` has two refusals: a skippable frame that claims more bytes than the input holds,
+/// and an output buffer too small for the frame. Both are the difference between a clear error
+/// and a silently truncated result.
+#[test]
+fn frame_decoder_counters_and_decode_all_refusals() {
+    use crate::decoding::errors::FrameDecoderError;
+    use crate::decoding::FrameDecoder;
+    use std::fs;
+
+    // The empty decoder: nothing read, nothing decoded, and finished in the sense that there is
+    // no work pending.
+    let fresh = FrameDecoder::new();
+    assert_eq!(
+        0,
+        fresh.bytes_read_from_source(),
+        "a fresh decoder has read nothing"
+    );
+    assert_eq!(
+        0,
+        fresh.blocks_decoded(),
+        "a fresh decoder has decoded nothing"
+    );
+    assert!(
+        fresh.is_finished(),
+        "a fresh decoder must not be considered incomplete"
+    );
+    assert_eq!(0, fresh.can_collect());
+
+    let content = fs::read("./decodecorpus_files/z000088.zst").unwrap();
+    let mut input: &[u8] = &content;
+    let mut decoder = FrameDecoder::new();
+    decoder.init(&mut input).unwrap();
+
+    assert!(
+        decoder.bytes_read_from_source() > 0,
+        "after init the bytes-read counter must be non-zero"
+    );
+    assert_eq!(0, decoder.blocks_decoded(), "init does not decode blocks");
+
+    // An output buffer of one byte cannot hold this frame: the decoder says so instead of
+    // returning a short result that looks like a complete frame.
+    let mut tiny = [0u8; 1];
+    let err = decoder.decode_all(&content[..], &mut tiny);
+    assert!(
+        matches!(err, Err(FrameDecoderError::TargetTooSmall)),
+        "a small output must yield TargetTooSmall, got: {:?}",
+        err
+    );
+
+    // A skippable frame whose length runs past the end of the input: `decode_all` must stop with
+    // an error rather than slicing out of bounds.
+    let mut skippable = alloc::vec::Vec::new();
+    skippable.extend_from_slice(&[0x50, 0x2A, 0x4D, 0x18]); // magic
+    skippable.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // claims 4 GiB
+    let mut out = [0u8; 16];
+    let err = FrameDecoder::new().decode_all(&skippable, &mut out);
+    assert!(
+        matches!(err, Err(FrameDecoderError::FailedToSkipFrame)),
+        "a skip past the end of input must be FailedToSkipFrame, got: {:?}",
+        err
+    );
 }

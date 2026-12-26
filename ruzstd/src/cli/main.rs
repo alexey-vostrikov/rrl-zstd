@@ -412,6 +412,16 @@ fn decompress(
         }
         sink
     };
+    let mut reader = BufReader::new(reader);
+
+    // `FIO_determineCompressedFormat`: the reference picks the decoder from the input's first
+    // bytes, which is why `zstd -d file.gz` needs no flag. The peek does not consume, so a
+    // non-lz4 input reaches the zstd path exactly as before.
+    #[cfg(feature = "lz4")]
+    if peek_is_lz4(&mut reader)? {
+        return decompress_lz4(options, input, reader, test_only, sink.as_deref());
+    }
+
     let mut target: Box<dyn Write> = match &sink {
         Some(path) => {
             Box::new(BufWriter::new(File::create(path).map_err(|error| {
@@ -425,7 +435,6 @@ fn decompress(
         }
     };
 
-    let mut reader = BufReader::new(reader);
     let mut decoder = FrameDecoder::new();
     // `FIO_setMemLimit` -> `ZSTD_DCtx_setMaxWindowSize`: the ceiling is on the frame's window, and
     // the reference reports it as `Window size larger than maximum : <requested> > <max>`.
@@ -502,6 +511,73 @@ fn decompress(
     if !test_only {
         finish_source(options, input);
     }
+    Ok(())
+}
+
+/// Whether the input starts with an lz4 magic, peeking so the bytes stay for the decoder.
+#[cfg(feature = "lz4")]
+fn peek_is_lz4(reader: &mut impl BufRead) -> Result<bool, String> {
+    let head = reader
+        .fill_buf()
+        .map_err(|error| format!("cannot read: {error}"))?;
+    Ok(ruzstd::decoding::lz4::starts_with_frame(head))
+}
+
+/// `-d`/`-t` for an lz4 frame.
+///
+/// The whole input is read before decoding because the frame layer here takes a slice: an lz4
+/// frame is a container with per-block checksums, and a streaming reader would only add a buffer
+/// without changing what is checked. The reference streams because it can write as it goes; the
+/// output is the same either way.
+#[cfg(feature = "lz4")]
+fn decompress_lz4(
+    options: &Options,
+    input: &Path,
+    mut reader: impl Read,
+    test_only: bool,
+    sink: Option<&Path>,
+) -> Result<(), String> {
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read: {error}"))?;
+    // The name is added once, by the caller: `decompress_lz4` is called from inside the same
+    // function that prints `zstd: <file>: ...`, and spelling it here produced it twice.
+    let decoded = ruzstd::decoding::lz4::decompress(&bytes).map_err(|error| error.to_string())?;
+
+    if test_only {
+        if options.quiet == 0 {
+            eprintln!("{} : OK", input.display());
+        }
+        return Ok(());
+    }
+
+    let written = decoded.len() as u64;
+    let mut target: Box<dyn Write> = match sink {
+        Some(path) => {
+            Box::new(BufWriter::new(File::create(path).map_err(|error| {
+                format!("cannot create {}: {error}", path.display())
+            })?))
+        }
+        None => {
+            refuse_console(options, false)?;
+            Box::new(BufWriter::new(io::stdout()))
+        }
+    };
+    target
+        .write_all(&decoded)
+        .map_err(|error| format!("cannot write: {error}"))?;
+    target
+        .flush()
+        .map_err(|error| format!("cannot flush: {error}"))?;
+    drop(target);
+
+    if let Some(path) = sink {
+        if options.quiet == 0 {
+            eprintln!("{} : {}", path.display(), fmt_size(written as f64));
+        }
+    }
+    finish_source(options, input);
     Ok(())
 }
 

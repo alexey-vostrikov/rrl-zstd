@@ -29,6 +29,19 @@ pub(crate) fn next_position(mut p: usize, table_size: usize) -> usize {
 }
 
 #[test]
+#[should_panic(expected = "assertion")]
+fn check_tables_rejects_a_mismatched_encoder() {
+    // The oracle has to fail on a wrong table, not only pass on a right one. Without this, a
+    // mutation that empties `check_tables` is invisible: every table then "matches".
+    let probs = &[0, 0, -1, 3, 2, 2, (1 << 6) - 8];
+    let mut dec_table = FSETable::new(255);
+    dec_table.build_from_probabilities(6, probs).unwrap();
+    let other = &[0, 0, -1, 4, 1, 2, 56];
+    let enc_table = fse_encoder::build_table_from_probabilities(other, 6);
+
+    check_tables(&dec_table, &enc_table);
+}
+#[test]
 fn tables_equal() {
     let probs = &[0, 0, -1, 3, 2, 2, (1 << 6) - 8];
     let mut dec_table = FSETable::new(255);
@@ -54,7 +67,26 @@ fn check_tables(dec_table: &fse_decoder::FSETable, enc_table: &fse_encoder::FSET
 
 #[test]
 fn roundtrip() {
-    round_trip(&(0..64).collect::<alloc::vec::Vec<_>>());
+    assert_eq!(
+        round_trip(&(0..64).collect::<alloc::vec::Vec<_>>()),
+        64,
+        "a 64-byte mixed input must be round-tripped, not skipped"
+    );
+    assert_eq!(
+        round_trip(&[7u8; 200]),
+        0,
+        "a single repeated byte is declined, not encoded"
+    );
+    // A stream that ends with exactly seven zero padding bits, so the end-marker scan consumes
+    // eight bits before it sees the `1`. Eight is legal (`> 8` is the corruption test); a `>=`
+    // here would reject a stream the encoder itself produced, and an `==` would make the scan
+    // stop one bit early. Found by scanning every input length, not by guessing.
+    let padded: alloc::vec::Vec<u8> = (0..75).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+    assert_eq!(
+        round_trip(&padded),
+        padded.len(),
+        "seven padding zeros before the end marker are legal"
+    );
     let mut data = alloc::vec![];
     data.extend(0..32);
     data.extend(0..32);
@@ -68,7 +100,11 @@ fn roundtrip() {
     data.extend(100..255);
     data.extend(20..32);
     data.extend(20..32);
-    round_trip(&data);
+    assert_eq!(
+        round_trip(&data),
+        data.len(),
+        "the long mixed input must be round-tripped, not skipped"
+    );
 
     #[cfg(feature = "std")]
     if std::fs::exists("fuzz/artifacts/fse").unwrap_or(false) {
@@ -87,18 +123,18 @@ fn roundtrip() {
 /// Decodes the result again by first decoding the table and then the data
 /// Asserts that the decoded data equals the input
 #[cfg(any(test, feature = "fuzz_exports"))]
-pub fn round_trip(data: &[u8]) {
+pub fn round_trip(data: &[u8]) -> usize {
     use crate::bit_io::{BitReaderReversed, BitWriter};
     use fse_encoder::FSEEncoder;
 
     if data.len() < 2 {
-        return;
+        return 0;
     }
     if data.iter().all(|x| *x == data[0]) {
-        return;
+        return 0;
     }
     if data.len() < 64 {
-        return;
+        return 0;
     }
 
     let mut writer = BitWriter::new();
@@ -146,4 +182,5 @@ pub fn round_trip(data: &[u8]) {
     assert_eq!(&decoded, data);
 
     assert_eq!(br.bits_remaining(), 0);
+    data.len()
 }

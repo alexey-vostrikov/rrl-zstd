@@ -889,6 +889,55 @@ fn build_table_with_storage(
 mod fast_layout {
     use super::*;
 
+    /// `State::contains` answers whether a slot belongs to this state. Both halves of the range
+    /// are exclusive: with `&&` -> `||` every slot below `last_index` would be contained, and
+    /// with the body replaced by `true` there is no range at all. Nothing asked, so both survived
+    /// the whole suite; the representation is only built for tests and fuzz exports.
+    #[test]
+    fn a_state_contains_exactly_its_own_slot_range() {
+        let state = State {
+            num_bits: 2,
+            baseline: 10,
+            last_index: 13,
+            index: 7,
+        };
+        for idx in 0..=20 {
+            assert_eq!((10..=13).contains(&idx), state.contains(idx), "slot {idx}");
+        }
+    }
+
+    /// The ranges a symbol's states cover tile the whole table: no gap, no overlap.
+    ///
+    /// `last_index` is `baseline + 2^num_bits - 1`, and the decoder reads `num_bits` bits at the
+    /// baseline, so one state owns exactly that many incoming slots. Both mutations of the `- 1`
+    /// (`-> +`, `-> /`) widen every range by one and still pass every other test: the state
+    /// representation is built for tests and fuzz exports only.
+    #[test]
+    fn a_symbols_state_ranges_tile_the_whole_table() {
+        let probs = [16, 8, 0, 4, 2, 2];
+        let table = build_table_from_probabilities(&probs, 5);
+        for (symbol, states) in table.states.iter().enumerate().take(probs.len()) {
+            if probs[symbol] == 0 {
+                assert!(states.states.is_empty(), "unused symbol {}", symbol);
+                continue;
+            }
+            let mut next = 0usize;
+            for state in &states.states {
+                assert_eq!(
+                    next, state.baseline,
+                    "symbol {}: a gap or an overlap at slot {}",
+                    symbol, next
+                );
+                next = state.last_index + 1;
+            }
+            assert_eq!(
+                table.table_size, next,
+                "symbol {}: the ranges must cover the table",
+                symbol
+            );
+        }
+    }
+
     /// The arithmetic transition must agree with the per-symbol representation entry
     /// for entry: same bits, same count, same next slot. Checked over every state of
     /// every symbol, for a table with a low-probability symbol and one dominant one.
@@ -951,6 +1000,52 @@ mod normalization {
     /// used, which is why the table builder, not the arithmetic, is the authority here.
     fn slots(norm: &[i32]) -> i32 {
         norm.iter().map(|&p| if p < 0 { 1 } else { p }).sum()
+    }
+
+    /// A tie for the largest probability keeps the FIRST symbol, because the reference scans
+    /// with a strict `>`. With `>=` the remainder lands on the last of the tied symbols - still a
+    /// valid table, which is why round-trip and size tests never saw it.
+    ///
+    /// `[10, 10, 10, 1]` in a 32-slot table: the three 10s each round to 10 slots and the 1
+    /// rounds to 1, so one slot is left over and goes to symbol 0.
+    #[test]
+    fn a_tie_for_the_largest_probability_keeps_the_first_symbol() {
+        let counts = [10usize, 10, 10, 1];
+        let total: usize = counts.iter().sum();
+        let mut buffer = [0i32; 256];
+        fse_normalize_count(5, &counts, total, false, &mut buffer);
+        assert_eq!(&[11, 10, 10, 1], &buffer[..4]);
+    }
+
+    /// The last-resort pass of `FSE_normalizeM2` spreads the remainder one slot at a time over
+    /// the symbols that already have a slot, walking the alphabet in a cycle.
+    ///
+    /// It needs a histogram where every non-zero symbol ends up with a small explicit count and
+    /// the zero-count symbols keep `Distributed` short of the alphabet length: 20 symbols of
+    /// count 1 and 10 of count 10 in a 32-slot table, plus two zeros. The remainder is two slots,
+    /// so symbols 0 and 1 take one each. Eight mutations of that loop survived the whole suite
+    /// before this test; the two that make `ToDistribute` grow (`-=` -> `+=` and `-=` -> `/=` in
+    /// its decrement) still hang and stay timeouts, because that loop then never ends.
+    #[test]
+    fn the_last_resort_pass_walks_the_alphabet_to_place_the_remainder() {
+        // The zero-count symbols are at both ends on purpose: the walk must skip the leading
+        // one without consuming a slot (`norm[s] > 0`), which a `>=` there would not.
+        let mut counts = alloc::vec![0usize];
+        counts.extend([1usize; 20]);
+        counts.extend([10usize; 10]);
+        counts.push(0);
+        let total: usize = counts.iter().sum();
+
+        let mut buffer = [0i32; 256];
+        fse_normalize_count(5, &counts, total, false, &mut buffer);
+        let norm = &buffer[..counts.len()];
+
+        let mut expected = alloc::vec![1i32; 28];
+        expected.insert(0, 2);
+        expected.insert(0, 2);
+        expected.insert(0, 0);
+        expected.push(0);
+        assert_eq!(expected, norm);
     }
 
     /// `FSE_minTableLog` is the smaller of two bounds: one from the source size, one from the
@@ -1395,6 +1490,26 @@ mod table_description {
                 case
             );
         }
+    }
+
+    /// `FSE_getMaxNbBits` is the padded cost of one symbol, in whole bits, and the optimal parser
+    /// prices every candidate sequence with it.
+    ///
+    /// Round-trip and size tests cannot see it: a flat cost makes the parser pick different
+    /// sequences, never an unreadable frame. All four mutations of the arithmetic (`-> 0`,
+    /// `-> 1`, `-` -> `+`, `>>` -> `<<`) survived the whole suite before this test.
+    ///
+    /// The distribution covers a symbol that owns half the table, the powers of two below it,
+    /// and a symbol with no slots at all - the last one is the `tableLog + 1` fake cost the
+    /// comment on `max_nb_bits` promises.
+    #[test]
+    fn the_padded_cost_of_a_symbol_is_the_documented_one() {
+        let probs = [16, 8, 0, 4, 2, 2];
+        let table = build_table_from_probabilities(&probs, 5);
+        let costs: alloc::vec::Vec<u32> = (0..probs.len() as u8)
+            .map(|symbol| table.max_nb_bits(symbol))
+            .collect();
+        assert_eq!(alloc::vec![2, 3, 6, 4, 5, 5], costs);
     }
 
     /// `acc_log` is the log of the table size, and `write_table` stores it as `acc_log - 5`

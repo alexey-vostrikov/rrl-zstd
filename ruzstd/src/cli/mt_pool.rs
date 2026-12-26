@@ -124,6 +124,13 @@ pub struct MtOptions {
 /// `workers` of one still reads ahead: the reader fills the next job while the worker compresses
 /// the current one, which is the reference's own shape and the reason `-T1` is not a sequential
 /// read followed by a sequential compression.
+///
+/// `workers` must be at least one and `job_size` must be non-zero; both are refused with an
+/// error rather than clamped or asserted, because a panic in a worker and a loop that never
+/// finishes are both worse than a message. A count above [`MAX_WORKERS`], or above the number of
+/// jobs a known source has, is clamped - the reference clamps `nbWorkers` the same way. There is
+/// no resize: the width is fixed when the pool is created and the pool is not reused, see
+/// `docs/mt-pool-tests.md`.
 pub fn compress_mt<R: Read + ?Sized>(
     config: &MtJobConfig,
     source: &mut R,
@@ -137,7 +144,14 @@ pub fn compress_mt<R: Read + ?Sized>(
         frame_checksum,
         source_size,
     } = options;
-    debug_assert!(job_size > 0, "a job must make progress");
+    if job_size == 0 {
+        return Err("the job size must be at least one byte; a job must make progress".to_string());
+    }
+    if workers == 0 {
+        return Err(
+            "the worker count must be at least one; zero is not \"auto\" in the pool".to_string(),
+        );
+    }
     let workers = workers.clamp(1, MAX_WORKERS);
     // A known source cannot use more workers than it has jobs; asking for them would allocate
     // buffers and threads for nothing. An unknown source keeps the requested count.
@@ -443,5 +457,6 @@ fn encode_job(config: &MtJobConfig, job: &Job, reused: &mut JobEncoder) -> Resul
         .take_drain()
         .ok_or_else(|| "a job encoder lost its drain".to_string())
 }
+
 #[cfg(test)]
 mod tests;

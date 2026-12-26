@@ -32,6 +32,21 @@ pub enum Strategy {
     ///
     /// `depth` 2 is `lazy2`, which is what every level above the first uses here.
     Lazy { depth: u8 },
+    /// The reference's `btlazy2`: the same lookahead as `Lazy { depth: 2 }`, searching a binary
+    /// tree instead of the bucket chain.
+    ///
+    /// In 1.4.8 `ZSTD_compressBlock_btlazy2` is `ZSTD_compressBlock_lazy_generic(...,
+    /// search_binaryTree, 2, ...)` - one loop, two search functions - so this is a variant of the
+    /// lazy loop rather than a loop of its own. What differs is where a candidate comes from: a
+    /// tree keyed on five bytes whose nodes hold every position of the block, searched by
+    /// descending from the bucket head (`ZSTD_insertBtAndGetAllMatches`), instead of walking a
+    /// chain of older bucket occupants. The tree finds matches behind a run of hash collisions that
+    /// a fixed-depth chain walk never reaches, which is what the reference buys at level 9 for
+    /// sources up to 16 KiB.
+    ///
+    /// It keeps no flat window: the tree, like the suffix store, indexes the block and its
+    /// predecessors in `window`.
+    BtLazy2,
     /// The reference's `ZSTD_compressBlock_greedy`, which in 1.4.8 is
     /// `ZSTD_compressBlock_lazy_generic` with `depth == 0`.
     ///
@@ -69,11 +84,22 @@ impl Strategy {
     ///
     /// The loop takes the same "simple" path for zero as it does for [`Strategy::None`], which is
     /// why level 1 and level 0 share a specialised instantiation of it.
+    ///
+    /// [`Strategy::BtLazy2`] answers 2: it runs the same lookahead, and only its search differs.
     pub const fn lazy_depth(self) -> u8 {
         match self {
             Strategy::Lazy { depth } => depth,
+            Strategy::BtLazy2 => 2,
             Strategy::Greedy | Strategy::Fast | Strategy::DFast | Strategy::None => 0,
         }
+    }
+
+    /// Whether this strategy searches a binary tree rather than a bucket chain.
+    ///
+    /// The one question the matcher asks to pick its search; the loop above it is shared, so
+    /// everything else about `BtLazy2` reads as `lazy2`.
+    pub const fn uses_bt_tree(self) -> bool {
+        matches!(self, Strategy::BtLazy2)
     }
 
     /// Whether this strategy is the reference's greedy loop.
@@ -178,6 +204,13 @@ pub const BAND_256K: u64 = 256 * 1024;
 pub const BAND_128K: u64 = 128 * 1024;
 pub const BAND_16K: u64 = 16 * 1024;
 
+/// The largest window the matcher keeps, in 128 KiB blocks - `windowLog` 21.
+///
+/// Exposed because a caller that speaks the reference's language (`paramgrill`) has to know where
+/// our window quantisation stops: `set_window_blocks` refuses more than this, and the reference's
+/// `windowLog` 22-31 have no representation here.
+pub const MAX_WINDOW_BLOCKS: usize = super::match_generator::MAX_WINDOW_BLOCKS;
+
 /// Which parameter row applies to a source of this size.
 ///
 /// `None` means the size is not known up front, which is the case for a caller that hands over a
@@ -228,8 +261,9 @@ enum ReferenceStrategy {
     Greedy,
     Lazy,
     Lazy2,
-    /// Binary-tree lazy. This crate has no tree and cannot run this row as written; the row
-    /// falls back to [`Strategy::Lazy`] at depth 2, which is the same search without the tree.
+    /// Binary-tree lazy. The reference's `ZSTD_compressBlock_btlazy2`, i.e.
+    /// [`Strategy::BtLazy2`]: the same lazy lookahead as `lazy2` with the search descending a
+    /// binary tree.
     BtLazy2,
 }
 
@@ -327,8 +361,8 @@ const DEFAULT_PARAMETERS: [[ReferenceRow; 10]; 4] = [
         ref_row(14, 14, 14, 4, 4, 8, ReferenceStrategy::Lazy2),
         ref_row(14, 14, 14, 6, 4, 8, ReferenceStrategy::Lazy2),
         ref_row(14, 14, 14, 8, 4, 8, ReferenceStrategy::Lazy2),
-        // The one row this crate cannot run as written. Only level 9 at 16 KiB and below lands
-        // on it; every larger band serves level 9 with `lazy2`.
+        // The one row whose strategy changes only below 16 KiB: level 9 at 16 KiB and under is
+        // `btlazy2`, and every larger band serves level 9 with `lazy2`.
         ref_row(14, 15, 14, 5, 4, 8, ReferenceStrategy::BtLazy2),
     ],
 ];
@@ -477,9 +511,8 @@ impl CompressionParameters {
             ReferenceStrategy::DFast => (Strategy::DFast, 0),
             ReferenceStrategy::Greedy => (Strategy::Greedy, chain_depth),
             ReferenceStrategy::Lazy => (Strategy::Lazy { depth: 1 }, chain_depth),
-            ReferenceStrategy::Lazy2 | ReferenceStrategy::BtLazy2 => {
-                (Strategy::Lazy { depth: 2 }, chain_depth)
-            }
+            ReferenceStrategy::Lazy2 => (Strategy::Lazy { depth: 2 }, chain_depth),
+            ReferenceStrategy::BtLazy2 => (Strategy::BtLazy2, chain_depth),
         };
 
         Self {
@@ -1015,17 +1048,14 @@ mod tests {
     }
 
     /// The strategy the dump names, as this crate runs it.
-    ///
-    /// `btlazy2` maps to `Lazy { depth: 2 }`: there is no binary tree here, and the row the
-    /// reference serves with one is served with the same search minus the tree. It is the only
-    /// strategy column this crate does not implement.
     fn expected_strategy(name: &str) -> Strategy {
         match name {
             "fast" => Strategy::Fast,
             "dfast" => Strategy::DFast,
             "greedy" => Strategy::Greedy,
             "lazy" => Strategy::Lazy { depth: 1 },
-            "lazy2" | "btlazy2" => Strategy::Lazy { depth: 2 },
+            "lazy2" => Strategy::Lazy { depth: 2 },
+            "btlazy2" => Strategy::BtLazy2,
             other => panic!("unexpected strategy {}", other),
         }
     }
@@ -1124,6 +1154,45 @@ mod tests {
                 "{case}: chainDepth from searchLog"
             );
         }
+    }
+
+    /// Level 9 changes its strategy at the 16 KiB boundary, and that is the row's fact, not an
+    /// implementation detail of the matcher.
+    ///
+    /// The `<= 16 KB` row serves level 9 with `btlazy2`; every larger band serves it with `lazy2`.
+    /// The numbers on either side are pinned because the tree's tables are sized from them:
+    /// `hashLog` buckets, `chainLog` nodes doubled into the two child arrays, and `searchLog` the
+    /// `1 << searchLog` comparisons a descent may make.
+    #[test]
+    fn level_nine_switches_to_the_tree_at_sixteen_kib() {
+        let tiny = CompressionParameters::for_size(CompressionLevel::numeric(9), Some(16_384));
+        assert_eq!(
+            Strategy::BtLazy2,
+            tiny.strategy,
+            "16 KiB is the last row with a tree"
+        );
+        assert_eq!(
+            (Some(14), Some(15), Some(5)),
+            (tiny.hash_log, tiny.chain_log, tiny.search_log),
+            "hashLog, chainLog, searchLog of the row"
+        );
+        assert_eq!(31, tiny.chain_depth, "1 << searchLog - 1");
+        assert_eq!(5, tiny.min_match, "minMatch 4 raised to the format floor");
+        assert_eq!(1, tiny.window_blocks, "the input entirely in one block");
+        assert_eq!(2, tiny.strategy.lazy_depth(), "the same lazy lookahead");
+
+        // One byte more and the row is the `<= 128 KB` one, whose level 9 is `lazy2`.
+        let small = CompressionParameters::for_size(CompressionLevel::numeric(9), Some(16_385));
+        assert_eq!(
+            Strategy::Lazy { depth: 2 },
+            small.strategy,
+            "16 385 is already lazy2"
+        );
+        assert_eq!(
+            (Some(16), Some(15), Some(5)),
+            (small.hash_log, small.chain_log, small.search_log),
+            "hashLog, chainLog, searchLog of the neighboring row"
+        );
     }
 
     /// A source with no declared size takes the large row, as the reference does with

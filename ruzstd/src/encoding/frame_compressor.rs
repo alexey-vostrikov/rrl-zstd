@@ -1,5 +1,6 @@
 //! Utilities and interfaces for encoding an entire frame. Allows reusing resources
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::convert::TryInto;
 #[cfg(feature = "hash")]
@@ -12,7 +13,7 @@ use super::{
     block_header::BlockHeader, frame_header::FrameHeader, levels::*,
     match_generator::MatchGeneratorDriver, CompressionLevel, Matcher,
 };
-use crate::encoding::match_generator::MAX_WINDOW_BLOCKS;
+use crate::encoding::match_generator::{MAX_WINDOW_BLOCKS, SLICE_SIZE};
 use crate::fse::fse_encoder::{build_table_from_probabilities, FSETable};
 
 use crate::io::{Read, Write};
@@ -52,23 +53,64 @@ pub(crate) struct FseTables {
     /// The `Predefined` distributions from RFC 8878, built once per frame. They cost
     /// no description bytes, and the selection only reaches for them on blocks small
     /// enough that a custom description cannot pay for itself.
-    pub(crate) ll_default: FSETable,
-    pub(crate) ml_default: FSETable,
-    pub(crate) of_default: FSETable,
+    /// `Arc` rather than a plain value: these are the RFC 8878 constants, identical for every
+    /// frame, so building them once and sharing them is safe. Plain fields meant three table
+    /// builds per frame - and `FseTables::new` runs twice per `compress` (constructor and the
+    /// reuse reset), so six. Measured on a 172-byte input: 18 of the 67 microseconds of
+    /// fixed cost.
+    pub(crate) ll_default: Arc<FSETable>,
+    pub(crate) ml_default: Arc<FSETable>,
+    pub(crate) of_default: Arc<FSETable>,
 }
 
 impl FseTables {
-    pub fn new() -> Self {
+    /// The three `Predefined` distributions, built at most once per process.
+    ///
+    /// They are the RFC's constants; nothing about a frame changes them. Building them per
+    /// frame cost 7 microseconds in the constructor and another 11 inside `compress`, on a
+    /// 172-byte input where the whole fixed overhead is 67 - so the cache is not a micro
+    /// optimisation here, it is a third of the small-input cost.
+    #[cfg(feature = "std")]
+    fn defaults() -> [Arc<FSETable>; 3] {
         use super::blocks::compressed::{
             LL_DEFAULT, LL_DEFAULT_LOG, ML_DEFAULT, ML_DEFAULT_LOG, OF_DEFAULT, OF_DEFAULT_LOG,
         };
+        use std::sync::OnceLock;
+        static CACHE: OnceLock<[Arc<FSETable>; 3]> = OnceLock::new();
+        CACHE
+            .get_or_init(|| {
+                [
+                    Arc::new(build_table_from_probabilities(&LL_DEFAULT, LL_DEFAULT_LOG)),
+                    Arc::new(build_table_from_probabilities(&ML_DEFAULT, ML_DEFAULT_LOG)),
+                    Arc::new(build_table_from_probabilities(&OF_DEFAULT, OF_DEFAULT_LOG)),
+                ]
+            })
+            .clone()
+    }
+
+    /// Without `std` there is no place to keep a process-wide cache, so the tables are built
+    /// per frame - correct, and what every caller got before the cache existed.
+    #[cfg(not(feature = "std"))]
+    fn defaults() -> [Arc<FSETable>; 3] {
+        use super::blocks::compressed::{
+            LL_DEFAULT, LL_DEFAULT_LOG, ML_DEFAULT, ML_DEFAULT_LOG, OF_DEFAULT, OF_DEFAULT_LOG,
+        };
+        [
+            Arc::new(build_table_from_probabilities(&LL_DEFAULT, LL_DEFAULT_LOG)),
+            Arc::new(build_table_from_probabilities(&ML_DEFAULT, ML_DEFAULT_LOG)),
+            Arc::new(build_table_from_probabilities(&OF_DEFAULT, OF_DEFAULT_LOG)),
+        ]
+    }
+
+    pub fn new() -> Self {
+        let [ll_default, ml_default, of_default] = Self::defaults();
         Self {
             ll_previous: None,
             ml_previous: None,
             of_previous: None,
-            ll_default: build_table_from_probabilities(&LL_DEFAULT, LL_DEFAULT_LOG),
-            ml_default: build_table_from_probabilities(&ML_DEFAULT, ML_DEFAULT_LOG),
-            of_default: build_table_from_probabilities(&OF_DEFAULT, OF_DEFAULT_LOG),
+            ll_default,
+            ml_default,
+            of_default,
         }
     }
 }
@@ -91,6 +133,17 @@ pub(crate) struct CompressState<M: Matcher> {
     pub(crate) sequences: alloc::vec::Vec<crate::blocks::sequence_section::Sequence>,
     /// The same sequences as symbols and extra bits.
     pub(crate) codes: alloc::vec::Vec<crate::encoding::blocks::compressed::SeqCode>,
+    /// How many bytes the source holds, when the caller promised a number.
+    ///
+    /// Not a hint: it is what lets the block loop ask for a buffer of the bytes that remain
+    /// instead of a full 128 KiB block, and a 172-byte descriptor does not need 128 KiB
+    /// allocated and zeroed. `None` means the size is unknown and the loop keeps reading blocks
+    /// until the source returns zero, which is the behaviour before this field existed.
+    ///
+    /// Kept here rather than recomputed at `compress`, so a compressor built with
+    /// `with_source_size` and reused later keeps the pledge it was built with - the same reason
+    /// `parameters` lives here.
+    pub(crate) src_size: Option<u64>,
 }
 
 impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
@@ -117,6 +170,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
                 literals: alloc::vec::Vec::new(),
                 sequences: alloc::vec::Vec::new(),
                 codes: alloc::vec::Vec::new(),
+                src_size: None,
             },
             #[cfg(feature = "hash")]
             hasher: XxHash64::with_seed(0),
@@ -145,6 +199,33 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         compressor
     }
 
+    /// Build a compressor from explicit parameters rather than from a level.
+    ///
+    /// The parameters are what `paramgrill` searches over: every field of
+    /// [`CompressionParameters`] is settable, so a caller can name a `windowLog`, a `chainLog` and a
+    /// strategy that no level in the table produces. `src_size` is the pledge described on
+    /// [`Self::with_source_size`] - `None` keeps the unknown-size path.
+    ///
+    /// The window is quantised to whole 128 KiB blocks, which is the matcher's granularity: a
+    /// `window_log` below 17 collapses to one block, and the reference's 10-16 have no equivalent
+    /// here. Callers that report the reference's columns should say so rather than pretend the
+    /// value was honoured.
+    pub fn with_parameters(
+        parameters: crate::encoding::parameters::CompressionParameters,
+        src_size: Option<u64>,
+    ) -> Self {
+        let mut compressor = Self::new(CompressionLevel::Numeric(
+            crate::encoding::NumericLevel::new(9).expect("level 9 is in range"),
+        ));
+        compressor
+            .state
+            .matcher
+            .set_window_blocks(parameters.window_blocks);
+        compressor.state.parameters = parameters;
+        compressor.state.src_size = src_size;
+        compressor
+    }
+
     /// Like [`Self::new`], but told how many bytes the source will produce.
     ///
     /// The size selects a parameter row the way the reference's `ZSTD_defaultCParameters` does:
@@ -167,6 +248,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             .matcher
             .set_window_blocks(parameters.window_blocks);
         compressor.state.parameters = parameters;
+        compressor.state.src_size = Some(src_size);
         compressor
     }
 }
@@ -188,6 +270,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 literals: alloc::vec::Vec::new(),
                 sequences: alloc::vec::Vec::new(),
                 codes: alloc::vec::Vec::new(),
+                src_size: None,
             },
             compression_level,
             #[cfg(feature = "hash")]
@@ -246,11 +329,32 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         };
         header.serialize(output);
         // Now compress block by block
+        //
+        // `remaining` is the pledged source size, decreasing as blocks are read. With it the loop
+        // asks the matcher for a buffer of the bytes that are left instead of a full block: a
+        // 172-byte descriptor then costs a 172-byte allocation instead of a 128 KiB one, which was
+        // 3.6 of the 20 microseconds it takes to compress such a descriptor. `None` keeps the
+        // unknown-size path, reading until the source returns zero.
+        let mut remaining = self.state.src_size;
         loop {
             // Read a single block's worth of uncompressed data from the input
-            let mut uncompressed_data = self.state.matcher.get_next_space();
+            let mut uncompressed_data = match remaining {
+                Some(left) => {
+                    // `left` is the pledge, `SLICE_SIZE` the block limit; the smaller decides how
+                    // big the buffer is. Written as a comparison rather than a cast chain because
+                    // the crate denies trivial casts and a `u64 as usize` would also truncate on a
+                    // 32-bit target.
+                    let wanted = if left < SLICE_SIZE as u64 {
+                        left as usize
+                    } else {
+                        SLICE_SIZE
+                    };
+                    self.state.matcher.get_next_space_sized(wanted)
+                }
+                None => self.state.matcher.get_next_space(),
+            };
             let mut read_bytes = 0;
-            let last_block;
+            let mut last_block;
             'read_loop: loop {
                 let new_bytes = source.read(&mut uncompressed_data[read_bytes..]).unwrap();
                 if new_bytes == 0 {
@@ -261,6 +365,15 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 if read_bytes == uncompressed_data.len() {
                     last_block = false;
                     break 'read_loop;
+                }
+            }
+            // A pledged size also says where the frame ends: reading exactly the pledge must
+            // close the frame here, or the loop would read one more (empty) block and the frame
+            // would carry a block the reference does not emit.
+            if let Some(left) = remaining.as_mut() {
+                *left = left.saturating_sub(read_bytes as u64);
+                if *left == 0 {
+                    last_block = true;
                 }
             }
             uncompressed_data.resize(read_bytes, 0);

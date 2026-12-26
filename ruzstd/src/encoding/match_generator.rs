@@ -13423,6 +13423,11 @@ mod greedy_golden {
             .collect()
     }
 
+    /// One row of `the_dictionary_tree_appends_exactly_these_candidates`: the dictionary, the
+    /// source, `mls`, `best_length`, `nb_compares`, and the expected (offBase, offset, length)
+    /// ladder.
+    type CandidateCase<'a> = (&'a [u8], &'a [u8], usize, usize, u32, &'a [(u32, u32, u32)]);
+
     /// The dictionary search is read-only, so its contract can be pinned without building a
     /// frame: for each source, the exact (offBase, offset, length) ladder it appends. The five
     /// cases are the branches the function has - a descent that finds two improving candidates,
@@ -13437,7 +13442,7 @@ mod greedy_golden {
     fn the_dictionary_tree_appends_exactly_these_candidates() {
         let dictionary = b"..ABCDEFGH_OLDER_LONGER_TAIL_XYZ..ABCDEFGH_MEDIUM..ABCDEFGH";
         let long_source = b"ABCDEFGH_OLDER_LONGER_TAIL_XYZ";
-        let cases: [(&[u8], &[u8], usize, usize, u32, &[(u32, u32, u32)]); 5] = [
+        let cases: [CandidateCase<'_>; 5] = [
             (
                 dictionary,
                 long_source,

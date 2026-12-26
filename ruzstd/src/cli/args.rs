@@ -2583,4 +2583,96 @@ mod tests {
         let ordinary = parsed(&["-d", "f.zst"]);
         assert_eq!(Mode::Decompress, ordinary.mode);
     }
+
+    #[test]
+    fn the_unsigned_reader_keeps_its_equality_and_suffix_boundaries() {
+        // Leading zeros are digits: the multiply-overflow guard must be strict, not `<=` or `==`,
+        // or `0` and `00` are refused as if the accumulator had wrapped.
+        assert_eq!((0, 1), read_u32_from_char("0").unwrap());
+        assert_eq!((0, 2), read_u32_from_char("00").unwrap());
+        assert_eq!((5, 1), read_u32_from_char("5").unwrap());
+        // A prefix exactly `u32::MAX / 10` still multiplies by ten: `>=` would reject it.
+        assert_eq!(
+            (4_294_967_290, 10),
+            read_u32_from_char("4294967290").unwrap()
+        );
+        // A suffix value exactly `u32::MAX >> shift` still shifts: `>=` would reject all three.
+        assert_eq!(
+            (u32::MAX >> 10 << 10, 8),
+            read_u32_from_char("4194303K").unwrap()
+        );
+        assert_eq!(
+            (u32::MAX >> 20 << 20, 5),
+            read_u32_from_char("4095M").unwrap()
+        );
+        assert_eq!((u32::MAX >> 30 << 30, 2), read_u32_from_char("3G").unwrap());
+        assert!(read_u32_from_char("9999999999").is_err());
+        assert!(read_u32_from_char("4194304K").is_err());
+        assert!(read_u32_from_char("4G").is_err());
+    }
+
+    #[test]
+    fn the_zstd_parameter_reader_accepts_k_and_checks_each_suffix_at_its_limit() {
+        assert_eq!(1024, read_zstd_value("--zstd=wlog=1K", "1K").unwrap());
+        assert_eq!(1 << 20, read_zstd_value("--zstd=wlog=1M", "1M").unwrap());
+        assert_eq!(1 << 30, read_zstd_value("--zstd=wlog=1G", "1G").unwrap());
+        // `K` is its own arm: deleting it turns a valid suffix into a syntax error.
+        assert_eq!(7, read_zstd_value("--zstd=wlog=7", "7").unwrap());
+        // The 32-bit limit is strict: the boundary value is accepted by the reader and left to
+        // `out_of_bounds`, one past it is the unsigned-overflow error.
+        assert_eq!(
+            u32::MAX >> 10 << 10,
+            read_zstd_value("--zstd=wlog=4194303K", "4194303K").unwrap()
+        );
+        assert_eq!(
+            u32::MAX >> 30 << 30,
+            read_zstd_value("--zstd=wlog=3G", "3G").unwrap()
+        );
+        assert!(read_zstd_value("--zstd=wlog=4194304K", "4194304K").is_err());
+        assert!(read_zstd_value("--zstd=wlog=4G", "4G").is_err());
+        // The shifted value is the suffix value, not the masked limit (`>>` versus `<<`).
+        assert_eq!(1 << 30, read_zstd_value("--zstd=wlog=1G", "1G").unwrap());
+    }
+
+    #[test]
+    fn window_log_and_training_defaults_are_read_through_their_methods() {
+        let params = ZstdParameters {
+            window_log: Some(20),
+            ..ZstdParameters::default()
+        };
+        assert_eq!(Some(20), params.window_log());
+        assert_eq!(
+            None,
+            ZstdParameters {
+                window_log: Some(0),
+                ..ZstdParameters::default()
+            }
+            .window_log()
+        );
+        assert_eq!(None, ZstdParameters::default().window_log());
+
+        let training = parsed(&["--train", "f"])
+            .training()
+            .expect("--train selects the trainer");
+        assert_eq!(110 * 1024, training.max_dict_size);
+        assert!(parsed(&["f"]).training().is_none());
+    }
+
+    #[test]
+    fn minus_twenty_two_with_ultra_is_not_reduced() {
+        let options = parsed(&["-22", "--ultra", "f"]);
+        assert_eq!(Level::Numeric(22), options.level);
+        assert!(
+            options.warnings.is_empty(),
+            "-22 with --ultra is already at the ceiling: {:?}",
+            options.warnings
+        );
+        let over = parsed(&["-99", "--ultra", "f"]);
+        assert_eq!(Level::Numeric(22), over.level);
+        assert!(
+            over.warnings[0].contains("reduced to 22"),
+            "{:?}",
+            over.warnings
+        );
+    }
 }

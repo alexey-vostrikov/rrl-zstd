@@ -1740,6 +1740,7 @@ fn matches() {
 
     assert_eq!(reconstructed, original_data);
 }
+
 #[test]
 fn short_eq_agrees_with_bytewise_over_every_length() {
     // The dispatch covers the lengths the matcher actually asks about: 0 is the empty
@@ -1769,6 +1770,7 @@ fn short_eq_agrees_with_bytewise_over_every_length() {
         }
     }
 }
+
 #[test]
 fn mismatch_chunks_agrees_with_bytewise() {
     // Kept for reference and used by the tests only, but it is the slower implementation
@@ -1827,6 +1829,15 @@ fn mismatch_chunks_agrees_with_bytewise() {
     assert_eq!(17, MatchGenerator::common_prefix_len(&long, &short));
     assert_eq!(17, MatchGenerator::common_prefix_len(&short, &long));
 }
+
+/// A match longer than the length code can express is split into a first sequence and a
+/// `pending_long` remainder. Nothing in the corpus is long enough: the longest run there is
+/// a few kilobytes, and this needs more than 131 074 bytes in one match.
+///
+/// The remainder path has its own state (`pending_long` holds the offset and how much is
+/// left), its own re-encoding of the offset history, and its own loop exit in
+/// `next_sequence`. Getting it wrong does not corrupt this test's frame only - it desynchronises
+/// the rep history for everything after it.
 #[test]
 fn a_match_longer_than_the_length_code_is_split_and_round_trips() {
     // One literal, then a run at offset 1 that no length code can express in one go.

@@ -1,7 +1,110 @@
 use alloc::vec::Vec;
 
-use super::fastest::is_rle;
+use super::fastest::{compress_fastest, is_rle};
 use crate::encoding::{compress_to_vec, CompressionLevel};
+use crate::encoding::{
+    frame_compressor::{CompressState, FseTables, HufRepeat},
+    offset_history::INITIAL_REP_OFFSETS,
+    parameters::CompressionParameters,
+    Matcher, Sequence,
+};
+
+struct MockMatcher {
+    space: Vec<u8>,
+    lits: Vec<u8>,
+    seqs: Vec<(usize, usize, u32)>,
+    tail: usize,
+}
+
+impl Matcher for MockMatcher {
+    fn get_next_space(&mut self) -> Vec<u8> {
+        alloc::vec![0u8; 128 * 1024]
+    }
+    fn get_next_space_sized(&mut self, len: usize) -> Vec<u8> {
+        alloc::vec![0u8; len]
+    }
+    fn get_last_space(&mut self) -> &[u8] {
+        &self.space
+    }
+    fn commit_space(&mut self, space: Vec<u8>) {
+        self.space = space;
+    }
+    fn skip_matching(&mut self) {}
+    fn start_matching(&mut self, mut handle: impl for<'a> FnMut(Sequence<'a>)) {
+        let mut pos = 0usize;
+        for &(ll, ml, of) in &self.seqs {
+            let slice = &self.lits[pos..pos + ll];
+            pos += ll;
+            handle(Sequence::Triple {
+                literals: slice,
+                offset: 4,
+                match_len: ml,
+                off_base: Some(of),
+            });
+        }
+        if self.tail > 0 {
+            handle(Sequence::Literals {
+                literals: &self.lits[pos..pos + self.tail],
+            });
+        }
+    }
+    fn reset(&mut self, _level: CompressionLevel) {}
+    fn window_size(&self) -> u64 {
+        1 << 20
+    }
+}
+
+fn mock_state(
+    level: CompressionLevel,
+    matcher: MockMatcher,
+    blocks_written: u32,
+) -> CompressState<MockMatcher> {
+    let parameters = CompressionParameters::for_size(level, Some(1 << 20));
+    CompressState {
+        matcher,
+        parameters,
+        last_huff_table: None,
+        huf_repeat: HufRepeat::None,
+        huff_cache: None,
+        fse_cache: [None, None, None],
+        fse_tables: FseTables::new(),
+        rep_offsets: INITIAL_REP_OFFSETS,
+        rep_start: INITIAL_REP_OFFSETS,
+        literals: Vec::new(),
+        sequences: Vec::new(),
+        codes: Vec::new(),
+        src_size: Some(1 << 20),
+        compressed_literals: true,
+        history: None,
+        dictionary_id: None,
+        dictionary_table_hash_log: None,
+        dictionary_table_chain_log: None,
+        dictionary_parameters: None,
+        blocks_written,
+        target_c_block_size: 0,
+        ldm_hash_log: 0,
+        ldm_min_match: 0,
+        ldm_bucket_size_log: 0,
+        ldm_hash_rate_log: 0,
+    }
+}
+
+fn run_block(
+    level: CompressionLevel,
+    matcher: MockMatcher,
+    blocks_written: u32,
+    target_c_block_size: u32,
+    compressed_literals: bool,
+    last_block: bool,
+    space: Vec<u8>,
+) -> Vec<u8> {
+    let mut state = mock_state(level, matcher, blocks_written);
+    state.target_c_block_size = target_c_block_size;
+    state.compressed_literals = compressed_literals;
+    let mut output = Vec::new();
+    compress_fastest(&mut state, last_block, space, &mut output);
+    output
+}
 
 #[test]
 fn fastest_does_not_expand_incompressible_blocks_past_raw_size() {
@@ -217,6 +320,44 @@ fn the_rle_check_agrees_with_bytewise_over_every_length_and_position() {
         }
     }
 }
+
+/// Helper: the three-byte block header and body, written from the format rather than from the
+/// encoder, so a golden comparison does not share the code it is checking.
+fn block_bytes(last: bool, kind: u8, block_size: u32, body: &[u8]) -> Vec<u8> {
+    let header = (block_size << 3) | ((kind as u32) << 1) | u32::from(last);
+    let mut out = header.to_le_bytes()[..3].to_vec();
+    out.extend_from_slice(body);
+    out
+}
+
+/// A raw literals section followed by the one-byte "no sequences" marker, which is what
+/// `compress_block` writes for a block whose matcher emitted only literals.
+fn raw_literal_block_payload(lits: &[u8]) -> Vec<u8> {
+    let len = lits.len();
+    let mut out = Vec::new();
+    if len <= 31 {
+        out.push((len as u8) << 3);
+    } else if len <= 4095 {
+        let v = (0b01u32 << 2) | ((len as u32) << 4);
+        out.extend_from_slice(&v.to_le_bytes()[..2]);
+    } else {
+        let v = (0b11u32 << 2) | ((len as u32) << 4);
+        out.extend_from_slice(&v.to_le_bytes()[..3]);
+    }
+    out.extend_from_slice(lits);
+    out.push(0);
+    out
+}
+
+/// `compress_fastest`'s first gate: the block splitter owns a block when the strategy has one OR
+/// when `target_c_block_size` is set.
+///
+/// Mutation `|| -> &&` at `fastest.rs:91` survived because every existing splitter test used an
+/// input whose split happened to produce the same bytes through the ordinary single-block path.
+/// Here the matcher emits 350 sequences whose literals are X for the first half and Y for the
+/// second, which makes `derive_block_splits` cut the block in two. With level 19 and no target
+/// size the splitter must own it and write both partitions; the `&&` mutant falls through to
+/// `compress_block` and writes one block. The whole frame bytes are golden.
 #[test]
 fn compress_fastest_splitter_owns_the_block_when_target_is_zero() {
     extern crate std;
@@ -259,6 +400,14 @@ fn compress_fastest_splitter_owns_the_block_when_target_is_zero() {
         "golden split-block frame"
     );
 }
+
+/// `target_c_block_size` routes a non-splitter strategy through the split path, and the zero
+/// case keeps the ordinary single-block path. The same test pins Fastest frames on the small,
+/// zero, exact-25 and maximum-block boundaries, byte for byte.
+///
+/// Mutation `!= -> ==` at `fastest.rs:91` makes Fastest with a non-zero target take the ordinary
+/// path (`target == 0` becomes false while the strategy is Fast), which collapses the four
+/// target-1340 blocks back into one and moves the frame hash from 6d38... to e2c8....
 #[test]
 fn compress_fastest_target_size_gates_the_split_path_and_frames_are_golden() {
     use crate::encoding::FrameCompressor;
@@ -412,6 +561,15 @@ fn compress_fastest_target_size_gates_the_split_path_and_frames_are_golden() {
         );
     }
 }
+
+/// The RLE candidate test at `fastest.rs:133` has two boundaries: `compressed_size < 25` and
+/// `compressed_size >= max_c_size`.
+///
+/// With a 100-byte block at Fastest, `max_c_size` is 97. Forcing raw literals keeps the compressed
+/// payload size exact: a block payload of 24 bytes becomes RLE, 25 and 26 stay compressed, 96
+/// stays compressed, and 97 becomes RLE. The `< -> <=` mutant at `:133:29` turns the 25-byte case
+/// into RLE; the `>= -> <` mutant at `:133:53` turns 96 into RLE and 97 into raw. Letting any of
+/// those happen changes the golden block bytes below.
 #[test]
 fn compress_fastest_rle_rule_hits_the_25_and_min_gain_boundaries() {
     let make = |lit_len: usize| {
@@ -468,6 +626,15 @@ fn compress_fastest_rle_rule_hits_the_25_and_min_gain_boundaries() {
         make(23)
     );
 }
+
+/// The raw fallback at `fastest.rs:149` must reject a compressed payload at the format's
+/// `MAX_BLOCK_SIZE` boundary.
+///
+/// The block is 140 000 bytes so `max_c_size` (137 811 at Fastest) is above `MAX_BLOCK_SIZE`, which
+/// is the only way the second disjunct can decide the branch. With raw literals the compressed
+/// payload size is `literals + 4`. At `MAX_BLOCK_SIZE - 1` and exactly `MAX_BLOCK_SIZE` the block
+/// is compressed; at `MAX_BLOCK_SIZE + 1` it must go raw. The `> -> ==` and `> -> >=` mutants
+/// both turn the exact-maximum case raw; `> -> ==` also lets the +1 case through as compressed.
 #[test]
 fn compress_fastest_raw_guard_hits_the_max_block_size_boundary() {
     const MAX_BLOCK: usize = crate::common::MAX_BLOCK_SIZE as usize;

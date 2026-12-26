@@ -270,6 +270,7 @@ impl<READ: Read, DEC: BorrowMut<FrameDecoder>> Read for StreamingDecoder<READ, D
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::{skip_exact, StreamingDecoder};

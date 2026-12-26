@@ -2228,23 +2228,27 @@ mod tests {
             .all(|(_, effect, _)| *effect == Effect::None));
     }
 
-    /// The threading keys behave as they do in a reference build without `ZSTD_MULTITHREAD`: the
-    /// numbers are accepted, the default is one worker, and only an explicit zero conflicts with
-    /// `--rsyncable`. `-B` is `--jobsize`, not a benchmark-only refusal.
+    /// `-T0` is the reference's "auto" and therefore the MT layout, not zero workers;
+    /// `--single-thread` is the only explicitly single-threaded spelling. `-B` is `--jobsize`,
+    /// not a benchmark-only refusal.
     #[test]
-    fn threading_keys_are_accepted_like_a_no_mt_reference() {
+    fn threading_keys_distinguish_auto_from_single_thread() {
         let default = parsed(&["f"]);
         assert_eq!(None, default.threads);
+        assert!(!default.single_thread);
         assert_eq!(1, default.effective_threads());
         assert!(!default.rsyncable_conflict());
 
         let aliases = parsed(&["-T0", "--jobsize=1M", "--auto-threads=physical", "f"]);
         assert_eq!(Some(0), aliases.threads);
+        assert!(!aliases.single_thread, "-T0 is auto");
         assert_eq!(Some(1024 * 1024), aliases.block_size);
-        assert_eq!(0, aliases.effective_threads());
+        assert_eq!(1, aliases.effective_threads());
 
         let single = parsed(&["--single-thread", "--rsyncable", "f"]);
         assert_eq!(Some(0), single.threads);
+        assert!(single.single_thread);
+        assert_eq!(0, single.effective_threads());
         assert!(!single.threads_non1, "--single-thread is not a -T spelling");
         assert!(single.rsyncable_conflict());
 

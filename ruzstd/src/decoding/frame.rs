@@ -176,7 +176,10 @@ impl FrameDescriptor {
 
     /// This bit is reserved for some future feature, a compliant decoder **must ensure**
     /// that this value is set to zero.
-    #[expect(dead_code)]
+    // Called by the tests as well as by nothing else, so the expectation only holds for the
+    // library build: with `cfg(test)` the function has a caller and `expect` would be
+    // unfulfilled, which `-D warnings` turns into a build failure.
+    #[cfg_attr(not(test), expect(dead_code))]
     pub fn reserved_flag(&self) -> bool {
         ((self.0 >> 3) & 0x1) == 1
     }

@@ -1,8 +1,9 @@
-//! Human-readable sizes and durations, with their tests.
+//! The reference's number formatting, in one place.
 //!
-//! The reference prints raw byte counts (`1234 => 567 bytes`); this build prints the same numbers in
-//! units a person reads, because that is the one place the two outputs deliberately differ and it
-//! has to be pinned by a test rather than by memory.
+//! `util.c` scales a size before printing it (`UTIL_makeHumanReadableSize`), and every summary line
+//! then renders it as `%6.*f%s` - the value in a six-wide field with the suffix hard against it.
+//! Both halves are copied rather than approximated: the reference's own tests compare these lines
+//! byte for byte, so a space in the wrong place fails a script exactly like a wrong number does.
 //!
 //! `fmt_duration` is used by nothing yet: the reference prints elapsed time only under `-v -v`, and
 //! that is not ported. It is kept with its test because dropping a tested function is a decision to
@@ -10,22 +11,95 @@
 
 use std::fmt::Write;
 
-/// Converts a quantity in bytes to a human readable size, "GiB, MiB, KiB, etc".
-pub fn fmt_size(size_in_bytes: f64) -> String {
-    let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
-    // 1024 per step, not a decimal order of magnitude: 1023 bytes is 1023 bytes, and showing it as
-    // "1.00KiB" would overstate a size a reader is comparing against a limit.
-    let mut unit_index = 0usize;
-    let mut value = size_in_bytes;
-    while value >= 1024.0 && unit_index + 1 < units.len() {
-        value /= 1024.0;
-        unit_index += 1;
+/// A size after scaling, with the precision and suffix the reference would print it with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HumanSize {
+    pub value: f64,
+    pub precision: usize,
+    pub suffix: &'static str,
+}
+
+/// `UTIL_makeHumanReadableSize`: scale a size the way the reference does.
+///
+/// Two behaviours are worth naming. Above `-v` (`display level > 3`) sizes are *not* scaled, except
+/// past 2^53, where a `double` can no longer hold every integer - so a verbose run shows bytes. And
+/// the precision follows the magnitude rather than the caller: three decimals below 1, two below 10,
+/// one below 100, none above. That is why `1024` prints as `1.00 KiB`, `1536` as `1.50 KiB`, and
+/// `1023` still prints as `1023 B`.
+pub fn human_size(size: u64, verbose: bool) -> HumanSize {
+    if verbose {
+        if size >= 1 << 53 {
+            return HumanSize {
+                value: size as f64 / (1u64 << 20) as f64,
+                precision: 2,
+                suffix: " MiB",
+            };
+        }
+        return HumanSize {
+            value: size as f64,
+            precision: 0,
+            suffix: " B",
+        };
     }
-    if unit_index > 0 {
-        format!("{:.2}{}", value, units[unit_index])
+
+    const STEPS: [(u64, &str); 6] = [
+        (1u64 << 60, " EiB"),
+        (1u64 << 50, " PiB"),
+        (1u64 << 40, " TiB"),
+        (1u64 << 30, " GiB"),
+        (1u64 << 20, " MiB"),
+        (1u64 << 10, " KiB"),
+    ];
+    let (value, suffix) = STEPS
+        .iter()
+        .find(|(scale, _)| size >= *scale)
+        .map(|(scale, suffix)| (size as f64 / *scale as f64, *suffix))
+        .unwrap_or((size as f64, " B"));
+
+    let precision = if value >= 100.0 || value as u64 == size {
+        0
+    } else if value >= 10.0 {
+        1
+    } else if value > 1.0 {
+        2
     } else {
-        format!("{:.0}{}", value, units[unit_index])
+        3
+    };
+    HumanSize {
+        value,
+        precision,
+        suffix,
     }
+}
+
+/// The size as `%6.*f%s` renders it: six columns, the number right-aligned, the suffix against it
+/// (`    10 B`, `  1.00 KiB`).
+pub fn size_field(size: u64, verbose: bool) -> String {
+    let human = human_size(size, verbose);
+    format!(
+        "{:>width$.precision$}{}",
+        human.value,
+        human.suffix,
+        width = 6,
+        precision = human.precision
+    )
+}
+
+/// The size in a field of `width` columns with the suffix right-aligned in four (`%*.*f%4s`).
+///
+/// The listing needs two widths of the same shape - six for a single file's compressed size, eight
+/// for its uncompressed size - so the width is a parameter rather than a second function.
+pub fn size_field_at(size: u64, verbose: bool, width: usize) -> String {
+    let human = human_size(size, verbose);
+    let number = format!(
+        "{:>width$.precision$}",
+        human.value,
+        width = width,
+        precision = human.precision
+    );
+    // `%4s` right-aligns the *unit* in four columns, so `" B"` renders as `"   B"` and `" KiB"`
+    // fills its field exactly.
+    format!("{number}{:>4}", human.suffix)
 }
 
 /// Converts a [`std::time::Duration`] to a human readable format.

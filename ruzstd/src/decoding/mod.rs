@@ -16,6 +16,9 @@ pub(crate) mod decode_buffer;
 pub mod decseqdump;
 pub(crate) mod dictionary;
 pub(crate) mod frame;
+// `ZSTD_getFrameHeader`, re-exported for the CLI's `-l`: the listing parses headers without
+// decoding, and a second header parser here would be a second thing to keep in step.
+pub use frame::{read_frame_header, FrameDescriptor, FrameHeader};
 /// Reading gzip, behind the same feature that writes it: zlib's `inflate`, ported.
 #[cfg(feature = "zlib")]
 pub mod inflate;

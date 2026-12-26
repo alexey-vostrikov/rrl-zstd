@@ -40,6 +40,11 @@ required-features = ["instrumentation"]
 name = "seqdecode"
 required-features = ["instrumentation"]
 
+# The raw long-distance sequences, block by block: the LDM half of the same comparison.
+[[example]]
+name = "ldmseq"
+required-features = ["instrumentation"]
+
 [features]
 default = ["hash", "std"]
 # A command line binary with the reference's own arguments. Not part of the default surface: a

@@ -228,10 +228,25 @@ fn sort_symbols(nodes: &mut [Node], counts: &[usize]) {
         let r = (highbit32(c + 1) + 1) as usize;
         let mut pos = rank_position[r].curr as usize;
         rank_position[r].curr += 1;
-        // Insert within the rank: at most 256 symbols, insertion sort is fine,
-        // and it keeps equal counts in increasing symbol order like the reference.
-        // Leaves live at `pos + 1` (slot 0 is the merge-time barrier).
-        while pos > rank_position[r].base as usize && c > nodes[pos + 1].count {
+        // Insert within the rank: at most 256 symbols, insertion sort is fine.
+        // Leaves live at `pos + 1` (slot 0 is the merge-time barrier), so the
+        // predecessor of logical position `pos` is `nodes[pos]` - not `nodes[pos + 1]`,
+        // which is the slot being written and still holds the previous contents.
+        // Comparing against `nodes[pos + 1]` compared against the free slot below the
+        // barrier's count of zero, shifted every time, and produced equal counts in
+        // DECREASING symbol order while the comment claimed the opposite. The reference
+        // (`HUF_sort`, huf_compress.c:403) compares `huffNode[pos-1]`, i.e. `nodes[pos]`.
+        //
+        // This costs size: on the corpus the reference order is 3 bytes worse at level 1,
+        // 11 at level 3 and 12 at level 8 (24518/24422/24423 against 24515/24411/24411).
+        // Huffman spends the same bits either way - the tie only decides which symbol gets
+        // the shorter code - but the byte stream differs, and our order happened to compress
+        // better. Kept as the reference has it, because a port that silently reorders ties
+        // cannot be checked against the reference at all, and because the 26 bytes are a
+        // separate question from a transcription bug. Any future attempt to win them back
+        // should be a measured change with its own justification, not this comparison left
+        // off by one.
+        while pos > rank_position[r].base as usize && c > nodes[pos].count {
             nodes[pos + 1] = nodes[pos];
             pos -= 1;
         }
@@ -1033,6 +1048,23 @@ mod height_cap {
         }
     }
 }
+
+/// The tree builder against the reference's own output.
+///
+/// `set_max_height` had 49 surviving mutants while every test passed, because a frame built from a
+/// wrong tree is still a valid frame: round-trip succeeds, only the bytes differ, and nothing in
+/// the suite compares bytes against the reference. The property that separates a right tree from a
+/// wrong one is the exact `nbBits` per symbol, so this test compares exactly that.
+///
+/// The fixture is produced by `HUF_buildCTable_wksp` from zstd 1.4.8 itself - the program that
+/// generates it lives in `~/.hermes/cache/scratch/zstd-src/tests/huff_fixgen.c` and the vectors are
+/// deterministic (fixed seed, xorshift written out rather than libc `rand()`). Each line is
+/// `kind|maxSymbolValue|maxNbBits|counts|nbBits`, one vector per line.
+///
+/// Note the one deliberate difference from `build_from_counts`: that function caps at 11 because
+/// the encoder's own path always does, but `set_max_height` takes the limit as an argument, and the
+/// reference is called with `maxNbBits` from `HUF_optimalTableLog`. Testing only at 11 would leave
+/// every other limit untested, and the fixture covers 8 through 12.
 #[cfg(test)]
 mod set_max_height_against_the_reference {
     use super::{build_tree, set_max_height, sort_symbols, Node};

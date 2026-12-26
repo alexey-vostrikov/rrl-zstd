@@ -1,3 +1,263 @@
+//! The encoder's compression parameters, as data instead of `match` arms.
+//!
+//! Before this module the parameters lived as three separate `match`es inside
+//! [`crate::encoding::match_generator::MatchGeneratorDriver::reset`], one per knob, and the
+//! mapping from a [`CompressionLevel`] to a strategy was a fourth `match` further down the same
+//! function. That is fine while every level is a hand-picked set of numbers; it stops being fine
+//! as soon as something other than a enum decides them - a command-line `--zstd=wlog=..,clog=..`
+//! or a search over parameter space, which is what this type is for.
+//!
+//! The rule for this type is that it must be able to say exactly what the crate does today,
+//! including the parts that are surprising. [`CompressionParameters::from_level`] is therefore not
+//! a table of "reasonable" values but a transcription of the current behaviour, and a golden test
+//! pins the frame sizes so that a transcription error cannot pass unnoticed.
+
+use super::CompressionLevel;
+
+/// How a level searches for matches.
+///
+/// The variants are not interchangeable in cost or in output: they run different loops over
+/// different state, and the choice is what decides whether a level can find a match behind a hash
+/// collision at all.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Strategy {
+    /// The reference's `ZSTD_fast`: its own flat window and hash table, one candidate per bucket,
+    /// no chain walk and no lookahead.
+    ///
+    /// Kept apart from [`Strategy::Lazy`] with a depth of zero because the two keep different
+    /// state, not because one is a special case of the other.
+    Fast,
+    /// The reference's `lazy`/`lazy2` search over the suffix store: walk the bucket chain and look
+    /// `depth` bytes ahead before committing to a match.
+    ///
+    /// `depth` 2 is `lazy2`, which is what every level above the first uses here.
+    Lazy { depth: u8 },
+    /// No matching at all: literals are emitted as they are.
+    ///
+    /// [`CompressionLevel::Uncompressed`] is the only user. Note that it is *not* [`Strategy::Fast`]
+    /// with an empty table - it builds no table and no window, so the fast loop is never reached.
+    None,
+}
+
+impl Strategy {
+    /// The lookahead depth the search loop reads, `0` for everything but [`Strategy::Lazy`].
+    ///
+    /// The loop takes the same "simple" path for zero as it does for [`Strategy::None`], which is
+    /// why level 1 and level 0 share a specialised instantiation of it.
+    pub const fn lazy_depth(self) -> u8 {
+        match self {
+            Strategy::Lazy { depth } => depth,
+            Strategy::Fast | Strategy::None => 0,
+        }
+    }
+
+    /// Whether this strategy keeps a [`super::match_generator::FastWindow`].
+    pub const fn uses_fast_window(self) -> bool {
+        matches!(self, Strategy::Fast)
+    }
+}
+
+/// Everything that decides what the encoder emits, per level.
+///
+/// The three `Option` fields are the reference's parameters this crate does not implement yet.
+/// They are here on purpose: a search over parameters has to be able to name them and report them
+/// as inapplicable, rather than silently treating "not implemented" as "zero" and returning a
+/// result for a configuration it never evaluated.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CompressionParameters {
+    /// Window size in 128 KiB blocks, i.e. what the frame header advertises as `windowLog`.
+    ///
+    /// Two blocks by default; see [`super::match_generator::DEFAULT_WINDOW_BLOCKS`] for why.
+    pub window_blocks: usize,
+    /// Shortest match worth emitting, and for the fast strategy also the hash key length
+    /// (`mls` in the reference's `zstd_fast.c`).
+    pub min_match: usize,
+    /// How many older occurrences of the same bucket the search walks, `0` for none.
+    ///
+    /// This is not `1 << searchLog`: the suffix store keeps one slot per bucket, so the equivalent
+    /// of the reference's `searchLog` had to be measured rather than translated. See the comment
+    /// on the field this value lands in.
+    pub chain_depth: u8,
+    /// Which search runs.
+    pub strategy: Strategy,
+    /// The reference's `hashLog`. **Not used.**
+    ///
+    /// The fast strategy sizes its table from the key length and its own constants; the suffix
+    /// store is sized from the window. Carrying the field lets a parameter search report it as
+    /// inapplicable instead of silently ignoring it.
+    pub hash_log: Option<u32>,
+    /// The reference's `searchLog`. **Not used**, and not equivalent to [`Self::chain_depth`]:
+    /// that one is a chain walk, this one counts table entries per bucket.
+    pub search_log: Option<u32>,
+    /// The reference's `targetLength`, the match length at which the search stops early.
+    /// **Not used**: the search has no early exit yet.
+    pub target_length: Option<u32>,
+}
+
+/// The size bands the reference uses to pick parameters, in bytes.
+///
+/// `ZSTD_defaultCParameters` is a four-row table selected by `srcSize`, and the rows differ in more
+/// than rounding: the minimum match length alone moves between 7, 6 and 5 for the same level. Using
+/// one row for every input is what makes a 1.5 KB descriptor compress 7 % worse than the reference
+/// while a 13.9 MB book compresses 0.5 % better - the parameters that suit a large source are not
+/// the ones that suit a small block.
+///
+/// The boundaries are the reference's, and the comparison is `<=` on each: 16384 belongs to the
+/// 16 KiB row, 16385 to the 128 KiB one.
+pub const BAND_256K: u64 = 256 * 1024;
+pub const BAND_128K: u64 = 128 * 1024;
+pub const BAND_16K: u64 = 16 * 1024;
+
+/// Which parameter row applies to a source of this size.
+///
+/// `None` means the size is not known up front, which is the case for a caller that hands over a
+/// `Read` without declaring a length. The reference treats that as a large source and takes the
+/// first row; so does this, and the reasoning is the same: guessing small would handicap the
+/// common case of compressing a whole file, and guessing large only costs parameters a small input
+/// does not benefit from.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SizeBand {
+    /// Larger than 256 KiB, or unknown.
+    Large,
+    /// 128 KiB to 256 KiB.
+    Medium,
+    /// 16 KiB to 128 KiB.
+    Small,
+    /// Up to 16 KiB.
+    Tiny,
+}
+
+impl SizeBand {
+    pub const fn of(src_size: Option<u64>) -> Self {
+        match src_size {
+            None => SizeBand::Large,
+            Some(n) if n > BAND_256K => SizeBand::Large,
+            Some(n) if n > BAND_128K => SizeBand::Medium,
+            Some(n) if n > BAND_16K => SizeBand::Small,
+            Some(_) => SizeBand::Tiny,
+        }
+    }
+}
+
+impl CompressionParameters {
+    /// The parameters for `level` on a source of `src_size` bytes.
+    ///
+    /// The level decides the search; the size decides how much of it is worth spending. Only two
+    /// knobs move with the size, because only two of ours correspond to the reference's row:
+    ///
+    /// - `min_match`, transcribed from `ZSTD_defaultCParameters` for this level and band. This is
+    ///   the knob that matters on small inputs: a descriptor of 1.5 KB gains 5 bytes from a
+    ///   minimum match of 4 and loses them back when the same value is applied to a 65 KB file,
+    ///   which is exactly why the reference keys it to size rather than to level alone.
+    /// - `window_blocks`, capped by the source: there is no point advertising a 256 KiB window
+    ///   for a 1.5 KiB frame, because a decoder sizes its buffer from that number. The reference
+    ///   does the same in `ZSTD_adjustCParams_internal`. This does not change the compressed
+    ///   bytes - the whole input fits in one block either way - but it does change what the
+    ///   decoder allocates, and the window descriptor in the header.
+    ///
+    /// `chain_depth` stays on the level's measured value. The reference's `searchLog` does not
+    /// translate: its table keeps several candidates per bucket, ours keeps one slot and walks a
+    /// chain, so `1 << searchLog` would be a different quantity wearing the same name.
+    pub const fn for_size(level: CompressionLevel, src_size: Option<u64>) -> Self {
+        let base = Self::from_level(level);
+        let band = SizeBand::of(src_size);
+
+        // `min_match` per band, for the levels where the reference differs from our table. The
+        // Fastest row uses 7 above 256 KiB and 6 below it; Default and Better use 5 and 4. Our
+        // level 1 corresponds to the reference's level 1 and our Default/Better to its 3 and 8.
+        let min_match = match (level, band) {
+            // The fast strategy already keys its hash length to the block size: `FastWindow`
+            // sets `mls` to 7 for a full block and 6 below it, measured in its own tests. Setting
+            // a size-dependent value here would be a second opinion that the window then
+            // overwrites, so this level keeps the floor and the window decides. Verified by
+            // measurement, not assumed: with the band value applied, level 1 produced the same
+            // bytes for a 1.5 KB file and the 13.9 MB book as before, because the window had
+            // already replaced the number.
+            (CompressionLevel::Fastest, _) => base.min_match,
+            (CompressionLevel::Default, SizeBand::Large) => 5,
+            (CompressionLevel::Default, SizeBand::Medium) => 4,
+            (CompressionLevel::Default, SizeBand::Small) => 5,
+            (CompressionLevel::Default, SizeBand::Tiny) => 4,
+            (CompressionLevel::Better | CompressionLevel::Best, SizeBand::Large) => 5,
+            (CompressionLevel::Better | CompressionLevel::Best, _) => 4,
+            (CompressionLevel::Uncompressed, _) => base.min_match,
+        };
+
+        // A window larger than the source cannot be used, and the reference lowers it for the same
+        // reason: the decoder allocates what the header asks for.
+        let window_blocks = match src_size {
+            None => base.window_blocks,
+            Some(size) => {
+                let block = super::match_generator::SLICE_SIZE as u64;
+                let mut needed = size.div_ceil(block);
+                if needed == 0 {
+                    needed = 1;
+                }
+                if needed > base.window_blocks as u64 {
+                    needed = base.window_blocks as u64;
+                }
+                needed as usize
+            }
+        };
+
+        Self {
+            window_blocks,
+            min_match,
+            ..base
+        }
+    }
+
+    /// The parameters the crate uses for `level` today, value for value.
+    ///
+    /// This is a transcription, not a design. Every number below is what the code did before this
+    /// type existed, and the comments say where each came from. Changing one changes the frame
+    /// sizes, so the golden test in `tests` is the guard.
+    pub const fn from_level(level: CompressionLevel) -> Self {
+        let (min_match, chain_depth, strategy) = match level {
+            // The reference's `ZSTD_defaultCParameters` gives level 1 a minimum match of 7 for
+            // sources above 256 KB and 6 below; the whole corpus here is below, so 6.
+            CompressionLevel::Fastest => (6, 0, Strategy::Fast),
+            // Measured, not translated: the suffix store keeps one slot per bucket, so a
+            // `searchLog` of 3 from the reference does not mean the same thing. 4 is the value the
+            // size sweep landed on for this level.
+            CompressionLevel::Default => (5, 4, Strategy::Lazy { depth: 2 }),
+            // 24 is where the 1.1 MB book clears the one-percent criterion with margin while the
+            // 13.9 MB book still finishes under 700 ms; see the comment on the field.
+            CompressionLevel::Better | CompressionLevel::Best => {
+                (5, 24, Strategy::Lazy { depth: 2 })
+            }
+            // Level 0 emits literals and never searches.
+            CompressionLevel::Uncompressed => {
+                (super::match_generator::MIN_MATCH_LEN, 0, Strategy::None)
+            }
+        };
+        Self {
+            window_blocks: super::match_generator::DEFAULT_WINDOW_BLOCKS,
+            min_match,
+            chain_depth,
+            strategy,
+            hash_log: None,
+            search_log: None,
+            target_length: None,
+        }
+    }
+
+    /// The parameters a parameter search may vary, as `(name, value)`, which is also the order and
+    /// the spelling `paramgrill` uses for the ones it shares with the reference.
+    ///
+    /// Only the implemented knobs are returned. A caller that needs the unimplemented ones has to
+    /// ask for them by name and be told they do not apply - that is the point of keeping them as
+    /// `None` rather than dropping them from the type.
+    pub fn implemented(&self) -> [(&'static str, u64); 4] {
+        [
+            ("window_blocks", self.window_blocks as u64),
+            ("min_match", self.min_match as u64),
+            ("chain_depth", self.chain_depth as u64),
+            ("strategy", self.strategy.lazy_depth() as u64),
+        ]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

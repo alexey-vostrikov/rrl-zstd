@@ -8,11 +8,16 @@
 use alloc::vec::Vec;
 use core::convert::TryFrom;
 
+use super::parameters::CompressionParameters;
 use super::CompressionLevel;
 use super::Matcher;
 use super::Sequence;
 
-const MIN_MATCH_LEN: usize = 5;
+/// Shortest match the format can express, and the floor for [`CompressionParameters::min_match`].
+///
+/// Read from outside this module because the parameter type states the level-0 value in terms of
+/// it rather than repeating the number.
+pub(crate) const MIN_MATCH_LEN: usize = 5;
 
 /// The largest window the built-in matcher will build: eight blocks, i.e. a 1 MiB
 /// window (`windowLog = 20`). Larger windows cost memory and decode time without
@@ -24,6 +29,13 @@ pub const MAX_WINDOW_BLOCKS: usize = 8;
 /// prose costs several percent; four double the time for a fraction of a percent.
 pub const DEFAULT_WINDOW_BLOCKS: usize = 2;
 
+/// How many positions the lazy search actually visited, counted only under `cfg(test)`.
+///
+/// The skip this counts is invisible in the output - a block of noise is stored raw whether the
+/// search visits every position or a few hundred of them - so size and round-trip assertions
+/// cannot tell the two apart. Counting the visits is what makes a regression test possible: the
+/// test can state that half a megabyte of noise is crossed in far fewer probes than it has bytes,
+/// which fails if the step is removed or stops growing.
 #[cfg(all(test, feature = "std"))]
 pub(crate) mod probe_stats {
     use std::thread_local;
@@ -43,6 +55,7 @@ pub(crate) mod probe_stats {
         VISITED.with(|c| c.replace(0))
     }
 }
+
 const MAX_MATCH_LEN: usize = 131074;
 
 /// Bytes the hash function reads, the reference's `HASH_READ_SIZE`.
@@ -246,40 +259,17 @@ impl MatchGeneratorDriver {
     }
 }
 
-impl Matcher for MatchGeneratorDriver {
-    fn reset(&mut self, level: CompressionLevel) {
+impl MatchGeneratorDriver {
+    /// Reset for a specific set of parameters rather than for a level.
+    ///
+    /// `reset` is a thin wrapper over this, so the level path and the explicit path cannot drift
+    /// apart. This is the entry point a parameter search uses: it has no level to name.
+    pub(crate) fn reset_with(&mut self, parameters: &CompressionParameters) {
         let vec_pool = &mut self.vec_pool;
         let suffix_pool = &mut self.suffix_pool;
-        // 0 is the fast strategy, 1 lazy, 2 lazy2 - the reference's `depth`. The code
-        // only compares it against zero and against two, so the value is the strategy
-        // and not a count. `Default` used to say 4, which behaved exactly like 2 and
-        // invited the reading that the level has a second, independent knob here.
-        self.match_generator.lazy_depth = match level {
-            CompressionLevel::Fastest | CompressionLevel::Uncompressed => 0,
-            CompressionLevel::Default | CompressionLevel::Better | CompressionLevel::Best => 2,
-        };
-        // How many older occurrences of the same bucket to walk. The reference spells
-        // this as `searchLog` and gives level 8 a searchLog of 3, i.e. `1 << 3` = 8
-        // candidates; ours is not a port but a measurement, because our store keeps one
-        // slot per bucket and a collision hides the real match behind the chain.
-        //
-        // Swept on the 1.1 MB book at level 8 against the reference's 300 821:
-        // 4 -> 324 610, 8 -> 313 952, 16 -> 305 428, 20 -> 303 268, 24 -> 301 674,
-        // 32 -> 299 200, 48 -> 296 641. Size keeps improving and so does the time; 24
-        // is where the book clears the one-percent criterion with margin while the 13.9
-        // MB book still finishes under 700 ms (658 against 596 at 16).
-        self.match_generator.chain_depth = match level {
-            CompressionLevel::Fastest | CompressionLevel::Uncompressed => 0,
-            CompressionLevel::Default => 4,
-            CompressionLevel::Better | CompressionLevel::Best => 24,
-        };
-        // `ZSTD_defaultCParameters` keeps the minimum match length per level: level 1
-        // (`ZSTD_fast`) uses 7, levels 3 and up use 5.
-        self.match_generator.min_match = match level {
-            CompressionLevel::Fastest => 6,
-            CompressionLevel::Default | CompressionLevel::Better | CompressionLevel::Best => 5,
-            CompressionLevel::Uncompressed => MIN_MATCH_LEN,
-        };
+        self.match_generator.lazy_depth = parameters.strategy.lazy_depth();
+        self.match_generator.chain_depth = parameters.chain_depth;
+        self.match_generator.min_match = parameters.min_match;
 
         self.match_generator.reset(|mut data, mut suffixes| {
             data.resize(data.capacity(), 0);
@@ -287,16 +277,30 @@ impl Matcher for MatchGeneratorDriver {
             suffixes.reset_slots();
             suffix_pool.push(suffixes);
         });
-        // After the reset, which drops it: level 1 is the reference's fast strategy,
-        // with its own loop and hash table; the other levels search the suffix store.
-        // The key length is `min_match`, as the reference ties `mls` to the minimum
-        // match, and `min_match` is set above.
+        // After the reset, which drops it: the fast strategy keeps its own loop and hash table,
+        // the others search the suffix store. The key length is `min_match`, as the reference ties
+        // `mls` to the minimum match.
         let min_match = self.match_generator.min_match;
         let window = self.match_generator.max_window_size;
-        self.match_generator.fast = match level {
-            CompressionLevel::Fastest => Some(FastWindow::new(window, min_match)),
-            _ => None,
+        self.match_generator.fast = if parameters.strategy.uses_fast_window() {
+            Some(FastWindow::new(window, min_match))
+        } else {
+            None
         };
+    }
+}
+
+impl Matcher for MatchGeneratorDriver {
+    fn reset(&mut self, level: CompressionLevel) {
+        self.reset_with(&CompressionParameters::from_level(level));
+    }
+
+    fn reset_with_parameters(
+        &mut self,
+        parameters: &CompressionParameters,
+        _level: CompressionLevel,
+    ) {
+        self.reset_with(parameters);
     }
 
     fn window_size(&self) -> u64 {
@@ -774,7 +778,22 @@ impl MatchGenerator {
                 self.suffix_idx,
                 self.chain_depth > 0,
             );
-            self.suffix_idx += 1;
+            // The reference's step when the probe found nothing
+            // (`ZSTD_compressBlock_lazy_generic`: `ip += ((ip-anchor) >> kSearchStrength) + 1`
+            // with `kSearchStrength` 8). The further the cursor has travelled since the last
+            // match, the larger the step, so a block with nothing to find is crossed in a few
+            // hundred probes instead of one per byte: measured on 8.4 MB of random data the
+            // level-3 scan drops from 442 ms to a few ms, and the output there is a raw block
+            // either way.
+            //
+            // The bytes the step jumps over are *not* registered, exactly as in the reference,
+            // which only inserts the positions it probes. Registering them would cost the walk
+            // this step exists to avoid.
+            //
+            // Clamped to the block end: the loop's own bound checks expect a position at most
+            // one past the last byte, and `&data[self.suffix_idx..]` above would panic otherwise.
+            let step = ((self.suffix_idx - self.last_idx_in_sequence) >> 8) + 1;
+            self.suffix_idx = (self.suffix_idx + step).min(data.len());
         }
     }
 
@@ -1318,6 +1337,11 @@ impl MatchGenerator {
                             let mut at = ip + 1;
                             let mut src = source;
                             let mut len = 4;
+                            // `at > anchor` is always true here and is kept as documentation of
+                            // what the catch-up must not do: `at` is `ip + 1` while `anchor <= ip`
+                            // holds everywhere (every emit sets `anchor = ip`, and `ip` only grows
+                            // between emits), so `at >= anchor + 1`. A mutation of this comparison
+                            // therefore cannot be killed - it is equivalent, not untested.
                             if at > anchor && src > dropped && buf[at - 1] == buf[src - 1] {
                                 at -= 1;
                                 src -= 1;

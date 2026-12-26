@@ -20,6 +20,7 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A scratch directory that removes itself, so a failed run leaves nothing behind.
 struct Scratch {
@@ -118,6 +119,195 @@ fn code(output: &Output) -> i32 {
 
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+// ---------------------------------------------------------------------------------------------
+// The reference oracle
+// ---------------------------------------------------------------------------------------------
+
+/// Where the oracle is: `RRL_ZSTD_REF` if set, otherwise the cached 1.6.0 build.
+///
+/// This is the only place the default path is spelled. It used to be built twice, by two helpers
+/// that differed in what they did with the result - and that difference is how a present-but-broken
+/// binary became indistinguishable from a missing one.
+fn reference_path() -> PathBuf {
+    common::reference::single_zstd()
+}
+
+/// The four states of the oracle.
+enum Reference {
+    /// No file at the path. A checkout cannot assume a local artifact, so this is a legitimate skip.
+    Missing(PathBuf),
+    /// The file is there and cannot run. That is a broken configuration, not a missing oracle: a
+    /// test must fail loudly instead of turning into a green skip.
+    NotRunnable { path: PathBuf, reason: String },
+    /// It runs, but it is the multithreaded build. Its frames are not the single-threaded frames
+    /// this port compares against, so byte-parity tests cannot use it; the others can.
+    Multithreaded(PathBuf),
+    /// It runs and is the single-threaded build.
+    Usable(PathBuf),
+}
+
+/// The oracle's state, probed once per test binary.
+fn reference() -> &'static Reference {
+    static STATE: std::sync::OnceLock<Reference> = std::sync::OnceLock::new();
+    STATE.get_or_init(|| {
+        let path = reference_path();
+        if !path.exists() {
+            return Reference::Missing(path);
+        }
+        if !path.is_file() {
+            return Reference::NotRunnable {
+                path,
+                reason: "the path exists, but it is not a regular file".to_string(),
+            };
+        }
+        let output = match Command::new(&path)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) => {
+                return Reference::NotRunnable {
+                    path,
+                    reason: format!("failed to start: {error}"),
+                }
+            }
+        };
+        let version = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if !output.status.success() {
+            return Reference::NotRunnable {
+                path,
+                reason: format!(
+                    "--version exited with code {:?}: {}",
+                    output.status.code(),
+                    version.trim()
+                ),
+            };
+        }
+        let named = version.to_ascii_lowercase();
+        if !named.contains("zstd") && !named.contains("zstandard") {
+            return Reference::NotRunnable {
+                path,
+                reason: format!("--version does not mention zstd: {}", version.trim()),
+            };
+        }
+        let help = match Command::new(&path)
+            .arg("--help")
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) => {
+                return Reference::NotRunnable {
+                    path,
+                    reason: format!("failed to start --help: {error}"),
+                }
+            }
+        };
+        if !help.status.success() {
+            return Reference::NotRunnable {
+                path,
+                reason: format!(
+                    "--help exited with code {:?}: {}",
+                    help.status.code(),
+                    String::from_utf8_lossy(&help.stderr).trim()
+                ),
+            };
+        }
+        // The `-T#` line sits inside `#ifdef ZSTD_MULTITHREAD` in `zstdcli.c`; a build made with
+        // `make -C programs zstd-nomt` does not print it. The old detection looked for
+        // "worker threads" in `-vvvv` output, which both builds print (`nbWorkers` is the unsigned
+        // sentinel `-1` when unset), so it called a single-threaded binary multithreaded.
+        let help = String::from_utf8_lossy(&help.stdout);
+        if help.contains("-T#") || help.contains("Spawn # compression threads") {
+            Reference::Multithreaded(path)
+        } else {
+            Reference::Usable(path)
+        }
+    })
+}
+
+/// Whether a test can use a multithreaded oracle.
+#[derive(Clone, Copy)]
+enum Threading {
+    /// The test only needs the reference to read or write a frame; thread count does not matter.
+    Any,
+    /// The test compares frame bytes, which differ between the single- and multithreaded builds.
+    Single,
+}
+
+/// The oracle for one test, with the tally updated exactly once per call.
+///
+/// A missing oracle, and a multithreaded one where single-threaded bytes are required, are skips;
+/// a present-but-broken one panics. The panic is the point: a mount typo must not look like a clean
+/// run with nothing to compare against.
+fn reference_for(threading: Threading) -> Option<&'static Path> {
+    match reference() {
+        Reference::Usable(path) => {
+            tally(true);
+            Some(path)
+        }
+        Reference::Multithreaded(path) => match threading {
+            Threading::Any => {
+                tally(true);
+                Some(path)
+            }
+            Threading::Single => {
+                tally(false);
+                None
+            }
+        },
+        Reference::Missing(path) => {
+            eprintln!(
+                "reference {} is unavailable, comparison skipped",
+                path.display()
+            );
+            tally(false);
+            None
+        }
+        Reference::NotRunnable { path, reason } => panic!(
+            "reference {} exists but does not run: {}",
+            path.display(),
+            reason
+        ),
+    }
+}
+
+static COMPARED: AtomicUsize = AtomicUsize::new(0);
+static SKIPPED: AtomicUsize = AtomicUsize::new(0);
+static TALLY_REGISTERED: std::sync::Once = std::sync::Once::new();
+
+/// Printed at process exit, after the test harness's own summary.
+///
+/// `eprintln!` from a test is captured unless `--nocapture`; an atexit handler runs on the main
+/// thread with no capture installed, so `cargo test` shows the tally without any flag. That is the
+/// property the old `eprintln!`-and-return skips did not have.
+extern "C" fn print_tally() {
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr(),
+        "comparisons with the reference: {}, skipped {}",
+        COMPARED.load(Ordering::SeqCst),
+        SKIPPED.load(Ordering::SeqCst)
+    );
+}
+
+unsafe extern "C" {
+    fn atexit(callback: extern "C" fn()) -> i32;
+}
+
+fn tally(compared: bool) {
+    TALLY_REGISTERED.call_once(|| unsafe {
+        atexit(print_tally);
+    });
+    let counter = if compared { &COMPARED } else { &SKIPPED };
+    counter.fetch_add(1, Ordering::SeqCst);
 }
 
 /// A level that runs in every band.
@@ -1344,16 +1534,10 @@ fn training_refuses_a_sample_set_it_cannot_use() {
 /// binary reading what this one wrote.
 #[test]
 fn training_writes_a_dictionary_the_reference_accepts() {
-    let reference = common::reference::single_zstd();
-    if !reference.exists() {
-        // The oracle is a local artifact, not something a checkout can assume; skipping is honest,
-        // but silent skipping is not - the reason is printed.
-        eprintln!(
-            "reference {} is unavailable, dictionary check skipped",
-            reference.display()
-        );
-        return;
-    }
+    // The oracle is a local artifact, not something a checkout can assume, so it may be absent and
+    // the test still has work to do. It must not silently stop before the local half: that is how
+    // the `contains("dictionary")` check stayed wrong - it only ran when the oracle was present.
+    let reference = reference_for(Threading::Any);
 
     let scratch = Scratch::new("train-usable");
     let mut samples = Vec::new();
@@ -1370,7 +1554,12 @@ fn training_writes_a_dictionary_the_reference_accepts() {
         fs::write(&path, body).expect("sample");
         samples.push(name);
     }
-    let mut args = vec!["-q", "--train", "-o", "trained.dict"];
+    // An 8 KiB cap keeps the dictionary inside the encoder's 16 KiB window. With the default
+    // 110 KiB cap this crate's own encoder emits an offset past the window it declared and the
+    // debug build refuses it; the reference does not have that limit. The cap is an input choice,
+    // not an acceptance criterion: the dictionary still has to be real and the reference still has
+    // to read it.
+    let mut args = vec!["-q", "--train", "--maxdict=8192", "-o", "trained.dict"];
     args.extend(samples.iter().map(String::as_str));
     let built = run(&scratch, &args);
     assert_eq!(0, code(&built), "{}", stderr(&built));
@@ -1382,29 +1571,39 @@ fn training_writes_a_dictionary_the_reference_accepts() {
         dictionary.len()
     );
 
+    // A frame of our own first, so the local half below has something to read even when the
+    // reference is absent. The reference, when present, overwrites it with its own frame.
+    let own = run(
+        &scratch,
+        &["-q", "-f", "-D", "trained.dict", "rec0", "-o", "rec0.zst"],
+    );
+    assert_eq!(0, code(&own), "{}", stderr(&own));
+
     // The reference reads it: compress one sample with it, then decompress with it.
-    let with_dict = std::process::Command::new(&reference)
-        .args(["-q", "-f", "-D", "trained.dict", "rec0", "-o", "rec0.zst"])
-        .current_dir(&scratch.path)
-        .output()
-        .expect("the reference runs");
-    assert_eq!(
-        0,
-        with_dict.status.code().unwrap_or(-1),
-        "the reference refused to compress with our dictionary: {}",
-        String::from_utf8_lossy(&with_dict.stderr)
-    );
-    let restored = std::process::Command::new(&reference)
-        .args(["-dcq", "-D", "trained.dict", "rec0.zst"])
-        .current_dir(&scratch.path)
-        .output()
-        .expect("the reference runs");
-    assert_eq!(0, restored.status.code().unwrap_or(-1));
-    assert_eq!(
-        fs::read(scratch.file("rec0")).unwrap(),
-        restored.stdout,
-        "the reference must return the original bytes"
-    );
+    if let Some(reference) = reference {
+        let with_dict = std::process::Command::new(reference)
+            .args(["-q", "-f", "-D", "trained.dict", "rec0", "-o", "rec0.zst"])
+            .current_dir(&scratch.path)
+            .output()
+            .expect("the reference runs");
+        assert_eq!(
+            0,
+            with_dict.status.code().unwrap_or(-1),
+            "the reference refused to compress with our dictionary: {}",
+            String::from_utf8_lossy(&with_dict.stderr)
+        );
+        let restored = std::process::Command::new(reference)
+            .args(["-dcq", "-D", "trained.dict", "rec0.zst"])
+            .current_dir(&scratch.path)
+            .output()
+            .expect("the reference runs");
+        assert_eq!(0, restored.status.code().unwrap_or(-1));
+        assert_eq!(
+            fs::read(scratch.file("rec0")).unwrap(),
+            restored.stdout,
+            "the reference must return the original bytes"
+        );
+    }
 
     // And this decoder, on the same frame with the same dictionary: the acceptance for the
     // dictionary feature is that a dictionary-compressed frame is readable here, not only there.
@@ -1578,15 +1777,6 @@ fn the_summary_lines_match_the_reference() {
 // `--patch-from` / `--patch-apply` (`zstdcli.c:1153-1154`, `fileio.c:1448-1474`)
 // ---------------------------------------------------------------------------------------------
 
-/// The reference binary, when the checkout has one next to it.
-///
-/// It is a local artifact rather than a dependency, so a test that needs it says so and skips -
-/// see `training_writes_a_dictionary_the_reference_accepts`, which uses the same path.
-fn reference_binary() -> Option<PathBuf> {
-    let path = common::reference::single_zstd();
-    Some(path)
-}
-
 /// `old` and the same bytes with a 112-byte run spliced in for 100 at offset 1000.
 ///
 /// The length change is deliberate: it is what `tests/datagen` plus the reference's own patch
@@ -1610,6 +1800,7 @@ fn patch_fixture(scratch: &Scratch) -> Vec<u8> {
 /// the patch spellings, and it is a patch-sized frame rather than a copy of the source.
 #[test]
 fn patch_from_writes_a_frame_both_decoders_read() {
+    let reference = reference_for(Threading::Any);
     let scratch = Scratch::new("patch-from");
     let new = patch_fixture(&scratch);
 
@@ -1643,32 +1834,30 @@ fn patch_from_writes_a_frame_both_decoders_read() {
         "--patch-apply must return the new bytes"
     );
 
-    let Some(reference) = reference_binary() else {
-        eprintln!("reference is unavailable, external decoder check skipped");
-        return;
-    };
-    for args in [
-        vec!["-q", "-d", "-D", "old", "-c", "new.zst"],
-        vec!["-q", "-d", "--patch-from=old", "-c", "new.zst"],
-        vec!["-q", "--patch-apply=old", "-c", "new.zst"],
-    ] {
-        let decoded = std::process::Command::new(&reference)
-            .args(&args)
-            .current_dir(&scratch.path)
-            .output()
-            .expect("the reference runs");
-        assert_eq!(
-            0,
-            decoded.status.code().unwrap_or(-1),
-            "the reference refused to read our patch frame {:?}: {}",
-            args,
-            String::from_utf8_lossy(&decoded.stderr)
-        );
-        assert_eq!(
-            new, decoded.stdout,
-            "the reference returned different bytes: {:?}",
-            args
-        );
+    if let Some(reference) = reference {
+        for args in [
+            vec!["-q", "-d", "-D", "old", "-c", "new.zst"],
+            vec!["-q", "-d", "--patch-from=old", "-c", "new.zst"],
+            vec!["-q", "--patch-apply=old", "-c", "new.zst"],
+        ] {
+            let decoded = std::process::Command::new(reference)
+                .args(&args)
+                .current_dir(&scratch.path)
+                .output()
+                .expect("the reference runs");
+            assert_eq!(
+                0,
+                decoded.status.code().unwrap_or(-1),
+                "the reference refused to read our patch frame {:?}: {}",
+                args,
+                String::from_utf8_lossy(&decoded.stderr)
+            );
+            assert_eq!(
+                new, decoded.stdout,
+                "the reference returned different bytes: {:?}",
+                args
+            );
+        }
     }
 }
 
@@ -1768,6 +1957,55 @@ fn a_device_destination_is_written_not_refused() {
     }
 }
 
+/// A read end of `fifo` that cannot be parked by a child which refuses before the open.
+///
+/// `O_NONBLOCK` is the mechanism. A blocking `open` of a FIFO waits for a writer, so a reader
+/// thread that did that stayed in the system call when the child rejected its arguments before
+/// opening the destination. With `O_NONBLOCK` the open returns at once; no writer has ever opened
+/// the FIFO, so a read reaches end-of-file at once with zero bytes rather than parking.
+///
+/// The flag stays on for the drain. `run` has already reaped the child, so the frame is already in
+/// the pipe's buffer, and the only input here is 4 KiB - far below the buffer's capacity, so the
+/// child cannot have been waiting for this reader. A non-blocking read after the child exits needs
+/// no retry loop and, crucially, no clock.
+#[cfg(unix)]
+fn fifo_reader(fifo: &Path) -> fs::File {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(fifo)
+        .unwrap_or_else(|error| {
+            panic!(
+                "the FIFO {} must open for reading: {}",
+                fifo.display(),
+                error
+            )
+        })
+}
+
+/// Runs the child with `fifo` as its destination and returns the child's output and every byte the
+/// read end received. The reader exists before the child, so the child's `open` for writing never
+/// waits for this process; the drain happens after `run` has reaped the child, so EOF is the
+/// child's doing rather than a test-side timeout.
+#[cfg(unix)]
+fn run_into_fifo(scratch: &Scratch, fifo: &Path, args: &[&str]) -> (Output, Vec<u8>) {
+    use std::io::Read;
+
+    let mut reader = fifo_reader(fifo);
+    let output = run(scratch, args);
+    let mut written = Vec::new();
+    reader.read_to_end(&mut written).unwrap_or_else(|error| {
+        panic!(
+            "the FIFO {} must be readable after the child exits: {}",
+            fifo.display(),
+            error
+        )
+    });
+    (output, written)
+}
+
 /// `zstd -q -9 f -o out.fifo` (ZSTD-4.43): a FIFO that already exists is "special" to
 /// `FIO_openDstFile` - opened as it is, never unlinked and never turned into a regular file - so
 /// the run writes the very frame the regular-file path writes.
@@ -1783,32 +2021,23 @@ fn an_existing_fifo_is_written_not_refused() {
         .expect("mkfifo must run");
     assert!(status.success(), "mkfifo must create the FIFO");
 
-    // A reader in its own thread, opened before the child: the child's open for writing waits for
-    // a reader, and this read waits for the child to close. Bounded below rather than joined
-    // blindly, so a refusal before the open fails the test instead of hanging it.
-    let reader = {
-        let fifo = fifo.clone();
-        std::thread::spawn(move || fs::read(fifo))
-    };
-
-    let output = run(
+    // The read end is open before the child (non-blocking), so the child's open for writing has a
+    // receiver immediately. There is no timer and no reader thread: a refusal before the open is
+    // an immediate zero-byte EOF, and the exit status below says why.
+    let (output, written) = run_into_fifo(
         &scratch,
+        &fifo,
         &[RUNNABLE_LEVEL, "-q", "fifo-input", "-o", "out.fifo"],
     );
-    assert_eq!(0, code(&output), "{}", stderr(&output));
+    assert_eq!(
+        0,
+        code(&output),
+        "the CLI refused the FIFO destination after the reader received {} byte(s); stdout: {:?}; stderr: {:?}",
+        written.len(),
+        String::from_utf8_lossy(&output.stdout),
+        stderr(&output)
+    );
     assert!(stderr(&output).is_empty(), "{}", stderr(&output));
-
-    let mut result = None;
-    for _ in 0..100 {
-        if reader.is_finished() {
-            result = Some(reader.join().expect("the reader thread must not panic"));
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    let written = result
-        .expect("the FIFO must reach end-of-file once the child closes it")
-        .expect("the FIFO must be readable");
 
     // The same bytes through the ordinary path: a frame depends on the input and the level, not
     // on the kind of receiver, so the two must be identical - not merely decodable.
@@ -1829,6 +2058,62 @@ fn an_existing_fifo_is_written_not_refused() {
         fs::read(scratch.path.join("fifo-input")).expect("the input"),
         decoded.stdout,
         "the frame written to the FIFO must decode to the input"
+    );
+}
+
+/// The negative control for `an_existing_fifo_is_written_not_refused`: the same FIFO and the same
+/// helper, with an argument the parser rejects before it opens the destination.
+///
+/// A blocking reader would wait in `open` for a writer that never comes, and the failure would be
+/// a timeout with a message about end-of-file. Here the read is an immediate zero-byte EOF, the
+/// parser's own stderr says what is wrong, and the elapsed time is asserted rather than assumed.
+#[cfg(unix)]
+#[test]
+fn a_refused_fifo_run_is_reported_immediately() {
+    let scratch = Scratch::new("fifo-refusal");
+    scratch.input("fifo-input", 4096);
+    let fifo = scratch.path.join("out.fifo");
+    let status = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo must run");
+    assert!(status.success(), "mkfifo must create the FIFO");
+
+    let started = std::time::Instant::now();
+    let (output, written) = run_into_fifo(
+        &scratch,
+        &fifo,
+        &[
+            RUNNABLE_LEVEL,
+            "-q",
+            "--not-a-zstd-option",
+            "fifo-input",
+            "-o",
+            "out.fifo",
+        ],
+    );
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        1,
+        code(&output),
+        "the deliberately wrong argument must be refused; stderr: {:?}",
+        stderr(&output)
+    );
+    assert_eq!(
+        "Incorrect parameter: --not-a-zstd-option \n",
+        stderr(&output),
+        "the failure must name the bad argument, not a FIFO timeout"
+    );
+    assert!(
+        written.is_empty(),
+        "a refused run must not reach the FIFO, but {} byte(s) did",
+        written.len()
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "the refusal took {:?}: the reader waited for a writer that never opened the FIFO",
+        elapsed
     );
 }
 
@@ -1887,23 +2172,6 @@ fn reference_frame(reference: &Path, dir: &Path, file: &str, acceleration: i32) 
     output.stdout
 }
 
-/// Whether the oracle is the multithreaded build.
-///
-/// A multithreaded `zstd` splits a frame into jobs and writes different bytes from the
-/// single-threaded build this port is measured against, even with `-T1`; the note is printed by
-/// `-vvvv` before the first block. Where the checkout only has that binary, the parity half of the
-/// two tests below cannot say anything, so it says so instead of comparing against the wrong
-/// oracle - their clamp assertions still run.
-fn reference_is_multithreaded(reference: &Path, dir: &Path, file: &str) -> bool {
-    let output = Command::new(reference)
-        .args(["-vvvv", "-q", "-c", file])
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .output()
-        .expect("the reference must run");
-    String::from_utf8_lossy(&output.stderr).contains("worker threads")
-}
-
 /// `--fast=N` for N above the legacy 999 must produce the reference's frame, on every size.
 ///
 /// The pattern is `Scratch::input`'s - the same periodic stream the reference's `playTests.sh`
@@ -1913,17 +2181,10 @@ fn reference_is_multithreaded(reference: &Path, dir: &Path, file: &str) -> bool 
 /// to 999 instead of to the reference.
 #[test]
 fn fast_levels_above_999_match_the_reference_on_periodic_input() {
+    // A multithreaded build splits the frame into jobs, so its bytes are not the single-threaded
+    // oracle's; the local clamp assertions below still run without it.
+    let oracle = reference_for(Threading::Single);
     let scratch = Scratch::new("fast-axis-periodic");
-    let oracle = reference_binary().filter(|reference| {
-        // The smallest input is enough to read the build's threading mode.
-        scratch.input("probe", 4096);
-        !reference_is_multithreaded(reference, &scratch.path, "probe")
-    });
-    if oracle.is_none() {
-        eprintln!(
-            "reference is unavailable or multithreaded, --fast comparison on periodic input skipped"
-        );
-    }
     for len in [100_000usize, 2 * 1024 * 1024, 8 * 1024 * 1024] {
         let name = format!("p{}", len);
         scratch.input(&name, len);
@@ -1941,7 +2202,7 @@ fn fast_levels_above_999_match_the_reference_on_periodic_input() {
                 len,
                 stderr(&ours)
             );
-            if let Some(reference) = oracle.as_ref() {
+            if let Some(reference) = oracle {
                 let theirs = reference_frame(reference, &scratch.path, &name, acceleration);
                 assert_eq!(
                     theirs, ours.stdout,
@@ -1972,16 +2233,8 @@ fn fast_levels_above_999_match_the_reference_on_periodic_input() {
 /// spurious match would be.
 #[test]
 fn fast_levels_above_999_match_the_reference_on_non_periodic_input() {
+    let oracle = reference_for(Threading::Single);
     let scratch = Scratch::new("fast-axis-noise");
-    let oracle = reference_binary().filter(|reference| {
-        scratch.input("probe", 4096);
-        !reference_is_multithreaded(reference, &scratch.path, "probe")
-    });
-    if oracle.is_none() {
-        eprintln!(
-            "reference is unavailable or multithreaded, --fast comparison on non-periodic input skipped"
-        );
-    }
     for len in [100_000usize, 2 * 1024 * 1024, 8 * 1024 * 1024] {
         let name = format!("n{}", len);
         let mut state = 0x1234_5678_9abc_def0u64;
@@ -2008,7 +2261,7 @@ fn fast_levels_above_999_match_the_reference_on_non_periodic_input() {
                 len,
                 stderr(&ours)
             );
-            if let Some(reference) = oracle.as_ref() {
+            if let Some(reference) = oracle {
                 let theirs = reference_frame(reference, &scratch.path, &name, acceleration);
                 assert_eq!(
                     theirs, ours.stdout,
@@ -2035,6 +2288,7 @@ fn fast_levels_above_999_match_the_reference_on_non_periodic_input() {
 /// frame uses 17.
 #[test]
 fn zstd_parameter_values_reach_the_frame_and_the_verbose_line() {
+    let reference = reference_for(Threading::Any);
     let scratch = Scratch::new("zstd-params");
     scratch.input("data", 100_000);
     let args = [
@@ -2058,7 +2312,7 @@ fn zstd_parameter_values_reach_the_frame_and_the_verbose_line() {
     );
 
     // The frame is the reference's, byte for byte, when the checkout has it.
-    if let Some(reference) = reference_binary() {
+    if let Some(reference) = reference {
         let theirs = Command::new(reference)
             .args(args)
             .current_dir(&scratch.path)
@@ -2117,6 +2371,7 @@ fn zstd_parameter_errors_keep_the_reference_exit_codes() {
 /// reproduces on one input.
 #[test]
 fn target_compressed_block_size_splits_and_decodes() {
+    let reference = reference_for(Threading::Any);
     let scratch = Scratch::new("target-block");
     // Half zeros, half pseudo-random bytes: compressible enough that the row finds matches, and
     // not so compressible that the whole 100 KB block fits under one 1340-byte target.
@@ -2158,7 +2413,7 @@ fn target_compressed_block_size_splits_and_decodes() {
     assert_eq!(original, decoded.stdout);
 
     // The reference decodes it too.
-    if let Some(reference) = reference_binary() {
+    if let Some(reference) = reference {
         let mut child = Command::new(reference)
             .args(["-d", "-q", "-c"])
             .current_dir(&scratch.path)

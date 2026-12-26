@@ -178,7 +178,7 @@ fn truncated_dictionary() {
     raw.extend_from_slice(&raw_tables);
 
     // Eleven of the twelve offset-history bytes: still one short, and it says so.
-    raw.extend_from_slice(&[3, 0, 0, 0, 10, 0, 0, 0, 0xEF, 0xCD, 0xAB]);
+    raw.extend_from_slice(&[3, 0, 0, 0, 10, 0, 0, 0, 0xEF, 0, 0]);
     assert!(
         matches!(
             Dictionary::decode_dict(&raw),
@@ -187,27 +187,61 @@ fn truncated_dictionary() {
         "eleven bytes of history is too few"
     );
 
-    // The twelfth byte completes the dictionary. The offsets are the three little-endian words
-    // from the fixture, in order, and there is no content after them.
+    // The twelfth byte completes the twelve, and there is nothing after them. That is not a
+    // dictionary: the reference's `ZSTD_loadDEntropy` requires every repeat offset to be in
+    // `1..=dictContentSize`, so with no content no offset can be valid. This test used to assert
+    // that such a dictionary parsed, with offsets `[3, 10, 0xABCDEF]` pointing past an empty
+    // content section - the check was missing, and the fixture was written to match the reader
+    // rather than the format.
     raw.push(0);
-    let dict = Dictionary::decode_dict(&raw).expect("full dictionary");
+    assert!(
+        matches!(
+            Dictionary::decode_dict(&raw),
+            Err(DictionaryDecodeError::InvalidRepCode {
+                index: 0,
+                got: 3,
+                content_size: 0
+            })
+        ),
+        "a dictionary without content cannot carry offsets"
+    );
+
+    // With content behind the history the same bytes parse, and the three words come back in order.
+    // The third is written `0xEF, 0, 0, 0`: a reader that took it big-endian would return
+    // `0xEF000000`, which fails the comparison and would be refused by the range check first.
+    // The history words start twelve bytes before the end of the tables-plus-history block.
+    let history_start = raw.len() - 12;
+    raw.extend_from_slice(&[0u8; 300]);
+    let dict = Dictionary::decode_dict(&raw).expect("dictionary with content");
     assert_eq!(0x4723_2101, dict.id, "id from bytes 4..8");
     assert_eq!(
-        [3, 10, 0x00AB_CDEF],
+        [3, 10, 0xEF],
         dict.offset_hist,
         "offsets history follows word order"
     );
+    assert_eq!(
+        300,
+        dict.dict_content.len(),
+        "the content is everything after the history"
+    );
     assert!(
-        dict.dict_content.is_empty(),
-        "exactly twelve bytes of history: there is no content after them"
+        dict.dict_content.iter().all(|&b| b == 0),
+        "the content must be exactly the bytes after the history"
     );
 
-    // Anything past the twelve bytes is the dictionary content, verbatim.
-    raw.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
-    let dict = Dictionary::decode_dict(&raw).expect("dictionary with content");
-    assert_eq!(
-        alloc::vec![0xAA, 0xBB, 0xCC],
-        dict.dict_content,
-        "content is everything after the offsets history"
+    // An offset one past the end of the content is refused on its own, and the error names the word
+    // and the size, so the failure says which of the three is wrong.
+    let mut too_far = raw.clone();
+    too_far[history_start..history_start + 4].copy_from_slice(&301u32.to_le_bytes());
+    assert!(
+        matches!(
+            Dictionary::decode_dict(&too_far),
+            Err(DictionaryDecodeError::InvalidRepCode {
+                index: 0,
+                got: 301,
+                content_size: 300
+            })
+        ),
+        "an offset one byte past the content must be rejected"
     );
 }

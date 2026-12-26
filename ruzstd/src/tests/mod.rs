@@ -3295,3 +3295,567 @@ fn a_match_after_a_long_unmatched_run_is_still_found() {
         assert_eq!(data, round, "{}: bytes must match", name);
     }
 }
+
+/// Every frame the reference's `decodecorpus` produced, decoded and compared with the bytes it was
+/// generated from.
+///
+/// Why this and not one file: the corpus holds 101 frame/original pairs, and until now the tests
+/// opened two of them. A decoder gap that only shows on, say, a 4-byte window or a block whose
+/// literals are RLE was invisible, because no test ever decoded such a frame. The pairs are the
+/// reference's own output (`tests/decodecorpus` with a fixed seed), so this is an oracle and not a
+/// self-consistency check: decoding our own frames would agree with itself while both sides were
+/// wrong.
+///
+/// FAIL-FAST ON THE CORPUS ITSELF. A missing directory or an empty one must panic, not pass: a test
+/// that walks a directory and asserts nothing when it is absent reports agreement it never
+/// established, which is the failure mode this project has been bitten by before.
+#[test]
+fn every_decodecorpus_frame_decodes_to_its_original() {
+    use crate::decoding::StreamingDecoder;
+    use alloc::format;
+    use alloc::vec::Vec;
+    use std::fs;
+    use std::io::Read;
+
+    const EXPECTED_PAIRS: usize = 101;
+
+    let dir = "./decodecorpus_files";
+    let mut frames = Vec::new();
+    for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("no corpus {}: {}", dir, e)) {
+        let path = entry.expect("directory write").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("zst") {
+            frames.push(path);
+        }
+    }
+    frames.sort();
+    assert_eq!(
+        frames.len(),
+        EXPECTED_PAIRS,
+        "the corpus has {} frames instead of {EXPECTED_PAIRS}: verification would silently change coverage",
+        frames.len()
+    );
+
+    let mut failures = Vec::new();
+    // A loop that never compares anything is indistinguishable from a loop that finds nothing
+    // wrong, so the totals are asserted too: they prove real bytes went through the decoder.
+    let mut total_decoded = 0usize;
+    let mut total_original = 0usize;
+    for frame in &frames {
+        let original_path = frame.with_extension("");
+        let original = fs::read(&original_path).unwrap_or_else(|e| {
+            panic!(
+                "frame {} has no original {}: {e}",
+                frame.display(),
+                original_path.display()
+            )
+        });
+
+        let raw =
+            fs::read(frame).unwrap_or_else(|e| panic!("cannot read {}: {e}", frame.display()));
+        let decoded = match StreamingDecoder::new(raw.as_slice()) {
+            Ok(mut decoder) => {
+                let mut out = Vec::new();
+                match decoder.read_to_end(&mut out) {
+                    Ok(_) => out,
+                    Err(e) => {
+                        failures.push(format!("{}: decompression error: {e}", frame.display()));
+                        continue;
+                    }
+                }
+            }
+            Err(e) => {
+                failures.push(format!("{}: cannot read header: {e}", frame.display()));
+                continue;
+            }
+        };
+
+        total_decoded += decoded.len();
+        total_original += original.len();
+        if decoded != original {
+            let at = decoded
+                .iter()
+                .zip(original.iter())
+                .position(|(a, b)| a != b)
+                .unwrap_or(decoded.len().min(original.len()));
+            failures.push(format!(
+                "{}: {} bytes vs {} in the original, first mismatch at {at}",
+                frame.display(),
+                decoded.len(),
+                original.len()
+            ));
+        }
+    }
+
+    assert_eq!(
+        total_decoded, total_original,
+        "the total decompressed size does not match the originals"
+    );
+    assert!(
+        total_decoded > 1_000_000,
+        "the corpus decompressed to only {} bytes: the check is degenerate",
+        total_decoded
+    );
+    assert!(
+        failures.is_empty(),
+        "{} frames out of {} diverged:\n  {}",
+        failures.len(),
+        frames.len(),
+        failures.join("\n  ")
+    );
+}
+
+/// The reference's own golden frames, decoded and compared against what its decoder produces.
+///
+/// `golden-decompression/` is what the reference keeps so that a decoder regression is caught on a
+/// handful of frames whose shape is known to be awkward: an RLE block as the *first* block (the
+/// decoder must not treat it as the last), a 128 KiB block, an empty block, and a two-byte
+/// sequence section. Each produces a specific output, and the values below were taken from
+/// `zstd -dc` of the same files, so this compares our decoder with the reference's rather than
+/// with itself.
+///
+/// The hashes are kept instead of the plaintext: `rle-first-block.zst` expands 45 bytes into 1 MiB,
+/// and storing that in the repository to compare forty-five bytes of input against it would be a
+/// poor trade. XXH64 is the format's own checksum, so it is already in the tree, and a hash
+/// mismatch here means a real byte difference, not a tolerance.
+#[test]
+fn golden_frames_decode_like_the_reference() {
+    use crate::decoding::StreamingDecoder;
+    use crate::xxhash64::XxHash64;
+    use alloc::format;
+    use std::fs;
+    use std::io::Read;
+
+    // (frame, decoded size, XXH64 of the reference's output)
+    const CASES: &[(&str, usize, u64)] = &[
+        ("block-128k.zst", 131_068, 0x2c25_4ff1_9aba_22ea),
+        ("empty-block.zst", 0, 0xef46_db37_51d8_e999),
+        ("rle-first-block.zst", 1_048_576, 0x87d2_a1b6_e116_3ef1),
+        ("zeroSeq_2B.zst", 13, 0x2de0_458b_04f9_6095),
+    ];
+
+    for (name, expected_len, expected_hash) in CASES {
+        let path = format!("./test_fixtures/golden/{name}");
+        let raw = fs::read(&path).unwrap_or_else(|e| panic!("no fixture {}: {}", path, e));
+        let mut decoder = StreamingDecoder::new(raw.as_slice())
+            .unwrap_or_else(|e| panic!("{}: header cannot be read: {}", name, e));
+        let mut out = Vec::new();
+        decoder
+            .read_to_end(&mut out)
+            .unwrap_or_else(|e| panic!("{}: cannot decompress: {}", name, e));
+
+        assert_eq!(
+            out.len(),
+            *expected_len,
+            "{name}: decompressed {} bytes instead of {}",
+            out.len(),
+            expected_len
+        );
+        let mut hasher = XxHash64::with_seed(0);
+        hasher.write(&out);
+        assert_eq!(
+            hasher.finish(),
+            *expected_hash,
+            "{name}: content differs from what the reference decoder produces"
+        );
+    }
+}
+
+/// Compressing the reference's golden inputs must reproduce its frames byte for byte.
+///
+/// `golden-compression/` holds the inputs, not frames: `http` is 1 189 bytes of XML and
+/// `huffman-compressed-larger` is 143 bytes chosen so that Huffman coding makes the output *larger*
+/// than the input - the case where an encoder that always trusts its own Huffman decision produces
+/// a worse frame than the reference, which stores those literals raw. The expected frames beside
+/// them were produced by `ZSTD_compress2` at the same level on the same bytes.
+#[test]
+fn golden_inputs_compress_to_the_reference_frame() {
+    use crate::encoding::{CompressionLevel, FrameCompressor};
+    use alloc::format;
+    use std::fs;
+
+    const CASES: &[(&str, i32)] = &[
+        ("http", 1),
+        ("http", 9),
+        ("http", 19),
+        ("huffman-compressed-larger", 1),
+        ("huffman-compressed-larger", 9),
+        ("huffman-compressed-larger", 19),
+    ];
+
+    for (name, level) in CASES {
+        let input_path = format!("./test_fixtures/golden/{name}");
+        let expected_path = format!("./test_fixtures/golden/{name}-L{level}.zst");
+        let raw =
+            fs::read(&input_path).unwrap_or_else(|e| panic!("no input {}: {}", input_path, e));
+        let expected = fs::read(&expected_path)
+            .unwrap_or_else(|e| panic!("no reference frame {}: {}", expected_path, e));
+
+        let mut out: Vec<u8> = Vec::new();
+        let mut compressor =
+            FrameCompressor::with_source_size(CompressionLevel::numeric(*level), raw.len() as u64);
+        compressor.set_source(raw.as_slice());
+        compressor.set_drain(&mut out);
+        compressor.compress();
+
+        if out.len() != expected.len() || out != expected {
+            let at = out
+                .iter()
+                .zip(expected.iter())
+                .position(|(a, b)| a != b)
+                .unwrap_or(out.len().min(expected.len()));
+            panic!(
+                "{name} L{level}: frame {} bytes vs {} in the reference, first mismatch at {at}",
+                out.len(),
+                expected.len()
+            );
+        }
+    }
+}
+
+/// A match longer than its own offset, from the reference's `tests/longmatch.c`.
+///
+/// `longmatch.c` is a streaming stress test: it sets `windowLog` 18, `chainLog` 13, `hashLog` 14,
+/// `searchLog` 1, `minMatch` 7, `targetLength` 16, `strategy = fast`, compresses 4 GiB of a
+/// 256 KiB buffer in random slices, and exists to make the *decoder* segfault. The segfault it
+/// hunts is the overlapping copy: when `offset < matchLength` the decoder has to repeat bytes it is
+/// still writing, and an implementation that copies with `memcpy` walks off the written region.
+///
+/// Porting the streaming driver is impossible here (no `compressStream2`, no manual flush, and 4 GiB
+/// would not belong in a test anyway), so the shape that matters is reproduced directly: a 256 KiB
+/// buffer with period 62 compresses at those exact parameters into a 173-byte frame holding a
+/// single match of about 262 000 bytes at offset 62. Both directions are checked - the reference's
+/// frame decoded by us, and the same bytes through our own encoder and decoder - because the first
+/// pins the decoder against data we did not produce and the second pins that we emit such matches.
+#[test]
+fn matches_longer_than_their_offset_decode_to_the_repeating_input() {
+    use crate::decoding::StreamingDecoder;
+    use crate::encoding::{CompressionLevel, FrameCompressor};
+    use std::fs;
+    use std::io::Read;
+
+    const MATCH: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const SIZE: usize = 1 << 18;
+
+    let mut expected = Vec::with_capacity(SIZE + MATCH.len());
+    while expected.len() < SIZE {
+        expected.extend_from_slice(MATCH);
+    }
+    expected.truncate(SIZE);
+
+    // 1) The reference's frame, which we never produced.
+    let path = "./test_fixtures/longmatch/period62-wlog18.zst";
+    let raw = fs::read(path).unwrap_or_else(|e| panic!("no fixture {}: {}", path, e));
+    assert!(
+        raw.len() < 1024,
+        "a frame of 256 KiB of periodic data takes {} bytes - if it grew,          this is no longer a long-match check",
+        raw.len()
+    );
+    let mut decoder = StreamingDecoder::new(raw.as_slice())
+        .unwrap_or_else(|e| panic!("the reference frame cannot be read: {}", e));
+    let mut decoded = Vec::new();
+    decoder
+        .read_to_end(&mut decoded)
+        .unwrap_or_else(|e| panic!("the reference frame cannot be decompressed: {}", e));
+    assert_eq!(
+        expected.len(),
+        decoded.len(),
+        "the reference frame decompressed to {} bytes instead of {}",
+        decoded.len(),
+        expected.len()
+    );
+    assert_eq!(
+        expected, decoded,
+        "the content of the reference frame diverged"
+    );
+
+    // 2) The same input through our encoder, so the test also fails if we stop producing the match.
+    let mut out: Vec<u8> = Vec::new();
+    let mut compressor =
+        FrameCompressor::with_source_size(CompressionLevel::numeric(1), expected.len() as u64);
+    compressor.set_source(expected.as_slice());
+    compressor.set_drain(&mut out);
+    compressor.compress();
+    assert!(
+        out.len() < 1024,
+        "our frame took {} bytes: the long match was not found",
+        out.len()
+    );
+    let mut decoder = StreamingDecoder::new(out.as_slice())
+        .unwrap_or_else(|e| panic!("our frame cannot be read: {}", e));
+    let mut round = Vec::new();
+    decoder
+        .read_to_end(&mut round)
+        .unwrap_or_else(|e| panic!("our frame cannot be decompressed: {}", e));
+    assert_eq!(expected, round, "the round trip through our codec diverged");
+}
+
+/// The block-shape cases from the reference's `basicUnitTests` that our API can express.
+///
+/// Each of these is a named test in `fuzzer.c` with a comment saying what bug it was written for.
+/// They are cheap and they pin shapes that a corpus of "normal" data does not reach: a million
+/// zeros (every block is RLE), a hundred zeros (bug #137), and a block boundary with a five-byte
+/// tail.
+#[cfg(test)]
+fn zeros(count: usize) -> Vec<u8> {
+    alloc::vec![0u8; count]
+}
+
+/// Deterministic bytes that do not compress, so block boundaries fall where the size says.
+#[cfg(test)]
+fn incompressible(count: usize) -> Vec<u8> {
+    let mut state: u64 = 0x243f_6a88_85a3_08d3;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        out.push((state >> 33) as u8);
+    }
+    out
+}
+
+#[cfg(test)]
+fn round_trip(data: &[u8], level: i32) -> Vec<u8> {
+    use crate::decoding::StreamingDecoder;
+    use crate::encoding::CompressionLevel;
+    use std::io::Read;
+
+    let frame = crate::encoding::compress_to_vec(data, CompressionLevel::numeric(level));
+    let mut decoder = StreamingDecoder::new(frame.as_slice())
+        .unwrap_or_else(|e| panic!("L{level}: frame cannot be read: {}", e));
+    let mut out = Vec::new();
+    decoder
+        .read_to_end(&mut out)
+        .unwrap_or_else(|e| panic!("L{level}: frame cannot be decompressed: {}", e));
+    out
+}
+
+/// "Multiple blocks of zeros test", 1 000 000 bytes at level 1.
+///
+/// The comment in `fuzzer.c` names the reason: a million zeros span eight blocks and every one of
+/// them is a single run, so the compressor has to emit RLE blocks rather than literal blocks full of
+/// zeros. The compressed size is asserted as well as the round trip, because a frame that stores the
+/// zeros as literals would still decode correctly while being a thousand times larger - the size is
+/// what shows the RLE path ran.
+#[test]
+fn a_megabyte_of_zeros_round_trips() {
+    let data = zeros(1_000_000);
+    assert_eq!(data, round_trip(&data, 1));
+
+    let frame = crate::encoding::compress_to_vec(
+        data.as_slice(),
+        crate::encoding::CompressionLevel::numeric(1),
+    );
+    assert!(
+        frame.len() * 100 < data.len(),
+        "a million zeros compressed to {} bytes: RLE blocks did not work",
+        frame.len()
+    );
+}
+
+/// "All zeroes test (test bug #137)", 100 bytes at level 1.
+///
+/// A hundred zeros fit in one block, so this is the degenerate case of the test above: one RLE block
+/// and nothing else. Bug #137 was a block-boundary slip that only showed on inputs this short.
+#[test]
+fn a_hundred_zeros_round_trips() {
+    let data = zeros(100);
+    assert_eq!(data, round_trip(&data, 1));
+}
+
+/// "Flushes a block of 128 KB and block of 5 bytes".
+///
+/// The reference reaches this shape through `compressStream2` with a flush after 128 KiB. The point
+/// is not the flush but the boundary: a block of exactly `ZSTD_BLOCKSIZE_MAX` followed by a block of
+/// five bytes, which is where an off-by-one in the "is this the last block" flag or in the tail
+/// handling shows. Our encoder splits at the same size on its own, so a 131 077-byte input produces
+/// that shape without needing the streaming API.
+#[test]
+fn a_block_boundary_with_a_five_byte_tail_round_trips() {
+    const BLOCK: usize = 1 << 17;
+    let mut data = incompressible(BLOCK);
+    assert_eq!(BLOCK, data.len(), "the first block must be exactly 128 KiB");
+    data.extend_from_slice(b"tail!");
+
+    assert_eq!(data, round_trip(&data, 1));
+    assert_eq!(data, round_trip(&data, 5));
+}
+
+/// "Superblock enough room for checksum": the frame ends with a checksum that covers every byte.
+///
+/// The reference's version compresses 1 278 bytes into an exact 1 339-byte destination and exists
+/// because a frame that ran out of room for the trailing checksum still decoded - against a wrong
+/// length. We always write into a `Vec`, so the interesting invariant is the other half: the last
+/// four bytes are the low half of XXH64 over the source, which is only true if the checksum was
+/// written after the last block rather than inside it or not at all.
+#[test]
+fn the_checksum_has_room_at_the_end_of_the_frame() {
+    use crate::xxhash64::XxHash64;
+
+    let data = incompressible(1_278);
+    let frame = crate::encoding::compress_to_vec(
+        data.as_slice(),
+        crate::encoding::CompressionLevel::numeric(1),
+    );
+
+    assert!(
+        frame.len() > 4,
+        "the frame is shorter than the checksum value itself"
+    );
+    let mut hasher = XxHash64::with_seed(0);
+    hasher.write(&data);
+    let expected = (hasher.finish() as u32).to_le_bytes();
+    assert_eq!(
+        &expected[..],
+        &frame[frame.len() - 4..],
+        "the last four bytes of the frame must be the checksum value"
+    );
+    assert_eq!(data, round_trip(&data, 1));
+}
+
+/// A destination that refuses writes, to check what the encoder does when it runs out of room.
+///
+/// The reference returns `ZSTD_error_dstSize_tooSmall` here. We now do the same through
+/// `try_compress`, which reports the drain's refusal as a value; `compress` keeps its published
+/// `()` signature and panics with the error's message, so a caller that cannot handle a `Result`
+/// still gets a loud failure rather than a truncated frame - and a truncated frame is the outcome
+/// worth avoiding, because it decodes to fewer bytes and looks like data loss.
+///
+/// Both paths are asserted: the value from `try_compress`, and that the old entry point still
+/// refuses rather than swallowing the error.
+#[test]
+fn a_full_destination_is_reported_and_never_truncates() {
+    use crate::encoding::{CompressionLevel, EncodingError};
+    use std::io::{self, Write};
+    use std::panic;
+
+    struct RoomFor(usize);
+    impl Write for RoomFor {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.len() > self.0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "the sink is full"));
+            }
+            self.0 -= buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let data = incompressible(4096);
+
+    // The value: a full destination is the only failure the encoder can report.
+    let mut sink = RoomFor(16);
+    match crate::encoding::try_compress(data.as_slice(), &mut sink, CompressionLevel::numeric(1)) {
+        Err(EncodingError::Destination(error)) => {
+            assert_eq!(
+                io::ErrorKind::WriteZero,
+                error.kind(),
+                "the sink's refusal must reach the caller as is"
+            );
+        }
+        Ok(()) => panic!("writing to a full sink must not succeed"),
+    }
+
+    // And the published entry point still stops the compression instead of truncating silently.
+    let mut sink = RoomFor(16);
+    let outcome = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        crate::encoding::compress(data.as_slice(), &mut sink, CompressionLevel::numeric(1));
+    }));
+    let message = outcome.expect_err("compress must panic on a filled sink");
+    let text = message
+        .downcast_ref::<alloc::string::String>()
+        .cloned()
+        .or_else(|| {
+            message
+                .downcast_ref::<&str>()
+                .map(|s| alloc::string::String::from(*s))
+        })
+        .unwrap_or_default();
+    assert!(
+        text.contains("sink refused the write"),
+        "panic message must name the reason, got {:?}",
+        text
+    );
+
+    // A destination with room is unaffected, which is the case every caller actually uses.
+    let mut sink: Vec<u8> = Vec::new();
+    crate::encoding::try_compress(data.as_slice(), &mut sink, CompressionLevel::numeric(1))
+        .expect("the Vec has enough space");
+    let mut decoder =
+        crate::decoding::StreamingDecoder::new(sink.as_slice()).expect("the frame must decode");
+    let mut round = Vec::new();
+    std::io::Read::read_to_end(&mut decoder, &mut round).expect("the frame must decompress");
+    assert_eq!(data, round, "round trip through try_compress diverged");
+}
+
+/// The reference's `golden-decompression-errors/`: three frames that must be *refused*.
+///
+/// The other golden directory holds frames that must decode; this one holds frames that must not.
+/// They exist because a decoder can be wrong in the second direction too - accepting a frame whose
+/// sequences section carries extra bits, whose Huffman state is truncated, or whose first offset is
+/// zero - and a test suite made only of valid frames never looks. `playTests.sh` uses
+/// `zeroSeq_extraneous` with `zstd -t` and dies if it decodes.
+///
+/// Our decoder already refuses all three, each with its own error, so this adds no fix. It adds the
+/// guard: without it nothing would notice if a change made one of them decode into plausible
+/// garbage, which is the failure mode that matters - garbage that decodes is worse than an error.
+///
+/// The variants are asserted exactly, not `is_err()`. They differ per file, and a test that only
+/// asked "did it fail" would keep passing if the three refusals were swapped for each other or for
+/// an unrelated one.
+#[test]
+fn the_reference_error_frames_are_refused_with_the_right_reason() {
+    use crate::decoding::StreamingDecoder;
+    use alloc::format;
+    use std::fs;
+    use std::io::Read;
+
+    /// What each frame contains, and the error it has to produce.
+    const CASES: &[(&str, &str, &str)] = &[
+        // A sequence whose offset is zero: the decoder would copy from the byte it is writing.
+        ("off0.bin.zst", "ZeroOffset", ""),
+        // A Huffman state that ends early: four literals decoded where the block declares seven.
+        (
+            "truncated_huff_state.zst",
+            "DecodedLiteralCountMismatch",
+            "decoded: 4, expected: 7",
+        ),
+        // A sequences section with 16 bits left over after the last sequence.
+        ("zeroSeq_extraneous.zst", "ExtraBits", "bits_remaining: 16"),
+    ];
+
+    for (name, variant, detail) in CASES {
+        let path = format!("./test_fixtures/golden-errors/{name}");
+        let raw = fs::read(&path).unwrap_or_else(|e| panic!("no fixture {}: {}", path, e));
+
+        let mut decoder = StreamingDecoder::new(raw.as_slice())
+            .unwrap_or_else(|e| panic!("{name}: the header must parse, but: {}", e));
+        let mut out = Vec::new();
+        let error = decoder
+            .read_to_end(&mut out)
+            .expect_err(&format!("{}: the frame must be rejected", name));
+        let text = format!("{error:?}");
+
+        assert!(
+            text.contains(variant),
+            "{name}: expected error {}, got {}",
+            variant,
+            text
+        );
+        if !detail.is_empty() {
+            assert!(
+                text.contains(detail),
+                "{name}: the error does not mention '{}', got {}",
+                detail,
+                text
+            );
+        }
+        assert!(
+            out.is_empty(),
+            "{name}: no bytes must be output before the failure, got {}",
+            out.len()
+        );
+    }
+}

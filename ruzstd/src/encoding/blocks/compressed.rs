@@ -1907,3 +1907,358 @@ mod table_choice {
         }
     }
 }
+#[cfg(test)]
+mod section_direct {
+    use super::{seq_codes_into, write_payload};
+    use crate::blocks::sequence_section::Sequence;
+    use crate::decoding::block_decoder;
+    use crate::decoding::scratch::DecoderScratch;
+    use crate::encoding::frame_compressor::{CompressState, FseTables};
+    use crate::encoding::match_generator::{MatchGeneratorDriver, SLICE_SIZE};
+    use crate::encoding::parameters::CompressionParameters;
+    use crate::encoding::CompressionLevel;
+    use alloc::vec::Vec;
+
+    /// A window one 128 KiB block wide: the largest offset the format can express in one block, and
+    /// the value the block decoder is told about below.
+    const WINDOW: usize = SLICE_SIZE;
+
+    /// A block may not decode to more than 128 KiB; the decoder in `decode_buffer` enforces it.
+    const BLOCK_MAX: usize = 1 << 17;
+
+    /// `MAX_MATCH_LEN` from the matcher: the longest match the format carries in one sequence code.
+    /// A longer run has to be split, which the section encoder never sees because the matcher does
+    /// the splitting - so this is the largest value the section itself must handle.
+    const MAX_MATCH_LEN: u32 = 131_074;
+
+    fn state(level: CompressionLevel) -> CompressState<MatchGeneratorDriver> {
+        let parameters = CompressionParameters::for_size(level, Some(WINDOW as u64));
+        CompressState {
+            matcher: MatchGeneratorDriver::new(SLICE_SIZE, parameters.window_blocks),
+            parameters,
+            last_huff_table: None,
+            fse_tables: FseTables::new(),
+            rep_offsets: crate::encoding::offset_history::INITIAL_REP_OFFSETS,
+            literals: Vec::new(),
+            sequences: Vec::new(),
+            codes: Vec::new(),
+            src_size: None,
+        }
+    }
+
+    /// Encode the block payload, wrap it in a one-block frame body and decode it back.
+    ///
+    /// The block header is the caller's job in the encoder, and it is the decoder's entry point, so
+    /// building it here is what makes this a real block rather than an exercise in private
+    /// functions: three bytes, `last | compressed | size`, little-endian.
+    fn encode_and_decode(payload: &[u8]) -> Vec<u8> {
+        let mut block = Vec::with_capacity(payload.len() + 3);
+        let header = ((payload.len() as u32) << 3) | (2 << 1) | 1;
+        block.extend_from_slice(&header.to_le_bytes()[..3]);
+        block.extend_from_slice(payload);
+
+        let mut decoder = block_decoder::new();
+        let mut scratch = DecoderScratch::new(WINDOW);
+        let mut source = block.as_slice();
+        let (header, read) = decoder
+            .read_block_header(&mut source)
+            .expect("the block header must be read");
+        assert_eq!(3, read, "the block header is exactly three bytes");
+        decoder
+            .decode_block_content(&header, &mut scratch, &mut source)
+            .expect("the block must decode");
+        assert!(source.is_empty(), "the whole block must be read");
+        scratch.buffer.drain()
+    }
+
+    fn encode(
+        state: &mut CompressState<MatchGeneratorDriver>,
+        literals: &[u8],
+        sequences: &[Sequence],
+    ) -> Vec<u8> {
+        let mut codes = Vec::new();
+        seq_codes_into(sequences, &mut codes);
+        let mut output = Vec::new();
+        write_payload(state, literals, &codes, &mut output);
+        output
+    }
+
+    /// A small deterministic source of bytes. xorshift64* - the same family `seqgen.c` reaches for
+    /// through `XXH64`, chosen here only so that a seed reproduces a block exactly.
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            // Zero is a fixed point of xorshift: a seed of 0 would produce an endless run of zeros.
+            Self(seed | 1)
+        }
+
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        /// A value in `0..bound`, and zero when the bound is zero.
+        fn up_to(&mut self, bound: u64) -> u64 {
+            if bound == 0 {
+                0
+            } else {
+                self.next() % bound
+            }
+        }
+    }
+
+    struct Block {
+        literals: Vec<u8>,
+        sequences: Vec<Sequence>,
+        /// What executing the sequences has to produce, expanded here byte by byte.
+        expected: Vec<u8>,
+    }
+
+    /// Build `count` sequences with the given bounds, and expand them the way a decoder would.
+    ///
+    /// The expansion is the point: `expected` is computed from the format's definition - copy the
+    /// literals, then copy `ml` bytes from `distance` back, one at a time, so a match longer than its
+    /// own distance repeats what it is in the middle of writing - rather than by calling our decoder.
+    fn generate(seed: u64, count: usize, max_ll: u32, max_ml: u32) -> Block {
+        let mut rng = Rng::new(seed);
+        let mut literals = Vec::new();
+        let mut sequences = Vec::new();
+        let mut expected: Vec<u8> = Vec::new();
+
+        for _ in 0..count {
+            // A block may not decode to more than 128 KiB, and the decoder enforces it. Stopping
+            // here rather than letting the generator overshoot keeps the failing test about the
+            // section encoder instead of about the block limit.
+            if expected.len() >= BLOCK_MAX {
+                break;
+            }
+            let ll = rng.up_to(max_ll as u64 + 1) as u32;
+            let ll = ll.min((BLOCK_MAX - expected.len()) as u32);
+            // The first sequence has no history, so a match in it would point at nothing. Give it a
+            // literal - and give it to the *sequence*, not just to the literals section: a literal
+            // pushed without `ll` naming it is a byte the decoder never consumes, and the first
+            // offset then finds an empty buffer. That mistake is what the first run of this test
+            // caught, as `NotEnoughBytesInDictionary { got: 0, need: 1 }`.
+            let ll = if expected.is_empty() && ll == 0 {
+                1
+            } else {
+                ll
+            };
+            for _ in 0..ll {
+                let byte = rng.next() as u8;
+                literals.push(byte);
+                expected.push(byte);
+            }
+
+            // Offset codes 1..=3 are the repeat offsets, so a distance is written as
+            // `distance + 3`. The distance is capped by what the block has produced so far: a
+            // decoder may reach past the block into the window, but this block has no earlier data
+            // and no dictionary, so anything further is a match against nothing.
+            let distance = 1 + rng.up_to(expected.len() as u64);
+            let ml = (3 + rng.up_to((max_ml - 2) as u64) as u32)
+                .min((BLOCK_MAX - expected.len()) as u32);
+            let of = distance as u32 + 3;
+
+            for _ in 0..ml {
+                let byte = expected[expected.len() - distance as usize];
+                expected.push(byte);
+            }
+
+            sequences.push(Sequence { ll, ml, of });
+        }
+
+        Block {
+            literals,
+            sequences,
+            expected,
+        }
+    }
+
+    fn check(seed: u64, count: usize, max_ll: u32, max_ml: u32, level: CompressionLevel) {
+        for level in [level] {
+            let block = generate(seed, count, max_ll, max_ml);
+            let mut state = state(level);
+            let payload = encode(&mut state, &block.literals, &block.sequences);
+            let decoded = encode_and_decode(&payload);
+            assert_eq!(
+                block.expected.len(),
+                decoded.len(),
+                "seed {seed}, {count} sequences: decompressed {} bytes instead of {}",
+                decoded.len(),
+                block.expected.len()
+            );
+            assert_eq!(
+                block.expected, decoded,
+                "seed {seed}, {count} sequences: content diverged"
+            );
+        }
+    }
+
+    /// Sequences go in and the same bytes come out, across several shapes of histogram.
+    ///
+    /// The four shapes are what makes this more than one round trip: a flat histogram (every
+    /// offset code equally likely, so every table is a description rather than a repeat), a skewed
+    /// one (one code dominant, which is where the normaliser's remainder distribution shows), few
+    /// sequences (below the point where a description pays for itself, so the tables come from the
+    /// RFC's predefined rows) and many (where they do).
+    #[test]
+    fn sequences_fed_directly_decode_to_their_expansion() {
+        let level = CompressionLevel::numeric(5);
+        // Few sequences: the block is small enough that the section takes the predefined tables.
+        check(1, 3, 4, 8, level);
+        check(2, 8, 2, 6, level);
+        // Many, with a wide range of lengths and offsets.
+        check(3, 400, 20, 40, level);
+        check(4, 900, 5, 300, level);
+        // Zero literals throughout: every sequence is a match on its own history.
+        check(5, 200, 0, 40, level);
+    }
+
+    /// Edge shapes the format can express and a matcher rarely produces: the longest match a block
+    /// can hold, the furthest offset its own history allows, zero literals after the first, and a
+    /// section holding a single sequence.
+    ///
+    /// The first two are worth stating precisely, because the obvious versions of both are outside
+    /// the format rather than at its edge.
+    ///
+    /// `MAX_MATCH_LEN` is 131 074, but a block may not decode to more than 128 KiB, so the longest
+    /// match a block can carry is 131 071 bytes after one literal. The matcher splits anything
+    /// longer, which is why the section encoder never sees it - and why an earlier version of this
+    /// test, asserting 131 074, failed with `TooManyBytesGenerated`.
+    ///
+    /// Likewise an offset of a full window cannot occur inside one block: reaching 131 072 bytes
+    /// back requires 131 072 bytes already decoded, and then no room is left in the block for the
+    /// match itself.
+    #[test]
+    fn the_shapes_at_the_edges_of_the_format_stay_inside_it() {
+        const BLOCK_MAX: usize = 1 << 17;
+
+        let level = CompressionLevel::numeric(5);
+        let mut state = state(level);
+
+        // (literals, sequences, expected) - the expected bytes are expanded by hand for each case so
+        // that the oracle does not depend on the same helper the general test uses.
+        let cases: [(Vec<u8>, Vec<Sequence>, Vec<u8>); 4] = [
+            // The longest match a block can hold: one literal, then fill the block with copies.
+            // The matcher splits at `MAX_MATCH_LEN`, so the value here has to stay below it - and
+            // the block limit has to be what stops it, not the code's reach.
+            {
+                assert!((BLOCK_MAX - 1) < MAX_MATCH_LEN as usize);
+                let literals = alloc::vec![0x7Au8];
+                let expected = alloc::vec![0x7Au8; BLOCK_MAX];
+                let sequences = alloc::vec![Sequence {
+                    ll: 1,
+                    ml: (BLOCK_MAX - 1) as u32,
+                    of: 4,
+                }];
+                (literals, sequences, expected)
+            },
+            // The furthest offset this block's history allows: build 4 096 distinct bytes, then
+            // reach back over all of them at once. The distance is written as `4096 + 3`.
+            {
+                let mut literals = Vec::new();
+                let mut expected = Vec::new();
+                for i in 0..4096u32 {
+                    let byte = (i * 7 + 11) as u8;
+                    literals.push(byte);
+                    expected.push(byte);
+                }
+                let sequences = alloc::vec![Sequence {
+                    ll: 4096,
+                    ml: 64,
+                    of: 4096 + 3,
+                }];
+                for i in 0..64 {
+                    let byte = expected[i];
+                    expected.push(byte);
+                }
+                (literals, sequences, expected)
+            },
+            // Zero literals after the first: every further sequence repeats the byte before it.
+            {
+                let literals = alloc::vec![0x41u8];
+                let sequences = alloc::vec![
+                    Sequence {
+                        ll: 1,
+                        ml: 100,
+                        of: 4
+                    },
+                    Sequence {
+                        ll: 0,
+                        ml: 100,
+                        of: 4
+                    },
+                    Sequence {
+                        ll: 0,
+                        ml: 100,
+                        of: 4
+                    },
+                ];
+                let expected = alloc::vec![0x41u8; 301];
+                (literals, sequences, expected)
+            },
+            // A single sequence: the smallest section that still has anything in it. The offset is
+            // written as `4 + 3`: a code of 4 would mean a distance of one, and this case asserted
+            // exactly that wrong expansion - `[1,2,3,4,4,4,4,4]` - before the code was spelled out.
+            {
+                let literals = alloc::vec![1u8, 2, 3, 4];
+                let sequences = alloc::vec![Sequence {
+                    ll: 4,
+                    ml: 4,
+                    of: 7
+                }];
+                let expected = alloc::vec![1u8, 2, 3, 4, 1, 2, 3, 4];
+                (literals, sequences, expected)
+            },
+        ];
+
+        for (index, (literals, sequences, expected)) in cases.iter().enumerate() {
+            let payload = encode(&mut state, literals, sequences);
+            let decoded = encode_and_decode(&payload);
+            assert_eq!(
+                *expected,
+                decoded,
+                "case {index}: content diverged ({} bytes vs {})",
+                decoded.len(),
+                expected.len()
+            );
+        }
+    }
+
+    /// The same seed has to produce the same block, or a failure cannot be reproduced.
+    #[test]
+    fn the_generator_repeats_itself_for_a_seed() {
+        let first = generate(77, 200, 10, 50);
+        let second = generate(77, 200, 10, 50);
+        assert_eq!(first.literals, second.literals, "literals must match");
+        assert_eq!(
+            first.sequences.len(),
+            second.sequences.len(),
+            "the number of sequences must match"
+        );
+        for (a, b) in first.sequences.iter().zip(second.sequences.iter()) {
+            assert_eq!(
+                (a.ll, a.ml, a.of),
+                (b.ll, b.ml, b.of),
+                "the sequence diverged"
+            );
+        }
+        assert_eq!(
+            first.expected, second.expected,
+            "the expected bytes must match"
+        );
+
+        // And a different seed has to produce something else, or the seed would not be doing
+        // anything and every "reproducible" failure above would be meaningless.
+        let other = generate(78, 200, 10, 50);
+        assert_ne!(
+            first.expected, other.expected,
+            "a different seed must produce different data"
+        );
+    }
+}

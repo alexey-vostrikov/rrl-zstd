@@ -1033,3 +1033,144 @@ mod height_cap {
         }
     }
 }
+#[cfg(test)]
+mod set_max_height_against_the_reference {
+    use super::{build_tree, set_max_height, sort_symbols, Node};
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    /// The reference's `nbBits` per symbol for these counts and this limit.
+    ///
+    /// Mirrors the body of `build_from_counts` up to the weight translation; that translation is
+    /// what the frame needs, but the tree is what this test is about.
+    fn nb_bits_per_symbol(counts: &[usize], max_nb_bits: u32) -> Vec<usize> {
+        let mut nodes = vec![Node::default(); 2 * 256 + 2];
+        sort_symbols(&mut nodes, counts);
+        let last_non_null = build_tree(&mut nodes, (counts.len() - 1) as u32);
+        set_max_height(&mut nodes, last_non_null, max_nb_bits);
+        let mut per_symbol = vec![0usize; counts.len()];
+        for n in 0..=last_non_null {
+            per_symbol[nodes[n + 1].byte as usize] = nodes[n + 1].nb_bits as usize;
+        }
+        per_symbol
+    }
+
+    fn parse_numbers(field: &str) -> Vec<usize> {
+        field
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse::<usize>().expect("fixture number"))
+            .collect()
+    }
+
+    #[test]
+    fn every_vector_matches_the_reference_exactly() {
+        let fixture = include_str!("../../tests/fixtures/huff_setmaxheight.tsv");
+        let mut checked = 0;
+        let mut clamped = 0;
+
+        for (index, line) in fixture.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let fields: Vec<&str> = line.split('|').collect();
+            assert_eq!(5, fields.len(), "line {}: five fields expected", index + 1);
+            let kind = fields[0];
+            let max_symbol_value: usize = fields[1].parse().expect("maxSymbolValue");
+            let max_nb_bits: u32 = fields[2].parse().expect("maxNbBits");
+            let counts = parse_numbers(fields[3]);
+            let expected = parse_numbers(fields[4]);
+            assert_eq!(
+                max_symbol_value + 1,
+                counts.len(),
+                "line {}: counts",
+                index + 1
+            );
+            assert_eq!(
+                max_symbol_value + 1,
+                expected.len(),
+                "line {}: nbBits",
+                index + 1
+            );
+
+            let actual = nb_bits_per_symbol(&counts, max_nb_bits);
+            for symbol in 0..=max_symbol_value {
+                assert_eq!(
+                    expected[symbol],
+                    actual[symbol],
+                    "line {} (kind {}, maxSymbolValue {}, maxNbBits {}): symbol {} has {} bits in \
+                     the reference and {} here; counts {:?}",
+                    index + 1,
+                    kind,
+                    max_symbol_value,
+                    max_nb_bits,
+                    symbol,
+                    expected[symbol],
+                    actual[symbol],
+                    &counts[..counts.len().min(16)]
+                );
+            }
+            checked += 1;
+            if expected.iter().copied().max() == Some(max_nb_bits as usize) {
+                clamped += 1;
+            }
+        }
+
+        assert!(checked >= 200, "fixture went missing: {} vectors", checked);
+        // If no vector reaches the limit, the fixture has silently stopped exercising the clamping
+        // loop and the test would pass while checking the early exit over and over.
+        assert!(
+            clamped >= checked / 3,
+            "only {} of {} vectors hit the depth limit: the fixture no longer covers the \
+             clamping path this test exists for",
+            clamped,
+            checked
+        );
+    }
+
+    /// Two mutants that survive everything else: `totalCost >>= largestBits - maxNbBits` turned
+    /// into `<<=`, and the `totalCost < 0` repayment loop never entered. Both produce a tree whose
+    /// depth is legal, so only an exact comparison can see them - which the test above does, and
+    /// this one states the property directly so that a failure says which invariant broke.
+    #[test]
+    fn the_kraft_sum_is_exactly_one_after_clamping() {
+        let fixture = include_str!("../../tests/fixtures/huff_setmaxheight.tsv");
+        for (index, line) in fixture.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let fields: Vec<&str> = line.split('|').collect();
+            let max_symbol_value: usize = fields[1].parse().expect("maxSymbolValue");
+            let max_nb_bits: u32 = fields[2].parse().expect("maxNbBits");
+            let counts = parse_numbers(fields[3]);
+            let per_symbol = nb_bits_per_symbol(&counts, max_nb_bits);
+
+            let mut kraft = 0u64;
+            let mut deepest = 0usize;
+            for &bits in per_symbol.iter().take(max_symbol_value + 1) {
+                if bits == 0 {
+                    continue;
+                }
+                kraft += 1u64 << (max_nb_bits - bits as u32);
+                deepest = deepest.max(bits);
+            }
+            assert_eq!(
+                1u64 << max_nb_bits,
+                kraft,
+                "line {}: ranks sum to {} but must be 2^{} for a valid canonical tree",
+                index + 1,
+                kraft,
+                max_nb_bits
+            );
+            assert!(
+                deepest <= max_nb_bits as usize,
+                "line {}: depth {} exceeds the limit {}",
+                index + 1,
+                deepest,
+                max_nb_bits
+            );
+        }
+    }
+}

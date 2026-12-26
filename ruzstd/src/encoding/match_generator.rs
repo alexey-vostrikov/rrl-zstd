@@ -24,6 +24,25 @@ pub const MAX_WINDOW_BLOCKS: usize = 8;
 /// prose costs several percent; four double the time for a fraction of a percent.
 pub const DEFAULT_WINDOW_BLOCKS: usize = 2;
 
+#[cfg(all(test, feature = "std"))]
+pub(crate) mod probe_stats {
+    use std::thread_local;
+
+    thread_local! {
+        static VISITED: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    }
+
+    /// One visited position. Per thread, because the test harness runs tests in parallel and a
+    /// shared counter would attribute another test's work to this one.
+    pub fn bump() {
+        VISITED.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Take the count and reset it, so a test sees only its own work.
+    pub fn take() -> u64 {
+        VISITED.with(|c| c.replace(0))
+    }
+}
 const MAX_MATCH_LEN: usize = 131074;
 
 /// Bytes the hash function reads, the reference's `HASH_READ_SIZE`.
@@ -748,6 +767,8 @@ impl MatchGenerator {
             // Overwrite unconditionally: the *most recent* occurrence of a key is the
             // one that yields the smallest offset, and a small offset is both cheaper
             // to encode and likely to hit one of the three repeat-offset codes.
+            #[cfg(all(test, feature = "std"))]
+            probe_stats::bump();
             suffixes.insert(
                 &data[self.suffix_idx..],
                 self.suffix_idx,

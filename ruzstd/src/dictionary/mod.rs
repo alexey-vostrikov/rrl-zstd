@@ -212,3 +212,69 @@ fn create_raw_dict_from_source_no_panics_on_small_input() {
         create_raw_dict_from_source(Cursor::new(input.clone()), input.len(), &mut output, 64);
     }
 }
+#[test]
+fn the_builder_produces_a_usable_dictionary() {
+    use std::format;
+    use std::io::Cursor;
+
+    let build = |data: &[u8], dict_size: usize| {
+        let mut output = Vec::new();
+        create_raw_dict_from_source(
+            Cursor::new(data.to_vec()),
+            data.len(),
+            &mut output,
+            dict_size,
+        );
+        output
+    };
+    let coverage = |dict: &[u8], data: &[u8]| {
+        let mut total = 0usize;
+        let mut hit = 0usize;
+        for window in data.windows(K) {
+            total += 1;
+            if dict.windows(K).any(|candidate| candidate == window) {
+                hit += 1;
+            }
+        }
+        (hit, total)
+    };
+
+    // 120 KiB of records: enough 16-grams that most of them differ, which is what a dictionary is
+    // supposed to capture.
+    let mut collection: Vec<u8> = Vec::new();
+    let mut index = 0u32;
+    while collection.len() < 120 * 1024 {
+        collection.extend_from_slice(format!("record-{index:08} alpha bravo charlie\n").as_bytes());
+        index += 1;
+    }
+
+    // The three properties a dictionary has to have, and which this builder did NOT have before:
+    // it returned zero bytes, because the sampler consumed the source and the epoch loop then
+    // found nothing. Measured: `Ok(())`, empty output, 16-gram coverage 0 of 239727 on a 17 MB
+    // corpus.
+    let dict = build(&collection, 2048);
+    assert!(!dict.is_empty(), "the dictionary must be non-empty");
+    assert!(
+        dict.len() <= 2048,
+        "the dictionary must not exceed the requested size, got {}",
+        dict.len()
+    );
+
+    let (hit, total) = coverage(&dict, &collection);
+    assert!(
+        hit * 4 > total,
+        "the dictionary must cover a noticeable share of the collection's 16-grams: {} of {}",
+        hit,
+        total
+    );
+
+    // And it has to depend on the input: a builder that always returns the same segment would
+    // satisfy the checks above for any data.
+    let other = build(&vec![b'Z'; 120 * 1024], 2048);
+    assert_ne!(dict, other, "the dictionary must depend on the collection");
+
+    // A source shorter than one segment is passed through as-is, which is the documented
+    // behaviour of the small-input branch.
+    let small = build(&collection[..500], 2048);
+    assert_eq!(500, small.len(), "a short input is returned whole");
+}

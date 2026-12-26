@@ -2421,4 +2421,37 @@ mod tests {
         }
         vec![head.to_string()]
     }
+
+    /// `-b` and its companions used to be `Effect::Result` refusals; they are an operation now.
+    #[test]
+    fn benchmark_flags_are_parsed_not_refused() {
+        let options = parsed(&["-b", "-i0", "-e7", "-S", "-B64", "plain"]);
+        assert_eq!(Mode::Bench, options.mode);
+        assert_eq!(0, options.bench_seconds);
+        assert_eq!(Some(7), options.bench_level_last);
+        assert!(options.bench_separate);
+        assert_eq!(Some(64), options.block_size);
+        assert!(options.refusals().is_empty());
+
+        // The defaults are the reference's: three seconds, no upper level of its own, one set.
+        let plain = parsed(&["-b", "plain"]);
+        assert_eq!(3, plain.bench_seconds);
+        assert_eq!(None, plain.bench_level_last);
+        assert!(!plain.bench_separate);
+        assert!(!plain.bench_decode_only);
+    }
+
+    /// `zstdcli.c:1228-1232`: `-d` sets `BMK_decodeOnly`, and only keeps the operation when it is
+    /// not already the benchmark, so both orders mean a decode-only bench.
+    #[test]
+    fn d_means_decode_only_inside_a_benchmark_in_either_order() {
+        for arguments in [["-d", "-b"], ["-b", "-d"]] {
+            let options = parsed(&arguments);
+            assert_eq!(Mode::Bench, options.mode, "{arguments:?}");
+            assert!(options.bench_decode_only, "{:?}", arguments);
+        }
+        // Outside a benchmark `-d` is still ordinary decompression.
+        let ordinary = parsed(&["-d", "f.zst"]);
+        assert_eq!(Mode::Decompress, ordinary.mode);
+    }
 }

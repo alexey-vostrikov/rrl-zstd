@@ -2641,4 +2641,34 @@ mod tests {
         assert_eq!(large(22).strategy, Strategy::BtUltra2);
         assert_eq!(tiny(22).strategy, Strategy::BtUltra2);
     }
+
+    /// `round_log2` has to agree with `f64::round(log2(n))` without using `std`; the geometric
+    /// midpoint is the part a naive arithmetic-midpoint version gets wrong (23 rounds to 5, not 4).
+    #[test]
+    fn round_log2_rounds_at_the_geometric_midpoint() {
+        use super::round_log2;
+        for (n, expected) in [
+            (1, 0),
+            (2, 1),
+            (3, 2),
+            (4, 2),
+            (5, 2),
+            (6, 3),
+            (7, 3),
+            (8, 3),
+            (15, 4),
+            (16, 4),
+            (22, 4),
+            (23, 5),
+            (24, 5),
+            (31, 5),
+            (32, 5),
+            (128, 7),
+            (181, 7),
+            (182, 8),
+            (256, 8),
+        ] {
+            assert_eq!(round_log2(n), expected, "n = {n}");
+        }
+    }
 }

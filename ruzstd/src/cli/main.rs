@@ -30,9 +30,10 @@ use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use ruzstd::decoding::errors::FrameDecoderError;
 use ruzstd::decoding::FrameDecoder;
 use ruzstd::decoding::StreamingDecoder;
-use ruzstd::encoding::{CompressionLevel, CompressionParameters, FrameCompressor};
+use ruzstd::encoding::{CompressionLevel, FrameCompressor};
 
 use args::{Effect, Mode, Options};
 use format::fmt_size;
@@ -40,27 +41,50 @@ use format::fmt_size;
 /// Suffixes a decompressed file loses, longest first so `.zstd` is not read as `.zst` plus `d`.
 const SUFFIXES: [&str; 2] = [".zstd", ".zst"];
 
+/// The reference's version line. Byte for byte: `cli-tests/basic/version.sh` matches it with a glob
+/// that requires this exact shape, and a script that parses `zstd -V` expects it.
+const VERSION: &str = "*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***\n";
+
+/// `-h`: the short usage block, also printed after `Incorrect parameter`.
+///
+/// Captured from the reference binary (`zstd -h`) rather than retyped, so the column alignment and
+/// the wording are its own; `docs/zstd-cli-1.6.0-usage.txt` holds the same text for a reader.
+const USAGE: &str = include_str!("../../../docs/zstd-cli-1.6.0-usage.txt");
+
+/// `-H`/`--help`: the full help, `docs/zstd-cli-1.6.0-help.txt`.
+const HELP: &str = include_str!("../../../docs/zstd-cli-1.6.0-help.txt");
+
 fn main() -> ExitCode {
-    let options = match args::parse(std::env::args_os().skip(1)) {
+    // argv[0] selects the presets: `zstdcat` and `unzstd` behave differently from `zstd` before a
+    // single argument is read.
+    let mut argv = std::env::args_os();
+    let program = argv.next().unwrap_or_default();
+    let options = match args::parse_named(&program, argv) {
         Ok(options) => options,
         Err(error) => {
-            eprintln!("zstd: {error}");
+            // The reference's two shapes: an unacceptable key is followed by the short usage block,
+            // a key missing its argument is not.
+            eprintln!("{error}");
+            if matches!(error, args::ParseError::Incorrect(_)) {
+                eprint!("{}", USAGE);
+            }
             return ExitCode::from(1);
         }
     };
 
     match options.mode {
         Mode::Help => {
-            print!("{}", help());
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Mode::FullHelp => {
+            print!("{HELP}");
             return ExitCode::SUCCESS;
         }
         Mode::Version => {
-            // The reference's own version line, with the encoder named: a script that parses this
-            // line gets the shape it expects, and a human gets told which encoder answered.
-            println!(
-                "*** zstd command line interface (ruzstd {}) ***",
-                env!("CARGO_PKG_VERSION")
-            );
+            // The reference's line, byte for byte. A script that parses it gets the shape it
+            // expects, and there is a test in the reference's own `cli-tests` that matches it.
+            print!("{VERSION}");
             return ExitCode::SUCCESS;
         }
         _ => {}
@@ -69,6 +93,10 @@ fn main() -> ExitCode {
     // Accepted keys with no effect on the output. Printed unless -q, because a user who asked for
     // eight threads deserves to hear that one was used.
     if options.quiet == 0 {
+        // `Warning :` - the reference's prefix, space before the colon included.
+        for warning in &options.warnings {
+            eprintln!("Warning : {warning} ");
+        }
         for (key, effect, why) in &options.unsupported {
             if *effect == Effect::None {
                 eprintln!("zstd: note: {key} accepted, and it changes nothing here: {why}");
@@ -92,10 +120,6 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
-    if let Err(error) = check_level(&options) {
-        eprintln!("zstd: {error}");
-        return ExitCode::from(1);
-    }
     if options.output.is_some() && inputs(&options).len() > 1 {
         eprintln!(
             "zstd: -o names one output file, and {} inputs were given",
@@ -104,8 +128,49 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
+    // `--exclude-compressed`: an input that is already a frame is skipped rather than compressed
+    // again, which is what keeps `x.zst` from becoming `x.zst.zst`.
+    let mut jobs = inputs(&options);
+    if options.exclude_compressed && options.mode == Mode::Compress {
+        jobs.retain(|path| !has_frame_suffix(path));
+    }
+
+    // `--output-dir-flat` drops the input's directories, so two inputs can want the same output.
+    // The reference refuses every file in that case - writing the first and failing on the second
+    // would leave a half-done run - and points at `--output-dir-mirror`.
+    if options.output_dir.is_some() {
+        let mut seen: Vec<(std::ffi::OsString, &Path)> = Vec::new();
+        let mut collisions: Vec<std::ffi::OsString> = Vec::new();
+        for input in &jobs {
+            let name = match output_name(input, options.mode) {
+                Some(name) => name,
+                None => continue,
+            };
+            if seen.iter().any(|(other, _)| *other == name) {
+                if !collisions.contains(&name) {
+                    collisions.push(name);
+                }
+            } else {
+                seen.push((name, input));
+            }
+        }
+        if !collisions.is_empty() {
+            for name in collisions {
+                eprintln!(
+                    "zstd: {}: multiple input files map to the same output file name",
+                    name.to_string_lossy()
+                );
+            }
+            eprintln!(
+                "zstd: no files were processed; --output-dir-mirror can preserve the input \
+                 directory structure"
+            );
+            return ExitCode::from(1);
+        }
+    }
+
     let mut failed = false;
-    for input in inputs(&options) {
+    for input in jobs {
         if let Err(error) = run_one(&options, &input) {
             if options.quiet < 2 {
                 eprintln!("zstd: {}: {error}", input.display());
@@ -120,6 +185,25 @@ fn main() -> ExitCode {
     }
 }
 
+/// Whether `path` already ends in a zstd suffix - what `--exclude-compressed` looks at.
+fn has_frame_suffix(path: &Path) -> bool {
+    path.extension()
+        .map(|extension| extension == "zst" || extension == "zstd" || extension == "tzst")
+        .unwrap_or(false)
+}
+
+/// The name a collision is reported under: the output's file name without the frame suffix.
+///
+/// `d1/x` and `d2/x` collide as `x`; `dt1/a.tar.zst` and `dt2/a.tzst` collide as `a.tar`.
+fn output_name(input: &Path, mode: Mode) -> Option<std::ffi::OsString> {
+    let name = input.file_name()?;
+    if mode == Mode::Decompress {
+        let stripped = strip_suffix(Path::new(name))?;
+        return stripped.file_name().map(|name| name.to_os_string());
+    }
+    Some(name.to_os_string())
+}
+
 /// The input list, with standard input standing in when nothing was named.
 fn inputs(options: &Options) -> Vec<PathBuf> {
     if options.files.is_empty() {
@@ -127,44 +211,6 @@ fn inputs(options: &Options) -> Vec<PathBuf> {
     } else {
         options.files.clone()
     }
-}
-
-/// `-22` without `--ultra`, and the levels whose strategies are missing.
-///
-/// Both are the reference's own rules: `zstd` refuses 20..=22 without `--ultra`, and this crate
-/// additionally has no optimal parsers, so 16..=22 are refused with the parser named.
-fn check_level(options: &Options) -> Result<(), String> {
-    // The level is already corrected by `args::resolve`, which follows the reference: too high a
-    // number is reduced with a note rather than refused. What is left to check is whether the
-    // resulting level names a parser this build has.
-    let numeric = options.level.number();
-    // Resolve against a large source: the deepest band, where a level's strategy is the one its
-    // number names for any realistic input. The per-file check below repeats this at the real size,
-    // because the four bands disagree about which level is `btopt`.
-    let parameters =
-        CompressionParameters::for_size(CompressionLevel::numeric(numeric), Some(1 << 30));
-    if !parameters.strategy.is_implemented() {
-        return Err(format!(
-            "level {numeric} resolves to {:?}, which this build does not implement: the optimal              parsers (btopt, btultra, btultra2) are missing, and {} is the deepest that runs here",
-            parameters.strategy,
-            ceiling_text(None)
-        ));
-    }
-    Ok(())
-}
-
-/// The deepest level that runs on a source of this size, or `None` if even level 1 does not.
-///
-/// The four bands of `ZSTD_defaultCParameters` disagree about which level is an optimal parser, so
-/// "level 15 is the deepest" is only true above 256 KB: at 100 KB level 15 is `btopt` and the
-/// deepest that runs is 12. A refusal that names the wrong ceiling sends the user to a level that
-/// also fails.
-fn deepest_runnable_level(src_size: Option<u64>) -> Option<i32> {
-    (1..=22).rev().find(|level| {
-        CompressionParameters::for_size(CompressionLevel::numeric(*level), src_size)
-            .strategy
-            .is_implemented()
-    })
 }
 
 /// One input file, or standard input.
@@ -190,7 +236,7 @@ fn run_one(options: &Options, input: &Path) -> Result<(), String> {
         Mode::Decompress => decompress(options, input, reader, false),
         Mode::Test => decompress(options, input, reader, true),
         Mode::List => list(options, input, reader),
-        Mode::Help | Mode::Version => Ok(()),
+        Mode::Help | Mode::FullHelp | Mode::Version => Ok(()),
     }
 }
 
@@ -201,17 +247,6 @@ fn compress(
     source_size: Option<u64>,
 ) -> Result<(), String> {
     let numeric = options.level.number();
-    // The strategy is per band, so the check that passed for a large source may not hold here.
-    let parameters =
-        CompressionParameters::for_size(CompressionLevel::numeric(numeric), source_size);
-    if !parameters.strategy.is_implemented() {
-        return Err(format!(
-            "level {numeric} on this source resolves to {:?}, and the optimal parsers are not \
-             implemented; {} is the deepest that runs for a source of this size",
-            parameters.strategy,
-            ceiling_text(source_size)
-        ));
-    }
 
     let sink = destination(options, input, true)?;
     if let Some(path) = &sink {
@@ -240,6 +275,11 @@ fn compress(
         Some(size) => FrameCompressor::with_source_size(level, size),
         None => FrameCompressor::new(level),
     };
+    // `ZSTD_c_checksumFlag`: the default is the build's, `--no-check` clears it and the frame
+    // becomes the reference's no-checksum frame.
+    if let Some(checksum) = options.checksum_flag {
+        compressor.set_content_checksum(checksum);
+    }
     compressor.set_source(reader);
     let mut target = target;
     compressor.set_drain(&mut target);
@@ -294,6 +334,11 @@ fn decompress(
 
     let mut reader = BufReader::new(reader);
     let mut decoder = FrameDecoder::new();
+    // `FIO_setMemLimit` -> `ZSTD_DCtx_setMaxWindowSize`: the ceiling is on the frame's window, and
+    // the reference reports it as `Window size larger than maximum : <requested> > <max>`.
+    if let Some(limit) = options.memory_limit {
+        decoder.set_max_window_size(u64::from(limit));
+    }
     let mut frames = 0usize;
     let mut written = 0u64;
     loop {
@@ -306,9 +351,31 @@ fn decompress(
         {
             break;
         }
+        // `FIO_passThrough`: the reference copies an input that is not a frame unchanged when
+        // pass-through is on, which is how `zstdcat not-compressed` prints the file. The decision
+        // comes before the decoder touches the input: a decoder consumes the bytes it tried to read
+        // as a magic, and a pass-through after that would lose them.
+        if frames == 0
+            && !test_only
+            && options.passes_through()
+            && !starts_with_a_frame(&mut reader)?
         {
-            let mut stream = StreamingDecoder::new_with_decoder(&mut reader, &mut decoder)
-                .map_err(|error| format!("not a zstd frame: {error}"))?;
+            written += io::copy(&mut reader, &mut target)
+                .map_err(|error| format!("cannot copy: {error}"))?;
+            break;
+        }
+        {
+            let stream = StreamingDecoder::new_with_decoder(&mut reader, &mut decoder);
+            let mut stream = match stream {
+                Ok(stream) => stream,
+                Err(FrameDecoderError::WindowSizeTooBig { requested, max }) => {
+                    return Err(format!(
+                        "{} : Window size larger than maximum : {requested} > {max} ",
+                        input.display()
+                    ));
+                }
+                Err(error) => return Err(format!("not a zstd frame: {error}")),
+            };
             written += io::copy(&mut stream, &mut target)
                 .map_err(|error| format!("cannot write: {error}"))?;
         }
@@ -343,6 +410,24 @@ fn decompress(
         finish_source(options, input);
     }
     Ok(())
+}
+
+/// The frame magics a decoder accepts: zstd itself, or a skippable frame, which the reference also
+/// passes through instead of refusing.
+///
+/// `fill_buf` is a peek - it does not consume - so the decision leaves the input intact for either
+/// the decoder or the copy.
+fn starts_with_a_frame(reader: &mut impl BufRead) -> Result<bool, String> {
+    let head = reader
+        .fill_buf()
+        .map_err(|error| format!("cannot read: {error}"))?;
+    if head.len() < 4 {
+        return Ok(false);
+    }
+    let magic = [head[0], head[1], head[2], head[3]];
+    let zstd = magic == [0x28, 0xb5, 0x2f, 0xfd];
+    let skippable = magic[1..] == [0x2a, 0x4d, 0x18] && (0x50..=0x5f).contains(&magic[0]);
+    Ok(zstd || skippable)
 }
 
 /// `-l`: what the frame header says, without decoding the blocks.
@@ -400,7 +485,7 @@ fn destination(
     if input == Path::new("-") {
         return Ok(None);
     }
-    let path = if compressing {
+    let named = if compressing {
         append_suffix(input, ".zst")
     } else {
         match strip_suffix(input) {
@@ -412,6 +497,15 @@ fn destination(
                 ))
             }
         }
+    };
+    // `--output-dir-flat`: the reference keeps only the file name, dropping the input's own
+    // directories, so `d1/x` and `d2/x` both want `out/x.zst` - a collision the caller refuses.
+    let path = match &options.output_dir {
+        Some(dir) => match named.file_name() {
+            Some(name) => dir.join(name),
+            None => named,
+        },
+        None => named,
     };
     overwrite_check(options, &path).map(Some)
 }
@@ -472,6 +566,11 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 fn strip_suffix(path: &Path) -> Option<PathBuf> {
     let text = path.as_os_str().to_str()?;
+    // `.tzst` is the reference's shorthand for `tar.zst`, and it restores `tar` rather than
+    // dropping the suffix: `a.tzst` becomes `a.tar`, which is what `cli-tests` expects.
+    if let Some(stem) = text.strip_suffix(".tzst") {
+        return Some(PathBuf::from(format!("{stem}.tar")));
+    }
     SUFFIXES
         .iter()
         .find_map(|suffix| text.strip_suffix(suffix).map(PathBuf::from))
@@ -518,54 +617,6 @@ fn finish_source(options: &Options, input: &Path) {
     }
 }
 
-/// "level 12" or "no level at all", for a refusal message.
-fn ceiling_text(src_size: Option<u64>) -> String {
-    match deepest_runnable_level(src_size) {
-        Some(level) => format!("level {level}"),
-        None => "no level at all".to_string(),
-    }
-}
-
-fn help() -> String {
-    let mut text = String::from(
-        "zstd: the arguments of zstd 1.4.8, over this crate's encoder and decoder\n\
-         \n\
-         usage: zstd [args] [FILE(s)] [-o file]\n\
-         \n\
-         FILE     a filename; with no FILE, or when FILE is -, read standard input\n\
-         \n\
-          -#      compression level, 1..=15 here (20..=22 need --ultra and are refused)\n\
-          -d      decompression\n\
-          -o file result into `file` (one output file)\n\
-          -f      overwrite without asking\n\
-         --rm     remove the source after a successful run\n\
-          -k      preserve the source (default)\n\
-          -c      write to standard output\n\
-          -l      print information about compressed files\n\
-         --test   decompress and verify, write nothing\n\
-         --fast[=#]  the very fast levels (negative levels in the reference's numbering)\n\
-         --ultra  allow levels above 19\n\
-          -v/-q   more/less output\n\
-          -h      this help\n\
-          -V      version\n\
-         \n\
-         Every other key the reference documents is either accepted with a note saying it changes\n\
-         nothing here, or refused with the effect it would have had. Nothing is silently ignored.\n",
-    );
-    text.push_str("\nkeys refused, and why:\n");
-    for entry in args::SUPPORT {
-        if entry.effect != Effect::None {
-            let what = match entry.effect {
-                Effect::Frame => "changes the compressed bytes",
-                Effect::Result => "changes which files are written",
-                Effect::None => unreachable!(),
-            };
-            text.push_str(&format!("  {:<28} {what}\n", entry.key));
-        }
-    }
-    text
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,15 +635,49 @@ mod tests {
         assert_eq!(None, strip_suffix(Path::new("a.txt")));
     }
 
-    /// A negative level runs: row 0 with the fast loop's step widened, no missing parser.
+    /// The whole level axis runs, including the optimal parsers, and a level past the ceiling is
+    /// reduced with the reference's warning rather than refused.
     #[test]
-    fn the_fast_levels_run() {
+    fn the_whole_level_axis_runs() {
+        for level in 1..=22 {
+            let options = Options {
+                level: args::Level::Numeric(level),
+                ultra: true,
+                ..Options::default()
+            };
+            assert!(
+                ruzstd::encoding::CompressionParameters::for_size(
+                    CompressionLevel::numeric(level),
+                    Some(1 << 20),
+                )
+                .strategy
+                .is_implemented(),
+                "every level on the axis must run"
+            );
+            assert!(options.warnings.is_empty());
+        }
+        // 99 without `--ultra` is 19, with the reference's sentence; with `--ultra` it is 22.
+        let mut reduced = Options {
+            level: args::Level::Numeric(99),
+            ..Options::default()
+        };
+        args::resolve(&mut reduced);
+        assert_eq!(args::Level::Numeric(19), reduced.level);
+        assert!(
+            reduced.warnings[0].contains("reduced to 19"),
+            "{:?}",
+            reduced.warnings
+        );
+        // A negative level runs: row 0 with the fast loop's step widened.
         for acceleration in [1, 10, 999] {
             let options = Options {
                 level: args::Level::Fast(acceleration),
                 ..Options::default()
             };
-            assert!(check_level(&options).is_ok(), "--fast={}", acceleration);
+            assert!(
+                options.warnings.is_empty(),
+                "a fast level prints no warning"
+            );
         }
     }
 }

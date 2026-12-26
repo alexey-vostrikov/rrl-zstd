@@ -1016,6 +1016,7 @@ fn decode_window_descriptor(
 }
 
 /// The fields a v0.7 frame header contributes to the decoder.
+#[derive(Debug)]
 struct V07Header {
     window_log: Option<u8>,
     window_size: Option<u64>,
@@ -1897,7 +1898,7 @@ fn skip_end_marker(
 }
 
 /// One decoded FSE/RLE/raw symbol table.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum SymbolTable {
     Fse(FSETable),
     Rle(u8),
@@ -4134,5 +4135,2201 @@ mod tests {
             false, true, true,
         ];
         assert_eq!(built, expected);
+    }
+    // ---- ZSTD-2.14: direct tests for headers, symbol tables and sequences -----------------
+    //
+    // The legacy fixtures each exercise one spelling. These call the parsers with every
+    // spelling and with field values that are not 0/1, so moving a bit, mask or shift is
+    // visible in the result rather than hidden by a degenerate value.
+
+    /// Bits in the order `BitReaderReversed` will read them, packed into whole bytes.
+    fn pack_read_bits(bits: &[u8]) -> Vec<u8> {
+        let total = bits.len().div_ceil(8) * 8;
+        let mut bytes = vec![0u8; total / 8];
+        for (index, bit) in bits.iter().enumerate() {
+            assert!(*bit <= 1);
+            if *bit != 0 {
+                let position = total - 1 - index;
+                bytes[position / 8] |= 1 << (position % 8);
+            }
+        }
+        bytes
+    }
+
+    /// The big-endian bit spelling of `value` in `count` bits.
+    fn bits_msb(value: u64, count: usize) -> Vec<u8> {
+        (0..count)
+            .rev()
+            .map(|shift| ((value >> shift) & 1) as u8)
+            .collect()
+    }
+
+    /// A valid FSE table description, written by the crate's own table writer.
+    fn fse_description(accuracy_log: u8, probabilities: &[i32]) -> Vec<u8> {
+        use crate::bit_io::BitWriter;
+        use crate::fse::fse_encoder::build_table_from_probabilities;
+        let table = build_table_from_probabilities(probabilities, accuracy_log);
+        let mut writer = BitWriter::new();
+        table.write_table(&mut writer);
+        writer.dump()
+    }
+
+    fn v07_header(bytes: &[u8]) -> (Result<V07Header, Error>, u64) {
+        let mut source = bytes;
+        let mut read = 0u64;
+        let result = read_v07_header(&mut source, &mut read);
+        (result, read)
+    }
+
+    fn v06_test_description() -> Vec<u8> {
+        // acc_log 6, probability sum 64; symbols 2..6 are used.
+        fse_description(6, &[0, 0, -1, 3, 2, 2, 56])
+    }
+
+    #[test]
+    fn params_for_has_one_row_for_every_legacy_format_and_none_for_modern() {
+        let rows = [
+            (FrameFormat::V02, &V02_PARAMS),
+            (FrameFormat::V03, &V03_PARAMS),
+            (FrameFormat::V04, &V04_PARAMS),
+            (FrameFormat::V05, &V05_PARAMS),
+            (FrameFormat::V06, &V06_PARAMS),
+            (FrameFormat::V07, &V07_PARAMS),
+        ];
+        for (format, expected) in rows {
+            let got = params_for(format).expect("every legacy format has a row");
+            assert_eq!(got.frame_header, expected.frame_header);
+            assert_eq!(got.nb_seq_schema, expected.nb_seq_schema);
+            assert_eq!(got.initial_prev_offset, expected.initial_prev_offset);
+            assert_eq!(
+                got.initial_sequence_offset,
+                expected.initial_sequence_offset
+            );
+            assert_eq!(got.max_literal_length, expected.max_literal_length);
+            assert_eq!(got.max_match_length, expected.max_match_length);
+            assert_eq!(got.max_offset_code, expected.max_offset_code);
+        }
+        assert!(params_for(FrameFormat::V1).is_none());
+        assert!(params_for(FrameFormat::Zstd1Magicless).is_none());
+    }
+
+    #[test]
+    fn v06_default_norms_and_logs_are_the_reference_tables() {
+        assert_eq!(
+            V06_LL_DEFAULT_NORM,
+            [
+                4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1,
+                1, 1, 1, 1, -1, -1, -1, -1,
+            ]
+        );
+        assert_eq!(
+            V06_ML_DEFAULT_NORM,
+            [
+                1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1,
+            ]
+        );
+        assert_eq!(
+            V06_OF_DEFAULT_NORM,
+            [
+                1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1,
+                -1, -1,
+            ]
+        );
+        assert_eq!(v06_default_norm(0).0, 6);
+        assert_eq!(v06_default_norm(1).0, 5);
+        assert_eq!(v06_default_norm(2).0, 6);
+        assert_eq!(v06_default_norm(0).1, &V06_LL_DEFAULT_NORM[..]);
+        assert_eq!(v06_default_norm(1).1, &V06_OF_DEFAULT_NORM[..]);
+        assert_eq!(v06_default_norm(2).1, &V06_ML_DEFAULT_NORM[..]);
+    }
+
+    #[test]
+    fn v07_header_reads_fractional_window_dict_and_four_byte_content_size() {
+        // fcsID 2, unused bit 4 set, checksum, dictID 4 bytes, non-direct.
+        let bytes = [0x97, 0x5B, 0x78, 0x56, 0x34, 0x12, 0x04, 0x03, 0x02, 0x01];
+        let (result, read) = v07_header(&bytes);
+        let header = result.expect("well-formed v0.7 header");
+        assert_eq!(read, 10);
+        assert_eq!(header.window_log, Some(21));
+        let base = 1u64 << 21;
+        assert_eq!(header.window_size, Some(base + (base >> 3) * 3));
+        assert_eq!(header.dict_id, Some(0x1234_5678));
+        assert_eq!(header.content_size, Some(0x0102_0304));
+        assert!(header.checksum_flag);
+    }
+
+    #[test]
+    fn v07_header_reads_each_dict_and_content_size_length() {
+        // fcsID 1, dictID 1, no checksum, fractional window mantissa 0.
+        let (result, read) = v07_header(&[0x41, 0x08, 0x7A, 0x34, 0x12]);
+        let header = result.expect("fcsID 1 and dictID 1");
+        assert_eq!(read, 5);
+        assert_eq!(header.window_log, Some(11));
+        assert_eq!(header.window_size, Some(1 << 11));
+        assert_eq!(header.dict_id, Some(0x7A));
+        assert_eq!(header.content_size, Some(0x1234 + 256));
+        assert!(!header.checksum_flag);
+
+        // fcsID 2, dictID 2.
+        let (result, read) = v07_header(&[0x82, 0x00, 0x34, 0x12, 0xEF, 0xBE, 0xAD, 0x0D]);
+        let header = result.expect("fcsID 2 and dictID 2");
+        assert_eq!(read, 8);
+        assert_eq!(header.window_log, Some(10));
+        assert_eq!(header.window_size, Some(1 << 10));
+        assert_eq!(header.dict_id, Some(0x1234));
+        assert_eq!(header.content_size, Some(0x0DAD_BEEF));
+
+        // fcsID 3, non-direct: the content size may exceed the window limit independently.
+        let (result, read) =
+            v07_header(&[0xC0, 0x00, 0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01]);
+        let header = result.expect("fcsID 3");
+        assert_eq!(read, 10);
+        assert_eq!(header.window_log, Some(10));
+        assert_eq!(header.content_size, Some(0x0123_4567_89AB_CDEF));
+        assert_eq!(header.window_size, Some(1 << 10));
+    }
+
+    #[test]
+    fn v07_header_reads_direct_one_byte_size_and_zero_dictionary() {
+        // Direct, fcsID 0 (one byte), dictID 1 whose value is zero.
+        let (result, read) = v07_header(&[0x21, 0x00, 0x7B]);
+        let header = result.expect("direct one-byte content size");
+        assert_eq!(read, 3);
+        assert_eq!(header.window_log, None);
+        assert_eq!(header.content_size, Some(123));
+        assert_eq!(header.window_size, Some(123));
+        assert_eq!(header.dict_id, None);
+        assert!(!header.checksum_flag);
+
+        // Direct + checksum, and no content-size field is impossible in direct mode.
+        let (result, _) = v07_header(&[0x24, 0x05]);
+        let header = result.expect("direct checksum frame");
+        assert!(header.checksum_flag);
+        assert_eq!(header.content_size, Some(5));
+    }
+
+    #[test]
+    fn v07_header_without_content_size_still_reads_the_window() {
+        let (result, read) = v07_header(&[0x00, 0x08]);
+        let header = result.expect("non-direct frame without a content size");
+        assert_eq!(read, 2);
+        assert_eq!(header.window_log, Some(11));
+        assert_eq!(header.window_size, Some(1 << 11));
+        assert_eq!(header.content_size, None);
+        assert_eq!(header.dict_id, None);
+        assert!(!header.checksum_flag);
+    }
+
+    #[test]
+    fn v07_header_names_the_reserved_bit_and_window_limits() {
+        match v07_header(&[0x08]) {
+            (Err(Error::ReservedFrameDescriptorBits { descriptor, mask }), _) => {
+                assert_eq!(descriptor, 0x08);
+                assert_eq!(mask, 0x08);
+            }
+            other => panic!("expected the reserved-bit error, got {:?}", other),
+        }
+
+        // The largest legal logarithm is 27, with a zero mantissa.
+        let (result, _) = v07_header(&[0x00, 0x88]);
+        let header = result.expect("windowLog 27 is legal");
+        assert_eq!(header.window_log, Some(27));
+        assert_eq!(header.window_size, Some(1 << 27));
+
+        match v07_header(&[0x00, 0x90]) {
+            (Err(Error::WindowLogTooLarge { window_log }), _) => assert_eq!(window_log, 28),
+            other => panic!("expected WindowLogTooLarge, got {:?}", other),
+        }
+
+        // A fractional window above the maximum is named separately.
+        match v07_header(&[0x00, 0x89]) {
+            (Err(Error::WindowSizeTooLarge { window_size }), _) => {
+                assert!(window_size > (1 << 27));
+            }
+            other => panic!("expected WindowSizeTooLarge, got {:?}", other),
+        }
+
+        // The same limit applies to a direct-mode content size.
+        let mut direct = vec![0xE0];
+        direct.extend_from_slice(&((1u64 << 27) + 1).to_le_bytes());
+        match v07_header(&direct) {
+            (Err(Error::WindowSizeTooLarge { window_size }), _) => {
+                assert_eq!(window_size, (1 << 27) + 1);
+            }
+            other => panic!(
+                "expected WindowSizeTooLarge for direct mode, got {:?}",
+                other
+            ),
+        }
+    }
+
+    #[test]
+    fn v07_header_truncation_names_each_field() {
+        let cases: &[(&[u8], usize, usize)] = &[
+            (&[0x20], 1, 0),             // direct content size
+            (&[0x00], 1, 0),             // window descriptor
+            (&[0x01, 0x08], 1, 0),       // dictionary id
+            (&[0x40, 0x08], 2, 0),       // two-byte content size
+            (&[0x40, 0x08, 0x34], 2, 1), // two-byte content size, one byte present
+        ];
+        for (bytes, needed, available) in cases {
+            match v07_header(bytes) {
+                (
+                    Err(Error::TruncatedFrame {
+                        section,
+                        needed: got_needed,
+                        available: got_available,
+                        ..
+                    }),
+                    _,
+                ) => {
+                    assert_eq!(section, Section::FrameHeader);
+                    assert_eq!(got_needed, *needed);
+                    assert_eq!(got_available, *available);
+                }
+                other => panic!("expected truncation for {:?}, got {:?}", bytes, other),
+            }
+        }
+    }
+
+    #[test]
+    fn read_content_size_covers_all_four_v06_lengths_and_the_absent_schema() {
+        let mut read = 7u64;
+        let mut source: &[u8] = &[0x40, 0x7F];
+        assert_eq!(
+            read_content_size(&mut source, 0x40, ContentSizeSchema::Absent, &mut read).unwrap(),
+            None
+        );
+        assert_eq!(read, 7, "an absent schema consumes nothing");
+        assert_eq!(source.len(), 2);
+
+        // A zero flag means no field, even when bytes follow.
+        let mut read = 0;
+        let mut source: &[u8] = &[0xAA; 8];
+        assert_eq!(
+            read_content_size(&mut source, 0x00, ContentSizeSchema::V06, &mut read).unwrap(),
+            None
+        );
+        assert_eq!(read, 0);
+
+        let cases: &[(&[u8], u8, u64, u64)] = &[
+            (&[0x7F], 0x40, 0x7F, 1),
+            (&[0x34, 0x12], 0x80, 0x1234 + 256, 2),
+            (
+                &[0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01],
+                0xC0,
+                0x0123_4567_89AB_CDEF,
+                8,
+            ),
+            (&[0x11; 8], 0xFF, u64::from_le_bytes([0x11; 8]), 8),
+        ];
+        for (bytes, descriptor, expected, consumed) in cases {
+            let mut read = 3;
+            let mut source = *bytes;
+            assert_eq!(
+                read_content_size(&mut source, *descriptor, ContentSizeSchema::V06, &mut read)
+                    .unwrap(),
+                Some(*expected)
+            );
+            assert_eq!(read, 3 + consumed);
+        }
+    }
+
+    #[test]
+    fn read_content_size_truncation_names_the_frame_header() {
+        for (bytes, needed) in [(&[][..], 1usize), (&[0x7F][..], 2), (&[0x7F, 0x7F][..], 8)] {
+            let mut read = 0;
+            let mut source = bytes;
+            let descriptor = match needed {
+                1 => 0x40,
+                2 => 0x80,
+                _ => 0xC0,
+            };
+            match read_content_size(&mut source, descriptor, ContentSizeSchema::V06, &mut read) {
+                Err(Error::TruncatedFrame {
+                    section,
+                    needed: got,
+                    available,
+                    ..
+                }) => {
+                    assert_eq!(section, Section::FrameHeader);
+                    assert_eq!(got, needed);
+                    assert_eq!(available, bytes.len());
+                }
+                other => panic!("expected content-size truncation, got {:?}", other),
+            }
+        }
+    }
+
+    #[test]
+    fn read_symbol_table_v02_covers_raw_rle_and_fse_spellings() {
+        // v0.2 table type 1 is a fixed-width raw table and consumes no bytes.
+        let mut position = 0;
+        let mut context = LegacyFrameContext::new(&V02_PARAMS);
+        let table = read_symbol_table(
+            &[],
+            &mut position,
+            1,
+            &V02_PARAMS,
+            0,
+            63,
+            10,
+            6,
+            &mut context,
+            0,
+            0,
+        )
+        .expect("raw table");
+        match table {
+            SymbolTable::Raw { bits } => assert_eq!(bits, 6),
+            _ => panic!("expected a raw table"),
+        }
+        assert_eq!(position, 0);
+
+        // The offset table's RLE symbol is masked with MaxOff; other tables are not.
+        let mut position = 2;
+        let mut context = LegacyFrameContext::new(&V02_PARAMS);
+        let table = read_symbol_table(
+            &[0xAA, 0xBB, 0xFF],
+            &mut position,
+            2,
+            &V02_PARAMS,
+            1,
+            31,
+            9,
+            5,
+            &mut context,
+            0,
+            0,
+        )
+        .expect("offset RLE table");
+        match table {
+            SymbolTable::Rle(symbol) => assert_eq!(symbol, 31),
+            _ => panic!("expected an RLE table"),
+        }
+        assert_eq!(position, 3);
+
+        let mut position = 2;
+        let mut context = LegacyFrameContext::new(&V02_PARAMS);
+        let table = read_symbol_table(
+            &[0xAA, 0xBB, 0xFF],
+            &mut position,
+            2,
+            &V02_PARAMS,
+            0,
+            63,
+            10,
+            6,
+            &mut context,
+            0,
+            0,
+        )
+        .expect("literal RLE table");
+        match table {
+            SymbolTable::Rle(symbol) => assert_eq!(symbol, 0xFF),
+            _ => panic!("expected an RLE table"),
+        }
+
+        // Type 3 is the v0.2 FSE spelling.
+        let description = v06_test_description();
+        let mut source = description.clone();
+        source.extend_from_slice(&[0xAA, 0xBB]);
+        let mut position = 0;
+        let mut context = LegacyFrameContext::new(&V02_PARAMS);
+        let table = read_symbol_table(
+            &source,
+            &mut position,
+            3,
+            &V02_PARAMS,
+            0,
+            63,
+            10,
+            6,
+            &mut context,
+            0,
+            0,
+        )
+        .expect("FSE table");
+        assert!(matches!(table, SymbolTable::Fse(_)));
+        assert_eq!(position, description.len());
+        assert!(context.sequence_tables[0].is_none());
+    }
+
+    #[test]
+    fn read_symbol_table_v05_and_v07_cover_raw_rle_static_and_context() {
+        // v0.5 type 0 is raw.
+        let mut position = 0;
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        let table = read_symbol_table(
+            &[],
+            &mut position,
+            0,
+            &V05_PARAMS,
+            0,
+            63,
+            10,
+            6,
+            &mut context,
+            0,
+            0,
+        )
+        .expect("raw table");
+        match table {
+            SymbolTable::Raw { bits } => assert_eq!(bits, 6),
+            _ => panic!("expected a raw table"),
+        }
+
+        // v0.5 type 1 is RLE, and the symbol byte must be present.
+        let mut position = 2;
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        match read_symbol_table(
+            &[0xAA, 0xBB],
+            &mut position,
+            1,
+            &V05_PARAMS,
+            0,
+            63,
+            10,
+            6,
+            &mut context,
+            0,
+            100,
+        ) {
+            Err(Error::Corrupt { offset, reason, .. }) => {
+                assert!(reason.contains("RLE symbol"));
+                assert_eq!(offset, 102);
+            }
+            other => panic!("expected a missing RLE symbol error, got {:?}", other),
+        }
+
+        // A static table outside the frame context is refused.
+        let mut position = 2;
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        match read_symbol_table(
+            &[0xAA, 0xBB],
+            &mut position,
+            2,
+            &V05_PARAMS,
+            0,
+            63,
+            10,
+            6,
+            &mut context,
+            0,
+            100,
+        ) {
+            Err(Error::Corrupt { offset, reason, .. }) => {
+                assert!(reason.contains("no earlier sequence table"));
+                assert_eq!(offset, 102);
+            }
+            other => panic!("expected a static-table scope error, got {:?}", other),
+        }
+
+        // In v0.7 the table lives in the frame context: first it must be absent, then an
+        // FSE table is cached, then type 2 repeats it without consuming bytes.
+        let mut position = 3;
+        let mut context = LegacyFrameContext::new(&V07_PARAMS);
+        match read_symbol_table(
+            &[0xAA, 0xBB, 0xCC],
+            &mut position,
+            2,
+            &V07_PARAMS,
+            0,
+            35,
+            9,
+            6,
+            &mut context,
+            0,
+            100,
+        ) {
+            Err(Error::Corrupt { offset, reason, .. }) => {
+                assert!(reason.contains("before any block built one"));
+                assert_eq!(offset, 103);
+            }
+            other => panic!("expected a pre-entropy static error, got {:?}", other),
+        }
+
+        context.fse_entropy = true;
+        let mut position = 4;
+        match read_symbol_table(
+            &[0xAA, 0xBB, 0xCC, 0xDD],
+            &mut position,
+            2,
+            &V07_PARAMS,
+            0,
+            35,
+            9,
+            6,
+            &mut context,
+            0,
+            100,
+        ) {
+            Err(Error::Corrupt { offset, reason, .. }) => {
+                assert!(reason.contains("no table in the frame context"));
+                assert_eq!(offset, 104);
+            }
+            other => panic!("expected a missing cached table error, got {:?}", other),
+        }
+
+        let description = v06_test_description();
+        let mut position = 0;
+        let mut context = LegacyFrameContext::new(&V07_PARAMS);
+        let table = read_symbol_table(
+            &description,
+            &mut position,
+            3,
+            &V07_PARAMS,
+            0,
+            35,
+            9,
+            6,
+            &mut context,
+            0,
+            0,
+        )
+        .expect("v0.7 FSE table");
+        assert!(matches!(table, SymbolTable::Fse(_)));
+        assert_eq!(position, description.len());
+        assert!(context.sequence_tables[0].is_some());
+        context.fse_entropy = true;
+
+        let mut position = 123;
+        let repeated = read_symbol_table(
+            &[],
+            &mut position,
+            2,
+            &V07_PARAMS,
+            0,
+            35,
+            9,
+            6,
+            &mut context,
+            0,
+            0,
+        )
+        .expect("repeated table");
+        assert!(matches!(repeated, SymbolTable::Fse(_)));
+        assert_eq!(position, 123, "a repeated table consumes no bytes");
+
+        // A per-block scope must not populate the frame context.
+        let mut position = 0;
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        read_symbol_table(
+            &description,
+            &mut position,
+            3,
+            &V05_PARAMS,
+            0,
+            63,
+            10,
+            6,
+            &mut context,
+            0,
+            0,
+        )
+        .expect("v0.5 FSE table");
+        assert!(context.sequence_tables[0].is_none());
+    }
+
+    #[test]
+    fn read_symbol_table_v06_rle_symbol_limit_and_default_norm_raw_table() {
+        // v0.6's raw spelling is the version's default distribution.
+        let mut position = 0;
+        let mut context = LegacyFrameContext::new(&V06_PARAMS);
+        let table = read_symbol_table(
+            &[],
+            &mut position,
+            0,
+            &V06_PARAMS,
+            0,
+            35,
+            9,
+            6,
+            &mut context,
+            0,
+            0,
+        )
+        .expect("default-norm raw table");
+        match table {
+            SymbolTable::Fse(fse) => assert_eq!(fse.accuracy_log, 6),
+            _ => panic!("expected the default FSE table"),
+        }
+
+        // The limit is inclusive and the error offset names the consumed symbol byte.
+        let mut position = 2;
+        let mut context = LegacyFrameContext::new(&V06_PARAMS);
+        let table = read_symbol_table(
+            &[0xAA, 0xBB, 28],
+            &mut position,
+            1,
+            &V06_PARAMS,
+            1,
+            28,
+            8,
+            5,
+            &mut context,
+            0,
+            100,
+        )
+        .expect("symbol at the maximum");
+        match table {
+            SymbolTable::Rle(symbol) => assert_eq!(symbol, 28),
+            _ => panic!("expected an RLE table"),
+        }
+        assert_eq!(position, 3);
+
+        let mut position = 2;
+        let mut context = LegacyFrameContext::new(&V06_PARAMS);
+        match read_symbol_table(
+            &[0xAA, 0xBB, 29],
+            &mut position,
+            1,
+            &V06_PARAMS,
+            1,
+            28,
+            8,
+            5,
+            &mut context,
+            0,
+            100,
+        ) {
+            Err(Error::Corrupt { offset, reason, .. }) => {
+                assert!(reason.contains("exceeds this version's maximum"));
+                assert_eq!(offset, 102, "section offset plus consumed byte minus one");
+            }
+            other => panic!("expected an RLE symbol-limit error, got {:?}", other),
+        }
+    }
+
+    // ---- decode_frame -----------------------------------------------------------------
+
+    fn framed(format: FrameFormat, body: &[u8]) -> Vec<u8> {
+        let mut frame = format
+            .magic_number()
+            .expect("framed format")
+            .to_le_bytes()
+            .to_vec();
+        frame.extend_from_slice(body);
+        frame
+    }
+
+    fn decode_bytes(frame: &[u8], format: FrameFormat) -> Result<DecodedLegacyFrame, Error> {
+        decode_frame(
+            [frame[0], frame[1], frame[2], frame[3]],
+            &frame[4..],
+            format,
+            params_for(format).expect("legacy format"),
+        )
+    }
+
+    #[test]
+    fn decode_frame_rejects_a_mismatched_magic() {
+        match decode_bytes(&framed(FrameFormat::V02, &[]), FrameFormat::V03) {
+            Err(Error::Corrupt { offset, reason, .. }) => {
+                assert_eq!(offset, 0);
+                assert!(reason.contains("magic number does not match"));
+            }
+            other => panic!("expected a named magic mismatch, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn decode_frame_reads_raw_and_rle_blocks_with_every_header_byte() {
+        // Two raw blocks: the first 3 bytes, the second with the high content-size bits set.
+        let mut body = vec![0x40, 0x00, 0x03];
+        body.extend_from_slice(b"abc");
+        body.extend_from_slice(&[0x41, 0x00, 0x03]);
+        body.extend_from_slice(&[0x5A; 0x10003]);
+        body.extend_from_slice(&[0xC0, 0x00, 0x00]);
+        let frame = framed(FrameFormat::V02, &body);
+        let decoded = decode_bytes(&frame, FrameFormat::V02).expect("two raw blocks");
+        assert_eq!(decoded.blocks, 2);
+        assert_eq!(decoded.output.len(), 3 + 0x10003);
+        assert_eq!(&decoded.output[..3], b"abc");
+        assert!(decoded.output[3..].iter().all(|byte| *byte == 0x5A));
+        assert_eq!(decoded.bytes_read, frame.len() as u64);
+
+        // A raw block of exactly the legacy limit is legal; one byte more is named.
+        let mut body = vec![0x42, 0x00, 0x00];
+        body.extend_from_slice(&vec![0x33; LEGACY_BLOCK_SIZE]);
+        body.extend_from_slice(&[0xC0, 0x00, 0x00]);
+        let frame = framed(FrameFormat::V02, &body);
+        let decoded = decode_bytes(&frame, FrameFormat::V02).expect("block at the limit");
+        assert_eq!(decoded.output.len(), LEGACY_BLOCK_SIZE);
+
+        // The same limit after a non-empty first block: `output.len() - start` was already at
+        // the limit, so adding the start to the difference must not make the frame fail.
+        let mut body = vec![0x40, 0x00, 0x03];
+        body.extend_from_slice(b"abc");
+        body.extend_from_slice(&[0x42, 0x00, 0x00]);
+        body.extend_from_slice(&vec![0x44; LEGACY_BLOCK_SIZE]);
+        body.extend_from_slice(&[0xC0, 0x00, 0x00]);
+        let frame = framed(FrameFormat::V02, &body);
+        let decoded = decode_bytes(&frame, FrameFormat::V02).expect("limit after a prefix");
+        assert_eq!(decoded.output.len(), 3 + LEGACY_BLOCK_SIZE);
+
+        let frame = framed(FrameFormat::V02, &[0x42, 0x00, 0x01]);
+        match decode_bytes(&frame, FrameFormat::V02) {
+            Err(Error::Corrupt { offset, reason, .. }) => {
+                assert_eq!(offset, 4, "bytes_read - 3 at the block header");
+                assert!(reason.contains("128 KiB"));
+            }
+            other => panic!("expected an oversized block error, got {:?}", other),
+        }
+
+        // A raw block followed by an RLE block: the second resize starts at output.len().
+        let mut body = vec![0x40, 0x00, 0x03];
+        body.extend_from_slice(b"abc");
+        body.extend_from_slice(&[0x80, 0x01, 0x2C, 0xEE]);
+        body.extend_from_slice(&[0xC0, 0x00, 0x00]);
+        let frame = framed(FrameFormat::V02, &body);
+        let decoded = decode_bytes(&frame, FrameFormat::V02).expect("raw then RLE");
+        assert_eq!(decoded.output.len(), 3 + 300);
+        assert_eq!(&decoded.output[..3], b"abc");
+        assert!(decoded.output[3..].iter().all(|byte| *byte == 0xEE));
+        assert_eq!(decoded.bytes_read, frame.len() as u64);
+    }
+
+    #[test]
+    fn decode_frame_reads_a_v04_window_descriptor_and_a_300_byte_block() {
+        let mut body = vec![0x05]; // windowLog 16, power of two
+        body.extend_from_slice(&[0x40, 0x01, 0x2C]);
+        body.extend_from_slice(&[0x77; 300]);
+        body.extend_from_slice(&[0xC0, 0x00, 0x00]);
+        let frame = framed(FrameFormat::V04, &body);
+        let decoded = decode_bytes(&frame, FrameFormat::V04).expect("v0.4 raw block");
+        assert_eq!(decoded.window_log, Some(16));
+        assert_eq!(decoded.window_size, Some(1 << 16));
+        assert_eq!(decoded.output, vec![0x77; 300]);
+        assert_eq!(decoded.bytes_read, frame.len() as u64);
+    }
+
+    #[test]
+    fn decode_frame_enforces_a_v06_content_size() {
+        // descriptor 0x40: windowLog 12 and a one-byte content size of 5.
+        let frame = framed(FrameFormat::V06, &[0x40, 0x05, 0xC0, 0x00, 0x00]);
+        match decode_bytes(&frame, FrameFormat::V06) {
+            Err(Error::ContentSizeMismatch { declared, actual }) => {
+                assert_eq!(declared, 5);
+                assert_eq!(actual, 0);
+            }
+            other => panic!("expected ContentSizeMismatch, got {:?}", other),
+        }
+
+        // A matching zero-size frame is accepted.
+        let frame = framed(FrameFormat::V06, &[0x00, 0xC0, 0x00, 0x00]);
+        let decoded = decode_bytes(&frame, FrameFormat::V06).expect("zero-size v0.6 frame");
+        assert_eq!(decoded.window_log, Some(12));
+        assert_eq!(decoded.output.len(), 0);
+    }
+
+    #[test]
+    fn decode_frame_truncation_names_each_section() {
+        let cases: &[(&[u8], FrameFormat, Section)] = &[
+            (&[], FrameFormat::V04, Section::FrameHeader),
+            (&[0x00], FrameFormat::V04, Section::BlockHeader),
+            (&[0x40], FrameFormat::V06, Section::FrameHeader),
+            (&[], FrameFormat::V02, Section::BlockHeader),
+            (
+                &[0x40, 0x00, 0x05, 1, 2, 3],
+                FrameFormat::V02,
+                Section::BlockBody,
+            ),
+            (&[0x80, 0x00, 0x05], FrameFormat::V02, Section::BlockBody),
+            (&[0x00, 0x00, 0x01], FrameFormat::V02, Section::BlockBody),
+        ];
+        for (body, format, expected) in cases {
+            let frame = framed(*format, body);
+            match decode_bytes(&frame, *format) {
+                Err(Error::TruncatedFrame { section, .. }) => assert_eq!(section, *expected),
+                other => panic!(
+                    "expected truncation in {} for {:?}, got {:?}",
+                    expected, body, other
+                ),
+            }
+        }
+    }
+
+    // ---- decode_sequences -------------------------------------------------------------
+
+    /// A v0.5 sequence section with raw tables. Each tuple is
+    /// `(ll, off, ml, off_extra, next_ll, next_off, next_ml)`.
+    fn v05_raw_multi(sequences: &[(u8, u8, u8, u64, u8, u8, u8)], dumps: &[u8]) -> Vec<u8> {
+        assert!(!sequences.is_empty() && sequences.len() <= 0x7F);
+        assert!(dumps.len() < 256);
+        let mut bits = vec![1u8];
+        let (ll, off, ml, ..) = sequences[0];
+        bits.extend(bits_msb(ll as u64, 6));
+        bits.extend(bits_msb(off as u64, 5));
+        bits.extend(bits_msb(ml as u64, 7));
+        for (ll, off, ml, extra, next_ll, next_off, next_ml) in sequences {
+            let extra_bits = (*off as usize).saturating_sub(1);
+            bits.extend(bits_msb(*extra, extra_bits));
+            bits.extend(bits_msb(*next_off as u64, 5));
+            bits.extend(bits_msb(*next_ll as u64, 6));
+            bits.extend(bits_msb(*next_ml as u64, 7));
+            let _ = (ll, ml);
+        }
+        let mut section = vec![sequences.len() as u8, 0x00, dumps.len() as u8];
+        section.extend_from_slice(dumps);
+        section.extend_from_slice(&pack_read_bits(&bits));
+        section
+    }
+
+    /// The v0.2/v0.4 spelling of [`v05_raw_multi`]: LL and Off update before the offset bits.
+    fn v02_raw_multi(sequences: &[(u8, u8, u8, u64, u8, u8, u8)], dumps: &[u8]) -> Vec<u8> {
+        assert!(!sequences.is_empty() && sequences.len() <= 0x7F);
+        assert!(dumps.len() < 256);
+        let mut bits = vec![1u8];
+        let (ll, off, ml, ..) = sequences[0];
+        bits.extend(bits_msb(ll as u64, 6));
+        bits.extend(bits_msb(off as u64, 5));
+        bits.extend(bits_msb(ml as u64, 7));
+        for (_ll, off, _ml, extra, next_ll, next_off, next_ml) in sequences {
+            bits.extend(bits_msb(*next_ll as u64, 6));
+            bits.extend(bits_msb(*next_off as u64, 5));
+            let extra_bits = (*off as usize).saturating_sub(1);
+            bits.extend(bits_msb(*extra, extra_bits));
+            bits.extend(bits_msb(*next_ml as u64, 7));
+        }
+        let mut section = vec![sequences.len() as u8, 0x00, 0x54, dumps.len() as u8];
+        section.extend_from_slice(dumps);
+        section.extend_from_slice(&pack_read_bits(&bits));
+        section
+    }
+
+    /// A v0.6/v0.7 sequence section with three RLE tables and `(off_extra, ml_extra,
+    /// ll_extra)` per sequence.
+    fn triple_rle_section(ll: u8, off: u8, ml: u8, extras: &[(u64, u64, u64)]) -> Vec<u8> {
+        assert!(!extras.is_empty() && extras.len() <= 0x7F);
+        let mut bits = vec![1u8];
+        for (off_extra, ml_extra, ll_extra) in extras {
+            if off != 0 {
+                bits.extend(bits_msb(*off_extra, off as usize));
+            }
+            if ml > 31 {
+                bits.extend(bits_msb(*ml_extra, V06_ML_BITS[ml as usize] as usize));
+            }
+            if ll > 15 {
+                bits.extend(bits_msb(*ll_extra, V06_LL_BITS[ll as usize] as usize));
+            }
+        }
+        let mut section = vec![extras.len() as u8, 0x54, ll, off, ml];
+        section.extend_from_slice(&pack_read_bits(&bits));
+        section
+    }
+
+    fn run_ops(prefix: &[u8], literals: &[u8], ops: &[(usize, usize, usize)]) -> Vec<u8> {
+        let mut out = prefix.to_vec();
+        let mut literal_position = 0;
+        for (literal_length, match_length, offset) in ops {
+            out.extend_from_slice(&literals[literal_position..literal_position + literal_length]);
+            literal_position += literal_length;
+            let start = out.len() - offset;
+            for index in start..start + match_length {
+                let byte = out[index];
+                out.push(byte);
+            }
+        }
+        out.extend_from_slice(&literals[literal_position..]);
+        out
+    }
+
+    #[test]
+    fn decode_sequences_names_a_short_u16_header_and_a_zero_count() {
+        let mut output = Vec::new();
+        let mut context = LegacyFrameContext::new(&V02_PARAMS);
+        match decode_sequences(
+            &[0, 0, 0x54],
+            b"lit",
+            &mut output,
+            &V02_PARAMS,
+            &mut context,
+            4,
+            0,
+            0,
+        ) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert!(reason.contains("shorter than its fixed header"));
+            }
+            other => panic!("expected the short fixed-header error, got {:?}", other),
+        }
+
+        // Exactly five bytes is not too short; the failure comes later, from the bitstream.
+        let mut output = Vec::new();
+        let mut context = LegacyFrameContext::new(&V02_PARAMS);
+        match decode_sequences(
+            &[0, 0, 0x54, 0, 0x80],
+            b"lit",
+            &mut output,
+            &V02_PARAMS,
+            &mut context,
+            4,
+            0,
+            0,
+        ) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert!(!reason.contains("shorter than its fixed header"));
+                assert!(reason.contains("not consumed exactly"));
+            }
+            other => panic!(
+                "expected the exact-bitstream error at five bytes, got {:?}",
+                other
+            ),
+        }
+
+        // A one-byte zero count returns after copying the last literal segment.
+        let mut output = vec![1, 2];
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        decode_sequences(
+            &[0],
+            b"abc",
+            &mut output,
+            &V05_PARAMS,
+            &mut context,
+            4,
+            0,
+            0,
+        )
+        .expect("v0.5 zero sequences");
+        assert_eq!(output, [1, 2, b'a', b'b', b'c']);
+    }
+
+    #[test]
+    fn decode_sequences_names_missing_control_byte_and_offset() {
+        let mut output = Vec::new();
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        match decode_sequences(&[1], b"", &mut output, &V05_PARAMS, &mut context, 4, 7, 100) {
+            Err(Error::Corrupt { offset, reason, .. }) => {
+                assert_eq!(offset, 101, "section offset plus one count byte");
+                assert!(reason.contains("no control byte"));
+            }
+            other => panic!("expected a missing control byte error, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn decode_sequences_reads_both_dumps_length_spellings() {
+        // Short form, control bit 0 clear, one dumps byte. The decoder succeeds and returns the
+        // remaining literals, so the one-byte length is observable.
+        let mut section = vec![1u8, 0x00, 0x01, 0x05];
+        section.extend_from_slice(&pack_read_bits(&{
+            let mut bits = vec![1u8];
+            bits.extend(bits_msb(3, 6));
+            bits.extend(bits_msb(4, 5));
+            bits.extend(bits_msb(3, 7));
+            bits.extend(bits_msb(0, 3));
+            bits.extend(bits_msb(0, 5));
+            bits.extend(bits_msb(0, 6));
+            bits.extend(bits_msb(0, 7));
+            bits
+        }));
+        let mut output = vec![0xAA; 20];
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        decode_sequences(
+            &section,
+            b"abc",
+            &mut output,
+            &V05_PARAMS,
+            &mut context,
+            4,
+            0,
+            0,
+        )
+        .expect("short dumps form");
+        assert_eq!(output, run_ops(&[0xAA; 20], b"abc", &[(3, 7, 8)]));
+
+        // Long form, control bit 0 set: the dumps length is 1 + 256 = 257, so all 257 bytes are
+        // consumed as dumps rather than one. A 0x00 control high bit is not a length bit here.
+        let mut bits = vec![1u8];
+        bits.extend(bits_msb(0, 6));
+        bits.extend(bits_msb(4, 5));
+        bits.extend(bits_msb(3, 7));
+        bits.extend(bits_msb(0, 3));
+        bits.extend(bits_msb(0, 5));
+        bits.extend(bits_msb(0, 6));
+        bits.extend(bits_msb(0, 7));
+        let mut section = vec![1u8, 0x01, 0x01];
+        section.extend_from_slice(&vec![0u8; 257]);
+        section.extend_from_slice(&pack_read_bits(&bits));
+        let mut output = vec![0xAA; 20];
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        decode_sequences(
+            &section,
+            b"abc",
+            &mut output,
+            &V05_PARAMS,
+            &mut context,
+            4,
+            0,
+            0,
+        )
+        .expect("long dumps form");
+        assert_eq!(output, run_ops(&[0xAA; 20], b"abc", &[(0, 7, 8)]));
+    }
+
+    #[test]
+    fn decode_sequences_names_truncated_dumps_at_each_boundary() {
+        // Two-byte form, exactly two bytes present: the length itself is readable, so the next
+        // failure is the missing bitstream, not a dumps-length overrun.
+        let mut output = Vec::new();
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        match decode_sequences(
+            &[1, 0x02, 0x00, 0x00],
+            b"",
+            &mut output,
+            &V05_PARAMS,
+            &mut context,
+            4,
+            0,
+            100,
+        ) {
+            Err(Error::Corrupt { offset, reason, .. }) => {
+                assert_eq!(offset, 104, "section offset plus position after the tables");
+                assert!(reason.contains("no end marker"), "{}", reason);
+            }
+            other => panic!("expected the missing bitstream error, got {:?}", other),
+        }
+
+        // One-byte form, exactly one byte present.
+        let mut output = Vec::new();
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        match decode_sequences(
+            &[1, 0x54, 0x00],
+            b"",
+            &mut output,
+            &V05_PARAMS,
+            &mut context,
+            4,
+            0,
+            0,
+        ) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert!(!reason.contains("dumps length runs past"));
+            }
+            other => panic!("expected the missing bitstream error, got {:?}", other),
+        }
+
+        // Neither form may advertise more dumps bytes than remain.
+        let mut output = Vec::new();
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        match decode_sequences(
+            &[1, 0x02, 0x00, 0x05, 1, 2],
+            b"",
+            &mut output,
+            &V05_PARAMS,
+            &mut context,
+            4,
+            0,
+            100,
+        ) {
+            Err(Error::Corrupt { offset, reason, .. }) => {
+                assert!(reason.contains("dumps run past the section"));
+                assert_eq!(offset, 104);
+            }
+            other => panic!("expected a dumps overrun error, got {:?}", other),
+        }
+
+        let mut output = Vec::new();
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        match decode_sequences(
+            &[1, 0x54, 0x02, 0xAA],
+            b"",
+            &mut output,
+            &V05_PARAMS,
+            &mut context,
+            4,
+            0,
+            100,
+        ) {
+            Err(Error::Corrupt { offset, reason, .. }) => {
+                assert!(reason.contains("dumps run past the section"));
+                assert_eq!(offset, 103);
+            }
+            other => panic!("expected a one-byte dumps overrun, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn decode_sequences_names_each_dumps_length_error() {
+        // Two-byte form with only one of its two bytes present.
+        let mut output = Vec::new();
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        match decode_sequences(
+            &[1, 0x02, 0x00],
+            b"",
+            &mut output,
+            &V05_PARAMS,
+            &mut context,
+            4,
+            0,
+            100,
+        ) {
+            Err(Error::Corrupt { offset, reason, .. }) => {
+                assert!(reason.contains("dumps length runs past"));
+                assert_eq!(offset, 102);
+            }
+            other => panic!("expected a two-byte dumps-length error, got {:?}", other),
+        }
+
+        // One-byte form with no byte present.
+        let mut output = Vec::new();
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        match decode_sequences(
+            &[1, 0x54],
+            b"",
+            &mut output,
+            &V05_PARAMS,
+            &mut context,
+            4,
+            0,
+            200,
+        ) {
+            Err(Error::Corrupt { offset, reason, .. }) => {
+                assert!(reason.contains("dumps length runs past"));
+                assert_eq!(offset, 202);
+            }
+            other => panic!("expected a one-byte dumps-length error, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn decode_sequences_reads_a_two_byte_dumps_length() {
+        // The exactly-consumed v0.2 one-sequence stream from the raw helper, behind a
+        // big-endian two-byte dumps length of 0x0101 = 257.
+        let exact = v02_raw_multi(&[(3, 4, 3, 0, 0, 0, 0)], &[]);
+        assert_eq!(exact.len(), 2 + 1 + 1 + 5);
+        let mut section = vec![1u8, 0x00, 0x56, 0x01, 0x01];
+        section.extend_from_slice(&vec![0xAA; 257]);
+        section.extend_from_slice(&exact[4..]);
+        let prefix = b"0123456789AB";
+        let mut output = prefix.to_vec();
+        let mut context = LegacyFrameContext::new(&V02_PARAMS);
+        decode_sequences(
+            &section,
+            b"abc",
+            &mut output,
+            &V02_PARAMS,
+            &mut context,
+            4,
+            0,
+            0,
+        )
+        .expect("two-byte dumps length");
+        assert_eq!(output, run_ops(prefix, b"abc", &[(3, 7, 8)]));
+    }
+
+    #[test]
+    fn decode_sequences_reads_the_one_byte_dumps_high_bit() {
+        // v0.2 raw tables plus control bit 0: the dumps length is 0x0001 | (1 << 8) = 257.
+        let exact = v02_raw_multi(&[(3, 4, 3, 0, 0, 0, 0)], &[]);
+        let mut section = vec![1u8, 0x00, 0x55, 0x01];
+        section.extend_from_slice(&vec![0xAA; 257]);
+        section.extend_from_slice(&exact[4..]);
+        let prefix = b"0123456789AB";
+        let mut output = prefix.to_vec();
+        let mut context = LegacyFrameContext::new(&V02_PARAMS);
+        decode_sequences(
+            &section,
+            b"abc",
+            &mut output,
+            &V02_PARAMS,
+            &mut context,
+            4,
+            0,
+            0,
+        )
+        .expect("one-byte dumps length with its high bit");
+        assert_eq!(output, run_ops(prefix, b"abc", &[(3, 7, 8)]));
+    }
+
+    #[test]
+    fn decode_sequences_v05_raw_tables_execute_a_sequence() {
+        let section = v05_raw_multi(&[(3, 4, 3, 5, 0, 0, 0)], &[]);
+        let mut output = vec![0xAA; 20];
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        decode_sequences(
+            &section,
+            b"abc",
+            &mut output,
+            &V05_PARAMS,
+            &mut context,
+            4,
+            0,
+            0,
+        )
+        .expect("v0.5 raw sequence");
+        assert_eq!(output, run_ops(&[0xAA; 20], b"abc", &[(3, 7, 13)]));
+    }
+
+    #[test]
+    fn decode_sequences_v05_extends_literal_and_match_lengths_from_dumps() {
+        // LL 63 is the v0.5 maximum; one dumps byte of 5 extends it to 68.
+        let literals = vec![0x42; 68];
+        let section = v05_raw_multi(&[(63, 4, 3, 0, 0, 0, 0)], &[5]);
+        let mut output = vec![0xAA; 20];
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        decode_sequences(
+            &section,
+            &literals,
+            &mut output,
+            &V05_PARAMS,
+            &mut context,
+            4,
+            0,
+            0,
+        )
+        .expect("literal-length extension");
+        assert_eq!(output, run_ops(&[0xAA; 20], &literals, &[(68, 7, 8)]));
+
+        // ML 127 is the v0.5 maximum; one dumps byte of 4 extends it to 127 + 4 + MINMATCH.
+        let section = v05_raw_multi(&[(0, 4, 127, 0, 0, 0, 0)], &[4]);
+        let mut output = vec![0xAA; 20];
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        decode_sequences(
+            &section,
+            b"",
+            &mut output,
+            &V05_PARAMS,
+            &mut context,
+            4,
+            0,
+            0,
+        )
+        .expect("match-length extension");
+        assert_eq!(output, run_ops(&[0xAA; 20], b"", &[(0, 127 + 4 + 4, 8)]));
+    }
+
+    #[test]
+    fn decode_sequences_v05_repeat_state_uses_code_and_literal_predicates() {
+        let prefix = literal_sample(32, 256);
+        let literals = b"XYZ";
+        // Explicit offsets 8 and 16, then two repeat codes with no literals. The repeat offset
+        // after the second explicit sequence must be 8, not the initial 1 nor the old 16.
+        let section = v05_raw_multi(
+            &[
+                (1, 4, 3, 5, 1, 5, 3),
+                (1, 5, 3, 0, 1, 0, 3),
+                (1, 0, 3, 0, 0, 0, 3),
+                (0, 0, 3, 0, 0, 0, 3),
+                (0, 0, 3, 0, 0, 0, 3),
+            ],
+            &[],
+        );
+        let mut output = prefix.clone();
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        decode_sequences(
+            &section,
+            literals,
+            &mut output,
+            &V05_PARAMS,
+            &mut context,
+            4,
+            0,
+            0,
+        )
+        .expect("repeat-offset predicates");
+        assert_eq!(
+            output,
+            run_ops(
+                &prefix,
+                literals,
+                &[(1, 7, 13), (1, 7, 16), (1, 7, 16), (0, 7, 13), (0, 7, 16),]
+            )
+        );
+    }
+
+    #[test]
+    fn decode_sequences_v04_prev_offset_rules_are_observable() {
+        let prefix = literal_sample(32, 256);
+        let literals = b"XYZ";
+        let section = v02_raw_multi(
+            &[
+                (1, 4, 3, 5, 1, 5, 3),
+                (1, 5, 3, 0, 1, 0, 3),
+                (1, 0, 3, 0, 0, 0, 3),
+                (0, 0, 3, 0, 0, 0, 3),
+                (0, 0, 3, 0, 0, 0, 3),
+            ],
+            &[],
+        );
+        let mut output = prefix.clone();
+        let mut context = LegacyFrameContext::new(&V04_PARAMS);
+        let result = decode_sequences(
+            &section,
+            literals,
+            &mut output,
+            &V04_PARAMS,
+            &mut context,
+            4,
+            0,
+            0,
+        );
+        // v0.4 requires an exactly consumed bitstream; the output is complete either way.
+        let _ = result;
+        assert_eq!(
+            output,
+            run_ops(
+                &prefix,
+                literals,
+                &[(1, 7, 13), (1, 7, 16), (1, 7, 16), (0, 7, 13), (0, 7, 16),]
+            )
+        );
+    }
+
+    #[test]
+    fn decode_sequences_v02_accepts_an_exactly_consumed_bitstream() {
+        // 40 bits: marker, three initial states, LL update, Off update, three offset bits, ML
+        // update. The explicit offset 8 has prefix 8 and three zero extra bits.
+        let section = v02_raw_multi(&[(3, 4, 3, 0, 0, 0, 0)], &[]);
+        assert_eq!(section.len(), 2 + 1 + 1 + 5);
+        let prefix = b"0123456789AB";
+        let mut output = prefix.to_vec();
+        let mut context = LegacyFrameContext::new(&V02_PARAMS);
+        decode_sequences(
+            &section,
+            b"abc",
+            &mut output,
+            &V02_PARAMS,
+            &mut context,
+            4,
+            0,
+            0,
+        )
+        .expect("the v0.2 stream is consumed exactly");
+        assert_eq!(output, run_ops(prefix, b"abc", &[(3, 7, 8)]));
+    }
+
+    #[test]
+    fn decode_sequences_v02_rejects_a_zero_offset_and_exactness() {
+        // LL 1 with offset code 0 repeats `initial_sequence_offset`, which is zero in v0.2.
+        let section = v02_raw_multi(&[(1, 0, 3, 0, 0, 0, 0)], &[]);
+        let mut output = Vec::new();
+        let mut context = LegacyFrameContext::new(&V02_PARAMS);
+        match decode_sequences(
+            &section,
+            b"a",
+            &mut output,
+            &V02_PARAMS,
+            &mut context,
+            4,
+            0,
+            0,
+        ) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert!(reason.contains("offset is zero"));
+            }
+            other => panic!("expected the v0.2 zero-offset error, got {:?}", other),
+        }
+
+        // A non-zero-offset v0.2 stream with an extra leading byte is no longer exact.
+        let mut section = v02_raw_multi(&[(3, 4, 3, 0, 0, 0, 0)], &[]);
+        section.insert(4, 0x00);
+        let mut output = b"0123456789AB".to_vec();
+        let mut context = LegacyFrameContext::new(&V02_PARAMS);
+        match decode_sequences(
+            &section,
+            b"abc",
+            &mut output,
+            &V02_PARAMS,
+            &mut context,
+            4,
+            0,
+            0,
+        ) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert!(reason.contains("not consumed exactly"));
+            }
+            other => panic!("expected the exact-bitstream error, got {:?}", other),
+        }
+
+        // The same padding is legal in v0.5, which stops on its sequence count.
+        let section = v05_raw_multi(&[(3, 4, 3, 0, 0, 0, 0)], &[]);
+        let mut padded = section.clone();
+        padded.insert(4, 0x00);
+        let mut output = b"0123456789AB".to_vec();
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        decode_sequences(
+            &padded,
+            b"abc",
+            &mut output,
+            &V05_PARAMS,
+            &mut context,
+            4,
+            0,
+            0,
+        )
+        .expect("v0.5 tolerates trailing padding");
+    }
+
+    #[test]
+    fn decode_sequences_rle_tables_drive_the_control_byte_fields() {
+        // All three table selectors are 1 (RLE), so every bit of the control byte matters.
+        let section = triple_rle_section(3, 0, 3, &[(0, 0, 0)]);
+        let prefix = [0xAA; 10];
+        let mut output = prefix.to_vec();
+        let mut context = LegacyFrameContext::new(&V06_PARAMS);
+        decode_sequences(
+            &section,
+            b"abc",
+            &mut output,
+            &V06_PARAMS,
+            &mut context,
+            3,
+            0,
+            0,
+        )
+        .expect("three RLE tables");
+        assert_eq!(output, run_ops(&prefix, b"abc", &[(3, 6, 1)]));
+    }
+
+    #[test]
+    fn decode_sequences_triple_path_reads_large_codes_and_extras() {
+        // Offset code 5 has base 31; three extra bits make 34, then the v0.6 step subtracts 2.
+        // LL 16 adds one extra bit (17 literals), ML 32 adds one (36 bytes).
+        let section = triple_rle_section(16, 5, 32, &[(3, 1, 1)]);
+        let prefix: Vec<u8> = (0..40u8).collect();
+        let literals: Vec<u8> = (100..117).collect();
+        let mut output = prefix.clone();
+        let mut context = LegacyFrameContext::new(&V07_PARAMS);
+        decode_sequences(
+            &section,
+            &literals,
+            &mut output,
+            &V07_PARAMS,
+            &mut context,
+            3,
+            0,
+            0,
+        )
+        .expect("large triple codes");
+        assert_eq!(output, run_ops(&prefix, &literals, &[(17, 36, 32)]));
+    }
+
+    #[test]
+    fn decode_sequences_triple_repeat_offsets_cover_each_selector() {
+        // LL 0, offset 0: `1 - offset` selects repeat offset 1 (4 in v0.7).
+        let section = triple_rle_section(0, 0, 3, &[(0, 0, 0)]);
+        let prefix: Vec<u8> = (0..24u8)
+            .map(|index| index.wrapping_mul(7).wrapping_add(3))
+            .collect();
+        let mut output = prefix.to_vec();
+        let mut context = LegacyFrameContext::new(&V07_PARAMS);
+        decode_sequences(
+            &section,
+            b"",
+            &mut output,
+            &V07_PARAMS,
+            &mut context,
+            3,
+            0,
+            0,
+        )
+        .expect("literal-code repeat selector");
+        assert_eq!(output, run_ops(&prefix, b"", &[(0, 6, 4)]));
+
+        // LL 1, offset 0: no `1 - offset` adjustment, so repeat offset 0 (1).
+        let section = triple_rle_section(1, 0, 3, &[(0, 0, 0)]);
+        let prefix: Vec<u8> = (0..24u8)
+            .map(|index| index.wrapping_mul(11).wrapping_add(5))
+            .collect();
+        let mut output = prefix.to_vec();
+        let literals = b"Z";
+        let mut context = LegacyFrameContext::new(&V07_PARAMS);
+        decode_sequences(
+            &section,
+            literals,
+            &mut output,
+            &V07_PARAMS,
+            &mut context,
+            3,
+            0,
+            0,
+        )
+        .expect("offset-zero repeat selector");
+        assert_eq!(output, run_ops(&prefix, literals, &[(1, 6, 1)]));
+
+        // LL 0, offset code 1 with a zero extra bit: offset 1 becomes `1 - 1 = 0`, repeat 0.
+        let section = triple_rle_section(0, 1, 3, &[(0, 0, 0)]);
+        let prefix: Vec<u8> = (0..24u8)
+            .map(|index| index.wrapping_mul(13).wrapping_add(7))
+            .collect();
+        let mut output = prefix.to_vec();
+        let mut context = LegacyFrameContext::new(&V07_PARAMS);
+        decode_sequences(
+            &section,
+            b"",
+            &mut output,
+            &V07_PARAMS,
+            &mut context,
+            3,
+            0,
+            0,
+        )
+        .expect("one-minus-offset selector");
+        assert_eq!(output, run_ops(&prefix, b"", &[(0, 6, 1)]));
+
+        // LL 0, offset code 1 with one extra bit: offset 2, repeat offset 2 (8).
+        let section = triple_rle_section(0, 1, 3, &[(1, 0, 0)]);
+        let prefix: Vec<u8> = (0..24u8)
+            .map(|index| index.wrapping_mul(17).wrapping_add(9))
+            .collect();
+        let mut output = prefix.to_vec();
+        let mut context = LegacyFrameContext::new(&V07_PARAMS);
+        decode_sequences(
+            &section,
+            b"",
+            &mut output,
+            &V07_PARAMS,
+            &mut context,
+            3,
+            0,
+            0,
+        )
+        .expect("third repeat selector");
+        assert_eq!(output, run_ops(&prefix, b"", &[(0, 6, 8)]));
+    }
+
+    #[test]
+    fn decode_sequences_triple_repeat_shuffle_and_zero_selector() {
+        // Two sequences with LL 1. The first selects repeat offset 2 (8) with offset 2; the
+        // second selects repeat offset 2 again, which the shuffle must have moved to 4.
+        let section = triple_rle_section(1, 1, 3, &[(1, 0, 0), (1, 0, 0)]);
+        let prefix: Vec<u8> = (0..32u8)
+            .map(|index| index.wrapping_mul(19).wrapping_add(11))
+            .collect();
+        let literals = b"AB";
+        let mut output = prefix.clone();
+        let mut context = LegacyFrameContext::new(&V07_PARAMS);
+        decode_sequences(
+            &section,
+            literals,
+            &mut output,
+            &V07_PARAMS,
+            &mut context,
+            3,
+            0,
+            0,
+        )
+        .expect("repeat shuffle");
+        assert_eq!(output, run_ops(&prefix, literals, &[(1, 6, 8), (1, 6, 4)]));
+        assert_eq!(context.repeat_offsets, [4, 8, 1]);
+
+        // Offset code 0 is `offset == 0`: it keeps the repeat array and selects rep[0].
+        let section = triple_rle_section(1, 0, 3, &[(0, 0, 0)]);
+        let mut output = prefix.clone();
+        let mut context = LegacyFrameContext::new(&V07_PARAMS);
+        decode_sequences(
+            &section,
+            b"A",
+            &mut output,
+            &V07_PARAMS,
+            &mut context,
+            3,
+            0,
+            0,
+        )
+        .expect("zero offset selector");
+        assert_eq!(output, run_ops(&prefix, b"A", &[(1, 6, 1)]));
+        assert_eq!(context.repeat_offsets, [1, 4, 8]);
+
+        // Offset 2 whose shuffle moves rep[2] to the front: [8, 1, 4]. Keeping the old
+        // rep[2] would leave [8, 1, 8] instead.
+        let section = triple_rle_section(1, 1, 3, &[(1, 0, 0)]);
+        let mut output = prefix.clone();
+        let mut context = LegacyFrameContext::new(&V07_PARAMS);
+        decode_sequences(
+            &section,
+            b"A",
+            &mut output,
+            &V07_PARAMS,
+            &mut context,
+            3,
+            0,
+            0,
+        )
+        .expect("third repeat selector");
+        assert_eq!(output, run_ops(&prefix, b"A", &[(1, 6, 8)]));
+        assert_eq!(context.repeat_offsets, [8, 1, 4]);
+
+        // LL 0 and offset 1: `1 - offset` makes it a repeat of rep[0] and changes nothing.
+        let section = triple_rle_section(0, 1, 3, &[(0, 0, 0)]);
+        let mut output = prefix.clone();
+        let mut context = LegacyFrameContext::new(&V07_PARAMS);
+        decode_sequences(
+            &section,
+            b"",
+            &mut output,
+            &V07_PARAMS,
+            &mut context,
+            3,
+            0,
+            0,
+        )
+        .expect("one-minus-offset selector");
+        assert_eq!(output, run_ops(&prefix, b"", &[(0, 6, 1)]));
+        assert_eq!(context.repeat_offsets, [1, 4, 8]);
+    }
+
+    #[test]
+    fn decode_sequences_triple_handles_the_three_offset_regions() {
+        // Offset 3 is not below 3: subtract two and select offset 1.
+        let section = triple_rle_section(1, 2, 3, &[(0, 0, 0)]);
+        let prefix: Vec<u8> = (0..16u8).collect();
+        let literals = b"Q";
+        let mut output = prefix.clone();
+        let mut context = LegacyFrameContext::new(&V06_PARAMS);
+        decode_sequences(
+            &section,
+            literals,
+            &mut output,
+            &V06_PARAMS,
+            &mut context,
+            3,
+            0,
+            0,
+        )
+        .expect("offset three");
+        assert_eq!(output, run_ops(&prefix, literals, &[(1, 6, 1)]));
+
+        // Offset 7 (code 3, zero extra bits) subtracts two to 5.
+        let section = triple_rle_section(1, 3, 3, &[(0, 0, 0)]);
+        let prefix: Vec<u8> = (0..24u8).collect();
+        let literals = b"R";
+        let mut output = prefix.clone();
+        let mut context = LegacyFrameContext::new(&V06_PARAMS);
+        decode_sequences(
+            &section,
+            literals,
+            &mut output,
+            &V06_PARAMS,
+            &mut context,
+            3,
+            0,
+            0,
+        )
+        .expect("offset seven");
+        assert_eq!(output, run_ops(&prefix, literals, &[(1, 6, 5)]));
+    }
+
+    #[test]
+    fn decode_sequences_triple_repeat_offsets_persist_only_in_the_frame_context() {
+        // First call sets v0.7's rep[0] to 29 with an explicit offset.
+        let section = triple_rle_section(1, 5, 3, &[(0, 0, 0)]);
+        let mut context = LegacyFrameContext::new(&V07_PARAMS);
+        let mut first = vec![0xAA; 40];
+        decode_sequences(
+            &section,
+            b"Z",
+            &mut first,
+            &V07_PARAMS,
+            &mut context,
+            3,
+            0,
+            0,
+        )
+        .expect("explicit offset");
+        assert_eq!(context.repeat_offsets[0], 29);
+
+        // A repeat code in the next call must reuse 29.
+        let repeat = triple_rle_section(1, 0, 3, &[(0, 0, 0)]);
+        let mut second = vec![0xBB; 40];
+        decode_sequences(
+            &repeat,
+            b"Q",
+            &mut second,
+            &V07_PARAMS,
+            &mut context,
+            3,
+            0,
+            0,
+        )
+        .expect("persistent repeat");
+        assert_eq!(second, run_ops(&[0xBB; 40], b"Q", &[(1, 6, 29)]));
+
+        // v0.6 resets its three offsets for every block.
+        let section = triple_rle_section(1, 5, 3, &[(0, 0, 0)]);
+        let mut context = LegacyFrameContext::new(&V06_PARAMS);
+        let mut first = vec![0xAA; 40];
+        decode_sequences(
+            &section,
+            b"Z",
+            &mut first,
+            &V06_PARAMS,
+            &mut context,
+            3,
+            0,
+            0,
+        )
+        .expect("v0.6 explicit offset");
+        assert_eq!(context.repeat_offsets, [1, 1, 1]);
+        let repeat = triple_rle_section(1, 0, 3, &[(0, 0, 0)]);
+        let mut second = vec![0xBB; 40];
+        decode_sequences(
+            &repeat,
+            b"Q",
+            &mut second,
+            &V06_PARAMS,
+            &mut context,
+            3,
+            0,
+            0,
+        )
+        .expect("v0.6 repeat");
+        assert_eq!(second, run_ops(&[0xBB; 40], b"Q", &[(1, 6, 1)]));
+    }
+
+    #[test]
+    fn decode_sequences_sets_fse_entropy_only_for_a_frame_context_block() {
+        let section = triple_rle_section(3, 0, 3, &[(0, 0, 0)]);
+        let mut context = LegacyFrameContext::new(&V07_PARAMS);
+        let mut output = vec![0xAA; 10];
+        decode_sequences(
+            &section,
+            b"abc",
+            &mut output,
+            &V07_PARAMS,
+            &mut context,
+            3,
+            0,
+            0,
+        )
+        .expect("v0.7 sequence");
+        assert!(context.fse_entropy);
+
+        let mut context = LegacyFrameContext::new(&V06_PARAMS);
+        let mut output = vec![0xAA; 10];
+        decode_sequences(
+            &section,
+            b"abc",
+            &mut output,
+            &V06_PARAMS,
+            &mut context,
+            3,
+            0,
+            0,
+        )
+        .expect("v0.6 sequence");
+        assert!(!context.fse_entropy);
+    }
+
+    #[test]
+    fn execute_sequence_covers_literal_and_offset_boundaries() {
+        // Exactly the remaining literals is legal.
+        let mut output = b"0123".to_vec();
+        let mut literal_position = 2;
+        execute_sequence(
+            &mut output,
+            b"ABCDE",
+            &mut literal_position,
+            3,
+            2,
+            2,
+            &V05_PARAMS,
+            0,
+            0,
+        )
+        .expect("literal length at the limit");
+        assert_eq!(output, b"0123CDEDE");
+        assert_eq!(literal_position, 5);
+
+        // One more than the remaining literals is named.
+        let mut output = b"0123".to_vec();
+        let mut literal_position = 2;
+        match execute_sequence(
+            &mut output,
+            b"ABCDE",
+            &mut literal_position,
+            4,
+            2,
+            2,
+            &V05_PARAMS,
+            0,
+            0,
+        ) {
+            Err(Error::Corrupt { reason, .. }) => assert!(reason.contains("literal length")),
+            other => panic!("expected a literal-length error, got {:?}", other),
+        }
+
+        // An offset exactly equal to output length plus the literals is legal.
+        let mut output = b"0123".to_vec();
+        let mut literal_position = 0;
+        execute_sequence(
+            &mut output,
+            b"ab",
+            &mut literal_position,
+            2,
+            3,
+            6,
+            &V05_PARAMS,
+            0,
+            0,
+        )
+        .expect("offset at the limit");
+        assert_eq!(output, b"0123ab012");
+
+        // One more is named, including when a multiplication would make the guard pass.
+        let mut output = b"01".to_vec();
+        let mut literal_position = 0;
+        match execute_sequence(
+            &mut output,
+            b"abcde",
+            &mut literal_position,
+            5,
+            3,
+            10,
+            &V05_PARAMS,
+            0,
+            0,
+        ) {
+            Err(Error::Corrupt { reason, .. }) => assert!(reason.contains("match offset")),
+            other => panic!("expected a match-offset error, got {:?}", other),
+        }
+
+        // Offset zero appends deterministic zeroes and advances the literal position.
+        let mut output = b"abcd".to_vec();
+        let mut literal_position = 0;
+        execute_sequence(
+            &mut output,
+            b"",
+            &mut literal_position,
+            0,
+            3,
+            0,
+            &V03_PARAMS,
+            0,
+            0,
+        )
+        .expect("offset zero");
+        assert_eq!(output, b"abcd\0\0\0");
+        assert_eq!(literal_position, 0);
+
+        // Non-zero offset copies an asymmetric slice, so both the start and the length matter.
+        let mut output = b"0123456789".to_vec();
+        let mut literal_position = 2;
+        execute_sequence(
+            &mut output,
+            b"ABCDEFGH",
+            &mut literal_position,
+            3,
+            4,
+            2,
+            &V05_PARAMS,
+            0,
+            0,
+        )
+        .expect("asymmetric copy");
+        assert_eq!(output, b"0123456789CDEDEDE");
+        assert_eq!(literal_position, 5);
+
+        // Exactly MINMATCH is accepted by the v0.4 floor.
+        let mut output = b"abcd".to_vec();
+        let mut literal_position = 0;
+        execute_sequence(
+            &mut output,
+            b"",
+            &mut literal_position,
+            0,
+            MIN_MATCH,
+            1,
+            &V04_PARAMS,
+            0,
+            0,
+        )
+        .expect("match length at MINMATCH");
+    }
+
+    #[test]
+    fn skip_end_marker_accepts_eight_zeroes_but_not_nine() {
+        // The first read bit is the marker; eight zeroes then a one is the last legal stream.
+        let stream = pack_read_bits(&[0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let mut bits = BitReaderReversed::new(&stream);
+        skip_end_marker(&mut bits, 0, 0).expect("eight padding bits");
+
+        let stream = pack_read_bits(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let mut bits = BitReaderReversed::new(&stream);
+        match skip_end_marker(&mut bits, 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => assert!(reason.contains("no end marker")),
+            other => panic!("expected a missing end marker, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn decode_nb_sequences_names_a_missing_second_byte() {
+        match decode_nb_sequences(&[0xFE], NbSeqSchema::OneByte, 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert!(reason.contains("missing its second byte"));
+            }
+            other => panic!("expected a missing second count byte, got {:?}", other),
+        }
+        assert_eq!(
+            decode_nb_sequences(&[0xFE, 0x01], NbSeqSchema::OneByte, 0, 0).unwrap(),
+            (((0xFEusize - 0x80) << 8) | 1, 2)
+        );
+    }
+
+    #[test]
+    fn read_symbol_table_rejects_empty_oversized_and_too_many_symbols() {
+        use crate::decoding::errors::FSETableError;
+        // An empty FSE description has no accuracy log to read.
+        let mut position = 0;
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        match read_symbol_table(
+            &[],
+            &mut position,
+            3,
+            &V05_PARAMS,
+            0,
+            63,
+            10,
+            6,
+            &mut context,
+            0,
+            0,
+        ) {
+            Err(Error::FseTable(_)) => {}
+            other => panic!("expected an FSE error for empty input, got {:?}", other),
+        }
+
+        // acc_log 7 is above a max_log of 6.
+        let description = fse_description(7, &[0, 0, -1, 3, 2, 2, 120]);
+        let mut position = 0;
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        match read_symbol_table(
+            &description,
+            &mut position,
+            3,
+            &V05_PARAMS,
+            0,
+            63,
+            6,
+            6,
+            &mut context,
+            0,
+            0,
+        ) {
+            Err(Error::FseTable(FSETableError::AccLogTooBig { got, max })) => {
+                assert_eq!(got, 7);
+                assert_eq!(max, 6);
+            }
+            other => panic!("expected AccLogTooBig, got {:?}", other),
+        }
+
+        // The same distribution does not fit a table whose maximum symbol is 4.
+        let description = fse_description(6, &[0, 0, -1, 3, 2, 2, 56]);
+        let mut position = 0;
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        match read_symbol_table(
+            &description,
+            &mut position,
+            3,
+            &V05_PARAMS,
+            0,
+            4,
+            10,
+            6,
+            &mut context,
+            0,
+            0,
+        ) {
+            Err(Error::FseTable(FSETableError::TooManySymbols { got })) => assert!(got > 5),
+            other => panic!("expected TooManySymbols, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn huffman_four_stream_jump_table_covers_both_boundaries() {
+        let data = literal_sample(8192, 64);
+        let payload = huffman_payload(&data, true);
+        let mut table = HuffmanTable::new();
+        let header_len = read_huffman_table(&mut table, &payload, 0, 0)
+            .expect("the payload starts with a valid legacy table");
+        let header = &payload[..header_len];
+
+        let run = |streams: &[u8], section_offset: u64| {
+            let mut source = header.to_vec();
+            source.extend_from_slice(streams);
+            let mut context = LegacyFrameContext::new(&V04_PARAMS);
+            huffman_literals(
+                &source,
+                10_000,
+                &V04_PARAMS,
+                HuffmanTableSource::Fresh,
+                false,
+                &mut context,
+                0,
+                section_offset,
+            )
+        };
+
+        // Nine stream bytes are one short of the jump table plus four one-byte streams.
+        match run(&[1, 0, 1, 0, 1, 0, 0x80, 0x80, 0x80], 100) {
+            Err(Error::Corrupt { offset, reason, .. }) => {
+                assert!(reason.contains("shorter than its four-stream jump table"));
+                assert_eq!(offset, 100 + header_len as u64);
+            }
+            other => panic!("expected the short jump-table error, got {:?}", other),
+        }
+
+        // Exactly ten stream bytes: the third length makes the fourth stream empty, which is the
+        // next named error, not a jump-table failure.
+        match run(&[1, 0, 1, 0, 2, 0, 0x80, 0x80, 0x80, 0x80], 200) {
+            Err(Error::Corrupt { offset, reason, .. }) => {
+                assert!(reason.contains("empty Huffman stream"), "{}", reason);
+                assert_eq!(offset, 200 + header_len as u64);
+            }
+            other => panic!("expected an empty fourth stream, got {:?}", other),
+        }
+
+        // The jump table itself may run past the payload.
+        match run(&[2, 0, 2, 0, 2, 0, 0x80, 0x80, 0x80, 0x80], 300) {
+            Err(Error::Corrupt { offset, reason, .. }) => {
+                assert!(reason.contains("runs past the literals payload"));
+                assert_eq!(offset, 300 + header_len as u64);
+            }
+            other => panic!("expected a jump-table overrun, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn read_exact_retries_interrupted_and_names_a_real_io_error() {
+        struct InterruptThenData {
+            data: Vec<u8>,
+            position: usize,
+            interrupted: bool,
+        }
+        impl Read for InterruptThenData {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize, crate::io::Error> {
+                if self.interrupted {
+                    self.interrupted = false;
+                    return Err(crate::io::Error::from(ErrorKind::Interrupted));
+                }
+                let count = (self.data.len() - self.position).min(buf.len());
+                buf[..count].copy_from_slice(&self.data[self.position..self.position + count]);
+                self.position += count;
+                Ok(count)
+            }
+        }
+
+        let mut reader = InterruptThenData {
+            data: b"ABCD".to_vec(),
+            position: 0,
+            interrupted: true,
+        };
+        let mut buffer = [0u8; 4];
+        read_exact(&mut reader, &mut buffer, Section::BlockBody, 2, 17)
+            .expect("an interrupted read is retried");
+        assert_eq!(buffer, *b"ABCD");
+
+        struct Failing;
+        impl Read for Failing {
+            fn read(&mut self, _buf: &mut [u8]) -> Result<usize, crate::io::Error> {
+                Err(crate::io::Error::from(ErrorKind::Other))
+            }
+        }
+        let mut reader = Failing;
+        let mut buffer = [0u8; 4];
+        match read_exact(&mut reader, &mut buffer, Section::BlockBody, 2, 17) {
+            Err(Error::Read {
+                section,
+                block_index,
+                source,
+            }) => {
+                assert_eq!(section, Section::BlockBody);
+                assert_eq!(block_index, 2);
+                assert_eq!(source.kind(), ErrorKind::Other);
+            }
+            other => panic!("expected a named read error, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn decode_compressed_block_minimum_is_inclusive() {
+        let mut output = Vec::new();
+        let mut context = LegacyFrameContext::new(&V02_PARAMS);
+        match decode_compressed_block(
+            &[0u8; 10],
+            &mut output,
+            &V02_PARAMS,
+            &mut context,
+            4,
+            0,
+            100,
+        ) {
+            Err(Error::Corrupt { offset, reason, .. }) => {
+                assert!(reason.contains("shorter than this legacy version's minimum"));
+                assert_eq!(offset, 100);
+            }
+            other => panic!("expected the minimum-size error, got {:?}", other),
+        }
+
+        // Exactly eleven bytes passes the minimum check for v0.2 and fails later.
+        let mut output = Vec::new();
+        let mut context = LegacyFrameContext::new(&V02_PARAMS);
+        match decode_compressed_block(
+            &[0u8; 11],
+            &mut output,
+            &V02_PARAMS,
+            &mut context,
+            4,
+            0,
+            100,
+        ) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert!(!reason.contains("shorter than this legacy version's minimum"));
+            }
+            other => panic!("expected a later literals error, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn decode_compressed_block_names_the_sequence_offset_after_literals() {
+        // Three-byte v0.5 raw literals header, three literal bytes, then a sequence count with
+        // no control byte. The sequence section starts at body_offset + 3.
+        let (header, decoded_size) = v05_raw_rle_header(3, 3, 2);
+        assert_eq!(decoded_size, 3);
+        let mut body = header;
+        body.extend_from_slice(b"abc");
+        body.push(1);
+        let mut output = Vec::new();
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        match decode_compressed_block(&body, &mut output, &V05_PARAMS, &mut context, 4, 0, 7) {
+            Err(Error::Corrupt { offset, reason, .. }) => {
+                assert!(reason.contains("no control byte"));
+                assert_eq!(offset, 7 + 6 + 1);
+            }
+            other => panic!("expected a missing control byte, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn decode_compressed_block_output_limit_is_inclusive_and_relative_to_start() {
+        // Exactly the legacy block limit of RLE literals and no sequences is accepted.
+        let (header, decoded_size) = v05_raw_rle_header(LEGACY_BLOCK_SIZE, 3, 3);
+        assert_eq!(decoded_size, LEGACY_BLOCK_SIZE);
+        let mut body = header;
+        body.push(0x7A);
+        body.push(0);
+        let mut output = Vec::new();
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        decode_compressed_block(&body, &mut output, &V05_PARAMS, &mut context, 4, 0, 0)
+            .expect("a block at the output limit");
+        assert_eq!(output.len(), LEGACY_BLOCK_SIZE);
+        assert!(output.iter().all(|byte| *byte == 0x7A));
+
+        // One byte after a prefix of the limit: the comparison is the block's own growth, not
+        // the absolute output length.
+        let (header, decoded_size) = v05_raw_rle_header(1, 0, 3);
+        assert_eq!(decoded_size, 1);
+        let mut body = header;
+        body.push(0x7B);
+        body.push(0);
+        let mut output = vec![0x11; LEGACY_BLOCK_SIZE];
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        decode_compressed_block(&body, &mut output, &V05_PARAMS, &mut context, 4, 0, 0)
+            .expect("one byte after a full prefix");
+        assert_eq!(output.len(), LEGACY_BLOCK_SIZE + 1);
+        assert_eq!(output[LEGACY_BLOCK_SIZE], 0x7B);
     }
 }

@@ -327,7 +327,13 @@ fn an_existing_output_is_not_overwritten_without_force() {
     assert_eq!(0, code(&run(&scratch, &[RUNNABLE_LEVEL, "-f", "tmp"])));
     let again = run(&scratch, &[RUNNABLE_LEVEL, "-q", "tmp"]);
     assert_eq!(1, code(&again), "the second run must refuse");
-    assert!(stderr(&again).contains("use -f"), "{}", stderr(&again));
+    // The reference's sentence (`FIO_openDstFile`), with its two trailing spaces and no `name: `
+    // prefix: `zstd -q tmp` prints `zstd: tmp.zst already exists; not overwritten  `.
+    assert!(
+        stderr(&again).contains("already exists; not overwritten"),
+        "{}",
+        stderr(&again)
+    );
     assert_eq!(
         0,
         code(&run(&scratch, &[RUNNABLE_LEVEL, "-q", "-f", "tmp"]))
@@ -1164,6 +1170,32 @@ fn training_writes_a_dictionary_the_reference_accepts() {
         fs::read(scratch.file("rec0")).unwrap(),
         restored.stdout,
         "the reference must return the original bytes"
+    );
+
+    // And this decoder, on the same frame with the same dictionary: the acceptance for the
+    // dictionary feature is that a dictionary-compressed frame is readable here, not only there.
+    // The dictionary is raw content, which is the shape this build's `--train` writes, so this also
+    // pins that a dictionary built here is readable here.
+    let ours = run(&scratch, &["-dcq", "-D", "trained.dict", "rec0.zst"]);
+    assert_eq!(0, code(&ours), "our decoder: {}", stderr(&ours));
+    assert_eq!(
+        fs::read(scratch.file("rec0")).unwrap(),
+        ours.stdout,
+        "our decoder must return the original bytes"
+    );
+
+    // Without the dictionary the frame cannot be decoded, and the run has to say so rather than
+    // produce a short file: a frame whose header names a dictionary id is not decodable alone.
+    let without = run(&scratch, &["-dcq", "rec0.zst"]);
+    assert_ne!(
+        0,
+        code(&without),
+        "without the dictionary the frame must fail to decode"
+    );
+    assert!(
+        stderr(&without).contains("Dictionary mismatch"),
+        "the failure must name the reason: {}",
+        stderr(&without)
     );
 }
 

@@ -5,8 +5,13 @@ use crate::decoding::errors::HuffmanTableError;
 use crate::fse::{FSEDecoder, FSETable};
 use alloc::vec::Vec;
 
-/// The Zstandard specification limits the maximum length of a code to 11 bits.
-pub(crate) const MAX_MAX_NUM_BITS: u8 = 11;
+/// `HUF_TABLELOG_MAX` (`lib/common/huf.h:37`): the deepest Huffman table a decoder must accept.
+///
+/// Twelve, not eleven. The *frame* limit for a table we write is 11 - `HUF_TABLELOG_DEFAULT` - but
+/// the reference's decoder accepts up to `HUF_TABLELOG_MAX`, and a dictionary it built can carry a
+/// twelve-deep table. Capping reading at eleven made `dictionaries/golden.sh` fail on
+/// `http-dict-missing-symbols` with `MaxBitsTooHigh { got: 12 }`: a valid dictionary refused.
+pub(crate) const MAX_MAX_NUM_BITS: u8 = 12;
 
 pub struct HuffmanDecoder<'table> {
     table: &'table HuffmanTable,
@@ -517,26 +522,33 @@ mod corrupted_tables {
             other => panic!("expected LeftoverIsNotAPowerOf2, got {:?}", other),
         }
 
-        // A single weight larger than the eleven bits the format allows.
+        // A single weight larger than the twelve bits the format allows.
         match decode(&[0x80, 0xe9]) {
             HuffmanTableError::WeightBiggerThanMaxNumBits { got } => {
                 // `got` is the weight itself, not the code length: 0xe is the nibble from the
-                // description, and the limit is 11.
+                // description, and the limit is `HUF_TABLELOG_MAX`, twelve.
                 assert_eq!(0x0e, got, "weight from the description");
-                assert!(got > 11, "the weight must exceed the limit 11, got {}", got);
+                assert!(got > 12, "the weight must exceed the limit 12, got {}", got);
             }
             other => panic!("expected WeightBiggerThanMaxNumBits, got {:?}", other),
         }
 
-        // A tree whose deepest code exceeds eleven bits, rejected before the ranks are built.
-        match decode(&[
-            0x90, 0x7b, 0xa7, 0xa2, 0xa7, 0x62, 0x8a, 0x05, 0x43, 0xab, 0xea, 0x45, 0x25, 0x45,
-            0xd1, 0x0e, 0x8c, 0xe7,
-        ]) {
-            HuffmanTableError::MaxBitsTooHigh { got } => {
-                assert!(got > 11, "the depth must exceed 11, got {}", got);
-            }
-            other => panic!("expected MaxBitsTooHigh, got {:?}", other),
+        // A table twelve deep is *legal* - `HUF_TABLELOG_MAX` is 12, and the reference's own
+        // `http-dict-missing-symbols` carries one. This case used to be the `MaxBitsTooHigh`
+        // example; it became a positive case when the decoder stopped refusing depth 12, and the
+        // negative case now needs a table deeper than the format allows, which no byte string can
+        // reach through the weights alone.
+        {
+            let mut table = HuffmanTable::new();
+            assert!(
+                table
+                    .build_decoder(&[
+                        0x90, 0x7b, 0xa7, 0xa2, 0xa7, 0x62, 0x8a, 0x05, 0x43, 0xab, 0xea, 0x45,
+                        0x25, 0x45, 0xd1, 0x0e, 0x8c, 0xe7,
+                    ])
+                    .is_ok(),
+                "the depth-12 table must parse"
+            );
         }
 
         // A weight stream longer than its header says, so the bits run out mid-symbol.

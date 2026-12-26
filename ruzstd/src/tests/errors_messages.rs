@@ -294,8 +294,10 @@ const EXPECTED: &[(&str, &str, Option<&str>)] = &[
     ("HuffmanTableError::NotEnoughBytesToDecompressWeights", "Not enough bytes in stream to decompress weights. Is: 2, Should be: 8", None),
     ("HuffmanTableError::FSETableUsedTooManyBytes", "FSE table used more bytes: 9 than were meant to be used for the whole stream of huffman weights (4)", None),
     ("HuffmanTableError::NotEnoughBytesInSource", "Source needs to have at least 6 bytes, got: 2", None),
-    ("HuffmanTableError::WeightBiggerThanMaxNumBits", "Cant have weight: 20 bigger than max_num_bits: 11", None),
-    ("HuffmanTableError::MaxBitsTooHigh", "max_bits derived from weights is: 20 should be lower than: 11", None),
+    // The number is the table-log limit itself: `HUF_TABLELOG_MAX`, which is 12. It read 11 while
+    // the decoder refused a legal depth-12 table; see `MAX_MAX_NUM_BITS`.
+    ("HuffmanTableError::WeightBiggerThanMaxNumBits", "Cant have weight: 20 bigger than max_num_bits: 12", None),
+    ("HuffmanTableError::MaxBitsTooHigh", "max_bits derived from weights is: 20 should be lower than: 12", None),
     ("HuffmanDecoderError::GetBitsError", "NotEnoughRemainingBits { requested: 8, remaining: 3 }", Some("Can't read 8 bits, only have 3 bits left")),
     (
         "GetBitsError::TooManyBits",

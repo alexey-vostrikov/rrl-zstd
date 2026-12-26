@@ -330,4 +330,84 @@ mod tests {
         assert_eq!(scratch.block_content_buffer.capacity(), 0);
         assert_eq!(scratch.buffer.len(), 0);
     }
+
+    #[test]
+    fn literal_length_guard_accepts_exact_fit_and_rejects_one_byte_short() {
+        // Raw literals, size_format 0, regenerated_size 1: header byte 0x08, one literal byte.
+        // At content_size 3 the byte after the literal is a one-byte "zero sequences" header:
+        // raw.len() > upper_limit_for_literals, and the block decodes to that single literal.
+        let mut decoder = new();
+        let mut scratch = DecoderScratch::new(1024);
+        let body = [0x08u8, b'a', 0x00];
+        decoder
+            .decompress_block(&compressed_header(3), &mut scratch, &body[..], 1024)
+            .expect("raw literals plus a zero-sequence header must decode");
+        assert_eq!(b"a", &scratch.buffer.drain()[..]);
+
+        // At content_size 2 the body ends exactly at upper_limit_for_literals (1 byte of literals
+        // after the 1-byte literals header). The guard must pass; the failure is only the missing
+        // sequence header afterwards, not MalformedSectionHeader.
+        let mut decoder = new();
+        let mut scratch = DecoderScratch::new(1024);
+        let body = [0x08u8, b'a'];
+        let result = decoder.decompress_block(&compressed_header(2), &mut scratch, &body[..], 1024);
+        assert!(
+            matches!(
+                result,
+                Err(DecompressBlockError::SequencesHeaderParseError(_))
+            ),
+            "exact fit for the literals payload must get past the length guard: {:?}",
+            result
+        );
+
+        // One byte shorter leaves no literal payload at all; that is the MalformedSectionHeader
+        // side of the same boundary.
+        let mut decoder = new();
+        let mut scratch = DecoderScratch::new(1024);
+        let body = [0x08u8];
+        let result = decoder.decompress_block(&compressed_header(1), &mut scratch, &body[..], 1024);
+        assert!(
+            matches!(
+                result,
+                Err(DecompressBlockError::MalformedSectionHeader {
+                    expected_len: 1,
+                    remaining_bytes: 0,
+                })
+            ),
+            "a literals payload one byte short must be MalformedSectionHeader: {:?}",
+            result
+        );
+    }
+
+    #[test]
+    fn read_block_header_clears_header_buffer_after_parsing() {
+        let mut decoder = new();
+        // last_block = 1, raw type, content size 0x20A5 (5 + 5 << 5 + 1 << 13).
+        let bytes = [0x29u8, 0x05, 0x01];
+        let (header, consumed) = decoder
+            .read_block_header(&bytes[..])
+            .expect("well-formed raw block header");
+        assert_eq!(3, consumed);
+        assert_eq!(0x20A5, header.decompressed_size);
+        assert_eq!(
+            [0u8; 3], decoder.header_buffer,
+            "read_block_header must clear the three header bytes after parsing"
+        );
+    }
+
+    #[test]
+    fn block_content_size_uses_all_twenty_one_bits() {
+        let mut decoder = new();
+        // Nonzero in every byte so no term of the composition can be dropped: the 21-bit field
+        // is 0x1FFFFF (2097151), with the low five bits in byte 0 above the flags.
+        decoder.header_buffer = [0xFF, 0xFF, 0xFF];
+        assert_eq!(0x1F_FFFF, decoder.block_content_size_unchecked());
+        // Boundary of the 5+8+8 split: each byte contributes its full width without overlap.
+        decoder.header_buffer = [0b0000_1000, 0x00, 0x00];
+        assert_eq!(1, decoder.block_content_size_unchecked());
+        decoder.header_buffer = [0x00, 0x01, 0x00];
+        assert_eq!(1 << 5, decoder.block_content_size_unchecked());
+        decoder.header_buffer = [0x00, 0x00, 0x01];
+        assert_eq!(1 << 13, decoder.block_content_size_unchecked());
+    }
 }

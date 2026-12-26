@@ -197,6 +197,63 @@ mod tests {
         assert_eq!(size_field(100 * 1024, false), "   100 KiB");
     }
 
+    /// Golden strings around every non-verbose scaling boundary. Exact powers are the surprising
+    /// cases: `1.000` because `1.0` is not greater than one, but `2.00`; 1023 stays in bytes while
+    /// 1024 becomes `1.000 KiB`.
+    #[test]
+    fn human_size_boundaries_are_golden_strings() {
+        assert_eq!(size_field(0, false), "     0 B");
+        assert_eq!(size_field(1, false), "     1 B");
+        assert_eq!(size_field(1023, false), "  1023 B");
+        assert_eq!(size_field(1024, false), " 1.000 KiB");
+        assert_eq!(size_field(1025, false), "  1.00 KiB");
+        assert_eq!(size_field(2 * 1024, false), "  2.00 KiB");
+        assert_eq!(size_field(1024 * 1024 - 1, false), "  1024 KiB");
+        assert_eq!(size_field(1024 * 1024, false), " 1.000 MiB");
+        assert_eq!(size_field(1024 * 1024 + 1, false), "  1.00 MiB");
+        assert_eq!(size_field(2 * 1024 * 1024, false), "  2.00 MiB");
+        assert_eq!(size_field(10 * 1024 * 1024, false), "  10.0 MiB");
+        assert_eq!(size_field(100 * 1024 * 1024, false), "   100 MiB");
+        assert_eq!(size_field(1024 * 1024 * 1024 - 1, false), "  1024 MiB");
+        assert_eq!(size_field(1024 * 1024 * 1024, false), " 1.000 GiB");
+        assert_eq!(size_field(2 * 1024 * 1024 * 1024, false), "  2.00 GiB");
+        assert_eq!(size_field(1u64 << 40, false), " 1.000 TiB");
+        assert_eq!(size_field(1u64 << 50, false), " 1.000 PiB");
+        assert_eq!(size_field(1u64 << 60, false), " 1.000 EiB");
+        assert_eq!(size_field(u64::MAX, false), "  16.0 EiB");
+    }
+
+    /// Above `-v` the 2^53 cutoff is the other half of `human_size`: below it the byte count is
+    /// printed as an integer, at and above it the double is scaled to MiB with two decimals.
+    #[test]
+    fn verbose_size_cutoff_is_golden_strings() {
+        assert_eq!(size_field((1u64 << 53) - 1, true), "9007199254740991 B");
+        assert_eq!(size_field(1u64 << 53, true), "8589934592.00 MiB");
+        assert_eq!(size_field(u64::MAX, true), "17592186044416.00 MiB");
+    }
+
+    /// Exact unit thresholds in `fmt_duration`: at 1 s it still prints milliseconds, at 4 s it
+    /// still prints two decimals, and at 60 s the minutes branch takes over with an empty seconds
+    /// part. The hour subtraction is pinned by 90 minutes, where `as_min - min_portion` and
+    /// `as_min + min_portion` land in different hours.
+    #[test]
+    fn duration_thresholds_are_golden_strings() {
+        assert_eq!(fmt_duration(Duration::ZERO), "");
+        assert_eq!(fmt_duration(Duration::from_millis(1)), "1.00ms");
+        assert_eq!(fmt_duration(Duration::from_millis(1000)), "1000.00ms");
+        assert_eq!(fmt_duration(Duration::from_millis(1001)), "1.00s");
+        assert_eq!(fmt_duration(Duration::from_millis(4000)), "4.00s");
+        assert_eq!(fmt_duration(Duration::from_millis(4001)), "4.0s");
+        assert_eq!(fmt_duration(Duration::from_millis(4500)), "4.5s");
+        assert_eq!(fmt_duration(Duration::from_secs(59)), "59.0s");
+        assert_eq!(fmt_duration(Duration::from_secs(60)), "1m");
+        assert_eq!(fmt_duration(Duration::from_secs(61)), "1m 1s");
+        assert_eq!(fmt_duration(Duration::from_secs(90)), "1m 30s");
+        assert_eq!(fmt_duration(Duration::from_secs(90 * 60)), "1h 30m");
+        assert_eq!(fmt_duration(Duration::from_secs(3599)), "59m 59s");
+        assert_eq!(fmt_duration(Duration::from_secs(3600)), "1h");
+    }
+
     #[test]
     fn human_readable_duration() {
         assert_eq!(&fmt_duration(Duration::from_millis(7)), "7.00ms");

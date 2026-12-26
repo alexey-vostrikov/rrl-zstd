@@ -365,6 +365,76 @@ mod tests {
         assert_eq!(vec![0xFF, 0xF0, 0x0F, 0x00], bw.dump());
     }
 
+    #[test]
+    fn from_existing_tracks_bit_index_and_appends() {
+        let existing_vec = vec![0xAAu8, 0xBB];
+        let mut bw = BitWriter::from(existing_vec);
+        assert_eq!(bw.index(), 16);
+        bw.write_bits(0xCDu8, 8);
+        assert_eq!(bw.index(), 24);
+        assert_eq!(vec![0xAA, 0xBB, 0xCD], bw.dump());
+    }
+
+    #[test]
+    fn reset_to_truncates_to_byte_index() {
+        let mut bw = BitWriter::new();
+        bw.write_bits(0xAABBCCDDu32, 32);
+        bw.flush();
+        assert_eq!(bw.index(), 32);
+        bw.reset_to(16);
+        assert_eq!(bw.index(), 16);
+        assert_eq!(vec![0xDD, 0xCC], bw.dump());
+    }
+
+    #[test]
+    fn change_bits_leftover_preserves_upper_bits_of_last_byte() {
+        let mut bw = BitWriter::new();
+        bw.write_bits(0x00FF_FFFFu32, 24);
+        // The last 4 bits land in the low nibble of a byte that is already all ones.
+        bw.change_bits(16, 0x05u8, 4);
+        assert_eq!(vec![0xFF, 0xFF, 0xF5], bw.dump());
+    }
+
+    #[test]
+    fn change_bits_does_not_spill_above_exact_byte_count() {
+        let mut bw = BitWriter::new();
+        bw.write_bits(0u32, 16);
+        // Only the lower 8 bits are part of the change; bit 8 must not touch the next byte.
+        bw.change_bits(0, 0x0100u64, 8);
+        assert_eq!(vec![0x00, 0x00], bw.dump());
+    }
+
+    #[test]
+    fn append_bytes_advances_index_and_appends_bytes() {
+        let mut bw = BitWriter::new();
+        bw.write_bits(0xABu8, 8);
+        bw.append_bytes(&[0xCD, 0xEF]);
+        assert_eq!(bw.index(), 24);
+        assert_eq!(vec![0xAB, 0xCD, 0xEF], bw.dump());
+    }
+
+    #[test]
+    fn write_bits_cold_keeps_overlapping_partial_bits() {
+        let mut bw = BitWriter::new();
+        // A bit at the num_bits boundary is accepted by the debug assertion and lands in the
+        // partial buffer's top bit. The next write reaches the 64-bit cold boundary and sets
+        // the same bit again; merging with `|` keeps it, `^` would clear it.
+        bw.write_bits(1u64 << 63, 63);
+        bw.write_bits(1u8, 1);
+        assert_eq!(vec![0, 0, 0, 0, 0, 0, 0, 0x80], bw.dump());
+    }
+
+    #[test]
+    fn write_bits_keeps_overlapping_partial_bits() {
+        let mut bw = BitWriter::new();
+        // Same boundary bit as above, this time through the non-cold path: the partial buffer
+        // already has bit 4 set and the new write sets bit 4 again.
+        bw.write_bits(1u64 << 4, 4);
+        bw.write_bits(1u8, 1);
+        bw.write_bits(0u8, 3);
+        assert_eq!(vec![0x10], bw.dump());
+    }
+
     // #[test]
     // fn catches_more_than_in_buf() {
     //     todo!();

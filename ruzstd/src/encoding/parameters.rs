@@ -1801,7 +1801,6 @@ mod tests {
             (CompressionLevel::Fastest, 6, 0, Strategy::Fast),
             (CompressionLevel::Default, 5, 4, Strategy::Lazy { depth: 2 }),
             (CompressionLevel::Better, 5, 24, Strategy::Lazy { depth: 2 }),
-            (CompressionLevel::Best, 5, 24, Strategy::Lazy { depth: 2 }),
             (CompressionLevel::Greedy, 5, 3, Strategy::Greedy),
         ];
         for (level, min_match, chain_depth, strategy) in cases {
@@ -1816,10 +1815,46 @@ mod tests {
         }
     }
 
+    /// `Best` is not a measured named row: it is the numeric 19 row by decision. It must resolve
+    /// through the numeric function for every source size, including the unknown-size row, and it
+    /// must carry that row's `btultra2` strategy and reference columns rather than `Better`'s lazy2
+    /// parameters with a different name.
+    ///
+    /// The equality with `numeric(19)` is the contract; the spelled-out values below catch a
+    /// future change that leaves both sides equal to something else.
+    #[test]
+    fn best_is_the_numeric_nineteen_row() {
+        for size in [None, Some(172), Some(1_508), Some(65_520), Some(1_000_000)] {
+            assert_eq!(
+                CompressionParameters::for_size(CompressionLevel::numeric(19), size),
+                CompressionParameters::for_size(CompressionLevel::Best, size),
+                "Best must be numeric 19 for size {size:?}"
+            );
+        }
+
+        let unknown = CompressionParameters::from_level(CompressionLevel::Best);
+        assert_eq!(Strategy::BtUltra2, unknown.strategy);
+        assert_eq!(
+            CompressionParameters::for_size(CompressionLevel::numeric(19), None),
+            unknown
+        );
+        assert_eq!(Some(7), unknown.search_log);
+        assert_eq!(Some(256), unknown.target_length);
+        assert!(
+            unknown.hash_log.is_some() && unknown.chain_log.is_some(),
+            "Best carries the numeric row's table widths"
+        );
+
+        let small = CompressionParameters::for_size(CompressionLevel::Best, Some(4_068));
+        assert_eq!(Strategy::BtUltra2, small.strategy);
+        assert_eq!(3, small.min_match, "the optimal parser's floor");
+        assert_eq!(1, small.window_blocks, "a 4 KB source needs one block");
+    }
+
     /// The named levels keep the reference's extra columns absent, per level, so a parameter
     /// search is told "does not apply" instead of reading a zero and reporting a configuration it
-    /// never ran. Numeric levels are the ones that fill them; see
-    /// `every_numeric_row_matches_the_reference_dump`.
+    /// never ran. Numeric levels are the ones that fill them; `Best` is numeric 19 and is covered
+    /// by `best_is_the_numeric_nineteen_row`.
     #[test]
     fn the_named_levels_report_the_reference_columns_absent() {
         for level in [
@@ -1829,7 +1864,6 @@ mod tests {
             CompressionLevel::Greedy,
             CompressionLevel::DoubleFast,
             CompressionLevel::Better,
-            CompressionLevel::Best,
         ] {
             let p = CompressionParameters::from_level(level);
             assert_eq!(None, p.hash_log, "{level:?}: hash_log");
@@ -1881,6 +1915,46 @@ mod tests {
                 level
             );
         }
+    }
+
+    /// A patch window is applied *after* the row is resolved, so the row finder and the splitter
+    /// must be re-resolved against the final window, as `ZSTD_resolveRowMatchFinderMode` and
+    /// `ZSTD_resolveBlockSplitterMode` are at init. The row finder's boundary is `windowLog > 14`:
+    /// a 4 KiB source gets a 13-bit window and must run the hash chain even though the row for the
+    /// source size would have run the row finder. Forcing it on stays forced, like the reference's
+    /// explicit `ZSTD_c_useRowMatchFinder`.
+    #[test]
+    fn a_patch_window_re_resolves_the_row_finder_and_splitter() {
+        let row = CompressionParameters::for_size(CompressionLevel::numeric(5), Some(65_536));
+        assert!(
+            row.row_finder,
+            "the row for this source runs the row finder"
+        );
+        let patch = row.with_window_log_and_dict(13, 8 << 20);
+        assert!(!patch.row_finder, "a 13-bit patch window runs the chain");
+        let forced = row
+            .with_row_match_finder(Some(true))
+            .with_window_log_and_dict(13, 8 << 20);
+        assert!(
+            forced.row_finder,
+            "an explicit row finder survives the window"
+        );
+        let forced_off =
+            CompressionParameters::for_size(CompressionLevel::numeric(5), Some(65_536))
+                .with_row_match_finder(Some(false))
+                .with_window_log_and_dict(20, 0);
+        assert!(!forced_off.row_finder, "an explicit chain stays the chain");
+
+        let best = CompressionParameters::for_size(CompressionLevel::numeric(19), Some(131_072));
+        assert!(best.block_splitter, "the row for this source splits blocks");
+        assert!(
+            !best.with_window_log_and_dict(16, 0).block_splitter,
+            "a 16-bit window leaves the splitter off"
+        );
+        assert!(
+            best.with_window_log_and_dict(17, 0).block_splitter,
+            "a 17-bit window turns the splitter on"
+        );
     }
 
     /// The match finder is chosen from the strategy **and** the window, as the reference does.
@@ -2002,6 +2076,9 @@ mod tests {
 
     /// Everything the size does not move must stay exactly as the level had it, or this table
     /// becomes a second, silent source of parameter changes.
+    ///
+    /// `Best` is absent because it is the numeric 19 row, which resolves more than `min_match`
+    /// and the window by size - exactly like `numeric(19)`; see `best_is_the_numeric_nineteen_row`.
     #[test]
     fn only_the_minimum_match_and_the_window_depend_on_size() {
         for level in [
@@ -2011,7 +2088,6 @@ mod tests {
             CompressionLevel::Greedy,
             CompressionLevel::DoubleFast,
             CompressionLevel::Better,
-            CompressionLevel::Best,
         ] {
             let base = CompressionParameters::from_level(level);
             let sized = CompressionParameters::for_size(level, Some(1500));

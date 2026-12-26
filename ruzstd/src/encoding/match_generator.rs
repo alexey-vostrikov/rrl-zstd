@@ -10863,6 +10863,7 @@ mod bt_tree {
             search_log: Some(5),
             target_length: Some(0),
             row_finder: false,
+            row_finder_locked: false,
             block_splitter: false,
             window_log: 18,
         };
@@ -11227,6 +11228,63 @@ mod window_equals_block {
             spurious.is_none(),
             "the third block's first byte was searched and became a candidate: {:?}",
             spurious
+        );
+    }
+
+    /// A prefix makes the first dfast source block a new segment, and the loaded dictionary is
+    /// reachable from its first byte.
+    ///
+    /// `ZSTD_window_update` on the non-contiguous source sets `window.dictLimit` to the source's
+    /// first byte and leaves `window.lowLimit` at the prefix's first byte. The extDict dfast loop
+    /// then admits every indexed prefix candidate, even one further back than the declared
+    /// window. This port left `segment_start` at the reserved index whenever the patch window was
+    /// at most one block, so it ran the noDict loop instead: the sequence stream differed from the
+    /// reference on every 8 MiB patch / 4..64 KiB source cell of ZSTD-10.1, and the frames were up
+    /// to 118 bytes smaller.
+    #[test]
+    fn a_prefix_gives_dfast_a_new_segment_and_the_whole_indexed_prefix() {
+        let mut prefix = alloc::vec![0u8; 1 << 20];
+        let mut state = 0x1234_5678u32;
+        for byte in prefix.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = state as u8;
+        }
+        let source = prefix[..4096].to_vec();
+        let source_start = prefix.len() + WINDOW_START_INDEX;
+
+        let parameters = CompressionParameters::for_size(
+            CompressionLevel::numeric(3),
+            Some(source.len() as u64),
+        );
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, parameters.window_blocks);
+        driver.set_window_size(1 << 13);
+        let parameters = parameters.with_window_log_and_dict(13, prefix.len());
+        driver.reset_with(&parameters);
+        driver.seed_prefix(&prefix);
+
+        let mut space = driver.get_next_space_sized(source.len());
+        space.clear();
+        space.extend_from_slice(&source);
+        driver.commit_space(space);
+
+        let dfast = driver
+            .match_generator
+            .dfast
+            .as_ref()
+            .expect("level 3 is dfast");
+        assert_eq!(
+            source_start, dfast.segment_start,
+            "the source opens a segment"
+        );
+        assert_eq!(
+            source_start, dfast.dict_end,
+            "the prefix ends where the source starts"
+        );
+        assert_eq!(
+            WINDOW_START_INDEX, dfast.dict_low,
+            "the prefix starts at its first byte"
         );
     }
 

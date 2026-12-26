@@ -46,6 +46,36 @@ pub mod seqdump {
     }
 }
 
+#[cfg(test)]
+mod literal_append {
+    use super::extend_match_literals;
+    use alloc::vec::Vec;
+
+    /// Every length the helper distinguishes, including the 8/16 boundaries it hands to the
+    /// library and the zero-length run a match can report.
+    #[test]
+    fn appends_runs_of_every_length_between_empty_and_long() {
+        for len in 0..=40 {
+            let src: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(7).wrapping_add(3))
+                .collect();
+            let mut dst = alloc::vec![0xAAu8; 3];
+            extend_match_literals(&mut dst, &src);
+            assert_eq!(&dst[..3], &[0xAA, 0xAA, 0xAA], "prefix at length {len}");
+            assert_eq!(&dst[3..], &src[..], "append at length {len}");
+        }
+    }
+
+    /// No spare capacity: the one-byte fast path is skipped, and the slow path must still grow
+    /// the vector rather than drop the literal.
+    #[test]
+    fn a_full_buffer_still_appends_one_byte() {
+        let mut dst: Vec<u8> = Vec::with_capacity(4);
+        dst.extend_from_slice(b"abcd");
+        extend_match_literals(&mut dst, b"z");
+        assert_eq!(dst, b"abcdz");
+    }
+}
 /// A block of [`crate::common::BlockType::Compressed`]
 /// One pass of the matcher: fills the block's literal buffer and sequence list.
 ///

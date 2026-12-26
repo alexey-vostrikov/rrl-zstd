@@ -2882,3 +2882,1997 @@ mod section_direct {
         );
     }
 }
+#[cfg(test)]
+mod mutation_debt {
+    use super::*;
+    use crate::encoding::frame_compressor::{FseRepeat, HufRepeat};
+    use crate::encoding::parameters::Strategy;
+    use crate::fse::fse_encoder::{build_table_from_data, build_table_from_probabilities};
+    use crate::huff0::huff0_encoder::HuffmanTable;
+    use alloc::vec::Vec;
+
+    fn code(ll: u8, ll_bits: u8, ml: u8, ml_bits: u8, of: u8, of_bits: u8) -> SeqCode {
+        SeqCode {
+            ll,
+            ll_bits,
+            ml,
+            ml_bits,
+            of,
+            of_bits,
+            ll_add: 0,
+            ml_add: 0,
+            of_add: 0,
+        }
+    }
+
+    fn pattern(n: usize) -> Vec<u8> {
+        (0..n)
+            .map(|i| if i % 2 == 0 { b'A' } else { b'B' })
+            .collect()
+    }
+
+    fn skew(n: usize) -> Vec<u8> {
+        (0..n)
+            .map(|i| {
+                if i % 4 != 0 {
+                    b'A'
+                } else {
+                    b'B' + ((i / 4) % 7) as u8
+                }
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_literals(
+        literals: &[u8],
+        num_sequences: usize,
+        last: Option<&HuffmanTable>,
+        repeat: HufRepeat,
+        cache: &mut Option<HuffmanFrameCache>,
+        strategy: Strategy,
+        target_length: u32,
+        compressed: bool,
+    ) -> (Option<HuffmanTable>, Vec<u8>) {
+        let mut out = Vec::new();
+        let mut writer = BitWriter::from(&mut out);
+        let table = compress_literals(
+            literals,
+            num_sequences,
+            last,
+            repeat,
+            cache,
+            strategy,
+            target_length,
+            compressed,
+            &mut writer,
+        );
+        writer.flush();
+        (table, out)
+    }
+
+    #[test]
+    fn default_fse_distributions_match_rfc_8878() {
+        assert_eq!(
+            LL_DEFAULT,
+            [
+                4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1,
+                1, 1, 1, 1, -1, -1, -1, -1
+            ]
+        );
+        assert_eq!(LL_DEFAULT_LOG, 6);
+        assert_eq!(
+            ML_DEFAULT,
+            [
+                1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1
+            ]
+        );
+        assert_eq!(ML_DEFAULT_LOG, 6);
+        assert_eq!(
+            OF_DEFAULT,
+            [
+                1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1,
+                -1, -1
+            ]
+        );
+        assert_eq!(OF_DEFAULT_LOG, 5);
+    }
+
+    #[test]
+    fn fse_bit_cost_prices_each_transform_and_rejects_missing_symbols() {
+        let t1 = build_table_from_probabilities(&[8, 8, 8, 7, -1], 5);
+        let t2 = build_table_from_probabilities(&[1, 2, 4, 25], 5);
+        let t3 = build_table_from_data([0u8, 0, 1, 1].iter().copied(), 5, false);
+        assert_eq!(
+            (0..5).map(|i| t1.probability(i)).collect::<Vec<_>>(),
+            alloc::vec![8, 8, 8, 7, -1]
+        );
+        assert_eq!(
+            (0..5).map(|i| t2.probability(i)).collect::<Vec<_>>(),
+            alloc::vec![1, 2, 4, 25, 0]
+        );
+        assert_eq!(
+            (0..4).map(|i| t3.probability(i)).collect::<Vec<_>>(),
+            alloc::vec![16, 16, 0, 0]
+        );
+
+        let mut counts = [0u32; 256];
+        counts[0] = 100;
+        counts[1] = 50;
+        counts[2] = 1;
+        assert_eq!(fse_bit_cost(&t1, &counts, 2), Some(302));
+        counts[3] = 1;
+        assert_eq!(fse_bit_cost(&t1, &counts, 3), Some(304));
+        // The same counts beyond `max` are not priced.
+        counts[5] = 2;
+        assert_eq!(fse_bit_cost(&t1, &counts, 3), Some(304));
+        // A symbol the table does not contain makes the cost unusable.
+        assert_eq!(fse_bit_cost(&t1, &counts, 5), None);
+        // Zero counts in the middle are skipped, not priced.
+        counts[5] = 0;
+        counts[3] = 0;
+        counts[2] = 0;
+        counts[0] = 7;
+        counts[1] = 3;
+        assert_eq!(fse_bit_cost(&t1, &counts, 3), Some(20));
+        assert_eq!(fse_bit_cost(&t2, &counts, 1), Some(47));
+        assert_eq!(fse_bit_cost(&t3, &counts, 1), Some(10));
+    }
+
+    #[test]
+    fn entropy_and_cross_entropy_cost_pin_the_reference_formulas() {
+        let mut counts = [0u32; 256];
+        counts[0] = 7;
+        counts[1] = 3;
+        assert_eq!(entropy_cost(&counts, 2, 10), 8);
+        let t1 = build_table_from_probabilities(&[8, 8, 8, 7, -1], 5);
+        let t2 = build_table_from_probabilities(&[1, 2, 4, 25], 5);
+        assert_eq!(cross_entropy_cost(&t1, 5, &counts, 2), 20);
+        assert_eq!(cross_entropy_cost(&t2, 5, &counts, 2), 47);
+        let mut c2 = [0u32; 256];
+        c2[0] = 4;
+        c2[1] = 3;
+        c2[2] = 2;
+        c2[3] = 1;
+        assert_eq!(entropy_cost(&c2, 3, 10), 18);
+        assert_eq!(cross_entropy_cost(&t1, 5, &c2, 3), 20);
+        // A one-occurrence symbol in a large total has norm 0 and is priced at norm 1.
+        let mut rare = [0u32; 256];
+        rare[0] = 999;
+        rare[1] = 1;
+        assert_eq!(entropy_cost(&rare, 1, 1000), 11);
+    }
+
+    #[test]
+    fn table_description_and_cost_switches_are_exact() {
+        let t1 = build_table_from_probabilities(&[8, 8, 8, 7, -1], 5);
+        let t2 = build_table_from_probabilities(&[1, 2, 4, 25], 5);
+        let t3 = build_table_from_data([0u8, 0, 1, 1].iter().copied(), 5, false);
+        assert_eq!(table_description_bytes(&t1), 3);
+        assert_eq!(table_description_bytes(&t2), 3);
+        assert_eq!(table_description_bytes(&t3), 2);
+
+        use crate::encoding::parameters::Strategy as S;
+        let cases = [
+            (S::Fast, (false, 9)),
+            (S::DFast, (false, 8)),
+            (S::Greedy, (false, 7)),
+            (S::Lazy { depth: 0 }, (true, 9)),
+            (S::Lazy { depth: 1 }, (true, 9)),
+            (S::Lazy { depth: 2 }, (true, 9)),
+            (S::BtLazy2, (true, 9)),
+            (S::BtOpt, (true, 9)),
+            (S::BtUltra, (true, 9)),
+            (S::BtUltra2, (true, 9)),
+            (S::None, (false, 9)),
+        ];
+        for (strategy, expected) in cases {
+            assert_eq!(cost_comparison(strategy), expected, "{strategy:?}");
+        }
+    }
+
+    #[test]
+    fn min_gain_resolve_repcode_seqnum_and_modes_are_pinned() {
+        use crate::encoding::parameters::Strategy as S;
+        assert_eq!(min_gain(1024, S::Fast), 18);
+        assert_eq!(min_gain(1024, S::Lazy { depth: 2 }), 18);
+        assert_eq!(min_gain(1024, S::BtUltra), 10);
+        assert_eq!(min_gain(1024, S::BtUltra2), 6);
+        assert_eq!(min_gain(1024, S::None), 18);
+        assert_eq!(min_gain(0, S::Fast), 2);
+
+        let rep = [10u32, 20, 30];
+        assert_eq!(
+            [
+                resolve_repcode(&rep, 1, false),
+                resolve_repcode(&rep, 2, false),
+                resolve_repcode(&rep, 3, false),
+                resolve_repcode(&rep, 1, true),
+                resolve_repcode(&rep, 2, true),
+                resolve_repcode(&rep, 3, true),
+            ],
+            [10, 20, 30, 20, 30, 9]
+        );
+
+        let seqnum = |n: usize| {
+            let mut writer = BitWriter::new();
+            encode_seqnum(n, &mut writer);
+            writer.dump()
+        };
+        assert_eq!(seqnum(1), alloc::vec![0x01]);
+        assert_eq!(seqnum(127), alloc::vec![0x7f]);
+        assert_eq!(seqnum(128), alloc::vec![0x80, 0x80]);
+        assert_eq!(seqnum(0x7FFF), alloc::vec![0xff, 0xff]);
+        assert_eq!(seqnum(0x8000), alloc::vec![0xff, 0x01, 0x00]);
+        assert_eq!(seqnum(0x7F01), alloc::vec![0xff, 0x01]);
+        assert_eq!(seqnum(0x17EFF), alloc::vec![0xff, 0xff, 0xff]);
+
+        let d = build_table_from_data([1u8, 2, 3].iter().copied(), 6, false);
+        let ll = FseTableMode::RepeateLast(&d);
+        let ml = FseTableMode::Rle(4);
+        let of = FseTableMode::Encoded(d.clone());
+        assert_eq!(encode_fse_table_modes(&ll, &ml, &of), 0xE4);
+        assert_eq!(
+            encode_fse_table_modes(
+                &FseTableMode::Predefined(&d),
+                &FseTableMode::Encoded(d.clone()),
+                &FseTableMode::Rle(0),
+            ),
+            0x18
+        );
+    }
+
+    #[test]
+    fn largest_count_and_literal_append_cover_every_path() {
+        assert_eq!(largest_count(b"aaabbc"), 3);
+        assert_eq!(largest_count(b""), 0);
+        assert_eq!(largest_count(b"\xff\xff\x00"), 2);
+        assert_eq!(largest_count(b"abc"), 1);
+
+        // Spare capacity: the one-byte fast path must not truncate longer runs.
+        for len in 0..=40 {
+            let src: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(7).wrapping_add(3))
+                .collect();
+            let mut dst = Vec::with_capacity(64);
+            dst.extend_from_slice(b"pre");
+            extend_match_literals(&mut dst, &src);
+            assert_eq!(&dst[..3], b"pre");
+            assert_eq!(&dst[3..], &src[..], "length {len}");
+        }
+    }
+
+    #[test]
+    fn estimate_stream_prices_modes_and_falls_back_without_a_symbol() {
+        let t1 = build_table_from_probabilities(&[8, 8, 8, 7, -1], 5);
+        let t2 = build_table_from_probabilities(&[1, 2, 4, 25], 5);
+        let t3 = build_table_from_data([0u8, 0, 1, 1].iter().copied(), 5, false);
+        let codes = alloc::vec![
+            code(2, 1, 4, 2, 5, 3),
+            code(3, 0, 5, 1, 6, 2),
+            code(1, 2, 3, 0, 4, 1),
+        ];
+        let mut counts = [0u32; 256];
+        counts[2] = 2;
+        counts[3] = 1;
+        let extra = |c: &SeqCode| c.ll_bits as u32;
+        assert_eq!(
+            estimate_stream(&FseTableMode::Rle(2), 5, &counts, &codes, extra),
+            0
+        );
+        assert_eq!(
+            estimate_stream(&FseTableMode::Predefined(&t1), 5, &counts, &codes, extra),
+            1
+        );
+        assert_eq!(
+            estimate_stream(&FseTableMode::RepeateLast(&t1), 5, &counts, &codes, extra),
+            1
+        );
+        assert_eq!(
+            estimate_stream(
+                &FseTableMode::Encoded(t2.clone()),
+                5,
+                &counts,
+                &codes,
+                extra
+            ),
+            1
+        );
+        // The table cannot encode symbols 2 and 3: ten bits per sequence, plus the extras.
+        assert_eq!(
+            estimate_stream(&FseTableMode::RepeateLast(&t3), 5, &counts, &codes, extra),
+            4
+        );
+        assert_eq!(
+            estimate_stream(
+                &FseTableMode::Encoded(t3.clone()),
+                5,
+                &counts,
+                &codes,
+                extra
+            ),
+            4
+        );
+        // A nonzero symbol at index 255 must be inside `max`.
+        let mut high = [0u32; 256];
+        high[0] = 100;
+        high[255] = 100;
+        let one = alloc::vec![code(0, 0, 0, 0, 0, 0)];
+        assert_eq!(
+            estimate_stream(&FseTableMode::Encoded(t2), 5, &high, &one, |_| 0),
+            1
+        );
+    }
+
+    #[test]
+    fn estimate_literals_returns_the_reference_size_for_each_branch() {
+        let lazy = Strategy::Lazy { depth: 2 };
+        assert_eq!(estimate_literals(&pattern(100), None, lazy, false), 100);
+        assert_eq!(estimate_literals(&[], None, lazy, true), 0);
+        assert_eq!(estimate_literals(&[7u8; 10], None, lazy, true), 1);
+        assert_eq!(estimate_literals(&skew(63), None, lazy, true), 63);
+        assert_eq!(estimate_literals(&skew(64), None, lazy, true), 26);
+        for (len, expected) in [
+            (128usize, 24usize),
+            (255, 39),
+            (256, 46),
+            (1023, 141),
+            (1024, 143),
+            (16383, 2062),
+            (16384, 2064),
+        ] {
+            assert_eq!(
+                estimate_literals(&pattern(len), None, lazy, true),
+                expected,
+                "len {len}"
+            );
+        }
+        let uni: Vec<u8> = (0..128usize).map(|i| (i % 32) as u8).collect();
+        assert_eq!(estimate_literals(&uni, None, lazy, true), 128);
+        let slight: Vec<u8> = (0..64usize)
+            .map(|i| if i < 5 { 0 } else { 1 + ((i - 5) % 12) as u8 })
+            .collect();
+        assert_eq!(estimate_literals(&slight, None, lazy, true), 40);
+        // Boundary of `largest <= (litSize >> 7) + 4` at 128 bytes: 4 is raw, 5 is raw,
+        // 6 has to be attempted and compresses below the input size.
+        let mk = |top: usize| -> Vec<u8> {
+            let mut v = alloc::vec![0u8; top];
+            let mut s = 1u8;
+            while v.len() < 128 {
+                v.push(s);
+                s = if s == 25 { 1 } else { s + 1 };
+            }
+            v
+        };
+        assert_eq!(estimate_literals(&mk(5), None, lazy, true), 128);
+        let six = mk(6);
+        let six_est = estimate_literals(&six, None, lazy, true);
+        assert!(
+            six_est < 128,
+            "largest 6 must pass the heuristic, got {}",
+            six_est
+        );
+
+        let s2000 = skew(2000);
+        let prev_same = HuffmanTable::build_from_data(&s2000);
+        let uni2000: Vec<u8> = (0..2000usize).map(|i| (i % 256) as u8).collect();
+        let prev_bad = HuffmanTable::build_from_data(&uni2000);
+        assert_eq!(estimate_literals(&s2000, None, lazy, true), 448);
+        assert_eq!(estimate_literals(&s2000, Some(&prev_same), lazy, true), 438);
+        assert_eq!(estimate_literals(&s2000, Some(&prev_bad), lazy, true), 448);
+        let s300 = skew(300);
+        let prev_same300 = HuffmanTable::build_from_data(&s300);
+        assert_eq!(estimate_literals(&s300, None, lazy, true), 83);
+        assert_eq!(
+            estimate_literals(&s300, Some(&prev_same300), lazy, true),
+            73
+        );
+        // A valid table that is worse than the fresh one is rejected by the outer `&&`,
+        // not accepted through the second disjunct (`hSize + 12 >= srcSize`).
+        let uniform_letters: Vec<u8> = (0..2000usize).map(|i| b'A' + (i % 8) as u8).collect();
+        let prev_uniform = HuffmanTable::build_from_data(&uniform_letters);
+        let mut s300_counts = [0u32; 256];
+        for &b in &s300 {
+            s300_counts[b as usize] += 1;
+        }
+        let s300_max = s300_counts.iter().rposition(|&c| c != 0).unwrap();
+        assert!(prev_uniform.validate(&s300_counts, s300_max));
+        assert_eq!(
+            estimate_literals(&s300, Some(&prev_uniform), lazy, true),
+            83
+        );
+    }
+
+    #[test]
+    fn estimate_sequences_and_block_size_match_the_pinned_totals() {
+        let tables = crate::encoding::frame_compressor::FseTables::new();
+        let lazy = Strategy::Lazy { depth: 2 };
+        let one = alloc::vec![code(4, 0, 5, 0, 4, 2); 1];
+        let many: Vec<SeqCode> = (0..300usize)
+            .map(|i| {
+                code(
+                    (i % 5) as u8,
+                    0,
+                    (i % 3) as u8,
+                    0,
+                    (i % 7) as u8,
+                    (i % 2) as u8,
+                )
+            })
+            .collect();
+        let b128: Vec<SeqCode> = (0..128usize)
+            .map(|i| code((i % 4) as u8, 0, (i % 4) as u8, 0, (i % 6) as u8, 0))
+            .collect();
+        let b32512: Vec<SeqCode> = (0..0x7F00usize)
+            .map(|i| code((i % 3) as u8, 0, (i % 4) as u8, 0, (i % 5) as u8, 0))
+            .collect();
+        let lit = pattern(200);
+        let cases: [(&str, &[SeqCode], usize, usize); 4] = [
+            ("one", &one, 2, 38),
+            ("many", &many, 292, 328),
+            ("b128", &b128, 119, 155),
+            ("b32512", &b32512, 24679, 24715),
+        ];
+        for (name, codes, seq_expected, block_expected) in cases {
+            let hist = Histograms::of(codes);
+            assert_eq!(
+                estimate_sequences(&hist, codes, &tables, lazy),
+                seq_expected,
+                "{name}"
+            );
+            assert_eq!(
+                estimate_block_size(&lit, codes, &tables, None, lazy, true),
+                block_expected,
+                "{name}"
+            );
+        }
+        let empty = Histograms::of(&[]);
+        assert_eq!(estimate_sequences(&empty, &[], &tables, lazy), 1);
+
+        // Offset codes up to 28 may use the predefined table; 29 disables it.
+        let pattern_of: Vec<u8> = {
+            let mut v = Vec::new();
+            for _ in 0..30 {
+                for s in 0..=23usize {
+                    let n = if (6..=8).contains(&s) { 2 } else { 1 };
+                    for _ in 0..n {
+                        v.push(s as u8);
+                    }
+                }
+                for s in 24..=28usize {
+                    v.push(s as u8);
+                }
+            }
+            v
+        };
+        let cs2: Vec<SeqCode> = pattern_of.iter().map(|&s| code(1, 0, 1, 0, s, 0)).collect();
+        let h2 = Histograms::of(&cs2);
+        assert_eq!(estimate_sequences(&h2, &cs2, &tables, lazy), 580);
+        let mut cs3 = cs2.clone();
+        for c in &mut cs3 {
+            if c.of == 28 {
+                c.of = 29;
+            }
+        }
+        let h3 = Histograms::of(&cs3);
+        assert_eq!(estimate_sequences(&h3, &cs3, &tables, lazy), 601);
+    }
+
+    #[test]
+    fn estimate_chunk_and_target_splits_have_exact_boundaries() {
+        let tables = crate::encoding::frame_compressor::FseTables::new();
+        let lazy = Strategy::Lazy { depth: 2 };
+        let cs = alloc::vec![code(2, 0, 3, 0, 4, 0); 5];
+        let lits = skew(30);
+        assert_eq!(
+            estimate_chunk(
+                0,
+                cs.len(),
+                &[0, 2, 4, 6, 8, 10],
+                &lits,
+                &cs,
+                &tables,
+                None,
+                lazy,
+                true,
+            ),
+            35
+        );
+        assert_eq!(
+            estimate_chunk(
+                0,
+                4,
+                &[0, 2, 4, 6, 8, 10],
+                &lits,
+                &cs,
+                &tables,
+                None,
+                lazy,
+                true,
+            ),
+            13
+        );
+
+        let codes: Vec<SeqCode> = (0..20usize)
+            .map(|i| code((i % 3) as u8, 0, (i % 2) as u8, 0, 4, 1))
+            .collect();
+        let lits = skew(400);
+        let offsets: Vec<usize> = (0..=codes.len()).map(|i| i * 10).collect();
+        assert_eq!(
+            estimate_block_size(&lits, &codes, &tables, None, lazy, true),
+            122
+        );
+        assert_eq!(
+            derive_target_splits(400, &lits, &codes, &tables, None, lazy, &offsets, true, 0),
+            (1..20).collect::<Vec<u32>>()
+        );
+        assert_eq!(
+            derive_target_splits(400, &lits, &codes, &tables, None, lazy, &offsets, true, 20),
+            alloc::vec![7u32, 14]
+        );
+        assert!(
+            derive_target_splits(400, &lits, &codes, &tables, None, lazy, &offsets, true, 121)
+                .is_empty()
+        );
+        // `total <= target` and `total >= block_src_len` are the two ways to emit one block.
+        assert!(
+            derive_target_splits(400, &lits, &codes, &tables, None, lazy, &offsets, true, 122)
+                .is_empty()
+        );
+        assert!(
+            derive_target_splits(122, &lits, &codes, &tables, None, lazy, &offsets, true, 20)
+                .is_empty()
+        );
+        assert!(
+            derive_target_splits(0, &lits, &codes, &tables, None, lazy, &offsets, true, 20)
+                .is_empty()
+        );
+        // Two codes are enough to split; one is not.
+        assert_eq!(
+            derive_target_splits(
+                400,
+                &lits,
+                &codes[..2],
+                &tables,
+                None,
+                lazy,
+                &[0, 10, 20],
+                true,
+                0
+            ),
+            alloc::vec![1u32]
+        );
+        assert!(derive_target_splits(
+            400,
+            &lits,
+            &codes[..1],
+            &tables,
+            None,
+            lazy,
+            &[0, 10],
+            true,
+            20
+        )
+        .is_empty());
+        // A source position exactly at the budget cuts there, and the next cut restarts there.
+        let mut cut_offsets = alloc::vec![0usize, 65, 70];
+        cut_offsets.extend(71..=87usize);
+        assert_eq!(
+            derive_target_splits(
+                400,
+                &lits,
+                &codes,
+                &tables,
+                None,
+                lazy,
+                &cut_offsets,
+                true,
+                20
+            ),
+            alloc::vec![1u32]
+        );
+    }
+
+    fn split_codes(count: usize, quarters: usize) -> (Vec<SeqCode>, Vec<u8>, Vec<usize>) {
+        let syms = *b"ABCD";
+        let mut codes = Vec::new();
+        let mut lits = Vec::new();
+        for i in 0..count {
+            let q = if quarters <= 2 {
+                if i < count / 2 {
+                    0
+                } else {
+                    1
+                }
+            } else {
+                i / (count / quarters)
+            };
+            codes.push(code((q as u8) + 1, 0, (q as u8) + 1, 0, 4, 1));
+            lits.extend(core::iter::repeat_n(syms[q], 20));
+        }
+        let offsets = (0..=count).map(|i| i * 20).collect();
+        (codes, lits, offsets)
+    }
+
+    #[test]
+    fn derive_splits_helper_recurses_and_respects_both_limits() {
+        let tables = crate::encoding::frame_compressor::FseTables::new();
+        let (codes4, lits4, offs4) = split_codes(700, 4);
+        assert_eq!(
+            derive_block_splits(
+                &lits4,
+                &codes4,
+                &tables,
+                None,
+                Strategy::BtUltra2,
+                &offs4,
+                true
+            ),
+            alloc::vec![175u32, 350, 525]
+        );
+        let (codes3, lits3, offs3) = split_codes(300, 2);
+        assert_eq!(
+            derive_block_splits(
+                &lits3,
+                &codes3,
+                &tables,
+                None,
+                Strategy::BtUltra2,
+                &offs3,
+                true
+            ),
+            alloc::vec![150u32]
+        );
+        assert!(derive_block_splits(
+            &lits3[..299 * 20],
+            &codes3[..299],
+            &tables,
+            None,
+            Strategy::BtUltra2,
+            &offs3[..300],
+            true
+        )
+        .is_empty());
+
+        // The sequence cap is checked before and after the left recursion.
+        let mut full = alloc::vec![999u32; MAX_NB_BLOCK_SPLITS];
+        derive_splits_helper(
+            &mut full,
+            0,
+            700,
+            &offs4,
+            &lits4,
+            &codes4,
+            &tables,
+            None,
+            Strategy::BtUltra2,
+            true,
+        );
+        assert_eq!(full.len(), MAX_NB_BLOCK_SPLITS);
+
+        let mut almost = alloc::vec![999u32; MAX_NB_BLOCK_SPLITS - 1];
+        derive_splits_helper(
+            &mut almost,
+            0,
+            700,
+            &offs4,
+            &lits4,
+            &codes4,
+            &tables,
+            None,
+            Strategy::BtUltra2,
+            true,
+        );
+        assert_eq!(almost.len(), MAX_NB_BLOCK_SPLITS);
+        assert_eq!(
+            *almost.last().unwrap(),
+            175,
+            "the left recursion filled the last slot"
+        );
+        assert!(
+            !almost.contains(&350),
+            "the post-recursion check must stop before the right half"
+        );
+    }
+
+    #[test]
+    fn choose_table_covers_every_cost_comparison_branch() {
+        fn kind(mode: &FseTableMode<'_>) -> &'static str {
+            match mode {
+                FseTableMode::Rle(_) => "rle",
+                FseTableMode::Predefined(_) => "pre",
+                FseTableMode::RepeateLast(_) => "rep",
+                FseTableMode::Encoded(_) => "enc",
+            }
+        }
+        // Snapshot helper returning (kind, description-bytes) without borrowing the inputs.
+        #[allow(clippy::too_many_arguments)]
+        fn run(
+            previous: Option<&crate::fse::fse_encoder::FSETable>,
+            repeat: FseRepeat,
+            default: Option<&crate::fse::fse_encoder::FSETable>,
+            default_log: u8,
+            codes: &[SeqCode],
+            max_log: u8,
+            compare: bool,
+            mult: usize,
+        ) -> (&'static str, usize) {
+            let mut counts = [0u32; 256];
+            let mut most_frequent = 0;
+            for code in codes {
+                counts[code.ll as usize] += 1;
+                most_frequent = most_frequent.max(counts[code.ll as usize]);
+            }
+            let stream = Stream {
+                codes,
+                counts: &counts,
+                most_frequent,
+                first: codes.first().map_or(0, |c| c.ll),
+                last: codes.last().map_or(0, |c| c.ll),
+            };
+            let mode = choose_table(
+                previous,
+                repeat,
+                default,
+                default_log,
+                &stream,
+                max_log,
+                compare,
+                mult,
+                &mut None,
+            );
+            let desc = match &mode {
+                FseTableMode::Encoded(t) => table_description_bytes(t),
+                _ => 0,
+            };
+            (kind(&mode), desc)
+        }
+
+        let default = build_table_from_data([0u8, 0, 1, 1, 2, 3, 4, 5].iter().copied(), 6, false);
+        let skew_codes: Vec<SeqCode> = (0..300)
+            .map(|i| code(if i % 10 == 0 { 1 } else { 0 }, 0, 0, 0, 0, 0))
+            .collect();
+        let prev_skew = build_table_from_data(skew_codes.iter().map(|c| c.ll), 9, false);
+        let prev_bad = build_table_from_data([0u8, 0, 1, 1, 2, 3, 4, 5].iter().copied(), 9, false);
+        let default_match = build_table_from_data(skew_codes.iter().map(|c| c.ll), 6, false);
+
+        assert_eq!(
+            run(
+                Some(&prev_bad),
+                FseRepeat::Check,
+                Some(&default_match),
+                6,
+                &skew_codes,
+                9,
+                true,
+                9
+            )
+            .0,
+            "pre",
+            "the matching default wins over both repeat and encoded"
+        );
+        assert_eq!(
+            run(
+                Some(&prev_bad),
+                FseRepeat::Check,
+                Some(&default),
+                6,
+                &skew_codes,
+                9,
+                true,
+                9
+            )
+            .0,
+            "enc"
+        );
+        assert_eq!(
+            run(
+                Some(&prev_skew),
+                FseRepeat::Check,
+                Some(&default),
+                6,
+                &skew_codes,
+                9,
+                true,
+                9
+            )
+            .0,
+            "rep",
+            "the matching previous table wins over the encoded table"
+        );
+        assert_eq!(
+            run(
+                Some(&prev_skew),
+                FseRepeat::None,
+                Some(&default),
+                6,
+                &skew_codes,
+                9,
+                true,
+                9
+            )
+            .0,
+            "enc",
+            "a closed repeat must not be offered"
+        );
+        assert_eq!(
+            run(
+                None,
+                FseRepeat::None,
+                Some(&default),
+                6,
+                &skew_codes,
+                9,
+                true,
+                9
+            )
+            .0,
+            "enc"
+        );
+        // A previous table missing symbol 1 cannot encode the stream: repeat is None,
+        // and the matching default wins.
+        let prev_miss = build_table_from_data([0u8, 2, 2, 2].iter().copied(), 9, false);
+        assert_eq!(
+            run(
+                Some(&prev_miss),
+                FseRepeat::Check,
+                Some(&default_match),
+                6,
+                &skew_codes,
+                9,
+                true,
+                9
+            )
+            .0,
+            "pre"
+        );
+
+        let valid999: Vec<SeqCode> = (0..999)
+            .map(|i| code([1u8, 2, 3][i % 3], 0, 0, 0, 0, 0))
+            .collect();
+        let valid1000: Vec<SeqCode> = (0..1000)
+            .map(|i| code([1u8, 2, 3][i % 3], 0, 0, 0, 0, 0))
+            .collect();
+        let prev_valid = build_table_from_data([1u8, 2, 3].iter().copied(), 9, false);
+        let def_valid = build_table_from_data([1u8, 2, 3].iter().copied(), 6, false);
+        assert_eq!(
+            run(
+                Some(&prev_valid),
+                FseRepeat::Valid,
+                Some(&def_valid),
+                6,
+                &valid999,
+                9,
+                false,
+                9
+            )
+            .0,
+            "rep"
+        );
+        assert_eq!(
+            run(
+                Some(&prev_valid),
+                FseRepeat::Valid,
+                Some(&def_valid),
+                6,
+                &valid1000,
+                9,
+                false,
+                9
+            )
+            .0,
+            "enc"
+        );
+        assert_eq!(
+            run(
+                None,
+                FseRepeat::Valid,
+                Some(&def_valid),
+                6,
+                &valid999,
+                9,
+                false,
+                9
+            )
+            .0,
+            "enc"
+        );
+        assert_eq!(
+            run(
+                Some(&prev_valid),
+                FseRepeat::Check,
+                Some(&def_valid),
+                6,
+                &valid999,
+                9,
+                false,
+                9
+            )
+            .0,
+            "enc"
+        );
+
+        let d71: Vec<SeqCode> = (0..71)
+            .map(|i| code([1u8, 2, 3][i % 3], 0, 0, 0, 0, 0))
+            .collect();
+        let d72: Vec<SeqCode> = (0..72)
+            .map(|i| code([1u8, 2, 3][i % 3], 0, 0, 0, 0, 0))
+            .collect();
+        assert_eq!(
+            run(
+                None,
+                FseRepeat::None,
+                Some(&def_valid),
+                6,
+                &d71,
+                9,
+                false,
+                9
+            )
+            .0,
+            "pre"
+        );
+        assert_eq!(
+            run(
+                None,
+                FseRepeat::None,
+                Some(&def_valid),
+                6,
+                &d72,
+                9,
+                false,
+                9
+            )
+            .0,
+            "enc"
+        );
+
+        let mut mf4 = alloc::vec![code(0, 0, 0, 0, 0, 0); 4];
+        for s in 1..=124u8 {
+            mf4.push(code(s, 0, 0, 0, 0, 0));
+        }
+        let mut mf3 = alloc::vec![code(0, 0, 0, 0, 0, 0); 3];
+        for s in 1..=125u8 {
+            mf3.push(code(s, 0, 0, 0, 0, 0));
+        }
+        assert_eq!(
+            run(
+                None,
+                FseRepeat::None,
+                Some(&def_valid),
+                6,
+                &mf4,
+                9,
+                false,
+                9
+            )
+            .0,
+            "enc"
+        );
+        assert_eq!(
+            run(
+                None,
+                FseRepeat::None,
+                Some(&def_valid),
+                6,
+                &mf3,
+                9,
+                false,
+                9
+            )
+            .0,
+            "pre"
+        );
+
+        let two_same = alloc::vec![code(7, 0, 0, 0, 0, 0); 2];
+        let three_same = alloc::vec![code(7, 0, 0, 0, 0, 0); 3];
+        let one_same = alloc::vec![code(7, 0, 0, 0, 0, 0); 1];
+        assert_eq!(
+            run(
+                None,
+                FseRepeat::None,
+                Some(&def_valid),
+                6,
+                &one_same,
+                9,
+                false,
+                9
+            )
+            .0,
+            "pre"
+        );
+        assert_eq!(
+            run(
+                None,
+                FseRepeat::None,
+                Some(&def_valid),
+                6,
+                &two_same,
+                9,
+                false,
+                9
+            )
+            .0,
+            "pre"
+        );
+        assert_eq!(
+            run(
+                None,
+                FseRepeat::None,
+                Some(&def_valid),
+                6,
+                &three_same,
+                9,
+                false,
+                9
+            )
+            .0,
+            "rle"
+        );
+        assert_eq!(
+            run(None, FseRepeat::None, None, 6, &two_same, 9, false, 9).0,
+            "rle"
+        );
+
+        // A symbol at 255 must be seen by the `max` scan.
+        let mut high255: Vec<SeqCode> = (0..72)
+            .map(|i| code([255u8, 1, 2][i % 3], 0, 0, 0, 0, 0))
+            .collect();
+        high255.push(code(255, 0, 0, 0, 0, 0));
+        assert_eq!(
+            run(
+                None,
+                FseRepeat::None,
+                Some(&def_valid),
+                6,
+                &high255,
+                9,
+                true,
+                9
+            )
+            .0,
+            "pre"
+        );
+        let mut symbols = alloc::vec![0u8; 100];
+        symbols.extend(core::iter::repeat_n(255u8, 900));
+        let mut probs255 = [0i32; 256];
+        probs255[0] = 1;
+        probs255[255] = 63;
+        let default255 = build_table_from_probabilities(&probs255, 6);
+        let codes255: Vec<SeqCode> = symbols.iter().map(|&s| code(s, 0, 0, 0, 0, 0)).collect();
+        assert_eq!(
+            run(
+                None,
+                FseRepeat::None,
+                Some(&default255),
+                6,
+                &codes255,
+                9,
+                true,
+                9
+            )
+            .0,
+            "pre"
+        );
+    }
+
+    #[test]
+    fn cached_or_built_reuses_only_on_an_exact_key() {
+        let mut counts = [0u32; 256];
+        counts[0] = 3;
+        counts[1] = 2;
+        let codes = alloc::vec![code(0, 0, 2, 0, 1, 0); 5];
+        let table_a = build_table_from_probabilities(&[2, 1, 1], 2);
+        let table_b = build_table_from_probabilities(&[1, 1, 2], 2);
+        assert_eq!(table_a.probability(0), 2);
+        assert_eq!(table_b.probability(0), 1);
+        let stream = Stream {
+            codes: &codes,
+            counts: &counts,
+            most_frequent: 3,
+            first: 0,
+            last: 1,
+        };
+
+        let case = |change: fn(&mut [u32; 256], &mut u8, &mut u8)| {
+            let mut key_counts = counts;
+            let mut key_max_log = 9u8;
+            let mut key_last = 1u8;
+            change(&mut key_counts, &mut key_max_log, &mut key_last);
+            let changed = Stream {
+                codes: &codes,
+                counts: &key_counts,
+                most_frequent: 3,
+                first: 0,
+                last: key_last,
+            };
+            let calls = core::cell::Cell::new(0u32);
+            let mut cache = None;
+            let first = cached_or_built(&stream, 9, &mut cache, || {
+                calls.set(calls.get() + 1);
+                table_a.clone()
+            });
+            let second = cached_or_built(&stream, 9, &mut cache, || {
+                calls.set(calls.get() + 1);
+                table_b.clone()
+            });
+            assert_eq!(calls.get(), 1, "same key must hit");
+            assert_eq!(second.probability(0), table_a.probability(0));
+            let _ = first;
+            let third = cached_or_built(&changed, key_max_log, &mut cache, || {
+                calls.set(calls.get() + 1);
+                table_b.clone()
+            });
+            assert_eq!(calls.get(), 2, "changed key must rebuild");
+            assert_eq!(third.probability(0), table_b.probability(0));
+        };
+        case(|c, _, _| c[2] = 1);
+        case(|_, m, _| *m = 8);
+        case(|_, _, l| *l = 2);
+    }
+
+    #[test]
+    fn compress_literals_covers_raw_rle_valid_and_table_choices() {
+        let lazy = Strategy::Lazy { depth: 2 };
+        let mut cache = None;
+        let (table, out) =
+            run_literals(b"abc", 1, None, HufRepeat::None, &mut cache, lazy, 0, false);
+        assert!(table.is_none());
+        assert_eq!(out, alloc::vec![0x18, 0x61, 0x62, 0x63]);
+
+        let (table, out) = run_literals(
+            &pattern(100),
+            1,
+            None,
+            HufRepeat::None,
+            &mut cache,
+            Strategy::Fast,
+            1,
+            true,
+        );
+        assert!(table.is_none());
+        assert_eq!(out.len(), 102);
+        assert_eq!(&out[..2], &[0x44, 0x06]);
+        let (table, out) = run_literals(&[], 1, None, HufRepeat::None, &mut cache, lazy, 0, true);
+        assert!(table.is_none());
+        assert_eq!(out, alloc::vec![0x00]);
+
+        let (table, out) = run_literals(
+            &[7u8; 7],
+            1,
+            None,
+            HufRepeat::None,
+            &mut cache,
+            Strategy::BtUltra2,
+            0,
+            true,
+        );
+        assert!(table.is_none());
+        assert_eq!(out, alloc::vec![0x38, 7, 7, 7, 7, 7, 7, 7]);
+        let (table, out) = run_literals(
+            &[7u8; 8],
+            1,
+            None,
+            HufRepeat::None,
+            &mut cache,
+            Strategy::BtUltra2,
+            0,
+            true,
+        );
+        assert!(table.is_none());
+        assert_eq!(out, alloc::vec![0x41, 0x07]);
+        let (table, out) = run_literals(
+            &[7u8; 5],
+            1,
+            None,
+            HufRepeat::Valid,
+            &mut cache,
+            Strategy::BtUltra2,
+            0,
+            true,
+        );
+        assert!(table.is_none());
+        assert_eq!(out, alloc::vec![0x28, 7, 7, 7, 7, 7]);
+        let (table, out) = run_literals(
+            &[7u8; 6],
+            1,
+            None,
+            HufRepeat::Valid,
+            &mut cache,
+            Strategy::BtUltra2,
+            0,
+            true,
+        );
+        assert!(table.is_none());
+        assert_eq!(out, alloc::vec![0x31, 0x07]);
+        let (table, out) = run_literals(
+            &[b'Z'; 64],
+            1,
+            None,
+            HufRepeat::None,
+            &mut cache,
+            lazy,
+            0,
+            true,
+        );
+        assert!(table.is_none());
+        assert_eq!(out, alloc::vec![0x05, 0x04, b'Z']);
+
+        let ab = pattern(64);
+        let last_ab = HuffmanTable::build_from_data(&ab);
+        let all_a = alloc::vec![b'A'; 16];
+        let mut c = None;
+        let (table, out) = run_literals(
+            &all_a,
+            1,
+            Some(&last_ab),
+            HufRepeat::Valid,
+            &mut c,
+            Strategy::Greedy,
+            0,
+            true,
+        );
+        assert!(table.is_none());
+        assert_eq!(out, alloc::vec![0x03, 0xc1, 0x00, 0x00, 0x00, 0x01]);
+        let mut c = None;
+        let (table, out) = run_literals(
+            &all_a,
+            1,
+            Some(&last_ab),
+            HufRepeat::Valid,
+            &mut c,
+            Strategy::Lazy { depth: 1 },
+            0,
+            true,
+        );
+        assert!(table.is_none());
+        assert_eq!(out, alloc::vec![0x81, 0x41]);
+
+        // `huf_repeat == Valid` is part of `valid_prefer_repeat`: Check must take RLE.
+        let mut c = None;
+        let (_, out) = run_literals(
+            &[b'A'; 64],
+            1,
+            Some(&last_ab),
+            HufRepeat::Check,
+            &mut c,
+            Strategy::Greedy,
+            0,
+            true,
+        );
+        assert_eq!(out, alloc::vec![0x05, 0x04, b'A']);
+        // Length above 1024 also disables the valid-table shortcut.
+        let mut c = None;
+        let (_, out) = run_literals(
+            &[b'A'; 1025],
+            1,
+            Some(&last_ab),
+            HufRepeat::Valid,
+            &mut c,
+            Strategy::Greedy,
+            0,
+            true,
+        );
+        assert_eq!(out, alloc::vec![0x15, 0x40, b'A']);
+        // With a valid repeat the histogram heuristic must not override it.
+        let four = alloc::vec![b'A', b'B', b'C', b'D'].repeat(4);
+        let last_four = HuffmanTable::build_from_data(&four);
+        let mut c = None;
+        let (_, out) = run_literals(
+            &four[..16],
+            1,
+            Some(&last_four),
+            HufRepeat::Valid,
+            &mut c,
+            Strategy::Greedy,
+            0,
+            true,
+        );
+        assert_ne!(out[0] & 3, 0, "a treeless compressed section, not raw");
+
+        // Suspect-uncompressible sampling: first/last 4096 largest totals 68 vs 69.
+        let make_sample = |top: usize| -> Vec<u8> {
+            let mut v = alloc::vec![0u8; top];
+            let mut s = 1u8;
+            while v.len() < 4096 {
+                v.push(s);
+                s = if s == 255 { 1 } else { s + 1 };
+            }
+            v.extend(core::iter::repeat_n(b'A', 32768));
+            v.extend(alloc::vec![0u8; top]);
+            let mut s = 1u8;
+            while v.len() < 40960 {
+                v.push(s);
+                s = if s == 255 { 1 } else { s + 1 };
+            }
+            v
+        };
+        let sample68 = make_sample(34);
+        let sample69 = make_sample(35);
+        assert_eq!(largest_count(&sample68[..4096]), 34);
+        assert_eq!(largest_count(&sample68[40960 - 4096..]), 34);
+        let mut c = None;
+        let (_, out) = run_literals(&sample68, 0, None, HufRepeat::None, &mut c, lazy, 0, true);
+        assert_eq!(out.len(), 40963);
+        assert!(c.is_none());
+        let mut c = None;
+        let (table, out) = run_literals(&sample69, 0, None, HufRepeat::None, &mut c, lazy, 0, true);
+        assert!(table.is_some());
+        assert_eq!(out.len(), 13296);
+        assert!(c.is_some());
+        let mut c = None;
+        let (table, out) = run_literals(
+            &sample68,
+            0,
+            None,
+            HufRepeat::None,
+            &mut c,
+            Strategy::Lazy { depth: 2 },
+            0,
+            true,
+        );
+        assert!(table.is_none());
+        assert_eq!(out.len(), 40963);
+        // A block with plenty of sequences skips the sample and compresses.
+        let mut sample_cyc: Vec<u8> = (0..4096usize).map(|i| (i % 256) as u8).collect();
+        sample_cyc.extend(core::iter::repeat_n(b'A', 32768));
+        sample_cyc.extend((0..4096usize).map(|i| (i % 256) as u8));
+        let mut c = None;
+        let (table, out) = run_literals(
+            &sample_cyc,
+            3000,
+            None,
+            HufRepeat::None,
+            &mut c,
+            lazy,
+            0,
+            true,
+        );
+        assert!(table.is_some());
+        assert_eq!(out.len(), 13302);
+        assert!(c.is_some());
+
+        // Histogram heuristic boundary at 4096 bytes: largest 36 raw, 37 proceeds.
+        let make_hist = |top: usize| -> Vec<u8> {
+            let mut v = alloc::vec![0u8; top];
+            let mut s = 1u8;
+            while v.len() < 4096 {
+                v.push(s);
+                s = if s == 255 { 1 } else { s + 1 };
+            }
+            v
+        };
+        let h36 = make_hist(36);
+        let h37 = make_hist(37);
+        let mut c = None;
+        let (_, out) = run_literals(&h36, 1000, None, HufRepeat::None, &mut c, lazy, 0, true);
+        assert_eq!(out.len(), 4099);
+        assert!(c.is_none());
+        let mut c = None;
+        let (_, out) = run_literals(&h37, 1000, None, HufRepeat::None, &mut c, lazy, 0, true);
+        assert_eq!(out.len(), 4099);
+        assert!(c.is_some());
+
+        // Reusing a worse previous table vs building a new one.
+        let skew2000 = skew(2000);
+        let prev_bad = HuffmanTable::build_from_data(
+            &(0..2000usize).map(|i| (i % 256) as u8).collect::<Vec<_>>(),
+        );
+        let prev_same = HuffmanTable::build_from_data(&skew2000);
+        let mut c = None;
+        let (table, out) = run_literals(
+            &skew2000,
+            1000,
+            Some(&prev_bad),
+            HufRepeat::Check,
+            &mut c,
+            Strategy::BtUltra2,
+            0,
+            true,
+        );
+        assert!(table.is_some());
+        assert_eq!(out.len(), 452);
+        assert_eq!(&out[..6], &[0x0a, 0x7d, 0x00, 0x07, 0x09, 0xd0]);
+        let mut c = None;
+        let (table, out) = run_literals(
+            &skew2000,
+            1000,
+            Some(&prev_same),
+            HufRepeat::Check,
+            &mut c,
+            Strategy::BtUltra2,
+            0,
+            true,
+        );
+        assert!(table.is_none());
+        assert_eq!(out.len(), 442);
+        assert_eq!(&out[..6], &[0x0b, 0x7d, 0xd8, 0x06, 0x6c, 0x00]);
+
+        let skew300 = skew(300);
+        let prev_same300 = HuffmanTable::build_from_data(&skew300);
+        let mut c = None;
+        let (table, out) = run_literals(
+            &skew300,
+            100,
+            Some(&prev_same300),
+            HufRepeat::Check,
+            &mut c,
+            Strategy::Lazy { depth: 2 },
+            0,
+            true,
+        );
+        assert!(table.is_none());
+        assert_eq!(out.len(), 76);
+        assert_eq!(&out[..6], &[0xc7, 0x52, 0x12, 0x11, 0x00, 0x11]);
+
+        let prev_bad300 = HuffmanTable::build_from_data(
+            &(0..300usize).map(|i| (i % 256) as u8).collect::<Vec<_>>(),
+        );
+        let mut c = None;
+        let (table, out) = run_literals(
+            &skew300,
+            100,
+            Some(&prev_bad300),
+            HufRepeat::Check,
+            &mut c,
+            Strategy::Greedy,
+            0,
+            true,
+        );
+        assert!(table.is_none());
+        assert_eq!(out.len(), 302);
+        assert_eq!(&out[..6], &[0xc4, 0x12, 0x42, 0x41, 0x41, 0x41]);
+        assert!(
+            c.is_some(),
+            "the table was built and the payload rolled back to raw"
+        );
+        let mut c = None;
+        let (table, out) = run_literals(
+            &skew300,
+            100,
+            Some(&prev_bad300),
+            HufRepeat::Check,
+            &mut c,
+            Strategy::Lazy { depth: 1 },
+            0,
+            true,
+        );
+        assert!(table.is_some());
+        assert_eq!(out.len(), 86);
+        assert_eq!(&out[..6], &[0xc6, 0xd2, 0x14, 0x09, 0xd0, 0x67]);
+
+        // Size-format boundaries and the single-stream rule.
+        for (len, expected_len, prefix) in [
+            (255usize, 68usize, [0xf2u8, 0x4f, 0x10, 0x09, 0xd0, 0x67]),
+            (256, 75, [0x06, 0x10, 0x12, 0x09, 0xd0, 0x67]),
+            (1023, 239, [0xf6, 0x3f, 0x3b, 0x09, 0xd0, 0x67]),
+            (1024, 240, [0x0a, 0x40, 0xb0, 0x03, 0x09, 0xd0]),
+        ] {
+            let data = skew(len);
+            let mut c = None;
+            let (table, out) =
+                run_literals(&data, 1000, None, HufRepeat::None, &mut c, lazy, 0, true);
+            assert!(table.is_some());
+            assert_eq!(out.len(), expected_len, "len {len}");
+            assert_eq!(&out[..6], &prefix, "len {len}");
+        }
+        let d300 = skew(300);
+        let mut c = None;
+        let (table, out) = run_literals(&d300, 1000, None, HufRepeat::None, &mut c, lazy, 0, true);
+        assert!(table.is_some());
+        assert_eq!(out.len(), 86);
+        assert_eq!(&out[..6], &[0xc6, 0xd2, 0x14, 0x09, 0xd0, 0x67]);
+        let mut c = None;
+        let (table, out) = run_literals(
+            &d300,
+            1000,
+            Some(&last_ab),
+            HufRepeat::Valid,
+            &mut c,
+            Strategy::BtUltra2,
+            0,
+            true,
+        );
+        assert!(table.is_some());
+        assert_eq!(out.len(), 78);
+        assert_eq!(&out[..6], &[0xc2, 0xd2, 0x12, 0x09, 0xd0, 0x67]);
+    }
+
+    #[test]
+    fn compress_literals_extra_edges_for_floor_preference_and_format() {
+        let lazy = Strategy::Lazy { depth: 2 };
+        // Fast target_length 0 is the positive level 1 row and must still compress.
+        let mut c = None;
+        let (table, out) = run_literals(
+            &pattern(100),
+            1,
+            None,
+            HufRepeat::None,
+            &mut c,
+            Strategy::Fast,
+            0,
+            true,
+        );
+        assert!(table.is_some());
+        assert_eq!(out[0] & 3, 2);
+        assert!(out.len() < 100);
+
+        // Below the strategy floor: 32 bytes are raw for lazy (floor 64), and the cache must
+        // not have been touched because the early return happens before any table build.
+        for strategy in [Strategy::Greedy, Strategy::Lazy { depth: 1 }, lazy] {
+            let mut c = None;
+            let (table, out) = run_literals(
+                &skew(32),
+                1,
+                None,
+                HufRepeat::None,
+                &mut c,
+                strategy,
+                0,
+                true,
+            );
+            assert!(table.is_none(), "{:?}", strategy);
+            assert!(c.is_none(), "{:?}", strategy);
+            assert_eq!(out.len(), 34, "{strategy:?}");
+            assert_eq!(out[0] & 3, 0, "{strategy:?}");
+        }
+
+        // Above 1024 literals `prefer_repeat` is off even for greedy.
+        let skew2000 = skew(2000);
+        let prev_bad = HuffmanTable::build_from_data(
+            &(0..2000usize).map(|i| (i % 256) as u8).collect::<Vec<_>>(),
+        );
+        let mut c = None;
+        let (table, out) = run_literals(
+            &skew2000,
+            1000,
+            Some(&prev_bad),
+            HufRepeat::Check,
+            &mut c,
+            Strategy::Greedy,
+            0,
+            true,
+        );
+        assert!(table.is_some());
+        assert_eq!(out[0] & 3, 2);
+
+        // The optimal-depth path must not reuse a cached description belonging to another table.
+        let data_a = skew(500);
+        let mut c = None;
+        let _ = run_literals(&data_a, 100, None, HufRepeat::None, &mut c, lazy, 0, true);
+        assert!(c.as_ref().unwrap().description.is_some());
+        let data_b = pattern(700);
+        let fresh = {
+            let mut cc = None;
+            let (_, out) = run_literals(
+                &data_b,
+                100,
+                None,
+                HufRepeat::None,
+                &mut cc,
+                Strategy::BtUltra2,
+                0,
+                true,
+            );
+            out
+        };
+        let with_cache = {
+            let (_, out) = run_literals(
+                &data_b,
+                100,
+                None,
+                HufRepeat::None,
+                &mut c,
+                Strategy::BtUltra2,
+                0,
+                true,
+            );
+            out
+        };
+        assert_eq!(with_cache, fresh);
+
+        // A literals section of 16384 bytes uses the 18-bit four-stream size format.
+        let big = skew(16384);
+        let mut c = None;
+        let (table, out) = run_literals(&big, 10000, None, HufRepeat::None, &mut c, lazy, 0, true);
+        assert!(table.is_some());
+        assert!(out.len() < 16384);
+        assert_eq!(out[0] & 0x0f, 0x0e, "type 2 and size format 3");
+
+        // Valid repeat and exactly 1024 literals is not the single-stream form.
+        let d1024 = skew(1024);
+        let mut c = None;
+        let (table, out) = run_literals(
+            &d1024,
+            1000,
+            None,
+            HufRepeat::Valid,
+            &mut c,
+            Strategy::BtUltra2,
+            0,
+            true,
+        );
+        assert!(table.is_some());
+        assert_eq!(out[0] & 0x0f, 0x0a, "type 2 and size format 2");
+
+        // Nearly flat 256-symbol histograms at level 19 build tables whose payload is within
+        // `minGain` of the run: the optimal-depth path rolls them back to raw.
+        for (n, top) in [(2048usize, 21usize), (4096, 37), (8192, 69)] {
+            let rem = n - top;
+            let mut flat = alloc::vec![0u8; top];
+            for symbol in 1..=255u8 {
+                let count = rem / 255 + usize::from((symbol as usize) <= rem % 255);
+                flat.extend(core::iter::repeat_n(symbol, count));
+            }
+            assert_eq!(flat.len(), n);
+            let mut c = None;
+            let (table, out) = run_literals(
+                &flat,
+                1000,
+                None,
+                HufRepeat::None,
+                &mut c,
+                Strategy::BtUltra2,
+                0,
+                true,
+            );
+            assert!(table.is_none(), "n {}", n);
+            let raw_header = if n <= 4095 { 2 } else { 3 };
+            assert_eq!(out.len(), n + raw_header, "n {}", n);
+            assert_eq!(
+                out[0] & 3,
+                0,
+                "raw literals after the minGain rollback at n {n}"
+            );
+        }
+
+        // Between 8192 and 40960 bytes the sampling heuristic does not run.
+        let mut mid = Vec::new();
+        mid.extend((0..4096usize).map(|i| (i % 256) as u8));
+        mid.extend(core::iter::repeat_n(b'A', 12000 - 8192));
+        mid.extend((0..4096usize).map(|i| (i % 256) as u8));
+        let mut c = None;
+        let (table, out) = run_literals(&mid, 0, None, HufRepeat::None, &mut c, lazy, 0, true);
+        assert!(table.is_some());
+        assert!(c.is_some());
+        assert!(out.len() < 12000);
+    }
+
+    #[test]
+    fn compress_literals_frame_cache_hits_only_its_exact_histogram() {
+        let lazy = Strategy::Lazy { depth: 2 };
+        let skew4: Vec<u8> = (0..200usize)
+            .map(|i| {
+                if i % 10 == 0 {
+                    1 + ((i / 10) % 3) as u8
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let mut counts = [0u32; 256];
+        for &b in &skew4 {
+            counts[b as usize] += 1;
+        }
+        let max_symbol = counts.iter().rposition(|&c| c != 0).unwrap();
+        let sentinel = HuffmanTable::build_from_data(&[0u8, 1, 2, 3].repeat(10));
+        let fresh = {
+            let mut c = None;
+            let (_, out) = run_literals(&skew4, 100, None, HufRepeat::None, &mut c, lazy, 0, true);
+            out
+        };
+        let hit = {
+            let mut c = Some(HuffmanFrameCache {
+                counts,
+                max_symbol,
+                table: sentinel.clone(),
+                description: None,
+            });
+            let (_, out) = run_literals(&skew4, 100, None, HufRepeat::None, &mut c, lazy, 0, true);
+            out
+        };
+        assert_ne!(hit, fresh, "the cache hit must use the cached table");
+
+        // One key field changed must miss and rebuild.
+        let mut wrong_counts = counts;
+        wrong_counts[0] += 1;
+        let mismatch_counts = {
+            let mut c = Some(HuffmanFrameCache {
+                counts: wrong_counts,
+                max_symbol,
+                table: sentinel.clone(),
+                description: None,
+            });
+            let (_, out) = run_literals(&skew4, 100, None, HufRepeat::None, &mut c, lazy, 0, true);
+            out
+        };
+        assert_eq!(mismatch_counts, fresh);
+        let mismatch_max = {
+            let mut c = Some(HuffmanFrameCache {
+                counts,
+                max_symbol: max_symbol + 1,
+                table: sentinel,
+                description: None,
+            });
+            let (_, out) = run_literals(&skew4, 100, None, HufRepeat::None, &mut c, lazy, 0, true);
+            out
+        };
+        assert_eq!(mismatch_max, fresh);
+    }
+
+    struct MockMatcher {
+        space: Vec<u8>,
+        lits: Vec<u8>,
+        seqs: Vec<(usize, usize, u32)>,
+        tail: usize,
+    }
+
+    impl crate::encoding::Matcher for MockMatcher {
+        fn get_next_space(&mut self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn get_last_space(&mut self) -> &[u8] {
+            &self.space
+        }
+        fn commit_space(&mut self, space: Vec<u8>) {
+            self.space = space;
+        }
+        fn skip_matching(&mut self) {}
+        fn start_matching(
+            &mut self,
+            mut handle: impl for<'a> FnMut(crate::encoding::Sequence<'a>),
+        ) {
+            let mut pos = 0usize;
+            for &(ll, ml, of) in &self.seqs {
+                let slice = &self.lits[pos..pos + ll];
+                pos += ll;
+                handle(crate::encoding::Sequence::Triple {
+                    literals: slice,
+                    offset: 4,
+                    match_len: ml,
+                    off_base: Some(of),
+                });
+            }
+            if self.tail > 0 {
+                handle(crate::encoding::Sequence::Literals {
+                    literals: &self.lits[pos..pos + self.tail],
+                });
+            }
+        }
+        fn reset(&mut self, _level: crate::encoding::CompressionLevel) {}
+        fn window_size(&self) -> u64 {
+            1 << 20
+        }
+    }
+
+    fn mock_state(
+        level: i32,
+        matcher: MockMatcher,
+        blocks_written: u32,
+    ) -> crate::encoding::frame_compressor::CompressState<MockMatcher> {
+        use crate::encoding::frame_compressor::{CompressState, FseTables};
+        use crate::encoding::offset_history::INITIAL_REP_OFFSETS;
+        use crate::encoding::parameters::CompressionParameters;
+        let level = crate::encoding::CompressionLevel::numeric(level);
+        let parameters = CompressionParameters::for_size(level, Some(1 << 20));
+        CompressState {
+            matcher,
+            parameters,
+            last_huff_table: None,
+            huf_repeat: HufRepeat::None,
+            huff_cache: None,
+            fse_cache: [None, None, None],
+            fse_tables: FseTables::new(),
+            rep_offsets: INITIAL_REP_OFFSETS,
+            rep_start: INITIAL_REP_OFFSETS,
+            literals: Vec::new(),
+            sequences: Vec::new(),
+            codes: Vec::new(),
+            src_size: Some(1 << 20),
+            compressed_literals: true,
+            history: None,
+            dictionary_id: None,
+            dictionary_table_hash_log: None,
+            dictionary_table_chain_log: None,
+            dictionary_parameters: None,
+            blocks_written,
+            target_c_block_size: 0,
+            ldm_hash_log: 0,
+            ldm_min_match: 0,
+            ldm_bucket_size_log: 0,
+            ldm_hash_rate_log: 0,
+        }
+    }
+
+    #[test]
+    fn compress_block_split_writes_each_block_shape_directly() {
+        // Below seven bytes: raw block, returned length is the block written.
+        let m = MockMatcher {
+            space: b"abcdef".to_vec(),
+            lits: Vec::new(),
+            seqs: Vec::new(),
+            tail: 0,
+        };
+        let mut st = mock_state(19, m, 0);
+        let mut out = alloc::vec![0xaa, 0xbb];
+        assert_eq!(compress_block_split(&mut st, true, &mut out), Some(9));
+        assert_eq!(
+            out,
+            alloc::vec![0xaa, 0xbb, 0x31, 0x00, 0x00, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66]
+        );
+
+        // Seven bytes is past the raw floor.
+        let m = MockMatcher {
+            space: b"abcdefg".to_vec(),
+            lits: b"a".to_vec(),
+            seqs: alloc::vec![(1, 6, 4)],
+            tail: 0,
+        };
+        let mut st = mock_state(19, m, 0);
+        let mut out = Vec::new();
+        assert_eq!(compress_block_split(&mut st, true, &mut out), None);
+
+        // One usable compressed block.
+        let lits = b"HelloHelloHelloHelloHelloHelloHello".to_vec();
+        let m = MockMatcher {
+            space: lits.clone(),
+            lits: lits.clone(),
+            seqs: alloc::vec![(3, 5, 4)],
+            tail: lits.len() - 3,
+        };
+        let mut st = mock_state(19, m, 0);
+        let mut out = Vec::new();
+        assert_eq!(compress_block_split(&mut st, false, &mut out), None);
+        assert_eq!(out.len(), 28);
+        assert_eq!(&out[..8], &[0xcc, 0x00, 0x00, 0x32, 0x42, 0x04, 0x07, 0xe0]);
+        assert_eq!(st.rep_offsets, [1, 1, 4]);
+
+        // A non-all-equal block after the first stays compressed.
+        let lits = pattern(40);
+        let m = MockMatcher {
+            space: lits.clone(),
+            lits: lits.clone(),
+            seqs: alloc::vec![(1, 3, 4)],
+            tail: lits.len() - 1 - 3,
+        };
+        let mut st = mock_state(19, m, 1);
+        let mut out = Vec::new();
+        let ret = compress_block_split(&mut st, false, &mut out);
+        assert_eq!(ret, None);
+        assert_eq!((out[0] >> 1) & 3, 2, "compressed block type");
+
+        // Single-block raw path: literals do not fit under minGain.
+        let raw: Vec<u8> = (0..100usize).map(|i| (i * 37 + 11) as u8).collect();
+        let m = MockMatcher {
+            space: raw.clone(),
+            lits: raw.clone(),
+            seqs: Vec::new(),
+            tail: raw.len(),
+        };
+        let mut st = mock_state(19, m, 0);
+        let mut out = Vec::new();
+        assert_eq!(compress_block_split(&mut st, false, &mut out), None);
+        assert_eq!(out.len(), 103);
+        assert_eq!((out[0] >> 1) & 3, 0, "raw block type");
+        assert_eq!(&out[3..], &raw[..]);
+
+        // RLE after the first block; the first block is never RLE.
+        let rle_output = |blocks_written: u32, last: bool, compressed_literals: bool| {
+            let m = MockMatcher {
+                space: alloc::vec![0u8; 100],
+                lits: alloc::vec![0u8],
+                seqs: alloc::vec![(1, 99, 4)],
+                tail: 0,
+            };
+            let mut st = mock_state(19, m, blocks_written);
+            st.compressed_literals = compressed_literals;
+            let mut out = Vec::new();
+            let ret = compress_block_split(&mut st, last, &mut out);
+            (ret, out, st.rep_offsets)
+        };
+        let (ret, out, rep) = rle_output(1, true, true);
+        assert_eq!(ret, None);
+        assert_eq!(out, alloc::vec![0x23, 0x03, 0x00, 0x00]);
+        assert_eq!(rep, crate::encoding::offset_history::INITIAL_REP_OFFSETS);
+        let (ret, out, rep) = rle_output(1, false, false);
+        assert_eq!(ret, None);
+        assert_eq!(out, alloc::vec![0x22, 0x03, 0x00, 0x00]);
+        assert_eq!(rep, crate::encoding::offset_history::INITIAL_REP_OFFSETS);
+        let (ret, out, _) = rle_output(0, false, true);
+        assert_eq!(ret, None);
+        assert_eq!(
+            (out[0] >> 1) & 3,
+            2,
+            "first block must be compressed, not RLE"
+        );
+
+        // Target-compressed-block-size path splits and returns the written length.
+        let lits: Vec<u8> = (0..340usize)
+            .map(|i| {
+                if i % 4 != 0 {
+                    b'A'
+                } else {
+                    b'B' + ((i / 4) % 7) as u8
+                }
+            })
+            .collect();
+        let seqs: Vec<(usize, usize, u32)> = (0..20).map(|_| (17usize, 3usize, 4u32)).collect();
+        let src: Vec<u8> = (0..400usize).map(|i| i as u8).collect();
+        let m = MockMatcher {
+            space: src,
+            lits,
+            seqs,
+            tail: 0,
+        };
+        let mut st = mock_state(19, m, 0);
+        st.target_c_block_size = 20;
+        let mut out = alloc::vec![0xaa];
+        assert_eq!(compress_block_split(&mut st, true, &mut out), Some(150));
+        assert_eq!(out.len(), 151);
+        assert_eq!(out[0], 0xaa);
+        assert_eq!(
+            &out[1..11],
+            &[0x1c, 0x01, 0x00, 0x42, 0x44, 0x06, 0x09, 0xd0, 0x67, 0x0c]
+        );
+        assert_eq!(st.rep_offsets, [1, 1, 1]);
+
+        // The post-block splitter with 350 sequences recurses once at the midpoint.
+        let lits: Vec<u8> = (0..350usize)
+            .flat_map(|i| core::iter::repeat_n(if i < 175 { b'X' } else { b'Y' }, 17))
+            .collect();
+        let seqs: Vec<(usize, usize, u32)> = (0..350).map(|_| (17usize, 3usize, 4u32)).collect();
+        let m = MockMatcher {
+            space: alloc::vec![b'Q'; 350 * 20],
+            lits,
+            seqs,
+            tail: 0,
+        };
+        let mut st = mock_state(19, m, 0);
+        let mut out = Vec::new();
+        assert_eq!(compress_block_split(&mut st, true, &mut out), Some(156));
+        assert_eq!(out.len(), 156);
+        assert_eq!(
+            &out[..10],
+            &[0x5c, 0x02, 0x00, 0xf5, 0xb9, 0x58, 0x80, 0xaf, 0x54, 0x10]
+        );
+        assert_eq!(st.rep_offsets, [1, 1, 1]);
+    }
+
+    #[test]
+    fn a_raw_partition_resolves_repeat_codes_against_the_decoder_history() {
+        // The first partition's literals are incompressible so it goes out raw, which resets
+        // the decoder's repeat history without undoing the encoder's. The next partition's
+        // repeat code must therefore be rewritten to a full offset.
+        let mut lits: Vec<u8> = (0..17usize).map(|i| (i * 37 + 13) as u8).collect();
+        lits.extend(core::iter::repeat_n(b'A', 19 * 17));
+        let mut seqs: Vec<(usize, usize, u32)> = alloc::vec![(17usize, 3usize, 4u32)];
+        seqs.push((17, 3, 2));
+        for _ in 0..18 {
+            seqs.push((17, 3, 1));
+        }
+        let mut src: Vec<u8> = (0..20usize).map(|i| (i * 53 + 7) as u8).collect();
+        src.extend(core::iter::repeat_n(b'A', 19 * 20));
+        let m = MockMatcher {
+            space: src,
+            lits,
+            seqs,
+            tail: 0,
+        };
+        let mut st = mock_state(19, m, 0);
+        st.target_c_block_size = 1;
+        let mut out = Vec::new();
+        let ret = compress_block_split(&mut st, true, &mut out);
+        assert!(ret.unwrap() > 0);
+        assert_eq!(
+            out[..3],
+            [0xa0, 0x00, 0x00],
+            "first partition is raw, 20 bytes"
+        );
+        assert_eq!(
+            st.rep_offsets,
+            [1, 1, 4],
+            "the second partition's repeat code was rewritten to the full offset 4"
+        );
+    }
+}

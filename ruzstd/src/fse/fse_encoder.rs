@@ -980,11 +980,11 @@ mod normalization {
     /// table log past what the input can describe.
     #[test]
     fn the_minimum_table_log_is_the_smaller_of_the_two_bounds() {
-        // highbit32(1000) + 1 = 10, highbit32(255) + 2 = 9 -> the alphabet wins.
+        // highbit(1000) + 1 = 10, highbit(255) + 2 = 9 -> the alphabet wins.
         assert_eq!(9, fse_min_table_log(1000, 255));
-        // Both give 3: highbit32(4) + 1 = 3, highbit32(3) + 2 = 3.
+        // Both give 3: highbit(4) + 1 = 3, highbit(3) + 2 = 3.
         assert_eq!(3, fse_min_table_log(4, 3));
-        // A large source does not raise it: highbit32(1 << 20) + 1 = 21, the alphabet gives 3.
+        // A large source does not raise it: highbit(1 << 20) + 1 = 21, the alphabet gives 3.
         assert_eq!(3, fse_min_table_log(1 << 20, 2));
         // One symbol, no bits to name it: 1 from the source, 2 from the alphabet.
         assert_eq!(1, fse_min_table_log(1, 0));

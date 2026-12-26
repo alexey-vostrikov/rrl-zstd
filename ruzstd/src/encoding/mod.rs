@@ -508,6 +508,15 @@ pub trait Matcher {
     /// matches inside the dictionary. A matcher with no search of its own has nothing to seed.
     fn seed_dictionary(&mut self, _content: &[u8]) {}
 
+    /// The CDict's `hashLog`, when the bytes seeded by [`Self::seed_dictionary`] came from a
+    /// formatted `-D` and the reference would attach its tables rather than copy them.
+    ///
+    /// The attached dictionary's table is addressed with `hashLog + 8` bits; its width belongs to
+    /// the CDict, which was resolved for the dictionary size, and can differ from the working
+    /// context's `hashLog` after the source-only adjustment. A matcher without a dictionary table
+    /// ignores this.
+    fn set_dictionary_table_hash_log(&mut self, _hash_log: u32) {}
+
     /// `ZSTD_CCtx_refPrefix`: bytes appended as a *non-contiguous* history.
     ///
     /// The reference loads a prefix into the window exactly as it loads a dictionary, but the

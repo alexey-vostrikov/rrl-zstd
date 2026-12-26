@@ -213,6 +213,7 @@ fn write_payload<M: Matcher>(
         literals,
         codes.len(),
         state.last_huff_table.as_ref(),
+        state.huf_repeat,
         &mut state.huff_cache,
         state.parameters.strategy,
         state.parameters.target_length.unwrap_or(0),
@@ -221,6 +222,9 @@ fn write_payload<M: Matcher>(
     );
     if let Some(table) = lit_result {
         state.last_huff_table.replace(table);
+        // A table this block built is `Check` for the next one; a table it reused keeps the mode
+        // it had (`Valid` from a dictionary stays valid), and raw/RLE literals leave both alone.
+        state.huf_repeat = crate::encoding::frame_compressor::HufRepeat::Check;
     }
 
     // sequences section
@@ -268,6 +272,7 @@ fn write_payload<M: Matcher>(
         };
         let ll_mode = choose_table(
             state.fse_tables.ll_previous.as_ref(),
+            state.fse_tables.ll_repeat,
             Some(&*state.fse_tables.ll_default),
             LL_DEFAULT_LOG,
             &Stream {
@@ -284,6 +289,7 @@ fn write_payload<M: Matcher>(
         );
         let ml_mode = choose_table(
             state.fse_tables.ml_previous.as_ref(),
+            state.fse_tables.ml_repeat,
             Some(&*state.fse_tables.ml_default),
             ML_DEFAULT_LOG,
             &Stream {
@@ -306,6 +312,7 @@ fn write_payload<M: Matcher>(
             .then_some(&*state.fse_tables.of_default);
         let of_mode = choose_table(
             state.fse_tables.of_previous.as_ref(),
+            state.fse_tables.of_repeat,
             of_default,
             OF_DEFAULT_LOG,
             &Stream {
@@ -333,23 +340,35 @@ fn write_payload<M: Matcher>(
         // reference cancels its repeat mode on `Predefined` and `Rle`, and a decoder
         // that tracks the same way must see the same state.
         match ll_mode {
-            FseTableMode::Encoded(table) => state.fse_tables.ll_previous = Some(table),
+            FseTableMode::Encoded(table) => {
+                state.fse_tables.ll_previous = Some(table);
+                state.fse_tables.ll_repeat = crate::encoding::frame_compressor::FseRepeat::Check;
+            }
             FseTableMode::Predefined(_) | FseTableMode::Rle(_) => {
-                state.fse_tables.ll_previous = None
+                state.fse_tables.ll_previous = None;
+                state.fse_tables.ll_repeat = crate::encoding::frame_compressor::FseRepeat::None;
             }
             FseTableMode::RepeateLast(_) => {}
         }
         match ml_mode {
-            FseTableMode::Encoded(table) => state.fse_tables.ml_previous = Some(table),
+            FseTableMode::Encoded(table) => {
+                state.fse_tables.ml_previous = Some(table);
+                state.fse_tables.ml_repeat = crate::encoding::frame_compressor::FseRepeat::Check;
+            }
             FseTableMode::Predefined(_) | FseTableMode::Rle(_) => {
-                state.fse_tables.ml_previous = None
+                state.fse_tables.ml_previous = None;
+                state.fse_tables.ml_repeat = crate::encoding::frame_compressor::FseRepeat::None;
             }
             FseTableMode::RepeateLast(_) => {}
         }
         match of_mode {
-            FseTableMode::Encoded(table) => state.fse_tables.of_previous = Some(table),
+            FseTableMode::Encoded(table) => {
+                state.fse_tables.of_previous = Some(table);
+                state.fse_tables.of_repeat = crate::encoding::frame_compressor::FseRepeat::Check;
+            }
             FseTableMode::Predefined(_) | FseTableMode::Rle(_) => {
-                state.fse_tables.of_previous = None
+                state.fse_tables.of_previous = None;
+                state.fse_tables.of_repeat = crate::encoding::frame_compressor::FseRepeat::None;
             }
             FseTableMode::RepeateLast(_) => {}
         }
@@ -971,6 +990,7 @@ fn ncount_bits(table: &FSETable) -> usize {
 #[allow(clippy::too_many_arguments)]
 fn choose_table<'a>(
     previous: Option<&'a FSETable>,
+    repeat_mode: crate::encoding::frame_compressor::FseRepeat,
     default: Option<&'a FSETable>,
     default_log: u8,
     stream: &Stream<'_>,
@@ -1026,7 +1046,14 @@ fn choose_table<'a>(
             let basic = cross_entropy_cost(default, default_log, stream.counts, max);
             // `ERROR(GENERIC)` in the reference is a huge number, so an unusable repeat
             // simply loses every comparison; `None` says the same thing.
-            let repeat = previous.and_then(|table| fse_bit_cost(table, stream.counts, max));
+            // `ZSTD_selectEncodingType`: a repeat is only priced when `repeatMode` is not
+            // `None`. After a block writes its own table the mode is `Check`, so the next
+            // block may still repeat; after a default or RLE table it is `None`, so it may not.
+            let repeat = if repeat_mode == crate::encoding::frame_compressor::FseRepeat::None {
+                None
+            } else {
+                previous.and_then(|table| fse_bit_cost(table, stream.counts, max))
+            };
             match repeat {
                 Some(repeat) if basic <= repeat && basic <= compressed => {
                     return FseTableMode::Predefined(default)
@@ -1053,6 +1080,14 @@ fn choose_table<'a>(
             }));
         }
 
+        // Below `ZSTD_lazy` the reference repeats a table only when `ZSTD_dictNCountRepeat`
+        // marked it valid - which in 1.6.0 only a formatted dictionary does. This branch used to
+        // have no repeat at all because such a table could not exist; now it can.
+        if repeat_mode == crate::encoding::frame_compressor::FseRepeat::Valid && nb_seq < 1000 {
+            if let Some(previous) = previous {
+                return FseTableMode::RepeateLast(previous);
+            }
+        }
         // `dynamicFse_nbSeq_min` = `((1 << defaultLog) * (10 - strategy)) >> 3`. The
         // multiplier is the reference's hedge against building a table for a block that
         // cannot repay its description, and it shrinks as the strategy gets slower
@@ -1411,6 +1446,7 @@ fn compress_literals(
     literals: &[u8],
     num_sequences: usize,
     last_table: Option<&huff0_encoder::HuffmanTable>,
+    huf_repeat: crate::encoding::frame_compressor::HufRepeat,
     frame_cache: &mut Option<HuffmanFrameCache>,
     strategy: crate::encoding::parameters::Strategy,
     target_length: u32,
@@ -1483,7 +1519,13 @@ fn compress_literals(
     //
     // The comparison is `<`, not `<=`: a run of exactly the threshold is attempted.
     let shift = core::cmp::min(9 - strategy.reference_index(), 3);
-    let min_lit_size = 8usize << shift;
+    // `ZSTD_minLiteralsToCompress`: a dictionary-valid table lowers the floor from 64 to 6,
+    // because reusing it costs only the treeless header.
+    let min_lit_size = if huf_repeat == crate::encoding::frame_compressor::HufRepeat::Valid {
+        6
+    } else {
+        8usize << shift
+    };
     if literals.len() < min_lit_size {
         raw_literals(literals, writer);
         return None;
@@ -1612,10 +1654,15 @@ fn compress_literals(
     }
 
     // `ZSTD_compressLiterals` picks a single stream below 256 literals; the jump
-    // table of the 4-stream mode costs 6 bytes and buys nothing at this size.
+    // table of the 4-stream mode costs 6 bytes and buys nothing at this size. A valid dictionary
+    // table forces the single-stream form up to the 1 KiB header boundary (`if (repeat ==
+    // HUF_repeat_valid && lhSize == 3) singleStream = 1`).
+    let single_stream = literals.len() < 256
+        || (huf_repeat == crate::encoding::frame_compressor::HufRepeat::Valid
+            && literals.len() < 1024);
     let (size_format, size_bits) = match literals.len() {
-        0..256 => (0b00u8, 10),
-        256..1024 => (0b01, 10),
+        _ if single_stream => (0b00u8, 10),
+        0..1024 => (0b01, 10),
         1024..16384 => (0b10, 14),
         16384..262144 => (0b11, 18),
         _ => unimplemented!("too many literals"),
@@ -1844,6 +1891,7 @@ fn estimate_sequences(
 
     let ll_mode = choose_table(
         fse_tables.ll_previous.as_ref(),
+        fse_tables.ll_repeat,
         Some(&*fse_tables.ll_default),
         LL_DEFAULT_LOG,
         &Stream {
@@ -1860,6 +1908,7 @@ fn estimate_sequences(
     );
     let ml_mode = choose_table(
         fse_tables.ml_previous.as_ref(),
+        fse_tables.ml_repeat,
         Some(&*fse_tables.ml_default),
         ML_DEFAULT_LOG,
         &Stream {
@@ -1876,6 +1925,7 @@ fn estimate_sequences(
     );
     let of_mode = choose_table(
         fse_tables.of_previous.as_ref(),
+        fse_tables.of_repeat,
         of_default,
         OF_DEFAULT_LOG,
         &Stream {

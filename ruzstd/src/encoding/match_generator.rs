@@ -692,6 +692,31 @@ fn fast_hash(buf: &[u8], at: usize, mls: usize, hlog: u32) -> usize {
     (((value << (64 - shift)).wrapping_mul(prime)) >> (64 - hlog)) as usize
 }
 
+/// `ZSTD_compressBlock_fast_dictMatchState_generic`'s dictionary probe: slot and tag.
+///
+/// The dictionary table is addressed with `hashLog + ZSTD_SHORT_CACHE_TAG_BITS`; a zero slot is
+/// empty, otherwise the low eight bits are the tag and the rest is the absolute position. A tag
+/// mismatch rejects the candidate before any bytes are compared, exactly as
+/// `ZSTD_comparePackedTags` does.
+fn fast_dict_candidate(
+    buf: &[u8],
+    at: usize,
+    mls: usize,
+    total_hlog: u32,
+    dict_table: &[u32],
+) -> Option<usize> {
+    if dict_table.is_empty() || at + FAST_HASH_READ > buf.len() {
+        return None;
+    }
+    const TAG_BITS: u32 = 8;
+    let hash_and_tag = fast_hash(buf, at, mls, total_hlog) as u32;
+    let packed = dict_table[(hash_and_tag >> TAG_BITS) as usize];
+    if packed == 0 || (packed & ((1 << TAG_BITS) - 1)) != (hash_and_tag & ((1 << TAG_BITS) - 1)) {
+        return None;
+    }
+    Some((packed >> TAG_BITS) as usize)
+}
+
 /// The constants of [`fast_hash`] for one key length, hoisted out of a hot loop.
 ///
 /// `fast_hash` reads `mls` as an argument, so every call re-runs the `match` that picks the
@@ -1467,6 +1492,16 @@ struct FastWindow {
     /// Absolute position of `buf[0]`.
     dropped: usize,
     table: Vec<u32>,
+    /// The attached dictionary's own table, in `ZSTD_dictMatchState` form.
+    ///
+    /// `ZSTD_CCtx_loadDictionary` builds a CDict (`ZSTD_initLocalDict`) and, for a small source,
+    /// attaches it instead of copying its tables. The dictionary's positions then live in a second
+    /// table with `ZSTD_SHORT_CACHE_TAG_BITS` tag bits, which the source's own table never
+    /// overwrites, and the block compressor probes it only when its source candidate is invalid.
+    /// Empty for a raw prefix (`ZSTD_CCtx_refPrefix`), which is loaded into the working context.
+    dict_table: Vec<u32>,
+    /// Hash width of `dict_table`: `hlog + ZSTD_SHORT_CACHE_TAG_BITS`.
+    dict_hlog: u32,
     hlog: u32,
     /// Key length: the reference's `mls`, which it also uses as the minimum match.
     mls: usize,
@@ -1546,6 +1581,8 @@ impl FastWindow {
             buf: Vec::with_capacity(window_size + SLICE_SIZE),
             dropped: 0,
             table: alloc::vec![0u32; 1 << hlog],
+            dict_table: alloc::vec::Vec::new(),
+            dict_hlog: 0,
             hlog,
             mls,
             min_emit: mls,
@@ -1675,7 +1712,7 @@ impl FlatWindow<'_> {
     /// `ZSTD_ldm_fillFastTables`.
     fn fill(&mut self, to_abs: usize) {
         match self {
-            Self::Fast(fast) => MatchGenerator::fast_fill_in(fast, to_abs),
+            Self::Fast(fast) => MatchGenerator::fast_fill_in(fast, to_abs, false),
             Self::DFast(dfast) => MatchGenerator::dfast_fill_in(dfast, to_abs),
         }
     }
@@ -3343,17 +3380,21 @@ impl Matcher for MatchGeneratorDriver {
     /// The dictionary is history, and `load_dictionary_content` is where that history is appended
     /// without being searched as a block.
     fn seed_dictionary(&mut self, content: &[u8]) {
-        self.load_dictionary_content(content, false, true);
+        self.load_dictionary_content(content, false, true, true);
+    }
+
+    fn set_dictionary_table_hash_log(&mut self, hash_log: u32) {
+        self.match_generator.dictionary_table_hash_log = hash_log;
     }
 
     /// See [`Matcher::seed_prefix`]: the same bytes, but the source that follows opens a new
     /// segment and the prefix becomes its extDict.
     fn seed_prefix(&mut self, content: &[u8]) {
-        self.load_dictionary_content(content, true, true);
+        self.load_dictionary_content(content, true, true, false);
     }
 
     fn seed_history(&mut self, content: &[u8]) {
-        self.load_dictionary_content(content, false, false);
+        self.load_dictionary_content(content, false, false, false);
     }
 
     fn set_streaming_slides(&mut self, enabled: bool) {
@@ -3577,6 +3618,7 @@ impl MatchGeneratorDriver {
         content: &[u8],
         is_prefix: bool,
         as_dictionary: bool,
+        attach_cdict: bool,
     ) {
         if content.is_empty() {
             return;
@@ -3603,6 +3645,21 @@ impl MatchGeneratorDriver {
             // `dictionary_end` is invalidated, because it describes where the frame's own bytes
             // begin, not how far back a match may reach.
             self.match_generator.source_start = base + WINDOW_START_INDEX + len;
+        }
+        // Mark the span in the flat windows *before* the commit: `FastWindow::append` refuses to
+        // trim a buffer that holds a valid dictionary (`dict_end != 0`), and an attached CDict's
+        // working window can be far smaller than the dictionary (a 409-byte source, wlog 10,
+        // against 51 KiB). Marking it afterwards let the append cut the dictionary down to the
+        // window before the fill ever saw it.
+        if as_dictionary {
+            let end = WINDOW_START_INDEX + len;
+            if let Some(fast) = self.match_generator.fast.as_mut() {
+                fast.dict_low = fast.dropped + WINDOW_START_INDEX;
+                fast.dict_end = fast.dropped + end;
+            } else if let Some(dfast) = self.match_generator.dfast.as_mut() {
+                dfast.dict_low = dfast.dropped + WINDOW_START_INDEX;
+                dfast.dict_end = dfast.dropped + end;
+            }
         }
         self.commit_space(space);
         // The span announced before the commit stays as it was. Deriving it again from
@@ -3665,10 +3722,20 @@ impl MatchGeneratorDriver {
                 // The window still holds the whole dictionary, so a position in front of that
                 // suffix is reachable by offset but invisible to the search. Indexing the whole
                 // 2 MiB prefix at level 1 put entries in the table the reference never writes.
-                fast.next_to_update = end_abs
-                    .saturating_sub(self.match_generator.dict_table_cap)
-                    .max(fast.dropped + WINDOW_START_INDEX);
-                MatchGenerator::fast_fill_in(&mut fast, end_abs);
+                if attach_cdict && as_dictionary {
+                    // `ZSTD_CCtx_loadDictionary` is a CDict with its own match state. For a source
+                    // no larger than the strategy's attach cutoff the reference uses it in place:
+                    // the dictionary's positions are not copied into the working table at all,
+                    // and the first block's own table starts empty.
+                    let dict_start_abs = fast.dropped + WINDOW_START_INDEX;
+                    let cdict_hlog = self.match_generator.dictionary_table_hash_log;
+                    MatchGenerator::fast_fill_dict(&mut fast, dict_start_abs, end_abs, cdict_hlog);
+                } else {
+                    fast.next_to_update = end_abs
+                        .saturating_sub(self.match_generator.dict_table_cap)
+                        .max(fast.dropped + WINDOW_START_INDEX);
+                    MatchGenerator::fast_fill_in(&mut fast, end_abs, as_dictionary && !is_prefix);
+                }
                 // The whole dictionary is reachable while it is valid: see
                 // [`FastWindow::dict_low`]. The cursor ends past the dictionary, exactly the
                 // reference's `ms->nextToUpdate = iend - base` after the load.
@@ -4435,6 +4502,8 @@ pub(crate) struct MatchGenerator {
     /// while indexing all eight found a long match the reference never takes - a frame of 424 bytes
     /// against its 154 900.
     dict_table_cap: usize,
+    /// `hashLog` of the CDict a formatted dictionary produced, zero when there is none.
+    dictionary_table_hash_log: u32,
     /// Whether the reference's streaming input buffer is allowed to slide.
     ///
     /// The CLI's single-threaded path feeds a `window + blockSize` buffer that is refilled, so a
@@ -4550,6 +4619,7 @@ impl MatchGenerator {
             source_start: WINDOW_START_INDEX,
             job_ldm: None,
             dict_table_cap: usize::MAX,
+            dictionary_table_hash_log: 0,
         }
     }
 
@@ -5685,7 +5755,50 @@ impl MatchGenerator {
     /// the step position only - the two positions between are loaded for dictionaries alone. Like
     /// the reference's, this does not move `next_to_update`. Its loop bound is
     /// `for (; ip + fastHashFillStep < iend + 2; ...)` where `iend` is already `end - 8`.
-    fn fast_fill_in(fast: &mut FastWindow, to_abs: usize) {
+    /// `ZSTD_fillHashTableForCDict`: the dictionary's own table, tags included.
+    ///
+    /// The step positions are written unconditionally and the two between them only where the
+    /// slot is still empty. The hash is computed at `hashLog + ZSTD_SHORT_CACHE_TAG_BITS`; the low
+    /// eight bits are the tag the block compressor compares before it trusts a candidate, and the
+    /// high bits address the table. Keeping the tag is not cosmetic: without it a colliding entry
+    /// whose four bytes happen to match would be accepted where the reference discards it.
+    fn fast_fill_dict(fast: &mut FastWindow, start_abs: usize, to_abs: usize, cdict_hlog: u32) {
+        const FILL_STEP: usize = 3;
+        const TAG_BITS: u32 = 8;
+        const TAG_MASK: u32 = (1 << TAG_BITS) - 1;
+        let total_hlog = if cdict_hlog != 0 {
+            cdict_hlog
+        } else {
+            fast.hlog
+        } + TAG_BITS;
+        fast.dict_hlog = total_hlog;
+        fast.dict_table = alloc::vec![0u32; 1 << total_hlog];
+        let end = to_abs.saturating_sub(FAST_HASH_READ);
+        let mut at = start_abs;
+        while at + FILL_STEP < end + 2 {
+            let local = at - fast.dropped;
+            if local + FAST_HASH_READ > fast.buf.len() {
+                break;
+            }
+            let hash = fast_hash(&fast.buf, local, fast.mls, total_hlog) as u32;
+            fast.dict_table[(hash >> TAG_BITS) as usize] =
+                ((at as u32) << TAG_BITS) | (hash & TAG_MASK);
+            for p in 1..FILL_STEP {
+                let local = at + p - fast.dropped;
+                if local + FAST_HASH_READ > fast.buf.len() {
+                    break;
+                }
+                let hash = fast_hash(&fast.buf, local, fast.mls, total_hlog) as u32;
+                let slot = &mut fast.dict_table[(hash >> TAG_BITS) as usize];
+                if *slot == 0 {
+                    *slot = (((at + p) as u32) << TAG_BITS) | (hash & TAG_MASK);
+                }
+            }
+            at += FILL_STEP;
+        }
+    }
+
+    fn fast_fill_in(fast: &mut FastWindow, to_abs: usize, cdict_extra: bool) {
         const FILL_STEP: usize = 3;
         let end = to_abs.saturating_sub(FAST_HASH_READ);
         let mut at = fast.next_to_update.max(fast.dropped);
@@ -5700,6 +5813,22 @@ impl MatchGenerator {
             // Writing the raw position here made `fill` and `probe` disagree by one byte, and a
             // filled slot holding position 0 read back as "empty".
             fast.table[h] = (at + 1) as u32;
+            // `ZSTD_fillHashTableForCDict` (which is what `-D` builds before attaching or copying
+            // its tables): the two positions between the step positions are inserted only where
+            // the slot is still empty. A CCtx dictionary (`--patch-from`'s prefix) does not do
+            // this; the reference asserts `ZSTD_dtlm_fast` on that path and skips them.
+            if cdict_extra {
+                for p in 1..FILL_STEP {
+                    let local = at + p - fast.dropped;
+                    if local + FAST_HASH_READ > fast.buf.len() {
+                        break;
+                    }
+                    let h = fast_hash(&fast.buf, local, fast.mls, fast.hlog);
+                    if fast.table[h] == 0 {
+                        fast.table[h] = (at + p + 1) as u32;
+                    }
+                }
+            }
             at += FILL_STEP;
         }
     }
@@ -6888,6 +7017,8 @@ impl MatchGenerator {
             buf,
             dropped,
             mut table,
+            dict_table,
+            dict_hlog,
             hlog,
             mls,
             min_emit,
@@ -6989,6 +7120,15 @@ impl MatchGenerator {
             let mut anchor = start;
             let mut ip0 = start;
             let prefix_start = window_low;
+            // With an attached CDict the working table holds only the source's own positions:
+            // its floor is the source's first byte, not the dictionary's. A prefix keeps the old
+            // combined window, where the whole history is one addressable span.
+            let attach_dict = !dict_table.is_empty();
+            let source_floor = if attach_dict && dict_end != 0 {
+                dict_end - dropped
+            } else {
+                prefix_start
+            };
             // `ip0 += (ip0 == prefixStart)` in `ZSTD_compressBlock_fast_noDict_generic`.
             // `prefixStart` is `base + ZSTD_getLowestPrefixIndex(endIndex, windowLog)`, where
             // `endIndex` is the block's end, so the skip applies whenever a segment begins at
@@ -7169,12 +7309,37 @@ impl MatchGenerator {
                         // because its table origin sits two bytes before the source; ours does
                         // not, and reading a zeroed slot as position 0 invented a four-byte match
                         // at 679 777 on the 1 MB input that the reference never takes.
-                        let cand_at = match_raw
+                        let mut cand_at = match_raw
                             .checked_sub(1)
                             .and_then(|abs| abs.checked_sub(dropped));
-                        if cand_at.is_some_and(|at| {
-                            at >= prefix_start
+                        let mut from_dict = false;
+                        let source_ok = cand_at.is_some_and(|at| {
+                            at >= source_floor
                                 && at + 4 <= iend
+                                && read32(&buf, at) == read32(&buf, ip0)
+                        });
+                        if !source_ok && attach_dict {
+                            // The reference only consults the dictionary when its working-table
+                            // candidate is invalid (`if (matchIndex <= prefixStartIndex)`).
+                            if let Some(abs) =
+                                fast_dict_candidate(&buf, ip0, mls, dict_hlog, &dict_table)
+                            {
+                                let at = abs.saturating_sub(dropped);
+                                if abs > dict_low
+                                    && at + 4 <= iend
+                                    && read32(&buf, at) == read32(&buf, ip0)
+                                {
+                                    cand_at = Some(at);
+                                    from_dict = true;
+                                }
+                            }
+                        }
+                        if cand_at.is_some_and(|at| {
+                            at >= if from_dict {
+                                dict_low - dropped
+                            } else {
+                                source_floor
+                            } && at + 4 <= iend
                                 && read32(&buf, at) == read32(&buf, ip0)
                         }) {
                             let m0 = cand_at.unwrap();
@@ -7187,9 +7352,13 @@ impl MatchGenerator {
                             // With an extDict the floor is the candidate's own segment: a prefix
                             // candidate stops at `prefixStartIndex`, a dict candidate at
                             // `dictStartIndex` (`lowMatchPtr` in `zstd_fast.c`).
-                            let floor = match ed_prefix {
-                                Some(prefix) if dropped + m0 >= prefix => prefix - dropped,
-                                _ => prefix_start,
+                            let floor = if from_dict {
+                                dict_low - dropped
+                            } else {
+                                match ed_prefix {
+                                    Some(prefix) if dropped + m0 >= prefix => prefix - dropped,
+                                    _ => source_floor,
+                                }
                             };
                             while at > anchor && m0 > floor && buf[at - 1] == buf[m0 - 1] {
                                 at -= 1;
@@ -7224,21 +7393,48 @@ impl MatchGenerator {
                         // because its table origin sits two bytes before the source; ours does
                         // not, and reading a zeroed slot as position 0 invented a four-byte match
                         // at 679 777 on the 1 MB input that the reference never takes.
-                        let cand_at = match_raw
+                        let mut cand_at = match_raw
                             .checked_sub(1)
                             .and_then(|abs| abs.checked_sub(dropped));
-                        if cand_at.is_some_and(|at| {
-                            at >= prefix_start
+                        let mut from_dict = false;
+                        let source_ok = cand_at.is_some_and(|at| {
+                            at >= source_floor
                                 && at + 4 <= iend
+                                && read32(&buf, at) == read32(&buf, ip0)
+                        });
+                        if !source_ok && attach_dict {
+                            if let Some(abs) =
+                                fast_dict_candidate(&buf, ip0, mls, dict_hlog, &dict_table)
+                            {
+                                let at = abs.saturating_sub(dropped);
+                                if abs > dict_low
+                                    && at + 4 <= iend
+                                    && read32(&buf, at) == read32(&buf, ip0)
+                                {
+                                    cand_at = Some(at);
+                                    from_dict = true;
+                                }
+                            }
+                        }
+                        if cand_at.is_some_and(|at| {
+                            at >= if from_dict {
+                                dict_low - dropped
+                            } else {
+                                source_floor
+                            } && at + 4 <= iend
                                 && read32(&buf, at) == read32(&buf, ip0)
                         }) {
                             let m0 = cand_at.unwrap();
                             let mut at = ip0;
                             let mut m0 = m0;
                             let mut len = 4;
-                            let floor = match ed_prefix {
-                                Some(prefix) if dropped + m0 >= prefix => prefix - dropped,
-                                _ => prefix_start,
+                            let floor = if from_dict {
+                                dict_low - dropped
+                            } else {
+                                match ed_prefix {
+                                    Some(prefix) if dropped + m0 >= prefix => prefix - dropped,
+                                    _ => source_floor,
+                                }
                             };
                             while at > anchor && m0 > floor && buf[at - 1] == buf[m0 - 1] {
                                 at -= 1;
@@ -7388,6 +7584,8 @@ impl MatchGenerator {
             buf,
             dropped,
             table,
+            dict_table,
+            dict_hlog,
             hlog,
             mls,
             min_emit,

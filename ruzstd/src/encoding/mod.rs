@@ -38,6 +38,8 @@ pub(crate) mod util;
 
 mod frame_compressor;
 mod levels;
+/// Incremental compression: the same encoder, driven a block at a time.
+pub mod stream;
 /// Every sequence the encoder emits, in order, behind the `instrumentation` feature, re-exported for
 /// the `seqdump` example.
 #[cfg(feature = "instrumentation")]

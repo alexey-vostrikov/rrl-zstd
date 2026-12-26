@@ -1399,15 +1399,21 @@ impl Default for OptNode {
     }
 }
 
-/// Four bytes at `at` as a little-endian word.
+/// `N` bytes at `at` as a checked slice turned into an array.
 ///
-/// One four-byte load, not four bounds-checked byte loads: the four-index form cost 44 458 Ir on
-/// `acl-foreign-domains-111.bin` at level 1, more than the whole hash function, because each index
-/// carries its own check. The slice form checks the range once and the compiler turns the
-/// `try_into` into a single unaligned read, the same shape `read64` already had.
+/// One load, not `N` bounds-checked byte loads: each index carries its own check, and the four-index
+/// form cost 44 458 Ir on `acl-foreign-domains-111.bin` at level 1, more than the whole hash
+/// function. The slice form checks the range once and the compiler turns the `try_into` into a
+/// single unaligned read.
+#[inline(always)]
+fn read_word<const N: usize>(buf: &[u8], at: usize) -> [u8; N] {
+    <[u8; N]>::try_from(&buf[at..at + N]).expect("enough bytes")
+}
+
+/// Four bytes at `at` as a little-endian word.
 #[inline(always)]
 fn read32(buf: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(<[u8; 4]>::try_from(&buf[at..at + 4]).expect("four bytes"))
+    u32::from_le_bytes(read_word(buf, at))
 }
 
 /// Eight bytes at `at` as a little-endian word, the reference's `MEM_read64`.
@@ -1417,7 +1423,7 @@ fn read32(buf: &[u8], at: usize) -> u32 {
 /// rejects on its first differing byte inside the word.
 #[inline(always)]
 fn read64(buf: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(<[u8; 8]>::try_from(&buf[at..at + 8]).expect("eight bytes"))
+    u64::from_le_bytes(read_word(buf, at))
 }
 
 /// Length of the common prefix of `buf[a..end]` and `buf[b..end]`, eight bytes at a

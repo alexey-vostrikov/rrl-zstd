@@ -654,6 +654,14 @@ fn strerror(error: &io::Error) -> String {
     }
 }
 
+/// The `<path>: <strerror> ` prefix the CLI puts on a failed read.
+///
+/// Three readers used to build this string in an identical closure. Returning the closure from
+/// one place keeps the trailing space and the `strerror` trimming in one spot.
+fn path_error(path: &Path) -> impl FnOnce(io::Error) -> String + '_ {
+    move |error| format!("{}: {} ", path.display(), strerror(&error))
+}
+
 /// A file read through C's stream rather than the descriptor, because that is the interface the
 /// race tests interpose on.
 ///
@@ -1802,8 +1810,7 @@ struct LoadedDictionary {
 fn load_dictionary(path: &Path) -> Result<LoadedDictionary, String> {
     use ruzstd::decoding::Dictionary;
 
-    let raw = std::fs::read(path)
-        .map_err(|error| format!("{}: {} ", path.display(), strerror(&error)))?;
+    let raw = std::fs::read(path).map_err(path_error(path))?;
     // `MAGIC_NUM` is `0xEC30A437` little-endian, i.e. these four bytes in file order.
     if raw.len() >= 4 && raw[..4] == [0x37, 0xA4, 0x30, 0xEC] {
         // Formatted: the magic promises entropy tables and a content prefix, so a failure here is a
@@ -1831,7 +1838,7 @@ fn load_dictionary(path: &Path) -> Result<LoadedDictionary, String> {
 /// magic. Reading it through [`load_dictionary`] would strip those four bytes, which is a
 /// different prefix and therefore a different frame.
 fn load_patch(path: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|error| format!("{}: {} ", path.display(), strerror(&error)))
+    std::fs::read(path).map_err(path_error(path))
 }
 
 /// `FIO_highbit64(v) + 1` for a source size, i.e. the window log `--patch-from` derives.
@@ -1854,8 +1861,7 @@ fn patch_window_log(source_size: u64) -> u32 {
 fn load_dictionary_for_decoder(path: &Path) -> Result<ruzstd::decoding::Dictionary, String> {
     use ruzstd::decoding::Dictionary;
 
-    let raw = std::fs::read(path)
-        .map_err(|error| format!("{}: {} ", path.display(), strerror(&error)))?;
+    let raw = std::fs::read(path).map_err(path_error(path))?;
     if raw.len() >= 4 && raw[..4] == [0x37, 0xA4, 0x30, 0xEC] {
         return Dictionary::decode_dict(&raw)
             .map_err(|error| format!("{}: {}", path.display(), error));
@@ -2596,8 +2602,16 @@ fn decompress_inner(
         Detected::Lz4 => {
             #[cfg(feature = "lz4")]
             {
-                return decompress_lz4(options, input, reader, test_only, sink.as_deref(), pinned)
-                    .map(|()| Counts::default());
+                return decompress_whole(
+                    options,
+                    input,
+                    reader,
+                    test_only,
+                    sink.as_deref(),
+                    pinned,
+                    WholeFormat::Lz4,
+                )
+                .map(|()| Counts::default());
             }
             #[cfg(not(feature = "lz4"))]
             {
@@ -2610,8 +2624,16 @@ fn decompress_inner(
         Detected::Gzip => {
             #[cfg(feature = "zlib")]
             {
-                return decompress_gzip(options, input, reader, test_only, sink.as_deref(), pinned)
-                    .map(|()| Counts::default());
+                return decompress_whole(
+                    options,
+                    input,
+                    reader,
+                    test_only,
+                    sink.as_deref(),
+                    pinned,
+                    WholeFormat::Gzip,
+                )
+                .map(|()| Counts::default());
             }
             #[cfg(not(feature = "zlib"))]
             {
@@ -2849,20 +2871,30 @@ fn detect(head: &[u8]) -> Detected {
     Detected::Unknown
 }
 
-/// `-d`/`-t` for an lz4 frame.
+/// The slice decoders that `decompress_whole` can choose between.
+#[cfg(any(feature = "lz4", feature = "zlib"))]
+enum WholeFormat {
+    #[cfg(feature = "lz4")]
+    Lz4,
+    #[cfg(feature = "zlib")]
+    Gzip,
+}
+
+/// Read the whole input, decode it with the chosen slice decoder, and write the result.
 ///
-/// The whole input is read before decoding because the frame layer here takes a slice: an lz4
-/// frame is a container with per-block checksums, and a streaming reader would only add a buffer
-/// without changing what is checked. The reference streams because it can write as it goes; the
-/// output is the same either way.
-#[cfg(feature = "lz4")]
-fn decompress_lz4(
+/// The lz4 and gzip decoders take a slice: an lz4 frame is a container with per-block checksums,
+/// and the gzip decoder reads one member at a time, so a streaming reader would only add a buffer
+/// without changing what is checked. The two formats differ only in the decoder; the read, its
+/// error prefix and the write path are the same.
+#[cfg(any(feature = "lz4", feature = "zlib"))]
+fn decompress_whole(
     options: &Options,
     input: &Path,
     mut reader: impl Read,
     test_only: bool,
     sink: Option<&Path>,
     pinned: Option<&PinnedDir>,
+    format: WholeFormat,
 ) -> Result<(), String> {
     let mut bytes = Vec::new();
     reader
@@ -2870,7 +2902,16 @@ fn decompress_lz4(
         .map_err(|error| format!("cannot read: {error}"))?;
     // The name is added once, by the caller: these helpers are called from inside the same
     // function that prints `zstd: <file>: ...`, and spelling it here produced it twice.
-    let decoded = ruzstd::decoding::lz4::decompress(&bytes).map_err(|error| error.to_string())?;
+    let decoded = match format {
+        #[cfg(feature = "lz4")]
+        WholeFormat::Lz4 => {
+            ruzstd::decoding::lz4::decompress(&bytes).map_err(|error| error.to_string())?
+        }
+        #[cfg(feature = "zlib")]
+        WholeFormat::Gzip => {
+            ruzstd::decoding::inflate::decompress(&bytes).map_err(|error| error.to_string())?
+        }
+    };
     write_decoded(options, input, &decoded, test_only, sink, pinned)
 }
 
@@ -2897,28 +2938,6 @@ fn decompress_lzma(
         .map_err(|error| format!("cannot read: {error}"))?;
     let limit = options.memory_limit.map_or(u64::MAX, u64::from);
     let decoded = ruzstd::encoding::lzma::decompress(&bytes, limit)?;
-    write_decoded(options, input, &decoded, test_only, sink, pinned)
-}
-
-/// `-d`/`-t` for a gzip member (or several, which the reference decodes one after another).
-///
-/// zlib's `inflate` here takes a slice for the same reason the lz4 decoder does: the input is read
-/// whole, so a partial stream is an error at the end rather than a resumption point.
-#[cfg(feature = "zlib")]
-fn decompress_gzip(
-    options: &Options,
-    input: &Path,
-    mut reader: impl Read,
-    test_only: bool,
-    sink: Option<&Path>,
-    pinned: Option<&PinnedDir>,
-) -> Result<(), String> {
-    let mut bytes = Vec::new();
-    reader
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read: {error}"))?;
-    let decoded =
-        ruzstd::decoding::inflate::decompress(&bytes).map_err(|error| error.to_string())?;
     write_decoded(options, input, &decoded, test_only, sink, pinned)
 }
 

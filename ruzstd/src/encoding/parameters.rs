@@ -180,11 +180,12 @@ impl Strategy {
     }
 
     /// Whether this strategy runs the optimal parser rather than the lazy loop.
+    ///
+    /// The same three strategies that split blocks also run the optimal parser; the reference
+    /// expresses both as `strategy >= ZSTD_btopt`. It is still a separate question for callers,
+    /// so it delegates rather than making them test the block-splitter flag.
     pub const fn uses_opt_parser(self) -> bool {
-        matches!(
-            self,
-            Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2
-        )
+        self.uses_block_splitter()
     }
 
     pub const fn lazy_depth(self) -> u8 {

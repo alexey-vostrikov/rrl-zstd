@@ -2011,6 +2011,154 @@ mod tests {
         }
     }
 
+    /// `parseCompressionParameters` (`zstdcli.c:650-676`): twelve keys, each with a long and a
+    /// short spelling, values comma-separated. A zero is the reference's "keep the row's value"
+    /// and is stored as it was written; [`ZstdParameters::out_of_bounds`] is asked separately.
+    #[test]
+    fn zstd_parameters_take_all_twelve_keys() {
+        let options = parsed(&[
+            "--zstd=windowLog=18,chainLog=19,hashLog=20,searchLog=5,minMatch=6,targetLength=48,strategy=7",
+            "--zstd=overlapLog=3,ldmHashLog=21,ldmMinMatch=32,ldmBucketSizeLog=6,ldmHashRateLog=4",
+            "f",
+        ]);
+        let zstd = options.zstd;
+        assert_eq!(zstd.window_log, Some(18));
+        assert_eq!(zstd.chain_log, Some(19));
+        assert_eq!(zstd.hash_log, Some(20));
+        assert_eq!(zstd.search_log, Some(5));
+        assert_eq!(zstd.min_match, Some(6));
+        assert_eq!(zstd.target_length, Some(48));
+        assert_eq!(zstd.strategy, Some(7));
+        assert_eq!(zstd.overlap_log, Some(3));
+        assert_eq!(zstd.ldm_hash_log, Some(21));
+        assert_eq!(zstd.ldm_min_match, Some(32));
+        assert_eq!(zstd.ldm_bucket_size_log, Some(6));
+        assert_eq!(zstd.ldm_hash_rate_log, Some(4));
+        assert!(!zstd.out_of_bounds());
+
+        // The short spellings are the same keys.
+        let options = parsed(&[
+            "--zstd=wlog=18,clog=19,hlog=20,slog=5,mml=6,tlen=48,strat=7,ovlog=3,lhlog=21,lmml=32,lblog=6,lhrlog=4",
+            "f",
+        ]);
+        assert_eq!(
+            options.zstd, zstd,
+            "both spellings must fill the same fields"
+        );
+
+        // A later `--zstd` wins for the fields it names and leaves the others alone.
+        let options = parsed(&["--zstd=wlog=18", "--zstd=mml=7", "f"]);
+        assert_eq!(options.zstd.window_log, Some(18));
+        assert_eq!(options.zstd.min_match, Some(7));
+        assert_eq!(options.zstd.chain_log, None);
+    }
+
+    /// The reference answers `badUsage` for a key it does not know and for a trailing comma; both
+    /// are the whole argument followed by the usage block. A malformed value never reaches the
+    /// library, so it is a parse error rather than error 11.
+    #[test]
+    fn zstd_parameter_syntax_is_the_reference_syntax() {
+        for text in [
+            "--zstd=",
+            "--zstd=foo",
+            "--zstd=bogus=1",
+            "--zstd=wlog",
+            "--zstd=wlog=18,",
+            "--zstd=wlog=18,,mml=7",
+            "--zstd=wlog=18,mml",
+            "--zstd=wlog=18=1",
+            "--zstd=wlog=18x",
+        ] {
+            let error = parse([text.into(), "f".into()]).unwrap_err();
+            assert_eq!(
+                format!("Incorrect parameter: {text} "),
+                error.message(),
+                "{text}"
+            );
+        }
+        // An empty value is zero, which is "not set" - the reference accepts it silently.
+        let options = parsed(&["--zstd=wlog=", "f"]);
+        assert_eq!(options.zstd.window_log, Some(0));
+        assert!(!options.zstd.is_set());
+    }
+
+    /// Bounds are the library's, not the parser's: `ZSTD_CCtx_setParameter` reports them as
+    /// error 11 at compression time. `overlapLog` is exempt because a build without
+    /// `ZSTD_MULTITHREAD` never forwards it.
+    #[test]
+    fn zstd_parameter_bounds_are_the_library_bounds() {
+        for text in [
+            "--zstd=wlog=9",
+            "--zstd=wlog=32",
+            "--zstd=clog=5",
+            "--zstd=clog=31",
+            "--zstd=hlog=5",
+            "--zstd=hlog=31",
+            "--zstd=slog=31",
+            "--zstd=mml=2",
+            "--zstd=mml=8",
+            "--zstd=tlen=131073",
+            "--zstd=strat=10",
+            "--zstd=lhlog=5",
+            "--zstd=lhlog=31",
+            "--zstd=lmml=3",
+            "--zstd=lmml=4097",
+            "--zstd=lblog=9",
+            "--zstd=lhrlog=26",
+        ] {
+            let options = parsed(&[text, "f"]);
+            assert!(options.zstd.out_of_bounds(), "{}", text);
+        }
+        for text in [
+            "--zstd=wlog=10",
+            "--zstd=wlog=31",
+            "--zstd=clog=6",
+            "--zstd=clog=30",
+            "--zstd=hlog=6",
+            "--zstd=hlog=30",
+            "--zstd=slog=1",
+            "--zstd=slog=30",
+            "--zstd=mml=3",
+            "--zstd=mml=7",
+            "--zstd=tlen=131072",
+            "--zstd=strat=1",
+            "--zstd=strat=9",
+            "--zstd=lhlog=6",
+            "--zstd=lmml=4",
+            "--zstd=lmml=4096",
+            "--zstd=lblog=1",
+            "--zstd=lblog=8",
+            "--zstd=lhrlog=25",
+            // A zero is "not set" everywhere, so it is never out of bounds.
+            "--zstd=wlog=0,mml=0,strat=0",
+            // No-MT builds accept any overlapLog and never pass it to the library.
+            "--zstd=ovlog=99",
+        ] {
+            let options = parsed(&[text, "f"]);
+            assert!(!options.zstd.out_of_bounds(), "{}", text);
+        }
+    }
+
+    /// `--target-compressed-block-size=#` is `NEXT_TSIZE`: attached or as the next argument, and
+    /// zero is the library's "not set".
+    #[test]
+    fn target_compressed_block_size_takes_both_spellings() {
+        assert_eq!(
+            parsed(&["--target-compressed-block-size=1024", "f"]).target_c_block_size,
+            Some(1024)
+        );
+        assert_eq!(
+            parsed(&["--target-compressed-block-size", "1024", "f"]).target_c_block_size,
+            Some(1024)
+        );
+        assert_eq!(
+            parsed(&["--target-compressed-block-size=0", "f"]).target_c_block_size,
+            Some(0)
+        );
+        let error = parse(["--target-compressed-block-size".into()]).unwrap_err();
+        assert_eq!("error: missing command argument ", error.message());
+    }
+
     /// One help token to the keys it names.
     ///
     /// Three shapes occur: `--[no-]check` names two keys, `--long[=#]` and `-b#` name one and hide

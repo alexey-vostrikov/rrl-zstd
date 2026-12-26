@@ -133,3 +133,29 @@ fn xorshift(len: usize) -> Vec<u8> {
     data.truncate(len);
     data
 }
+#[test]
+fn an_all_equal_block_below_seven_bytes_is_raw() {
+    let history = xorshift(128 * 1024);
+    for tail in 1..=6usize {
+        let mut data = history.clone();
+        data.extend(core::iter::repeat_n(0u8, tail));
+        let frame = compress_to_vec(data.as_slice(), CompressionLevel::numeric(1));
+        let kinds = block_types(&frame);
+        assert_eq!(
+            kinds.last(),
+            Some(&BlockKind::Raw),
+            "a {tail}-byte equal tail must be raw, got {kinds:?}"
+        );
+    }
+    for tail in [7usize, 8, 16] {
+        let mut data = history.clone();
+        data.extend(core::iter::repeat_n(0u8, tail));
+        let frame = compress_to_vec(data.as_slice(), CompressionLevel::numeric(1));
+        let kinds = block_types(&frame);
+        assert_eq!(
+            kinds.last(),
+            Some(&BlockKind::Rle),
+            "a {tail}-byte equal tail must be RLE, got {kinds:?}"
+        );
+    }
+}

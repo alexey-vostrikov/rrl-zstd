@@ -2169,6 +2169,11 @@ mod section_direct {
             history: None,
             dictionary_id: None,
             blocks_written: 0,
+            target_c_block_size: 0,
+            ldm_hash_log: 0,
+            ldm_min_match: 0,
+            ldm_bucket_size_log: 0,
+            ldm_hash_rate_log: 0,
         }
     }
 

@@ -1230,6 +1230,91 @@ mod tests {
     /// Four sizes rather than `1..=MAX_WINDOW_BLOCKS`: each iteration allocates and compresses
     /// `blocks * 128 KiB`, so the full sweep is 136 blocks of work for four distinct header
     /// values. The set below still covers the endpoints of the guard.
+    /// `--long=N` is an explicit `windowLog` override followed by the same shrink-to-source pass as
+    /// any other row. The floor used to be one 128 KiB block, which made `hashLog` 18 instead of 15
+    /// on a 10 KiB source and switched the row finder and the block splitter on where the reference
+    /// leaves them off; level 19 then produced `f1240a66` where the reference's frame is
+    /// `6676c9b5` - the same bytes as its no-`--long` frame.
+    #[test]
+    fn the_long_window_is_the_one_the_reference_resolves() {
+        use crate::encoding::parameters::CompressionParameters;
+        use crate::encoding::CompressionLevel;
+        // (source size, level, `--long=N`, expected `windowLog`, expected `hashLog`)
+        let cases = [
+            (10_000u64, 1, 18u32, 14u32, Some(15u32)),
+            (10_000, 19, 18, 14, Some(15)),
+            (100_000, 1, 18, 17, Some(13)),
+            (100_000, 19, 18, 17, Some(17)),
+            (1_000_000, 1, 18, 18, Some(14)),
+            (1_000_000, 1, 21, 20, Some(14)),
+            // A source under `ZSTD_WINDOWLOG_ABSOLUTEMIN` still gets a 10-bit window, which the
+            // matcher serves from one block. The old floor of 17 reported 17 here.
+            (512, 1, 18, 10, Some(11)),
+        ];
+        for (size, level, long, window_log, hash_log) in cases {
+            let mut compressor: FrameCompressor<&[u8], Vec<u8>, _> =
+                FrameCompressor::with_source_size(CompressionLevel::numeric(level), size);
+            compressor.set_long_distance_matching(long);
+            let parameters: &CompressionParameters = compressor.parameters();
+            assert_eq!(
+                window_log, parameters.window_log,
+                "level {level}, {size} bytes, --long={long}: windowLog"
+            );
+            assert_eq!(
+                hash_log, parameters.hash_log,
+                "level {level}, {size} bytes, --long={long}: hashLog"
+            );
+        }
+    }
+
+    /// A pre-split remainder is encoded as a block of its own, not padded back to 128 KiB.
+    ///
+    /// `ZSTD_compress_frameChunk` chooses a `blockSize` for the current call, compresses it and
+    /// loops on the rest of the *same* input chunk. After a cut at 64 KiB the remainder is 64 KiB,
+    /// below the 128 KiB the splitter requires, so it becomes a short block immediately. Carrying
+    /// it into the next chunk instead produced 128 KiB blocks that spanned the boundary; on
+    /// `real.c` at `--fast=100` that was ten blocks against the reference's twelve, diverging from
+    /// block 5 on (97 507 against 52 408 bytes).
+    #[test]
+    fn a_pre_split_remainder_is_its_own_block() {
+        use crate::encoding::CompressionLevel;
+        let block = super::super::match_generator::SLICE_SIZE;
+        // A compressible first block, so the frame has savings and the splitter is consulted.
+        const LINE: &[u8] = b"the quick brown fox jumps over the lazy dog\n";
+        let mut data = Vec::with_capacity(3 * block);
+        data.extend((0..block).map(|i| LINE[i % LINE.len()]));
+        // Halves that share nothing: `fromBorders` cuts this one at exactly 64 KiB.
+        const FIRST: &[u8] = b"log line alpha";
+        const SECOND: &[u8] = b"COMPLETELY DIFFERENT";
+        data.extend((0..block).map(|i| {
+            if i < block / 2 {
+                FIRST[i % FIRST.len()]
+            } else {
+                SECOND[i % SECOND.len()]
+            }
+        }));
+        data.extend((0..block).map(|i| (i.wrapping_mul(37) & 0xff) as u8));
+
+        let mut compressor: FrameCompressor<&[u8], Vec<u8>, _> =
+            FrameCompressor::with_source_size(CompressionLevel::numeric(1), data.len() as u64);
+        compressor.set_source(data.as_slice());
+        let output: Vec<u8> = Vec::new();
+        compressor.set_drain(output);
+        compressor.begin_frame().unwrap();
+        let mut lengths = Vec::new();
+        while let Some((uncompressed, last)) = compressor.read_block(true).unwrap() {
+            lengths.push(uncompressed.len());
+            if compressor.encode_block(uncompressed, last).unwrap() {
+                break;
+            }
+        }
+        assert_eq!(
+            lengths,
+            vec![block, block / 2, block / 2, block],
+            "the cut remainder must be one block, not a prefix of the next 128 KiB"
+        );
+    }
+
     #[test]
     fn window_blocks_change_the_declared_window() {
         let block = super::super::match_generator::SLICE_SIZE;

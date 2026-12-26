@@ -1934,6 +1934,7 @@ impl BtTree {
     /// Links `curr` into the tree starting from `match_index`, and reports the best length found
     /// with how far that run reached. `insert_bt1` turns the second number into a skip for
     /// `ZSTD_updateTree_internal`; `insert_dubt1` wants only the links and ignores both.
+    #[allow(clippy::too_many_arguments)]
     fn descend(
         &mut self,
         data: &[u8],
@@ -7751,6 +7752,27 @@ mod window_and_store {
     /// The driver derives its window from the block count and rebuilds the generator when it
     /// changes.
     ///
+    /// The reference's streaming input buffer is `window + blockSize`, so it slides once every
+    /// `window/blocksize + 1` blocks - three at `--long=18`, where the window is two 128 KiB blocks.
+    /// The reset this triggers is only observable with the LDM path: it moves the insertion cursor
+    /// the fills start from. Getting it wrong cost level 1 exactly two bytes on 500 000 bytes.
+    #[test]
+    fn the_stream_buffer_slides_once_per_window_plus_a_block() {
+        let window = 262_144usize;
+        let block = SLICE_SIZE;
+        assert!(!super::MatchGenerator::slides_at(
+            WINDOW_START_INDEX,
+            window,
+            block
+        ));
+        // 131 074 is the start of block 1; the buffer still holds it.
+        assert!(!super::MatchGenerator::slides_at(131_074, window, block));
+        // 393 218 is block 3: the first non-contiguous one.
+        assert!(super::MatchGenerator::slides_at(393_218, window, block));
+        assert!(!super::MatchGenerator::slides_at(524_290, window, block));
+        assert!(super::MatchGenerator::slides_at(786_434, window, block));
+    }
+
     /// `set_window_blocks` multiplies the block count by `slice_size`; a division there gives a
     /// window of zero for every count above one, and the comparison then either rebuilds on every
     /// call or never rebuilds at all.
@@ -9325,12 +9347,12 @@ mod bt_tree {
         // so the first two inserts find an empty tree and advance by one.
         assert_eq!(
             1,
-            tree.insert_bt1(&data, 0, 32, MIN_MATCH_LEN, data.len()),
+            tree.insert_bt1(&data, 0, 0, 32, MIN_MATCH_LEN, data.len()),
             "the first insertion"
         );
         assert_eq!(
             1,
-            tree.insert_bt1(&data, 1, 32, MIN_MATCH_LEN, data.len()),
+            tree.insert_bt1(&data, 1, 1, 32, MIN_MATCH_LEN, data.len()),
             "the second candidate is position 0"
         );
 
@@ -9339,7 +9361,7 @@ mod bt_tree {
         // is the skip.
         assert_eq!(
             4085,
-            tree.insert_bt1(&data, 2, 32, MIN_MATCH_LEN, data.len()),
+            tree.insert_bt1(&data, 2, 2, 32, MIN_MATCH_LEN, data.len()),
             "skipping over the block tail"
         );
     }
@@ -9449,8 +9471,8 @@ mod bt_tree {
         tree.dict_limit = 0;
 
         // Position 41 is the second copy of the unit, position 1 the first.
-        let (bounded, _) = tree.descend(&data, 41, 1, 8, 0, 60);
-        let (whole, _) = tree.descend(&data, 41, 1, 8, 0, data.len());
+        let (bounded, _) = tree.descend(&data, 41, 1, 8, 0, 41, 60);
+        let (whole, _) = tree.descend(&data, 41, 1, 8, 0, 41, data.len());
 
         assert_eq!(
             19, bounded,

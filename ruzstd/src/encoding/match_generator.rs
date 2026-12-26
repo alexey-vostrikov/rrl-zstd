@@ -55,6 +55,11 @@ fn fast_hash(buf: &[u8], at: usize, mls: usize, hlog: u32) -> usize {
         4 => (2_654_435_761u64, 32),
         5 => (889_523_592_379, 40),
         6 => (227_718_039_650_203, 48),
+        // `ZSTD_hash8` multiplies without the pre-shift, which the formula above expresses as a
+        // shift of 64. Sharing the hash7 prime here was wrong: the reference's constants differ
+        // for 7 and 8, and a future level that asks for an eight-byte key would have silently
+        // hashed with the wrong prime.
+        8 => (0xCF1B_BCDC_B7A5_6463, 64),
         _ => (58_295_818_150_454_627, 56),
     };
     (((value << (64 - shift)).wrapping_mul(prime)) >> (64 - hlog)) as usize
@@ -1885,4 +1890,458 @@ fn a_match_longer_than_the_length_code_is_split_and_round_trips() {
         total_match,
         "all bytes except the first must go into matches rather than inflating literals"
     );
+}
+
+#[cfg(test)]
+mod window_and_store {
+    use super::{FastWindow, SuffixStore, MIN_MATCH_LEN, SLICE_SIZE};
+
+    /// Every field `FastWindow::new` sets, read back before the window has seen any data.
+    ///
+    /// The table is `1 << hlog` entries and `hlog` is 14 at level 1, so an off-by-one in the shift
+    /// halves or doubles the allocation. `dropped` and `cur_len` start at zero and `sized` starts
+    /// false; a window that believes it has already been sized picks the wrong key length for the
+    /// first block, and one with a non-zero `cur_len` returns history as if it were the block.
+    #[test]
+    fn a_fresh_fast_window_starts_empty_and_sized_for_level_one() {
+        let window = 2 * SLICE_SIZE;
+        let fresh = FastWindow::new(window, MIN_MATCH_LEN);
+
+        assert_eq!(14, fresh.hlog, "level 1 keeps hashLog 14");
+        assert_eq!(
+            (1u32 << 14) as usize,
+            fresh.table.len(),
+            "the table must be 1 << hlog"
+        );
+        assert_eq!(0, fresh.dropped, "shift starts at zero");
+        assert_eq!(0, fresh.cur_len, "there is no block yet");
+        assert!(!fresh.sized, "the window has not seen data yet");
+        assert_eq!(window, fresh.window, "the window remembers its size");
+        assert_eq!(MIN_MATCH_LEN, fresh.mls, "the key equals the passed mls");
+        assert_eq!(MIN_MATCH_LEN, fresh.min_emit);
+        assert_eq!(2, fresh.step_size, "level 1 steps by two bytes");
+        assert!(fresh.buf.is_empty());
+    }
+
+    /// The window keeps at most one block of history beyond what the block needs, and `dropped`
+    /// tracks how far the buffer has moved.
+    ///
+    /// `append` trims lazily: it holds a block more than the window needs. The absolute position
+    /// `dropped` is what makes trimming possible at all - table entries store absolute positions
+    /// and are rebased by subtracting it - so a wrong `dropped` silently points matches at the
+    /// wrong bytes instead of failing.
+    #[test]
+    fn appending_blocks_trims_history_and_keeps_absolute_positions() {
+        let window = 2 * SLICE_SIZE;
+        let mut w = FastWindow::new(window, MIN_MATCH_LEN);
+
+        // First block sets the key length from the block size: a full block is "large".
+        let block: alloc::vec::Vec<u8> = (0..SLICE_SIZE).map(|i| (i % 251) as u8).collect();
+        w.append(&block, window);
+        assert!(w.sized, "the first block must mark the window as laid out");
+        assert_eq!(7, w.mls, "a full block is large, mls 7");
+        assert_eq!(SLICE_SIZE, w.buf.len(), "one block with no history");
+        assert_eq!(0, w.dropped);
+
+        // Absolute position of the first byte is `dropped`; the buffer holds exactly the bytes
+        // from there on.
+        assert_eq!(
+            block[0], w.buf[0],
+            "buf[0] is the byte at absolute position dropped"
+        );
+        assert_eq!(block[7], w.buf[7]);
+
+        // A second block: still no trimming, because the buffer is at most window + block.
+        w.append(&block, window);
+        assert_eq!(2 * SLICE_SIZE, w.buf.len());
+        assert_eq!(0, w.dropped, "there is nothing to trim yet");
+
+        // A third block overflows `window + block`, and the trim leaves exactly `window` bytes of
+        // history plus the block just appended.
+        w.append(&block, window);
+        assert_eq!(3 * SLICE_SIZE, w.buf.len());
+        assert_eq!(
+            0, w.dropped,
+            "at exactly window + block there is no trimming"
+        );
+
+        w.append(&block, window);
+        assert!(
+            w.buf.len() <= window + SLICE_SIZE,
+            "the buffer must not exceed window plus block, got {}",
+            w.buf.len()
+        );
+        // After the trim the buffer holds exactly the window: everything appended beyond it was
+        // dropped, and `dropped` is the absolute position of `buf[0]`.
+        assert_eq!(
+            window,
+            w.buf.len(),
+            "after trimming the buffer holds exactly window"
+        );
+        assert_eq!(
+            4 * SLICE_SIZE - w.buf.len(),
+            w.dropped,
+            "shift equals the number of discarded bytes"
+        );
+        assert_eq!(0, w.dropped % SLICE_SIZE, "whole blocks are discarded");
+
+        // And the invariant that makes absolute positions usable: byte `p` is `buf[p - dropped]`.
+        let absolute = w.dropped + 5;
+        assert_eq!(block[5], w.buf[absolute - w.dropped]);
+
+        // A second trim: `dropped` accumulates, it is not reset to the latest excess. One trim
+        // cannot tell `dropped += excess` from `dropped = excess`, and with the second one the
+        // absolute positions stored in `table` would be off by the first trim.
+        w.append(&block, window);
+        w.append(&block, window);
+        // Six blocks went in, the buffer keeps the last two, so four were dropped; the counter
+        // accumulates across trims rather than holding the latest excess.
+        assert_eq!(
+            4 * SLICE_SIZE,
+            w.dropped,
+            "shift accumulates over all trimmings"
+        );
+        assert_eq!(
+            window,
+            w.buf.len(),
+            "after every trimming the buffer holds window"
+        );
+        // The whole window just kept is the last two blocks that were appended and not dropped.
+        assert_eq!(block, &w.buf[w.buf.len() - SLICE_SIZE..]);
+    }
+
+    /// `current` is the block being compressed, not the whole buffer.
+    #[test]
+    fn current_is_the_block_and_not_the_history() {
+        let mut w = FastWindow::new(2 * SLICE_SIZE, MIN_MATCH_LEN);
+        let history: alloc::vec::Vec<u8> = alloc::vec![b'H'; SLICE_SIZE];
+        let block: alloc::vec::Vec<u8> = alloc::vec![b'B'; 1000];
+
+        w.append(&history, 2 * SLICE_SIZE);
+        w.cur_len = 1000;
+        w.append(&block, 2 * SLICE_SIZE);
+        // `append` does not set `cur_len`; the caller does, and this test pins what `current`
+        // does with it.
+        w.cur_len = 1000;
+
+        assert_eq!(
+            1000,
+            w.current().len(),
+            "current is exactly the block length"
+        );
+        assert!(
+            w.current().iter().all(|&b| b == b'B'),
+            "current must not contain history"
+        );
+    }
+
+    /// The store encodes `position + 1` so that zero means empty, and decodes by subtracting one.
+    ///
+    /// Twelve mutations survived here: the `+ 1` and `- 1` on both `slots` and `chain`, the `0`
+    /// test in `previous`, and the fills in `reset_slots`. A store that encodes position `p` as
+    /// `p` cannot distinguish position zero from an empty slot, and the search then treats the
+    /// first byte of the block as a match candidate without checking it.
+    #[test]
+    fn the_suffix_store_round_trips_positions_and_zero_means_empty() {
+        let mut store = SuffixStore::with_capacity(1024);
+        let key_bytes = [1u8, 2, 3, 4, 5, 6, 7, 8];
+
+        // Nothing inserted: every bucket is empty.
+        let key = store.short_key(&key_bytes);
+        assert_eq!(
+            None,
+            store.get_key(key),
+            "an empty bucket yields no position"
+        );
+        assert_eq!(None, store.previous(0), "an empty chain yields no position");
+
+        // Position zero must survive the round trip - it is the case the offset encoding exists
+        // for.
+        store.insert(&key_bytes, 0, false);
+        assert_eq!(
+            Some(0),
+            store.get_key(key),
+            "position zero must read as zero, not as empty"
+        );
+
+        // A chained insert links the older position behind the newer one.
+        store.insert(&key_bytes, 7, true);
+        assert_eq!(
+            Some(7),
+            store.get_key(key),
+            "the bucket holds a fresh position"
+        );
+        assert_eq!(
+            Some(0),
+            store.previous(7),
+            "the chain leads to the previous position"
+        );
+        assert_eq!(None, store.previous(0), "the chain ends at zero");
+
+        // Resetting keeps the allocation but forgets every entry, which is what a reused store
+        // needs between blocks.
+        store.reset_slots();
+        assert_eq!(None, store.get_key(key), "after reset the bucket is empty");
+        assert_eq!(None, store.previous(7), "after reset the chain is empty");
+        assert_eq!(1024, store.slots.len(), "reset does not touch the size");
+        assert_eq!(1024, store.chain.len());
+
+        // `with_capacity` sizes both arrays alike and derives the log from the capacity.
+        let sized = SuffixStore::with_capacity(1 << 12);
+        assert_eq!(1 << 12, sized.slots.len());
+        assert_eq!(1 << 12, sized.chain.len());
+        assert_eq!(12, sized.len_log, "the log is derived from the capacity");
+        assert!(
+            sized.slots.iter().all(|&s| s == 0),
+            "the new table must be zeroed"
+        );
+    }
+
+    /// The key hashes the first five bytes, so a shorter suffix has to be zero-padded rather than
+    /// read past the block, and the same five bytes must always give the same key.
+    ///
+    /// The byte loop takes `8 * i` as the shift: turning it into a division or dropping the
+    /// multiplication by eight changes the key for the last few positions of every block only,
+    /// which is why the corpus never noticed.
+    #[test]
+    fn the_short_key_zero_pads_and_matches_the_full_load() {
+        let store = SuffixStore::with_capacity(1024);
+
+        // Eight bytes present: the fast path reads them as one word.
+        let full = [10u8, 20, 30, 40, 50, 60, 70, 80];
+        // The same first five bytes, but only five of them: the slow path builds the word by
+        // shifting each byte into place.
+        let short = &full[..MIN_MATCH_LEN];
+
+        assert_eq!(
+            store.short_key(&full[..]),
+            store.short_key(short),
+            "the key is computed from the first five bytes, the rest do not participate"
+        );
+
+        // Padding means a five-byte suffix and a five-byte suffix followed by zeros agree, while
+        // changing any of the five changes the key.
+        let mut padded = [0u8; 8];
+        padded[..5].copy_from_slice(short);
+        assert_eq!(store.short_key(&full), store.short_key(&padded));
+
+        for position in 0..MIN_MATCH_LEN {
+            let mut changed = full;
+            changed[position] = changed[position].wrapping_add(1);
+            assert_ne!(
+                store.short_key(&full),
+                store.short_key(&changed),
+                "changing byte {} must change the key",
+                position
+            );
+        }
+
+        // Keys stay inside the table: an index past `slots.len()` would panic on the first insert.
+        for byte in [0u8, 1, 0x7f, 0xff] {
+            let suffix = [byte; 8];
+            assert!(
+                store.short_key(&suffix) < store.slots.len(),
+                "the key must land in the table"
+            );
+        }
+    }
+
+    /// The driver derives its window from the block count and rebuilds the generator when it
+    /// changes.
+    ///
+    /// `set_window_blocks` multiplies the block count by `slice_size`; a division there gives a
+    /// window of zero for every count above one, and the comparison then either rebuilds on every
+    /// call or never rebuilds at all.
+    #[test]
+    fn the_driver_window_follows_the_block_count() {
+        use super::MatchGeneratorDriver;
+        use crate::encoding::Matcher;
+
+        let slice = SLICE_SIZE;
+        let mut driver = MatchGeneratorDriver::new(slice, 2);
+        assert_eq!(
+            2 * slice as u64,
+            driver.window_size(),
+            "the window is two blocks"
+        );
+
+        // The same count is a no-op: the generator is kept, not rebuilt.
+        driver.set_window_blocks(2);
+        assert_eq!(2 * slice as u64, driver.window_size());
+
+        for blocks in 1..=4usize {
+            driver.set_window_blocks(blocks);
+            assert_eq!(
+                (blocks * slice) as u64,
+                driver.window_size(),
+                "the window must be {} blocks",
+                blocks
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod reference_hash {
+    use super::fast_hash;
+
+    /// Values of `ZSTD_hashPtr` computed from the C source (zstd 1.4.8,
+    /// `lib/compress/zstd_compress_internal.h`) by an independent model of the same arithmetic,
+    /// not by calling `fast_hash`. The buffer is the byte sequence 0..=19 and `hlog` is 14.
+    ///
+    /// Every branch of the `match` is pinned, which is what the round trip could not do: a hash
+    /// that returns a constant, or that uses the wrong prime, still produces a valid frame - just
+    /// a larger one - so the survivors here were 8 of 8.
+    #[test]
+    fn the_hash_matches_the_reference_constants() {
+        let buf: alloc::vec::Vec<u8> = (0..20u8).collect();
+        let cases: [(usize, [usize; 3]); 5] = [
+            (4, [3958, 4057, 4253]),
+            (5, [1513, 1370, 1082]),
+            (6, [3144, 11096, 10616]),
+            (7, [11726, 14923, 4934]),
+            (8, [5406, 15864, 4011]),
+        ];
+
+        for (mls, expected) in cases {
+            let got = [
+                fast_hash(&buf, 0, mls, 14),
+                fast_hash(&buf, 4, mls, 14),
+                fast_hash(&buf, 12, mls, 14),
+            ];
+            assert_eq!(
+                expected, got,
+                "mls {}: the hash must match the reference ZSTD_hashPtr",
+                mls
+            );
+        }
+    }
+
+    /// The key reads at most eight bytes and zero-pads past the end of the buffer, so a hash at
+    /// the last byte is well defined instead of a panic or a read of the neighbouring allocation.
+    #[test]
+    fn the_hash_zero_pads_at_the_end_of_the_buffer() {
+        let buf: alloc::vec::Vec<u8> = (0..20u8).collect();
+
+        // One byte left: the word is that byte followed by seven zeros, whatever `mls` asks for.
+        // All the levels agree here because the pre-shift moves the zero bytes out of the way.
+        let tail = fast_hash(&buf, 19, 7, 14);
+        assert_eq!(6083, tail, "hash of the last byte");
+
+        // A buffer shorter than the read is padded rather than read past.
+        let short = [19u8];
+        assert_eq!(
+            tail,
+            fast_hash(&short, 0, 7, 14),
+            "one byte and a buffer without tail give the same key"
+        );
+
+        // And the key never leaves the table it indexes.
+        for at in 0..buf.len() {
+            for mls in 4..=8 {
+                for hlog in [10u32, 14, 17] {
+                    assert!(
+                        fast_hash(&buf, at, mls, hlog) < (1usize << hlog),
+                        "at {}, mls {}, hlog {}: the key must land in the table",
+                        at,
+                        mls,
+                        hlog
+                    );
+                }
+            }
+        }
+    }
+
+    /// The hash is a function of the first `mls` bytes and of nothing after them: changing a byte
+    /// past the key length must not move the key, and changing one inside it must.
+    #[test]
+    fn the_hash_reads_exactly_the_key_bytes() {
+        let base: alloc::vec::Vec<u8> = (0..20u8).collect();
+
+        for mls in [5usize, 6, 7] {
+            let h = fast_hash(&base, 0, mls, 14);
+
+            // A byte after the key window does not participate.
+            let mut later = base.clone();
+            later[mls] = later[mls].wrapping_add(1);
+            assert_eq!(
+                h,
+                fast_hash(&later, 0, mls, 14),
+                "mls {}: a byte beyond the key does not participate",
+                mls
+            );
+
+            // A byte inside it does.
+            let mut inside = base.clone();
+            inside[0] = inside[0].wrapping_add(1);
+            assert_ne!(
+                h,
+                fast_hash(&inside, 0, mls, 14),
+                "mls {}: the first byte of the key must participate",
+                mls
+            );
+        }
+    }
+
+    /// `count_forward` measures the common prefix and stops at `end`, the end of the block.
+    ///
+    /// The two loops meet at a boundary the round trip never exercises: when the overlap is empty
+    /// (`limit == 0`) the byte loop must not read at all, and `matched < limit` versus `<=` differs
+    /// precisely there - with `<=` it reads one byte past the block and reports a one-byte match
+    /// where there is none.
+    #[test]
+    fn count_forward_stops_at_the_end_of_the_block() {
+        use super::count_forward;
+
+        // Empty block: the overlap is zero length even though the bytes behind it are equal.
+        let buf = b"abcdefghabcdefgh";
+        assert_eq!(
+            0,
+            count_forward(buf, 0, 8, 8),
+            "an empty block yields no match, even if the bytes past the end are equal"
+        );
+
+        // Eight bytes equal, then a difference in the first byte of the second word.
+        let mut word = alloc::vec::Vec::new();
+        word.extend_from_slice(b"01234567");
+        word.extend_from_slice(b"0123456X");
+        assert_eq!(
+            7,
+            count_forward(&word, 0, 8, 16),
+            "seven bytes match, the eighth differs"
+        );
+        assert_eq!(
+            7,
+            count_forward(&word, 8, 0, 16),
+            "the same in the other direction"
+        );
+
+        // The first word differs immediately.
+        let mut early = alloc::vec::Vec::new();
+        early.extend_from_slice(b"X1234567");
+        early.extend_from_slice(b"01234567");
+        assert_eq!(
+            0,
+            count_forward(&early, 0, 8, 16),
+            "a mismatch in the first byte"
+        );
+
+        // A short tail after whole words is compared byte by byte.
+        let mut tail = alloc::vec::Vec::new();
+        tail.extend_from_slice(b"abcdefghijkl");
+        tail.extend_from_slice(b"abcdefghijkX");
+        assert_eq!(
+            11,
+            count_forward(&tail, 0, 12, 24),
+            "eleven bytes match, the twelfth does not"
+        );
+
+        // And the whole overlap is counted when the bytes are equal throughout.
+        let same = [b'z'; 24];
+        assert_eq!(
+            12,
+            count_forward(&same, 0, 12, 24),
+            "a match all the way to the end of the block"
+        );
+    }
 }

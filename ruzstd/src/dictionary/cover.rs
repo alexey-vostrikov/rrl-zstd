@@ -62,19 +62,24 @@ pub struct Context {
     pub frequencies: HashMap<KMer, usize>,
 }
 
-/// Returns the highest scoring segment in an epoch
-/// as a slice of that epoch.
+/// Returns the highest scoring segment of one epoch.
+///
+/// `epoch` is the slice of the collection being mined - its `segment_size` chunks are the
+/// candidates. `collection_sample` is the representative sample the k-mers are scored against;
+/// the two are different buffers, and passing the sample as the epoch (or the reverse) makes the
+/// choice degenerate.
 pub fn pick_best_segment(
     params: &DictParams,
     ctx: &mut Context,
-    collection_sample: &'_ [u8],
+    epoch: &'_ [u8],
+    collection_sample: &[u8],
 ) -> Segment {
-    let mut segments = collection_sample
-        .chunks(params.segment_size as usize)
-        .peekable();
-    let mut best_segment: &[u8] = segments.peek().expect("at least one segment");
-    let mut top_segment_score: usize = 0;
-    // Iterate over segments and score each segment, keeping track of the best segment
+    let mut segments = epoch.chunks(params.segment_size as usize);
+    let first = segments.next().expect("an epoch is at least one segment");
+    let mut best_segment: &[u8] = first;
+    let mut top_segment_score: usize = score_segment(ctx, collection_sample, first);
+    // Score the remaining segments, keeping the best one. The first is scored up front so the
+    // borrow of `epoch` that names the winner does not fight with the iterator.
     for segment in segments {
         let segment_score = score_segment(ctx, collection_sample, segment);
         if segment_score > top_segment_score {
@@ -129,4 +134,139 @@ pub fn compute_epoch_info(
     epoch_size = usize::min(min_epoch_size, num_kmers);
     num_epochs = num_kmers / epoch_size;
     (num_epochs, epoch_size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_epoch_info, pick_best_segment, Context, Segment, K};
+    use crate::dictionary::DictParams;
+    use std::vec::Vec;
+
+    /// `compute_epoch_info` follows `COVER_computeEpochs` and its two branches are distinct.
+    ///
+    /// With enough k-mers per epoch the split is `num_kmers / num_epochs`; with too few, the
+    /// epoch is capped at 10 KiB and the count is recomputed from it. The property that has to
+    /// hold in both branches is that the epochs tile the k-mer stream without overrunning it -
+    /// and the numbers themselves, because a wrong count silently changes how much of the
+    /// collection each pass sees.
+    #[test]
+    fn epoch_info_tiles_the_kmer_stream() {
+        let params = |segment_size| DictParams { segment_size };
+
+        // Big source: 128 KiB dict over 2 KiB segments is 64 epochs, and 4 MiB of k-mers gives
+        // an epoch far above the 10 KiB floor, so the first branch is taken.
+        let (epochs, size) = compute_epoch_info(&params(2048), 128 * 1024, 4 * 1024 * 1024);
+        assert_eq!(
+            64, epochs,
+            "number of epochs = dictionary size / segment size"
+        );
+        assert_eq!(4 * 1024 * 1024 / 64, size, "epoch size = kmers / epochs");
+        assert!(
+            size >= 10_000,
+            "the first branch requires epochs of at least 10 KiB"
+        );
+
+        // Small source: the same 64 epochs would leave a 64-byte epoch, below the floor, so the
+        // epoch is capped at 10 KiB and the count is recomputed from it.
+        let (epochs, size) = compute_epoch_info(&params(2048), 128 * 1024, 100_000);
+        assert_eq!(10_000, size, "a small epoch is raised to 10 KiB");
+        assert_eq!(
+            10, epochs,
+            "the number of epochs is recalculated: 100000 / 10000"
+        );
+        assert!(
+            epochs * size <= 100_000,
+            "epochs must not go past the kmer stream"
+        );
+
+        // A source smaller than one epoch: a single epoch of the whole stream.
+        let (epochs, size) = compute_epoch_info(&params(2048), 128 * 1024, 5_000);
+        assert_eq!(1, epochs);
+        assert_eq!(5_000, size);
+
+        // The invariant over a sweep, including boundaries of the floor.
+        for num_kmers in [1usize, 9_999, 10_000, 10_001, 65_536, 1_000_000] {
+            for dict_size in [1024usize, 8192, 131_072] {
+                let (epochs, size) = compute_epoch_info(&params(2048), dict_size, num_kmers);
+                assert!(epochs >= 1, "there is always at least one epoch");
+                assert!(size >= 1, "epoch size is always at least a byte");
+                assert!(
+                    epochs * size <= num_kmers,
+                    "epochs ({}) x size ({}) must not exceed {} kmers",
+                    epochs,
+                    size,
+                    num_kmers
+                );
+            }
+        }
+    }
+
+    /// The best segment is the one whose k-mers occur most often in the collection.
+    ///
+    /// `score_segment` adds `estimate_frequency` for every k-mer it has not seen yet, so a
+    /// segment made of a k-mer that appears throughout the collection outscores one that appears
+    /// only where it stands. The context is reset per epoch, which is why the caller owns it.
+    #[test]
+    fn the_frequent_segment_wins_and_its_score_is_positive() {
+        let segment_size = 32usize;
+        let params = DictParams {
+            segment_size: segment_size as u32,
+        };
+
+        // Four segments: two of `a`, then two of `b`, then a long tail of `b`-k-mers so that
+        // `b` is the frequent one. The `a` segments appear nowhere else.
+        let mut collection: Vec<u8> = Vec::new();
+        collection.extend(core::iter::repeat_n(b'a', segment_size));
+        collection.extend(core::iter::repeat_n(b'b', segment_size));
+        collection.extend(core::iter::repeat_n(b'b', K * 40));
+
+        let mut ctx = Context {
+            frequencies: std::collections::HashMap::new(),
+        };
+        let best = pick_best_segment(&params, &mut ctx, &collection, &collection);
+
+        assert_eq!(segment_size, best.raw.len(), "segment of size segment_size");
+        assert!(
+            best.raw.iter().all(|&byte| byte == b'b'),
+            "the segment from the frequent k-mer must win"
+        );
+        assert!(best.score > 0, "the winner must have a positive score");
+        assert!(
+            !ctx.frequencies.is_empty(),
+            "the estimate must fill the epoch frequency table"
+        );
+
+        // A single k-mer's contribution is its estimated frequency, and the estimate is at least
+        // one for a k-mer that is present at all.
+        let kmer = [b'b'; K];
+        assert!(
+            ctx.frequencies.get(&kmer).copied().unwrap_or(0) >= 1,
+            "the frequency of a present k-mer is at least one"
+        );
+    }
+
+    /// Segments order by score, which is what the selection heap relies on.
+    #[test]
+    fn segments_order_by_score() {
+        let low = Segment {
+            raw: alloc::vec![0u8; K],
+            score: 3,
+        };
+        let high = Segment {
+            raw: alloc::vec![1u8; K],
+            score: 7,
+        };
+        assert!(
+            high > low,
+            "the segment with the higher score must be larger"
+        );
+        assert!(low < high);
+        assert!(
+            low == Segment {
+                raw: alloc::vec![9u8; K],
+                score: 3
+            },
+            "comparison is by score, not by content"
+        );
+    }
 }

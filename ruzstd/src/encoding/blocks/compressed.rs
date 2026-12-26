@@ -532,10 +532,32 @@ fn encode_offset(len: u32) -> (u8, u32, usize) {
 }
 
 fn raw_literals(literals: &[u8], writer: &mut BitWriter<&mut Vec<u8>>) {
-    writer.write_bits(0u8, 2);
-    // Same header width choice as `ZSTD_noCompressLiterals`: one byte for <= 31
-    // literals, two for <= 4095, three above. The 5-bit form writes `(len << 3)` in
-    // C, which puts bit 2 (the low Size_Format bit) always zero and uses len's own
+    write_uncompressed_literals(0, literals, writer);
+}
+
+/// RLE literals: one byte on the wire, `regenerated_size` copies on the way out.
+///
+/// The reference takes this path whenever every literal is the same byte (`ZSTD_compressLiterals`
+/// checks for it before building a tree). Ours went to Huffman instead, and a one-symbol histogram
+/// has no code to give that symbol - the table comes out with a zero length for it - so a treeless
+/// block inherited the previous table and the encoder asserted on a symbol with no code. Data as
+/// ordinary as text whose block literals happen to be one repeated byte hit it.
+fn rle_literals(literals: &[u8], writer: &mut BitWriter<&mut Vec<u8>>) {
+    let value = literals[0];
+    write_uncompressed_literals(1, literals, writer);
+    writer.append_bytes(&[value]);
+}
+
+/// Header shared by the raw and RLE literal sections: the type in two bits, then the size in the
+/// same three widths `ZSTD_noCompressLiterals` uses, then the body.
+fn write_uncompressed_literals(
+    section_type: u8,
+    literals: &[u8],
+    writer: &mut BitWriter<&mut Vec<u8>>,
+) {
+    writer.write_bits(section_type, 2);
+    // One byte for <= 31 literals, two for <= 4095, three above. The 5-bit form writes
+    // `(len << 3)` in C, which puts bit 2 (the low Size_Format bit) always zero and uses len's own
     // low bit as the high Size_Format bit - the field below encodes that directly.
     let len = literals.len();
     if len <= 31 {
@@ -547,7 +569,9 @@ fn raw_literals(literals: &[u8], writer: &mut BitWriter<&mut Vec<u8>>) {
         writer.write_bits(0b11u8, 2);
         writer.write_bits(len as u32, 20);
     }
-    writer.append_bytes(literals);
+    if section_type == 0 {
+        writer.append_bytes(literals);
+    }
 }
 
 fn compress_literals(
@@ -566,12 +590,21 @@ fn compress_literals(
         return None;
     }
 
+    // All literals the same byte: RLE, as the reference does. A Huffman table for a one-symbol
+    // histogram has a zero-length code for that symbol, so it cannot encode anything - and the
+    // treeless path would hand the data to the previous block's table, which does not know the
+    // symbol at all.
+    if literals.iter().all(|&byte| byte == literals[0]) {
+        rle_literals(literals, writer);
+        return None;
+    }
+
     let new_encoder_table = huff0_encoder::HuffmanTable::build_from_data(literals);
 
     let (encoder_table, new_table) = if let Some(_table) = last_table {
         if let Some(diff) = _table.can_encode(&new_encoder_table) {
             // TODO this is a very simple heuristic, maybe we should try to do better
-            if diff > 5 {
+            if diff > 5 || !_table.covers(literals) {
                 (&new_encoder_table, true)
             } else {
                 (_table, false)

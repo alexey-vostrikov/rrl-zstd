@@ -9,6 +9,43 @@ use core::fmt;
 #[cfg(feature = "std")]
 use std::error::Error as StdError;
 
+/// Implement `From<$inner>` by wrapping the error in the variant that carries it.
+///
+/// The decoder's error types are hand-written rather than derived: the crate must build without
+/// proc macros, and every `Display` string is part of the surface compared with the reference.
+/// The forwarding impls were 27 copies of the same three lines; the macro states the mapping once
+/// and expands to exactly the code that used to be there, so no `Display`, `source` or `From`
+/// behaviour changes.
+macro_rules! impl_from {
+    ($outer:ty, $variant:ident, $inner:ty) => {
+        impl From<$inner> for $outer {
+            fn from(error: $inner) -> Self {
+                Self::$variant(error)
+            }
+        }
+    };
+}
+
+/// Implement `std::error::Error::source` for the variants that carry a source.
+///
+/// The body is the same match in every error type: list the variants that wrap another error,
+/// answer `None` for the rest. Ten such impls were byte-identical up to the type and variant
+/// names; naming those in a macro keeps the source graph visible without ten copies of the
+/// boilerplate. The expansion is the code that was there, so the error chain is unchanged.
+macro_rules! impl_source {
+    ($ty:ty, $($variant:ident),+ $(,)?) => {
+        #[cfg(feature = "std")]
+        impl std::error::Error for $ty {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                match self {
+                    $(Self::$variant(source) => Some(source),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum FrameDescriptorError {
@@ -74,21 +111,9 @@ impl fmt::Display for FrameHeaderError {
     }
 }
 
-#[cfg(feature = "std")]
-impl StdError for FrameHeaderError {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        match self {
-            FrameHeaderError::FrameDescriptorError(source) => Some(source),
-            _ => None,
-        }
-    }
-}
+impl_source!(FrameHeaderError, FrameDescriptorError);
 
-impl From<FrameDescriptorError> for FrameHeaderError {
-    fn from(error: FrameDescriptorError) -> Self {
-        Self::FrameDescriptorError(error)
-    }
-}
+impl_from!(FrameHeaderError, FrameDescriptorError, FrameDescriptorError);
 
 /// Why the first four bytes of an input are not a zstd frame this crate knows.
 ///
@@ -194,26 +219,21 @@ impl fmt::Display for ReadFrameHeaderError {
     }
 }
 
-#[cfg(feature = "std")]
-impl StdError for ReadFrameHeaderError {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        match self {
-            ReadFrameHeaderError::MagicNumberReadError(source) => Some(source),
-            ReadFrameHeaderError::FrameDescriptorReadError(source) => Some(source),
-            ReadFrameHeaderError::InvalidFrameDescriptor(source) => Some(source),
-            ReadFrameHeaderError::WindowDescriptorReadError(source) => Some(source),
-            ReadFrameHeaderError::DictionaryIdReadError(source) => Some(source),
-            ReadFrameHeaderError::FrameContentSizeReadError(source) => Some(source),
-            _ => None,
-        }
-    }
-}
+impl_source!(
+    ReadFrameHeaderError,
+    MagicNumberReadError,
+    FrameDescriptorReadError,
+    InvalidFrameDescriptor,
+    WindowDescriptorReadError,
+    DictionaryIdReadError,
+    FrameContentSizeReadError
+);
 
-impl From<FrameDescriptorError> for ReadFrameHeaderError {
-    fn from(error: FrameDescriptorError) -> Self {
-        Self::InvalidFrameDescriptor(error)
-    }
-}
+impl_from!(
+    ReadFrameHeaderError,
+    InvalidFrameDescriptor,
+    FrameDescriptorError
+);
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -252,23 +272,11 @@ impl ::core::fmt::Display for BlockHeaderReadError {
     }
 }
 
-impl From<Error> for BlockHeaderReadError {
-    fn from(val: Error) -> Self {
-        Self::ReadError(val)
-    }
-}
+impl_from!(BlockHeaderReadError, ReadError, Error);
 
-impl From<BlockTypeError> for BlockHeaderReadError {
-    fn from(val: BlockTypeError) -> Self {
-        Self::BlockTypeError(val)
-    }
-}
+impl_from!(BlockHeaderReadError, BlockTypeError, BlockTypeError);
 
-impl From<BlockSizeError> for BlockHeaderReadError {
-    fn from(val: BlockSizeError) -> Self {
-        Self::BlockSizeError(val)
-    }
-}
+impl_from!(BlockHeaderReadError, BlockSizeError, BlockSizeError);
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -334,20 +342,15 @@ pub enum DecompressBlockError {
     ExecuteSequencesError(ExecuteSequencesError),
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for DecompressBlockError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            DecompressBlockError::BlockContentReadError(source) => Some(source),
-            DecompressBlockError::DecompressLiteralsError(source) => Some(source),
-            DecompressBlockError::LiteralsSectionParseError(source) => Some(source),
-            DecompressBlockError::SequencesHeaderParseError(source) => Some(source),
-            DecompressBlockError::DecodeSequenceError(source) => Some(source),
-            DecompressBlockError::ExecuteSequencesError(source) => Some(source),
-            _ => None,
-        }
-    }
-}
+impl_source!(
+    DecompressBlockError,
+    BlockContentReadError,
+    DecompressLiteralsError,
+    LiteralsSectionParseError,
+    SequencesHeaderParseError,
+    DecodeSequenceError,
+    ExecuteSequencesError
+);
 
 impl core::fmt::Display for DecompressBlockError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -375,41 +378,37 @@ impl core::fmt::Display for DecompressBlockError {
     }
 }
 
-impl From<Error> for DecompressBlockError {
-    fn from(val: Error) -> Self {
-        Self::BlockContentReadError(val)
-    }
-}
+impl_from!(DecompressBlockError, BlockContentReadError, Error);
 
-impl From<DecompressLiteralsError> for DecompressBlockError {
-    fn from(val: DecompressLiteralsError) -> Self {
-        Self::DecompressLiteralsError(val)
-    }
-}
+impl_from!(
+    DecompressBlockError,
+    DecompressLiteralsError,
+    DecompressLiteralsError
+);
 
-impl From<LiteralsSectionParseError> for DecompressBlockError {
-    fn from(val: LiteralsSectionParseError) -> Self {
-        Self::LiteralsSectionParseError(val)
-    }
-}
+impl_from!(
+    DecompressBlockError,
+    LiteralsSectionParseError,
+    LiteralsSectionParseError
+);
 
-impl From<SequencesHeaderParseError> for DecompressBlockError {
-    fn from(val: SequencesHeaderParseError) -> Self {
-        Self::SequencesHeaderParseError(val)
-    }
-}
+impl_from!(
+    DecompressBlockError,
+    SequencesHeaderParseError,
+    SequencesHeaderParseError
+);
 
-impl From<DecodeSequenceError> for DecompressBlockError {
-    fn from(val: DecodeSequenceError) -> Self {
-        Self::DecodeSequenceError(val)
-    }
-}
+impl_from!(
+    DecompressBlockError,
+    DecodeSequenceError,
+    DecodeSequenceError
+);
 
-impl From<ExecuteSequencesError> for DecompressBlockError {
-    fn from(val: ExecuteSequencesError) -> Self {
-        Self::ExecuteSequencesError(val)
-    }
-}
+impl_from!(
+    DecompressBlockError,
+    ExecuteSequencesError,
+    ExecuteSequencesError
+);
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -453,11 +452,11 @@ impl core::fmt::Display for DecodeBlockContentError {
     }
 }
 
-impl From<DecompressBlockError> for DecodeBlockContentError {
-    fn from(val: DecompressBlockError) -> Self {
-        Self::DecompressBlockError(val)
-    }
-}
+impl_from!(
+    DecodeBlockContentError,
+    DecompressBlockError,
+    DecompressBlockError
+);
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -550,17 +549,9 @@ impl core::fmt::Display for DictionaryDecodeError {
     }
 }
 
-impl From<FSETableError> for DictionaryDecodeError {
-    fn from(val: FSETableError) -> Self {
-        Self::FSETableError(val)
-    }
-}
+impl_from!(DictionaryDecodeError, FSETableError, FSETableError);
 
-impl From<HuffmanTableError> for DictionaryDecodeError {
-    fn from(val: HuffmanTableError) -> Self {
-        Self::HuffmanTableError(val)
-    }
-}
+impl_from!(DictionaryDecodeError, HuffmanTableError, HuffmanTableError);
 
 /// Which part of a legacy frame a decoding error came from.
 ///
@@ -742,17 +733,9 @@ impl LegacyDecodeError {
     }
 }
 
-impl From<FSETableError> for LegacyDecodeError {
-    fn from(error: FSETableError) -> Self {
-        Self::FseTable(error)
-    }
-}
+impl_from!(LegacyDecodeError, FseTable, FSETableError);
 
-impl From<HuffmanTableError> for LegacyDecodeError {
-    fn from(error: HuffmanTableError) -> Self {
-        Self::HuffmanTable(error)
-    }
-}
+impl_from!(LegacyDecodeError, HuffmanTable, HuffmanTableError);
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -889,29 +872,25 @@ impl core::fmt::Display for FrameDecoderError {
     }
 }
 
-impl From<DictionaryDecodeError> for FrameDecoderError {
-    fn from(val: DictionaryDecodeError) -> Self {
-        Self::DictionaryDecodeError(val)
-    }
-}
+impl_from!(
+    FrameDecoderError,
+    DictionaryDecodeError,
+    DictionaryDecodeError
+);
 
-impl From<BlockHeaderReadError> for FrameDecoderError {
-    fn from(val: BlockHeaderReadError) -> Self {
-        Self::FailedToReadBlockHeader(val)
-    }
-}
+impl_from!(
+    FrameDecoderError,
+    FailedToReadBlockHeader,
+    BlockHeaderReadError
+);
 
-impl From<FrameHeaderError> for FrameDecoderError {
-    fn from(val: FrameHeaderError) -> Self {
-        Self::FrameHeaderError(val)
-    }
-}
+impl_from!(FrameDecoderError, FrameHeaderError, FrameHeaderError);
 
-impl From<ReadFrameHeaderError> for FrameDecoderError {
-    fn from(val: ReadFrameHeaderError) -> Self {
-        Self::ReadFrameHeaderError(val)
-    }
-}
+impl_from!(
+    FrameDecoderError,
+    ReadFrameHeaderError,
+    ReadFrameHeaderError
+);
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -929,17 +908,12 @@ pub enum DecompressLiteralsError {
     DecodedLiteralCountMismatch { decoded: usize, expected: usize },
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for DecompressLiteralsError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            DecompressLiteralsError::GetBitsError(source) => Some(source),
-            DecompressLiteralsError::HuffmanTableError(source) => Some(source),
-            DecompressLiteralsError::HuffmanDecoderError(source) => Some(source),
-            _ => None,
-        }
-    }
-}
+impl_source!(
+    DecompressLiteralsError,
+    GetBitsError,
+    HuffmanTableError,
+    HuffmanDecoderError
+);
 impl core::fmt::Display for DecompressLiteralsError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -992,23 +966,19 @@ impl core::fmt::Display for DecompressLiteralsError {
     }
 }
 
-impl From<HuffmanDecoderError> for DecompressLiteralsError {
-    fn from(val: HuffmanDecoderError) -> Self {
-        Self::HuffmanDecoderError(val)
-    }
-}
+impl_from!(
+    DecompressLiteralsError,
+    HuffmanDecoderError,
+    HuffmanDecoderError
+);
 
-impl From<GetBitsError> for DecompressLiteralsError {
-    fn from(val: GetBitsError) -> Self {
-        Self::GetBitsError(val)
-    }
-}
+impl_from!(DecompressLiteralsError, GetBitsError, GetBitsError);
 
-impl From<HuffmanTableError> for DecompressLiteralsError {
-    fn from(val: HuffmanTableError) -> Self {
-        Self::HuffmanTableError(val)
-    }
-}
+impl_from!(
+    DecompressLiteralsError,
+    HuffmanTableError,
+    HuffmanTableError
+);
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -1044,21 +1014,9 @@ impl core::fmt::Display for ExecuteSequencesError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for ExecuteSequencesError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            ExecuteSequencesError::DecodebufferError(source) => Some(source),
-            _ => None,
-        }
-    }
-}
+impl_source!(ExecuteSequencesError, DecodebufferError);
 
-impl From<DecodeBufferError> for ExecuteSequencesError {
-    fn from(val: DecodeBufferError) -> Self {
-        Self::DecodebufferError(val)
-    }
-}
+impl_from!(ExecuteSequencesError, DecodebufferError, DecodeBufferError);
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -1077,17 +1035,12 @@ pub enum DecodeSequenceError {
     MissingByteForRleMlTable,
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for DecodeSequenceError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            DecodeSequenceError::GetBitsError(source) => Some(source),
-            DecodeSequenceError::FSEDecoderError(source) => Some(source),
-            DecodeSequenceError::FSETableError(source) => Some(source),
-            _ => None,
-        }
-    }
-}
+impl_source!(
+    DecodeSequenceError,
+    GetBitsError,
+    FSEDecoderError,
+    FSETableError
+);
 
 impl core::fmt::Display for DecodeSequenceError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1132,23 +1085,11 @@ impl core::fmt::Display for DecodeSequenceError {
     }
 }
 
-impl From<GetBitsError> for DecodeSequenceError {
-    fn from(val: GetBitsError) -> Self {
-        Self::GetBitsError(val)
-    }
-}
+impl_from!(DecodeSequenceError, GetBitsError, GetBitsError);
 
-impl From<FSETableError> for DecodeSequenceError {
-    fn from(val: FSETableError) -> Self {
-        Self::FSETableError(val)
-    }
-}
+impl_from!(DecodeSequenceError, FSETableError, FSETableError);
 
-impl From<FSEDecoderError> for DecodeSequenceError {
-    fn from(val: FSEDecoderError) -> Self {
-        Self::FSEDecoderError(val)
-    }
-}
+impl_from!(DecodeSequenceError, FSEDecoderError, FSEDecoderError);
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -1158,15 +1099,7 @@ pub enum LiteralsSectionParseError {
     NotEnoughBytes { have: usize, need: u8 },
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for LiteralsSectionParseError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            LiteralsSectionParseError::GetBitsError(source) => Some(source),
-            _ => None,
-        }
-    }
-}
+impl_source!(LiteralsSectionParseError, GetBitsError);
 impl core::fmt::Display for LiteralsSectionParseError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -1187,11 +1120,7 @@ impl core::fmt::Display for LiteralsSectionParseError {
     }
 }
 
-impl From<GetBitsError> for LiteralsSectionParseError {
-    fn from(val: GetBitsError) -> Self {
-        Self::GetBitsError(val)
-    }
-}
+impl_from!(LiteralsSectionParseError, GetBitsError, GetBitsError);
 
 impl core::fmt::Display for LiteralsSectionType {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> Result<(), core::fmt::Error> {
@@ -1252,15 +1181,7 @@ pub enum FSETableError {
     },
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for FSETableError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            FSETableError::GetBitsError(source) => Some(source),
-            _ => None,
-        }
-    }
-}
+impl_source!(FSETableError, GetBitsError);
 
 impl core::fmt::Display for FSETableError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1292,11 +1213,7 @@ impl core::fmt::Display for FSETableError {
     }
 }
 
-impl From<GetBitsError> for FSETableError {
-    fn from(val: GetBitsError) -> Self {
-        Self::GetBitsError(val)
-    }
-}
+impl_from!(FSETableError, GetBitsError, GetBitsError);
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -1305,15 +1222,7 @@ pub enum FSEDecoderError {
     TableIsUninitialized,
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for FSEDecoderError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            FSEDecoderError::GetBitsError(source) => Some(source),
-            _ => None,
-        }
-    }
-}
+impl_source!(FSEDecoderError, GetBitsError);
 
 impl core::fmt::Display for FSEDecoderError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1326,11 +1235,7 @@ impl core::fmt::Display for FSEDecoderError {
     }
 }
 
-impl From<GetBitsError> for FSEDecoderError {
-    fn from(val: GetBitsError) -> Self {
-        Self::GetBitsError(val)
-    }
-}
+impl_from!(FSEDecoderError, GetBitsError, GetBitsError);
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -1373,17 +1278,12 @@ pub enum HuffmanTableError {
     },
 }
 
-#[cfg(feature = "std")]
-impl StdError for HuffmanTableError {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        match self {
-            HuffmanTableError::GetBitsError(source) => Some(source),
-            HuffmanTableError::FSEDecoderError(source) => Some(source),
-            HuffmanTableError::FSETableError(source) => Some(source),
-            _ => None,
-        }
-    }
-}
+impl_source!(
+    HuffmanTableError,
+    GetBitsError,
+    FSEDecoderError,
+    FSETableError
+);
 
 impl core::fmt::Display for HuffmanTableError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> ::core::fmt::Result {
@@ -1452,23 +1352,11 @@ impl core::fmt::Display for HuffmanTableError {
     }
 }
 
-impl From<GetBitsError> for HuffmanTableError {
-    fn from(val: GetBitsError) -> Self {
-        Self::GetBitsError(val)
-    }
-}
+impl_from!(HuffmanTableError, GetBitsError, GetBitsError);
 
-impl From<FSEDecoderError> for HuffmanTableError {
-    fn from(val: FSEDecoderError) -> Self {
-        Self::FSEDecoderError(val)
-    }
-}
+impl_from!(HuffmanTableError, FSEDecoderError, FSEDecoderError);
 
-impl From<FSETableError> for HuffmanTableError {
-    fn from(val: FSETableError) -> Self {
-        Self::FSETableError(val)
-    }
-}
+impl_from!(HuffmanTableError, FSETableError, FSETableError);
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -1493,8 +1381,4 @@ impl StdError for HuffmanDecoderError {
     }
 }
 
-impl From<GetBitsError> for HuffmanDecoderError {
-    fn from(val: GetBitsError) -> Self {
-        Self::GetBitsError(val)
-    }
-}
+impl_from!(HuffmanDecoderError, GetBitsError, GetBitsError);

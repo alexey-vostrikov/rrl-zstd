@@ -18,6 +18,16 @@ pub use fse_decoder::*;
 
 pub mod fse_encoder;
 
+/// Calculate the position of the next entry of the table given the current position and size.
+///
+/// The encoder's and decoder's table builders both walk the interleaved slot order this way.
+/// The function is shared so a change to the step cannot move one table without the other.
+pub(crate) fn next_position(mut p: usize, table_size: usize) -> usize {
+    p += (table_size >> 1) + (table_size >> 3) + 3;
+    p &= table_size - 1;
+    p
+}
+
 #[test]
 fn tables_equal() {
     let probs = &[0, 0, -1, 3, 2, 2, (1 << 6) - 8];

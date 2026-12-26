@@ -48,7 +48,7 @@ use crate::args::{OutputFormat, ProgressSetting};
 use ruzstd::decoding::errors::FrameDecoderError;
 use ruzstd::decoding::FrameDecoder;
 use ruzstd::decoding::StreamingDecoder;
-use ruzstd::encoding::parameters::Strategy;
+use ruzstd::encoding::parameters::{default_parameters, Strategy};
 use ruzstd::encoding::{CompressionLevel, CompressionParameters, FrameCompressor};
 
 use args::{Effect, Mode, Options};
@@ -226,6 +226,7 @@ fn main() -> ExitCode {
             let what = match effect {
                 Effect::Frame => "would change the compressed bytes",
                 Effect::Result => "would change which files are written",
+                Effect::Diagnostic => "would omit the requested diagnostic",
                 Effect::None => "changes nothing",
             };
             eprintln!("zstd: {key} refused: {what}: {why}");
@@ -288,6 +289,15 @@ fn main() -> ExitCode {
             jobs
         };
         return train(&options, &names);
+    }
+
+    // `zstdcli.c:1577-1582`: the parameter display is a compression diagnostic, and the reference
+    // refuses it in decompression mode before touching a file.
+    if options.show_default_cparams && options.mode == Mode::Decompress {
+        if options.display_level() >= 1 {
+            eprintln!("error : can't use --show-default-cparams in decompression mode ");
+        }
+        return ExitCode::from(1);
     }
 
     // `zstdcli.c:1584-1591`: the two combinations a patch run cannot mean. Both sentences are
@@ -1977,6 +1987,39 @@ fn compress(
     let shared = job.shared.clone();
     let pinned = pinned.as_ref();
     let numeric = options.level.number();
+
+    // `printDefaultCParams` (`zstdcli.c:753`): the reference's own seven columns for
+    // `ZSTD_getCParams(cLevel, fileSize, dictSize)`, before `--zstd=` is pasted over them and
+    // before the frame is written. The size is the *file's*, not the pledge: a stream prints
+    // "src size unknown" even with `--stream-size`, which the reference does not consult here.
+    if options.show_default_cparams {
+        let display_size = if input == Path::new("-") {
+            None
+        } else {
+            source_size
+        };
+        let dict_size = options
+            .dictionary
+            .as_deref()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map_or(0, |meta| meta.len() as usize);
+        let parameters = default_parameters(numeric, display_size, dict_size);
+        match display_size {
+            Some(size) => eprintln!("{} ({} bytes)", display_name(input), size),
+            None => eprintln!("{} (src size unknown)", display_name(input)),
+        }
+        eprintln!(" - windowLog     : {}", parameters.window_log);
+        eprintln!(" - chainLog      : {}", parameters.chain_log);
+        eprintln!(" - hashLog       : {}", parameters.hash_log);
+        eprintln!(" - searchLog     : {}", parameters.search_log);
+        eprintln!(" - minMatch      : {}", parameters.min_match);
+        eprintln!(" - targetLength  : {}", parameters.target_length);
+        eprintln!(
+            " - strategy      : {} ({})",
+            parameters.strategy_name(),
+            parameters.strategy
+        );
+    }
 
     let sink = destination(options, input, true)?;
     // A shared destination was opened and checked once, by the run that concatenates several inputs

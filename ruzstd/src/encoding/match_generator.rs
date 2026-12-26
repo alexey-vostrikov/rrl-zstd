@@ -678,6 +678,46 @@ fn fast_hash(buf: &[u8], at: usize, mls: usize, hlog: u32) -> usize {
     (((value << (64 - shift)).wrapping_mul(prime)) >> (64 - hlog)) as usize
 }
 
+/// The constants of [`fast_hash`] for one key length, hoisted out of a hot loop.
+///
+/// `fast_hash` reads `mls` as an argument, so every call re-runs the `match` that picks the
+/// prime and the shift - measured at 6.3 M instructions on the 1 MiB datagen input, where the
+/// fast loop hashes two or three times per turn. The reference does not pay this: `ZSTD_hashPtr`
+/// is inlined into four `ZSTD_compressBlock_fast_noDict_*` instantiations with `mls` a compile-time
+/// constant. Hoisting the choice to one call per block is the safe-Rust equivalent; the table and
+/// the arithmetic stay identical, so frames do not move.
+#[derive(Clone, Copy)]
+struct FastHashParams {
+    prime: u64,
+    shift: u32,
+    hlog: u32,
+}
+
+impl FastHashParams {
+    #[inline(always)]
+    fn new(mls: usize, hlog: u32) -> Self {
+        let (prime, shift) = match mls {
+            0..=4 => (2_654_435_761u64, 32),
+            5 => (889_523_592_379, 40),
+            6 => (227_718_039_650_203, 48),
+            8 => (0xCF1B_BCDC_B7A5_6463, 64),
+            _ => (58_295_818_150_454_627, 56),
+        };
+        Self { prime, shift, hlog }
+    }
+
+    #[inline(always)]
+    fn of_word(self, value: u64) -> usize {
+        (((value << (64 - self.shift)).wrapping_mul(self.prime)) >> (64 - self.hlog)) as usize
+    }
+
+    /// Hash the key at `at`, where the caller guarantees eight readable bytes.
+    #[inline(always)]
+    fn at(self, buf: &[u8], at: usize) -> usize {
+        self.of_word(read64(buf, at))
+    }
+}
+
 /// `ZSTD_hash3`: the genuine three-byte hash, `((u << 8) * prime3bytes) >> (32 - h)`.
 ///
 /// Reachable **only** from the HC3 table (`ZSTD_insertAndFindFirstIndexHash3`) - never from the
@@ -1115,9 +1155,14 @@ impl RowFinder {
         // twice. The bounds check `insert` performs is the one two lines up.
         self.insert_hashed(hash, pos);
         self.next_to_insert = pos + 1;
-        // The reference's caller applies `minMatch` to the returned length; `best` above tracks
-        // every improvement from four bytes so the pre-check can prune, so the filter is here.
-        best.filter(|(_, length)| *length >= self.mls)
+        // `ZSTD_RowFindBestMatch` returns anything longer than its `ml = 4 - 1`: `minMatch` is the
+        // *key* length, not the shortest match the finder may report. The lazy caller accepts
+        // `ml2` whenever it beats the incumbent and only tests `matchLength < 4` afterwards, so a
+        // six-byte key can still produce a four-byte match. Filtering here at `self.mls` dropped
+        // those: on 1 MiB of `datagen -s3` with `--zstd=mml=6,strategy=5` the reference emitted
+        // `1 6415 4` at 96 013 where this port skipped the position and found a seven-byte match
+        // later, 20 bytes smaller overall.
+        best.filter(|(_, length)| *length >= MATCH_ACCEPT_LEN)
     }
 }
 
@@ -1363,6 +1408,34 @@ fn count_forward(buf: &[u8], base: usize, a: usize, b: usize, end: usize) -> usi
     // `a + matched` inside the loop instead, as this did, put a bounds check and a length check on
     // every eight bytes compared - in the hottest loop there is: level 13 on `log.txt` compares 903
     // million bytes here, and the tree is 86 % of that level's running time.
+    MatchGenerator::common_prefix_len(&buf[a..a + limit], &buf[b..b + limit])
+}
+
+/// [`count_forward`] for the fast loop, where the first word is normally all there is.
+///
+/// The fast strategies emit short matches: most stop inside the first eight bytes, and the
+/// generic path builds two slices, takes both lengths and enters a `chunks_exact` iterator to
+/// discover that. This compares the first word directly - two loads, one xor, one `tzcnt` - and
+/// only then pays for the word loop. Kept separate from [`count_forward`] so the greedy, lazy and
+/// tree strategies keep exactly the code they were measured with.
+#[inline(always)]
+fn count_forward_fast(buf: &[u8], base: usize, a: usize, b: usize, end: usize) -> usize {
+    let (a, b, end) = (a - base, b - base, end - base);
+    let limit = end.saturating_sub(a.max(b));
+    if limit == 0 {
+        return 0;
+    }
+    if limit >= 8 {
+        let x = read64(buf, a);
+        let y = read64(buf, b);
+        if x != y {
+            return ((x ^ y).trailing_zeros() as usize) >> 3;
+        }
+        return 8 + MatchGenerator::common_prefix_len(
+            &buf[a + 8..a + limit],
+            &buf[b + 8..b + limit],
+        );
+    }
     MatchGenerator::common_prefix_len(&buf[a..a + limit], &buf[b..b + limit])
 }
 
@@ -2141,13 +2214,16 @@ impl BtTree {
             // 13, window log 18, on the 8 MiB fixture: the node at 3 989 787 is a leaf in the
             // reference and has child 3 989 267 here, and the search at 3 990 940 descends through
             // it to a 16-byte match the reference never sees.
-            let counted = count_forward(
-                data,
-                base,
-                curr + match_length,
-                match_index + match_length,
-                iend,
-            );
+            // The loop already knows `match_index < curr` and that `curr + match_length`
+            // is inside the block, so the comparison is exactly the two tails of `s`:
+            // `match_index + match_length - base` is strictly below
+            // `curr + match_length - base`, and `s` ends where `iend` does. Passing
+            // those two tails instead of the whole buffer leaves `count_forward` nothing
+            // to compute but their common prefix - no `saturating_sub`, no `max`, and no
+            // second look at the block bound on every visited node.
+            let a_rel = curr + match_length - base;
+            let b_rel = match_index + match_length - base;
+            let counted = MatchGenerator::common_prefix_len_from(s, a_rel, b_rel);
             counters::tree_compared(counted);
             match_length += counted;
 
@@ -5714,7 +5790,12 @@ impl MatchGenerator {
         }
         let last = self.window.last().unwrap();
         let limit = self.block_end().saturating_sub(pos);
-        if limit < self.min_match {
+        // Four, not `min_match`: `minMatch` is the hash-key length of the *search*, while the
+        // repeat test is `MEM_read32(repMatch) == MEM_read32(ip)` and accepts any run of four.
+        // This check used `min_match`, so at `mml=6` a four-byte repeat was rejected and the
+        // parser took a hashed match instead: on 1 MiB of `datagen -s3` the reference emits
+        // `1 6415 4` at 96 013 where this port chose a seven-byte match at offset 3 298.
+        if limit < MATCH_ACCEPT_LEN {
             return 0;
         }
         // Count in the contiguous mirror, not in the window entries. The entries are not
@@ -5729,7 +5810,7 @@ impl MatchGenerator {
         let Some(source_idx) = cursor_idx.checked_sub(offset) else {
             return 0;
         };
-        if self.flat.len() - source_idx < self.min_match {
+        if self.flat.len() - source_idx < MATCH_ACCEPT_LEN {
             return 0;
         }
         let cursor = &self.flat[cursor_idx..];
@@ -5740,7 +5821,7 @@ impl MatchGenerator {
         // pre-check of its own this function scanned far more than it matched: on
         // incompressible data the uncapped overlap scan cost the matcher a second
         // pass over every position (random-016k: 6.6 -> 12.7 ms debug).
-        let pre = offset.min(self.min_match - 1).min(limit);
+        let pre = offset.min(MATCH_ACCEPT_LEN).min(limit);
         if pre > 0 && !Self::short_eq(&cursor[..pre], &source[..pre]) {
             return 0;
         }
@@ -5796,6 +5877,35 @@ impl MatchGenerator {
     #[inline(always)]
     fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
         Self::common_prefix_len_words(a, b)
+    }
+
+    /// Common prefix of two suffixes of `s`, for a caller that knows `b < a <= s.len()`.
+    ///
+    /// This is the tree descent's shape, and it is why the generic `count_forward` is not
+    /// used there any more: `limit` is simply what is left of `s`, and the first word is
+    /// compared inline. A mismatch inside that word - which is what the average visit finds,
+    /// 2 090 303 compared bytes over 416 765 visits on `acl-single-domain-1818` at level 13 -
+    /// costs a load from each side, an xor and a `tzcnt`. The word loop and the byte tail
+    /// stay out of line so the descent's loop does not grow by them.
+    #[inline(always)]
+    fn common_prefix_len_from(s: &[u8], a: usize, b: usize) -> usize {
+        if s.len() - a >= 8 {
+            let x = read64(s, a);
+            let y = read64(s, b);
+            if x != y {
+                return ((x ^ y).trailing_zeros() as usize) >> 3;
+            }
+            Self::common_prefix_len_slow(s, a, b, 8)
+        } else {
+            Self::common_prefix_len_slow(s, a, b, 0)
+        }
+    }
+
+    /// The rest of [`Self::common_prefix_len_from`], kept out of the descent's loop.
+    #[inline(never)]
+    #[cold]
+    fn common_prefix_len_slow(s: &[u8], a: usize, b: usize, skip: usize) -> usize {
+        skip + Self::common_prefix_len_words(&s[a + skip..], &s[b + skip..])
     }
 
     /// Common prefix length, comparing eight bytes at a time as one word.
@@ -6562,6 +6672,9 @@ impl MatchGenerator {
         let block_end = buf.len();
         let block_start = block_end - cur_len;
         let mut rep = *rep_in;
+        // The key length and the table width are fixed for the whole segment; only the bytes
+        // change. Hoist the hash constants so the loop does not re-select them per key.
+        let fh = FastHashParams::new(mls, hlog);
 
         // Whether the reference's window has an `extDict` while this block is compressed, and
         // where its prefix begins (`zstd_fast.c`'s `ZSTD_compressBlock_fast_extDict_generic`).
@@ -6755,8 +6868,8 @@ impl MatchGenerator {
                 if ip3 >= ilimit {
                     break;
                 }
-                let mut hash0 = fast_hash(&buf, ip0, mls, hlog);
-                let mut hash1 = fast_hash(&buf, ip1, mls, hlog);
+                let mut hash0 = fh.at(&buf, ip0);
+                let mut hash1 = fh.at(&buf, ip1);
                 let mut match_raw = table[hash0] as usize;
 
                 loop {
@@ -6806,7 +6919,7 @@ impl MatchGenerator {
                                 m0 -= 1;
                                 len += 1;
                             }
-                            len += count_forward(&buf, 0, m0 + len, at + len, iend);
+                            len += count_forward_fast(&buf, 0, m0 + len, at + len, iend);
                             // Safe to write: `ip1` is before the `ip2` the search resumes from.
                             // The extDict variant has no such write; it writes `hash1` once after
                             // the match, guarded by `ip1 < ip0`.
@@ -6852,7 +6965,7 @@ impl MatchGenerator {
                                 m0 -= 1;
                                 len += 1;
                             }
-                            len += count_forward(&buf, 0, m0 + len, at + len, iend);
+                            len += count_forward_fast(&buf, 0, m0 + len, at + len, iend);
                             rep2 = rep1;
                             rep1 = at - m0;
                             if ed_prefix.is_none() {
@@ -6866,7 +6979,7 @@ impl MatchGenerator {
                         // 3. Look up `ip1`, rotate the pair forward by one and probe again.
                         match_raw = table[hash1] as usize;
                         let rotated = hash1;
-                        hash1 = fast_hash(&buf, ip2, mls, hlog);
+                        hash1 = fh.at(&buf, ip2);
                         hash0 = rotated;
                         ip0 = ip1;
                         ip1 = ip2;
@@ -6901,7 +7014,7 @@ impl MatchGenerator {
                                 m0 -= 1;
                                 len += 1;
                             }
-                            len += count_forward(&buf, 0, m0 + len, at + len, iend);
+                            len += count_forward_fast(&buf, 0, m0 + len, at + len, iend);
                             rep2 = rep1;
                             rep1 = at - m0;
                             // Written only when the search resumes close enough behind, so the
@@ -6913,7 +7026,7 @@ impl MatchGenerator {
                         } else {
                             match_raw = table[hash1] as usize;
                             let rotated = hash1;
-                            hash1 = fast_hash(&buf, ip2, mls, hlog);
+                            hash1 = fh.at(&buf, ip2);
                             hash0 = rotated;
                             ip0 = ip1;
                             ip1 = ip2;
@@ -6969,11 +7082,11 @@ impl MatchGenerator {
                         // `--long=18` on 100 KiB, a 10-byte match at 32 311 against 13 446 that the
                         // reference never emitted.
                         if cur_idx + 2 + FAST_HASH_READ <= buf.len() {
-                            let h = fast_hash(&buf, cur_idx + 2, mls, hlog);
+                            let h = fh.at(&buf, cur_idx + 2);
                             table[h] = (dropped + cur_idx + 3) as u32;
                         }
                         if ip0 >= 2 && ip0 - 2 + FAST_HASH_READ <= iend {
-                            let h = fast_hash(&buf, ip0 - 2, mls, hlog);
+                            let h = fh.at(&buf, ip0 - 2);
                             table[h] = (dropped + ip0 - 1) as u32;
                         }
                         // `ip0 <= ilimit`, not `<`: the reference's chase runs at `ZSTD_fast`'s
@@ -6996,9 +7109,9 @@ impl MatchGenerator {
                             if outside || ip0 + 4 > iend || read32(&buf, src) != read32(&buf, ip0) {
                                 break;
                             }
-                            let len = 4 + count_forward(&buf, 0, src + 4, ip0 + 4, iend);
+                            let len = 4 + count_forward_fast(&buf, 0, src + 4, ip0 + 4, iend);
                             std::mem::swap(&mut rep1, &mut rep2);
-                            let h = fast_hash(&buf, ip0, mls, hlog);
+                            let h = fh.at(&buf, ip0);
                             table[h] = (dropped + ip0 + 1) as u32;
                             store!(ip0, 1, rep1, len);
                             ip0 += len;

@@ -564,6 +564,24 @@ impl FrameDecoder {
         Ok((read_len as usize, result_len))
     }
 
+    /// Drain every decoded byte, including the window the decoder normally retains.
+    ///
+    /// While a frame is open the decoder keeps its last `window_size` bytes so a later match can
+    /// refer to them, and [`Self::read`] therefore stops short of the end. A caller that already
+    /// holds the source - a test comparing a partial frame, or a consumer that will not decode
+    /// further - needs those bytes too. Draining them makes every later match that reaches into
+    /// the drained history fail, so this is a terminal operation for the decoder, not an
+    /// alternative way to read a frame that is still being decoded.
+    ///
+    /// Returns the number of bytes written into `target`, which is the smaller of its length and
+    /// what the decoder holds.
+    pub fn drain_decoded(&mut self, target: &mut [u8]) -> Result<usize, Error> {
+        match &mut self.state {
+            None => Ok(0),
+            Some(state) => state.decoder_scratch.buffer.read_all(target),
+        }
+    }
+
     /// Decode multiple frames into the output slice.
     ///
     /// `input` must contain an exact number of frames.

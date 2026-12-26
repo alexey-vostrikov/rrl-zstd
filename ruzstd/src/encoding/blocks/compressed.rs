@@ -36,14 +36,13 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
     // literals section
 
     let mut writer = BitWriter::from(output);
-    if literals_vec.len() > 1024 {
-        if let Some(table) =
-            compress_literals(&literals_vec, state.last_huff_table.as_ref(), &mut writer)
-        {
-            state.last_huff_table.replace(table);
-        }
-    } else {
-        raw_literals(&literals_vec, &mut writer);
+    // Always try Huffman and keep whichever is smaller: `compress_literals` rolls
+    // back to raw literals when the table does not pay for itself, so a length
+    // threshold on top of that only loses the cases where it would have paid.
+    if let Some(table) =
+        compress_literals(&literals_vec, state.last_huff_table.as_ref(), &mut writer)
+    {
+        state.last_huff_table.replace(table);
     }
 
     // sequences section
@@ -337,8 +336,20 @@ fn encode_offset(len: u32) -> (u8, u32, usize) {
 
 fn raw_literals(literals: &[u8], writer: &mut BitWriter<&mut Vec<u8>>) {
     writer.write_bits(0u8, 2);
-    writer.write_bits(0b11u8, 2);
-    writer.write_bits(literals.len() as u32, 20);
+    // Same header width choice as `ZSTD_noCompressLiterals`: one byte for <= 31
+    // literals, two for <= 4095, three above. The 5-bit form writes `(len << 3)` in
+    // C, which puts bit 2 (the low Size_Format bit) always zero and uses len's own
+    // low bit as the high Size_Format bit - the field below encodes that directly.
+    let len = literals.len();
+    if len <= 31 {
+        writer.write_bits((len << 1) as u32, 6);
+    } else if len <= 4095 {
+        writer.write_bits(0b01u8, 2);
+        writer.write_bits(len as u32, 12);
+    } else {
+        writer.write_bits(0b11u8, 2);
+        writer.write_bits(len as u32, 20);
+    }
     writer.append_bytes(literals);
 }
 
@@ -372,9 +383,11 @@ fn compress_literals(
         writer.write_bits(3u8, 2); // treeless compressed literals type
     }
 
+    // `ZSTD_compressLiterals` picks a single stream below 256 literals; the jump
+    // table of the 4-stream mode costs 6 bytes and buys nothing at this size.
     let (size_format, size_bits) = match literals.len() {
-        0..6 => (0b00u8, 10),
-        6..1024 => (0b01, 10),
+        0..256 => (0b00u8, 10),
+        256..1024 => (0b01, 10),
         1024..16384 => (0b10, 14),
         16384..262144 => (0b11, 18),
         _ => unimplemented!("too many literals"),

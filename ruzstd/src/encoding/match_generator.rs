@@ -5999,10 +5999,14 @@ mod bt_tree {
 
         // Position 0 is never a candidate - the descent stops at index 0, as the reference's does -
         // so the first two inserts find an empty tree and advance by one.
-        assert_eq!(1, tree.insert_one(&data, 0, 32), "the first insertion");
         assert_eq!(
             1,
-            tree.insert_one(&data, 1, 32),
+            tree.insert_bt1(&data, 0, 32, MIN_MATCH_LEN),
+            "the first insertion"
+        );
+        assert_eq!(
+            1,
+            tree.insert_bt1(&data, 1, 32, MIN_MATCH_LEN),
             "the second candidate is position 0"
         );
 
@@ -6011,7 +6015,7 @@ mod bt_tree {
         // is the skip.
         assert_eq!(
             4085,
-            tree.insert_one(&data, 2, 32),
+            tree.insert_bt1(&data, 2, 32, MIN_MATCH_LEN),
             "skipping over the block tail"
         );
     }
@@ -6083,7 +6087,7 @@ mod bt_tree {
 
         let mut tree = BtTree::new(8, 8, 1 << 16);
         tree.prepare();
-        tree.update_tree(&data, 41, 8);
+        tree.update_tree(&data, 41, 8, MIN_MATCH_LEN);
 
         assert_eq!(
             Some((40, 40)),
@@ -6135,8 +6139,13 @@ mod bt_tree {
             )
         };
 
+        // The tree reaches byte zero now, and this input is built to reward exactly that: it starts
+        // with `abcdefgh` and ends with the same eight bytes plus the tail, so the longest match
+        // grows 103 -> 108 and four literals disappear. The chain row is unchanged, as it must be -
+        // it cannot reach that far back with its depth. Before `WINDOW_START_INDEX` this test was
+        // pinning the tree's inability to match the frame's first byte.
         assert_eq!(
-            (41, 154, 103),
+            (41, 150, 108),
             summary(&tree),
             "tree: sequences, literals, longest"
         );

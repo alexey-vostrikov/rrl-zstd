@@ -683,6 +683,14 @@ fn encode_seqnum(seqnum: usize, writer: &mut BitWriter<impl AsMut<Vec<u8>>>) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn encode_literal_length_for_test(len: u32) -> (u8, u32, usize) {
+    encode_literal_length(len)
+}
+#[cfg(test)]
+pub(crate) fn encode_match_len_for_test(len: u32) -> (u8, u32, usize) {
+    encode_match_len(len)
+}
 fn encode_literal_length(len: u32) -> (u8, u32, usize) {
     match len {
         0..=15 => (len as u8, 0, 0),

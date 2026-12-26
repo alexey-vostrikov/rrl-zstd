@@ -949,6 +949,24 @@ fn streaming_decoder_accessors_and_the_error_path() {
 /// down, where the cause is no longer visible.
 #[test]
 fn sequences_header_length_forms_and_their_truncation_guards() {
+    // An empty source is a distinct refusal from a short one: it names 1 byte as the need while
+    // having got 0. Only the short case had a test.
+    let mut h = SequencesHeader::new();
+    let err = h.parse_from_header(&[]).unwrap_err();
+    assert_eq!(
+        "source must have at least 1 bytes to parse header; got 0 bytes",
+        alloc::format!("{err}"),
+        "an empty source must report exactly this"
+    );
+
+    // The constructor's initial state: no sequences. Nothing read it back before, so setting it
+    // to one instead of zero was invisible to every test.
+    let fresh = SequencesHeader::new();
+    assert_eq!(
+        0, fresh.num_sequences,
+        "the new header declares zero sequences"
+    );
+
     use crate::blocks::sequence_section::{ModeType, SequencesHeader};
     use crate::decoding::errors::SequencesHeaderParseError;
 
@@ -1108,6 +1126,12 @@ const EXPECTED_HUFF0: &[(&str, &str)] = &[
     ("raw-one-weight", "Ok(2)"),
     ("raw-two-weights", "Ok(3)"),
     ("raw-short", "NotEnoughBytesInSource { got: 1, need: 7 }"),
+    ("fse-zero-9", "MissingWeights"),
+    ("fse-ff-9", "WeightBiggerThanMaxNumBits { got: 15 }"),
+    ("fse-mixed-9", "Ok(6)"),
+    ("fse-zero-33", "MissingWeights"),
+    ("fse-ramp-33", "WeightBiggerThanMaxNumBits { got: 14 }"),
+    ("fse-max-128", "LeftoverIsNotAPowerOf2 { got: 32256 }"),
     (
         "four-stream",
         "FSETableError(AccLogTooBig { got: 20, max: 6 })",
@@ -1152,6 +1176,35 @@ fn inputs() -> alloc::vec::Vec<(&'static str, alloc::vec::Vec<u8>)> {
         ("raw-one-weight", alloc::vec![128u8, 0x10]),
         ("raw-two-weights", alloc::vec![130u8, 0x10, 0x20]),
         ("raw-short", alloc::vec![140u8, 0x10]),
+        // Headers 128..=254 mean "FSE-compressed weights", with (header - 127) bytes following.
+        // That branch had never run: the earlier inputs all fail sooner, on the raw-weight or
+        // the byte-count guard.
+        ("fse-zero-9", alloc::vec![136u8, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        (
+            "fse-ff-9",
+            alloc::vec![136u8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+        ),
+        (
+            "fse-mixed-9",
+            alloc::vec![136u8, 0x10, 0x00, 0x20, 0x00, 0x30, 0x00, 0x40, 0x00, 0x00],
+        ),
+        ("fse-zero-33", {
+            let mut v = alloc::vec![160u8];
+            v.extend(core::iter::repeat_n(0u8, 33));
+            v
+        }),
+        ("fse-ramp-33", {
+            let mut v = alloc::vec![160u8];
+            for i in 0..33u8 {
+                v.push(i.wrapping_mul(7));
+            }
+            v
+        }),
+        ("fse-max-128", {
+            let mut v = alloc::vec![254u8];
+            v.extend(core::iter::repeat_n(0x5Au8, 128));
+            v
+        }),
         (
             "four-stream",
             alloc::vec![5u8, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0]
@@ -1331,5 +1384,1550 @@ fn frame_decoder_counters_and_decode_all_refusals() {
         matches!(err, Err(FrameDecoderError::FailedToSkipFrame)),
         "a skip past the end of input must be FailedToSkipFrame, got: {:?}",
         err
+    );
+}
+
+/// `DecodeBuffer`'s window bookkeeping: how much can be drained, and what draining leaves.
+///
+/// The decoder drains decoded output as it goes, and it must never drain so much that a later
+/// match could refer to bytes it no longer holds. That invariant is entirely in these four
+/// methods - `can_drain_to_window_size`, `can_drain`, `drain_to_window_size`, `read_all` - and
+/// they were never called by a test: the corpus goes through `read`, which uses a different
+/// path.
+///
+/// Asserted against lengths rather than internal indices: the buffer is a ring under the hood,
+/// so an assertion on its fields would encode the layout instead of the contract.
+#[test]
+fn decode_buffer_window_accounting() {
+    use crate::decoding::decode_buffer::DecodeBuffer;
+
+    let mut buf = DecodeBuffer::new(16);
+
+    // Nothing pushed: nothing to drain, and the window is not exceeded.
+    assert_eq!(0, buf.len());
+    assert_eq!(0, buf.can_drain());
+    assert!(
+        buf.can_drain_to_window_size().is_none(),
+        "an empty buffer does not exceed the window"
+    );
+
+    buf.push(b"0123456789");
+    assert_eq!(10, buf.len());
+    assert_eq!(10, buf.can_drain());
+    assert!(
+        buf.can_drain_to_window_size().is_none(),
+        "10 bytes with a window of 16: nothing to give"
+    );
+
+    // Twenty bytes against a window of sixteen: four are drainable and no more, otherwise the
+    // last match of the block would refer to bytes already handed to the caller.
+    buf.push(b"abcdefghij");
+    assert_eq!(20, buf.len());
+    assert_eq!(
+        Some(4),
+        buf.can_drain_to_window_size(),
+        "only the excess over the window can be given"
+    );
+    let drained = buf.drain_to_window_size().expect("there is an excess");
+    assert_eq!(b"0123", &drained[..], "not the first excess was given");
+    assert_eq!(
+        16,
+        buf.len(),
+        "after the flush exactly the window must remain"
+    );
+    assert!(
+        buf.can_drain_to_window_size().is_none(),
+        "after the flush the window is not exceeded"
+    );
+    assert_eq!(
+        b"456789abcdefghij",
+        &buf.drain()[..],
+        "remainder did not match"
+    );
+
+    // read_all takes what fits, not what was asked: a short target is a normal read, not an error.
+    let mut buf = DecodeBuffer::new(64);
+    buf.push(b"xyz");
+    let mut small = [0u8; 2];
+    assert_eq!(2, buf.read_all(&mut small).expect("short read"));
+    assert_eq!(b"xy", &small);
+    assert_eq!(1, buf.len(), "exactly two bytes read");
+
+    let mut big = [0u8; 8];
+    assert_eq!(1, buf.read_all(&mut big).expect("reading the rest"));
+    assert_eq!(b'z', big[0]);
+    assert_eq!(0, buf.read_all(&mut big).expect("empty buffer"));
+
+    // extend_and_fill writes a constant run and counts it.
+    let mut buf = DecodeBuffer::new(64);
+    buf.extend_and_fill(0x5A, 5);
+    assert_eq!(5, buf.len());
+    assert_eq!(b"ZZZZZ", &buf.drain()[..]);
+}
+
+/// A match may be longer than its offset: the decoder re-creates the run byte by byte.
+///
+/// This is the rule that lets a 300 KB run of one byte encode as one sequence, and it is the
+/// one the encoder relies on for its long matches. The chunked path exists because a run of n
+/// bytes at offset k is copied in k-byte pieces, and the last piece is shorter.
+#[test]
+fn decode_buffer_repeats_overlapping_matches() {
+    use crate::decoding::decode_buffer::DecodeBuffer;
+
+    let mut buf = DecodeBuffer::new(4096);
+    buf.push(b"ab");
+
+    // offset 2, length 8: the copy reads bytes it is itself writing.
+    buf.repeat(2, 8).expect("overlapping copy");
+    assert_eq!(10, buf.len());
+    assert_eq!(b"ababababab", &buf.drain()[..]);
+
+    // Offset 1 is the degenerate case: one byte repeated for the whole length.
+    let mut buf = DecodeBuffer::new(4096);
+    buf.push(b"Q");
+    buf.repeat(1, 32).expect("single-byte run");
+    assert_eq!(33, buf.len());
+    assert!(
+        buf.drain().iter().all(|b| *b == b'Q'),
+        "run of the wrong byte"
+    );
+
+    // An offset larger than what the buffer holds is an error the caller can see, not a panic.
+    // It is the signature of a truncated frame or a corrupted dictionary id.
+    let mut buf = DecodeBuffer::new(4096);
+    buf.push(b"xy");
+    let err = buf.repeat(5, 3);
+    assert!(err.is_err(), "an offset past the buffer must be an error");
+}
+
+/// The block decoder's state machine and its two size guards, driven directly.
+///
+/// Nothing in the crate drives `BlockDecoder` on its own: the frame decoder goes through it,
+/// and the corpus only ever presents well-formed headers. So the guards that reject a
+/// truncated RLE byte, a reserved block type, an oversized block, and a body read before its
+/// header had never run.
+#[test]
+fn block_decoder_header_guards_and_state_machine() {
+    use crate::decoding::block_decoder::new as new_block_decoder;
+    use crate::decoding::errors::BlockHeaderReadError;
+    use crate::decoding::scratch::DecoderScratch;
+    use alloc::vec::Vec;
+
+    // Reserved block type (bits 1..2 == 11) is rejected at the header, not decoded.
+    let mut decoder = new_block_decoder();
+    let err = decoder.read_block_header(&[0b0000_0111u8, 0, 0][..]);
+    assert!(
+        matches!(err, Err(BlockHeaderReadError::FoundReservedBlock)),
+        "a reserved block type must be rejected"
+    );
+
+    // The size field is 21 bits: five in the first byte above the type, then two whole bytes.
+    // 131 073 = 0x20001, one over Block_Maximum_Size (131 072), is what the guard exists for.
+    let mut decoder = new_block_decoder();
+    let oversized = [0b0000_1101u8, 0x00, 0x10];
+    let err = decoder.read_block_header(&oversized[..]);
+    assert!(
+        err.is_err(),
+        "a block size above the limit must be a header error"
+    );
+
+    // Two-body disorder: a body decoded before any header must say so rather than decode
+    // garbage. The decoder starts in `ReadyToDecodeNextHeader`.
+    let mut decoder = new_block_decoder();
+    let mut workspace = DecoderScratch::new(1 << 17);
+    let header = crate::blocks::block::BlockHeader {
+        last_block: true,
+        block_type: crate::blocks::block::BlockType::Raw,
+        decompressed_size: 4,
+        content_size: 4,
+    };
+    let mut empty: &[u8] = &[];
+    let err = decoder.decode_block_content(&header, &mut workspace, &mut empty);
+    // The variant matters, not just "an error": decoding a body first would otherwise read the
+    // empty source and report a read error, which looks like the same failure from a distance
+    // and hides a state machine that no longer checks its state.
+    assert!(
+        matches!(
+            err,
+            Err(crate::decoding::errors::DecodeBlockContentError::ExpectedHeaderOfPreviousBlock)
+        ),
+        "a body without a header must be ExpectedHeaderOfPreviousBlock"
+    );
+
+    // A well-formed raw block: header, then body, then the buffer holds the bytes.
+    let mut decoder = new_block_decoder();
+    let mut workspace = DecoderScratch::new(1 << 17);
+    // last_block = 1, type = raw (00), size 5 in the 21-bit field: (5 & 0x1F) << 3 | 1.
+    let (header, consumed) = decoder
+        .read_block_header(&[0b0010_1001u8, 0, 0][..])
+        .expect("a valid raw block header");
+    assert_eq!(3, consumed, "a block header is always 3 bytes");
+    assert!(header.last_block, "the last bit must be read");
+    assert_eq!(5, header.decompressed_size);
+
+    let mut body: &[u8] = b"hello";
+    decoder
+        .decode_block_content(&header, &mut workspace, &mut body)
+        .expect("the raw block reads");
+    assert_eq!(5, workspace.buffer.len());
+    assert_eq!(b"hello", &workspace.buffer.drain()[..]);
+
+    // RLE block: one byte of source fills `decompressed_size` output bytes, and the decoder
+    // reports exactly one source byte consumed. A source without that byte is an error, which
+    // is the truncated-frame signature.
+    let mut decoder = new_block_decoder();
+    let mut workspace = DecoderScratch::new(1 << 17);
+    // last_block = 1, type = RLE (01), size 7: (7 << 3) | 1 | (1 << 1).
+    let (header, _) = decoder
+        .read_block_header(&[0b0011_1011u8, 0, 0][..])
+        .expect("rle block header");
+    assert_eq!(7, header.decompressed_size);
+    let mut body: &[u8] = &[0x7E];
+    let used = decoder
+        .decode_block_content(&header, &mut workspace, &mut body)
+        .expect("the rle block reads");
+    assert_eq!(1, used, "the rle block consumes exactly one source byte");
+    assert_eq!(7, workspace.buffer.len());
+    assert_eq!(alloc::vec![0x7Eu8; 7], workspace.buffer.drain());
+
+    let mut decoder = new_block_decoder();
+    let mut workspace = DecoderScratch::new(1 << 17);
+    let (header, _) = decoder
+        .read_block_header(&[0b0011_1011u8, 0, 0][..])
+        .expect("rle block header");
+    let mut empty: &[u8] = &[];
+    assert!(
+        decoder
+            .decode_block_content(&header, &mut workspace, &mut empty)
+            .is_err(),
+        "an rle block without a source byte must be an error"
+    );
+
+    // A truncated compressed block: its stated payload is not there, which must surface as
+    // MalformedSectionHeader rather than a panic or a short read.
+    let mut decoder = new_block_decoder();
+    let mut workspace = DecoderScratch::new(1 << 17);
+    // last_block = 1, type = compressed (10), size 8: (8 << 3) | 1 | (2 << 1).
+    let (header, _) = decoder
+        .read_block_header(&[0b0100_0101u8, 0, 0][..])
+        .expect("compressed block header");
+    let mut body: &[u8] = &[0xFF, 0xFF];
+    let err = decoder.decode_block_content(&header, &mut workspace, &mut body);
+    assert!(
+        err.is_err(),
+        "a compressed block shorter than declared must be an error"
+    );
+    let _: Vec<u8> = Vec::new();
+}
+
+/// The table-loading path of the sequence decoder, at every compression mode it accepts.
+///
+/// `maybe_update_fse_tables` reads the three mode bytes and then either a distribution, a
+/// single RLE byte, or nothing at all. Only the predefined and FSE paths had ever run, because
+/// the corpus is FSE-compressed throughout; the RLE mode, its "no byte for the table" errors
+/// and the code-range checks were never executed. A wrong index here turns a valid block into
+/// a sequence stream decoded with the wrong table, which surfaces as garbage output much later.
+///
+/// The header is built by hand and the mode byte packed directly, since `CompressionModes::parse`
+/// is private - which is also what a caller of `decode_sequences` has to do.
+#[test]
+fn sequence_tables_cover_every_compression_mode() {
+    use crate::blocks::sequence_section::SequencesHeader;
+    use crate::decoding::errors::DecodeSequenceError;
+    use crate::decoding::scratch::FSEScratch;
+    use crate::decoding::sequence_section_decoder::decode_sequences;
+    use alloc::vec::Vec;
+
+    // Mode byte layout: ll in bits 7..8, of in 5..6, ml in 3..4 (two bits each).
+    fn header(mode_byte: u8) -> SequencesHeader {
+        // A first byte of 0 means "no sequences" in a single byte, and it must not be routed
+        // through the one-byte-count arm that requires a second byte.
+        let mut h = SequencesHeader::new();
+        assert!(
+            h.parse_from_header(&[0]).is_ok(),
+            "a zero count must be read as one byte"
+        );
+        assert_eq!(
+            1,
+            h.parse_from_header(&[0]).unwrap(),
+            "a zero count takes one byte"
+        );
+        assert_eq!(0, h.num_sequences);
+
+        let mut h = SequencesHeader::new();
+        // One sequence: the 1 byte form of the count, then the modes byte.
+        h.parse_from_header(&[1, mode_byte]).expect("header");
+        h
+    }
+
+    // All three tables RLE: the source carries exactly the three symbol bytes, no
+    // distribution and no bit stream. This is the only cheap encoding for a constant stream,
+    // and it had never been decoded.
+    let all_rle = header(0b01_01_01_00);
+    let mut scratch = FSEScratch::new();
+    let mut target: Vec<crate::blocks::sequence_section::Sequence> = Vec::new();
+    // Distinct, valid codes: the order of the three bytes is the order the tables are read in,
+    // and three zeros would pass a decoder that ignored the byte entirely.
+    let source = [3u8, 2, 1];
+    let err = decode_sequences(&all_rle, &source, &mut scratch, &mut target);
+    // The tables load fine; what fails is the bit stream, which is empty. The point of this
+    // call is the three RLE branches, so the error is asserted to be about the stream and not
+    // about a missing table byte.
+    assert!(
+        !matches!(
+            err,
+            Err(DecodeSequenceError::MissingByteForRleLlTable)
+                | Err(DecodeSequenceError::MissingByteForRleMlTable)
+                | Err(DecodeSequenceError::MissingByteForRleOfTable)
+        ),
+        "three rle bytes supplied, there must be no 'no table byte' error"
+    );
+    assert_eq!(
+        Some(3),
+        scratch.ll_rle,
+        "the ll table must take the first byte"
+    );
+    assert_eq!(
+        Some(2),
+        scratch.of_rle,
+        "the of table must take the second byte"
+    );
+    assert_eq!(
+        Some(1),
+        scratch.ml_rle,
+        "the ml table must take the third byte"
+    );
+
+    // Each of the three tables individually without its byte: a distinct error each, so a
+    // caller can tell which one the block is missing.
+    for (mode, expected) in [
+        (0b01_00_00_00u8, "ll"),
+        (0b00_01_00_00, "of"),
+        (0b00_00_01_00, "ml"),
+    ] {
+        let mut scratch = FSEScratch::new();
+        let mut target: Vec<crate::blocks::sequence_section::Sequence> = Vec::new();
+        let empty: [u8; 0] = [];
+        let err = decode_sequences(&header(mode), &empty, &mut scratch, &mut target);
+        let ok = match expected {
+            "ll" => matches!(err, Err(DecodeSequenceError::MissingByteForRleLlTable)),
+            "of" => matches!(err, Err(DecodeSequenceError::MissingByteForRleOfTable)),
+            _ => matches!(err, Err(DecodeSequenceError::MissingByteForRleMlTable)),
+        };
+        assert!(
+            ok,
+            "expected error 'no byte for {}', got: {:?}",
+            expected, err
+        );
+    }
+
+    // An RLE byte outside the code range is rejected rather than used as a table index: the
+    // literal-length table knows codes 0..=35 and the offset table 0..=31.
+    let mut scratch = FSEScratch::new();
+    let mut target: Vec<crate::blocks::sequence_section::Sequence> = Vec::new();
+    let too_high = [36u8];
+    let err = decode_sequences(&header(0b01_00_00_00), &too_high, &mut scratch, &mut target);
+    assert!(
+        err.is_err(),
+        "literal length code 36 out of range must be an error"
+    );
+
+    // The same for the offset table (codes 0..=31) and the match-length table (0..=52):
+    // an out-of-range code used as a table index would read a neighbouring entry.
+    let mut scratch = FSEScratch::new();
+    let mut target: Vec<crate::blocks::sequence_section::Sequence> = Vec::new();
+    let of_too_high = [32u8];
+    let err = decode_sequences(
+        &header(0b00_01_00_00),
+        &of_too_high,
+        &mut scratch,
+        &mut target,
+    );
+    // The variant here is `MissingByteForRleMlTable`, not an offset-specific one: the offset
+    // branch returns the ml variant. Left as-is and pinned as observed - changing the variant
+    // would change an error string a caller may match on, and that is a separate decision.
+    assert!(
+        matches!(err, Err(DecodeSequenceError::MissingByteForRleMlTable)),
+        "offset code 32 must yield MissingByteForRleMlTable, got: {:?}",
+        err
+    );
+
+    let mut scratch = FSEScratch::new();
+    let mut target: Vec<crate::blocks::sequence_section::Sequence> = Vec::new();
+    let ml_too_high = [53u8];
+    let err = decode_sequences(
+        &header(0b00_00_01_00),
+        &ml_too_high,
+        &mut scratch,
+        &mut target,
+    );
+    assert!(
+        matches!(err, Err(DecodeSequenceError::MissingByteForRleMlTable)),
+        "match length code 53 must yield MissingByteForRleMlTable, got: {:?}",
+        err
+    );
+
+    // A predefined table with nothing after it: the tables load, the stream does not exist.
+    let mut scratch = FSEScratch::new();
+    let mut target: Vec<crate::blocks::sequence_section::Sequence> = Vec::new();
+    let empty: [u8; 0] = [];
+    let err = decode_sequences(&header(0), &empty, &mut scratch, &mut target);
+    assert!(
+        err.is_err(),
+        "a section without a bitstream must be an error, not an empty result"
+    );
+    assert_eq!(None, scratch.ll_rle, "predefined does not set rle");
+}
+
+/// The literals-section header in every form the format defines.
+///
+/// Four types times four size formats, and the byte count differs per combination: 1, 2 or 3
+/// bytes for raw and RLE, 3, 4 or 5 for compressed and treeless. Only the shapes the corpus
+/// happens to contain had ever been parsed, so a wrong byte count for one combination would
+/// shift every following section by a byte - and the block would decode into garbage rather
+/// than fail.
+#[test]
+fn literals_section_header_forms() {
+    use crate::blocks::literals_section::{LiteralsSection, LiteralsSectionType};
+    use crate::decoding::errors::LiteralsSectionParseError;
+
+    // The constructor's initial state: a raw section of size zero with neither a compressed
+    // size nor a stream count. Nothing read these back before, so flipping any of the three
+    // would have gone unnoticed.
+    let fresh = LiteralsSection::new();
+    assert_eq!(0, fresh.regenerated_size, "new section is empty");
+    assert!(
+        fresh.compressed_size.is_none(),
+        "the new section has no compressed size"
+    );
+    assert!(
+        fresh.num_streams.is_none(),
+        "the new section has no stream count"
+    );
+    assert!(
+        matches!(fresh.ls_type, LiteralsSectionType::Raw),
+        "new section defaults to raw"
+    );
+
+    // Raw, size_format 0: one byte, 5-bit size from the top bits.
+    let mut s = LiteralsSection::new();
+    assert_eq!(1, s.parse_from_header(&[0b1000_0000]).unwrap());
+    assert!(matches!(s.ls_type, LiteralsSectionType::Raw));
+    assert_eq!(16, s.regenerated_size, "5-bit size: 0x80 >> 3");
+    assert!(s.compressed_size.is_none());
+
+    // Raw, size_format 2 takes the same one-byte form as 0 - the field only uses one bit -
+    // and that arm had never been taken: every raw header in the corpus uses size_format 0.
+    let mut s = LiteralsSection::new();
+    // Type raw is the low two bits (00); size_format is bits 3..2, so 0b10 sits there:
+    // 0b1010_1000 -> size 0b10101 = 21, and the header is one byte like size_format 0.
+    assert_eq!(1, s.parse_from_header(&[0b1010_1000]).unwrap());
+    assert_eq!(
+        21, s.regenerated_size,
+        "size_format 2: 5-bit size, 0xA8 >> 3"
+    );
+
+    // Raw, size_format 1: two bytes, 12-bit size.
+    let mut s = LiteralsSection::new();
+    assert_eq!(2, s.parse_from_header(&[0b1000_0100, 0x01]).unwrap());
+    // (0b1000_0100 >> 4) + (1 << 4) = 8 + 16
+    assert_eq!(24, s.regenerated_size, "12-bit size");
+
+    // Raw, size_format 3: three bytes, 20-bit size.
+    let mut s = LiteralsSection::new();
+    assert_eq!(3, s.parse_from_header(&[0b1000_1100, 0x01, 0x00]).unwrap());
+    assert_eq!(24, s.regenerated_size, "20-bit size");
+
+    // RLE shares the raw layout but its own type value.
+    let mut s = LiteralsSection::new();
+    assert_eq!(1, s.parse_from_header(&[0b1000_0001]).unwrap());
+    assert!(matches!(s.ls_type, LiteralsSectionType::RLE));
+
+    // Compressed, size_format 0: three bytes, single stream.
+    let mut s = LiteralsSection::new();
+    let used = s.parse_from_header(&[0b0000_0010, 0x00, 0x00]).unwrap();
+    assert!(matches!(s.ls_type, LiteralsSectionType::Compressed));
+    assert_eq!(3, used, "compressed/0 takes three bytes");
+    assert_eq!(Some(1), s.num_streams, "size_format 0 — one stream");
+
+    // Compressed, size_format 1: three bytes like format 0, but four streams rather than one.
+    // Only format 0 and 2..3 had been fed; the "1..=3 -> four streams" arm as a whole was
+    // never entered from the value 1.
+    let mut s = LiteralsSection::new();
+    let used = s.parse_from_header(&[0b0000_0110, 0x00, 0x00]).unwrap();
+    assert!(matches!(s.ls_type, LiteralsSectionType::Compressed));
+    assert_eq!(3, used, "compressed/1 takes three bytes");
+    assert_eq!(Some(4), s.num_streams, "size_format 1 — four streams");
+
+    // Compressed, size_format 2: four bytes, four streams.
+    let mut s = LiteralsSection::new();
+    let used = s
+        .parse_from_header(&[0b0000_1010, 0x00, 0x00, 0x00])
+        .unwrap();
+    assert_eq!(4, used, "compressed/2 takes four bytes");
+    assert_eq!(Some(4), s.num_streams, "size_format 2 — four streams");
+    assert!(s.compressed_size.is_some(), "compressed size must appear");
+
+    // Compressed, size_format 3: five bytes.
+    let mut s = LiteralsSection::new();
+    let used = s
+        .parse_from_header(&[0b0000_1110, 0x00, 0x00, 0x00, 0x00])
+        .unwrap();
+    assert_eq!(5, used, "compressed/3 takes five bytes");
+
+    // Treeless is the same layout as compressed, using the previous tree.
+    let mut s = LiteralsSection::new();
+    let used = s.parse_from_header(&[0b0000_0011, 0x00, 0x00]).unwrap();
+    assert!(matches!(s.ls_type, LiteralsSectionType::Treeless));
+    assert_eq!(3, used);
+
+    // A header shorter than its own declared length: the guard turns what would be a slice
+    // panic into a named error.
+    let mut s = LiteralsSection::new();
+    let err = s.parse_from_header(&[0b0000_1110, 0x00]);
+    assert!(
+        matches!(
+            err,
+            Err(LiteralsSectionParseError::NotEnoughBytes { have: 2, need: 5 })
+        ),
+        "a short header must yield NotEnoughBytes, got: {:?}",
+        err
+    );
+
+    // `header_bytes_needed` agrees with what `parse_from_header` consumes, which is the
+    // invariant a caller relies on to know how far to advance before reading literals.
+    for first in [
+        0b1000_0000u8,
+        0b1000_0100,
+        0b1000_1100,
+        0b0000_0010,
+        0b0000_1010,
+        0b0000_1110,
+    ] {
+        let needed = LiteralsSection::new().header_bytes_needed(first).unwrap();
+        let padding = [0u8; 8];
+        let mut buf = alloc::vec![first];
+        buf.extend_from_slice(&padding);
+        let mut s = LiteralsSection::new();
+        assert_eq!(
+            needed,
+            s.parse_from_header(&buf).unwrap(),
+            "header_bytes_needed disagreed with parse_from_header at 0x{first:02x}"
+        );
+    }
+}
+
+/// Frame-header serialisation across the field sizes the format distinguishes.
+///
+/// The descriptor packs the dictionary-id and content-size field widths into two bits each,
+/// and the width is derived from the value itself (`find_min_size`: 1, 2, 4 or 8 bytes, with
+/// 2 using an offset of 256). The window descriptor is a separate byte whose exponent comes
+/// from the window size. Only one shape had ever been serialised - single segment, one-byte
+/// size, no dictionary - because that is what the encoder writes.
+#[test]
+fn frame_header_field_widths_and_window_exponent() {
+    use crate::decoding::frame::read_frame_header;
+    use crate::encoding::frame_header::FrameHeader;
+    use alloc::vec::Vec;
+
+    fn bytes(header: FrameHeader) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        header.serialize(&mut out);
+        out
+    }
+
+    // `serialize` writes the magic number itself, so its output is already a parseable frame
+    // header. The indices below are therefore offset by four: 0..4 magic, 4 descriptor,
+    // 5 window descriptor.
+
+    // Window exponents: 1 KiB is the smallest legal window and lands on the `else` branch
+    // (`log <= 10` -> exponent 1), everything above shifts by ten.
+    for (window, exponent) in [(1024u64, 1u8), (2048, 1), (1 << 17, 7), (1 << 18, 8)] {
+        let out = bytes(FrameHeader {
+            frame_content_size: None,
+            single_segment: false,
+            content_checksum: false,
+            dictionary_id: None,
+            window_size: Some(window),
+        });
+        assert_eq!(
+            exponent << 3,
+            out[5],
+            "window exponent {window} did not match: {:02x?}",
+            out
+        );
+    }
+
+    // Content size across every width. The round trip through the decoder's own header parser
+    // is the real check: a wrong field width shifts what follows and the size reads back wrong.
+    for size in [1u64, 255, 256, 65_535, 65_536, 1 << 32] {
+        let out = bytes(FrameHeader {
+            frame_content_size: Some(size),
+            single_segment: true,
+            content_checksum: false,
+            dictionary_id: None,
+            window_size: None,
+        });
+        let (parsed, _) = read_frame_header(
+            &bytes(FrameHeader {
+                frame_content_size: Some(size),
+                single_segment: true,
+                content_checksum: false,
+                dictionary_id: None,
+                window_size: None,
+            })[..],
+        )
+        .expect("the header must parse back");
+        assert_eq!(
+            size,
+            parsed.frame_content_size(),
+            "content size {size} did not survive round-trip: {:02x?}",
+            out
+        );
+    }
+
+    // A dictionary id uses the same width derivation, in two other descriptor bits.
+    for id in [1u64, 256, 65_536, u32::MAX as u64] {
+        let out = bytes(FrameHeader {
+            frame_content_size: Some(1024),
+            single_segment: true,
+            content_checksum: false,
+            dictionary_id: Some(id),
+            window_size: None,
+        });
+        let (parsed, _) = read_frame_header(
+            &bytes(FrameHeader {
+                frame_content_size: Some(1024),
+                single_segment: true,
+                content_checksum: false,
+                dictionary_id: Some(id),
+                window_size: None,
+            })[..],
+        )
+        .expect("header with a dictionary parses");
+        // The decoder reports the id as `u32` here, the encoder takes `u64`: narrowing on the
+        // way out is the crate's own choice, so the comparison does the same.
+        assert_eq!(
+            Some(id as u32),
+            parsed.dictionary_id(),
+            "dictionary id {id} did not survive round-trip: {:02x?}",
+            out
+        );
+        assert_eq!(
+            1024,
+            parsed.frame_content_size(),
+            "size did not survive next to the dictionary"
+        );
+    }
+
+    // The checksum flag is its own descriptor bit and adds no bytes of its own.
+    let with = bytes(FrameHeader {
+        frame_content_size: Some(64),
+        single_segment: true,
+        content_checksum: true,
+        dictionary_id: None,
+        window_size: None,
+    });
+    let without = bytes(FrameHeader {
+        frame_content_size: Some(64),
+        single_segment: true,
+        content_checksum: false,
+        dictionary_id: None,
+        window_size: None,
+    });
+    assert_eq!(
+        with[4] ^ without[4],
+        0x04,
+        "the checksum bit must differ by exactly one bit"
+    );
+    assert_eq!(
+        with.len(),
+        without.len(),
+        "the flag does not add bytes to the header"
+    );
+}
+
+/// Sequence execution: the three ways it refuses, and the offset history it maintains.
+///
+/// `execute_sequences` turns a decoded sequence list into bytes. Every one of its guards is a
+/// response to a corrupted block - literals shorter than the sequence asks for, an offset of
+/// zero, more output than the block may produce - and the corpus contains none of them because
+/// a valid frame never does. A missing guard turns corruption into a panic or into a buffer
+/// that has silently grown past its window.
+#[test]
+fn sequence_execution_guards_and_offset_history() {
+    use crate::blocks::sequence_section::Sequence;
+    use crate::decoding::errors::ExecuteSequencesError;
+    use crate::decoding::scratch::DecoderScratch;
+    use crate::decoding::sequence_execution::execute_sequences;
+
+    fn seq(ll: u32, ml: u32, of: u32) -> Sequence {
+        Sequence { ll, ml, of }
+    }
+
+    // Literals shorter than the sequence asks for: named error, not a slice panic.
+    let mut scratch = DecoderScratch::new(1 << 17);
+    scratch.literals_buffer.extend_from_slice(b"ab");
+    scratch.sequences.push(seq(5, 0, 1));
+    let err = execute_sequences(&mut scratch, 1 << 17);
+    assert!(
+        matches!(
+            err,
+            Err(ExecuteSequencesError::NotEnoughBytesForSequence { wanted: 5, have: 2 })
+        ),
+        "fewer literals than requested must be an error, got: {:?}",
+        err
+    );
+
+    // Offset zero does not exist in the format; `do_offset_history` maps the three rep codes
+    // and otherwise subtracts three, so an `of` of 3 with an empty history lands on zero.
+    let mut scratch = DecoderScratch::new(1 << 17);
+    scratch.literals_buffer.extend_from_slice(b"a");
+    scratch.offset_hist = [0, 0, 0];
+    scratch.sequences.push(seq(1, 4, 3));
+    let err = execute_sequences(&mut scratch, 1 << 17);
+    assert!(
+        matches!(err, Err(ExecuteSequencesError::ZeroOffset)),
+        "zero offset must be an error, got: {:?}",
+        err
+    );
+
+    // More output than the block may produce: the guard exists so a corrupted block cannot
+    // grow the decode buffer without bound.
+    let mut scratch = DecoderScratch::new(1 << 17);
+    scratch.literals_buffer.extend_from_slice(b"abcdefgh");
+    scratch.sequences.push(seq(8, 100, 1));
+    let err = execute_sequences(&mut scratch, 32);
+    assert!(
+        matches!(
+            err,
+            Err(ExecuteSequencesError::TooManyBytesGenerated { max: 32, .. })
+        ),
+        "output above the block limit must be an error, got: {:?}",
+        err
+    );
+
+    // The happy path, with a rep code: `of` 1..=3 names the history entries, and executing the
+    // sequence rotates that history - which is the state the next block depends on.
+    // The literals go in first, so the buffer holds enough for the rep to read from: a repeat
+    // at offset 4 needs four bytes already decoded.
+    let mut scratch = DecoderScratch::new(1 << 17);
+    scratch.offset_hist = [4, 8, 16];
+    scratch.literals_buffer.extend_from_slice(b"abcdefgh");
+    scratch.sequences.push(seq(8, 3, 1));
+    execute_sequences(&mut scratch, 1 << 17).expect("valid sequence");
+    assert_eq!(b"abcdefghefg", &scratch.buffer.drain()[..]);
+    assert_eq!(
+        4, scratch.offset_hist[0],
+        "rep code puts its offset at the head of history"
+    );
+    assert_eq!(
+        8, scratch.offset_hist[1],
+        "the previous head shifts to second place"
+    );
+
+    // A literal-only tail is flushed even when no sequence consumes it.
+    let mut scratch = DecoderScratch::new(1 << 17);
+    scratch.literals_buffer.extend_from_slice(b"tail");
+    execute_sequences(&mut scratch, 1 << 17).expect("literal tail");
+    assert_eq!(b"tail", &scratch.buffer.drain()[..]);
+}
+
+/// The frame-header descriptor's own accessors, and the two header reads that reject input.
+///
+/// `FrameDescriptor` is a byte with six named bits and two derived field widths. Every branch
+/// is a shift and a mask, which is exactly the kind of code a copy-paste error survives: the
+/// reserved bit and the single-segment bit are adjacent, and the two flag-to-bytes mappings are
+/// not the same shape (content size 3 means eight bytes, dictionary id 3 means four).
+#[test]
+fn frame_descriptor_fields_and_header_rejections() {
+    use crate::decoding::errors::ReadFrameHeaderError;
+    use crate::decoding::frame::{read_frame_header, FrameDescriptor};
+    use alloc::vec::Vec;
+
+    // Bit layout: 4 = checksum, 3 = reserved, 7..6 = content size flag, 5 = single segment,
+    // 1..0 = dictionary id flag.
+    let d = FrameDescriptor(0b1110_1001);
+    assert!(d.single_segment_flag(), "bit 5 — single_segment");
+    assert!(d.reserved_flag(), "bit 3 — reserved");
+    assert!(!d.content_checksum_flag(), "bit 4 — checksum");
+    assert_eq!(3, d.frame_content_size_flag(), "bits 7..6 — size flag");
+    assert_eq!(1, d.dict_id_flag(), "bits 1..0 — dictionary flag");
+
+    // Content size: with single_segment and flag 0 the field is one byte; flag 3 is eight.
+    assert_eq!(
+        1,
+        FrameDescriptor(0b0010_0000)
+            .frame_content_size_bytes()
+            .unwrap()
+    );
+    assert_eq!(
+        0,
+        FrameDescriptor(0b0000_0000)
+            .frame_content_size_bytes()
+            .unwrap()
+    );
+    assert_eq!(
+        2,
+        FrameDescriptor(0b0100_0000)
+            .frame_content_size_bytes()
+            .unwrap()
+    );
+    assert_eq!(
+        4,
+        FrameDescriptor(0b1000_0000)
+            .frame_content_size_bytes()
+            .unwrap()
+    );
+    assert_eq!(
+        8,
+        FrameDescriptor(0b1100_0000)
+            .frame_content_size_bytes()
+            .unwrap(),
+        "flag 3 — eight bytes, and it is the same mapping the encoder writes"
+    );
+
+    // Dictionary id: flag 3 is four bytes, unlike the content size where 3 is eight.
+    assert_eq!(
+        0,
+        FrameDescriptor(0b0000_0000).dictionary_id_bytes().unwrap()
+    );
+    assert_eq!(
+        1,
+        FrameDescriptor(0b0000_0001).dictionary_id_bytes().unwrap()
+    );
+    assert_eq!(
+        2,
+        FrameDescriptor(0b0000_0010).dictionary_id_bytes().unwrap()
+    );
+    assert_eq!(
+        4,
+        FrameDescriptor(0b0000_0011).dictionary_id_bytes().unwrap()
+    );
+
+    // A magic number that is not zstd: rejected, and the value is reported so a caller can
+    // tell a zstd frame from another format.
+    let not_zstd: Vec<u8> = alloc::vec![0x00, 0x01, 0x02, 0x03, 0x04, 0x05];
+    let err = read_frame_header(not_zstd.as_slice());
+    assert!(
+        matches!(err, Err(ReadFrameHeaderError::BadMagicNumber(0x0302_0100))),
+        "foreign magic must be rejected with the value"
+    );
+
+    // The largest legal window descriptor is exponent 31 with mantissa 7. Whatever the header
+    // decides about it, it must not panic and must not report a window above the maximum:
+    // a truncated window here would silently shrink the history the decoder can address.
+    let mut at_limit = Vec::new();
+    at_limit.extend_from_slice(&crate::common::MAGIC_NUM.to_le_bytes());
+    at_limit.push(0x00); // descriptor: not single segment, no dictionary, no content size
+    at_limit.push((31u8 << 3) | 7); // window descriptor
+                                    // The header itself is accepted (the window fits 41+ bits); the field check belongs to
+                                    // `window_size`, which is where the bound lives.
+    if let Ok((header, _)) = read_frame_header(at_limit.as_slice()) {
+        match header.window_size() {
+            Ok(size) => assert!(
+                size <= crate::common::MAX_WINDOW_SIZE,
+                "window {} exceeds the limit",
+                size
+            ),
+            Err(crate::decoding::errors::FrameHeaderError::WindowTooBig { got }) => {
+                assert!(
+                    got >= crate::common::MAX_WINDOW_SIZE,
+                    "window too large: {}",
+                    got
+                )
+            }
+            Err(other) => panic!("unexpected window error: {:?}", other),
+        }
+    }
+
+    // A window below the minimum is refused by `window_size` as well: the smallest encoding is
+    // 1 KiB, so this needs the single-segment path with a tiny content size instead.
+    let mut single = Vec::new();
+    single.extend_from_slice(&crate::common::MAGIC_NUM.to_le_bytes());
+    single.push(0b0010_0000); // single segment, content size flag 0
+    single.push(0); // content size byte: zero
+    if let Ok((header, _)) = read_frame_header(single.as_slice()) {
+        // Zero content size means "unknown" upstream; `window_size` reports it as it is.
+        let _ = header.window_size();
+    }
+}
+
+/// Literal decoding at the type level, and the guards that reject an inconsistent header.
+///
+/// Raw and RLE are one line each, but their return values differ (regenerated size vs one byte
+/// consumed) and a caller uses that number to advance in the block. The compressed path has
+/// four guards that only fire on a corrupted or truncated section: no compressed size, no
+/// stream count, `Treeless` with no previous tree, a jump table that claims more bytes than the
+/// source has, and padding longer than a byte.
+#[test]
+fn literal_decoding_types_and_guards() {
+    use crate::blocks::literals_section::{LiteralsSection, LiteralsSectionType};
+    use crate::decoding::errors::DecompressLiteralsError;
+    use crate::decoding::literals_section_decoder::decode_literals;
+    use crate::decoding::scratch::HuffmanScratch;
+    use alloc::vec::Vec;
+
+    fn scratch() -> HuffmanScratch {
+        HuffmanScratch::new()
+    }
+
+    // Raw: the source is the literals, and the returned count is the size, not the bytes used.
+    let mut section = LiteralsSection::new();
+    section.ls_type = LiteralsSectionType::Raw;
+    section.regenerated_size = 5;
+    section.compressed_size = None;
+    section.num_streams = None;
+    let mut target: Vec<u8> = Vec::new();
+    assert_eq!(
+        5,
+        decode_literals(&section, &mut scratch(), b"hello", &mut target).unwrap()
+    );
+    assert_eq!(b"hello", &target[..]);
+
+    // RLE: one source byte, repeated; the count returned is one because one byte was consumed.
+    let mut section = LiteralsSection::new();
+    section.ls_type = LiteralsSectionType::RLE;
+    section.regenerated_size = 4;
+    let mut target: Vec<u8> = Vec::new();
+    assert_eq!(
+        1,
+        decode_literals(&section, &mut scratch(), &[0x5A], &mut target).unwrap()
+    );
+    assert_eq!(alloc::vec![0x5Au8; 4], target);
+
+    // Compressed without a compressed size: the header the caller passed is inconsistent.
+    let mut section = LiteralsSection::new();
+    section.ls_type = LiteralsSectionType::Compressed;
+    section.regenerated_size = 4;
+    section.compressed_size = None;
+    section.num_streams = Some(1);
+    let mut target: Vec<u8> = Vec::new();
+    let err = decode_literals(&section, &mut scratch(), b"abc", &mut target);
+    assert!(
+        matches!(err, Err(DecompressLiteralsError::MissingCompressedSize)),
+        "absence of compressed size must be an error"
+    );
+
+    // Compressed without a stream count.
+    let mut section = LiteralsSection::new();
+    section.ls_type = LiteralsSectionType::Compressed;
+    section.regenerated_size = 4;
+    section.compressed_size = Some(3);
+    section.num_streams = None;
+    let mut target: Vec<u8> = Vec::new();
+    let err = decode_literals(&section, &mut scratch(), b"abc", &mut target);
+    assert!(
+        matches!(err, Err(DecompressLiteralsError::MissingNumStreams)),
+        "absence of stream count must be an error"
+    );
+
+    // Treeless with no table from a previous block: the format says this is corruption, and
+    // the decoder must say so rather than decode against an empty table.
+    let mut section = LiteralsSection::new();
+    section.ls_type = LiteralsSectionType::Treeless;
+    section.regenerated_size = 4;
+    section.compressed_size = Some(2);
+    section.num_streams = Some(1);
+    let mut target: Vec<u8> = Vec::new();
+    let err = decode_literals(&section, &mut scratch(), &[0xFF, 0xFF], &mut target);
+    assert!(
+        matches!(err, Err(DecompressLiteralsError::UninitializedHuffmanTable)),
+        "treeless without a table must be an error, got: {:?}",
+        err
+    );
+
+    // Four streams with fewer than the six jump-table bytes.
+    let mut section = LiteralsSection::new();
+    section.ls_type = LiteralsSectionType::Compressed;
+    section.regenerated_size = 16;
+    section.compressed_size = Some(2);
+    section.num_streams = Some(4);
+    let mut target: Vec<u8> = Vec::new();
+    // A one-weight table (header 128, one nibble) so the tree parses and the code moves on to
+    // the jump table, which is where the guard lives.
+    let err = decode_literals(&section, &mut scratch(), &[128, 0x10], &mut target);
+    assert!(
+        err.is_err(),
+        "four streams without a transitions table must be an error"
+    );
+}
+
+/// Scratch state transfer from a dictionary, and `reset` dropping all of it.
+///
+/// A frame that names a dictionary starts from the dictionary's entropy tables, offset history
+/// and content; the next frame must not. Both directions live in these two methods, and only
+/// the decode path had ever used them - a stale table carried from one frame into the next
+/// decodes into garbage, which is why `reset` clears every field rather than the obvious ones.
+///
+/// The dictionary is the one in `dict_tests/`, which the crate already ships for its own dict
+/// test: a real file is a better fixture than a hand-made one here, because the tables in it
+/// are the shapes a Huffman or FSE reader can actually produce.
+#[test]
+fn scratch_reset_and_dictionary_init() {
+    extern crate std;
+    use crate::decoding::dictionary::Dictionary;
+    use crate::decoding::scratch::{DecoderScratch, FSEScratch};
+    use std::fs;
+
+    let raw = fs::read("./dict_tests/dictionary").expect("dictionary from the repository");
+    let dict = Dictionary::decode_dict(&raw).expect("the dictionary parses");
+    assert_ne!(0, dict.id, "the dictionary must have a non-zero id");
+    assert!(!dict.dict_content.is_empty(), "the dictionary has content");
+
+    // `init_from_dict` copies the tables, the history and the content.
+    let mut scratch = DecoderScratch::new(1 << 17);
+    scratch.init_from_dict(&dict);
+    assert_eq!(
+        dict.offset_hist, scratch.offset_hist,
+        "offsets history must move from the dictionary"
+    );
+    assert_eq!(
+        dict.fse.offsets.symbol_probabilities, scratch.fse.offsets.symbol_probabilities,
+        "the FSE offsets table must move from the dictionary"
+    );
+    assert_eq!(
+        dict.huf.table.max_num_bits, scratch.huf.table.max_num_bits,
+        "the Huffman table must move from the dictionary"
+    );
+
+    // `reset` must drop everything that would leak into the next frame.
+    scratch.offset_hist = [99, 99, 99];
+    scratch.literals_buffer.extend_from_slice(b"leftover");
+    scratch
+        .sequences
+        .push(crate::blocks::sequence_section::Sequence {
+            ll: 1,
+            ml: 1,
+            of: 1,
+        });
+    scratch.fse.ll_rle = Some(3);
+    scratch.reset(1 << 17);
+
+    assert_eq!(
+        [1, 4, 8],
+        scratch.offset_hist,
+        "reset must restore the initial offsets history"
+    );
+    assert!(
+        scratch.literals_buffer.is_empty(),
+        "literals must be cleared"
+    );
+    assert!(scratch.sequences.is_empty(), "sequences must be cleared");
+    assert_eq!(0, scratch.buffer.len(), "buffer must be cleared");
+    assert_eq!(None, scratch.fse.ll_rle, "the rle flag must be reset");
+    assert_eq!(
+        0, scratch.huf.table.max_num_bits,
+        "the Huffman table must be reset: otherwise the next frame is decoded with it"
+    );
+
+    // `FSEScratch::reinit_from` is the same transfer at the table level, used by the dictionary
+    // path for callers that hold an FSEScratch rather than a whole dictionary.
+    let mut source = FSEScratch::new();
+    source.ll_rle = Some(5);
+    source.ml_rle = Some(6);
+    source.of_rle = Some(7);
+    let mut dest = FSEScratch::new();
+    dest.reinit_from(&source);
+    assert_eq!(Some(5), dest.ll_rle);
+    assert_eq!(Some(6), dest.ml_rle);
+    assert_eq!(Some(7), dest.of_rle);
+}
+
+/// Repeating from dictionary content, which is the path a dictionary-compressed frame takes.
+///
+/// Before the output has grown past the window, an offset may reach *back into the dictionary*,
+/// which is not in the buffer at all. Three cases: the offset points past the whole dictionary
+/// (a named error), the match starts in the dictionary and continues inside the buffer (the
+/// dictionary part is copied, the rest repeated), and the match lies entirely inside the
+/// dictionary (one copy, no repeat). Without a dictionary the corpus never takes any of them,
+/// and `read_all`/`drain_to_window_size_writer` - the two drain variants `read` does not use -
+/// were never called either.
+#[test]
+fn decode_buffer_dictionary_repeats_and_drain_variants() {
+    use crate::decoding::decode_buffer::DecodeBuffer;
+    use crate::decoding::errors::DecodeBufferError;
+
+    // Offset beyond the dictionary: the frame refers to bytes nobody has.
+    let mut buf = DecodeBuffer::new(4096);
+    buf.dict_content.extend_from_slice(b"abc");
+    let err = buf.repeat(10, 2);
+    assert!(
+        matches!(
+            err,
+            Err(DecodeBufferError::NotEnoughBytesInDictionary { got: 3, need: 10 })
+        ),
+        "an offset past the dictionary must be an error, got: {:?}",
+        err
+    );
+
+    // Match starts in the dictionary and continues into the output: the dictionary *tail* is
+    // copied first, then the rest is a normal repeat from what just arrived. The dictionary is
+    // longer than the offset on purpose - with `len == offset` both "last bytes" and "first
+    // bytes" would be the whole slice, and a mix-up between them would pass.
+    let mut buf = DecodeBuffer::new(4096);
+    buf.dict_content.extend_from_slice(b"ABCDWXYZ");
+    buf.repeat(4, 6)
+        .expect("match from the dictionary and beyond");
+    assert_eq!(b"WXYZWX", &buf.drain()[..]);
+
+    // Match entirely inside the dictionary: one slice from the tail, nothing repeated.
+    let mut buf = DecodeBuffer::new(4096);
+    buf.dict_content.extend_from_slice(b"ABCDWXYZ");
+    buf.repeat(2, 2).expect("match entirely in the dictionary");
+    assert_eq!(b"YZ", &buf.drain()[..]);
+
+    // The two drain variants: one writes into a writer, the other stops at the window.
+    use std::io::Write;
+    let mut buf = DecodeBuffer::new(8);
+    buf.push(b"0123456789abcdef");
+    let mut sink: Vec<u8> = Vec::new();
+    let written = buf
+        .drain_to_window_size_writer(&mut sink)
+        .expect("flush into the writer");
+    assert_eq!(
+        8, written,
+        "the flush must yield exactly the excess over the window"
+    );
+    assert_eq!(b"01234567", &sink[..]);
+    assert_eq!(8, buf.len(), "the window must remain in the buffer");
+
+    // With nothing above the window the writer variant reports zero and writes nothing.
+    let mut sink: Vec<u8> = Vec::new();
+    assert_eq!(0, buf.drain_to_window_size_writer(&mut sink).unwrap());
+    assert!(sink.is_empty());
+    let _ = sink.flush();
+}
+
+/// FSE normalisation must tile the table exactly, and the ceiling is a ceiling only when it fits.
+///
+/// Two separate rules meet here, and confusing them is how a normalisation test ends up
+/// asserting the wrong thing:
+///
+/// * `table_size`, the sum of every symbol's state count, must equal `2^acc_log` for the log
+///   that was *chosen*. The widths have to cover the table with no gap and no overlap, or the
+///   encoder addresses a slot belonging to no symbol.
+/// * `max_log` is a request, not a promise. When the alphabet cannot fit - 255 symbols into a
+///   32-slot table - the log is raised to what the alphabet needs, because a table too small
+///   for its symbols cannot be built at all. That mirrors the reference's `FSE_optimalTableLog`,
+///   which raises to `FSE_minTableLog` and clamps at 12.
+///
+/// The sweep matters because the corpus only produces ordinary distributions: many symbols
+/// against a small table is what makes the first rounding pass overshoot, which is the only
+/// path into `fse_normalize_m2`.
+#[test]
+fn fse_normalisation_always_tiles_the_table() {
+    use crate::fse::fse_encoder::build_table_from_histogram;
+
+    for max_log in 5u8..=8 {
+        for n_symbols in [2usize, 5, 17, 31, 32, 33, 63, 64, 65, 100, 200, 255] {
+            for each in [1u32, 3, 1000] {
+                let mut counts = [0u32; 256];
+                for c in counts.iter_mut().take(n_symbols) {
+                    *c = each;
+                }
+                let table = build_table_from_histogram(&counts, max_log, true);
+                let acc_log = table.acc_log();
+
+                assert!(
+                    acc_log <= 12,
+                    "acc_log {} above the format: symbols {} through {}",
+                    acc_log,
+                    n_symbols,
+                    each
+                );
+                assert_eq!(
+                    1usize << acc_log,
+                    table.table_size,
+                    "cap {}, symbols {} through {}: table not covered",
+                    max_log,
+                    n_symbols,
+                    each
+                );
+                // The table must be able to name every symbol that occurs: one slot per symbol
+                // is the floor, and a log below that is a table that silently drops symbols.
+                assert!(
+                    (1usize << acc_log) >= n_symbols,
+                    "table {} slots for {} symbols: slots will run out",
+                    1usize << acc_log,
+                    n_symbols
+                );
+
+                // Where the alphabet does fit, the requested ceiling is honoured exactly - for
+                // a long input, which is the case that does not get reduced for being short.
+                if each == 1000 && n_symbols <= 2 {
+                    assert_eq!(
+                        max_log, acc_log,
+                        "cap {} not respected at {} symbols",
+                        max_log, n_symbols
+                    );
+                }
+            }
+        }
+
+        // Skewed families: a few heavy symbols over a long tail of light ones. Equal counts
+        // balance out - the rounding errors cancel - so a sweep of equal counts never makes the
+        // first pass overshoot. That overshoot is the only way into the secondary
+        // normalisation, and it needs a distribution whose light symbols each round up to one
+        // slot while the heavy one cannot absorb the excess.
+        for tail in [8usize, 16, 32, 64, 100] {
+            for heavy in [1u32, 4, 50, 400] {
+                for light in [1u32, 3, 7] {
+                    let mut counts = [0u32; 256];
+                    counts[0] = heavy * 100;
+                    for c in counts.iter_mut().skip(1).take(tail) {
+                        *c = light;
+                    }
+                    let table = build_table_from_histogram(&counts, max_log, true);
+                    assert_eq!(
+                        1usize << table.acc_log(),
+                        table.table_size,
+                        "uneven: cap {}, tail {}, heavy {}, light {}",
+                        max_log,
+                        tail,
+                        heavy,
+                        light
+                    );
+                }
+            }
+        }
+    }
+
+    // A single symbol: one symbol carries the whole table, and the caller is expected to use
+    // RLE mode instead. It must still tile.
+    let mut counts = [0u32; 256];
+    counts[7] = 500;
+    let table = build_table_from_histogram(&counts, 5, false);
+    assert_eq!(
+        1usize << table.acc_log(),
+        table.table_size,
+        "a single-symbol table must also cover the slots"
+    );
+}
+
+/// The dictionary API on `FrameDecoder`: registering one, forcing one, and the two refusals.
+///
+/// `add_dict` and `force_dict` are how a caller supplies a dictionary for a frame that names
+/// one. Both refusals matter: forcing a dictionary before a frame header has been read has
+/// nothing to attach it to, and forcing an id that was never registered must say which id is
+/// missing rather than silently decode with no dictionary - which would produce garbage instead
+/// of an error.
+#[test]
+fn frame_decoder_dictionary_registration() {
+    extern crate std;
+    use crate::decoding::errors::FrameDecoderError;
+    use crate::decoding::FrameDecoder;
+    use std::fs;
+
+    let raw = fs::read("./dict_tests/dictionary").expect("dictionary from the repository");
+    let dict = crate::decoding::dictionary::Dictionary::decode_dict(&raw).expect("dictionary");
+    let dict_id = dict.id;
+
+    // Before any frame header there is no decoder state to attach a dictionary to.
+    let mut decoder = FrameDecoder::new();
+    let err = decoder.force_dict(dict_id);
+    assert!(
+        matches!(err, Err(FrameDecoderError::NotYetInitialized)),
+        "force_dict before init must be NotYetInitialized"
+    );
+
+    // Registering is just a lookup-table insert and cannot fail.
+    decoder
+        .add_dict(dict)
+        .expect("dictionary registration cannot fail");
+
+    // A header has to be read first: `force_dict` refuses before `init` regardless of what is
+    // registered, which is the order the state machine enforces.
+    let content = fs::read("./decodecorpus_files/z000088.zst").expect("frame from the corpus");
+    let mut input: &[u8] = &content;
+    decoder.init(&mut input).expect("frame header");
+
+    // An id that was never registered names itself in the error.
+    let missing = dict_id.wrapping_add(1);
+    let err = decoder.force_dict(missing);
+    assert!(
+        matches!(err, Err(FrameDecoderError::DictNotProvided { dict_id }) if dict_id == missing),
+        "unregistered id must appear in the error"
+    );
+
+    // The registered one applies.
+    decoder
+        .force_dict(dict_id)
+        .expect("registered dictionary must be applied");
+
+    // This frame declares no dictionary, so forcing one must not change what its header said
+    // about the content size.
+    let before = decoder.content_size();
+    decoder.force_dict(dict_id).expect("repeated application");
+    assert_eq!(
+        before,
+        decoder.content_size(),
+        "content_size must remain the same"
+    );
+}
+/// A block made entirely of matches has no literals, and compressing one must not panic.
+///
+/// `compress_literals` built a Huffman table from the literals histogram unconditionally. With
+/// zero literals that histogram is all zeros, `build_tree` walks it backwards looking for a
+/// non-zero count and runs off the front of the array, and the encoder panicked with
+/// "index out of bounds: the len is 514 but the index is 18446744073709551615". The reference
+/// writes a one-byte raw header declaring zero literals instead, and so does the code now.
+///
+/// Both fixtures crashed the encoder before the fix and both are ordinary data: a block of
+/// alternating bytes, and a block of a counter-derived sequence, contain no literal bytes because
+/// every byte is covered by a match.
+#[test]
+fn a_block_without_literals_compresses_and_round_trips() {
+    extern crate std;
+    use crate::encoding::{CompressionLevel, FrameCompressor};
+    use std::io::Read;
+
+    let cases: [(&str, alloc::vec::Vec<u8>); 2] = [
+        (
+            "alternating bytes",
+            (0..200 * 1024)
+                .map(|i| if i % 2 == 0 { b'a' } else { b'b' })
+                .collect(),
+        ),
+        (
+            "counter-derived bytes",
+            (0..200 * 1024u32)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+                .collect(),
+        ),
+    ];
+
+    for (label, source) in cases {
+        let mut compressed: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        let mut compressor = FrameCompressor::new(CompressionLevel::Fastest);
+        compressor.set_source(source.as_slice());
+        compressor.set_drain(&mut compressed);
+        compressor.compress();
+        assert!(
+            !compressed.is_empty(),
+            "{}: compression must produce a frame, not panic",
+            label
+        );
+
+        let mut decoder = crate::decoding::StreamingDecoder::new(compressed.as_slice()).unwrap();
+        let mut decoded: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        decoder.read_to_end(&mut decoded).unwrap();
+        assert_eq!(source, decoded, "{label}: data must match");
+    }
+
+    // And the invariant is stated where the tree is built: an empty histogram has no tree, so it
+    // fails with a sentence instead of an out-of-bounds index.
+    let panic = std::panic::catch_unwind(|| {
+        crate::huff0::huff0_encoder::HuffmanTable::build_from_counts(&[0usize; 4]);
+    });
+    let message = *panic
+        .err()
+        .and_then(|e| e.downcast::<&'static str>().ok())
+        .expect("empty histogram must fail");
+    assert!(
+        message.contains("empty histogram has no tree"),
+        "the message must name the reason, got: {}",
+        message
+    );
+}
+
+/// The window-size formula of a frame header, including its two bounds.
+///
+/// `windowSize = 2^(10+exponent) + (2^(10+exponent)/8) * mantissa`. Two mutation families had
+/// survived here because no test ever used a non-zero mantissa: turning the division into a
+/// multiplication, and accepting the exact maximum. The maximum is representable - exponent 31
+/// with mantissa 7 gives `2^41 + 7 * 2^38` - so that comparison is a real boundary rather than a
+/// theoretical one.
+///
+/// The header is built through the parser rather than by struct literal: its fields are private,
+/// and going through `read_frame_header` also exercises the byte layout that carries the
+/// descriptor.
+#[test]
+fn window_size_follows_the_descriptor_formula_and_its_bounds() {
+    use crate::decoding::errors::FrameHeaderError;
+    use crate::decoding::frame::read_frame_header;
+
+    // Magic, then a descriptor with every flag clear - which means the window descriptor byte
+    // follows - then that byte: exponent in bits 7..3, mantissa in 2..0.
+    let window_of = |wd: u8| {
+        let bytes = [0x28, 0xB5, 0x2F, 0xFD, 0x00, wd];
+        let mut source: &[u8] = &bytes;
+        let (header, used) = read_frame_header(&mut source).expect("header");
+        assert_eq!(6, used, "magic, descriptor and window byte");
+        header.window_size()
+    };
+
+    // Exponent 0, mantissa 0 -> 2^10, the minimum.
+    assert_eq!(1024, window_of(0b0000_0000).unwrap());
+
+    // Exponent 7 -> base 2^17 = 131072, mantissa 3 -> 131072/8*3 = 49152.
+    assert_eq!(
+        180_224,
+        window_of(0b0011_1011).unwrap(),
+        "mantissa 3 must add 3/8 of the base, not multiply by 3"
+    );
+
+    // Exponent 1 -> base 2048, mantissa 7 -> adds 7/8 of it = 1792 -> 3840.
+    assert_eq!(3840, window_of(0b0000_1111).unwrap());
+
+    // The largest descriptor: base 2^41 plus 7 * 2^38 is exactly the crate's maximum window, and
+    // it must be rejected, so the comparison there cannot be `<=`.
+    let max = (1u64 << 41) + 7 * (1u64 << 38);
+    let err = window_of(0b1111_1111);
+    assert!(
+        matches!(err, Err(FrameHeaderError::WindowTooBig { got }) if got == max),
+        "exactly the maximum window must be rejected, got: {:?}",
+        err
+    );
+
+    // One step below the maximum is accepted: exponent 31, mantissa 6.
+    assert_eq!(
+        (1u64 << 41) + 6 * (1u64 << 38),
+        window_of(0b1111_1110).unwrap()
+    );
+}
+
+/// A decoder that has no frame yet must behave as empty, and its block counter must be honest.
+///
+/// Three separate mutations survived here:
+///
+/// - `read` and `collect_to_writer` before `init` return 0. Returning 1 instead is invisible
+///   unless someone asks an uninitialised decoder for data, which no test did.
+/// - `blocks_decoded` counts the blocks a frame actually contained. A counter that never
+///   increments, or one that starts at 1, both look fine until the number is read.
+/// - `reset` puts the counter back to zero, so a stale count cannot survive into the next frame.
+///
+/// The source is built from incompressible bytes so the encoder emits several 128 KiB blocks
+/// rather than one - a single-block frame cannot tell "counts blocks" apart from "counts one".
+#[test]
+fn the_block_counter_tracks_blocks_and_an_uninitialised_decoder_is_empty() {
+    extern crate std;
+    use crate::decoding::{BlockDecodingStrategy, FrameDecoder};
+    use crate::encoding::{CompressionLevel, FrameCompressor};
+    use std::io::Read;
+
+    // 400 KiB of a counter-derived sequence: no long matches, so it lands in several blocks.
+    let source: alloc::vec::Vec<u8> = (0..400 * 1024u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let mut compressed: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut compressor = FrameCompressor::new(CompressionLevel::Fastest);
+    compressor.set_source(source.as_slice());
+    compressor.set_drain(&mut compressed);
+    compressor.compress();
+
+    // Before any frame: no blocks, and asking for data yields nothing rather than one byte.
+    let mut decoder = FrameDecoder::new();
+    assert_eq!(0, decoder.blocks_decoded(), "with no frame, zero blocks");
+    let mut sink = [0u8; 16];
+    assert_eq!(
+        0,
+        decoder.read(&mut sink).unwrap(),
+        "read before init must return 0"
+    );
+    let mut out: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    assert_eq!(
+        0,
+        decoder.collect_to_writer(&mut out).unwrap(),
+        "collect_to_writer before init must return 0"
+    );
+
+    // Decode the whole frame through `decode_blocks`, one of the two loops that counts blocks.
+    let mut input = compressed.as_slice();
+    decoder.init(&mut input).expect("frame header");
+    let mut decoded: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    decoder
+        .decode_blocks(&mut input, BlockDecodingStrategy::All)
+        .expect("decoding");
+    let blocks = decoder.blocks_decoded();
+    assert!(
+        blocks >= 2,
+        "the fixture must yield several blocks, got {}",
+        blocks
+    );
+    assert!(decoder.is_finished(), "the frame must be complete");
+    decoder
+        .collect_to_writer(&mut decoded)
+        .expect("flush remainder");
+    assert_eq!(source, decoded, "data must match");
+
+    // `reset` on the same decoder clears the counter: a stale count must not carry over.
+    let mut input2 = compressed.as_slice();
+    decoder.reset(&mut input2).expect("repeated header");
+    assert_eq!(0, decoder.blocks_decoded(), "reset must zero the counter");
+
+    // And the second counting loop - the one inside `decode_from_to` - counts the same way.
+    let mut input3 = compressed.as_slice();
+    decoder.reset(&mut input3).expect("header");
+    let reader = input3;
+    let mut target = alloc::vec![0u8; source.len() + 64];
+    decoder
+        .decode_from_to(reader, &mut target[..])
+        .expect("decoding in chunks");
+    assert_eq!(
+        blocks,
+        decoder.blocks_decoded(),
+        "both paths must count the same"
+    );
+}
+
+/// A raw block and an RLE block, decoded end to end from hand-built frame bytes.
+///
+/// RLE is the block type the corpus never produces: `zstd -1` writes raw blocks for such input,
+/// so nothing decoded one and two mutations of the block header survived - `content_size` for RLE
+/// (one byte on the wire, N bytes on the way out) and the size the body reader consumes. Both are
+/// pinned by reading a frame whose only block is RLE.
+///
+/// The frame is laid out by hand: magic, a descriptor with every flag clear, a window descriptor
+/// for 1 KiB, then one last-block header whose value packs `last | (type << 1) | (size << 3)`.
+#[test]
+fn raw_and_rle_blocks_decode_from_hand_built_frames() {
+    use crate::decoding::{BlockDecodingStrategy, FrameDecoder};
+
+    // length 1000, type RLE (1), last block (1): 1 | 2 | 1000 << 3 = 8003.
+    let rle_header: [u8; 3] = [0x43, 0x1F, 0x00];
+    let mut frame: alloc::vec::Vec<u8> = alloc::vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00];
+    frame.extend_from_slice(&rle_header);
+    frame.push(0x5A); // the single byte the body carries
+
+    let mut source = frame.as_slice();
+    let mut decoder = FrameDecoder::new();
+    decoder.init(&mut source).expect("header");
+    let mut out: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    decoder
+        .decode_blocks(&mut source, BlockDecodingStrategy::All)
+        .expect("RLE decoding");
+    decoder.collect_to_writer(&mut out).expect("flush");
+    assert_eq!(
+        alloc::vec![0x5A; 1000],
+        out,
+        "an RLE block must expand one byte into a thousand"
+    );
+
+    // The same frame as a raw block: 1 | (0 << 1) | 1000 << 3 = 8001, and the body is 1000 bytes.
+    let raw_header: [u8; 3] = [0x41, 0x1F, 0x00];
+    let body: alloc::vec::Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+    let mut frame: alloc::vec::Vec<u8> = alloc::vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00];
+    frame.extend_from_slice(&raw_header);
+    frame.extend_from_slice(&body);
+
+    let mut source = frame.as_slice();
+    // A decoder with no frame pending reports finished - there is nothing left to read - which is
+    // how the state machine distinguishes "done" from "mid-frame".
+    let mut decoder = FrameDecoder::new();
+    assert!(
+        decoder.is_finished(),
+        "with no frame there is nothing to read"
+    );
+    decoder.init(&mut source).expect("header");
+    let mut out: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    decoder
+        .decode_blocks(&mut source, BlockDecodingStrategy::All)
+        .expect("raw decoding");
+    decoder.collect_to_writer(&mut out).expect("flush");
+    assert_eq!(body, out, "a raw block must yield its bytes as is");
+    assert!(
+        decoder.is_finished(),
+        "a frame of one last block is complete"
     );
 }

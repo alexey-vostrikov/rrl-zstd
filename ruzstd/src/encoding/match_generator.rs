@@ -5663,9 +5663,9 @@ mod dubt {
     fn a_forward_link_cannot_become_a_negative_distance() {
         let data = b"0123456".repeat(5_000);
         let pos = 5_000;
-        let mut tree = BtTree::new(10, 14, 1 << 16);
+        let mut tree = BtTree::new(10, 14, 1 << 16, 16);
         tree.prepare();
-        tree.update_dubt(&data, pos);
+        tree.update_dubt(&data, pos, super::MIN_MATCH_LEN);
 
         // The bucket head now points seven bytes ahead of the cursor, and that node holds an older
         // position so the walk has somewhere to go if it is not stopped.
@@ -5673,7 +5673,7 @@ mod dubt {
         tree.nodes[2 * ((pos + 7) & tree.mask)] = (pos - 16) as u32;
         tree.hash[bucket] = (pos + 7) as u32;
 
-        match tree.best_match(&data, pos, 32) {
+        match tree.best_match(&data, pos, 32, super::MIN_MATCH_LEN) {
             None => {}
             Some((offset, len)) => {
                 assert!(
@@ -7478,7 +7478,7 @@ mod bt_tree {
     #[test]
     fn the_insert_reports_the_reference_skip() {
         let data = alloc::vec![b'x'; 4096];
-        let mut tree = BtTree::new(6, 6, 1 << 16);
+        let mut tree = BtTree::new(6, 6, 1 << 16, 16);
         tree.prepare();
         // Not a frame: there is no reserved prefix, so `dictLimit` is 0. The floor of 1 that keeps
         // position 0 out of the results belongs to the parser's comparison, not to `dictLimit`.
@@ -7530,6 +7530,9 @@ mod bt_tree {
             chain_log: Some(17),
             search_log: Some(5),
             target_length: Some(0),
+            row_finder: false,
+            block_splitter: false,
+            window_log: 18,
         };
         let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, parameters.window_blocks);
         driver.reset_with(&parameters);
@@ -7572,7 +7575,7 @@ mod bt_tree {
         data.extend_from_slice(&unit);
         assert_eq!(81, data.len(), "the input the number was taken on");
 
-        let mut tree = BtTree::new(8, 8, 1 << 16);
+        let mut tree = BtTree::new(8, 8, 1 << 16, 16);
         tree.prepare();
         // Not a frame, so there is no reserved prefix: positions 0 and 1 are ordinary data here. The
         // reference's `dictLimit` is 0 in exactly this situation.
@@ -7581,7 +7584,7 @@ mod bt_tree {
 
         assert_eq!(
             Some((40, 40)),
-            tree.best_match(&data, 41, 8),
+            tree.best_match(&data, 41, 8, MIN_MATCH_LEN),
             "the second repetition of a one in full"
         );
     }
@@ -7637,8 +7640,12 @@ mod bt_tree {
         // reference's tree at block 0 (node 125's smaller slot: 2 against 0), so the two measured
         // facts disagree and neither bound is yet the whole story. The pin records what the code
         // does today; it is not a claim that 103 is correct.
+        // The floor change moved this pin: the fixture's row asks for `minMatch = 4` and the tree
+        // now keys on four bytes instead of five, so its buckets - and with them this stream -
+        // differ. The open divergence described above is unchanged in kind: the reference reaches
+        // the frame's first data byte and this port still stops short of it.
         assert_eq!(
-            (41, 154, 103),
+            (42, 149, 103),
             summary(&tree),
             "tree: sequences, literals, longest"
         );

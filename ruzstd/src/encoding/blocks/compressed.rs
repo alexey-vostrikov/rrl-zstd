@@ -932,6 +932,7 @@ fn encode_sequences(
 
 /// Writes the bits that move the decoder from `state` to the state for `code`.
 /// An RLE stream has no state and spends no bits here.
+#[inline]
 fn write_transition(
     mode: &FseTableMode<'_>,
     code: u8,
@@ -1870,11 +1871,13 @@ mod table_choice {
                     for symbol in &counts {
                         histogram[*symbol as usize] += 1;
                     }
-                    let (probs, acc_log) =
-                        super::normalize_histogram(&histogram, max_log, false, None);
-                    let table = super::build_table_from_probabilities(&probs, acc_log);
+                    let mut probs = [0i32; 256];
+                    let (len, acc_log) =
+                        super::normalize_histogram(&histogram, max_log, false, None, &mut probs);
+                    let probs = &probs[..len];
+                    let table = super::build_table_from_probabilities(probs, acc_log);
                     assert_eq!(
-                        super::description_bits(&probs, acc_log),
+                        super::description_bits(probs, acc_log),
                         super::ncount_bits(&table),
                         "estimate and writer disagree for {counts:?} at max_log {max_log}"
                     );

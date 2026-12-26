@@ -1062,6 +1062,42 @@ mod tests {
         }
     }
 
+    /// The match finder is chosen from the strategy **and** the window, as the reference does.
+    ///
+    /// `ZSTD_resolveRowMatchFinderMode` (`zstd_compress.c:251`) enables the row finder only for
+    /// `strategy >= ZSTD_greedy && strategy <= ZSTD_lazy2` with `windowLog > 14`; below that the
+    /// hash chain runs, with its own hash width, probe budget and stopping rule. This was a
+    /// strategy-only test, so levels 4 to 8 ran the row finder on 2 048 to 16 384 byte sources
+    /// where the reference runs the chain, and diverged on every one of them.
+    #[test]
+    fn the_match_finder_follows_the_window_and_not_only_the_strategy() {
+        for level in 1..=22 {
+            for size in [
+                1024u64, 2048, 4096, 8192, 16384, 32768, 65_536, 131_072, 262_144,
+            ] {
+                let params =
+                    CompressionParameters::for_size(CompressionLevel::numeric(level), Some(size));
+                let expected = params.strategy.supports_row_finder() && params.window_log > 14;
+                assert_eq!(
+                    expected, params.row_finder,
+                    "level {} at {}: windowLog {}, strategy {:?}",
+                    level, size, params.window_log, params.strategy
+                );
+            }
+        }
+        // The two sides of the boundary, spelled out: level 5 asks for a window of 11 bits at
+        // 2 048 bytes and 17 at 131 072, and only the second gets the row finder.
+        let tiny = CompressionParameters::for_size(CompressionLevel::numeric(5), Some(2_048));
+        assert_eq!(11, tiny.window_log);
+        assert!(
+            !tiny.row_finder,
+            "windowLog 11 is the chain's, not the row's"
+        );
+        let large = CompressionParameters::for_size(CompressionLevel::numeric(5), Some(262_144));
+        assert_eq!(18, large.window_log);
+        assert!(large.row_finder);
+    }
+
     /// The boundaries are inclusive on the smaller side, exactly as the reference's comparisons
     /// are: 16384 is a 16 KiB source, 16385 is not. Off-by-one here would silently give a 16 KiB
     /// file the parameters meant for a 128 KiB one, and no frame-size test would notice, because
@@ -1204,9 +1240,15 @@ mod tests {
         assert_eq!(5, large.min_match);
     }
 
-    /// A minimum match below the format's floor would ask the encoder for sequences it cannot write.
+    /// The format's own floor is `MINMATCH` = 3, and the search key is `MAX(4, MIN(6, minMatch))`.
+    ///
+    /// This test used to require `min_match >= 5` for every level and call the rows asking for four
+    /// a "divergence". They were not: `zstd_lazy.c` asserts the clamp above in every search
+    /// function, and `ZSTD_hashPtr` has no `case 3`, so four is the bound the reference itself uses.
+    /// The consequence of getting that wrong was measurable - every source below 256 KiB diverged,
+    /// because those rows are the ones that ask for four.
     #[test]
-    fn no_level_asks_for_a_match_shorter_than_the_format_allows() {
+    fn every_row_keeps_its_min_match_inside_the_format_and_the_search_key_is_clamped() {
         for level in [
             CompressionLevel::Uncompressed,
             CompressionLevel::Fastest,
@@ -1217,26 +1259,38 @@ mod tests {
             CompressionLevel::Best,
         ] {
             assert!(
-                CompressionParameters::from_level(level).min_match >= MIN_MATCH_LEN,
-                "{:?}: min_match is below the format floor",
+                CompressionParameters::from_level(level).min_match >= 3,
+                "{:?}: min_match is below MINMATCH",
                 level
             );
         }
-        // The numeric rows that ask for 4 are the reason this floor is a divergence rather
-        // than a transcription: every one of them must land on 5 here.
-        for level in 1..=9i32 {
+        // Every numeric row lands inside `MINMATCH..=6`, and the value it lands on is the row's own
+        // once the floor is applied - no level is silently widened any more.
+        for level in 1..=22i32 {
             for size in [
                 1024u64, 16384, 100_000, 131_072, 200_000, 262_144, 8_600_000,
             ] {
                 let params =
                     CompressionParameters::for_size(CompressionLevel::numeric(level), Some(size));
+                // Seven is legal: the `fast` rows for large sources ask for it, and its loop keys
+                // the hash with `minMatch` as it stands. The tree and row searches clamp the key
+                // to six themselves, exactly as `MAX(4, MIN(6, minMatch))` does in the reference.
                 assert!(
-                    params.min_match >= MIN_MATCH_LEN,
-                    "level {level} at {size}: min_match {} is below the format floor",
+                    (3..=7).contains(&params.min_match),
+                    "level {level} at {size}: min_match {} outside MINMATCH..=7",
                     params.min_match
+                );
+                assert!(
+                    params.search_log.is_some(),
+                    "level {} at {}: no searchLog for the walk",
+                    level,
+                    size
                 );
             }
         }
+        // The rows that ask for four must keep four; five here was the defect.
+        let four = CompressionParameters::for_size(CompressionLevel::numeric(5), Some(131_072));
+        assert_eq!(4, four.min_match, "level 5 at 128 KiB asks for four");
     }
 
     /// One row of `docs/cparams-1.6.0.tsv`.
@@ -1433,7 +1487,13 @@ mod tests {
             "hashLog, chainLog, searchLog of the row"
         );
         assert_eq!(31, tiny.chain_depth, "1 << searchLog - 1");
-        assert_eq!(5, tiny.min_match, "minMatch 4 raised to the format floor");
+        // The row asks for `minMatch = 4` and the reference searches with exactly that: the search
+        // functions assert `MAX(4, MIN(6, minMatch)) == mls`, and four is where that clamp lands.
+        // This port used to raise it to five, which changed every bucket of the row's key.
+        assert_eq!(
+            4, tiny.min_match,
+            "minMatch of the row, without raising to five"
+        );
         assert_eq!(1, tiny.window_blocks, "the input entirely in one block");
         assert_eq!(2, tiny.strategy.lazy_depth(), "the same lazy lookahead");
 

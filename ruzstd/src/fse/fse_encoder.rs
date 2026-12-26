@@ -963,9 +963,13 @@ mod normalization {
         counts[0] = 1000;
         let total: usize = counts.iter().sum();
 
-        let norm = fse_normalize_count(5, &counts, total, false);
+        // The distribution is written into a caller-owned buffer, so the test owns the buffer and
+        // slices it the same way the encoder does.
+        let mut buffer = [0i32; 256];
+        fse_normalize_count(5, &counts, total, false, &mut buffer);
+        let norm = &buffer[..counts.len()];
 
-        assert_eq!(1 << 5, sum(&norm), "normalization must fill the table");
+        assert_eq!(1 << 5, sum(norm), "normalization must fill the table");
         assert!(
             norm.iter().all(|&p| p == 1),
             "all 32 symbols get a slot, got {:?}",
@@ -976,11 +980,12 @@ mod normalization {
         // is the only result the two paths disagree on: this pins that the fallback ran.
         let mut naive = alloc::vec![1i32; 32];
         naive[0] = 1;
-        assert_eq!(naive, norm);
+        assert_eq!(&naive[..], norm);
         let mut primary = alloc::vec![1i32; 32];
         primary[0] = 1 << 5;
         assert_ne!(
-            primary, norm,
+            &primary[..],
+            norm,
             "the primary path would give a different table"
         );
     }
@@ -1019,10 +1024,12 @@ mod normalization {
         for (log, counts) in cases {
             let total: usize = counts.iter().sum();
             for use_low_prob in [false, true] {
-                let norm = fse_normalize_count(log, counts, total, use_low_prob);
+                let mut buffer = [0i32; 256];
+                fse_normalize_count(log, counts, total, use_low_prob, &mut buffer);
+                let norm = &buffer[..counts.len()];
                 assert_eq!(
                     1 << log,
-                    slots(&norm),
+                    slots(norm),
                     "log {log}, low_prob {use_low_prob}: the sum must equal the table size"
                 );
                 for (symbol, &count) in counts.iter().enumerate() {
@@ -1039,7 +1046,7 @@ mod normalization {
                     }
                 }
                 // And the probabilities have to build a usable table.
-                let table = build_table_from_probabilities(&norm, log);
+                let table = build_table_from_probabilities(norm, log);
                 assert_eq!(
                     1 << log,
                     table.table_size,
@@ -1054,8 +1061,9 @@ mod normalization {
     #[test]
     fn one_symbol_owns_the_table_and_is_degenerate() {
         let counts = [0usize, 0, 0, 7];
-        let norm = fse_normalize_count(5, &counts, 7, false);
-        assert_eq!(alloc::vec![0, 0, 0, 1 << 5], norm);
+        let mut buffer = [0i32; 256];
+        fse_normalize_count(5, &counts, 7, false, &mut buffer);
+        assert_eq!([0, 0, 0, 1 << 5], buffer[..counts.len()]);
 
         let table = build_table_from_counts(&counts, 5, false);
         assert!(table.is_degenerate(), "a table of one symbol is degenerate");
@@ -1109,7 +1117,9 @@ mod reference_vectors {
 
         for (log, counts, expected) in cases {
             let total: usize = counts.iter().sum();
-            let norm = fse_normalize_count(log, &counts, total, false);
+            let mut buffer = [0i32; 256];
+            fse_normalize_count(log, &counts, total, false, &mut buffer);
+            let norm = &buffer[..counts.len()];
             assert_eq!(
                 expected,
                 norm,
@@ -1152,8 +1162,14 @@ mod reference_vectors {
 
         for (counts, expected) in cases {
             let total: usize = counts.iter().sum();
-            let norm = fse_normalize_count(5, counts, total, false);
-            assert_eq!(expected, &norm[..], "histogram of {} symbols", counts.len());
+            let mut buffer = [0i32; 256];
+            fse_normalize_count(5, counts, total, false, &mut buffer);
+            assert_eq!(
+                expected,
+                &buffer[..counts.len()],
+                "histogram of {} symbols",
+                counts.len()
+            );
         }
     }
 }

@@ -2135,6 +2135,8 @@ mod section_direct {
             codes: Vec::new(),
             src_size: None,
             compressed_literals: true,
+            dictionary: None,
+            dictionary_id: None,
         }
     }
 

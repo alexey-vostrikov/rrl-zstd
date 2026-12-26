@@ -1357,7 +1357,6 @@ mod tests {
             (vec!["--adapt", "f"], "--adapt"),
             (vec!["-B1024", "f"], "-B"),
             (vec!["--rsyncable", "f"], "--rsyncable"),
-            (vec!["-D", "dict", "f"], "-D"),
         ];
         // `--format=gzip` and `--format=lz4` are only refusable when their feature is compiled out;
         // with it, the format is written and the test below pins the value that is still refused.

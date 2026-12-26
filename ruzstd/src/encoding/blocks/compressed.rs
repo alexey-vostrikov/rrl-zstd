@@ -529,15 +529,65 @@ fn compress_literals(
 
 #[cfg(test)]
 mod table_choice {
-    use super::{choose_table, FseTableMode};
+    use super::{choose_table, FseTableMode, SeqCode};
     use crate::fse::fse_encoder::build_table_from_data;
     use alloc::vec::Vec;
+
+    /// `choose_table` works on whole sequences; the tests only care about one of the
+    /// three symbols, so the rest are left at zero and that symbol is selected.
+    fn codes(values: &[u8]) -> alloc::vec::Vec<SeqCode> {
+        values
+            .iter()
+            .map(|&value| SeqCode {
+                ll: value,
+                ll_add: 0,
+                ll_bits: 0,
+                ml: 0,
+                ml_add: 0,
+                ml_bits: 0,
+                of: 0,
+                of_add: 0,
+                of_bits: 0,
+            })
+            .collect()
+    }
+
+    /// The real path counts the three histograms in one pass and hands them over; the
+    /// tests exercise one stream, so they count just that one.
+    fn choose_ll<'a>(
+        previous: Option<&'a crate::fse::fse_encoder::FSETable>,
+        default: Option<&'a crate::fse::fse_encoder::FSETable>,
+        default_log: u8,
+        codes: &[SeqCode],
+        max_log: u8,
+    ) -> FseTableMode<'a> {
+        let mut counts = [0u32; 256];
+        let mut most_frequent = 0;
+        for code in codes {
+            counts[code.ll as usize] += 1;
+            most_frequent = most_frequent.max(counts[code.ll as usize]);
+        }
+        let first = codes.first().map(|code| code.ll).unwrap_or(0);
+        choose_table(
+            previous,
+            default,
+            default_log,
+            &super::Stream {
+                codes,
+                counts: &counts,
+                most_frequent,
+                first,
+                pick: |c| c.ll,
+            },
+            max_log,
+        )
+    }
 
     /// A stream of one repeated symbol needs no table at all.
     #[test]
     fn one_symbol_chooses_rle() {
-        let codes = [7u8; 500];
-        match choose_table(None, None, 6, &codes, 9) {
+        let codes = codes(&[7u8; 500]);
+        match choose_ll(None, None, 6, &codes, 9) {
             FseTableMode::Rle(symbol) => assert_eq!(symbol, 7),
             _ => panic!("expected an RLE table for a single-symbol stream"),
         }
@@ -548,9 +598,9 @@ mod table_choice {
     #[test]
     fn few_sequences_choose_the_default_table() {
         let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
-        let codes = [1u8, 2, 3, 1, 2, 3, 1, 2];
+        let codes = codes(&[1u8, 2, 3, 1, 2, 3, 1, 2]);
         assert!(matches!(
-            choose_table(None, Some(&default), 6, &codes, 9),
+            choose_ll(None, Some(&default), 6, &codes, 9),
             FseTableMode::Predefined(_)
         ));
     }
@@ -559,9 +609,9 @@ mod table_choice {
     #[test]
     fn many_sequences_build_a_table() {
         let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
-        let codes: Vec<u8> = (0..300).map(|i| (i % 5) as u8).collect();
+        let codes = codes(&(0..300).map(|i| (i % 5) as u8).collect::<Vec<u8>>());
         assert!(matches!(
-            choose_table(None, Some(&default), 6, &codes, 9),
+            choose_ll(None, Some(&default), 6, &codes, 9),
             FseTableMode::Encoded(_)
         ));
     }
@@ -572,9 +622,9 @@ mod table_choice {
     fn known_symbols_repeat_the_previous_table() {
         let previous = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 9, false);
         let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
-        let codes = [1u8, 2, 3, 1, 2, 3];
+        let codes = codes(&[1u8, 2, 3, 1, 2, 3]);
         assert!(matches!(
-            choose_table(Some(&previous), Some(&default), 6, &codes, 9),
+            choose_ll(Some(&previous), Some(&default), 6, &codes, 9),
             FseTableMode::RepeateLast(_)
         ));
     }
@@ -585,9 +635,9 @@ mod table_choice {
     fn unseen_symbol_builds_a_new_table() {
         let previous = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 9, false);
         let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
-        let codes: Vec<u8> = (0..300).map(|i| [1u8, 2, 9][i % 3]).collect();
+        let codes = codes(&(0..300).map(|i| [1u8, 2, 9][i % 3]).collect::<Vec<u8>>());
         assert!(matches!(
-            choose_table(Some(&previous), Some(&default), 6, &codes, 9),
+            choose_ll(Some(&previous), Some(&default), 6, &codes, 9),
             FseTableMode::Encoded(_)
         ));
     }

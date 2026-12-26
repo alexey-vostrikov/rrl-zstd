@@ -541,3 +541,54 @@ fn next_position(mut p: usize, table_size: usize) -> usize {
     p &= table_size - 1;
     p
 }
+#[cfg(test)]
+mod fast_layout {
+    use super::*;
+
+    /// The arithmetic transition must agree with the per-symbol representation entry
+    /// for entry: same bits, same count, same next slot. Checked over every state of
+    /// every symbol, for a table with a low-probability symbol and one dominant one.
+    #[test]
+    fn start_slot_matches_the_smallest_index() {
+        let probs = &[0, 0, -1, 3, 2, 2, (1 << 6) - 8];
+        let table = build_table_from_probabilities(probs, 6);
+        for (symbol, &probability) in probs.iter().enumerate() {
+            if probability <= 0 {
+                continue;
+            }
+            let old = table.start_state(symbol as u8);
+            assert_eq!(
+                table.start_slot(symbol as u8),
+                old.index,
+                "start slot for symbol {symbol}"
+            );
+        }
+    }
+
+    #[test]
+    fn transition_matches_the_state_list() {
+        let probs = &[0, 0, -1, 3, 2, 2, (1 << 6) - 8];
+        let table = build_table_from_probabilities(probs, 6);
+        let table_size = table.table_size;
+
+        for (symbol, &probability) in probs.iter().enumerate() {
+            if probability <= 0 {
+                continue;
+            }
+            for slot in 0..table_size {
+                let old = table.next_state(symbol as u8, slot);
+                let (bits, num_bits, next_slot) = table.transition(symbol as u8, slot);
+                assert_eq!(
+                    num_bits, old.num_bits as usize,
+                    "num_bits at {symbol}/{slot}"
+                );
+                assert_eq!(
+                    bits,
+                    (slot - old.baseline) as u64,
+                    "bits at {symbol}/{slot}"
+                );
+                assert_eq!(next_slot, old.index, "next slot at {symbol}/{slot}");
+            }
+        }
+    }
+}

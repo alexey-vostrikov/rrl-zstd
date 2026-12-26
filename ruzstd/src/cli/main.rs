@@ -96,10 +96,18 @@ fn main() -> ExitCode {
         Ok(options) => options,
         Err(error) => {
             // The reference's two shapes: an unacceptable key is followed by the short usage block,
-            // a key missing its argument is not.
-            eprintln!("{error}");
-            if matches!(error, args::ParseError::Incorrect(_)) {
-                eprint!("{}", USAGE);
+            // a key missing its argument is not. And `badUsage` (`zstdcli.c:324-328`) prints that
+            // block only when the display level has reached 2 - so `-q --zstd=foo` prints the one
+            // line and nothing else, while `--zstd=foo -q` still prints the block because the level
+            // was 2 when the key was read. `-qq` silences even the line. The level is the one the
+            // parser had reached, which is why it comes from the parse-time counter rather than
+            // from an `Options` that does not exist yet.
+            let level = args::display_level_at_parse();
+            if level >= 1 {
+                eprintln!("{error}");
+            }
+            if level >= 2 && matches!(error, args::ParseError::Incorrect(_)) {
+                eprint!("{USAGE}");
             }
             return ExitCode::from(1);
         }
@@ -443,7 +451,7 @@ fn main() -> ExitCode {
                 // A broken pledge is one of the reference's numbered errors, printed in its own shape:
                 // `zstd: error 11 : Src size is incorrect` with a trailing space and no input name.
                 // Every other failure keeps the `name: text` form.
-                if error == SRC_SIZE_INCORRECT {
+                if error == SRC_SIZE_INCORRECT || error == PARAMETER_OUT_OF_BOUND {
                     if options.quiet < 2 {
                         eprintln!("zstd: error 11 : {error} ");
                     }
@@ -576,6 +584,9 @@ fn collect_files(dir: &Path, follow_links: bool, quiet: u8, out: &mut Vec<PathBu
 /// the message and the number are one fact in the reference (`error 11`), and a typo in either must
 /// not leave them disagreeing.
 const SRC_SIZE_INCORRECT: &str = "Src size is incorrect";
+/// `parameter_outOfBound`: what `CHECK(ZSTD_CCtx_setParameter(...))` throws as error 11. The
+/// reference prints it with a trailing space and the number, and a script compares both.
+const PARAMETER_OUT_OF_BOUND: &str = "Parameter is out of bound";
 
 /// `FIO_adjustMemLimitForPatchFromMode`'s refusal when a patch run reads standard input: there is
 /// no file size to derive the window from, so the caller has to pledge one with `--stream-size`.
@@ -2064,28 +2075,16 @@ fn compress(
     // 13, 14, 16 and 19 and every size up to the requested window, with the first difference
     // appearing exactly at window + 1 (512 KiB at `--long=18`) and an 8 MiB source identical again
     // at `--long=27`. So the flag is honoured there and refused only where a frame would differ.
-    if let Some(window_log) = options.long {
-        let strategy =
-            CompressionParameters::for_size(CompressionLevel::numeric(numeric), source_size)
-                .strategy;
-        let optimal_parser = matches!(
-            strategy,
-            Strategy::BtOpt | Strategy::BtUltra | Strategy::BtUltra2 | Strategy::None
-        );
-        let covered = source_size.is_some_and(|size| size <= (1u64 << window_log.min(31)));
-        if optimal_parser && !covered {
-            let window = 1u64 << window_log.min(31);
-            let size = match source_size {
-                Some(size) => format!("{size} bytes is larger than the {window}-byte window"),
-                None => "the source size is unknown, so the window cannot be shown to cover it"
-                    .to_string(),
-            };
-            return Err(format!(
-                "--long refused: would change the compressed bytes: long-distance matching is not \
-                 yet equal to the reference for the {strategy:?} search this level uses, and {size}; \
-                 the candidate mechanism exists (`OptLdm`) and the frame still differs"
-            ));
-        }
+    // `ZSTD_CCtx_setParameter`'s bounds, checked before the output exists. The reference does not
+    // check these in `parseCompressionParameters` either: the values are stored, and
+    // `FIO_createCResources` throws error 11 when it hands them to the library. A run that only
+    // prints help or decompresses therefore never sees the error, and neither does this one.
+    if options.zstd.out_of_bounds()
+        || options
+            .target_c_block_size
+            .is_some_and(|target| target != 0 && target > 131_072)
+    {
+        return Err(PARAMETER_OUT_OF_BOUND.to_string());
     }
     let target = sink_for(options, sink.as_deref(), pinned, origin, shared.clone())?;
     // A pledged size of zero means "an empty file", not "unknown": `for_size(Some(0))` lands in the
@@ -2126,23 +2125,31 @@ fn compress(
             None => FrameCompressor::new(level),
         },
     };
-    // `printActualCParams`, `DISPLAYLEVEL(4, ...)`: `-vv` prints the row the run resolved, in the
-    // reference's seven columns. It comes before compression, as it does there, and it is the row
-    // rather than the frame: a stream has no size to clamp it with.
-    if options.display_level() >= 4 {
-        let mut line = compressor.parameters().display_line();
-        // `FIO_displayCompressionParameters` prints the clamped range as `--adapt=min=%d,max=%d`
-        // (`fileio.c:2485`). Its own line is not emitted here, so the segment joins the parameter
-        // row; the values are the reference's, clamps included.
-        if let Some((min, max)) = options.adapt {
-            line.push_str(&format!(" --adapt=min={min},max={max}"));
-        }
-        eprintln!("{line}");
-    }
     // `--size-hint`: choose the row for this size while leaving the header's size unknown. Applied
     // before the checksum and window flags so a later `--long` still wins over the row's window.
     if let Some(hint) = options.size_hint {
         compressor.set_size_hint(hint);
+    }
+    // The row `-vvvv` prints before `--zstd=`'s values are pasted over it. Captured here because
+    // the override changes the resolved parameters and `printActualCParams` prints the row, not
+    // the post-override adjustment.
+    let display_base = *compressor.parameters();
+    // `--zstd=`: `ZSTD_CCtx_setParameter` for the seven compression fields and the four LDM ones.
+    // The LDM values are only read if `--long` turns the matcher on, exactly as the reference's
+    // prefs hold them whether or not it does.
+    if options.zstd.is_set() {
+        compressor.set_compression_parameter_overrides(&options.zstd.compression_overrides());
+        compressor.set_ldm_parameters(
+            options.zstd.ldm_hash_log.unwrap_or(0),
+            options.zstd.ldm_min_match.unwrap_or(0),
+            options.zstd.ldm_bucket_size_log.unwrap_or(0),
+            options.zstd.ldm_hash_rate_log.unwrap_or(0),
+        );
+    }
+    // `ZSTD_c_targetCBlockSize`: the reference clamps a non-zero request up to 1340 before the
+    // library sees it, and zero means "not set".
+    if let Some(target) = options.target_c_block_size {
+        compressor.set_target_c_block_size(target.max(1_340));
     }
     // `ZSTD_c_checksumFlag`: the default is the build's, `--no-check` clears it and the frame
     // becomes the reference's no-checksum frame.
@@ -2163,7 +2170,10 @@ fn compress(
     // a window descriptor (`fhd=0x84`, 2 000 062 B). Also reproduced by forcing the exponent on the
     // reference: `--adapt=max=-200000 --zstd=wlog=21|22|23` gives the first shape, `wlog=19|20` the
     // second, and the forced value is 23 - so the one-byte difference is the window's.
-    if options.adapt.is_some() && options.long.is_none() {
+    // `fileio.c:1512` also skips this when `--zstd=` named a window: the condition there is
+    // `!comprParams.windowLog`.
+    let zstd_window = options.zstd.window_log();
+    if options.adapt.is_some() && options.long.is_none() && zstd_window.is_none() {
         compressor.set_window_log(ADAPT_WINDOWLOG_DEFAULT);
     }
     // `--long=N`: the window and the long-distance matcher together. The reference applies the
@@ -2175,7 +2185,31 @@ fn compress(
     // has no size, picks the large row and then panics on a small file.
     // `--long` is validated before the output is created - see the top of this function.
     if let Some(window_log) = options.long {
+        // `--long` sets `compressionParams.windowLog` only when `--zstd` did not (`zstdcli.c:1171`).
+        let window_log = zstd_window.unwrap_or(window_log);
         compressor.set_long_distance_matching(window_log);
+    }
+    // `printActualCParams`, `DISPLAYLEVEL(4, ...)`: `-vv` prints the row the run resolved, in the
+    // reference's seven columns. It comes before compression, as it does there, and it reads the
+    // parameters *after* `--size-hint` and `--long`: the reference prints
+    // `ZSTD_getCParamsFromCCtxParams(requestedParams, pledged, 0)`, which has already taken the
+    // explicit `windowLog` override, so `--long` on a stream prints `wlog=27` and not the row's 23.
+    // It is still the row rather than the frame: a stream has no size to clamp it with.
+    if options.display_level() >= 4 {
+        let mut display_overrides = options.zstd.compression_overrides();
+        // `--long` writes its own window into the same `compressionParams` the reference prints,
+        // so it appears raw there whenever `--zstd` did not name one.
+        if display_overrides.window_log.is_none() {
+            display_overrides.window_log = options.long;
+        }
+        let mut line = display_base.display_line_with(&display_overrides);
+        // `FIO_displayCompressionParameters` prints the clamped range as `--adapt=min=%d,max=%d`
+        // (`fileio.c:2485`). Its own line is not emitted here, so the segment joins the parameter
+        // row; the values are the reference's, clamps included.
+        if let Some((min, max)) = options.adapt {
+            line.push_str(&format!(" --adapt=min={min},max={max}"));
+        }
+        eprintln!("{line}");
     }
     // `--no-compress-literals`: raw literals, and the price model told so.
     if let Some(literal_compression) = options.literal_compression {

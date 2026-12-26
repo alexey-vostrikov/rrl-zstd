@@ -160,9 +160,7 @@ pub(crate) enum PreSplit {
     /// is the numbering [`PreSplitter::split_block`] takes.
     ByChunks(u8),
     /// `splitLevels` resolved to 0: `ZSTD_splitBlock_fromBorders`, which walks the block's borders
-    /// by histogram comparison. **Not ported yet.** The frames at this strategy therefore keep the
-    /// reference's block size but not its boundaries, so a byte comparison of their frames fails
-    /// while the sequence stream can still match.
+    /// by histogram comparison. Every `fast` level takes this path.
     FromBorders,
 }
 
@@ -214,9 +212,8 @@ impl PreSplitter {
 
     /// `ZSTD_splitBlock`: where a full block should be cut, or its length when it should not be.
     ///
-    /// `split_level` is the value [`split_level`] derives. Levels 1..4 dispatch to
-    /// `ZSTD_splitBlock_byChunks` with a level one lower; 0 is `fromBorders`, which this port does
-    /// not have and which the automatic path cannot reach.
+    /// `split_level` is the value [`presplit_mode`] derives. Levels 1..4 dispatch to
+    /// `ZSTD_splitBlock_byChunks` with a level one lower; 0 is `fromBorders`.
     pub(crate) fn split_block(&mut self, block: &[u8], split_level: u8) -> usize {
         assert!(
             split_level <= 4,

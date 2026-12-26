@@ -30,21 +30,86 @@ pub fn compress_fastest<M: Matcher>(
     output: &mut Vec<u8>,
 ) {
     let block_size = uncompressed_data.len() as u32;
-    // First check to see if run length encoding can be used for the entire block.
+    // The block type is decided from the compressed result, not from the input alone. The
+    // reference builds the sequence store first and only then looks at it:
     //
-    // Not for the frame's first block, whatever the content: the reference refuses there
-    // (`!zc->isFirstBlock` in `ZSTD_compressBlock_internal`) because a first-block RLE made
-    // decoders up to zstd 1.4.3 report "should consume all input". Both shapes of the difference
-    // showed up on `determinism/basic` fixtures, where every level produced the same two wrong
-    // frames: a 1-byte source became an RLE block instead of the reference's raw one, and 10 000
-    // zero bytes became one RLE block instead of a 9-byte compressed block. A 200 000-byte run
-    // shows both halves of the rule at once - the reference writes compressed for the first
-    // 128 KiB and RLE for the remaining 68 928 bytes.
+    // - `ZSTD_buildSeqStore` refuses a block below seven bytes before any matcher runs, so those
+    //   are raw (`determinism/basic` had a 1-byte source that this port wrote as RLE);
+    // - `ZSTD_entropyCompressSeqStore` returns 0 for a block that does not beat `ZSTD_minGain`,
+    //   and the caller writes it raw;
+    // - only then, and only off the frame's first block, an all-equal block whose compressed size
+    //   is under `rleMaxLength` (25) becomes one RLE byte.
+    //
+    // A 128 KiB run therefore comes out differently by level: 9 compressed bytes at level 1 (one
+    // long match, under 25, so RLE), 109 at `--fast=100` (literals are not compressed there, over
+    // 25, so it stays compressed). Deciding from `all_equal` alone wrote a four-byte RLE block in
+    // both cases.
     let all_equal = uncompressed_data.iter().all(|x| uncompressed_data[0].eq(x));
-    if state.blocks_written > 0 && all_equal {
-        let rle_byte = uncompressed_data[0];
-        state.matcher.commit_space(uncompressed_data);
-        state.matcher.skip_matching();
+    // `ZSTD_buildSeqStore` refuses a block shorter than `MIN_CBLOCK_SIZE + blockHeader + 2` before
+    // any matcher runs:
+    //
+    // ```c
+    // if (srcSize < MIN_CBLOCK_SIZE+ZSTD_blockHeaderSize+1+1) { ... return ZSTDbss_noCompress; }
+    // ```
+    //
+    // With `MIN_CBLOCK_SIZE` 2 that is seven bytes. A shorter all-equal block therefore goes out
+    // raw, whatever its bytes are, and the RLE rule below must not see it.
+    let compression_attempted = block_size >= 7;
+    let is_first_block = state.blocks_written == 0;
+    // Compress as a standard compressed block. The matcher runs even when the block will end up
+    // RLE (`ZSTD_compressBlock_internal` builds the seqStore first and only then replaces the
+    // payload), so its tables are left where the reference leaves them for the next block.
+    let mut compressed = Vec::new();
+    let rle_byte = uncompressed_data[0];
+    state.matcher.commit_space(uncompressed_data);
+    // Strategies with the post-block splitter own the whole block: one match pass, then either
+    // one encoded block or one per partition. They must not fall through to `compress_block`,
+    // which would run the matcher a second time.
+    if state.parameters.strategy.uses_block_splitter() || state.target_c_block_size != 0 {
+        compress_block_split(state, last_block, output);
+        return;
+    }
+    // The decoder's repeat history advances with a compressed block and does not with a raw
+    // one (`ZSTD_compressSeqStore_singleBlock`: `*dRep = dRepOriginal` on the raw path). The
+    // next block's matcher is seeded from this history, so it has to be left exactly where the
+    // block's sequences left the decoder.
+    let rep_before = state.rep_offsets;
+    compress_block(state, &mut compressed);
+    let compressed_size = compressed.len();
+    // If compression does not shrink the block, store it raw instead.
+    // Also preserve the format guard that compressed blocks must not
+    // exceed the maximum block size.
+    // `ZSTD_minGain`: a block that saves only a handful of bytes costs more than it saves
+    // once its header is added, and the reference stores it raw. Comparing against the bare
+    // block size kept a 8 KiB partition of high-entropy input compressed (8183 of 8192 bytes)
+    // where the reference writes 8192 raw bytes, and the frames differed by those nine.
+    let max_c_size = (block_size as usize)
+        .saturating_sub(min_gain(block_size as usize, state.parameters.strategy));
+
+    // `ZSTD_compressBlock_internal`'s RLE rule, after `ZSTD_entropyCompressSeqStore`:
+    //
+    // ```c
+    // if (frame && !zc->isFirstBlock && cSize < rleMaxLength && ZSTD_isRLE(ip, srcSize)) {
+    //     cSize = 1;
+    //     op[0] = ip[0];
+    // }
+    // ```
+    //
+    // `rleMaxLength` is 25. The test is on the *compressed* size, not on the bytes: a 128 KiB run
+    // against earlier zeros is one match and encodes in 109 bytes at `--fast=100`, which the
+    // reference keeps as a compressed block; the same run at level 1 costs fewer than 25 bytes and
+    // is turned into a four-byte RLE block. A size cut off by `ZSTD_minGain` has already become
+    // zero (`ZSTD_entropyCompressSeqStore_wExtLitBuffer` returns 0 before this test), and zero is
+    // also below 25, so the RLE decision covers both cases.
+    let rle = all_equal
+        && compression_attempted
+        && !is_first_block
+        && (compressed_size < 25 || compressed_size >= max_c_size);
+    if rle {
+        // An RLE block is one byte for the decoder, so `cSize == 1` and
+        // `ZSTD_blockState_confirmRepcodesAndEntropyTables` is skipped: the repeat history does
+        // not move.
+        state.rep_offsets = rep_before;
         let header = BlockHeader {
             last_block,
             block_type: crate::blocks::block::BlockType::RLE,
@@ -53,54 +118,26 @@ pub fn compress_fastest<M: Matcher>(
         // Write the header, then the block
         header.serialize(output);
         output.push(rle_byte);
+    } else if compressed_size >= max_c_size || compressed_size > MAX_BLOCK_SIZE as usize {
+        state.rep_offsets = rep_before;
+        let header = BlockHeader {
+            last_block,
+            block_type: crate::blocks::block::BlockType::Raw,
+            block_size,
+        };
+        // Write the header, then the block
+        header.serialize(output);
+        output.extend_from_slice(state.matcher.get_last_space());
     } else {
-        // Compress as a standard compressed block
-        let mut compressed = Vec::new();
-        state.matcher.commit_space(uncompressed_data);
-        // Strategies with the post-block splitter own the whole block: one match pass, then either
-        // one encoded block or one per partition. They must not fall through to `compress_block`,
-        // which would run the matcher a second time.
-        if state.parameters.strategy.uses_block_splitter() {
-            compress_block_split(state, last_block, output);
-            return;
-        }
-        // The decoder's repeat history advances with a compressed block and does not with a raw
-        // one (`ZSTD_compressSeqStore_singleBlock`: `*dRep = dRepOriginal` on the raw path). The
-        // next block's matcher is seeded from this history, so it has to be left exactly where the
-        // block's sequences left the decoder.
-        let rep_before = state.rep_offsets;
-        compress_block(state, &mut compressed);
-        let compressed_size = compressed.len();
-        // If compression does not shrink the block, store it raw instead.
-        // Also preserve the format guard that compressed blocks must not
-        // exceed the maximum block size.
-        // `ZSTD_minGain`: a block that saves only a handful of bytes costs more than it saves
-        // once its header is added, and the reference stores it raw. Comparing against the bare
-        // block size kept a 8 KiB partition of high-entropy input compressed (8183 of 8192 bytes)
-        // where the reference writes 8192 raw bytes, and the frames differed by those nine.
-        let max_c_size = (block_size as usize)
-            .saturating_sub(min_gain(block_size as usize, state.parameters.strategy));
-        if compressed_size >= max_c_size || compressed_size > MAX_BLOCK_SIZE as usize {
-            state.rep_offsets = rep_before;
-            let header = BlockHeader {
-                last_block,
-                block_type: crate::blocks::block::BlockType::Raw,
-                block_size,
-            };
-            // Write the header, then the block
-            header.serialize(output);
-            output.extend_from_slice(state.matcher.get_last_space());
-        } else {
-            state.rep_offsets =
-                crate::encoding::offset_history::rep_after(rep_before, &state.sequences);
-            let header = BlockHeader {
-                last_block,
-                block_type: crate::blocks::block::BlockType::Compressed,
-                block_size: compressed_size as u32,
-            };
-            // Write the header, then the block
-            header.serialize(output);
-            output.extend(compressed);
-        }
+        state.rep_offsets =
+            crate::encoding::offset_history::rep_after(rep_before, &state.sequences);
+        let header = BlockHeader {
+            last_block,
+            block_type: crate::blocks::block::BlockType::Compressed,
+            block_size: compressed_size as u32,
+        };
+        // Write the header, then the block
+        header.serialize(output);
+        output.extend(compressed);
     }
 }

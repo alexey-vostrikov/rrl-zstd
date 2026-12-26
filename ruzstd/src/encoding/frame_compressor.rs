@@ -12,6 +12,7 @@ use super::{
     block_header::BlockHeader, frame_header::FrameHeader, levels::*,
     match_generator::MatchGeneratorDriver, CompressionLevel, Matcher,
 };
+use crate::encoding::match_generator::MAX_WINDOW_BLOCKS;
 use crate::fse::fse_encoder::{build_table_from_probabilities, FSETable};
 
 use crate::io::{Read, Write};
@@ -89,7 +90,10 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             compressed_data: None,
             compression_level,
             state: CompressState {
-                matcher: MatchGeneratorDriver::new(1024 * 128, 1),
+                matcher: MatchGeneratorDriver::new(
+                    crate::encoding::match_generator::SLICE_SIZE,
+                    crate::encoding::match_generator::DEFAULT_WINDOW_BLOCKS,
+                ),
                 last_huff_table: None,
                 fse_tables: FseTables::new(),
                 rep_offsets: super::offset_history::INITIAL_REP_OFFSETS,
@@ -97,6 +101,27 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             #[cfg(feature = "hash")]
             hasher: XxHash64::with_seed(0),
         }
+    }
+
+    /// Like [`Self::new`], but with the match window sized in 128 KiB blocks.
+    ///
+    /// The window decides how far back a match may point. Two blocks are the default;
+    /// one block is cheaper and faster but cannot refer to the previous block at all,
+    /// which costs several percent on text; four blocks buy a fraction of a percent
+    /// for roughly double the time. The frame header describes the window this
+    /// produces, so the decoder allocates exactly that much.
+    ///
+    /// Panics if `blocks` is zero or above [`MAX_WINDOW_BLOCKS`].
+    pub fn with_window_blocks(compression_level: CompressionLevel, blocks: usize) -> Self {
+        assert!(
+            (1..=MAX_WINDOW_BLOCKS).contains(&blocks),
+            "window blocks must be between 1 and {max}, got {blocks}",
+            max = MAX_WINDOW_BLOCKS,
+            blocks = blocks
+        );
+        let mut compressor = Self::new(compression_level);
+        compressor.state.matcher.set_window_blocks(blocks);
+        compressor
     }
 }
 

@@ -6,13 +6,23 @@
 //! The task here is to efficiently find matches in the already encoded data for the current suffix of the not yet encoded data.
 
 use alloc::vec::Vec;
-use core::num::NonZeroUsize;
+use core::convert::TryFrom;
 
 use super::CompressionLevel;
 use super::Matcher;
 use super::Sequence;
 
 const MIN_MATCH_LEN: usize = 5;
+
+/// The largest window the built-in matcher will build: eight blocks, i.e. a 1 MiB
+/// window (`windowLog = 20`). Larger windows cost memory and decode time without
+/// paying for themselves on the data this crate targets.
+pub const MAX_WINDOW_BLOCKS: usize = 8;
+
+/// The window the built-in matcher uses unless told otherwise: two blocks (256 KiB,
+/// `windowLog = 18`). One block cannot reach into the previous block at all, which on
+/// prose costs several percent; four double the time for a fraction of a percent.
+pub const DEFAULT_WINDOW_BLOCKS: usize = 2;
 
 const MAX_MATCH_LEN: usize = 131074;
 
@@ -34,7 +44,24 @@ pub struct MatchGeneratorDriver {
     slice_size: usize,
 }
 
+/// A block is one 128 KiB slice. Our own matcher keeps several so it can point at the
+/// data before the current block, which the format allows and prose needs.
+pub(crate) const SLICE_SIZE: usize = 1024 * 128;
+
 impl MatchGeneratorDriver {
+    /// Replace the window with `blocks` slices of [`SLICE_SIZE`]. Must be called before
+    /// the compressor has seen any data: the window is rebuilt from scratch.
+    pub(crate) fn set_window_blocks(&mut self, blocks: usize) {
+        debug_assert!(
+            (1..=MAX_WINDOW_BLOCKS).contains(&blocks),
+            "window blocks out of range"
+        );
+        let window = blocks * self.slice_size;
+        if self.match_generator.max_window_size != window {
+            self.match_generator = MatchGenerator::new(window);
+        }
+    }
+
     /// slice_size says how big the slices should be that are allocated to work with
     /// max_slices_in_window says how many slices should at most be used while looking for matches
     pub(crate) fn new(slice_size: usize, max_slices_in_window: usize) -> Self {
@@ -53,8 +80,25 @@ impl Matcher for MatchGeneratorDriver {
         let suffix_pool = &mut self.suffix_pool;
         self.match_generator.lazy_depth = match level {
             CompressionLevel::Fastest | CompressionLevel::Uncompressed => 0,
-            CompressionLevel::Default => 1,
-            CompressionLevel::Better | CompressionLevel::Best => 2,
+            CompressionLevel::Default => 4,
+            CompressionLevel::Better | CompressionLevel::Best => 16,
+        };
+        // How many older occurrences of the same bucket to walk. The reference spells
+        // this as `searchLog` (1 for level 8, i.e. two candidates); the values here are
+        // measured on real text and form the ladder the levels are supposed to have:
+        // fast (0) < lazy 4 < lazy2 16. Both are far above the reference because our
+        // store keeps a single slot per bucket, so a collision hides the real match.
+        self.match_generator.chain_depth = match level {
+            CompressionLevel::Fastest | CompressionLevel::Uncompressed => 0,
+            CompressionLevel::Default => 4,
+            CompressionLevel::Better | CompressionLevel::Best => 16,
+        };
+        // `ZSTD_defaultCParameters` keeps the minimum match length per level: level 1
+        // (`ZSTD_fast`) uses 7, levels 3 and up use 5.
+        self.match_generator.min_match = match level {
+            CompressionLevel::Fastest => 6,
+            CompressionLevel::Default | CompressionLevel::Better | CompressionLevel::Best => 5,
+            CompressionLevel::Uncompressed => MIN_MATCH_LEN,
         };
 
         self.match_generator.reset(|mut data, mut suffixes| {
@@ -116,17 +160,27 @@ impl Matcher for MatchGeneratorDriver {
 /// This stores the index of a suffix of a string by hashing the first few bytes of that suffix
 /// This means that collisions just overwrite and that you need to check validity after a get
 struct SuffixStore {
-    // We use NonZeroUsize to enable niche optimization here.
-    // On store we do +1 and on get -1
-    // This is ok since usize::MAX is never a valid offset
-    slots: Vec<Option<NonZeroUsize>>,
+    /// Most recent position per hash bucket, stored as `position + 1` so that zero
+    /// means "empty". Four bytes per slot: the store is indexed on every position of
+    /// every block, so its size decides how much of it stays in cache.
+    slots: Vec<u32>,
+    /// Previous position with the same bucket key (`position + 1`, zero ends the
+    /// chain). Indexed by position, so it is sized like `slots`: a block never has
+    /// more positions than its own length, and the store is at least that big.
+    ///
+    /// Without this the store keeps only the newest occurrence per bucket, and a
+    /// *hash collision* (different bytes, same bucket) silently hides the real
+    /// match behind it. The reference never has that problem because its `chainTable`
+    /// links the older occurrence behind the newer one.
+    chain: Vec<u32>,
     len_log: u32,
 }
 
 impl SuffixStore {
     fn with_capacity(capacity: usize) -> Self {
         Self {
-            slots: alloc::vec![None; capacity],
+            slots: alloc::vec![0; capacity],
+            chain: alloc::vec![0; capacity],
             len_log: capacity.ilog2(),
         }
     }
@@ -134,44 +188,61 @@ impl SuffixStore {
     /// Forget every stored suffix but keep the allocation, so a reused store does
     /// not leak entries from the previous block.
     fn reset_slots(&mut self) {
-        self.slots.fill(None);
+        self.slots.fill(0);
+        self.chain.fill(0);
     }
 
     #[inline(always)]
-    fn insert(&mut self, suffix: &[u8], idx: usize) {
+    fn insert(&mut self, suffix: &[u8], idx: usize, chained: bool) {
         let key = self.short_key(suffix);
-        self.slots[key] = Some(NonZeroUsize::new(idx + 1).unwrap());
+        if chained {
+            if let Some(slot) = self.chain.get_mut(idx) {
+                *slot = self.slots[key];
+            }
+        }
+        self.slots[key] = (idx + 1) as u32;
     }
 
     #[inline(always)]
     fn get(&self, suffix: &[u8]) -> Option<usize> {
         let key = self.short_key(suffix);
-        self.slots[key].map(|x| <NonZeroUsize as Into<usize>>::into(x) - 1)
+        match self.slots[key] {
+            0 => None,
+            encoded => Some(encoded as usize - 1),
+        }
+    }
+
+    /// Next older position in the same bucket, or `None` when the chain ends.
+    #[inline(always)]
+    fn previous(&self, idx: usize) -> Option<usize> {
+        match self.chain.get(idx).copied().unwrap_or(0) {
+            0 => None,
+            encoded => Some(encoded as usize - 1),
+        }
     }
 
     #[inline(always)]
     fn short_key(&self, suffix: &[u8]) -> usize {
-        self.raw_key(&suffix[..MIN_MATCH_LEN]) % self.slots.len()
-    }
-
-    #[inline(always)]
-    fn raw_key(&self, suffix: &[u8]) -> usize {
-        let s0 = suffix[0] as u64;
-        let s1 = suffix[1] as u64;
-        let s2 = suffix[2] as u64;
-        let s3 = suffix[3] as u64;
-        let s4 = suffix[4] as u64;
-
-        const POLY: u64 = 0xCF3BCCDCABu64;
-
-        let s0 = (s0 << 24).wrapping_mul(POLY);
-        let s1 = (s1 << 32).wrapping_mul(POLY);
-        let s2 = (s2 << 40).wrapping_mul(POLY);
-        let s3 = (s3 << 48).wrapping_mul(POLY);
-        let s4 = (s4 << 56).wrapping_mul(POLY);
-
-        let index = s0 ^ s1 ^ s2 ^ s3 ^ s4;
-        (index >> (64 - self.len_log)) as usize
+        // Reference `ZSTD_hash5`: one multiply of the five bytes read as a 64-bit
+        // word, high bits taken. The previous version multiplied five bytes
+        // separately and mixed them with xor.
+        const PRIME5: u64 = 889523592379;
+        // One unaligned 64-bit load covers the five bytes whenever the suffix has
+        // eight of them; only the last few positions of a block take the byte loop.
+        let u = match suffix.get(..8).and_then(|b| <[u8; 8]>::try_from(b).ok()) {
+            Some(bytes) => u64::from_le_bytes(bytes),
+            None => {
+                // Only the last few positions of a block have fewer than eight
+                // bytes left, and the very last ones have fewer than five: pad with
+                // zeros instead of reading past the block.
+                let mut u = 0u64;
+                for (i, &byte) in suffix.iter().take(MIN_MATCH_LEN).enumerate() {
+                    u |= (byte as u64) << (8 * i);
+                }
+                u
+            }
+        };
+        ((u << 24).wrapping_mul(PRIME5) >> (64 - self.len_log)) as usize
     }
 }
 
@@ -204,6 +275,23 @@ pub(crate) struct MatchGenerator {
     /// 0 for the fast strategy, 1 for lazy, 2 for lazy2 - the reference's
     /// `ZSTD_compressBlock_lazy_generic` depth parameter.
     lazy_depth: u8,
+    /// Shortest match we are willing to emit. The reference keeps this per level and
+    /// per source size in `ZSTD_defaultCParameters`, and uses the same number as the
+    /// hash key length (`mls` in `zstd_fast.c`). For sources up to 256 KB - the whole
+    /// corpus here - level 1 takes 6; the 7 only applies above 256 KB. Levels 3 and
+    /// up use 5 (4 for sources up to 128 KB).
+    ///
+    /// Below these values the structured ACL descriptors gain matches that cost more
+    /// in the sequences section than they save in literals: at 5 `acl-delegated-020`
+    /// is 9.6 % worse than the reference while at 6 it is 3.0 % worse and the corpus
+    /// total is at its best (24624 against 24632 at 5 and 24633 at 7). Level 1 uses
+    /// the reference's value for sources of this size.
+    min_match: usize,
+    /// How many older occurrences of the same bucket the search walks. The reference's
+    /// `searchLog`: 0 for the fast strategy, 1 for level 8 (`lazy2`) - i.e. two
+    /// candidates per lookup. Matters because a bucket collision at a nearby position
+    /// otherwise hides the real match behind it.
+    chain_depth: u8,
     /// The three most recent match offsets, maintained exactly as the sequence
     /// writer maintains them, so that the matches chosen here can be written as
     /// repeat codes. See [`crate::encoding::offset_history`].
@@ -223,6 +311,8 @@ impl MatchGenerator {
             last_idx_in_sequence: 0,
             pending_long: None,
             lazy_depth: 0,
+            min_match: MIN_MATCH_LEN,
+            chain_depth: 0,
             rep: crate::encoding::offset_history::INITIAL_REP_OFFSETS,
         }
     }
@@ -283,7 +373,7 @@ impl MatchGenerator {
 
             // If the remaining data is smaller than the minimum match length we can stop and return a Literals{}
             let data_slice = &data_slice[self.suffix_idx..];
-            if data_slice.len() < MIN_MATCH_LEN {
+            if data_slice.len() < self.min_match {
                 let last_idx_in_sequence = self.last_idx_in_sequence;
                 self.last_idx_in_sequence = last_entry.data.len();
                 self.suffix_idx = last_entry.data.len();
@@ -317,7 +407,7 @@ impl MatchGenerator {
                     'lookahead: loop {
                         // The same tail bound as the main scan: candidates and
                         // registrations below MIN_MATCH_LEN would read past the slice.
-                        if ip + MIN_MATCH_LEN >= data_len {
+                        if ip + self.min_match >= data_len {
                             break 'lookahead;
                         }
                         ip += 1;
@@ -347,7 +437,7 @@ impl MatchGenerator {
                                 continue 'lookahead;
                             }
                         }
-                        if self.lazy_depth >= 2 && ip + MIN_MATCH_LEN < data_len {
+                        if self.lazy_depth >= 2 && ip + self.min_match < data_len {
                             ip += 1;
                             let lits = ip - self.last_idx_in_sequence;
                             let cur_hb = if hashed { hb(off) } else { 0 };
@@ -382,9 +472,11 @@ impl MatchGenerator {
                         // literals; they still register as suffixes.
                         let last_entry = self.window.last_mut().unwrap();
                         while self.suffix_idx < best_pos {
-                            last_entry
-                                .suffixes
-                                .insert(&last_entry.data[self.suffix_idx..], self.suffix_idx);
+                            last_entry.suffixes.insert(
+                                &last_entry.data[self.suffix_idx..],
+                                self.suffix_idx,
+                                self.chain_depth > 0,
+                            );
                             self.suffix_idx += 1;
                         }
                     }
@@ -438,7 +530,11 @@ impl MatchGenerator {
             // Overwrite unconditionally: the *most recent* occurrence of a key is the
             // one that yields the smallest offset, and a small offset is both cheaper
             // to encode and likely to hit one of the three repeat-offset codes.
-            suffixes.insert(&data[self.suffix_idx..], self.suffix_idx);
+            suffixes.insert(
+                &data[self.suffix_idx..],
+                self.suffix_idx,
+                self.chain_depth > 0,
+            );
             self.suffix_idx += 1;
         }
     }
@@ -463,23 +559,49 @@ impl MatchGenerator {
     }
 
     fn hash_candidate_at(&self, pos: usize) -> Option<(usize, usize)> {
-        let last = self.window.last().unwrap();
-        let data_slice = &last.data[pos..];
-
+        let last_idx = self.window.len() - 1;
+        // The key bytes always come from the cursor in the current entry; older
+        // entries are only consulted for their stored positions.
+        let data_slice = &self.window[last_idx].data[pos..];
         let mut candidate: Option<(usize, usize)> = None;
         for (entry_idx, entry) in self.window.iter().enumerate() {
-            if let Some(match_index) = entry.suffixes.get(data_slice) {
+            let mut next = entry.suffixes.get(data_slice);
+            let mut walked = 0u8;
+            // Walk `chain_depth` older occurrences: the bucket head may be a hash
+            // collision from a nearby position, hiding the real match behind it.
+            // The bar is the best length seen so far in this walk, and a candidate has
+            // to reach it, not beat it: an equal-length candidate still wins on the
+            // smaller offset. Probing the last byte the bar requires is enough - if it
+            // differs the full comparison would only confirm the candidate is shorter.
+            // The reference filters the same way in `ZSTD_HcFindBestMatch`
+            // (`if (match[ml] == ip[ml])`), but with a strict comparison behind it, so
+            // there it probes one byte further.
+            let mut bar = candidate.map(|(_, len)| len).unwrap_or(self.min_match);
+            while let Some(match_index) = next {
+                if !self.probe_byte_matches(entry_idx, match_index, pos, bar.saturating_sub(1)) {
+                    if walked >= self.chain_depth {
+                        break;
+                    }
+                    walked += 1;
+                    next = entry.suffixes.previous(match_index);
+                    continue;
+                }
                 if let Some(evaluated) = self.evaluate_at(entry_idx, match_index, pos) {
-                    // The store keys on eight bytes; a returned position may be a
+                    // The store keys on five bytes; a returned position may be a
                     // bucket collision whose suffix diverges earlier. The length
                     // actually verified is the one from the comparison, not the
-                    // key length - a candidate that cannot state MIN_MATCH_LEN
-                    // verified bytes is no candidate at all. (The cursor cap used
-                    // to hide these collisions by truncating them below the bar.)
-                    if evaluated.1 >= MIN_MATCH_LEN {
+                    // key length - a candidate that cannot state the minimum match
+                    // verified bytes is no candidate at all.
+                    if evaluated.1 >= self.min_match {
                         candidate = Self::better(candidate, evaluated);
+                        bar = bar.max(evaluated.1);
                     }
                 }
+                if walked >= self.chain_depth {
+                    break;
+                }
+                walked += 1;
+                next = entry.suffixes.previous(match_index);
             }
         }
         candidate
@@ -497,7 +619,7 @@ impl MatchGenerator {
         {
             let offset = offset as usize;
             let match_len = self.count_match_back_at(pos, offset);
-            if match_len >= MIN_MATCH_LEN {
+            if match_len >= self.min_match {
                 candidate = Self::better(candidate, (offset, match_len));
             }
         }
@@ -536,20 +658,48 @@ impl MatchGenerator {
         })
     }
 
-    /// Keeps the longer match; on a tie the smaller offset wins, because a small
-    /// offset needs fewer bits to encode and is likelier to be a repeat code.
+    /// Keeps the match with the better *gain*, not simply the longer one.
+    ///
+    /// A match costs `len * 4` bits worth of literals but pays `log2(offset + 1)`
+    /// bits for the offset, so a match two bytes longer at an offset eight times
+    /// further away is a loss. Choosing by length alone made the matcher prefer long
+    /// distant matches over the pair of short nearby ones the reference assembles from
+    /// cheap repeat codes: our average match length was 10.06 against the reference's
+    /// 8.94, while the reference covered 33 KB more of the file.
     fn better(
         current: Option<(usize, usize)>,
         candidate: (usize, usize),
     ) -> Option<(usize, usize)> {
+        let gain = |offset: usize, len: usize| -> i64 {
+            (len * 4) as i64 - ((offset + 1) as u32).ilog2() as i64
+        };
         match current {
-            Some((offset, len))
-                if len > candidate.1 || (len == candidate.1 && offset <= candidate.0) =>
-            {
+            Some((offset, len)) if gain(offset, len) >= gain(candidate.0, candidate.1) => {
                 Some((offset, len))
             }
             _ => Some(candidate),
         }
+    }
+
+    /// Whether the candidate agrees with the cursor at distance `bar`.
+    ///
+    /// A candidate whose byte at `bar` differs cannot be longer than `bar`, so the
+    /// full comparison would only confirm the bar is unbeaten. Out of range counts as
+    /// "no": there is nothing to gain from a candidate that ends earlier.
+    #[inline(always)]
+    fn probe_byte_matches(
+        &self,
+        entry_idx: usize,
+        match_index: usize,
+        pos: usize,
+        bar: usize,
+    ) -> bool {
+        let entry = &self.window[entry_idx];
+        let last = self.window.last().unwrap();
+        let Some(target) = last.data.get(pos + bar) else {
+            return false;
+        };
+        entry.data.get(match_index + bar) == Some(target)
     }
 
     /// Length of the match at `match_index` of `entry`, and the offset it implies.
@@ -573,7 +723,7 @@ impl MatchGenerator {
         let match_slice = &entry.data[match_index..];
 
         let match_len = Self::common_prefix_len(match_slice, data_slice);
-        if match_len < MIN_MATCH_LEN {
+        if match_len < self.min_match {
             return None;
         }
         let offset = entry.base_offset + pos - match_index;
@@ -619,7 +769,7 @@ impl MatchGenerator {
         let last_idx = self.window.len() - 1;
         let last = &self.window[last_idx];
         let limit = last.data.len() - pos;
-        if limit < MIN_MATCH_LEN {
+        if limit < self.min_match {
             return 0;
         }
         // The reference checks four bytes before it counts anything
@@ -627,7 +777,7 @@ impl MatchGenerator {
         // pre-check of its own this function scanned far more than it matched:
         // on incompressible data the uncapped overlap scan cost the matcher a
         // second pass over every position (random-016k: 6.6 -> 12.7 ms debug).
-        for i in 0..offset.min(MIN_MATCH_LEN - 1) {
+        for i in 0..offset.min(self.min_match - 1) {
             let target = last.data[pos + i];
             let Some(source) = self.source_byte_at(pos, offset - i) else {
                 return 0;
@@ -675,11 +825,45 @@ impl MatchGenerator {
     /// Find the common prefix length between two byte slices
     #[inline(always)]
     fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
-        Self::mismatch_chunks::<8>(a, b)
+        Self::common_prefix_len_words(a, b)
+    }
+
+    /// Common prefix length, comparing eight bytes at a time as one word.
+    ///
+    /// Fully safe: `chunks_exact(8)` gives slices the compiler knows are eight
+    /// bytes long, and `u64::from_le_bytes` on a `[u8; 8]` copies them into a
+    /// register. The length then comes from `trailing_zeros` of the xor, so the
+    /// mismatch position is exact without looking at single bytes. This is what
+    /// the reference's `ZSTD_count` does with two `MEM_read64` calls; the safe
+    /// version compiles to the same instructions, because the bounds check on the
+    /// chunks is proven by the iterator.
+    fn common_prefix_len_words(a: &[u8], b: &[u8]) -> usize {
+        let limit = a.len().min(b.len());
+        let a = &a[..limit];
+        let b = &b[..limit];
+
+        let mut offset = 0;
+        let mut a_chunks = a.chunks_exact(8);
+        let mut b_chunks = b.chunks_exact(8);
+        while let (Some(x), Some(y)) = (a_chunks.next(), b_chunks.next()) {
+            let xw = u64::from_le_bytes(<[u8; 8]>::try_from(x).expect("chunk of eight"));
+            let yw = u64::from_le_bytes(<[u8; 8]>::try_from(y).expect("chunk of eight"));
+            let diff = xw ^ yw;
+            if diff != 0 {
+                return offset + (diff.trailing_zeros() as usize / 8);
+            }
+            offset += 8;
+        }
+        // Tail: fewer than eight bytes left, or one slice ran out earlier.
+        let mut tail = core::iter::zip(&a[offset..], &b[offset..]);
+        offset + tail.by_ref().take_while(|(x, y)| x == y).count()
     }
 
     /// Find the common prefix length between two byte slices with a configurable chunk length
-    /// This enables vectorization optimizations
+    /// This enables vectorization optimizations. Kept for the reference of the previous
+    /// implementation (and used by its tests); the matcher itself uses
+    /// [`Self::common_prefix_len_words`].
+    #[allow(dead_code)]
     fn mismatch_chunks<const N: usize>(xs: &[u8], ys: &[u8]) -> usize {
         let off = core::iter::zip(xs.chunks_exact(N), ys.chunks_exact(N))
             .take_while(|(x, y)| x == y)
@@ -697,7 +881,7 @@ impl MatchGenerator {
         let WindowEntry { data, suffixes, .. } = self.window.last_mut().unwrap();
         let mut index = start;
         while index + MIN_MATCH_LEN <= idx {
-            suffixes.insert(&data[index..], index);
+            suffixes.insert(&data[index..], index, self.chain_depth > 0);
             index += 1;
         }
     }

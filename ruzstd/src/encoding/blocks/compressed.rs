@@ -59,6 +59,10 @@ fn collect_sequences<M: Matcher>(
     sequences: &mut Vec<crate::blocks::sequence_section::Sequence>,
 ) {
     let mut rep_offsets = state.rep_offsets;
+    // Whether the block's last emitted sequence was a match rather than a literal run, which
+    // decides if the dump needs a closing zero-length sequence.
+    #[cfg(feature = "instrumentation")]
+    let mut ended_on_match = false;
     // `prevCBlock->entropy` in the reference: the table in force before this block. `compress_literals`
     // below replaces `last_huff_table` with what this block writes, so the snapshot has to be taken
     // before it - the splitter prices its chunks against the *previous* block's table.
@@ -72,7 +76,10 @@ fn collect_sequences<M: Matcher>(
             // at 1 572 860, where the two encoders were emitting the same four literals and only
             // one of them said so.
             #[cfg(feature = "instrumentation")]
-            seqdump::push(literals.len() as u32, 0, 0, 0);
+            {
+                ended_on_match = false;
+                seqdump::push(literals.len() as u32, 0, 0, 0);
+            }
         }
         Sequence::Triple {
             literals,
@@ -94,12 +101,15 @@ fn collect_sequences<M: Matcher>(
                 None => code_offset(&mut rep_offsets, offset as u32, ll, false),
             };
             #[cfg(feature = "instrumentation")]
-            seqdump::push(
-                ll,
-                offset as u32,
-                match_len as u32,
-                if of <= 3 { of } else { 0 },
-            );
+            {
+                ended_on_match = true;
+                seqdump::push(
+                    ll,
+                    offset as u32,
+                    match_len as u32,
+                    if of <= 3 { of } else { 0 },
+                );
+            }
             sequences.push(crate::blocks::sequence_section::Sequence {
                 ll,
                 ml: match_len as u32,
@@ -107,6 +117,15 @@ fn collect_sequences<M: Matcher>(
             });
         }
     });
+    // `ZSTD_copyBlockSequences` emits a closing sequence for **every** block, including one that
+    // ends exactly on a match: that case gets a zero-length triple. Without it a dump has a marker
+    // only where a block ends on literals, so per-block accounting from it is impossible - measured
+    // on the 1 MiB `--long=18` frame, where the reference reported 11 markers and this dump 3, and
+    // every per-block literal count read off the dump was therefore wrong.
+    #[cfg(feature = "instrumentation")]
+    if ended_on_match {
+        seqdump::push(0, 0, 0, 0);
+    }
     state.rep_offsets = rep_offsets;
 }
 

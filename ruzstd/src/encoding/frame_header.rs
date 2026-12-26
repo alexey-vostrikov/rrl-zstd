@@ -40,13 +40,22 @@ impl FrameHeader {
         // `Frame_Header_Descriptor`:
         output.push(self.descriptor());
 
-        // `Window_Descriptor
-        // TODO: https://github.com/facebook/zstd/blob/dev/doc/zstd_compression_format.md#window_descriptor
+        // `Window_Descriptor`
+        // https://github.com/facebook/zstd/blob/dev/doc/zstd_compression_format.md#window_descriptor
+        //
+        // The format states `windowSize = (1 << (10 + exponent)) + mantissa * (1 << (7 + exponent))`,
+        // and the reference writes `(windowLog - ZSTD_WINDOWLOG_ABSOLUTEMIN) << 3` - exponent only,
+        // mantissa always zero, because its window is always a power of two
+        // (`ZSTD_writeFrameHeader`, zstd_compress.c). This port rounded up to the next power of two
+        // too, but turned anything at or below 1 KiB into exponent 1, which declares 2 KiB where the
+        // reference declares 1024 with `0x00`. Measured on `--size-hint` 1024: the reference's
+        // descriptor byte is `0x00`, this port's was `0x38` for every window below 128 KiB.
         if !self.single_segment {
             if let Some(window_size) = self.window_size {
-                let log = window_size.next_power_of_two().ilog2();
-                let exponent = if log > 10 { log - 10 } else { 1 } as u8;
-                output.push(exponent << 3);
+                // 1 KiB is the format's floor, so a smaller window is declared as the floor rather
+                // than as something the decoder cannot rely on.
+                let log = window_size.next_power_of_two().ilog2().max(10);
+                output.push(((log - 10) << 3) as u8);
             }
         }
 

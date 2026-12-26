@@ -531,7 +531,15 @@ impl LdmState {
                 // bound from `maxDist = 1 << windowLog` at the *end* of the chunk, which is why it
                 // is computed from `block_end` and not from the position being searched.
                 let max_dist = 1usize << self.params.window_log;
-                let lowest_index = base + block_end.saturating_sub(max_dist);
+                // `ZSTD_ldm_generateSequences_internal` keeps `lowestIndex = dictLimit`, the
+                // window's low limit in absolute frame positions, and skips a candidate with
+                // `cur->offset <= lowestIndex`. `dictLimit` starts at `ZSTD_WINDOW_START_INDEX`,
+                // so the frame's first byte - index 2 - is never an LDM source. Without that floor
+                // the bound saturated to zero at the start of a frame and the first split became a
+                // candidate: on the `ldm.rs` fixture the frame then differed from the reference at
+                // byte 1 042 of 1 075.
+                let lowest_index = (base + block_end.saturating_sub(max_dist))
+                    .max(crate::encoding::match_generator::WINDOW_START_INDEX);
                 // The same bound in `window` coordinates, which is what the byte comparisons use.
                 let low_limit = lowest_index.saturating_sub(base);
                 for &entry in self.bucket(hash) {

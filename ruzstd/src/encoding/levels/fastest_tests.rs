@@ -25,11 +25,18 @@ fn assert_fastest_does_not_exceed_raw(len: usize) {
     );
 }
 
-/// Each block is decided on its own: a run of zeros becomes an RLE block, random bytes
-/// become a raw block, and text becomes a compressed one, all inside one frame.
+/// Each block is decided on its own: random bytes become a raw block, text becomes a compressed
+/// one, and a run of zeros becomes RLE - unless that run is the frame's first block.
 ///
 /// This is the property that keeps a pathological descriptor from growing: the decision
 /// is per block and made after compressing, not per frame from a guess about the input.
+///
+/// With one exception, and it is the reference's own: the frame's **first** block is never RLE
+/// (`!zc->isFirstBlock` in `ZSTD_compressBlock_internal`), so 128 KiB of zeros opens this frame
+/// compressed. Verified against the reference binary, which writes a single 9-byte compressed
+/// block for 131 072 zero bytes at levels 1 and 19 - an RLE block there would have been four
+/// bytes. This test used to assert the RLE block that the port used to write, which is how the
+/// divergence survived: it agreed with the encoder instead of with the reference.
 #[test]
 fn block_types_are_chosen_per_block() {
     let mut data = Vec::new();

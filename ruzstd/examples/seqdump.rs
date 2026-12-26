@@ -39,6 +39,15 @@ fn main() {
     // `no-literals` is `--no-compress-literals`: the literals section goes raw and the optimal
     // parser prices a literal at eight bits. Needed to dump a stream that mode produces.
     let no_literals = args.get(2).is_some_and(|arg| arg == "no-literals");
+    // `dict=<path>` is `-D <path>` on a compressing run: the dictionary's content becomes the
+    // window's prefix. Without it the stream a `-D` frame was built from cannot be dumped at all,
+    // which left dictionary frames with no view into the encoder's decisions.
+    let dictionary = args.get(2).and_then(|arg| {
+        arg.strip_prefix("dict=").map(|path| {
+            fs::read(path)
+                .unwrap_or_else(|error| panic!("cannot read dictionary {}: {}", path, error))
+        })
+    });
 
     let mut out: Vec<u8> = Vec::new();
     let mut compressor =
@@ -48,6 +57,10 @@ fn main() {
     }
     if no_literals {
         compressor.set_literal_compression(false);
+    }
+    if let Some(content) = dictionary {
+        // A raw-content dictionary: no id, which is what `-D` on a plain file gives.
+        compressor.set_dictionary(content, None);
     }
     compressor.set_source(raw.as_slice());
     compressor.set_drain(&mut out);

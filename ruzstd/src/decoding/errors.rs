@@ -503,7 +503,10 @@ impl From<HuffmanTableError> for DictionaryDecodeError {
 pub enum FrameDecoderError {
     ReadFrameHeaderError(ReadFrameHeaderError),
     FrameHeaderError(FrameHeaderError),
-    WindowSizeTooBig { requested: u64, max: u64 },
+    WindowSizeTooBig {
+        requested: u64,
+        max: u64,
+    },
     DictionaryDecodeError(DictionaryDecodeError),
     FailedToReadBlockHeader(BlockHeaderReadError),
     FailedToReadBlockBody(DecodeBlockContentError),
@@ -513,7 +516,13 @@ pub enum FrameDecoderError {
     FailedToDrainDecodebuffer(Error),
     FailedToSkipFrame,
     TargetTooSmall,
-    DictNotProvided { dict_id: u32 },
+    DictNotProvided {
+        dict_id: u32,
+    },
+    /// The frame names no dictionary and more than one is attached: the choice is ambiguous.
+    AmbiguousDict {
+        attached: usize,
+    },
 }
 
 #[cfg(feature = "std")]
@@ -583,6 +592,9 @@ impl core::fmt::Display for FrameDecoderError {
             }
             FrameDecoderError::DictNotProvided { dict_id } => {
                 write!(f, "Frame header specified dictionary id 0x{dict_id:X} that wasnt provided by add_dict() or reset_with_dict()")
+            }
+            FrameDecoderError::AmbiguousDict { attached } => {
+                write!(f, "Frame header carries no dictionary id and {attached} dictionaries are attached; which one to use is ambiguous")
             }
         }
     }

@@ -124,6 +124,7 @@ impl<V: AsMut<Vec<u8>>> FSEEncoder<'_, V> {
 #[derive(Debug, Clone)]
 pub struct FSETable {
     /// Indexed by symbol
+    #[cfg(any(test, feature = "fuzz_exports"))]
     pub(super) states: [SymbolStates; 256],
     /// Sum of all states.states.len()
     pub(crate) table_size: usize,
@@ -178,6 +179,7 @@ impl FSETable {
         self.fast.state_table[index] as usize
     }
 
+    #[cfg(any(test, feature = "fuzz_exports"))]
     pub(crate) fn next_state(&self, symbol: u8, idx: usize) -> &State {
         let states = &self.states[symbol as usize];
         states.get(idx, self.table_size)
@@ -192,6 +194,7 @@ impl FSETable {
             .any(|st| st.probability as usize >= self.table_size)
     }
 
+    #[cfg(any(test, feature = "fuzz_exports"))]
     pub(crate) fn start_state(&self, symbol: u8) -> &State {
         // The reference's `FSE_initCState2` starts each lane at the symbol's first
         // state in spread order: the smallest *state index*, not the smallest
@@ -261,6 +264,7 @@ impl FSETable {
     }
 }
 
+#[cfg(any(test, feature = "fuzz_exports"))]
 #[derive(Debug, Clone)]
 pub(super) struct SymbolStates {
     /// Sorted by baseline to allow easy lookup using an index
@@ -268,6 +272,7 @@ pub(super) struct SymbolStates {
     pub(super) probability: i32,
 }
 
+#[cfg(any(test, feature = "fuzz_exports"))]
 impl SymbolStates {
     /// The entry whose range covers `idx`.
     ///
@@ -293,6 +298,7 @@ impl SymbolStates {
     }
 }
 
+#[cfg(any(test, feature = "fuzz_exports"))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct State {
     /// How many bits the range of this state needs to be encoded as
@@ -305,6 +311,7 @@ pub(crate) struct State {
     pub(crate) index: usize,
 }
 
+#[cfg(any(test, feature = "fuzz_exports"))]
 impl State {
     fn contains(&self, idx: usize) -> bool {
         self.baseline <= idx && self.last_index >= idx
@@ -580,10 +587,20 @@ pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
     // probability exceeds half the table - and a sparse histogram (the Huffman
     // weight table) always exceeds half there.
     let table_size = 1usize << acc_log;
+    #[cfg(any(test, feature = "fuzz_exports"))]
     let mut states = core::array::from_fn::<SymbolStates, 256, _>(|_| SymbolStates {
         states: Vec::new(),
         probability: 0,
     });
+    #[cfg(any(test, feature = "fuzz_exports"))]
+    for (symbol, &prob) in probs.iter().enumerate() {
+        if prob > 0 {
+            states[symbol].states.reserve_exact(prob as usize);
+        } else if prob == -1 {
+            // A low-probability symbol owns exactly one slot.
+            states[symbol].states.reserve_exact(1);
+        }
+    }
     let mut symbol_next = alloc::vec![0u32; probs.len()];
     let mut table_symbol = alloc::vec![0u8; table_size];
     let mut high_threshold = table_size - 1;
@@ -594,10 +611,18 @@ pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
             table_symbol[high_threshold] = symbol as u8;
             symbol_next[symbol] = 1;
             states[symbol].probability = -1;
+            #[cfg(any(test, feature = "fuzz_exports"))]
+            {
+                states[symbol].probability = -1;
+            }
             high_threshold = high_threshold.saturating_sub(1);
         } else {
             symbol_next[symbol] = prob.max(0) as u32;
             states[symbol].probability = prob;
+            #[cfg(any(test, feature = "fuzz_exports"))]
+            {
+                states[symbol].probability = prob;
+            }
         }
     }
     // `highThreshold` underflowing means more than `tableSize` low-probability
@@ -627,6 +652,7 @@ pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
         // newState = (nextState << nbBits) - tableSize.
         let num_bits = acc_log - next_state.ilog2() as u8;
         let baseline = ((next_state as usize) << num_bits) - table_size;
+        #[cfg(any(test, feature = "fuzz_exports"))]
         states[symbol].states.push(State {
             num_bits,
             baseline,
@@ -634,6 +660,7 @@ pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
             index: slot,
         });
     }
+    #[cfg(any(test, feature = "fuzz_exports"))]
     for state in states.iter_mut() {
         // Lookup by targeted index needs the ranges in order; the start state is
         // the one with the smallest state index, like `FSE_initCState2`.
@@ -705,7 +732,9 @@ pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
 
     FSETable {
         table_size,
+        #[cfg(any(test, feature = "fuzz_exports"))]
         states,
+        table_size,
         fast: FastEncoding { state_table, delta },
     }
 }
@@ -1082,10 +1111,7 @@ mod table_description {
 
         for (case, counts) in cases.iter().enumerate() {
             let table = build_table_from_counts(counts, 6, false);
-            let expected: alloc::vec::Vec<i32> = table.states[..counts.len()]
-                .iter()
-                .map(|st| st.probability)
-                .collect();
+            let expected: alloc::vec::Vec<i32> = table.probabilities[..counts.len()].to_vec();
 
             let mut writer = BitWriter::new();
             table.write_table(&mut writer);

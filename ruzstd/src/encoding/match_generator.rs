@@ -3208,6 +3208,34 @@ mod fast_strategy {
         sequences_with(data, level)
     }
 
+    /// The sequences a parameter set emits for a block, whatever level it came from.
+    ///
+    /// The comparison the tree needs is between two *searches* on the same row, which no level
+    /// number can express: level 9 below 16 KiB is the tree, and a hand-modified copy of its row
+    /// is the chain.
+    pub(super) fn sequences_with_parameters(
+        data: &[u8],
+        parameters: &CompressionParameters,
+    ) -> alloc::vec::Vec<Seq> {
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, parameters.window_blocks);
+        driver.reset_with(parameters);
+        let mut space = driver.get_next_space();
+        space.clear();
+        space.extend_from_slice(data);
+        driver.commit_space(space);
+
+        let mut out = alloc::vec::Vec::new();
+        driver.start_matching(|sequence| match sequence {
+            Sequence::Triple {
+                literals,
+                offset,
+                match_len,
+            } => out.push((literals.len(), match_len, offset)),
+            Sequence::Literals { literals } => out.push((literals.len(), 0, 0)),
+        });
+        out
+    }
+
     /// The sequences any level emits for a block.
     pub(super) fn sequences_with(data: &[u8], level: CompressionLevel) -> alloc::vec::Vec<Seq> {
         let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 4);
@@ -3382,6 +3410,84 @@ mod fast_strategy {
                 "input {:?}: the sequence list changed",
                 core::str::from_utf8(data).unwrap_or("<not text>")
             );
+        }
+    }
+
+    /// A match must be allowed to run past the boundary of the block that holds its source.
+    ///
+    /// The reference compares against one contiguous buffer, so the distance between two
+    /// positions is a property of the frame and not of the block they happen to sit in. This
+    /// used to be false here: `rep_match_from` and `evaluate_at` compared inside the window
+    /// entry that held the candidate's first byte, so a match stopped at that entry's end. On
+    /// `repeat.txt` that put a 66-byte repeat at the head of every block after the first and a
+    /// second sequence behind it, where the reference emits one match for the whole block: 86
+    /// bytes, exactly the gap to the reference at levels 5 and 6.
+    ///
+    /// The blocks here are 64 bytes so the test does not need a 128 KiB input, and the data is
+    /// period-8 so a repeat offset of 8 matches; from the second block on, the cursor is 8 bytes
+    /// into the first block's tail, so a comparison bounded by the entry that holds the source
+    /// could only ever report 8 bytes. Anything well past that means the count ran on into the
+    /// next entry, which is the whole point.
+    #[test]
+    fn a_match_runs_past_the_boundary_of_the_block_that_holds_its_source() {
+        use crate::encoding::NumericLevel;
+
+        const BLOCK: usize = 64;
+        let mut data = alloc::vec::Vec::new();
+        while data.len() < BLOCK * 4 {
+            data.extend_from_slice(b"abcdefgh");
+        }
+        data.truncate(BLOCK * 4);
+
+        for level in [5u8, 7] {
+            let mut driver = MatchGeneratorDriver::new(BLOCK, 4);
+            driver.reset(CompressionLevel::Numeric(NumericLevel::new(level).unwrap()));
+            let mut covered_total = 0usize;
+            for (block_no, chunk) in data.chunks(BLOCK).enumerate() {
+                let mut out: alloc::vec::Vec<(usize, usize, usize)> = alloc::vec::Vec::new();
+                let mut space = driver.get_next_space();
+                space.clear();
+                space.extend_from_slice(chunk);
+                driver.commit_space(space);
+                driver.start_matching(|sequence| match sequence {
+                    Sequence::Triple {
+                        literals,
+                        offset,
+                        match_len,
+                    } => out.push((literals.len(), match_len, offset)),
+                    Sequence::Literals { literals } => out.push((literals.len(), 0, 0)),
+                });
+
+                let covered: usize = out.iter().map(|(l, m, _)| l + m).sum();
+                assert_eq!(
+                    chunk.len(),
+                    covered,
+                    "level {}: coverage is incomplete",
+                    level
+                );
+                covered_total += covered;
+
+                // The first sequence of every block after the first is the one that shows the
+                // bound: its source sits in the tail of the previous entry, and the reference's
+                // single buffer lets the match run from there to the end of this block.
+                if block_no > 0 {
+                    // What the defect looked like: two sequences per block, the first a short
+                    // repeat of whatever was left in the previous entry and the second the rest
+                    // of the block. With one contiguous buffer the whole block is one match.
+                    // Greedy tests its repeat offset one byte ahead of the cursor, so a literal
+                    // at the head of the block is expected and is not what this checks.
+                    assert_eq!(
+                        1,
+                        out.len(),
+                        "level {}, block {}: {} sequences instead of one - \
+                         the match breaks at the end of the window record again",
+                        level,
+                        block_no,
+                        out.len()
+                    );
+                }
+            }
+            assert_eq!(data.len(), covered_total);
         }
     }
 
@@ -4132,6 +4238,147 @@ mod dfast_short_repeat {
             "dfast {} B is not better than fast {} B: the four-byte repeat offset was not preserved",
             dfast.len(),
             fast.len()
+        );
+    }
+}
+#[cfg(test)]
+mod bt_tree {
+    use super::fast_strategy::{sequences_with_parameters, Seq};
+    use super::*;
+    use crate::encoding::parameters::Strategy;
+    use crate::encoding::CompressionLevel;
+
+    /// `ZSTD_insertBt1`'s skip count, on a block where it fires at full strength.
+    ///
+    /// The reference returns `MAX(MIN(192, bestLength - 384), matchEndIdx - (curr + 8))`, so a
+    /// match that runs to the end of a repetitive block lets the catch-up jump most of the block
+    /// instead of inserting every position. That number is a behaviour, not an optimisation
+    /// detail: it decides which positions the tree ever sees.
+    #[test]
+    fn the_insert_reports_the_reference_skip() {
+        let data = alloc::vec![b'x'; 4096];
+        let mut tree = BtTree::new(6, 6);
+        tree.prepare(data.len());
+
+        // Position 0 is never a candidate - the descent stops at index 0, as the reference's does -
+        // so the first two inserts find an empty tree and advance by one.
+        assert_eq!(1, tree.insert_one(&data, 0, 32), "the first insertion");
+        assert_eq!(
+            1,
+            tree.insert_one(&data, 1, 32),
+            "the second candidate is position 0"
+        );
+
+        // From position 2 the match covers the rest of the block: `matchEndIdx` 4 095 against
+        // `curr + 8` = 10, and `bestLength` 4 094 caps `positions` at 192. The larger of the two
+        // is the skip.
+        assert_eq!(
+            4085,
+            tree.insert_one(&data, 2, 32),
+            "skipping over the block tail"
+        );
+    }
+
+    /// A search descends from the newest occupant of the bucket to an older position with the
+    /// same five bytes, which is the whole point of the tree.
+    ///
+    /// The unit is 40 distinct bytes repeated twice, so no position has a match longer than its
+    /// own unit and the catch-up inserts every one of them instead of skipping ahead.
+    #[test]
+    fn the_descent_finds_the_periodic_match() {
+        let mut data: alloc::vec::Vec<u8> = alloc::vec![b'|'];
+        let unit: alloc::vec::Vec<u8> = (0..40u8).map(|i| 0x20 + i).collect();
+        data.extend_from_slice(&unit);
+        data.extend_from_slice(&unit);
+        assert_eq!(81, data.len(), "the input the number was taken on");
+
+        let mut tree = BtTree::new(8, 8);
+        tree.prepare(data.len());
+        tree.update_tree(&data, 41, 8);
+
+        assert_eq!(
+            Some((40, 40)),
+            tree.best_match(&data, 41, MIN_MATCH_LEN, 8),
+            "the second repetition of a one in full"
+        );
+    }
+
+    /// The tree searches a bucket that is 41 entries deep, and the stream it produces is
+    /// pinned.
+    ///
+    /// One 108-byte record, then 40 positions sharing its first five bytes and diverging at the
+    /// sixth, then the record again. Both searches recover the tail record - the chain at the
+    /// second copy's `bcdef` prefix, one position further on, then backwards over the literal run -
+    /// so this is not a case where one search finds something the other cannot. It is the case
+    /// where they take different routes through the fillers, and pinning both streams is what
+    /// makes a change to either path visible.
+    #[test]
+    fn a_deep_bucket_is_searched_by_both_and_the_streams_are_pinned() {
+        let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        data.extend_from_slice(b"abcdefgh");
+        let tail: alloc::vec::Vec<u8> = (0..100u8).map(|i| 0xF0 ^ i).collect();
+        data.extend_from_slice(&tail);
+        for j in 0..40u8 {
+            data.extend_from_slice(b"abcde");
+            data.push(b'A' + j);
+            data.push(b'!');
+        }
+        data.extend_from_slice(b"abcdefgh");
+        data.extend_from_slice(&tail);
+        assert_eq!(496, data.len(), "the input the numbers were taken on");
+
+        let tree_row = CompressionParameters::for_size(CompressionLevel::numeric(9), Some(496));
+        assert_eq!(
+            Strategy::BtLazy2,
+            tree_row.strategy,
+            "level 9 below 16 KiB searches with a tree"
+        );
+        let mut chain_row = tree_row;
+        chain_row.strategy = Strategy::Lazy { depth: 2 };
+
+        let tree = sequences_with_parameters(&data, &tree_row);
+        let chain = sequences_with_parameters(&data, &chain_row);
+        let summary = |seqs: &[Seq]| -> (usize, usize, usize) {
+            (
+                seqs.len(),
+                seqs.iter().map(|seq| seq.0).sum(),
+                seqs.iter().map(|seq| seq.1).max().unwrap_or(0),
+            )
+        };
+
+        assert_eq!(
+            (40, 155, 108),
+            summary(&tree),
+            "tree: sequences, literals, longest"
+        );
+        assert_eq!((41, 150, 108), summary(&chain), "chain: the same");
+    }
+
+    /// The row reaches the state the search reads.
+    #[test]
+    fn level_nine_below_sixteen_kib_keeps_a_tree() {
+        let row = CompressionParameters::for_size(CompressionLevel::numeric(9), Some(16_384));
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, row.window_blocks);
+        driver.reset_with(&row);
+        let tree = driver
+            .match_generator
+            .bt
+            .as_ref()
+            .expect("level 9 below 16 KiB searches with a tree");
+        assert_eq!(
+            (14, 15),
+            (tree.hash_log, tree.chain_log),
+            "hashLog/chainLog"
+        );
+        assert_eq!(5, driver.match_generator.search_log, "searchLog");
+
+        // Above the 16 KiB row the same level is `lazy2`, and no tree is built.
+        let row = CompressionParameters::for_size(CompressionLevel::numeric(9), Some(8_600_000));
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, row.window_blocks);
+        driver.reset_with(&row);
+        assert!(
+            driver.match_generator.bt.is_none(),
+            "above 16 KiB level 9 is lazy2"
         );
     }
 }

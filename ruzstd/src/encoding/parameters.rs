@@ -1015,17 +1015,14 @@ mod tests {
     }
 
     /// The strategy the dump names, as this crate runs it.
-    ///
-    /// `btlazy2` maps to `Lazy { depth: 2 }`: there is no binary tree here, and the row the
-    /// reference serves with one is served with the same search minus the tree. It is the only
-    /// strategy column this crate does not implement.
     fn expected_strategy(name: &str) -> Strategy {
         match name {
             "fast" => Strategy::Fast,
             "dfast" => Strategy::DFast,
             "greedy" => Strategy::Greedy,
             "lazy" => Strategy::Lazy { depth: 1 },
-            "lazy2" | "btlazy2" => Strategy::Lazy { depth: 2 },
+            "lazy2" => Strategy::Lazy { depth: 2 },
+            "btlazy2" => Strategy::BtLazy2,
             other => panic!("unexpected strategy {}", other),
         }
     }
@@ -1124,6 +1121,45 @@ mod tests {
                 "{case}: chainDepth from searchLog"
             );
         }
+    }
+
+    /// Level 9 changes its strategy at the 16 KiB boundary, and that is the row's fact, not an
+    /// implementation detail of the matcher.
+    ///
+    /// The `<= 16 KB` row serves level 9 with `btlazy2`; every larger band serves it with `lazy2`.
+    /// The numbers on either side are pinned because the tree's tables are sized from them:
+    /// `hashLog` buckets, `chainLog` nodes doubled into the two child arrays, and `searchLog` the
+    /// `1 << searchLog` comparisons a descent may make.
+    #[test]
+    fn level_nine_switches_to_the_tree_at_sixteen_kib() {
+        let tiny = CompressionParameters::for_size(CompressionLevel::numeric(9), Some(16_384));
+        assert_eq!(
+            Strategy::BtLazy2,
+            tiny.strategy,
+            "16 KiB is the last row with a tree"
+        );
+        assert_eq!(
+            (Some(14), Some(15), Some(5)),
+            (tiny.hash_log, tiny.chain_log, tiny.search_log),
+            "hashLog, chainLog, searchLog of the row"
+        );
+        assert_eq!(31, tiny.chain_depth, "1 << searchLog - 1");
+        assert_eq!(5, tiny.min_match, "minMatch 4 raised to the format floor");
+        assert_eq!(1, tiny.window_blocks, "the input entirely in one block");
+        assert_eq!(2, tiny.strategy.lazy_depth(), "the same lazy lookahead");
+
+        // One byte more and the row is the `<= 128 KB` one, whose level 9 is `lazy2`.
+        let small = CompressionParameters::for_size(CompressionLevel::numeric(9), Some(16_385));
+        assert_eq!(
+            Strategy::Lazy { depth: 2 },
+            small.strategy,
+            "16 385 is already lazy2"
+        );
+        assert_eq!(
+            (Some(16), Some(15), Some(5)),
+            (small.hash_log, small.chain_log, small.search_log),
+            "hashLog, chainLog, searchLog of the neighboring row"
+        );
     }
 
     /// A source with no declared size takes the large row, as the reference does with

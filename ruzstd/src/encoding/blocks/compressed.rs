@@ -430,6 +430,7 @@ fn fse_bit_cost(table: &FSETable, counts: &[u32; 256], max: usize) -> Option<usi
 }
 
 /// `ZSTD_NCountCost`: the bytes the table description takes, in bits.
+#[cfg(test)]
 fn ncount_bits(table: &FSETable) -> usize {
     let mut writer = BitWriter::new();
     table.write_table(&mut writer);
@@ -961,5 +962,46 @@ mod table_choice {
             choose_ll(Some(&previous), Some(&default), 6, &codes, 9, false, 9),
             FseTableMode::Encoded(_)
         ));
+    }
+
+    /// The encoded option's cost is now measured from the distribution instead of from a built
+    /// table, so that a table is built only for the option that wins. The two numbers must be the
+    /// same bits: this pins the estimate against the real description written by
+    /// `FSETable::write_table`, across the shapes the corpus produces - one dominant symbol, a
+    /// flat distribution, and zeros in between.
+    ///
+    /// Without this the estimate could drift from the writer and `choose_table` would start
+    /// preferring a table that costs more than it thought, which shows up as a frame a few bytes
+    /// larger and nothing failing.
+    #[test]
+    fn the_cost_of_an_encoded_table_is_what_the_writer_writes() {
+        let shapes: [&[u8]; 4] = [
+            &[1u8; 64],
+            &(0..64u8).map(|i| i % 2).collect::<Vec<u8>>(),
+            &(0..64u8).map(|i| i % 7).collect::<Vec<u8>>(),
+            &[
+                0u8, 0, 0, 0, 1, 1, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9, 9, 10, 11, 12, 12,
+            ],
+        ];
+        for shape in shapes {
+            for max_log in [5u8, 6, 9] {
+                for counts in [
+                    shape.to_vec(),
+                    shape.iter().cycle().take(600).copied().collect(),
+                ] {
+                    let mut histogram = [0u32; 256];
+                    for symbol in &counts {
+                        histogram[*symbol as usize] += 1;
+                    }
+                    let (probs, acc_log) = super::normalize_histogram(&histogram, max_log, false);
+                    let table = super::build_table_from_probabilities(&probs, acc_log);
+                    assert_eq!(
+                        super::description_bits(&probs, acc_log),
+                        super::ncount_bits(&table),
+                        "estimate and writer disagree for {counts:?} at max_log {max_log}"
+                    );
+                }
+            }
+        }
     }
 }

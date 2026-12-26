@@ -34,7 +34,7 @@ use std::{
     boxed::Box,
     collections::{BinaryHeap, HashMap},
     fs::{self, File},
-    io::{self, BufReader, Read},
+    io::{self, Read},
     path::{Path, PathBuf},
     vec::Vec,
 };
@@ -140,7 +140,22 @@ pub fn create_raw_dict_from_source<R: io::Read, W: io::Write>(
         return;
     }
     vprintln!("create_dict: creating {dict_size} byte dict from {source_size} byte source");
-    let mut buffered_source = BufReader::with_capacity(128_000, source);
+
+    // The source is read into memory once. It used to be sampled straight from the reader and
+    // then read again for the epochs, but sampling consumes the stream: `Reservoir::fill` reads
+    // to EOF, so the epoch loop that followed found nothing and the function wrote a dictionary
+    // of zero bytes. Measured on a 17 MB corpus with `dict_size = 16 KiB`: `Ok(())`, empty
+    // output, 16-gram coverage 0 of 239727.
+    //
+    // Buffering keeps the public signature unchanged. The alternative - requiring `Seek` and
+    // rewinding - trades memory for an API change; a training corpus is the one input where
+    // holding the bytes is expected, so this is the cheaper of the two.
+    let mut source = source;
+    let mut collection: Vec<u8> = Vec::with_capacity(source_size);
+    source
+        .read_to_end(&mut collection)
+        .expect("Could not read from source");
+    let source_size = collection.len();
 
     let params = DictParams {
         segment_size: u32::min(2048, source_size as u32),
@@ -154,7 +169,7 @@ pub fn create_raw_dict_from_source<R: io::Read, W: io::Write>(
         source_size / usize::min(source_size / (2 * num_segments), 256),
     );
     vprintln!("create_dict: creating {sample_size} byte sample of collection");
-    let collection_sample = create_sample(&mut buffered_source, sample_size);
+    let collection_sample = create_sample(&mut collection.as_slice(), sample_size);
 
     // A collection of segments to be used in the final dictionary.
     //
@@ -165,26 +180,33 @@ pub fn create_raw_dict_from_source<R: io::Read, W: io::Write>(
     let (_, epoch_size) = compute_epoch_info(&params, dict_size, source_size / K);
     let num_epochs = source_size / epoch_size;
     vprintln!("create_dict: computed epoch info, using {num_epochs} epochs of {epoch_size} bytes");
-    //let mut current_epoch = vec![0; epoch_size];
-    let mut current_epoch = vec![0; 100];
     let mut epoch_counter = 0;
     let mut ctx = Context {
         frequencies: HashMap::with_capacity(epoch_size / K),
     };
-    // Score each segment in the epoch and select the highest scoring segment
-    // for the pool
-    while buffered_source
-        .read(&mut current_epoch)
-        .expect("can read input")
-        != 0
-    {
+    // Each epoch is scored against the sample, and the segments come from the epoch itself.
+    // Both halves of that sentence were wrong before: the epoch buffer was a fixed 100 bytes -
+    // whatever `compute_epoch_info` said - and `pick_best_segment` was handed the sample instead
+    // of the epoch, so every iteration scored the same bytes and every epoch contributed the same
+    // segment.
+    let epoch_size = usize::max(epoch_size, params.segment_size as usize);
+    // The dictionary holds at most `dict_size / segment_size` segments; the heap is a min-heap,
+    // so dropping the front keeps the best ones. Without that bound the output is one segment per
+    // epoch, and `num_epochs` is `source_size / epoch_size` - a number that has nothing to do with
+    // the requested size. Measured on 150 KB of corpus with `dict_size = 2048`: 32774 bytes out,
+    // sixteen times the request, which contradicts the documented contract.
+    let max_segments = usize::max(1, dict_size / params.segment_size as usize);
+    for epoch in collection.chunks(epoch_size) {
         epoch_counter += 1;
-        let best_segment = pick_best_segment(&params, &mut ctx, &collection_sample);
+        let best_segment = pick_best_segment(&params, &mut ctx, epoch, &collection_sample);
         vprintln!(
             "\tcreate_dict: epoch {epoch_counter}/{num_epochs} has best segment score {}",
             best_segment.score
         );
         pool.push(Reverse(best_segment));
+        if pool.len() > max_segments {
+            pool.pop();
+        }
         // Wipe frequency list for next epoch
         ctx.frequencies.clear();
     }
@@ -212,6 +234,7 @@ fn create_raw_dict_from_source_no_panics_on_small_input() {
         create_raw_dict_from_source(Cursor::new(input.clone()), input.len(), &mut output, 64);
     }
 }
+
 #[test]
 fn the_builder_produces_a_usable_dictionary() {
     use std::format;

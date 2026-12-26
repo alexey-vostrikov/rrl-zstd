@@ -55,6 +55,11 @@ fn fast_hash(buf: &[u8], at: usize, mls: usize, hlog: u32) -> usize {
         4 => (2_654_435_761u64, 32),
         5 => (889_523_592_379, 40),
         6 => (227_718_039_650_203, 48),
+        // `ZSTD_hash8` multiplies without the pre-shift, which the formula above expresses as a
+        // shift of 64. Sharing the hash7 prime here was wrong: the reference's constants differ
+        // for 7 and 8, and a future level that asks for an eight-byte key would have silently
+        // hashed with the wrong prime.
+        8 => (0xCF1B_BCDC_B7A5_6463, 64),
         _ => (58_295_818_150_454_627, 56),
     };
     (((value << (64 - shift)).wrapping_mul(prime)) >> (64 - hlog)) as usize
@@ -1886,6 +1891,7 @@ fn a_match_longer_than_the_length_code_is_split_and_round_trips() {
         "all bytes except the first must go into matches rather than inflating literals"
     );
 }
+
 #[cfg(test)]
 mod window_and_store {
     use super::{FastWindow, SuffixStore, MIN_MATCH_LEN, SLICE_SIZE};
@@ -2174,6 +2180,7 @@ mod window_and_store {
         }
     }
 }
+
 #[cfg(test)]
 mod reference_hash {
     use super::fast_hash;

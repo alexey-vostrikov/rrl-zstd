@@ -540,6 +540,28 @@ fn test_ll_default() {
     assert!(table.decode[59].num_bits == 5);
     assert!(table.decode[59].base_line == 32);
 }
+
+/// The RLE mode of the sequence tables, which our own encoder never emits.
+///
+/// When a table holds a single symbol the format lets the block say so in one byte instead of
+/// describing a distribution, and `decode_sequences` then takes a second path
+/// (`decode_sequences_with_rle`) that also skips the state updates. Nothing exercised it: the
+/// encoder always chooses predefined or FSE tables - instrumented on three distinct corpora at
+/// two levels, `ll_rle`/`ml_rle`/`of_rle` were `None` every time - and the 200-frame test corpus
+/// has no such frame.
+///
+/// The source below is built by hand. Its layout is one byte per RLE table in the order the
+/// decoder reads them (ll, of, ml), then the bit stream: the data bits sit in the low bits and
+/// the padding marker above them, so `0x10` means "four zero bits, then the marker".
+///
+/// Measured vectors, not derived:
+///
+/// | ll \| of \| ml \| stream | sequence |
+/// |---|---|---|
+/// | 0 \| 0 \| 0 \| `0x01` | `(0, 3, 1)` - ml code 0 means length 3, of code 0 means offset 1 |
+/// | 16 \| 3 \| 0 \| `0x10` | `(16, 3, 8)` |
+/// | 16 \| 3 \| 0 \| `0x11` | `(17, 3, 8)` - the extra literal-length bit adds one |
+/// | 16 \| 3 \| 0 \| `0x12` | `(16, 3, 9)` - the extra offset bit adds one to `1 << 3` |
 #[test]
 fn rle_sequence_tables_decode_without_state_updates() {
     use crate::blocks::sequence_section::SequencesHeader;

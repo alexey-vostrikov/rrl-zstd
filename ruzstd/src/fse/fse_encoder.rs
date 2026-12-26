@@ -399,8 +399,20 @@ fn fse_optimal_table_log(max_table_log: u8, src_size: usize, max_symbol_value: u
     table_log.clamp(MIN_TABLE_LOG as i32, 12) as u8
 }
 
+/// `FSE_highbit32`: the position of the highest set bit, and **zero for zero**.
+///
+/// The reference's version is a table lookup that returns 0 for an input of 0, and its callers
+/// rely on that: `FSE_minTableLog` asks for the high bit of `maxSymbolValue`, which is 0 whenever
+/// the alphabet holds a single symbol - one literal length, one match length, one offset - and a
+/// table for a one-symbol alphabet is legal and has to be built. `u32::ilog2` panics on 0, so the
+/// encoder aborted with "argument of integer logarithm must be positive" on data as ordinary as
+/// text whose blocks all use the same sequence shape.
 fn highbit32(x: u32) -> u32 {
-    x.ilog2()
+    if x == 0 {
+        0
+    } else {
+        x.ilog2()
+    }
 }
 
 /// `FSE_normalizeCount`, including the `FSE_normalizeM2` fallback the reference uses
@@ -424,9 +436,14 @@ fn fse_normalize_count(
 
     for (s, &count) in counts.iter().enumerate() {
         if count == total {
-            // Reference returns 0 here (RLE); `choose_table` never sends such a
-            // stream to a table, but keep the shape well-defined.
+            // The reference returns 0 here - a stream of one symbol is RLE, not a table - and its
+            // caller bails out. We keep the shape well-defined instead: the symbol owns the whole
+            // table. The remainder has to be taken off `still_to_distribute` as well, otherwise
+            // the `norm[largest] += still_to_distribute` below doubles this entry and produces a
+            // probability twice the table size, which then underflows the `tableLog - highbit32`
+            // arithmetic while the spread is built.
             norm[s] = 1 << table_log;
+            still_to_distribute -= 1 << table_log;
             continue;
         }
         if count == 0 {
@@ -514,11 +531,18 @@ fn fse_normalize_m2(
     }
 
     if distributed as usize == counts.len() {
-        let (max_v, _) = counts
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, &c)| c)
-            .expect("non-empty alphabet");
+        // The reference scans with a strict `>`, so the first of several equally frequent
+        // symbols takes the remainder. `max_by_key` returns the last, which silently produced a
+        // different distribution - still a valid table, but not the one zstd 1.4.8 builds, so the
+        // compressed size diverged from the reference on inputs whose peak count is a tie.
+        let mut max_v = 0usize;
+        let mut max_count = 0usize;
+        for (symbol, &count) in counts.iter().enumerate() {
+            if count > max_count {
+                max_v = symbol;
+                max_count = count;
+            }
+        }
         norm[max_v] += to_distribute as i32;
         return;
     }
@@ -750,6 +774,7 @@ mod fast_layout {
         }
     }
 }
+
 #[cfg(test)]
 mod normalization {
     use super::*;
@@ -918,6 +943,7 @@ mod normalization {
         assert!(table.is_degenerate(), "a table of one symbol is degenerate");
     }
 }
+
 #[cfg(test)]
 mod reference_vectors {
     use super::*;

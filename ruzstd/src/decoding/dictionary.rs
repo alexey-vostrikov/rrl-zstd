@@ -115,6 +115,21 @@ impl Dictionary {
         let offset3 = raw_tables[8..12].try_into().expect("optimized away");
         let offset3 = u32::from_le_bytes(offset3);
 
+        // `ZSTD_loadDEntropy` refuses a dictionary whose repeat offsets point outside its content,
+        // and refusing them matters: a zero here makes the first sequence copy from offset zero,
+        // which reads the byte being written. The reference's `tests/invalidDictionaries.c` carries
+        // such a dictionary precisely so that this stays checked.
+        let content_size = raw_tables.len() - 12;
+        for (index, &offset) in [offset1, offset2, offset3].iter().enumerate() {
+            if offset == 0 || offset as usize > content_size {
+                return Err(DictionaryDecodeError::InvalidRepCode {
+                    index,
+                    got: offset,
+                    content_size,
+                });
+            }
+        }
+
         new_dict.offset_hist[0] = offset1;
         new_dict.offset_hist[1] = offset2;
         new_dict.offset_hist[2] = offset3;

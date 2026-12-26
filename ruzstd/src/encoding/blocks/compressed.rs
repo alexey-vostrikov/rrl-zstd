@@ -1907,6 +1907,19 @@ mod table_choice {
         }
     }
 }
+
+/// The sequences section fed directly, with no matcher involved.
+///
+/// Ported from the reference's `tests/seqgen.c`. That file exists because every other test of the
+/// encoder goes through "data -> matcher -> sequences -> FSE", where a wrong sequence and a wrong
+/// encoding of a right sequence look the same: the frame differs, and nothing says which half is
+/// at fault. This module removes the matcher from the picture entirely - `write_payload` takes the
+/// codes rather than deriving them - so a failure here is a failure of the section encoder.
+///
+/// The oracle is an independent byte-by-byte expansion of the sequences written in the test, not
+/// our decoder's own output compared with itself. A shared mistake in "offset is a distance" vs
+/// "offset is a code" would cancel out in a self-comparison; here the expansion is written from the
+/// format's definition, so it cannot.
 #[cfg(test)]
 mod section_direct {
     use super::{seq_codes_into, write_payload};

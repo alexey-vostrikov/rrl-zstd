@@ -11,16 +11,17 @@ extern crate std;
 #[path = "../../tests/common/reference.rs"]
 pub(crate) mod reference;
 
-/// Run a test body in a worker thread and fail if it does not finish within thirty seconds.
+/// Run a test body in a worker thread and fail if it does not finish within ninety seconds.
 ///
 /// Several `RingBuffer` mutations break progress inside `StreamingDecoder::read_to_end` (the
 /// chunk loop keeps draining a buffer that reports one byte forever). Without a watchdog the
 /// test binary hangs until cargo-mutants' 300 s timeout and the verdict is TIMEOUT instead of
 /// CAUGHT. A panic in the worker is re-raised unchanged in the test thread.
 ///
-/// The deadline is thirty rather than five seconds: a five-second cap tripped on a host loaded
-/// by four mutshard containers (load average 23.8 on 18 cores) and turned a green run red. Thirty
-/// seconds still catches a hanged mutant well inside the 300 s cap.
+/// The deadline is ninety seconds rather than thirty, for the same reason as `with_deadline` in
+/// ef9003a: on a host loaded by three queue shards (12 of 18 cores) healthy heavy tests approach
+/// the old 30 s cap and a false timeout exits 101, losing the file's baseline verdict. Ninety
+/// seconds leaves ample headroom while still catching a hanged mutant well inside the 300 s cap.
 #[cfg(test)]
 pub(crate) fn with_watchdog<T, F>(what: &'static str, f: F) -> T
 where
@@ -32,13 +33,13 @@ where
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
         let _ = sender.send(result);
     });
-    match receiver.recv_timeout(std::time::Duration::from_secs(30)) {
+    match receiver.recv_timeout(std::time::Duration::from_secs(90)) {
         Ok(Ok(value)) => value,
         Ok(Err(payload)) => std::panic::resume_unwind(payload),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             // The worker is detached and may be spinning forever; leave no chance for the
             // harness to wait on other hung tests. A non-zero process exit is a test failure.
-            std::eprintln!("{}: did not finish within 30 s (watchdog)", what);
+            std::eprintln!("{}: did not finish within 90 s (watchdog)", what);
             std::process::exit(101);
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -2262,81 +2263,83 @@ fn frame_header_field_widths_and_window_exponent() {
 /// that has silently grown past its window.
 #[test]
 fn sequence_execution_guards_and_offset_history() {
-    use crate::blocks::sequence_section::Sequence;
-    use crate::decoding::errors::ExecuteSequencesError;
-    use crate::decoding::scratch::DecoderScratch;
-    use crate::decoding::sequence_execution::execute_sequences;
+    with_watchdog("sequence_execution_guards_and_offset_history", || {
+        use crate::blocks::sequence_section::Sequence;
+        use crate::decoding::errors::ExecuteSequencesError;
+        use crate::decoding::scratch::DecoderScratch;
+        use crate::decoding::sequence_execution::execute_sequences;
 
-    fn seq(ll: u32, ml: u32, of: u32) -> Sequence {
-        Sequence { ll, ml, of }
-    }
+        fn seq(ll: u32, ml: u32, of: u32) -> Sequence {
+            Sequence { ll, ml, of }
+        }
 
-    // Literals shorter than the sequence asks for: named error, not a slice panic.
-    let mut scratch = DecoderScratch::new(1 << 17);
-    scratch.literals_buffer.extend_from_slice(b"ab");
-    scratch.sequences.push(seq(5, 0, 1));
-    let err = execute_sequences(&mut scratch, 1 << 17);
-    assert!(
-        matches!(
-            err,
-            Err(ExecuteSequencesError::NotEnoughBytesForSequence { wanted: 5, have: 2 })
-        ),
-        "fewer literals than requested must be an error, got: {:?}",
-        err
-    );
+        // Literals shorter than the sequence asks for: named error, not a slice panic.
+        let mut scratch = DecoderScratch::new(1 << 17);
+        scratch.literals_buffer.extend_from_slice(b"ab");
+        scratch.sequences.push(seq(5, 0, 1));
+        let err = execute_sequences(&mut scratch, 1 << 17);
+        assert!(
+            matches!(
+                err,
+                Err(ExecuteSequencesError::NotEnoughBytesForSequence { wanted: 5, have: 2 })
+            ),
+            "fewer literals than requested must be an error, got: {:?}",
+            err
+        );
 
-    // Offset zero does not exist in the format; `do_offset_history` maps the three rep codes
-    // and otherwise subtracts three, so an `of` of 3 with an empty history lands on zero.
-    let mut scratch = DecoderScratch::new(1 << 17);
-    scratch.literals_buffer.extend_from_slice(b"a");
-    scratch.offset_hist = [0, 0, 0];
-    scratch.sequences.push(seq(1, 4, 3));
-    let err = execute_sequences(&mut scratch, 1 << 17);
-    assert!(
-        matches!(err, Err(ExecuteSequencesError::ZeroOffset)),
-        "zero offset must be an error, got: {:?}",
-        err
-    );
+        // Offset zero does not exist in the format; `do_offset_history` maps the three rep codes
+        // and otherwise subtracts three, so an `of` of 3 with an empty history lands on zero.
+        let mut scratch = DecoderScratch::new(1 << 17);
+        scratch.literals_buffer.extend_from_slice(b"a");
+        scratch.offset_hist = [0, 0, 0];
+        scratch.sequences.push(seq(1, 4, 3));
+        let err = execute_sequences(&mut scratch, 1 << 17);
+        assert!(
+            matches!(err, Err(ExecuteSequencesError::ZeroOffset)),
+            "zero offset must be an error, got: {:?}",
+            err
+        );
 
-    // More output than the block may produce: the guard exists so a corrupted block cannot
-    // grow the decode buffer without bound.
-    let mut scratch = DecoderScratch::new(1 << 17);
-    scratch.literals_buffer.extend_from_slice(b"abcdefgh");
-    scratch.sequences.push(seq(8, 100, 1));
-    let err = execute_sequences(&mut scratch, 32);
-    assert!(
-        matches!(
-            err,
-            Err(ExecuteSequencesError::TooManyBytesGenerated { max: 32, .. })
-        ),
-        "output above the block limit must be an error, got: {:?}",
-        err
-    );
+        // More output than the block may produce: the guard exists so a corrupted block cannot
+        // grow the decode buffer without bound.
+        let mut scratch = DecoderScratch::new(1 << 17);
+        scratch.literals_buffer.extend_from_slice(b"abcdefgh");
+        scratch.sequences.push(seq(8, 100, 1));
+        let err = execute_sequences(&mut scratch, 32);
+        assert!(
+            matches!(
+                err,
+                Err(ExecuteSequencesError::TooManyBytesGenerated { max: 32, .. })
+            ),
+            "output above the block limit must be an error, got: {:?}",
+            err
+        );
 
-    // The happy path, with a rep code: `of` 1..=3 names the history entries, and executing the
-    // sequence rotates that history - which is the state the next block depends on.
-    // The literals go in first, so the buffer holds enough for the rep to read from: a repeat
-    // at offset 4 needs four bytes already decoded.
-    let mut scratch = DecoderScratch::new(1 << 17);
-    scratch.offset_hist = [4, 8, 16];
-    scratch.literals_buffer.extend_from_slice(b"abcdefgh");
-    scratch.sequences.push(seq(8, 3, 1));
-    execute_sequences(&mut scratch, 1 << 17).expect("valid sequence");
-    assert_eq!(b"abcdefghefg", &scratch.buffer.drain()[..]);
-    assert_eq!(
-        4, scratch.offset_hist[0],
-        "rep code puts its offset at the head of history"
-    );
-    assert_eq!(
-        8, scratch.offset_hist[1],
-        "the previous head shifts to second place"
-    );
+        // The happy path, with a rep code: `of` 1..=3 names the history entries, and executing the
+        // sequence rotates that history - which is the state the next block depends on.
+        // The literals go in first, so the buffer holds enough for the rep to read from: a repeat
+        // at offset 4 needs four bytes already decoded.
+        let mut scratch = DecoderScratch::new(1 << 17);
+        scratch.offset_hist = [4, 8, 16];
+        scratch.literals_buffer.extend_from_slice(b"abcdefgh");
+        scratch.sequences.push(seq(8, 3, 1));
+        execute_sequences(&mut scratch, 1 << 17).expect("valid sequence");
+        assert_eq!(b"abcdefghefg", &scratch.buffer.drain()[..]);
+        assert_eq!(
+            4, scratch.offset_hist[0],
+            "rep code puts its offset at the head of history"
+        );
+        assert_eq!(
+            8, scratch.offset_hist[1],
+            "the previous head shifts to second place"
+        );
 
-    // A literal-only tail is flushed even when no sequence consumes it.
-    let mut scratch = DecoderScratch::new(1 << 17);
-    scratch.literals_buffer.extend_from_slice(b"tail");
-    execute_sequences(&mut scratch, 1 << 17).expect("literal tail");
-    assert_eq!(b"tail", &scratch.buffer.drain()[..]);
+        // A literal-only tail is flushed even when no sequence consumes it.
+        let mut scratch = DecoderScratch::new(1 << 17);
+        scratch.literals_buffer.extend_from_slice(b"tail");
+        execute_sequences(&mut scratch, 1 << 17).expect("literal tail");
+        assert_eq!(b"tail", &scratch.buffer.drain()[..]);
+    });
 }
 
 /// Zero-length sequences, exact literal consumption, and rep-code 2 in both branches of

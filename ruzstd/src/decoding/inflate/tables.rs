@@ -310,7 +310,7 @@ mod tests {
     /// timed it out, which is a timeout verdict instead of a caught mutant. A panic in the
     /// worker also surfaces as a failed test rather than as a disconnected channel.
     fn build_guarded(kind: Kind, lens: &[u16], requested_root: u32) -> Result<Table, ()> {
-        let lens: alloc::vec::Vec<u16> = lens.iter().copied().collect();
+        let lens: alloc::vec::Vec<u16> = lens.to_vec();
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = sender.send(build(kind, &lens, requested_root));

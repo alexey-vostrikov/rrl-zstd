@@ -358,21 +358,25 @@ fn an_absurd_worker_count_is_clamped_not_a_panic() {
     let _guard = pool_lock();
     let len = 4 * JOB;
     let src = source(len);
-    let config = job_config(len, false);
-    let mut one = Recorder::default();
-    compress(
-        &src,
-        &config,
-        MtOptions {
-            job_size: JOB,
-            overlap: OVERLAP,
-            workers: 1,
-            frame_checksum: false,
-            source_size: Some(len as u64),
-        },
-        &mut one,
-    )
-    .expect("one worker");
+    let one_src = src.clone();
+    let bytes = within("one worker", 30, move || {
+        let config = job_config(len, false);
+        let mut one = Recorder::default();
+        compress(
+            &one_src,
+            &config,
+            MtOptions {
+                job_size: JOB,
+                overlap: OVERLAP,
+                workers: 1,
+                frame_checksum: false,
+                source_size: Some(len as u64),
+            },
+            &mut one,
+        )
+        .expect("one worker");
+        one.bytes
+    });
     let result = within("worker count overflow", 30, move || {
         let config = job_config(len, false);
         let mut out = Recorder::default();
@@ -392,7 +396,7 @@ fn an_absurd_worker_count_is_clamped_not_a_panic() {
     });
     assert_eq!(
         result.expect("a huge worker count must be clamped"),
-        one.bytes,
+        bytes,
         "a clamped count must write the same frame"
     );
 }

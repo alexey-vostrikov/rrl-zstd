@@ -154,17 +154,14 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
         // is its compression-worthiness check. The raw packing can address at most
         // 128 weights (header byte 128..=255); past that the FSE stream is used even
         // when it is not smaller than the raw packing would have been.
-        let use_fse = if weights.len() > 128 {
+        if weights.len() > 128 && fse_bytes.is_empty() {
             // Neither the raw packing (>128 weights) nor a degenerate FSE table can
             // express this stream: report failure so the caller stores literals raw,
             // exactly like the reference's `HUF_writeCTable` error path.
-            if fse_bytes.is_empty() {
-                return false;
-            }
-            true
-        } else {
-            fse_bytes.len() > 1 && fse_bytes.len() < weights.len() / 2
-        };
+            return false;
+        }
+        let use_fse =
+            weights.len() > 128 || (fse_bytes.len() > 1 && fse_bytes.len() < weights.len() / 2);
 
         if use_fse {
             debug_assert!(fse_bytes.len() < 128);

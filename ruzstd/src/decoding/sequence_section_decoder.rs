@@ -507,13 +507,13 @@ fn test_ll_default() {
         .unwrap();
 
     #[cfg(feature = "std")]
-    for idx in 0..table.decode.len() {
+    for (idx, entry) in table.decode.iter().enumerate() {
         std::println!(
             "{:3}: {:3} {:3} {:3}",
             idx,
-            table.decode[idx].symbol,
-            table.decode[idx].num_bits,
-            table.decode[idx].base_line
+            entry.symbol,
+            entry.num_bits,
+            entry.base_line
         );
     }
 
@@ -541,7 +541,7 @@ fn test_ll_default() {
     assert!(table.decode[59].base_line == 32);
 }
 
-/// Run a test body in a worker thread and fail if it does not finish within thirty seconds.
+/// Run a test body in a worker thread and fail if it does not finish within ninety seconds.
 ///
 /// The padding-skip loop in `decode_sequences` becomes a spin under a mutation of
 /// `skipped_bits += 1`: a stream with no marker then never reaches the `> 8` exit. Without a
@@ -596,7 +596,7 @@ where
 fn rle_sequence_tables_decode_without_state_updates() {
     with_deadline(
         "rle_sequence_tables_decode_without_state_updates",
-        30,
+        90,
         || {
             use crate::blocks::sequence_section::SequencesHeader;
             use crate::decoding::scratch::FSEScratch;
@@ -852,7 +852,7 @@ mod mutation_debt {
         }
 
         let mut sequences = Vec::with_capacity(num_sequences);
-        for seq_idx in 0..num_sequences {
+        for (seq_idx, &(obits, ml_add, ll_add)) in extras.iter().enumerate() {
             let mut codes = [0u8; 3];
             for idx in 0..3 {
                 codes[idx] = match sources[idx] {
@@ -865,7 +865,6 @@ mod mutation_debt {
             let (ml_value, ml_num_bits) = lookup_ml_code(ml_code);
             assert!(of_code <= MAX_OFFSET_CODE);
 
-            let (obits, ml_add, ll_add) = extras[seq_idx];
             let obits = mask(obits, of_code);
             let ml_add = mask(ml_add, ml_num_bits);
             let ll_add = mask(ll_add, ll_num_bits);
@@ -901,11 +900,9 @@ mod mutation_debt {
         header
     }
 
-    fn decode(
-        section: &SequencesHeader,
-        source: &[u8],
-        scratch: &mut FSEScratch,
-    ) -> (Result<(), DecodeSequenceError>, Vec<(u32, u32, u32)>) {
+    type DecodeOutcome = (Result<(), DecodeSequenceError>, Vec<(u32, u32, u32)>);
+
+    fn decode(section: &SequencesHeader, source: &[u8], scratch: &mut FSEScratch) -> DecodeOutcome {
         let mut target = Vec::new();
         let result = decode_sequences(section, source, scratch, &mut target);
         let sequences = target.iter().map(|s| (s.ll, s.ml, s.of)).collect();
@@ -1719,7 +1716,7 @@ mod mutation_debt {
     fn extra_padding_past_seven_zero_bits_reports_the_count() {
         with_deadline(
             "extra_padding_past_seven_zero_bits_reports_the_count",
-            30,
+            90,
             || {
                 // Eight zero padding bits followed by the marker: the loop counts nine before it
                 // sees the `1`, which is one past the format limit of seven zero bits.

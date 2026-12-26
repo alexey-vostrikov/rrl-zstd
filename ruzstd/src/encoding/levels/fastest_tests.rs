@@ -580,7 +580,7 @@ fn compress_fastest_rle_rule_hits_the_25_and_min_gain_boundaries() {
             seqs: Vec::new(),
             tail: lit_len,
         };
-        let out = run_block(
+        run_block(
             CompressionLevel::Fastest,
             matcher,
             1,
@@ -588,8 +588,7 @@ fn compress_fastest_rle_rule_hits_the_25_and_min_gain_boundaries() {
             false,
             false,
             space,
-        );
-        out
+        )
     };
 
     // Payload sizes: raw literal header (1 byte for <=31, 2 for <=4095) + literals + 1 sequence

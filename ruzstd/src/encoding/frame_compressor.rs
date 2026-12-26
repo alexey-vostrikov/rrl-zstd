@@ -2564,7 +2564,7 @@ mod tests {
     fn the_long_window_is_the_one_the_reference_resolves() {
         with_deadline(
             "the_long_window_is_the_one_the_reference_resolves",
-            30,
+            90,
             move || {
                 use crate::encoding::parameters::CompressionParameters;
                 use crate::encoding::CompressionLevel;
@@ -2608,7 +2608,7 @@ mod tests {
     /// block 5 on (97 507 against 52 408 bytes).
     #[test]
     fn a_pre_split_remainder_is_its_own_block() {
-        with_deadline("a_pre_split_remainder_is_its_own_block", 30, move || {
+        with_deadline("a_pre_split_remainder_is_its_own_block", 90, move || {
             use crate::encoding::CompressionLevel;
             let block = super::super::match_generator::SLICE_SIZE;
             // A compressible first block, so the frame has savings and the splitter is consulted.
@@ -2653,7 +2653,7 @@ mod tests {
 
     #[test]
     fn window_blocks_change_the_declared_window() {
-        with_deadline("window_blocks_change_the_declared_window", 30, move || {
+        with_deadline("window_blocks_change_the_declared_window", 90, move || {
             let block = super::super::match_generator::SLICE_SIZE;
             for blocks in [1, 2, 8, 16] {
                 let data = vec![0u8; block * blocks + 1024];
@@ -2688,7 +2688,7 @@ mod tests {
     fn the_content_size_flag_moves_the_header_and_single_segment_together() {
         with_deadline(
             "the_content_size_flag_moves_the_header_and_single_segment_together",
-            30,
+            90,
             move || {
                 let data = vec![7u8; 1024];
                 let header_flags = |content_size: bool| {
@@ -2735,7 +2735,7 @@ mod tests {
     fn the_hash_chain_round_trips_across_a_block_boundary() {
         with_deadline(
             "the_hash_chain_round_trips_across_a_block_boundary",
-            30,
+            90,
             move || {
                 let block = super::super::match_generator::SLICE_SIZE;
                 // Text-like rather than a single repeating alphabet: an input that compresses to a handful
@@ -2809,7 +2809,7 @@ mod tests {
     fn the_frames_match_the_reference_byte_for_byte() {
         with_deadline(
             "the_frames_match_the_reference_byte_for_byte",
-            30,
+            90,
             move || {
                 fn frame(data: &[u8], level: i32) -> Vec<u8> {
                     let mut output = Vec::new();
@@ -2892,7 +2892,7 @@ mod tests {
     fn a_source_wider_than_eight_blocks_is_accepted_and_declared() {
         with_deadline(
             "a_source_wider_than_eight_blocks_is_accepted_and_declared",
-            30,
+            90,
             move || {
                 let block = super::super::match_generator::SLICE_SIZE;
                 // One byte past sixteen blocks: `for_size` clamps to sixteen, which the guard must allow.
@@ -2926,7 +2926,7 @@ mod tests {
     /// run a weaker search under the same level number.
     #[test]
     fn every_numeric_level_now_compresses() {
-        with_deadline("every_numeric_level_now_compresses", 30, move || {
+        with_deadline("every_numeric_level_now_compresses", 90, move || {
             // The refusal this used to assert is gone: 18..22 are `btultra`/`btultra2` and the HC3
             // table gives them the three-byte matches they need. A level that quietly produced a
             // different frame would be worse than a refusal, so this checks the frame decodes - the
@@ -2953,7 +2953,7 @@ mod tests {
     fn every_numeric_level_compresses_and_round_trips() {
         with_deadline(
             "every_numeric_level_compresses_and_round_trips",
-            30,
+            90,
             move || {
                 // Repeats short and long, so fast, dfast, greedy and lazy all find something.
                 let data: Vec<u8> = (0..200_000usize)
@@ -3009,7 +3009,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "window blocks must be between")]
     fn window_blocks_are_bounded() {
-        with_deadline("window_blocks_are_bounded", 30, move || {
+        with_deadline("window_blocks_are_bounded", 90, move || {
             let _: FrameCompressor<&[u8], Vec<u8>, _> = FrameCompressor::with_window_blocks(
                 super::CompressionLevel::Fastest,
                 super::super::match_generator::MAX_WINDOW_BLOCKS + 1,
@@ -3019,7 +3019,7 @@ mod tests {
 
     #[test]
     fn frame_starts_with_magic_num() {
-        with_deadline("frame_starts_with_magic_num", 30, move || {
+        with_deadline("frame_starts_with_magic_num", 90, move || {
             let mock_data = [1_u8, 2, 3].as_slice();
             let mut output: Vec<u8> = Vec::new();
             let mut compressor = FrameCompressor::new(super::CompressionLevel::Uncompressed);
@@ -3033,7 +3033,7 @@ mod tests {
 
     #[test]
     fn very_simple_raw_compress() {
-        with_deadline("very_simple_raw_compress", 30, move || {
+        with_deadline("very_simple_raw_compress", 90, move || {
             let mock_data = [1_u8, 2, 3].as_slice();
             let mut output: Vec<u8> = Vec::new();
             let mut compressor = FrameCompressor::new(super::CompressionLevel::Uncompressed);
@@ -3046,7 +3046,7 @@ mod tests {
 
     #[test]
     fn very_simple_compress() {
-        with_deadline("very_simple_compress", 30, move || {
+        with_deadline("very_simple_compress", 90, move || {
             let mut mock_data = vec![0; 1 << 17];
             mock_data.extend(vec![1; (1 << 17) - 1]);
             mock_data.extend(vec![2; (1 << 18) - 1]);
@@ -3072,7 +3072,7 @@ mod tests {
 
     #[test]
     fn rle_compress() {
-        with_deadline("rle_compress", 30, move || {
+        with_deadline("rle_compress", 90, move || {
             let mock_data = vec![0; 1 << 19];
             let mut output: Vec<u8> = Vec::new();
             let mut compressor = FrameCompressor::new(super::CompressionLevel::Uncompressed);
@@ -3090,7 +3090,7 @@ mod tests {
 
     #[test]
     fn aaa_compress() {
-        with_deadline("aaa_compress", 30, move || {
+        with_deadline("aaa_compress", 90, move || {
             let mock_data = vec![0, 1, 3, 4, 5];
             let mut output: Vec<u8> = Vec::new();
             let mut compressor = FrameCompressor::new(super::CompressionLevel::Uncompressed);
@@ -3114,7 +3114,7 @@ mod tests {
     /// trailing four bytes. Compressing the same data twice and diffing the lengths pins both.
     #[test]
     fn the_checksum_flag_can_be_cleared() {
-        with_deadline("the_checksum_flag_can_be_cleared", 30, move || {
+        with_deadline("the_checksum_flag_can_be_cleared", 90, move || {
             let data =
                 b"the checksum is four bytes at the end of the frame, and a flag in the header";
             let with = {
@@ -3151,7 +3151,7 @@ mod tests {
 
     #[test]
     fn checksum_two_frames_reused_compressor() {
-        with_deadline("checksum_two_frames_reused_compressor", 30, move || {
+        with_deadline("checksum_two_frames_reused_compressor", 90, move || {
             // Compress the same data twice using the same compressor and verify that:
             // 1. The checksum written in each frame matches what the decoder calculates.
             // 2. The hasher is correctly reset between frames (no cross-contamination).
@@ -3328,7 +3328,7 @@ mod tests {
     /// other test uses `new`, so this path had never been built.
     #[test]
     fn accessors_and_custom_matcher_constructor() {
-        with_deadline("accessors_and_custom_matcher_constructor", 30, move || {
+        with_deadline("accessors_and_custom_matcher_constructor", 90, move || {
             use super::super::match_generator::{MatchGeneratorDriver, SLICE_SIZE};
             use super::super::Matcher;
             use super::CompressionLevel;
@@ -3442,7 +3442,7 @@ mod tests {
     fn the_steps_write_the_same_frame_as_the_blocking_call() {
         with_deadline(
             "the_steps_write_the_same_frame_as_the_blocking_call",
-            30,
+            90,
             move || {
                 use crate::encoding::{CompressionLevel, FrameCompressor};
 
@@ -3532,7 +3532,7 @@ mod tests {
     fn multi_block_frames_mark_only_the_last_block() {
         with_deadline(
             "multi_block_frames_mark_only_the_last_block",
-            30,
+            90,
             move || {
                 use super::super::match_generator::SLICE_SIZE;
                 use crate::decoding::{BlockDecodingStrategy, FrameDecoder};
@@ -3592,7 +3592,7 @@ mod tests {
     fn an_empty_source_produces_a_valid_empty_frame() {
         with_deadline(
             "an_empty_source_produces_a_valid_empty_frame",
-            30,
+            90,
             move || {
                 use crate::decoding::{BlockDecodingStrategy, FrameDecoder};
 
@@ -3628,7 +3628,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "window blocks must be between")]
     fn zero_window_blocks_are_refused() {
-        with_deadline("zero_window_blocks_are_refused", 30, move || {
+        with_deadline("zero_window_blocks_are_refused", 90, move || {
             let _: FrameCompressor<&[u8], alloc::vec::Vec<u8>, _> =
                 FrameCompressor::with_window_blocks(super::CompressionLevel::Fastest, 0);
         })
@@ -3877,7 +3877,7 @@ mod tests {
     fn debt_formatted_dictionary_parse_drives_repeat_modes_and_offcode_math() {
         with_deadline(
             "debt_formatted_dictionary_parse_drives_repeat_modes_and_offcode_math",
-            30,
+            90,
             move || {
                 // Invalid input is None, not a panic from inside the compressor.
                 assert!(
@@ -3961,7 +3961,7 @@ mod tests {
     fn debt_repeat_mode_checks_every_symbol_up_to_the_format_maximum() {
         with_deadline(
             "debt_repeat_mode_checks_every_symbol_up_to_the_format_maximum",
-            30,
+            90,
             move || {
                 use super::repeat_mode;
                 // Short table: length <= max_symbol_value.
@@ -4000,7 +4000,7 @@ mod tests {
     fn debt_long_distance_matching_resolves_the_reference_window_and_ldm_parameters() {
         with_deadline(
             "debt_long_distance_matching_resolves_the_reference_window_and_ldm_parameters",
-            30,
+            90,
             move || {
                 use crate::encoding::ldm::LdmParams;
                 // (src_size, requested window_log, expected effective window_log, expected window_blocks)
@@ -4082,7 +4082,7 @@ mod tests {
     fn debt_parameter_setters_change_the_state_and_the_matcher_window() {
         with_deadline(
             "debt_parameter_setters_change_the_state_and_the_matcher_window",
-            30,
+            90,
             move || {
                 let level = CompressionLevel::numeric(1);
                 // set_size_hint chooses a row for the hint but leaves the pledge unset.
@@ -4165,7 +4165,7 @@ mod tests {
     fn debt_set_matcher_window_uses_the_row_below_one_block_and_blocks_above() {
         with_deadline(
             "debt_set_matcher_window_uses_the_row_below_one_block_and_blocks_above",
-            30,
+            90,
             move || {
                 use crate::encoding::match_generator::SLICE_SIZE;
                 // Below one 128 KiB block the row's windowLog is authoritative (4096 => 12).
@@ -4241,7 +4241,7 @@ mod tests {
     fn debt_recompute_parameters_for_dictionary_covers_every_attach_strategy_and_cutoff() {
         with_deadline(
             "debt_recompute_parameters_for_dictionary_covers_every_attach_strategy_and_cutoff",
-            30,
+            90,
             move || {
                 let cases: &[(i32, u64, usize, u64)] = &[
                     // (level, source, dict, attach cutoff)
@@ -4349,7 +4349,7 @@ mod tests {
     fn debt_mt_plan_matches_the_reference_formula_across_strategies_and_ldm() {
         with_deadline(
             "debt_mt_plan_matches_the_reference_formula_across_strategies_and_ldm",
-            30,
+            90,
             move || {
                 use crate::encoding::parameters::CompressionParameters;
                 struct Case {
@@ -4537,7 +4537,7 @@ mod tests {
     fn debt_mt_layout_frame_matches_the_reference_golden_and_assembles_from_jobs() {
         with_deadline(
             "debt_mt_layout_frame_matches_the_reference_golden_and_assembles_from_jobs",
-            30,
+            90,
             move || {
                 // Golden from zstd 1.6.0 MT build: `-1 --jobsize=512K -T4 -c` on (i % 251).
                 let cases: &[(usize, usize, u64)] = &[
@@ -4623,7 +4623,7 @@ mod tests {
     fn debt_mt_job_ldm_precomputation_honours_first_and_the_512k_boundary() {
         with_deadline(
             "debt_mt_job_ldm_precomputation_honours_first_and_the_512k_boundary",
-            30,
+            90,
             move || {
                 // Unit-scope recording matcher: observe exactly when precompute_job_ldm is called.
                 let boundary = 512 * 1024;
@@ -4656,7 +4656,7 @@ mod tests {
     fn debt_mt_job_checksum_and_hasher_skip_follow_the_caller_contract() {
         with_deadline(
             "debt_mt_job_checksum_and_hasher_skip_follow_the_caller_contract",
-            30,
+            90,
             move || {
                 let fresh = crate::xxhash64::XxHash64::with_seed(0).finish();
                 let input = b"the job payload that must be hashed or skipped";
@@ -4725,7 +4725,7 @@ mod tests {
     fn debt_begin_job_seeds_trimmed_dictionaries_prefixes_and_entropy_tables() {
         with_deadline(
             "debt_begin_job_seeds_trimmed_dictionaries_prefixes_and_entropy_tables",
-            30,
+            90,
             move || {
                 use super::History;
                 let dictionary: Vec<u8> = (1u8..=10).collect();
@@ -4845,7 +4845,7 @@ mod tests {
     fn debt_read_block_from_splits_borrowed_and_streamed_input_at_exact_boundaries() {
         with_deadline(
             "debt_read_block_from_splits_borrowed_and_streamed_input_at_exact_boundaries",
-            30,
+            90,
             move || {
                 // Helper constructs a compressor in stream mode over a recording matcher.
                 let stream = |block_size: usize, stream_in: Vec<u8>, stream_pos: usize| {
@@ -4959,7 +4959,7 @@ mod tests {
     fn debt_read_block_from_marks_last_only_for_last_jobs_and_pledges() {
         with_deadline(
             "debt_read_block_from_marks_last_only_for_last_jobs_and_pledges",
-            30,
+            90,
             move || {
                 // Helper constructs a compressor in stream mode over a recording matcher.
                 let stream = |block_size: usize, stream_in: Vec<u8>, stream_pos: usize| {
@@ -5044,7 +5044,7 @@ mod tests {
     fn debt_read_block_from_requests_the_capped_wanted_size() {
         with_deadline(
             "debt_read_block_from_requests_the_capped_wanted_size",
-            30,
+            90,
             move || {
                 // Helper constructs a compressor in stream mode over a recording matcher.
                 let stream = |block_size: usize, stream_in: Vec<u8>, stream_pos: usize| {
@@ -5080,7 +5080,7 @@ mod tests {
     fn debt_read_block_non_stream_reads_partial_sources_and_marks_eof_last() {
         with_deadline(
             "debt_read_block_non_stream_reads_partial_sources_and_marks_eof_last",
-            30,
+            90,
             move || {
                 use std::io::Read;
                 struct ChunkReader<'a> {
@@ -5130,7 +5130,7 @@ mod tests {
     fn debt_encode_block_tracks_returns_hasher_savings_and_block_count() {
         with_deadline(
             "debt_encode_block_tracks_returns_hasher_savings_and_block_count",
-            30,
+            90,
             move || {
                 let fresh = crate::xxhash64::XxHash64::with_seed(0).finish();
 
@@ -5175,7 +5175,7 @@ mod tests {
     fn debt_stream_pending_drain_and_buffered_accounting_match_the_held_bytes() {
         with_deadline(
             "debt_stream_pending_drain_and_buffered_accounting_match_the_held_bytes",
-            30,
+            90,
             move || {
                 let mut c = FrameCompressor::<
                     &'static [u8],
@@ -5258,7 +5258,7 @@ mod tests {
     fn debt_stream_restart_zero_pledge_keeps_the_empty_frame_open_until_end() {
         with_deadline(
             "debt_stream_restart_zero_pledge_keeps_the_empty_frame_open_until_end",
-            30,
+            90,
             move || {
                 let mut c = FrameCompressor::<
                     &'static [u8],
@@ -5305,7 +5305,7 @@ mod tests {
     fn debt_pre_split_creation_and_cut_conditions_are_observable() {
         with_deadline(
             "debt_pre_split_creation_and_cut_conditions_are_observable",
-            30,
+            90,
             move || {
                 use super::super::match_generator::SLICE_SIZE as BLOCK;
                 use crate::encoding::match_generator::SLICE_SIZE;
@@ -5461,7 +5461,7 @@ mod tests {
     fn debt_set_prefix_replaces_the_dictionary_and_clears_its_identity() {
         with_deadline(
             "debt_set_prefix_replaces_the_dictionary_and_clears_its_identity",
-            30,
+            90,
             move || {
                 use super::History;
                 use crate::encoding::match_generator::MatchGeneratorDriver;
@@ -5493,7 +5493,7 @@ mod tests {
     fn debt_set_window_log_sets_the_matcher_window_parameters_and_ldm() {
         with_deadline(
             "debt_set_window_log_sets_the_matcher_window_parameters_and_ldm",
-            30,
+            90,
             move || {
                 use crate::encoding::match_generator::MatchGeneratorDriver;
 
@@ -5540,7 +5540,7 @@ mod tests {
     fn debt_set_literal_compression_writes_the_state_flag() {
         with_deadline(
             "debt_set_literal_compression_writes_the_state_flag",
-            30,
+            90,
             move || {
                 use crate::encoding::match_generator::MatchGeneratorDriver;
 
@@ -5562,7 +5562,7 @@ mod tests {
     fn debt_set_source_size_sets_and_clears_the_pledge() {
         with_deadline(
             "debt_set_source_size_sets_and_clears_the_pledge",
-            30,
+            90,
             move || {
                 use crate::encoding::match_generator::MatchGeneratorDriver;
 
@@ -5581,7 +5581,7 @@ mod tests {
     fn debt_content_checksum_enabled_follows_the_flag() {
         with_deadline(
             "debt_content_checksum_enabled_follows_the_flag",
-            30,
+            90,
             move || {
                 use crate::encoding::match_generator::MatchGeneratorDriver;
 
@@ -5603,7 +5603,7 @@ mod tests {
     fn debt_drain_mut_exposes_the_drain_for_writing() {
         with_deadline(
             "debt_drain_mut_exposes_the_drain_for_writing",
-            30,
+            90,
             move || {
                 use crate::encoding::match_generator::MatchGeneratorDriver;
 
@@ -5623,7 +5623,7 @@ mod tests {
     fn debt_pledged_source_shorter_than_pledge_after_a_block_is_refused() {
         with_deadline(
             "debt_pledged_source_shorter_than_pledge_after_a_block_is_refused",
-            30,
+            90,
             move || {
                 use crate::encoding::match_generator::{MatchGeneratorDriver, SLICE_SIZE};
                 use crate::encoding::EncodingError;
@@ -5650,7 +5650,7 @@ mod tests {
     fn debt_mt_job_plan_always_advances_under_deadline() {
         use crate::encoding::match_generator::MatchGeneratorDriver;
 
-        with_deadline("mt_job_plan progress", 30, || {
+        with_deadline("mt_job_plan progress", 90, || {
             let c: FrameCompressor<&'static [u8], Vec<u8>, MatchGeneratorDriver> =
                 FrameCompressor::with_source_size(CompressionLevel::numeric(1), 600_000);
             let mut covered = 0usize;
@@ -5665,7 +5665,7 @@ mod tests {
     fn debt_try_compress_mt_terminates_under_deadline() {
         use crate::encoding::match_generator::MatchGeneratorDriver;
 
-        with_deadline("try_compress_mt termination", 30, || {
+        with_deadline("try_compress_mt termination", 90, || {
             let data = mt_input(600_000);
             let mut c: FrameCompressor<&[u8], Vec<u8>, MatchGeneratorDriver> =
                 FrameCompressor::with_source_size(CompressionLevel::numeric(1), data.len() as u64);
@@ -5685,7 +5685,7 @@ mod tests {
     fn debt_stream_end_loop_terminates_under_deadline() {
         use crate::encoding::stream::{CompressStream, EndDirective};
 
-        with_deadline("stream End remaining loop", 30, || {
+        with_deadline("stream End remaining loop", 90, || {
             let mut encoder = CompressStream::new(CompressionLevel::Uncompressed);
             let mut out = [0u8; 256];
             let mut progress = encoder
@@ -5704,25 +5704,20 @@ mod tests {
 
     #[test]
     fn debt_stream_block_position_advances_under_deadline() {
-        with_deadline("read_block_from stream_pos progress", 30, || {
+        with_deadline("read_block_from stream_pos progress", 90, || {
             let mut c = recording_compressor(CompressionLevel::Uncompressed, 1 << 18, 8);
             c.frame.stream_mode = true;
             c.frame.stream_in = vec![1u8; 8];
             c.frame.stream_pos = 0;
             let mut position = 0usize;
             let mut blocks = 0usize;
-            loop {
-                match c
-                    .read_block_from(false, false, None, &mut position)
-                    .expect("read_block_from")
-                {
-                    Some((block, last)) => {
-                        assert_eq!(8, block.len());
-                        assert!(!last);
-                        blocks += 1;
-                    }
-                    None => break,
-                }
+            while let Some((block, last)) = c
+                .read_block_from(false, false, None, &mut position)
+                .expect("read_block_from")
+            {
+                assert_eq!(8, block.len());
+                assert!(!last);
+                blocks += 1;
             }
             assert_eq!(1, blocks);
         });
@@ -5730,7 +5725,7 @@ mod tests {
 
     #[test]
     fn debt_non_stream_read_block_loop_terminates_under_deadline() {
-        with_deadline("read_block_from non-stream loop", 30, || {
+        with_deadline("read_block_from non-stream loop", 90, || {
             let mut c = recording_compressor(CompressionLevel::Uncompressed, 1 << 18, 8);
             static DATA: &[u8] = b"abcdefghij";
             c.set_source(DATA);
@@ -5754,7 +5749,7 @@ mod tests {
 
     #[test]
     fn debt_non_stream_partial_final_read_terminates_under_deadline() {
-        with_deadline("read_block_from EOF loop", 30, || {
+        with_deadline("read_block_from EOF loop", 90, || {
             let mut c = recording_compressor(CompressionLevel::Uncompressed, 1 << 18, 8);
             static DATA: &[u8] = b"";
             c.set_source(DATA);
@@ -5770,7 +5765,7 @@ mod tests {
 
     #[test]
     fn debt_pledge_last_block_terminates_under_deadline() {
-        with_deadline("read_block_from pledge last loop", 30, || {
+        with_deadline("read_block_from pledge last loop", 90, || {
             let mut c = recording_compressor(CompressionLevel::Uncompressed, 1 << 18, 8);
             static DATA: &[u8] = b"abcdefgh";
             c.set_source(DATA);

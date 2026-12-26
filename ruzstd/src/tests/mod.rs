@@ -2231,6 +2231,100 @@ fn sequence_execution_guards_and_offset_history() {
     assert_eq!(b"tail", &scratch.buffer.drain()[..]);
 }
 
+/// Zero-length sequences, exact literal consumption, and rep-code 2 in both branches of
+/// `do_offset_history`.
+///
+/// `execute_sequences` skips the literal push when `ll == 0` and the match repeat when `ml == 0`.
+/// Equality at those guards is valid input and must produce the empty output without consulting
+/// the dictionary: a `>=` on the match guard would call `repeat(offset, 0)`, which asks the
+/// dictionary for `offset` bytes and rejects an empty history.
+#[test]
+fn zero_length_sequence_does_not_repeat_and_consumes_no_literals() {
+    use crate::blocks::sequence_section::Sequence;
+    use crate::decoding::scratch::DecoderScratch;
+    use crate::decoding::sequence_execution::execute_sequences;
+
+    let mut scratch = DecoderScratch::new(1 << 17);
+    scratch.offset_hist = [4, 8, 16];
+    // `of == 1` with no literals takes `scratch[1] == 8`, deliberately larger than the empty
+    // output buffer. `ll == 0` and `ml == 0` are the exact equality of both `> 0` guards.
+    scratch.sequences.push(Sequence {
+        ll: 0,
+        ml: 0,
+        of: 1,
+    });
+    let result = execute_sequences(&mut scratch, 1 << 17);
+    assert!(
+        result.is_ok(),
+        "zero sequence must give empty output, got: {:?}",
+        result
+    );
+    assert_eq!(0, scratch.buffer.len(), "zero sequence writes nothing");
+    assert_eq!(
+        [8, 4, 16],
+        scratch.offset_hist,
+        "rep code without literals shifts history by one position"
+    );
+}
+
+/// A sequence that consumes the literals buffer exactly must emit them and leave no tail.
+///
+/// This is the equality of `literals_copy_counter < literals_buffer.len()` (and also of the
+/// exact-fit check before the slice). Either branch at equality must produce the same "ab".
+#[test]
+fn exact_literal_consumption_leaves_no_tail() {
+    use crate::blocks::sequence_section::Sequence;
+    use crate::decoding::scratch::DecoderScratch;
+    use crate::decoding::sequence_execution::execute_sequences;
+
+    let mut scratch = DecoderScratch::new(1 << 17);
+    scratch.offset_hist = [1, 4, 8];
+    scratch.literals_buffer.extend_from_slice(b"ab");
+    scratch.sequences.push(Sequence {
+        ll: 2,
+        ml: 0,
+        of: 4,
+    });
+    execute_sequences(&mut scratch, 1 << 17).expect("literals exactly the size of the buffer");
+    assert_eq!(b"ab", &scratch.buffer.drain()[..]);
+    assert_eq!(
+        [1, 1, 4],
+        scratch.offset_hist,
+        "new offset shifts history both with literals and without a match"
+    );
+}
+
+/// Rep-code 2 with literals rotates only two history slots: slot 2 stays untouched.
+#[test]
+fn offset_history_with_literals_rep_two_rotates_two_slots() {
+    use crate::decoding::sequence_execution::do_offset_history;
+
+    let mut history = [10, 20, 30];
+    assert_eq!(20, do_offset_history(2, 1, &mut history));
+    assert_eq!(
+        [20, 10, 30],
+        history,
+        "with literals, rep code 2 shifts only head and the second slot"
+    );
+}
+
+/// Rep-code 2 without literals reads slot 2 and rotates all three history slots.
+///
+/// The arm is textually identical to the `_` arm, so deleting it is an equivalent mutant; the
+/// test still pins the exact values the branch produces.
+#[test]
+fn offset_history_without_literals_rep_two_rotates_all_three() {
+    use crate::decoding::sequence_execution::do_offset_history;
+
+    let mut history = [10, 20, 30];
+    assert_eq!(30, do_offset_history(2, 0, &mut history));
+    assert_eq!(
+        [30, 10, 20],
+        history,
+        "without literals, rep code 2 reads the third slot and shifts all three"
+    );
+}
+
 /// The frame-header descriptor's own accessors, and the two header reads that reject input.
 ///
 /// `FrameDescriptor` is a byte with six named bits and two derived field widths. Every branch
@@ -2449,6 +2543,211 @@ fn literal_decoding_types_and_guards() {
         err.is_err(),
         "four streams without a transitions table must be an error"
     );
+}
+
+/// The one-stream literals path must agree byte-for-byte with the canonical table and reject a
+/// padding run that crosses the one-byte limit.
+///
+/// The `skipped_bits` counter is walked one bit at a time, so the boundary is exact: seven zero
+/// bits followed by the marker are legal (eight skipped bits), while eight zero bits followed by
+/// the marker are nine skipped bits and must be refused. The golden stream also pins the decoded
+/// byte order (`[1, 2, 0]`) rather than merely succeeding.
+#[test]
+fn literals_single_stream_huffman_output_and_padding_boundaries() {
+    use crate::blocks::literals_section::{LiteralsSection, LiteralsSectionType};
+    use crate::decoding::errors::DecompressLiteralsError;
+    use crate::decoding::literals_section_decoder::decode_literals;
+    use crate::decoding::scratch::HuffmanScratch;
+
+    let section = |regenerated_size: u32, compressed_size: u32| {
+        let mut section = LiteralsSection::new();
+        section.ls_type = LiteralsSectionType::Treeless;
+        section.regenerated_size = regenerated_size;
+        section.compressed_size = Some(compressed_size);
+        section.num_streams = Some(1);
+        section
+    };
+
+    // Weights [2, 1] give max_num_bits = 2 and canonical codes: 00 -> 1, 01 -> 2, 1 -> 0.
+    // Read order is padding "00", marker "1", then data "00" "01" "1" = 0b00100011.
+    let mut scratch = HuffmanScratch::new();
+    scratch.table.build_from_weights(&[2, 1]).unwrap();
+    let mut target = Vec::new();
+    assert_eq!(
+        1,
+        decode_literals(&section(3, 1), &mut scratch, &[0x23], &mut target).unwrap()
+    );
+    assert_eq!(&[1, 2, 0], &target[..]);
+
+    // Seven zero padding bits plus the marker fill the last byte exactly: accepted with an empty
+    // literal output, so the counter must stop at 8 rather than reject 7 zeros.
+    let mut scratch = HuffmanScratch::new();
+    scratch.table.build_from_weights(&[1]).unwrap();
+    let mut target = Vec::new();
+    assert_eq!(
+        1,
+        decode_literals(&section(0, 1), &mut scratch, &[0x01], &mut target).unwrap()
+    );
+    assert!(target.is_empty());
+
+    // Eight zeros before the marker mean 9 skipped bits: one bit past what a single padding byte
+    // can hold. The exact error pins both the increment and the `> 8` stop condition.
+    let mut scratch = HuffmanScratch::new();
+    scratch.table.build_from_weights(&[1]).unwrap();
+    let mut target = Vec::new();
+    let result = decode_literals(&section(0, 2), &mut scratch, &[0x80, 0x00], &mut target);
+    match result {
+        Err(DecompressLiteralsError::ExtraPadding { skipped_bits }) => {
+            assert_eq!(9, skipped_bits);
+        }
+        other => panic!(
+            "expected ExtraPadding {{ skipped_bits: 9 }}, got {:?}",
+            other
+        ),
+    }
+}
+
+/// The four-stream literals path: jump-table and stream-length boundaries, padding in each
+/// stream, the exact final-state check, and a golden four-stream decode.
+///
+/// The six-byte jump table is checked with `< 6`, so exactly six bytes must pass that guard and
+/// fall through to the stream-length check. An input whose stream bytes are exactly `jump3` long
+/// is the `source.len() == jump3` boundary: the guard accepts equality and decoding reaches
+/// stream one. A close stream that overshoots `-max_num_bits` must report the negative expected
+/// value, and the valid streams pin the exact output ordering.
+#[test]
+fn literals_four_stream_jump_header_and_padding_boundaries() {
+    use crate::blocks::literals_section::{LiteralsSection, LiteralsSectionType};
+    use crate::decoding::errors::DecompressLiteralsError;
+    use crate::decoding::literals_section_decoder::decode_literals;
+    use crate::decoding::scratch::HuffmanScratch;
+
+    let section = |regenerated_size: u32, compressed_size: u32| {
+        let mut section = LiteralsSection::new();
+        section.ls_type = LiteralsSectionType::Treeless;
+        section.regenerated_size = regenerated_size;
+        section.compressed_size = Some(compressed_size);
+        section.num_streams = Some(4);
+        section
+    };
+    let source = |deltas: [u16; 3], streams: &[u8]| {
+        let mut source = Vec::new();
+        for delta in deltas {
+            source.extend_from_slice(&delta.to_le_bytes());
+        }
+        source.extend_from_slice(streams);
+        source
+    };
+
+    // Exactly six bytes remain after the table: the jump header alone. The `< 6` guard is false,
+    // so the failure is the missing stream bytes (jump1 + jump2 + jump3 = 3), not the jump header.
+    let mut scratch = HuffmanScratch::new();
+    scratch.table.build_from_weights(&[1]).unwrap();
+    let bytes = source([1, 1, 1], &[]);
+    assert_eq!(6, bytes.len());
+    let mut target = Vec::new();
+    let result = decode_literals(
+        &section(0, bytes.len() as u32),
+        &mut scratch,
+        &bytes,
+        &mut target,
+    );
+    match result {
+        Err(DecompressLiteralsError::MissingBytesForLiterals { got, needed }) => {
+            assert_eq!(0, got);
+            assert_eq!(3, needed);
+        }
+        other => panic!(
+            "expected MissingBytesForLiterals {{ got: 0, needed: 3 }}, got {:?}",
+            other
+        ),
+    }
+
+    // Three one-byte streams make `source.len() == jump3` exactly (3 == 3). The guard must accept
+    // equality and decode stream one, whose final symbol overshoots the table depth by one bit.
+    let mut scratch = HuffmanScratch::new();
+    scratch.table.build_from_weights(&[2, 1]).unwrap();
+    let bytes = source([1, 1, 1], &[0x02, 0x01, 0x01]);
+    let mut target = Vec::new();
+    let result = decode_literals(
+        &section(0, bytes.len() as u32),
+        &mut scratch,
+        &bytes,
+        &mut target,
+    );
+    match result {
+        Err(DecompressLiteralsError::BitstreamReadMismatch { read_til, expected }) => {
+            assert_eq!(-3, read_til);
+            assert_eq!(-2, expected);
+        }
+        other => panic!(
+            "expected BitstreamReadMismatch {{ read_til: -3, expected: -2 }}, got {:?}",
+            other
+        ),
+    }
+
+    // The first of four streams has eight zero bits before its marker. Refused at 9 skipped bits
+    // inside the four-stream loop, with valid streams behind it.
+    let mut scratch = HuffmanScratch::new();
+    scratch.table.build_from_weights(&[1]).unwrap();
+    let bytes = source([2, 2, 2], &[0x80, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01]);
+    let mut target = Vec::new();
+    let result = decode_literals(
+        &section(0, bytes.len() as u32),
+        &mut scratch,
+        &bytes,
+        &mut target,
+    );
+    match result {
+        Err(DecompressLiteralsError::ExtraPadding { skipped_bits }) => {
+            assert_eq!(9, skipped_bits);
+        }
+        other => panic!(
+            "expected ExtraPadding {{ skipped_bits: 9 }}, got {:?}",
+            other
+        ),
+    }
+
+    // Table [2, 1] (max_num_bits = 2) with one remaining data bit: the final symbol consumes two
+    // bits, leaving -3 instead of -2. The reported expected value is the negated table depth.
+    let mut scratch = HuffmanScratch::new();
+    scratch.table.build_from_weights(&[2, 1]).unwrap();
+    let bytes = source([1, 1, 1], &[0x02, 0x01, 0x01, 0x01]);
+    let mut target = Vec::new();
+    let result = decode_literals(
+        &section(0, bytes.len() as u32),
+        &mut scratch,
+        &bytes,
+        &mut target,
+    );
+    match result {
+        Err(DecompressLiteralsError::BitstreamReadMismatch { read_til, expected }) => {
+            assert_eq!(-3, read_til);
+            assert_eq!(-2, expected);
+        }
+        other => panic!(
+            "expected BitstreamReadMismatch {{ read_til: -3, expected: -2 }}, got {:?}",
+            other
+        ),
+    }
+
+    // Four valid streams of 0x23 each decode to [1, 2, 0]; the returned count covers the six
+    // jump-table bytes and the four stream bytes.
+    let mut scratch = HuffmanScratch::new();
+    scratch.table.build_from_weights(&[2, 1]).unwrap();
+    let bytes = source([1, 1, 1], &[0x23, 0x23, 0x23, 0x23]);
+    let mut target = Vec::new();
+    assert_eq!(
+        10,
+        decode_literals(
+            &section(12, bytes.len() as u32),
+            &mut scratch,
+            &bytes,
+            &mut target
+        )
+        .unwrap()
+    );
+    assert_eq!(&[1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0], &target[..]);
 }
 
 /// Scratch state transfer from a dictionary, and `reset` dropping all of it.
@@ -4337,3 +4636,5 @@ mod dictionary_is_searched {
 
 #[cfg(test)]
 mod frame_decoder_edges;
+#[cfg(test)]
+mod frame_format;

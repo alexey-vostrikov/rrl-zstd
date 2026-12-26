@@ -271,6 +271,47 @@ mod tests {
         header.serialize(&mut serialized_header);
     }
 
+    /// The FCS width thresholds are the reference's own: `256`, `65536 + 256` and
+    /// `0xFFFFFFFF`. The middle one is not the smallest two-byte value: `single_segment`
+    /// frames of 65 536 through 65 791 bytes still use the two-byte form, which stores
+    /// `value - 256`, and only 65 792 switches to four bytes. A round trip cannot see a
+    /// wrong threshold by itself, because the writer and the descriptor both follow the
+    /// same width; the golden bytes pin the descriptor flag and the field length.
+    #[test]
+    fn fcs_width_boundaries_use_the_reference_thresholds() {
+        use super::FrameHeader;
+        use alloc::vec::Vec;
+
+        // (content size, descriptor byte, content-size field bytes)
+        let cases: [(u64, u8, &[u8]); 6] = [
+            // One below and at the mutated `65536 - 256` boundary: both are two-byte.
+            (65_279, 0x60, &[0xFF, 0xFD]),
+            (65_280, 0x60, &[0x00, 0xFE]),
+            // The reference's real boundary is 65 536 + 256 = 65 792.
+            (65_536, 0x60, &[0x00, 0xFF]),
+            (65_791, 0x60, &[0xFF, 0xFF]),
+            (65_792, 0xA0, &[0x00, 0x01, 0x01, 0x00]),
+            // The eight-byte form starts at 0xFFFFFFFF; one below stays four bytes.
+            (0xFFFF_FFFE, 0xA0, &[0xFE, 0xFF, 0xFF, 0xFF]),
+        ];
+
+        for (size, descriptor, fcs) in cases {
+            let header = FrameHeader {
+                frame_content_size: Some(size),
+                single_segment: true,
+                content_checksum: false,
+                dictionary_id: None,
+                window_size: None,
+            };
+            let mut encoded = Vec::new();
+            header.serialize(&mut encoded);
+            let mut expected = Vec::new();
+            expected.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD, descriptor]);
+            expected.extend_from_slice(fcs);
+            assert_eq!(expected, encoded, "size {size}: header bytes");
+        }
+    }
+
     /// Every field the header writes, read back by the parser that consumes it.
     ///
     /// The two existing tests cover one combination - single segment, no checksum, no dictionary,

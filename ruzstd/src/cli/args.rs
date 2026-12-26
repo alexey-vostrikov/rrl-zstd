@@ -1128,32 +1128,34 @@ mod tests {
     /// touched, and they must never be reported as merely noted.
     #[test]
     fn the_longest_supported_window_is_accepted() {
-        // `--long` alone is the reference's window log 27, and the matcher builds that many blocks
-        // (`MAX_WINDOW_BLOCKS`), so the flag has to be accepted rather than refused as it was while
-        // the cap still said 21. `--long=28` is the first value beyond it and is pinned as refused
-        // by `frame_changing_keys_are_refused`.
-        for text in ["--long", "--long=27"] {
+        // The ceiling is the format's, `ZSTD_WINDOWLOG_MAX_64` = 31: the window descriptor carries
+        // an exponent up to 31 and the matcher builds 16 384 blocks, which is exactly that. Two
+        // earlier caps here (21, then 27) were "the widest the table asks for" rather than the
+        // widest the format allows, and each refused a window the reference accepts.
+        for (text, expected) in [
+            ("--long", 27),
+            ("--long=27", 27),
+            ("--long=30", 30),
+            ("--long=31", 31),
+        ] {
             let options = parse([std::ffi::OsString::from(text), "f".into()]).expect("accepted");
-            assert_eq!(Some(27), options.long, "{text} must set the window");
+            assert_eq!(Some(expected), options.long, "{text} must set the window");
             assert!(options.unsupported.is_empty(), "{} must not be noted", text);
         }
+        // `--long=32` is beyond the format and stays refused, by name.
+        let refused = parse(["--long=32".into(), "f".into()]).expect("parsed");
+        assert_eq!(None, refused.long, "a refused window must not be set");
+        assert_eq!(1, refused.unsupported.len());
     }
 
     #[test]
     fn frame_changing_keys_are_refused() {
         #[allow(unused_mut)]
         let mut cases: Vec<(Vec<&str>, &str)> = vec![
-            (vec!["--long=28", "f"], "--long"),
+            (vec!["--long=32", "f"], "--long"),
             (vec!["--adapt", "f"], "--adapt"),
             (vec!["-B1024", "f"], "-B"),
             (vec!["--rsyncable", "f"], "--rsyncable"),
-            (vec!["--compress-literals", "f"], "--compress-literals"),
-            (
-                vec!["--no-compress-literals", "f"],
-                "--no-compress-literals",
-            ),
-            (vec!["--stream-size=100", "f"], "--stream-size"),
-            (vec!["--size-hint=1000", "f"], "--size-hint"),
             (vec!["-D", "dict", "f"], "-D"),
         ];
         // `--format=gzip` and `--format=lz4` are only refusable when their feature is compiled out;

@@ -8508,12 +8508,12 @@ mod bt_tree {
         // so the first two inserts find an empty tree and advance by one.
         assert_eq!(
             1,
-            tree.insert_bt1(&data, 0, 32, MIN_MATCH_LEN),
+            tree.insert_bt1(&data, 0, 32, MIN_MATCH_LEN, data.len()),
             "the first insertion"
         );
         assert_eq!(
             1,
-            tree.insert_bt1(&data, 1, 32, MIN_MATCH_LEN),
+            tree.insert_bt1(&data, 1, 32, MIN_MATCH_LEN, data.len()),
             "the second candidate is position 0"
         );
 
@@ -8522,7 +8522,7 @@ mod bt_tree {
         // is the skip.
         assert_eq!(
             4085,
-            tree.insert_bt1(&data, 2, 32, MIN_MATCH_LEN),
+            tree.insert_bt1(&data, 2, 32, MIN_MATCH_LEN, data.len()),
             "skipping over the block tail"
         );
     }
@@ -8600,13 +8600,46 @@ mod bt_tree {
         // Not a frame, so there is no reserved prefix: positions 0 and 1 are ordinary data here. The
         // reference's `dictLimit` is 0 in exactly this situation.
         tree.dict_limit = 0;
-        tree.update_tree(&data, 41, 8, MIN_MATCH_LEN);
+        tree.update_tree(&data, 41, 8, MIN_MATCH_LEN, data.len());
 
         assert_eq!(
             Some((40, 40)),
             tree.best_match_within(&data, 41, data.len(), 8, MIN_MATCH_LEN),
             "the second repetition of a one in full"
         );
+    }
+
+    /// The descent stops at the end it is given, not at the end of the buffer.
+    ///
+    /// `ZSTD_insertBt1` and `ZSTD_insertDUBT1` both take the caller's `iend`, and inside
+    /// `ZSTD_ldm_blockCompress` that is the end of the literal segment. Counting to the end of the
+    /// whole buffer instead let a descent run past the segment, find a longer common prefix than the
+    /// segment allowed, and link a child the reference leaves empty - at level 13 on the 8 MiB
+    /// fixture that cost the tree its parity and, with it, the frame.
+    ///
+    /// The two runs below differ only in the bound: the same forty-byte run is behind the cursor,
+    /// nineteen bytes of it are visible to the first and all forty to the second.
+    #[test]
+    fn the_descent_counts_only_up_to_the_end_it_is_given() {
+        let mut data: alloc::vec::Vec<u8> = alloc::vec![b'|'];
+        let unit: alloc::vec::Vec<u8> = (0..40u8).map(|i| 0x20 + i).collect();
+        data.extend_from_slice(&unit);
+        data.extend_from_slice(&unit);
+        assert_eq!(81, data.len(), "the input the number was taken on");
+
+        let mut tree = BtTree::new(8, 8, 1 << 16, 16);
+        tree.prepare();
+        tree.dict_limit = 0;
+
+        // Position 41 is the second copy of the unit, position 1 the first.
+        let (bounded, _) = tree.descend(&data, 41, 1, 8, 0, 60);
+        let (whole, _) = tree.descend(&data, 41, 1, 8, 0, data.len());
+
+        assert_eq!(
+            19, bounded,
+            "a limit of 60 leaves nineteen bytes after the cursor"
+        );
+        assert_eq!(40, whole, "the whole buffer yields forty");
     }
 
     /// The tree searches a bucket that is 41 entries deep, and the stream it produces is

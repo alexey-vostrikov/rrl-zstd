@@ -1787,6 +1787,71 @@ pub(crate) fn derive_block_splits(
 }
 
 #[cfg(test)]
+mod literal_estimate_depth {
+    use super::estimate_literals;
+    use crate::encoding::parameters::Strategy;
+    use crate::huff0::huff0_encoder::HuffmanTable;
+    use alloc::vec::Vec;
+
+    /// The 2 065-literal chunk of the 8 MiB fixture's 89th block, where the depth probe and the
+    /// cheap estimate disagree - the only witness this crate has of the two paths pricing
+    /// differently at the same size.
+    const CHUNK: &[u8] = include_bytes!("../../../tests/fixtures/literal-chunk-depth-2065.bin");
+
+    fn price_of(table: &HuffmanTable, literals: &[u8]) -> usize {
+        let mut counts = [0u32; 256];
+        for &byte in literals {
+            counts[byte as usize] += 1;
+        }
+        let header = 3 + usize::from(literals.len() >= 1024) + usize::from(literals.len() >= 16384);
+        let payload = table.estimated_compressed_size(&counts);
+        let description = table.description_len().unwrap_or(usize::MAX);
+        description + payload + if literals.len() < 256 { 0 } else { 6 } + header
+    }
+
+    /// `ZSTD_buildBlockEntropyStats` passes `HUF_flags_optimalDepth` from `btultra` up
+    /// (`zstd_compress.c:3775`, `huf.h:117`), so the estimator probes the depth there exactly as
+    /// the encoder does. The cheap path is not a substitute: on this chunk it prices 1 401 where
+    /// the probe prices 1 400.
+    ///
+    /// Why one byte matters: the estimate feeds
+    /// `estimatedFirstHalfSize + estimatedSecondHalfSize < estimatedOriginalSize`, and on this
+    /// block the halves came to 30 854 either way while the whole came to 30 855 with the cheap
+    /// table and 30 854 with the probe. One byte decided a split, the reference kept the block
+    /// whole, and the frame came out 17 bytes larger at level 19 on the 8 MiB fixture.
+    #[test]
+    fn the_estimate_uses_the_depth_the_encoder_would() {
+        let literals: Vec<u8> = CHUNK.to_vec();
+        let optimal = HuffmanTable::build_from_data_optimal(&literals);
+        let cheap = HuffmanTable::build_from_data(&literals);
+
+        // The premise: on this chunk the two tables differ, and the cheap one is the larger.
+        assert_eq!(
+            cheap.description_len(),
+            Some(69),
+            "description of the cheap table"
+        );
+        assert_eq!(
+            optimal.description_len(),
+            Some(62),
+            "description of the search table"
+        );
+        assert_eq!(price_of(&cheap, &literals), 1401, "cheap estimate");
+        assert_eq!(price_of(&optimal, &literals), 1400, "search estimate");
+
+        assert_eq!(
+            estimate_literals(&literals, None, Strategy::BtUltra2, true),
+            1400,
+            "from btultra on, the estimate must use a depth-search table"
+        );
+        assert_eq!(
+            estimate_literals(&literals, None, Strategy::Lazy { depth: 2 }, true),
+            1401,
+            "below btultra there is no search, and the estimate stays on the cheap table"
+        );
+    }
+}
+#[cfg(test)]
 mod table_choice {
     use super::{choose_table, FseTableMode, SeqCode};
     use crate::fse::fse_encoder::build_table_from_data;
@@ -2028,6 +2093,7 @@ mod section_direct {
             sequences: Vec::new(),
             codes: Vec::new(),
             src_size: None,
+            compressed_literals: true,
         }
     }
 

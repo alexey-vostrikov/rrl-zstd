@@ -738,6 +738,110 @@ mod tests {
         }
     }
 
+    /// `--no-content-size`: the header states no size, and loses `singleSegment` with it.
+    ///
+    /// The reference computes `singleSegment = contentSizeFlag && (windowSize >= pledgedSrcSize)`,
+    /// so the two move together. This matters beyond the header: a single-segment frame declares no
+    /// window and the decoder allocates the content size instead, so claiming one while dropping
+    /// the size field is a frame the decoder cannot size.
+    #[test]
+    fn the_content_size_flag_moves_the_header_and_single_segment_together() {
+        let data = vec![7u8; 1024];
+        let header_flags = |content_size: bool| {
+            let mut output: Vec<u8> = Vec::new();
+            let mut compressor = FrameCompressor::with_source_size(
+                super::CompressionLevel::Default,
+                data.len() as u64,
+            );
+            compressor.set_content_size(content_size);
+            compressor.set_source(data.as_slice());
+            compressor.set_drain(&mut output);
+            compressor.compress();
+            // Frame header descriptor: bit 5 is `singleSegment`, bits 6-7 the size-field width.
+            (output[4] >> 5) & 1
+        };
+        assert_eq!(
+            1,
+            header_flags(true),
+            "with a content size, the frame is single-segment"
+        );
+        assert_eq!(
+            0,
+            header_flags(false),
+            "--no-content-size must also clear singleSegment"
+        );
+    }
+
+    /// The hash-chain search produces a decodable frame on an input that spans two blocks.
+    ///
+    /// The chain is only reachable above a 14-bit window through `--no-row-match-finder`: every
+    /// level's own row answers "row finder" there, so the default path never runs this code and
+    /// nothing caught what it did. `hc_candidate_at` handed the search a block-relative cursor
+    /// where every table is absolute, which coincides for the first block and is wrong from the
+    /// second on - the chain hashed from the window's first byte instead of the cursor and returned
+    /// offsets that pointed at nothing. The frame came out truncated: 262 144 bytes at level 5 gave
+    /// 38 762 bytes that both decoders rejected with "premature end", against 65 910 once the
+    /// conversion was added.
+    ///
+    /// Two blocks exactly: one block does not reproduce it, and every block past the second costs
+    /// 128 KiB of debug-build compression for no new code path.
+    #[test]
+    fn the_hash_chain_round_trips_across_a_block_boundary() {
+        let block = super::super::match_generator::SLICE_SIZE;
+        // Text-like rather than a single repeating alphabet: an input that compresses to a handful
+        // of long matches never consults the chain in the second block, and the bug then hides.
+        let words = [
+            "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta",
+        ];
+        let mut data: Vec<u8> = Vec::with_capacity(2 * block);
+        let mut i = 0usize;
+        while data.len() < 2 * block {
+            let word = words[i % words.len()];
+            data.extend_from_slice(word.as_bytes());
+            if i.is_multiple_of(7) {
+                // Digits without `alloc::string::ToString`, which this module does not import.
+                let mut digits = [0u8; 20];
+                let mut at = digits.len();
+                let mut value = i;
+                loop {
+                    at -= 1;
+                    digits[at] = b'0' + (value % 10) as u8;
+                    value /= 10;
+                    if value == 0 {
+                        break;
+                    }
+                }
+                data.extend_from_slice(&digits[at..]);
+            }
+            data.push(b' ');
+            if i.is_multiple_of(40) {
+                data.push(b'\n');
+            }
+            i += 1;
+        }
+        data.truncate(2 * block);
+        let mut output: Vec<u8> = Vec::new();
+        let mut compressor = FrameCompressor::with_source_size(
+            super::CompressionLevel::numeric(5),
+            data.len() as u64,
+        );
+        compressor.set_row_match_finder(Some(false));
+        compressor.set_source(data.as_slice());
+        compressor.set_drain(&mut output);
+        compressor.compress();
+
+        let mut decoder = crate::decoding::StreamingDecoder::new(output.as_slice())
+            .expect("the frame must be read by its own decoder");
+        let mut round: Vec<u8> = Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut round).expect("the frame must decompress");
+        assert_eq!(data, round, "the chain must return the same bytes");
+        // Pinned: with the block-relative cursor this input compressed to a frame that the debug
+        // assertion in `debug_check_match` rejects outright ("match at offset … does not describe
+        // the data"), and in a release build to one whose second block is written from the wrong
+        // positions. 10 613 is what the corrected conversion produces.
+        assert_eq!(10_613, output.len(), "frame size of the chained path");
+    }
+
     /// A source larger than eight blocks must not trip the window guard.
     ///
     /// `CompressionParameters::for_size` returns sixteen blocks for a large source since the

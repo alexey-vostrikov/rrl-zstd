@@ -916,6 +916,9 @@ fn huffman() {
     assert_eq!(table.codes[5], (1, 4));
 }
 
+/// `huf_optimal_table_log` lowers the table log for a short source from the source-size
+/// bound, not from the alphabet. A power of two is where `src_size - 1` and `src_size` differ:
+/// `highbit32(1023) = 9` asks for 8 bits, and shifting that one byte either way asks for 9.
 #[test]
 fn the_optimal_table_log_answers_the_source_size() {
     assert_eq!(8, huf_optimal_table_log(1024, 15));
@@ -925,6 +928,10 @@ fn the_optimal_table_log_answers_the_source_size() {
     // A one-byte source is RLE and the alphabet bound is the floor.
     assert_eq!(5, huf_optimal_table_log(1, 0));
 }
+
+/// The optimal-depth probe walks `min_table_log ..= 11` and keeps the table with the smallest
+/// `description + payload`. On a skewed input it must land on this table, not on a different
+/// depth the probe's bookkeeping would pick if its comparisons drifted.
 #[test]
 fn the_optimal_probe_builds_the_skewed_table() {
     let mut data = alloc::vec::Vec::new();
@@ -957,6 +964,12 @@ fn the_optimal_probe_builds_the_skewed_table() {
         table.codes
     );
 }
+
+/// `HUF_getNbBitsFromCTable`: the code length the optimal parser prices a symbol with.
+///
+/// `huffman` asserts the `(code, length)` pairs themselves, but nothing read the accessor, so
+/// replacing its body with `0` or `1` survived the whole suite: a flat cost only changes which
+/// sequences the parser prefers, never whether the frame decodes.
 #[test]
 fn the_code_length_accessor_agrees_with_the_table() {
     let table = HuffmanTable::build_from_weights(&[2, 2, 2, 1, 1]);
@@ -973,6 +986,11 @@ fn the_code_length_accessor_agrees_with_the_table() {
         "a symbol the table does not name has no code length"
     );
 }
+
+/// `HuffmanTable::validate`: the table has to answer the histogram, not just itself.
+///
+/// Two independent rules and a length check are joined by `&&`, and nothing called the
+/// predicate, so `-> false`, `-> true` and `&&` -> `||` all survived.
 #[test]
 fn validate_answers_the_histogram_it_is_given() {
     let table = HuffmanTable::build_from_weights(&[2, 2, 2, 1, 1]);
@@ -1001,6 +1019,15 @@ fn validate_answers_the_histogram_it_is_given() {
         "an empty histogram asks for nothing"
     );
 }
+
+/// Exactly 128 weights still go through the raw packing: the header is `128 + 127 = 255`, the
+/// last value the one-byte field can hold. `weights.len() > 128` -> `>=` sends this case to the
+/// FSE description instead, which no test looked at because every table it wrote was shorter.
+///
+/// The description drops the last weight (the decoder implies it), so a 129-symbol table is
+/// what gives the writer 128 weights. The first 128 are all 1, so an FSE description of them
+/// would be degenerate and the writer must fall back to the raw nibbles; the last one, 8, makes
+/// the Kraft sum `128 * 1 + 2^7 = 256`, a full code.
 #[test]
 fn exactly_128_written_weights_still_fit_the_raw_description() {
     let mut weights = alloc::vec![1usize; 128];
@@ -1015,6 +1042,7 @@ fn exactly_128_written_weights_still_fit_the_raw_description() {
     assert_eq!(255, bytes[0], "128 weights are named as 128 + 127");
     assert_eq!(65, bytes.len(), "one header byte plus 128 four-bit weights");
 }
+
 /// Distributes weights that add up to a clean power of two
 #[cfg(test)]
 fn distribute_weights(amount: usize) -> Vec<usize> {

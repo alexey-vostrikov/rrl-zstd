@@ -2585,6 +2585,14 @@ impl BtTree {
             if dict_index <= bt_low {
                 break;
             }
+            // No later candidate can beat a match that already reaches the end of the source.
+            // The reference reads the byte after `matchLength` from its padded input buffer; this
+            // port has no such padding, so the descent stops here. Without the guard a dictionary
+            // match of exactly `iend - curr` bytes that did not improve `best_length` indexed
+            // `data[c_rel]` one past the block and panicked.
+            if curr + match_length >= iend {
+                break;
+            }
             let m_rel = dict_index + match_length - self.base;
             let c_rel = curr + match_length - self.base;
             if data[m_rel] < data[c_rel] {
@@ -13016,6 +13024,7 @@ mod dictionary_repeat {
         );
     }
 }
+
 #[cfg(test)]
 mod greedy_golden {
     use super::fast_strategy::digest;

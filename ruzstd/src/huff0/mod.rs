@@ -10,7 +10,13 @@ pub mod huff0_encoder;
 ///
 /// Encodes the data with a table built from that data
 /// Decodes the result again by first decoding the table and then the data
-/// Asserts that the decoded data equals the input
+/// Asserts that the decoded data equals the input.
+///
+/// Returns the number of symbols that were round-tripped, and `0` for the inputs the
+/// helper deliberately declines (shorter than two bytes, a single repeated byte, a table
+/// the encoder cannot describe). The count is what lets a caller assert that a case was
+/// actually exercised: with the plain `()` return, every early exit here is invisible and
+/// a mutation that turns "round-trip this" into "do nothing" keeps the suite green.
 #[cfg(any(test, feature = "fuzz_exports"))]
 pub fn round_trip(data: &[u8]) -> usize {
     use crate::bit_io::{BitReaderReversed, BitWriter};

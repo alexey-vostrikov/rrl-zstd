@@ -386,6 +386,7 @@ fn calc_baseline_and_numbits(
         ((index_shifted * slice_width), num_bits as u8)
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

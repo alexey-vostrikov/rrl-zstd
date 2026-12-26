@@ -82,4 +82,42 @@ mod tests {
             0
         );
     }
+
+    /// The index has to give the same answers as the scan it replaces, for every pattern and every
+    /// body - otherwise the dictionary would change bytes for a performance fix.
+    ///
+    /// The scan compares hashes and never bytes, so this is an identity, not an approximation: the
+    /// only way it can differ is an off-by-one in the rolling update.
+    #[test]
+    fn the_index_agrees_with_the_scan() {
+        use super::WindowIndex;
+        use std::vec::Vec;
+
+        // Deterministic pseudo-random bytes, wide enough for collisions to be possible and for
+        // repeated windows to be counted more than once.
+        let body: Vec<u8> = (0..5000u32)
+            .map(|i| ((i.wrapping_mul(2654435761) >> 13) % 251) as u8)
+            .collect();
+        for width in [1usize, 2, 3, 16] {
+            let index = WindowIndex::new(&body, width);
+            for start in (0..body.len() - width).step_by(7) {
+                let pattern = &body[start..start + width];
+                assert_eq!(
+                    estimate_frequency(pattern, &body),
+                    index.count(pattern),
+                    "width {width}, position {start}"
+                );
+            }
+            // And a pattern that does not occur at all: both sides must return the same number,
+            // which is zero unless the rolling hash collides - and collisions are exactly what the
+            // scan counts too, so the identity has to hold for them as well.
+            let absent = [0xAA; 16];
+            assert_eq!(
+                estimate_frequency(&absent[..width], &body),
+                index.count(&absent[..width])
+            );
+        }
+        // A body shorter than the window has no windows to count.
+        assert_eq!(0, WindowIndex::new(&body[..2], 16).count(&body[..2]));
+    }
 }

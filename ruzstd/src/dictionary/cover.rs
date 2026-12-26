@@ -138,7 +138,7 @@ pub fn compute_epoch_info(
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_epoch_info, pick_best_segment, Context, Segment, K};
+    use super::{compute_epoch_info, pick_best_segment, Context, Segment, WindowIndex, K};
     use crate::dictionary::DictParams;
     use std::vec::Vec;
 
@@ -223,7 +223,12 @@ mod tests {
         let mut ctx = Context {
             frequencies: std::collections::HashMap::new(),
         };
-        let best = pick_best_segment(&params, &mut ctx, &collection, &collection);
+        let best = pick_best_segment(
+            &params,
+            &mut ctx,
+            &collection,
+            &WindowIndex::new(&collection, K),
+        );
 
         assert_eq!(segment_size, best.raw.len(), "segment of size segment_size");
         assert!(

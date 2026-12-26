@@ -3548,7 +3548,7 @@ fn an_interrupt_removes_the_created_output_and_exits_two() {
         .args(["-INT", &child.id().to_string()])
         .status()
         .expect("kill -INT");
-    assert!(signalled.success(), "kill -INT failed: {signalled}");
+    assert!(signalled.success(), "kill -INT failed: {}", signalled);
     let status = child.wait().expect("wait");
     assert_eq!(Some(2), status.code(), "INThandler exits 2");
     assert!(
@@ -3891,4 +3891,1080 @@ fn an_output_alias_of_the_input_is_refused_before_it_is_truncated() {
     let distinct = run(&scratch, &["-q", "-f", "-o", "other.zst", "tmp"]);
     assert_eq!(0, code(&distinct), "{}", stderr(&distinct));
     assert_eq!(original, fs::read(scratch.file("tmp")).unwrap());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mutation-debt follow-up: the progress meters, the quiet boundaries and exact arithmetic
+// ---------------------------------------------------------------------------------------------
+
+/// The compression progress line: the multi-file prefix, the 18-column name, the truncation past
+/// eighteen, the clearing sequence, the verbose byte form, and the exact ratio arithmetic.
+#[test]
+fn compress_progress_meters_carry_the_count_the_name_and_the_ratio() {
+    let scratch = Scratch::new("progress-fields");
+    scratch.input("small", 500);
+    let long18 = "a".repeat(18);
+    let long19 = "b".repeat(19);
+    fs::write(scratch.file(&long18), b"x").unwrap();
+    fs::write(scratch.file(&long19), b"x").unwrap();
+
+    // What one small frame is worth, measured through the same binary at the same level.
+    let single = run(&scratch, &["-q", "-c", "small"]);
+    assert_eq!(0, code(&single), "{}", stderr(&single));
+    let produced = single.stdout.len() as f64;
+    let share = produced / 500.0 * 100.0;
+
+    let cleared = format!("\r{:79}\r", "");
+    let three = run(
+        &scratch,
+        &[
+            "--progress",
+            "-f",
+            "-o",
+            "joined.zst",
+            &long18,
+            &long19,
+            "small",
+        ],
+    );
+    assert_eq!(0, code(&three), "{}", stderr(&three));
+    let text = stderr(&three);
+    assert!(
+        text.contains(&cleared),
+        "the meter must blank its line: {:?}",
+        text
+    );
+    assert!(
+        text.contains(&format!("Compress: 1/3 files. Current: {long18} ")),
+        "eighteen characters need no truncation and no padding: {:?}",
+        text
+    );
+    let tail = &long19[4..];
+    assert!(
+        text.contains(&format!("Compress: 2/3 files. Current: ...{tail} ")),
+        "past eighteen characters only the tail with an ellipsis remains: {:?}",
+        text
+    );
+    assert!(
+        text.contains(&format!("Compress: 3/3 files. Current: {:>18} ", "small")),
+        "a short name is padded into eighteen columns: {:?}",
+        text
+    );
+    assert!(
+        text.contains(&format!("==> {share:2.0}%")),
+        "the ratio is produced/consumed*100, not a remainder or a product: {:?}",
+        text
+    );
+
+    // A single-file run has no `Compress:` prefix.
+    let one = run(&scratch, &["--progress", "-f", "small", "-o", "one.zst"]);
+    assert_eq!(0, code(&one), "{}", stderr(&one));
+    assert!(
+        !stderr(&one).contains("Compress:"),
+        "one file needs no count prefix: {}",
+        stderr(&one)
+    );
+
+    // An empty input takes the `consumed == 0` guard: the denominator is 1, not 0.
+    fs::write(scratch.file("empty"), b"").unwrap();
+    let empty = run(&scratch, &["--progress", "-f", "empty", "-o", "empty.zst"]);
+    assert_eq!(0, code(&empty), "{}", stderr(&empty));
+    let empty_text = stderr(&empty);
+    assert!(
+        empty_text.contains("==> 1300%"),
+        "the empty frame is 13 bytes over the one-byte denominator: {:?}",
+        empty_text
+    );
+    assert!(
+        empty_text.contains("empty                :  ("),
+        "a zero-byte source has no ratio in its summary: {:?}",
+        empty_text
+    );
+
+    // The verbose form above level 3 shows raw bytes; level 3 is still scaled.
+    let big = scratch.input("big", 70_000);
+    let _ = big;
+    let scaled = run(&scratch, &["--progress", "-f", "big", "-o", "scaled.zst"]);
+    let level3 = run(&scratch, &["--progress", "-v", "-f", "big", "-o", "v3.zst"]);
+    let level4 = run(
+        &scratch,
+        &["--progress", "-vv", "-f", "big", "-o", "v4.zst"],
+    );
+    for (name, output) in [("default", &scaled), ("-v", &level3), ("-vv", &level4)] {
+        assert_eq!(0, code(output), "{name}: {}", stderr(output));
+    }
+    assert!(
+        stderr(&scaled).contains("Read:  68.4 KiB"),
+        "default sizes are scaled: {}",
+        stderr(&scaled)
+    );
+    assert!(
+        stderr(&level3).contains("Read:  68.4 KiB"),
+        "-v is still scaled: {}",
+        stderr(&level3)
+    );
+    assert!(
+        stderr(&level4).contains("Read: 70000   B"),
+        "-vv shows raw bytes: {}",
+        stderr(&level4)
+    );
+}
+
+/// The decompression meter: printed with `--progress`, its name field, the blanking sequence, and
+/// its verbose byte form at the same level boundary as the compression one.
+#[test]
+fn decompression_progress_and_verbose_bytes_are_exact() {
+    let scratch = Scratch::new("decompress-progress");
+    scratch.input("in", 70_000);
+    let packed = run(&scratch, &["-q", "-c", "in"]);
+    assert_eq!(0, code(&packed), "{}", stderr(&packed));
+    fs::write(scratch.file("in.zst"), &packed.stdout).unwrap();
+
+    let cleared = format!("\r{:79}\r", "");
+    let meter = format!("{:<20} : 68.4 KiB...     ", "in.zst");
+    for (name, args, expected) in [
+        (
+            "default",
+            vec!["-d", "--progress", "-f", "in.zst", "-o", "out"],
+            meter.clone(),
+        ),
+        (
+            "-v",
+            vec!["-d", "--progress", "-v", "-f", "in.zst", "-o", "out"],
+            meter.clone(),
+        ),
+        (
+            "-vv",
+            vec!["-d", "--progress", "-vv", "-f", "in.zst", "-o", "out"],
+            format!("{:<20} : 70000 B...     ", "in.zst"),
+        ),
+    ] {
+        let output = run(&scratch, &args);
+        assert_eq!(0, code(&output), "{name}: {}", stderr(&output));
+        let text = stderr(&output);
+        assert!(
+            text.contains(&cleared),
+            "{}: the meter must blank its line: {:?}",
+            name,
+            text
+        );
+        assert!(
+            text.contains(&expected),
+            "{}: missing decompression meter {:?} in {:?}",
+            name,
+            expected,
+            text
+        );
+        assert!(
+            text.contains(&format!("{:<20}: 70000 bytes ", "in.zst")),
+            "{}: the byte summary must remain: {:?}",
+            name,
+            text
+        );
+    }
+}
+
+/// The quiet counter gates each early error and warning line: `-q` is level 1 (still prints),
+/// `-qq` is level 0 (silent). The error shape for an already-prefixed refusal stays single.
+#[test]
+fn quiet_boundaries_gate_errors_warnings_and_refusal_shapes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new("quiet-gates");
+    scratch.input("file", 500);
+    fs::create_dir_all(scratch.file("adir")).unwrap();
+
+    // Directory argument: default says it, `-qq` says nothing.
+    let dir_default = run(&scratch, &["adir"]);
+    assert_eq!(1, code(&dir_default));
+    assert!(
+        stderr(&dir_default).contains("is a directory -- ignored"),
+        "{}",
+        stderr(&dir_default)
+    );
+    let dir_quiet = run(&scratch, &["-qq", "adir"]);
+    assert_eq!(1, code(&dir_quiet));
+    assert!(stderr(&dir_quiet).is_empty(), "{}", stderr(&dir_quiet));
+
+    // Missing input.
+    let missing_default = run(&scratch, &["absent", "-o", "out.zst"]);
+    assert_eq!(1, code(&missing_default));
+    assert!(stderr(&missing_default).contains("can't stat absent"));
+    let missing_quiet = run(&scratch, &["-qq", "absent", "-o", "out.zst"]);
+    assert_eq!(1, code(&missing_quiet));
+    assert!(
+        stderr(&missing_quiet).is_empty(),
+        "{}",
+        stderr(&missing_quiet)
+    );
+
+    // Error 11 from a parameter out of bounds: level 1 prints, level 0 is silent.
+    let error11 = run(&scratch, &["-q", "--zstd=wlog=99", "-c", "file"]);
+    assert_eq!(11, code(&error11));
+    assert!(
+        stderr(&error11).contains("zstd: error 11 : Parameter is out of bound"),
+        "{}",
+        stderr(&error11)
+    );
+    let error11_quiet = run(&scratch, &["-qq", "--zstd=wlog=99", "-c", "file"]);
+    assert_eq!(11, code(&error11_quiet));
+    assert!(
+        stderr(&error11_quiet).is_empty(),
+        "{}",
+        stderr(&error11_quiet)
+    );
+
+    // Generic per-file failure.
+    fs::write(scratch.file("junk"), b"this is not a frame at all").unwrap();
+    let junk = run(&scratch, &["-q", "-d", "junk", "-o", "junk.out"]);
+    assert_eq!(1, code(&junk));
+    assert!(
+        stderr(&junk).contains("unsupported format"),
+        "{}",
+        stderr(&junk)
+    );
+    let junk_quiet = run(&scratch, &["-qq", "-d", "junk", "-o", "junk2.out"]);
+    assert_eq!(1, code(&junk_quiet));
+    assert!(stderr(&junk_quiet).is_empty(), "{}", stderr(&junk_quiet));
+
+    // A refusal that already starts with `zstd: ` is not prefixed a second time.
+    let alias = run(&scratch, &["-q", "-f", "-o", "file", "file"]);
+    assert_eq!(1, code(&alias));
+    let alias_text = stderr(&alias);
+    assert!(
+        alias_text.starts_with("zstd: Refusing to open an output file"),
+        "{:?}",
+        alias_text
+    );
+    assert!(
+        !alias_text.contains("file: zstd:"),
+        "the refusal was prefixed twice: {:?}",
+        alias_text
+    );
+
+    // A directory the walk cannot read warns at default, says nothing at `-qq`, and does not fail.
+    let locked = scratch.file("locked");
+    fs::create_dir_all(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let walked = run(&scratch, &["-f", "-r", "locked"]);
+    assert_eq!(0, code(&walked), "{}", stderr(&walked));
+    assert!(
+        stderr(&walked).contains("Cannot open directory 'locked'"),
+        "{}",
+        stderr(&walked)
+    );
+    let walked_quiet = run(&scratch, &["-qq", "-f", "-r", "locked"]);
+    assert_eq!(0, code(&walked_quiet));
+    assert!(
+        stderr(&walked_quiet).is_empty(),
+        "{}",
+        stderr(&walked_quiet)
+    );
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // A symlink inside a walked tree is skipped with a warning, silenced by `-qq`.
+    let linked = scratch.file("linked");
+    fs::create_dir_all(&linked).unwrap();
+    fs::write(linked.join("target"), b"data").unwrap();
+    std::os::unix::fs::symlink("target", linked.join("link")).unwrap();
+    let symlink_default = run(&scratch, &["-r", "linked"]);
+    assert_eq!(0, code(&symlink_default), "{}", stderr(&symlink_default));
+    assert!(
+        stderr(&symlink_default).contains("is a symbolic link, ignoring"),
+        "{}",
+        stderr(&symlink_default)
+    );
+    fs::remove_file(linked.join("target.zst")).unwrap();
+    let symlink_quiet = run(&scratch, &["-qq", "-r", "linked"]);
+    assert_eq!(0, code(&symlink_quiet));
+    assert!(
+        stderr(&symlink_quiet).is_empty(),
+        "{}",
+        stderr(&symlink_quiet)
+    );
+}
+
+/// `--exclude-compressed` is a compression-mode filter only, and it knows all three suffixes.
+#[test]
+fn exclude_compressed_is_compression_only_and_knows_every_suffix() {
+    let scratch = Scratch::new("exclude-compressed");
+    let plain = scratch.input("plain", 400);
+    let bundled = run(&scratch, &["-q", "-c", "plain"]);
+    assert_eq!(0, code(&bundled), "{}", stderr(&bundled));
+    fs::write(scratch.file("packed.zst"), &bundled.stdout).unwrap();
+
+    // Decompression with the flag still decodes the frame; the flag must not filter the job list.
+    let decoded = run(
+        &scratch,
+        &["--exclude-compressed", "-d", "-q", "-c", "packed.zst"],
+    );
+    assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+    assert_eq!(fs::read(&plain).unwrap(), decoded.stdout);
+
+    // Without the flag a `.zst` input is compressed again, as the reference does.
+    let again = run(&scratch, &["-q", "-f", "packed.zst"]);
+    assert_eq!(0, code(&again), "{}", stderr(&again));
+    assert!(scratch.file("packed.zst.zst").exists());
+
+    // All three suffixes are excluded in a walked tree; `.zstd` and `.tzst` are not `.zst` aliases.
+    let root = scratch.file("tree");
+    fs::create_dir_all(&root).unwrap();
+    for name in ["a.zst", "b.zstd", "c.tzst", "d.bin"] {
+        fs::write(root.join(name), &bundled.stdout).unwrap();
+    }
+    let excluded = run(
+        &scratch,
+        &["-q", "-f", "-r", "--exclude-compressed", "tree"],
+    );
+    assert_eq!(0, code(&excluded), "{}", stderr(&excluded));
+    for name in ["a.zst", "b.zstd", "c.tzst"] {
+        assert!(
+            !root.join(format!("{name}.zst")).exists(),
+            "{} must be left alone",
+            name
+        );
+    }
+    assert!(
+        root.join("d.bin.zst").exists(),
+        "a non-frame name is compressed"
+    );
+}
+
+/// Benchmark errors answer to display level 1, and the multi-file summary carries exact totals and
+/// switches to raw bytes only above level 3.
+#[test]
+fn bench_error_levels_and_multi_file_summaries_are_exact() {
+    let scratch = Scratch::new("bench-summary-levels");
+    scratch.input("a", 1500);
+    scratch.input("b", 1500);
+
+    let loud = run(&scratch, &["-b", "-q", "absent"]);
+    assert_eq!(1, code(&loud));
+    assert!(
+        stderr(&loud).contains("Error 10 : cannot open file absent "),
+        "{}",
+        stderr(&loud)
+    );
+    let silent = run(&scratch, &["-b", "-qq", "absent"]);
+    assert_eq!(1, code(&silent));
+    assert!(stderr(&silent).is_empty(), "{}", stderr(&silent));
+
+    // Compress two inputs into their own outputs at level 2: only the run summary, scaled bytes.
+    let default = run(&scratch, &["-f", "a", "b"]);
+    assert_eq!(0, code(&default), "{}", stderr(&default));
+    let default_text = stderr(&default);
+    let written = fs::metadata(scratch.file("a.zst")).unwrap().len()
+        + fs::metadata(scratch.file("b.zst")).unwrap().len();
+    assert!(
+        default_text.contains(" 2 files compressed :"),
+        "{:?}",
+        default_text
+    );
+    assert!(
+        !default_text.contains("a                    :"),
+        "level 2 prints no per-file summary: {:?}",
+        default_text
+    );
+
+    // Level 3 adds the per-file lines but keeps scaled sizes.
+    let verbose = run(&scratch, &["-f", "-v", "-c", "a", "b"]);
+    assert_eq!(0, code(&verbose), "{}", stderr(&verbose));
+    let verbose_text = stderr(&verbose);
+    assert!(
+        verbose_text.contains(" 2 files compressed :"),
+        "level 3 still prints the run summary to stderr: {:?}",
+        verbose_text
+    );
+    assert!(
+        verbose_text.contains("1.46 KiB"),
+        "level 3 sizes are scaled: {:?}",
+        verbose_text
+    );
+    assert!(
+        verbose_text.contains("a                    :"),
+        "level 3 prints per-file summaries: {:?}",
+        verbose_text
+    );
+
+    // Level 4 switches both the per-file and the run summary to raw bytes.
+    let raw = run(&scratch, &["-f", "-vv", "a", "b"]);
+    assert_eq!(0, code(&raw), "{}", stderr(&raw));
+    let raw_text = stderr(&raw);
+    assert!(
+        raw_text.contains(&format!("{written:>6}   B")),
+        "the run total must be the sum of both frames, not a product: {:?}",
+        raw_text
+    );
+    assert!(
+        raw_text.contains("  1500 B"),
+        "level 4 shows raw bytes: {:?}",
+        raw_text
+    );
+
+    // `-c` at level 3 is still a level-3 run: the run summary is not lowered away.
+    let to_stdout = run(&scratch, &["-f", "-v", "-c", "a", "b"]);
+    assert!(
+        stderr(&to_stdout).contains(" 2 files compressed :"),
+        "{}",
+        stderr(&to_stdout)
+    );
+}
+
+/// `--train`'s chunk arithmetic and warning boundaries: exact multiples, last partial chunks,
+/// `--split=0`, the `total < max*8` equality, the level-3 sample warnings, and the dictionary cap.
+#[test]
+fn training_arithmetic_and_exact_boundaries() {
+    let scratch = Scratch::new("train-arith");
+    let mut four = Vec::new();
+    for index in 0..4 {
+        let name = format!("t{index}");
+        fs::write(scratch.file(&name), vec![b'a'; 20]).unwrap();
+        four.push(name);
+    }
+    // 4 files x 20 bytes, split 10: `(20-1)/10+1 = 2` -> 8 samples, above the floor of 5.
+    // A `*` for `+` counts 1 per file (4) and refuses; `+`/`/` for the `-1` count 3 per file.
+    let mut args = vec!["-q", "--train", "--split=10", "-o", "split4.dict"];
+    args.extend(four.iter().map(String::as_str));
+    let ok = run(&scratch, &args);
+    assert_eq!(0, code(&ok), "{}", stderr(&ok));
+    assert!(scratch.file("split4.dict").is_file());
+
+    // 2 files x 20 bytes at split 10 is 4 samples: below the floor, so the `-1` mutants that count
+    // 3 chunks per file would wrongly succeed.
+    let mut two_args = vec!["-q", "--train", "--split=10", "-o", "split2.dict"];
+    two_args.extend(four[..2].iter().map(String::as_str));
+    let few = run(&scratch, &two_args);
+    assert_eq!(14, code(&few), "{}", stderr(&few));
+    assert!(stderr(&few).contains("nb of samples too low"));
+
+    // `--split=0` means one file per sample, not a zero-width chunk (which would divide by zero).
+    let mut zero_args = vec!["-q", "--train", "--split=0", "-o", "split0.dict"];
+    zero_args.extend(four.iter().map(String::as_str));
+    zero_args.push("t4");
+    fs::write(scratch.file("t4"), vec![b'a'; 20]).unwrap();
+    let zero = run(&scratch, &zero_args);
+    assert_eq!(0, code(&zero), "{}", stderr(&zero));
+
+    // total == max_dict_size * 8 is not "too small": `<` must be strict.
+    let mut exact = Vec::new();
+    for index in 0..5 {
+        let name = format!("e{index}");
+        fs::write(scratch.file(&name), vec![b'b'; 32]).unwrap();
+        exact.push(name);
+    }
+    let mut boundary_args = vec!["--train", "--maxdict=20", "-o", "exact.dict"];
+    boundary_args.extend(exact.iter().map(String::as_str));
+    let boundary = run(&scratch, &boundary_args);
+    assert_eq!(0, code(&boundary), "{}", stderr(&boundary));
+    assert!(
+        !stderr(&boundary).contains("data size of samples too small"),
+        "160 bytes is exactly 20*8: {}",
+        stderr(&boundary)
+    );
+
+    // Unreadable and zero-sized samples are skipped silently at `-q`; the level-3 warnings are
+    // gated on level 3, not on level 1.
+    fs::write(scratch.file("empty-sample"), b"").unwrap();
+    let mut quiet_args = vec![
+        "-q",
+        "--train",
+        "-o",
+        "quiet.dict",
+        "absent-sample",
+        "empty-sample",
+    ];
+    quiet_args.extend(exact.iter().map(String::as_str));
+    let quiet = run(&scratch, &quiet_args);
+    assert_eq!(0, code(&quiet), "{}", stderr(&quiet));
+    assert!(
+        stderr(&quiet).is_empty(),
+        "-q must skip unreadable and empty samples silently: {:?}",
+        stderr(&quiet)
+    );
+
+    // A dictionary never exceeds `--maxdict`, even when the builder would have produced more.
+    let cap_dir = Scratch::new("train-cap");
+    let mut samples = Vec::new();
+    for index in 0..20 {
+        let name = format!("c{index}");
+        fs::write(
+            cap_dir.file(&name),
+            b"record alpha bravo charlie delta echo foxtrot golf hotel\n",
+        )
+        .unwrap();
+        samples.push(name);
+    }
+    let mut cap_args = vec!["-q", "--train", "--maxdict=64", "-o", "cap.dict"];
+    cap_args.extend(samples.iter().map(String::as_str));
+    let capped = run(&cap_dir, &cap_args);
+    assert_eq!(0, code(&capped), "{}", stderr(&capped));
+    let len = fs::metadata(cap_dir.file("cap.dict")).unwrap().len();
+    assert!(len <= 64, "the dictionary exceeded --maxdict=64: {}", len);
+}
+
+/// The gzip level mapping and the side-format close: negative levels are zlib's default 6, the top
+/// clamps at 9, and a side format still flushes and removes its source under `--rm`.
+#[test]
+fn gzip_levels_and_side_format_closing_are_observed() {
+    let scratch = Scratch::new("gzip-levels");
+    scratch.input("tmp", 200_000);
+
+    let six = run(&scratch, &["-q", "--format=gzip", "-6", "-c", "tmp"]);
+    let nine = run(&scratch, &["-q", "--format=gzip", "-9", "-c", "tmp"]);
+    let high = run(&scratch, &["-q", "--format=gzip", "-19", "-c", "tmp"]);
+    let fast = run(&scratch, &["-q", "--format=gzip", "--fast", "-c", "tmp"]);
+    for (name, out) in [
+        ("-6", &six),
+        ("-9", &nine),
+        ("-19", &high),
+        ("--fast", &fast),
+    ] {
+        assert_eq!(0, code(out), "gzip {name}: {}", stderr(out));
+    }
+    assert_ne!(
+        six.stdout, nine.stdout,
+        "levels 6 and 9 cannot collapse onto one deflate setting"
+    );
+    assert_eq!(
+        nine.stdout, high.stdout,
+        "-19 is clamped to gzip's ceiling 9"
+    );
+    assert_eq!(
+        six.stdout, fast.stdout,
+        "a negative level means zlib's default 6, not an unsigned wrap"
+    );
+
+    for format in ["gzip", "lz4", "xz"] {
+        let input = scratch.input(&format!("side-{format}"), 2048);
+        let out = scratch.file(&format!("side-{format}.packed"));
+        let level = if format == "lz4" { "-1" } else { "-3" };
+        let packed = run(
+            &scratch,
+            &[
+                "-q",
+                level,
+                "-f",
+                "--rm",
+                &format!("--format={format}"),
+                &format!("side-{format}"),
+                "-o",
+                out.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(0, code(&packed), "{format}: {}", stderr(&packed));
+        assert!(!input.exists(), "{} --rm must remove its source", format);
+        assert!(out.is_file(), "{} output must exist", format);
+    }
+}
+
+/// `--target-compressed-block-size` bounds, `--zstd=` suffix boundaries, and the adaptive window's
+/// respect for an explicit `--zstd=wlog=`.
+#[test]
+fn compression_parameter_boundaries_and_adapt_window() {
+    let scratch = Scratch::new("compress-boundaries");
+    scratch.input("data", 200_000);
+
+    // `--zstd=` suffixes: K is accepted, the exact shift limit reaches out_of_bounds (exit 11), and
+    // 4G overflows 32 bits before the shift.
+    let k = run(&scratch, &["-q", "--zstd=wlog=1K", "-c", "data"]);
+    assert_eq!(11, code(&k), "{}", stderr(&k));
+    assert!(stderr(&k).contains("Parameter is out of bound"));
+    let at_limit = run(&scratch, &["-q", "--zstd=wlog=4194303K", "-c", "data"]);
+    assert_eq!(11, code(&at_limit), "{}", stderr(&at_limit));
+    assert!(stderr(&at_limit).contains("Parameter is out of bound"));
+    let overflow = run(&scratch, &["-q", "--zstd=wlog=4G", "-c", "data"]);
+    assert_eq!(1, code(&overflow));
+    assert_eq!(
+        "error: numeric value overflows 32-bit unsigned int \n",
+        stderr(&overflow)
+    );
+
+    // Target compressed block size: 0 means unset, 131072 is the inclusive ceiling, 131073 refuses.
+    for value in ["0", "131072"] {
+        let accepted = run(
+            &scratch,
+            &[
+                "-q",
+                &format!("--target-compressed-block-size={value}"),
+                "-c",
+                "data",
+            ],
+        );
+        assert_eq!(0, code(&accepted), "{value}: {}", stderr(&accepted));
+    }
+    let refused = run(
+        &scratch,
+        &["-q", "--target-compressed-block-size=131073", "-c", "data"],
+    );
+    assert_eq!(11, code(&refused), "{}", stderr(&refused));
+    assert!(stderr(&refused).contains("Parameter is out of bound"));
+
+    // `--adapt` forces window log 23 only when neither `--long` nor `--zstd=wlog=` named one.
+    let plain = run(
+        &scratch,
+        &["-q", "--no-content-size", "--zstd=wlog=20", "-c", "data"],
+    );
+    let adaptive = run(
+        &scratch,
+        &[
+            "-q",
+            "--no-content-size",
+            "--adapt",
+            "--zstd=wlog=20",
+            "-c",
+            "data",
+        ],
+    );
+    assert_eq!(0, code(&plain), "{}", stderr(&plain));
+    assert_eq!(0, code(&adaptive), "{}", stderr(&adaptive));
+    assert_eq!(
+        plain.stdout, adaptive.stdout,
+        "--zstd=wlog=20 must win over the adaptive default 23"
+    );
+}
+
+/// `--patch-from` chooses its parameter row from source plus prefix, and an explicit `--long`
+/// suppresses the automatic-LDM note.
+#[test]
+fn patch_row_and_automatic_long_note() {
+    let scratch = Scratch::new("patch-row");
+    // Two 70 KB files: source + prefix crosses a parameter-size band that the source alone is not
+    // in. Content shares long runs so the prefix is actually a dictionary.
+    let old: Vec<u8> = (0..70_000).map(|i| (i % 251) as u8).collect();
+    let mut new = old.clone();
+    new.splice(1000..1100, vec![b'Z'; 100]);
+    fs::write(scratch.file("old"), &old).unwrap();
+    fs::write(scratch.file("new"), &new).unwrap();
+
+    // The row is the source-plus-prefix one: 70 KB alone is the <=128 KB band (`clog=15`), while
+    // 70 KB of source plus 70 KB of prefix leaves the <=256 KB row (`clog=16,mml=4`).
+    let verbose = run(
+        &scratch,
+        &["--single-thread", "-vvvv", "--patch-from=old", "-c", "new"],
+    );
+    assert_eq!(0, code(&verbose), "{}", stderr(&verbose));
+    assert!(
+        stderr(&verbose).contains("clog=16,hlog=16,slog=1,mml=4"),
+        "the patch row must be chosen for source plus prefix: {}",
+        stderr(&verbose)
+    );
+
+    let ours = run(
+        &scratch,
+        &["--single-thread", "-q", "--patch-from=old", "-c", "new"],
+    );
+    assert_eq!(0, code(&ours), "{}", stderr(&ours));
+    if let Some(reference) = reference_for(Threading::Single) {
+        let theirs = Command::new(reference)
+            .args(["--single-thread", "-q", "--patch-from=old", "-c", "new"])
+            .current_dir(&scratch.path)
+            .stdin(Stdio::null())
+            .output()
+            .expect("the reference must run");
+        assert_eq!(
+            0,
+            theirs.status.code().unwrap_or(-1),
+            "{}",
+            String::from_utf8_lossy(&theirs.stderr)
+        );
+        assert_eq!(
+            theirs.stdout, ours.stdout,
+            "the patch parameter row must include the prefix size"
+        );
+    }
+
+    // With `--long` already asked for, the automatic-LDM notice is silent even at level 2.
+    let with_long = run(
+        &scratch,
+        &[
+            "--single-thread",
+            "--patch-from=old",
+            "--long=20",
+            "-c",
+            "new",
+        ],
+    );
+    assert_eq!(0, code(&with_long), "{}", stderr(&with_long));
+    assert!(
+        !stderr(&with_long).contains("long mode automatically triggered"),
+        "--long already asked for LDM: {}",
+        stderr(&with_long)
+    );
+}
+
+/// `/dev/full` turns every flush or write error into a failed run: the counting, stdio and shared
+/// wrappers must all pass the error out rather than swallow it before the buffer is dropped.
+#[test]
+fn flush_and_write_errors_on_a_full_device_fail_the_run() {
+    let scratch = Scratch::new("dev-full");
+    scratch.input("small", 500);
+    let mut state = 0x1234_5678u32;
+    let random: Vec<u8> = (0..200_000)
+        .map(|_| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 8) as u8
+        })
+        .collect();
+    fs::write(scratch.file("random"), &random).unwrap();
+    let packed = run(&scratch, &["-q", "-c", "small"]);
+    assert_eq!(0, code(&packed), "{}", stderr(&packed));
+    fs::write(scratch.file("small.zst"), &packed.stdout).unwrap();
+
+    // A small output lives in the wrappers' buffers until the final flush.
+    let compress_flush = run(&scratch, &["-f", "small", "-o", "/dev/full"]);
+    assert_eq!(1, code(&compress_flush));
+    assert!(
+        stderr(&compress_flush).contains("cannot flush: No space left on device"),
+        "{}",
+        stderr(&compress_flush)
+    );
+    let decompress_flush = run(
+        &scratch,
+        &["-q", "-d", "-f", "small.zst", "-o", "/dev/full"],
+    );
+    assert_eq!(1, code(&decompress_flush));
+    assert!(
+        stderr(&decompress_flush).contains("cannot flush: No space left on device"),
+        "{}",
+        stderr(&decompress_flush)
+    );
+
+    // A large incompressible output fails during the write itself.
+    let compress_write = run(&scratch, &["-f", "-1", "random", "-o", "/dev/full"]);
+    assert_eq!(1, code(&compress_write));
+    assert!(
+        stderr(&compress_write).contains("cannot write the output: No space left on device"),
+        "{}",
+        stderr(&compress_write)
+    );
+
+    // The shared concatenation sink flushes in `main`, after the per-file loop.
+    let shared = run(&scratch, &["-f", "-o", "/dev/full", "small", "small"]);
+    assert_eq!(1, code(&shared));
+    assert!(
+        stderr(&shared).contains("cannot flush: No space left on device"),
+        "{}",
+        stderr(&shared)
+    );
+
+    // Side formats finish through `finish_side_format`'s explicit flush.
+    let gzip = run(
+        &scratch,
+        &["-f", "--format=gzip", "small", "-o", "/dev/full"],
+    );
+    assert_eq!(1, code(&gzip));
+    assert!(
+        stderr(&gzip).contains("cannot flush: No space left on device"),
+        "{}",
+        stderr(&gzip)
+    );
+}
+
+/// Pass-through and `-t` decide from the *job* destination: a stdin stream written to `-o` is not
+/// stdout, `-t` never copies, and a passed-through tail counts toward the summary.
+#[test]
+fn pass_through_destination_and_tail_written_are_exact() {
+    let scratch = Scratch::new("pass-through");
+    // Stdin with an explicit `-o` is a file destination, so `-f` alone does not pass through.
+    let to_file = run_in(
+        &scratch.path,
+        &["-d", "-f", "-o", "out.bin", "-"],
+        Some(b"plain text that is not a frame"),
+    );
+    assert_eq!(1, code(&to_file), "{}", stderr(&to_file));
+    assert!(
+        stderr(&to_file).contains("unsupported format"),
+        "{}",
+        stderr(&to_file)
+    );
+    assert!(!scratch.file("out.bin").exists());
+
+    // `-t --pass-through` on a short unknown file must still refuse, not copy to stdout.
+    fs::write(scratch.file("short"), b"ab").unwrap();
+    let tested = run(&scratch, &["-t", "--pass-through", "short"]);
+    assert_eq!(1, code(&tested), "{}", stderr(&tested));
+    assert!(
+        tested.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&tested.stdout)
+    );
+    assert!(
+        stderr(&tested).contains("unknown header"),
+        "{}",
+        stderr(&tested)
+    );
+
+    // A frame followed by an unknown tail: the tail is copied and its length is added to `written`.
+    let body: Vec<u8> = (0..100).map(|i| (i % 251) as u8).collect();
+    fs::write(scratch.file("body"), &body).unwrap();
+    let packed = run(&scratch, &["-q", "-c", "body"]);
+    assert_eq!(0, code(&packed), "{}", stderr(&packed));
+    let tail = b"TAIL!!";
+    let mut stream = packed.stdout.clone();
+    stream.extend_from_slice(tail);
+    fs::write(scratch.file("pack.zst"), &stream).unwrap();
+    let mixed = run(
+        &scratch,
+        &["-d", "-f", "--pass-through", "pack.zst", "-o", "mixed"],
+    );
+    assert_eq!(0, code(&mixed), "{}", stderr(&mixed));
+    let mut want = body.clone();
+    want.extend_from_slice(tail);
+    assert_eq!(want, fs::read(scratch.file("mixed")).unwrap());
+    assert!(
+        stderr(&mixed).contains("106 bytes "),
+        "the summary must include the copied tail: {}",
+        stderr(&mixed)
+    );
+}
+
+/// `stat`, `fstat`, the descriptor checks and the cleanup paths over real files: metadata follows
+/// the source into another directory, a closed stdin shifts fd 0, a read error is not EOF, and
+/// sources are closed as the run walks them.
+#[test]
+fn metadata_descriptor_and_cleanup_paths() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new("metadata-paths");
+    fs::create_dir_all(scratch.file("sub")).unwrap();
+    let input = scratch.input("in", 4096);
+    fs::set_permissions(&input, fs::Permissions::from_mode(0o600)).unwrap();
+    let old_time =
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let handle = fs::OpenOptions::new().write(true).open(&input).unwrap();
+    handle
+        .set_times(fs::FileTimes::new().set_modified(old_time))
+        .unwrap();
+    drop(handle);
+
+    // Output in a different directory takes the duplicate-pin branch.
+    let output = run(&scratch, &["-q", "-f", "in", "-o", "sub/out.zst"]);
+    assert_eq!(0, code(&output), "{}", stderr(&output));
+    let produced = fs::metadata(scratch.file("sub/out.zst")).unwrap();
+    assert_eq!(0o600, produced.permissions().mode() & 0o777);
+    assert_eq!(old_time, produced.modified().unwrap());
+
+    // With stdin closed, the source's `/proc/self/fd/0` path is still a valid descriptor.
+    let closed_stdin = Command::new("sh")
+        .args([
+            "-c",
+            "exec 0<&-; exec \"$1\" -q -f \"$2\" -o \"$3\"",
+            "sh",
+            zstd(),
+            "in",
+            "sub/closed.zst",
+        ])
+        .current_dir(&scratch.path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("the shell must run");
+    assert_eq!(
+        0,
+        closed_stdin.status.code().unwrap_or(-1),
+        "{}",
+        String::from_utf8_lossy(&closed_stdin.stderr)
+    );
+    let produced = fs::metadata(scratch.file("sub/closed.zst")).unwrap();
+    assert_eq!(0o600, produced.permissions().mode() & 0o777);
+    assert_eq!(old_time, produced.modified().unwrap());
+
+    // A read error from a regular-looking proc file must not look like EOF.
+    let read_error = run(&scratch, &["-q", "-f", "/proc/self/mem", "-o", "mem.zst"]);
+    assert_eq!(1, code(&read_error));
+    assert!(
+        stderr(&read_error).contains("cannot read the input"),
+        "{}",
+        stderr(&read_error)
+    );
+
+    // Many sources under a low descriptor ceiling: a source that is never closed leaks one fd each.
+    let mut names = Vec::new();
+    for index in 0..60 {
+        let name = format!("f{index}");
+        fs::write(scratch.file(&name), b"tiny payload").unwrap();
+        names.push(name);
+    }
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", "ulimit -n 32; exec \"$@\"", "sh", zstd(), "-q", "-f"])
+        .args(&names)
+        .current_dir(&scratch.path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let many = command.output().expect("the shell must run");
+    assert_eq!(
+        0,
+        many.status.code().unwrap_or(-1),
+        "60 sources under ulimit 32 leaked descriptors: {}",
+        String::from_utf8_lossy(&many.stderr)
+    );
+
+    // Outputs in another directory each duplicate the pinned descriptor; the copy must be closed
+    // per file, not leaked until process exit.
+    fs::create_dir_all(scratch.file("outdir")).unwrap();
+    let mut command = Command::new("sh");
+    command
+        .args([
+            "-c",
+            "ulimit -n 32; exec \"$@\"",
+            "sh",
+            zstd(),
+            "-q",
+            "-f",
+            "--output-dir-flat=outdir",
+        ])
+        .args(&names)
+        .current_dir(&scratch.path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let flat = command.output().expect("the shell must run");
+    assert_eq!(
+        0,
+        flat.status.code().unwrap_or(-1),
+        "duplicated directory descriptors leaked: {}",
+        String::from_utf8_lossy(&flat.stderr)
+    );
+
+    // A FIFO is a readable source without `-f`.
+    let fifo = scratch.file("in.fifo");
+    let status = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
+    assert!(status.success());
+    let payload = vec![0x5au8; 4096];
+    let writer_payload = payload.clone();
+    let writer_fifo = fifo.clone();
+    let writer = std::thread::spawn(move || fs::write(&writer_fifo, &writer_payload));
+    let compressed = run(&scratch, &["-q", "-f", "in.fifo", "-o", "fifo.zst"]);
+    assert_eq!(0, code(&compressed), "{}", stderr(&compressed));
+    writer
+        .join()
+        .unwrap()
+        .expect("the writer must reach the FIFO");
+    assert!(scratch.file("fifo.zst").is_file());
+}
+
+/// The magic detector's two-byte checks are conjunctions: a single matching byte is not a format.
+#[test]
+fn near_miss_two_byte_magics_are_unsupported() {
+    let scratch = Scratch::new("near-miss");
+    for (index, bytes) in [
+        [0x1fu8, 0x00, 0x00, 0x00],
+        [0x00, 0x8b, 0x00, 0x00],
+        [0xfd, 0x00, 0x00, 0x00],
+        [0x00, 0x37, 0x00, 0x00],
+        [0x5d, 0x01, 0x00, 0x00],
+        [0x00, 0x00, 0x00, 0x00],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let name = format!("m{index}");
+        fs::write(scratch.file(&name), bytes).unwrap();
+        let output = run(&scratch, &["-q", "-d", &name, "-o", "out"]);
+        assert_eq!(1, code(&output), "{bytes:02x?}: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains("unsupported format"),
+            "{bytes:02x?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+/// Ctrl-C removes the artefact through the pinned directory descriptor, not the current directory:
+/// the output lives in a subdirectory, so resolving the bare name against `AT_FDCWD` misses it.
+#[test]
+fn interrupt_removes_an_output_in_a_subdirectory_through_the_pin() {
+    let scratch = Scratch::new("interrupt-subdir");
+    fs::create_dir_all(scratch.file("sub")).unwrap();
+    scratch.input("sub/big", 16 * 1024 * 1024);
+
+    let out = "sub/out.zst";
+    let mut child = Command::new("sh")
+        .args([
+            "-c",
+            "exec \"$1\" -3 -f -o \"$2\" \"$3\"",
+            "sh",
+            zstd(),
+            out,
+            "sub/big",
+        ])
+        .current_dir(&scratch.path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !scratch.file(out).exists() && std::time::Instant::now() < deadline {
+        if child.try_wait().expect("try_wait").is_some() {
+            panic!("the run finished before it created {}", out);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(scratch.file(out).exists(), "{} was not created", out);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let signalled = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .expect("kill -INT");
+    assert!(signalled.success());
+    let status = child.wait().expect("wait");
+    assert_eq!(Some(2), status.code(), "INThandler exits 2");
+    assert!(
+        !scratch.file(out).exists(),
+        "{} must be removed through its pinned directory",
+        out
+    );
+}
+
+/// The environment's negative level is the fast axis and still passes through the resolution clamp.
+#[test]
+fn clevel_negative_environment_is_clamped_like_the_fast_flag() {
+    let scratch = Scratch::new("clevel-fast-clamp");
+    scratch.input("tmp", 120_000);
+    let flag = run(&scratch, &["--fast=200000", "-q", "-c", "tmp"]);
+    assert_eq!(0, code(&flag), "{}", stderr(&flag));
+    let env = run_program_env(
+        Path::new(zstd()),
+        &scratch.path,
+        &["-q", "-c", "tmp"],
+        None,
+        &[("ZSTD_CLEVEL", "-200000")],
+    );
+    assert_eq!(0, code(&env), "{}", stderr(&env));
+    assert_eq!(flag.stdout, env.stdout);
+}
+
+/// Writing compressed data to a terminal is refused without `-f`, and `-f` allows it. `script`
+/// gives the child a real pseudo-terminal on stdout/stderr so `is_terminal` is true.
+#[test]
+fn a_terminal_destination_is_refused_without_force() {
+    let scratch = Scratch::new("terminal");
+    scratch.input("small", 512);
+    let command = format!("{} -q -c small", zstd());
+    let refused = Command::new("script")
+        .args(["-qefc", &command, "/dev/null"])
+        .current_dir(&scratch.path)
+        .stdin(Stdio::null())
+        .output()
+        .expect("script must run");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert_ne!(0, refused.status.code().unwrap_or(-1), "{}", text);
+    assert!(
+        text.contains("refusing to write compressed data to the terminal"),
+        "{}",
+        text
+    );
+    let forced_command = format!("{} -q -f -c small", zstd());
+    let forced = Command::new("script")
+        .args(["-qefc", &forced_command, "/dev/null"])
+        .current_dir(&scratch.path)
+        .stdin(Stdio::null())
+        .output()
+        .expect("script must run");
+    assert_eq!(0, forced.status.code().unwrap_or(-1));
 }

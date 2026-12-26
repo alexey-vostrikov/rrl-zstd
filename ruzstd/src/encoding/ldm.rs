@@ -959,6 +959,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn debt_gear_reset_affects_the_first_feed_batch() {
+        let p = params(10, 6, 1, 8, 2);
+        let prefix = [68u8, 32, 130, 60, 253, 230, 241, 194];
+        let data = [
+            107u8, 48, 249, 14, 199, 221, 1, 228, 136, 117, 52, 162, 15, 11, 13, 4, 195, 110, 216,
+            14,
+        ];
+        let mut hash = GearHash::new(&p);
+        hash.reset(&prefix);
+        let mut splits = [0usize; LDM_BATCH_SIZE];
+        let (hashed, count) = hash.feed(&data, &mut splits);
+        assert_eq!((20, 11), (hashed, count));
+        assert_eq!(
+            vec![3, 4, 6, 7, 8, 13, 14, 17, 18, 19, 20],
+            splits[..count].to_vec()
+        );
+
+        // Without reset the rolling state starts at u64::MAX and the first split differs.
+        let mut hash = GearHash::new(&p);
+        let mut splits = [0usize; LDM_BATCH_SIZE];
+        let (hashed, count) = hash.feed(&data, &mut splits);
+        assert_eq!((20, 10), (hashed, count));
+        assert_eq!(1, splits[0]);
+    }
+
     /// The same 16 KiB input as the reference harness: 512 bytes of LCG, then each byte copied
     /// from 512 back with bit 6 flipped for the first eight bytes of every 4096.
     fn repeating_input(n: usize) -> Vec<u8> {
@@ -1096,5 +1122,1172 @@ mod tests {
         assert_eq!(23, btultra2.hash_log);
         assert_eq!(32, btultra2.min_match_length);
         assert_eq!(8, btultra2.bucket_size_log);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Debt tests for the surviving mutants of `ZSTD-2.2` (ldm.rs). Each case below pins a
+    // boundary or a state transition that the earlier frame-level tests did not reach.
+    // ---------------------------------------------------------------------------------------
+
+    fn seq(lit_length: u32, match_length: u32, offset: u32) -> RawSeq {
+        RawSeq {
+            lit_length,
+            match_length,
+            offset,
+        }
+    }
+
+    fn store_state(store: &RawSeqStore) -> (usize, Vec<RawSeq>) {
+        (store.pos, store.seqs.clone())
+    }
+
+    fn params(
+        window_log: u32,
+        hash_log: u32,
+        hash_rate_log: u32,
+        min_match_length: u32,
+        bucket_size_log: u32,
+    ) -> LdmParams {
+        LdmParams {
+            window_log,
+            hash_log,
+            hash_rate_log,
+            min_match_length,
+            bucket_size_log,
+        }
+    }
+
+    #[test]
+    fn debt_adjust_derives_each_zero_field_and_keeps_given_ones() {
+        let adjusted = |initial: LdmParams, strategy: u8| {
+            let mut p = initial;
+            p.adjust(strategy);
+            p
+        };
+
+        // Every strategy id: the rate comes from `7 - strategy / 3`, the minimum halves at 8,
+        // the bucket log clamps strategy into 4..8.
+        for (strategy, rate, min_match, bucket) in [
+            (1u8, 7u32, 64u32, 4u32),
+            (2, 7, 64, 4),
+            (3, 6, 64, 4),
+            (4, 6, 64, 4),
+            (5, 6, 64, 5),
+            (6, 5, 64, 6),
+            (7, 5, 64, 7),
+            (8, 5, 32, 8),
+            (9, 4, 32, 8),
+        ] {
+            let p = adjusted(LdmParams::new(18), strategy);
+            assert_eq!(
+                params(18, 18 - rate, rate, min_match, bucket.min(18 - rate)),
+                p,
+                "strategy {strategy}"
+            );
+        }
+
+        // A given hash rate is kept, even when it differs from the derived one.
+        assert_eq!(
+            params(18, 11, 5, 64, 4),
+            adjusted(params(18, 11, 5, 64, 4), 2)
+        );
+        // A given hash log picks the rate from the window, and is not replaced afterwards.
+        assert_eq!(
+            params(18, 4, 14, 64, 4),
+            adjusted(params(18, 4, 0, 64, 4), 2)
+        );
+        // A given rate and no hash log derives the hash log from the window minus the rate.
+        assert_eq!(
+            params(18, 13, 5, 64, 4),
+            adjusted(params(18, 0, 5, 64, 4), 2)
+        );
+        // `window_log <= hash_rate_log` uses the floor hash log, then the window floor is applied.
+        assert_eq!(params(10, 6, 7, 64, 4), adjusted(params(5, 0, 7, 64, 4), 2));
+        // Given minimum and bucket values are preserved.
+        assert_eq!(
+            params(18, 11, 7, 40, 3),
+            adjusted(params(18, 11, 7, 40, 3), 2)
+        );
+        // Bucket log is capped by the hash log.
+        assert_eq!(
+            params(18, 5, 7, 64, 4),
+            adjusted(params(18, 5, 7, 64, 4), 2)
+        );
+        // Bit-identical result with a zero hash rate and a hash log wider than the window.
+        assert_eq!(
+            params(18, 11, 7, 64, 4),
+            adjusted(params(18, 11, 0, 64, 4), 2)
+        );
+        assert_eq!(
+            params(30, 30, 0, 64, 4),
+            adjusted(params(30, 30, 0, 64, 4), 2)
+        );
+    }
+
+    #[test]
+    fn debt_raw_seq_store_is_exhausted_tracks_pos() {
+        assert!(RawSeqStore::new(Vec::new()).is_exhausted());
+        let mut store = RawSeqStore::new(vec![seq(1, 2, 3)]);
+        assert!(!store.is_exhausted());
+        let taken = store.take_block(10, 1);
+        assert_eq!(vec![seq(1, 2, 3)], taken);
+        assert!(store.is_exhausted());
+        // A store drained exactly at pos == len is exhausted, not one past the end.
+        let mut two = RawSeqStore::new(vec![seq(0, 1, 1), seq(0, 1, 2)]);
+        assert!(!two.is_exhausted());
+        assert_eq!(vec![seq(0, 1, 1)], two.take_block(1, 1));
+        assert!(!two.is_exhausted());
+        assert_eq!(vec![seq(0, 1, 2)], two.take_block(1, 1));
+        assert!(two.is_exhausted());
+        assert_eq!(2, two.pos);
+    }
+
+    #[test]
+    fn debt_skip_sequences_golden() {
+        // Empty store and zero skip are no-ops.
+        let mut empty = RawSeqStore::new(Vec::new());
+        empty.skip_sequences(5, 4);
+        assert_eq!((0, vec![]), store_state(&empty));
+
+        let mut untouched = RawSeqStore::new(vec![seq(10, 20, 5)]);
+        untouched.skip_sequences(0, 4);
+        assert_eq!((0, vec![seq(10, 20, 5)]), store_state(&untouched));
+
+        // Skip strictly inside the literals.
+        let mut inside_lit = RawSeqStore::new(vec![seq(10, 20, 5)]);
+        inside_lit.skip_sequences(3, 4);
+        assert_eq!((0, vec![seq(7, 20, 5)]), store_state(&inside_lit));
+
+        // Skip exactly the literals of a sequence whose match is long enough to keep the position.
+        let mut exact_lit = RawSeqStore::new(vec![seq(10, 20, 5)]);
+        exact_lit.skip_sequences(10, 4);
+        assert_eq!((0, vec![seq(0, 20, 5)]), store_state(&exact_lit));
+
+        // Equality with a zero match advances: this distinguishes `<=` from `<` at the literal edge.
+        let mut exact_lit_zero_match = RawSeqStore::new(vec![seq(10, 0, 5)]);
+        exact_lit_zero_match.skip_sequences(10, 4);
+        assert_eq!((0, vec![seq(0, 0, 5)]), store_state(&exact_lit_zero_match));
+
+        // Skip inside a match, leaving more than min_match.
+        let mut inside_match = RawSeqStore::new(vec![seq(10, 20, 5)]);
+        inside_match.skip_sequences(15, 4);
+        assert_eq!((0, vec![seq(0, 15, 5)]), store_state(&inside_match));
+
+        // Skip inside a match, leaving less than min_match: the position advances, no successor.
+        let mut short_match = RawSeqStore::new(vec![seq(10, 20, 5)]);
+        short_match.skip_sequences(25, 10);
+        assert_eq!((1, vec![seq(0, 5, 5)]), store_state(&short_match));
+
+        // The too-short tail is folded into the successor's literals.
+        let mut fold = RawSeqStore::new(vec![seq(0, 10, 5), seq(3, 7, 2)]);
+        fold.skip_sequences(7, 8);
+        assert_eq!((1, vec![seq(0, 3, 5), seq(6, 7, 2)]), store_state(&fold));
+
+        // A single sequence left after folding, with pos + 1 == len: no successor to fold into.
+        let mut fold_last = RawSeqStore::new(vec![seq(10, 20, 5), seq(0, 10, 2)]);
+        fold_last.skip_sequences(37, 8);
+        assert_eq!(
+            (2, vec![seq(0, 0, 5), seq(0, 3, 2)]),
+            store_state(&fold_last)
+        );
+
+        // Skipping whole sequences and stopping exactly on a sequence boundary.
+        let mut whole = RawSeqStore::new(vec![seq(3, 5, 7), seq(2, 4, 9), seq(1, 10, 11)]);
+        whole.skip_sequences(14, 4);
+        assert_eq!(
+            (2, vec![seq(0, 0, 7), seq(0, 0, 9), seq(1, 10, 11)]),
+            store_state(&whole)
+        );
+
+        // A skip past the end drains the store.
+        let mut drained = RawSeqStore::new(vec![seq(3, 5, 7), seq(2, 4, 9)]);
+        drained.skip_sequences(100, 4);
+        assert_eq!((2, vec![seq(0, 0, 7), seq(0, 0, 9)]), store_state(&drained));
+
+        // A skip that crosses one match and lands inside the next literal.
+        let mut cross = RawSeqStore::new(vec![seq(2, 5, 7), seq(10, 10, 9)]);
+        cross.skip_sequences(10, 4);
+        assert_eq!((1, vec![seq(0, 0, 7), seq(7, 10, 9)]), store_state(&cross));
+
+        // match_length exactly min_match is not folded; min_match - 1 is.
+        let mut at_min = RawSeqStore::new(vec![seq(0, 10, 5)]);
+        at_min.skip_sequences(5, 5);
+        assert_eq!((0, vec![seq(0, 5, 5)]), store_state(&at_min));
+
+        let mut below_min = RawSeqStore::new(vec![seq(0, 10, 5)]);
+        below_min.skip_sequences(6, 5);
+        assert_eq!((1, vec![seq(0, 4, 5)]), store_state(&below_min));
+
+        // Folding adds into a non-zero successor literal sum.
+        let mut fold_add = RawSeqStore::new(vec![seq(0, 10, 5), seq(4, 7, 2)]);
+        fold_add.skip_sequences(7, 8);
+        assert_eq!(
+            (1, vec![seq(0, 3, 5), seq(7, 7, 2)]),
+            store_state(&fold_add)
+        );
+
+        // Skipping exactly a match's length advances to the next sequence.
+        let mut exact_match = RawSeqStore::new(vec![seq(2, 5, 7), seq(3, 4, 9)]);
+        exact_match.skip_sequences(7, 4);
+        assert_eq!(
+            (1, vec![seq(0, 0, 7), seq(3, 4, 9)]),
+            store_state(&exact_match)
+        );
+
+        // At equality with min_match = 0, the match is consumed whole and pos advances.
+        let mut equality_zero_min = RawSeqStore::new(vec![seq(0, 5, 7), seq(3, 4, 9)]);
+        equality_zero_min.skip_sequences(5, 0);
+        assert_eq!(
+            (1, vec![seq(0, 0, 7), seq(3, 4, 9)]),
+            store_state(&equality_zero_min)
+        );
+    }
+
+    #[test]
+    fn debt_take_block_golden() {
+        // An exhausted store with a non-empty block does nothing.
+        let mut exhausted = RawSeqStore::new(Vec::new());
+        assert_eq!(Vec::<RawSeq>::new(), exhausted.take_block(10, 4));
+        assert_eq!((0, vec![]), store_state(&exhausted));
+
+        // A zero-length block with a zero-span sequence: `<` vs `<=` at the loop guard.
+        let mut zero_block = RawSeqStore::new(vec![seq(0, 0, 0)]);
+        assert_eq!(Vec::<RawSeq>::new(), zero_block.take_block(0, 4));
+        assert_eq!((0, vec![seq(0, 0, 0)]), store_state(&zero_block));
+
+        // Two complete sequences exactly fill the block.
+        let mut full = RawSeqStore::new(vec![seq(10, 20, 5), seq(3, 7, 9)]);
+        assert_eq!(vec![seq(10, 20, 5), seq(3, 7, 9)], full.take_block(40, 4));
+        assert_eq!((2, vec![seq(10, 20, 5), seq(3, 7, 9)]), store_state(&full));
+        assert!(full.is_exhausted());
+
+        // `remaining >= span` at equality with a match shorter than min_match: the whole
+        // sequence is still emitted, unlike the partial path which would drop the offset.
+        let mut equality_short = RawSeqStore::new(vec![seq(10, 5, 5)]);
+        assert_eq!(vec![seq(10, 5, 5)], equality_short.take_block(15, 10));
+        assert_eq!((1, vec![seq(10, 5, 5)]), store_state(&equality_short));
+
+        // The block ends inside the literals: the partial has offset zero and is not emitted.
+        let mut in_lit = RawSeqStore::new(vec![seq(10, 20, 5), seq(5, 5, 7)]);
+        assert_eq!(Vec::<RawSeq>::new(), in_lit.take_block(6, 4));
+        assert_eq!((0, vec![seq(4, 20, 5), seq(5, 5, 7)]), store_state(&in_lit));
+
+        // Exactly at the literal boundary with min_match = 0: still a literal-only partial.
+        let mut at_lit = RawSeqStore::new(vec![seq(10, 20, 5)]);
+        assert_eq!(Vec::<RawSeq>::new(), at_lit.take_block(10, 0));
+        assert_eq!((0, vec![seq(0, 20, 5)]), store_state(&at_lit));
+
+        // Partial match longer than min_match is emitted, truncated to the block's end.
+        let mut partial = RawSeqStore::new(vec![seq(5, 20, 5)]);
+        assert_eq!(vec![seq(5, 10, 5)], partial.take_block(15, 4));
+        assert_eq!((0, vec![seq(0, 10, 5)]), store_state(&partial));
+
+        // Partial match shorter than min_match is not emitted.
+        let mut partial_short = RawSeqStore::new(vec![seq(10, 20, 5)]);
+        assert_eq!(Vec::<RawSeq>::new(), partial_short.take_block(13, 4));
+        assert_eq!((0, vec![seq(0, 17, 5)]), store_state(&partial_short));
+
+        // Partial match exactly min_match is emitted.
+        let mut partial_equal = RawSeqStore::new(vec![seq(5, 20, 5)]);
+        assert_eq!(vec![seq(5, 4, 5)], partial_equal.take_block(9, 4));
+        assert_eq!((0, vec![seq(0, 16, 5)]), store_state(&partial_equal));
+
+        // One complete sequence then a partial whose match is too short.
+        let mut multi = RawSeqStore::new(vec![seq(4, 6, 5), seq(8, 10, 9), seq(0, 5, 11)]);
+        assert_eq!(vec![seq(4, 6, 5)], multi.take_block(20, 3));
+        assert_eq!(
+            (1, vec![seq(4, 6, 5), seq(0, 8, 9), seq(0, 5, 11)]),
+            store_state(&multi)
+        );
+
+        // `consumed += span` must advance by the full span, not remain at zero.
+        let mut consumed = RawSeqStore::new(vec![seq(5, 5, 5), seq(5, 5, 6), seq(5, 5, 7)]);
+        assert_eq!(vec![seq(5, 5, 5)], consumed.take_block(10, 3));
+        assert_eq!(
+            (1, vec![seq(5, 5, 5), seq(5, 5, 6), seq(5, 5, 7)]),
+            store_state(&consumed)
+        );
+
+        // `remaining` is block_len minus consumed after the first sequence.
+        let mut remaining = RawSeqStore::new(vec![seq(2, 3, 5), seq(1, 30, 8)]);
+        assert_eq!(
+            vec![seq(2, 3, 5), seq(1, 4, 8)],
+            remaining.take_block(10, 3)
+        );
+        assert_eq!(
+            (1, vec![seq(2, 3, 5), seq(0, 26, 8)]),
+            store_state(&remaining)
+        );
+    }
+
+    #[test]
+    fn debt_common_length_golden() {
+        // mismatch immediately
+        let w = [1u8, 2, 3, 4, 5, 6];
+        assert_eq!(0, common_length(&w, 0, 3, 6));
+        // a = 5, b = 1, period 4 by construction, end = 9: stops on a's bound at 4.
+        let w: Vec<u8> = (0..12).map(|i| (i % 4) as u8).collect();
+        assert_eq!(4, common_length(&w, 5, 1, 9));
+        assert_eq!(4, common_length(&w, 1, 5, 9));
+        // mismatch after a short run of 3
+        let w = [1u8, 2, 3, 4, 1, 2, 3, 9];
+        assert_eq!(3, common_length(&w, 0, 4, 8));
+        // zero equal bytes when a == end
+        assert_eq!(0, common_length(&w, 8, 0, 8));
+    }
+
+    #[test]
+    fn debt_backwards_length_golden() {
+        // mismatch right before both positions
+        let mut w = vec![0u8; 24];
+        w[4] = 1;
+        w[9] = 2;
+        assert_eq!(0, backwards_length(&w, 5, 2, 10, 1));
+
+        // Run of 3 before a=8 and b=16, bounded by the first differing byte.
+        let mut w = vec![0u8; 24];
+        w[7] = 30;
+        w[6] = 20;
+        w[5] = 10;
+        w[4] = 40;
+        w[15] = 30;
+        w[14] = 20;
+        w[13] = 10;
+        w[12] = 41;
+        assert_eq!(3, backwards_length(&w, 8, 2, 16, 10));
+        // The same on the b side.
+        assert_eq!(0, backwards_length(&w, 16, 2, 8, 10));
+
+        // Anchor stops the match at exactly 1: `a > anchor + len` boundary.
+        let mut w = vec![0u8; 24];
+        w[7] = 30;
+        w[6] = 20;
+        w[5] = 10;
+        w[4] = 40;
+        w[15] = 30;
+        w[14] = 20;
+        w[13] = 10;
+        w[12] = 41;
+        assert_eq!(1, backwards_length(&w, 8, 7, 16, 10));
+
+        // Base stops the match at exactly 1: `b > base + len` boundary.
+        assert_eq!(1, backwards_length(&w, 8, 2, 16, 15));
+
+        // The b-side bound is independent: a's bound permits more than b's.
+        assert_eq!(1, backwards_length(&w, 8, 1, 16, 15));
+        // And the a-side bound independently.
+        assert_eq!(1, backwards_length(&w, 8, 7, 16, 1));
+    }
+
+    #[test]
+    fn debt_hash_at_bucket_and_insert_golden() {
+        // Golden XXH64-derived split for a fixed slice: pins the byte range, the h-bits
+        // mask and the high-half checksum independently of any candidate lookup.
+        let data = lcg_input(128);
+        let p = params(18, 12, 7, 8, 2);
+        let state = LdmState::new(p);
+        assert_eq!((972usize, 2_062_190_987u32), state.hash_at(&data, 3));
+
+        // Bucket slice and cursor wrap.
+        let p = params(18, 6, 7, 8, 2);
+        let mut state = LdmState::new(p);
+        assert_eq!(4, state.bucket(3).len());
+        let e1 = LdmEntry {
+            offset: 11,
+            checksum: 22,
+        };
+        let e2 = LdmEntry {
+            offset: 33,
+            checksum: 44,
+        };
+        let e3 = LdmEntry {
+            offset: 55,
+            checksum: 66,
+        };
+        let e4 = LdmEntry {
+            offset: 77,
+            checksum: 88,
+        };
+        state.insert(3, e1);
+        assert_eq!(1, state.bucket_offsets[3]);
+        let slots = |state: &LdmState| -> Vec<(u32, u32)> {
+            state
+                .bucket(3)
+                .iter()
+                .map(|e| (e.offset, e.checksum))
+                .collect()
+        };
+        let one = |e: LdmEntry| (e.offset, e.checksum);
+        assert_eq!(
+            one(e1),
+            (state.table[3 << 2].offset, state.table[3 << 2].checksum)
+        );
+        assert_eq!(vec![one(e1), (0, 0), (0, 0), (0, 0)], slots(&state));
+        state.insert(3, e2);
+        state.insert(3, e3);
+        assert_eq!(3, state.bucket_offsets[3]);
+        state.insert(3, e4);
+        assert_eq!(0, state.bucket_offsets[3]);
+        assert_eq!(vec![one(e1), one(e2), one(e3), one(e4)], slots(&state));
+        // A fifth insert overwrites the first slot.
+        let e5 = LdmEntry {
+            offset: 99,
+            checksum: 111,
+        };
+        state.insert(3, e5);
+        assert_eq!(1, state.bucket_offsets[3]);
+        assert_eq!(vec![one(e5), one(e2), one(e3), one(e4)], slots(&state));
+        assert_eq!(
+            one(e5),
+            (state.table[3 << 2].offset, state.table[3 << 2].checksum)
+        );
+    }
+
+    #[test]
+    fn debt_fill_hash_table_golden() {
+        // Custom small minimum: splits are filtered by `ip + split >= start + min_match`.
+        // Zeros with rate 3 split at 2 and 5; start 2 and min 8 filters both (7 < 10).
+        let p = params(10, 8, 3, 8, 2);
+        let zeros = alloc::vec![0u8; 40];
+        let mut state = LdmState::new(p);
+        state.fill_hash_table(&zeros, 100, 2, zeros.len());
+        assert_eq!(102, state.dict_limit);
+        assert_eq!(140, state.loaded_dict_end);
+        assert!(state.table.iter().all(|entry| entry.offset == 0));
+
+        // The same start/min with LCG data: the feed's splits 10, 15, ... pass the threshold
+        // and are indexed at `start + split - min_match`, i.e. 4, 9, ...
+        let lcg = lcg_input(60);
+        let mut state = LdmState::new(p);
+        state.fill_hash_table(&lcg, 100, 2, lcg.len());
+        assert_eq!(102, state.dict_limit);
+        assert_eq!(160, state.loaded_dict_end);
+        let mut indexed: Vec<(u32, u32)> = state
+            .table
+            .iter()
+            .filter(|entry| entry.offset != 0)
+            .map(|entry| (entry.offset, entry.checksum))
+            .collect();
+        indexed.sort_unstable();
+        assert_eq!(
+            vec![104u32, 109, 115, 121, 123, 124, 128, 138, 139],
+            indexed.iter().map(|entry| entry.0).collect::<Vec<_>>()
+        );
+        assert!(indexed.contains(&(104, state.hash_at(&lcg, 4).1)));
+
+        // Many splits: force several feed batches so the `ip += hashed` advance is visible.
+        let p = params(10, 12, 1, 8, 4);
+        let data = lcg_input(200);
+        let mut state = LdmState::new(p);
+        state.fill_hash_table(&data, 0, 2, data.len());
+        assert_eq!(data.len(), state.loaded_dict_end);
+        let entries = state.table.iter().filter(|entry| entry.offset != 0).count();
+        assert_eq!(102, entries, "wrong number of indexed entries");
+        assert!(state.table.iter().any(|entry| entry.offset as usize == 192));
+        // Every indexed offset is past `start` and within `end`.
+        for entry in state.table.iter().filter(|entry| entry.offset != 0) {
+            assert!(entry.offset as usize >= 2 && (entry.offset as usize) < data.len());
+        }
+    }
+
+    /// Builds a window and inserts an entry for the first split, with the bytes at
+    /// `match_pos` matching the split for `forward` bytes. Returns `(window, state, split)`.
+    fn crafted_first_split(
+        p: LdmParams,
+        base: usize,
+        block_start: usize,
+        block_end: usize,
+        match_pos: usize,
+        forward: usize,
+    ) -> (Vec<u8>, LdmState, usize) {
+        let min_match = p.min_match_length as usize;
+        let mut window = lcg_input(block_end.max(2048));
+        // Find the first split the generator will process.
+        let ilimit = block_end - HASH_READ_SIZE;
+        let mut hash = GearHash::new(&p);
+        hash.reset(&window[block_start..block_start + min_match]);
+        let mut ip = block_start + min_match;
+        let mut splits = [0usize; LDM_BATCH_SIZE];
+        let mut splits_out = Vec::new();
+        while ip < ilimit {
+            let (hashed, n) = hash.feed(&window[ip..ilimit], &mut splits);
+            for &s in &splits[..n] {
+                splits_out.push(ip + s - min_match);
+            }
+            if hashed == 0 {
+                break;
+            }
+            ip += hashed;
+        }
+        let split = *splits_out
+            .first()
+            .expect("the block has at least one split");
+        for k in 0..forward {
+            window[match_pos + k] = window[split + k];
+        }
+        window[match_pos + forward] = window[split + forward] ^ 0xff;
+        window[match_pos.saturating_sub(1)] = window[split - 1] ^ 0xff;
+        let mut state = LdmState::new(p);
+        let (hash_idx, checksum) = state.hash_at(&window, split);
+        state.insert(
+            hash_idx,
+            LdmEntry {
+                offset: (base + match_pos) as u32,
+                checksum,
+            },
+        );
+        (window, state, split)
+    }
+
+    #[test]
+    fn debt_generate_forward_thresholds() {
+        let p = params(11, 8, 7, 8, 2);
+        let (block_start, block_end, base, match_pos) = (512usize, 2048usize, 100usize, 100usize);
+
+        // forward == min_match: accepted, with the exact sequence and offset.
+        let (window, mut state, split) =
+            crafted_first_split(p, base, block_start, block_end, match_pos, 8);
+        let seqs = state.generate(&window, base, block_start, block_end);
+        assert_eq!(1, seqs.len());
+        assert_eq!(
+            seq((split - block_start) as u32, 8, (split - match_pos) as u32),
+            seqs[0]
+        );
+
+        // forward > min_match: accepted.
+        let (window, mut state, split) =
+            crafted_first_split(p, base, block_start, block_end, match_pos, 11);
+        let seqs = state.generate(&window, base, block_start, block_end);
+        assert_eq!(1, seqs.len());
+        assert_eq!(11, seqs[0].match_length);
+        assert_eq!((split - match_pos) as u32, seqs[0].offset);
+        assert_eq!((split - block_start) as u32, seqs[0].lit_length);
+
+        // forward < min_match: rejected.
+        let (window, mut state, _) =
+            crafted_first_split(p, base, block_start, block_end, match_pos, 7);
+        let seqs = state.generate(&window, base, block_start, block_end);
+        assert!(
+            seqs.is_empty(),
+            "short forward match must be skipped: {:?}",
+            seqs
+        );
+    }
+
+    #[test]
+    fn debt_generate_filters_bad_entries() {
+        let p = params(11, 8, 7, 8, 2);
+        let (block_start, block_end, match_pos) = (512usize, 2048usize, 100usize);
+        let min_match = 8usize;
+
+        // Wrong checksum with matching bytes must be skipped.
+        let mut window = lcg_input(2048);
+        let ilimit = block_end - HASH_READ_SIZE;
+        let mut hash = GearHash::new(&p);
+        hash.reset(&window[block_start..block_start + min_match]);
+        let mut splits = [0usize; LDM_BATCH_SIZE];
+        let (mut ip, mut split) = (block_start + min_match, 0usize);
+        while ip < ilimit {
+            let (hashed, n) = hash.feed(&window[ip..ilimit], &mut splits);
+            if n > 0 {
+                split = ip + splits[0] - min_match;
+                break;
+            }
+            ip += hashed;
+        }
+        for k in 0..min_match {
+            window[match_pos + k] = window[split + k];
+        }
+        window[match_pos - 1] = window[split - 1] ^ 0xff;
+        let mut state = LdmState::new(p);
+        let (hash_idx, checksum) = state.hash_at(&window, split);
+        state.insert(
+            hash_idx,
+            LdmEntry {
+                offset: match_pos as u32,
+                checksum: checksum ^ 1,
+            },
+        );
+        assert!(state
+            .generate(&window, 0, block_start, block_end)
+            .is_empty());
+
+        // Entry at offset zero with matching bytes must be skipped as well.
+        let mut window = lcg_input(2048);
+        let mut hash = GearHash::new(&p);
+        hash.reset(&window[block_start..block_start + min_match]);
+        let (mut ip, mut split) = (block_start + min_match, 0usize);
+        while ip < ilimit {
+            let (hashed, n) = hash.feed(&window[ip..ilimit], &mut splits);
+            if n > 0 {
+                split = ip + splits[0] - min_match;
+                break;
+            }
+            ip += hashed;
+        }
+        for k in 0..min_match {
+            window[k] = window[split + k];
+        }
+        let mut state = LdmState::new(p);
+        let (hash_idx, checksum) = state.hash_at(&window, split);
+        state.insert(
+            hash_idx,
+            LdmEntry {
+                offset: 0,
+                checksum,
+            },
+        );
+        assert!(state
+            .generate(&window, 0, block_start, block_end)
+            .is_empty());
+    }
+
+    #[test]
+    fn debt_generate_low_limit_boundary() {
+        let p = params(11, 8, 7, 8, 2);
+        let (block_start, block_end) = (512usize, 2048usize);
+        let min_match = 8usize;
+        let ilimit = block_end - HASH_READ_SIZE;
+
+        // Match position exactly at `lowest_index` (2) must be rejected; one past it accepted.
+        for (match_pos, expect_seq) in [(2usize, false), (3usize, true)] {
+            let mut window = lcg_input(2048);
+            let mut hash = GearHash::new(&p);
+            hash.reset(&window[block_start..block_start + min_match]);
+            let mut splits = [0usize; LDM_BATCH_SIZE];
+            let (mut ip, mut split) = (block_start + min_match, 0usize);
+            while ip < ilimit {
+                let (hashed, n) = hash.feed(&window[ip..ilimit], &mut splits);
+                if n > 0 {
+                    split = ip + splits[0] - min_match;
+                    break;
+                }
+                ip += hashed;
+            }
+            for k in 0..min_match {
+                window[match_pos + k] = window[split + k];
+            }
+            if match_pos > 0 {
+                window[match_pos - 1] = window[split - 1] ^ 0xff;
+            }
+            let mut state = LdmState::new(p);
+            let (hash_idx, checksum) = state.hash_at(&window, split);
+            state.insert(
+                hash_idx,
+                LdmEntry {
+                    offset: match_pos as u32,
+                    checksum,
+                },
+            );
+            let seqs = state.generate(&window, 0, block_start, block_end);
+            assert_eq!(
+                expect_seq,
+                !seqs.is_empty(),
+                "match_pos {match_pos}: {seqs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn debt_generate_best_candidate_selection() {
+        let p = params(11, 8, 7, 8, 2);
+        let (block_start, block_end, base) = (512usize, 2048usize, 0usize);
+        let min_match = 8usize;
+        let ilimit = block_end - HASH_READ_SIZE;
+
+        // Find the first split and copy its bytes into two candidate positions with explicit
+        // forward and backward lengths.
+        let mut window = lcg_input(2048);
+        let mut hash = GearHash::new(&p);
+        hash.reset(&window[block_start..block_start + min_match]);
+        let mut splits = [0usize; LDM_BATCH_SIZE];
+        let (mut ip, mut split) = (block_start + min_match, 0usize);
+        while ip < ilimit {
+            let (hashed, n) = hash.feed(&window[ip..ilimit], &mut splits);
+            if n > 0 {
+                split = ip + splits[0] - min_match;
+                break;
+            }
+            ip += hashed;
+        }
+
+        // Place candidate bytes with explicit forward/backward lengths around `at`.
+        let place = |w: &mut Vec<u8>, at: usize, pos: usize, forward: usize, backward: usize| {
+            for k in 0..forward {
+                w[pos + k] = w[at + k];
+            }
+            w[pos + forward] = w[at + forward] ^ 0xff;
+            for k in 0..backward {
+                w[pos - 1 - k] = w[at - 1 - k];
+            }
+            w[pos - 1 - backward] = w[at - 1 - backward] ^ 0xff;
+        };
+
+        // Sum: A wins the original (20+5 > 19+2), subtraction flips to B (15 < 17).
+        place(&mut window, split, 100, 20, 5);
+        place(&mut window, split, 220, 19, 2);
+        let mut state = LdmState::new(p);
+        let (hash_idx, checksum) = state.hash_at(&window, split);
+        state.insert(
+            hash_idx,
+            LdmEntry {
+                offset: 100,
+                checksum,
+            },
+        );
+        state.insert(
+            hash_idx,
+            LdmEntry {
+                offset: 220,
+                checksum,
+            },
+        );
+        let seqs = state.generate(&window, base, block_start, block_end);
+        assert_eq!(1, seqs.len());
+        assert_eq!(
+            seq((split - 5 - block_start) as u32, 25, (split - 100) as u32),
+            seqs[0]
+        );
+
+        // Product: B wins the sum (22+4 > 20+5), multiplication flips to A (100 > 88).
+        let mut window = lcg_input(2048);
+        let mut h = GearHash::new(&p);
+        h.reset(&window[block_start..block_start + min_match]);
+        let (mut ip, mut split) = (block_start + min_match, 0usize);
+        while ip < ilimit {
+            let (hashed, n) = h.feed(&window[ip..ilimit], &mut splits);
+            if n > 0 {
+                split = ip + splits[0] - min_match;
+                break;
+            }
+            ip += hashed;
+        }
+        place(&mut window, split, 100, 20, 5);
+        place(&mut window, split, 220, 22, 4);
+        let mut state = LdmState::new(p);
+        let (hash_idx, checksum) = state.hash_at(&window, split);
+        state.insert(
+            hash_idx,
+            LdmEntry {
+                offset: 100,
+                checksum,
+            },
+        );
+        state.insert(
+            hash_idx,
+            LdmEntry {
+                offset: 220,
+                checksum,
+            },
+        );
+        let seqs = state.generate(&window, base, block_start, block_end);
+        assert_eq!(1, seqs.len());
+        assert_eq!(
+            seq((split - 4 - block_start) as u32, 26, (split - 220) as u32),
+            seqs[0]
+        );
+
+        // Tie: the earlier candidate stays on strict `>`, `>=` would replace it.
+        let mut window = lcg_input(2048);
+        let mut h = GearHash::new(&p);
+        h.reset(&window[block_start..block_start + min_match]);
+        let (mut ip, mut split) = (block_start + min_match, 0usize);
+        while ip < ilimit {
+            let (hashed, n) = h.feed(&window[ip..ilimit], &mut splits);
+            if n > 0 {
+                split = ip + splits[0] - min_match;
+                break;
+            }
+            ip += hashed;
+        }
+        place(&mut window, split, 100, 20, 5);
+        place(&mut window, split, 220, 19, 6);
+        let mut state = LdmState::new(p);
+        let (hash_idx, checksum) = state.hash_at(&window, split);
+        state.insert(
+            hash_idx,
+            LdmEntry {
+                offset: 100,
+                checksum,
+            },
+        );
+        state.insert(
+            hash_idx,
+            LdmEntry {
+                offset: 220,
+                checksum,
+            },
+        );
+        let seqs = state.generate(&window, base, block_start, block_end);
+        assert_eq!(1, seqs.len());
+        assert_eq!(
+            seq((split - 5 - block_start) as u32, 25, (split - 100) as u32),
+            seqs[0]
+        );
+    }
+
+    #[test]
+    fn debt_generate_dictionary_falls_out_of_window() {
+        // Dictionary at the start, then a gap longer than the window, then a block that
+        // copies the dictionary's first bytes. Once the dictionary has fallen out of the
+        // window the old entry must not be used.
+        let p = params(13, 10, 4, 64, 4);
+        let start = crate::encoding::match_generator::WINDOW_START_INDEX;
+        let dict_len = 4096usize;
+        let max_dist = 1usize << p.window_log;
+        let mut window = alloc::vec![0u8; start];
+        let dict = lcg_input(dict_len);
+        window.extend_from_slice(&dict);
+        let dict_end = window.len();
+        // Gap so that the block end is more than max_dist past the dictionary's end.
+        let gap = max_dist + 100;
+        window.extend(core::iter::repeat_n(0x5au8, gap));
+        let block_start = window.len();
+        window.extend_from_slice(&dict[..1024]);
+        let block_end = window.len();
+        assert!(block_end - dict_end > max_dist);
+
+        let mut state = LdmState::new(p);
+        state.fill_hash_table(&window, 0, start, dict_end);
+        let seqs = state.generate(&window, 0, block_start, block_end);
+        assert!(
+            seqs.is_empty(),
+            "dictionary entry past the window must not match: {:?}",
+            seqs
+        );
+        assert_eq!(0, state.loaded_dict_end);
+    }
+
+    #[test]
+    fn debt_generate_dictionary_at_window_boundary() {
+        // Dictionary end within one window of the chunk end: the dictionary's first byte
+        // is still the lowest index (`chunk_end - loaded_dict_end == max_dist`).
+        let p = params(13, 10, 4, 64, 4);
+        let start = crate::encoding::match_generator::WINDOW_START_INDEX;
+        let max_dist = 1usize << p.window_log;
+        let dict = lcg_input(4096);
+        let mut window = alloc::vec![0u8; start];
+        window.extend_from_slice(&dict);
+        let dict_end = window.len();
+        // Choose block length so chunk_end - dict_end == max_dist exactly.
+        let gap = max_dist - 1024;
+        window.extend(core::iter::repeat_n(0x5au8, gap));
+        let block_start = window.len();
+        window.extend_from_slice(&dict[..1024]);
+        let block_end = window.len();
+        assert_eq!(max_dist, block_end - dict_end);
+
+        let mut state = LdmState::new(p);
+        state.fill_hash_table(&window, 0, start, dict_end);
+        let seqs = state.generate(&window, 0, block_start, block_end);
+        assert!(
+            !seqs.is_empty(),
+            "the dictionary is still reachable at the exact window boundary"
+        );
+        assert!(state.loaded_dict_end != 0);
+    }
+
+    #[test]
+    fn debt_generate_short_block_returns_empty() {
+        let p = params(11, 8, 7, 8, 2);
+        // The window ends exactly at block_end; a block shorter than min_match must return
+        // before the reset slice tries to read min_match bytes past `block_end`.
+        let window = lcg_input(512);
+        let mut state = LdmState::new(p);
+        let seqs = state.generate(&window, 0, 508, 512);
+        assert!(seqs.is_empty());
+    }
+
+    #[test]
+    fn debt_generate_split_equal_to_anchor_is_searched() {
+        let p = params(11, 8, 7, 8, 2);
+        let (block_start, block_end) = (512usize, 2048usize);
+        let min_match = 8usize;
+        let mut window = lcg_input(block_end);
+        let mut hash = GearHash::new(&p);
+        hash.reset(&window[block_start..block_start + min_match]);
+        let mut splits = [0usize; LDM_BATCH_SIZE];
+        let (mut ip, mut first) = (block_start + min_match, Vec::new());
+        while ip < block_end - HASH_READ_SIZE {
+            let (hashed, n) = hash.feed(&window[ip..block_end - HASH_READ_SIZE], &mut splits);
+            for &s in &splits[..n] {
+                first.push(ip + s - min_match);
+            }
+            if hashed == 0 {
+                break;
+            }
+            ip += hashed;
+            if first.len() >= 2 {
+                break;
+            }
+        }
+        let s1 = first[0];
+        let s2 = first[1];
+        let forward = s2 - s1;
+        assert!(forward >= min_match);
+
+        // Candidate 1 matches at s1 for exactly `s2 - s1` bytes, so anchor becomes s2.
+        let pos1 = 100usize;
+        for k in 0..forward {
+            window[pos1 + k] = window[s1 + k];
+        }
+        window[pos1 + forward] = window[s1 + forward] ^ 0xff;
+        window[pos1 - 1] = window[s1 - 1] ^ 0xff;
+
+        // Candidate 2 matches at s2 for min_match bytes.
+        let pos2 = 300usize;
+        for k in 0..min_match {
+            window[pos2 + k] = window[s2 + k];
+        }
+        window[pos2 + min_match] = window[s2 + min_match] ^ 0xff;
+        window[pos2 - 1] = window[s2 - 1] ^ 0xff;
+
+        let mut state = LdmState::new(p);
+        let (h1, c1) = state.hash_at(&window, s1);
+        state.insert(
+            h1,
+            LdmEntry {
+                offset: pos1 as u32,
+                checksum: c1,
+            },
+        );
+        let (h2, c2) = state.hash_at(&window, s2);
+        state.insert(
+            h2,
+            LdmEntry {
+                offset: pos2 as u32,
+                checksum: c2,
+            },
+        );
+
+        let seqs = state.generate(&window, 0, block_start, block_end);
+        assert_eq!(
+            vec![
+                seq(
+                    (s1 - block_start) as u32,
+                    forward as u32,
+                    (s1 - pos1) as u32
+                ),
+                seq(0, min_match as u32, (s2 - pos2) as u32),
+            ],
+            seqs
+        );
+    }
+
+    /// Builds a rate-1 block whose first match extends past the first feed batch, with a
+    /// candidate entry at the first split. Returns the pieces needed to assert the fast-skip.
+    struct BranchFixture {
+        window: Vec<u8>,
+        state: LdmState,
+        s1: usize,
+        anchor: usize,
+        pos2: Option<usize>,
+        s_after: Option<usize>,
+        forward: usize,
+        block_end: usize,
+    }
+
+    fn branch_fixture(forward_extra: usize, with_second_match: bool) -> BranchFixture {
+        let p = params(11, 8, 1, 8, 2);
+        let (block_start, block_end) = (512usize, 900usize);
+        let min_match = 8usize;
+        let mut window = lcg_input(block_end);
+        // First split and the first feed batch's end (ip + hashed).
+        let mut hash = GearHash::new(&p);
+        hash.reset(&window[block_start..block_start + min_match]);
+        let mut splits = [0usize; LDM_BATCH_SIZE];
+        let ip = block_start + min_match;
+        let (hashed, n) = hash.feed(&window[ip..block_end - HASH_READ_SIZE], &mut splits);
+        assert!(n == LDM_BATCH_SIZE);
+        let s1 = ip + splits[0] - min_match;
+        let batch_end = ip + hashed;
+
+        let pos1 = 100usize;
+        let forward = (batch_end - s1) + forward_extra;
+        for k in 0..forward {
+            window[pos1 + k] = window[s1 + k];
+        }
+        window[pos1 + forward] = window[s1 + forward] ^ 0xff;
+        window[pos1 - 1] = window[s1 - 1] ^ 0xff;
+        let anchor = s1 + forward;
+        assert!(anchor <= block_end);
+
+        let mut state = LdmState::new(p);
+        let (h1, c1) = state.hash_at(&window, s1);
+        state.insert(
+            h1,
+            LdmEntry {
+                offset: pos1 as u32,
+                checksum: c1,
+            },
+        );
+
+        let mut pos2 = None;
+        let mut split_after = None;
+        if with_second_match {
+            // Recompute the first split after the branch using the reset the reference does.
+            let mut h = GearHash::new(&p);
+            h.reset(&window[block_start..block_start + min_match]);
+            let mut sp = [0usize; LDM_BATCH_SIZE];
+            let (h1c, _) = h.feed(&window[ip..block_end - HASH_READ_SIZE], &mut sp);
+            assert_eq!(hashed, h1c);
+            h.reset(&window[anchor - min_match..anchor]);
+            let next_ip = anchor;
+            let (_, count2) = h.feed(&window[next_ip..block_end - HASH_READ_SIZE], &mut sp);
+            let s_after = sp[..count2]
+                .iter()
+                .map(|&rel| next_ip + rel - min_match)
+                .find(|&split| split >= anchor)
+                .expect("no split at or after the skipped match");
+            let p2 = 350usize;
+            for k in 0..min_match {
+                window[p2 + k] = window[s_after + k];
+            }
+            window[p2 + min_match] = window[s_after + min_match] ^ 0xff;
+            window[p2 - 1] = window[s_after - 1] ^ 0xff;
+            let (h2, c2) = state.hash_at(&window, s_after);
+            state.insert(
+                h2,
+                LdmEntry {
+                    offset: p2 as u32,
+                    checksum: c2,
+                },
+            );
+            pos2 = Some(p2);
+            split_after = Some(s_after);
+        }
+        BranchFixture {
+            window,
+            state,
+            s1,
+            anchor,
+            pos2,
+            s_after: split_after,
+            forward,
+            block_end,
+        }
+    }
+
+    #[test]
+    fn debt_generate_fast_skip_branch() {
+        let block_start = 512usize;
+        // Strict >: the branch is taken, so no splits between s1 and anchor are inserted.
+        let fx = branch_fixture(60, false);
+        let (window, mut state, s1, anchor, forward, block_end) = (
+            fx.window,
+            fx.state,
+            fx.s1,
+            fx.anchor,
+            fx.forward,
+            fx.block_end,
+        );
+        let seqs = state.generate(&window, 0, block_start, block_end);
+        assert_eq!(
+            vec![seq(
+                (s1 - block_start) as u32,
+                forward as u32,
+                (s1 - 100) as u32
+            )],
+            seqs
+        );
+        assert!(
+            !state
+                .table
+                .iter()
+                .any(|e| { e.offset as usize > s1 && (e.offset as usize) < anchor - 8 }),
+            "splits inside the skipped match were inserted"
+        );
+
+        // Equality: `anchor == ip + hashed`. Strict `>` does not enter the branch, so pending
+        // splits after s1 are processed and inserted until anchor.
+        let fx = branch_fixture(0, false);
+        let (window, mut state, s1, anchor, block_end) =
+            (fx.window, fx.state, fx.s1, fx.anchor, fx.block_end);
+        let seqs = state.generate(&window, 0, block_start, block_end);
+        assert_eq!(1, seqs.len());
+        assert!(
+            state
+                .table
+                .iter()
+                .any(|e| { e.offset as usize > s1 && (e.offset as usize) < anchor - 8 }),
+            "pending splits before anchor were not processed"
+        );
+
+        // Branch taken with a match after the skipped region: the reset and ip arithmetic
+        // must land exactly on the anchor, so the second match is found.
+        let fx = branch_fixture(60, true);
+        let (window, mut state, s1, anchor, block_end) =
+            (fx.window, fx.state, fx.s1, fx.anchor, fx.block_end);
+        let pos2 = fx.pos2.expect("second candidate");
+        let s_after = fx.s_after.expect("post-anchor split");
+        let seqs = state.generate(&window, 0, block_start, block_end);
+        assert_eq!(
+            vec![
+                seq(
+                    (s1 - block_start) as u32,
+                    (anchor - s1) as u32,
+                    (s1 - 100) as u32
+                ),
+                seq((s_after - anchor) as u32, 8, (s_after - pos2) as u32),
+            ],
+            seqs
+        );
+    }
+
+    #[test]
+    fn debt_generate_job_chunk_leftover() {
+        // Two chunks: the first has a sequence and trailing literals, the second repeats a
+        // segment of the first so its first sequence carries the first chunk's leftover.
+        let p = params(20, 12, 10, 64, 4);
+        let start = crate::encoding::match_generator::WINDOW_START_INDEX;
+        let first_len = 1usize << 20;
+        let stream = lcg_input(first_len);
+        let block_a = stream[..128 * 1024].to_vec();
+        let mut data = alloc::vec![0u8; start];
+        data.extend_from_slice(&block_a);
+        data.extend_from_slice(&block_a);
+        data.extend_from_slice(&stream[256 * 1024..]);
+        assert_eq!(start + first_len, data.len());
+        // Second chunk copies a slice from the first chunk's second copy.
+        let second_len = 64 * 1024;
+        let copy_at = start + 128 * 1024 + 8 * 1024;
+        let copied = data[copy_at..copy_at + second_len].to_vec();
+        data.extend_from_slice(&copied);
+        let end = data.len();
+
+        let mut state = LdmState::new(p);
+        let seqs = state.generate_job(&data, 0, start, end);
+        assert_eq!(
+            vec![
+                seq(131_072, 131_072, 131_072),
+                seq(843_776, 8_192, 1_040_384),
+            ],
+            seqs
+        );
+    }
+
+    #[test]
+    fn debt_generate_job_empty_first_chunk_accumulates_leftover() {
+        // First chunk has no sequences; its whole length accumulates as leftover for the
+        // second chunk's first sequence.
+        let p = params(20, 12, 10, 64, 4);
+        let start = crate::encoding::match_generator::WINDOW_START_INDEX;
+        let first_len = 1usize << 20;
+        let mut data = alloc::vec![0u8; start];
+        data.extend_from_slice(&lcg_input(first_len));
+        let copy_at = start + first_len - 64 * 1024;
+        let second_len = 32 * 1024;
+        let copied = data[copy_at..copy_at + second_len].to_vec();
+        data.extend_from_slice(&copied);
+        let end = data.len();
+
+        let mut state = LdmState::new(p);
+        let seqs = state.generate_job(&data, 0, start, end);
+        assert!(!seqs.is_empty());
+        assert!(
+            seqs[0].lit_length as usize >= first_len,
+            "leftover of the empty first chunk must be prepended: {:?}",
+            seqs[0]
+        );
     }
 }

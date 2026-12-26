@@ -31,6 +31,8 @@ pub fn execute_sequences(
         if actual_offset == 0 {
             return Err(ExecuteSequencesError::ZeroOffset);
         }
+        #[cfg(feature = "instrumentation")]
+        crate::decoding::decseqdump::record(seq.ll, actual_offset, seq.ml);
         if seq.ml > 0 {
             scratch
                 .buffer

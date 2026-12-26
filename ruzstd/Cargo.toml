@@ -34,6 +34,12 @@ zstd = "0.13.2"
 name = "seqdump"
 required-features = ["instrumentation"]
 
+# The counterpart: the same three columns, read back out of a frame instead of out of the encoder.
+# Needed because the reference's own collector is not an oracle for a frame - see `1.28.19`.
+[[example]]
+name = "seqdecode"
+required-features = ["instrumentation"]
+
 [features]
 default = ["hash", "std"]
 # A command line binary with the reference's own arguments. Not part of the default surface: a

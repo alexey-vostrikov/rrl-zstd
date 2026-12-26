@@ -1,0 +1,60 @@
+// Sequences read back out of already-compressed frames.
+//
+// Why this exists next to `seqdump`: `seqdump` reports what the encoder decided, and the
+// reference's `ZSTD_generateSequences` reports what its own collector decided. On inputs where the
+// post-block splitter is active those two disagree even when the frames are identical byte for
+// byte, because the collector switches the splitter off and merges adjacent sequences. So the
+// reference's list is not an oracle for a frame, and a comparison against it fails for reasons a
+// decoder cannot see.
+//
+// This tool reads the frame itself, through the port's decoder, and prints the sequences in the
+// same three columns. Diffing `seqdump` against `seqdecode` on the same frame asks the question
+// that matters: does the stream the encoder claims it emitted match the stream the decoder finds?
+//
+//   cargo run --release --features instrumentation -p ruzstd --example seqdecode -- <frame.zst>...
+//
+// With `DECOMP_OUT` set to a directory, the decoded bytes are written as `<stem>.raw`, so the
+// caller can check that the frame decodes back to the input it came from.
+
+use std::env;
+use std::fs;
+use std::io::Read;
+use std::path::Path;
+
+use ruzstd::decoding::{decseqdump, StreamingDecoder};
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        eprintln!("usage: seqdecode <frame.zst>...");
+        std::process::exit(2);
+    }
+    let outdir = env::var("DECOMP_OUT").ok();
+
+    for path in &args {
+        let frame = fs::read(path).unwrap_or_else(|e| panic!("cannot read {}: {}", path, e));
+        let mut decoder = StreamingDecoder::new(frame.as_slice())
+            .unwrap_or_else(|e| panic!("cannot start a decoder on {}: {}", path, e));
+        let mut decoded = Vec::new();
+        // The dump is global to the process, so it is drained after every frame; a single drain at
+        // the end would mix the sequences of neighbouring frames.
+        Read::read_to_end(&mut decoder, &mut decoded)
+            .unwrap_or_else(|e| panic!("cannot decode {}: {}", path, e));
+
+        let mut text = String::new();
+        for (literals, offset, match_len) in decseqdump::take() {
+            text.push_str(&format!("{literals} {offset} {match_len}\n"));
+        }
+        print!("{text}");
+
+        if let Some(dir) = &outdir {
+            fs::create_dir_all(dir).expect("create output directory");
+            let name = Path::new(path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("frame");
+            let stem = name.strip_suffix(".zst").unwrap_or(name);
+            fs::write(format!("{dir}/{stem}.raw"), &decoded).expect("write decoded bytes");
+        }
+    }
+}

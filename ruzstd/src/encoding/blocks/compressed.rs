@@ -62,8 +62,6 @@ fn collect_sequences<M: Matcher>(
     // `prevCBlock->entropy` in the reference: the table in force before this block. `compress_literals`
     // below replaces `last_huff_table` with what this block writes, so the snapshot has to be taken
     // before it - the splitter prices its chunks against the *previous* block's table.
-    #[allow(unused_variables)]
-    let prev_huff_table = state.last_huff_table.clone();
     state.matcher.start_matching(|seq| match seq {
         Sequence::Literals { literals } => {
             literals_out.extend_from_slice(literals);
@@ -287,10 +285,6 @@ pub fn compress_block_split<M: Matcher>(
 ) -> Option<usize> {
     use crate::encoding::block_header::BlockHeader;
 
-    if !state.parameters.strategy.uses_block_splitter() {
-        return None;
-    }
-
     let mut literals = core::mem::take(&mut state.literals);
     let mut sequences = core::mem::take(&mut state.sequences);
     let mut codes = core::mem::take(&mut state.codes);
@@ -316,14 +310,27 @@ pub fn compress_block_split<M: Matcher>(
     }
 
     seq_codes_into(&sequences, &mut codes);
-    let splits = derive_block_splits(
-        &literals,
-        &codes,
-        &state.fse_tables,
-        prev_table.as_ref(),
-        state.parameters.strategy,
-        &lit_offsets,
-    );
+    // `ZSTD_resolveBlockSplitterMode` is `strategy >= btopt && windowLog >= 17`, and the second half
+    // is not decoration: at `windowLog` 16 the reference emits one block where this port split it in
+    // two, and the split cost 63 bytes on a 65 536-byte input with an identical sequence stream.
+    //
+    // Turning it off here rather than returning early is what keeps the block written at all: this
+    // function owns the whole block for the optimal parsers - one match pass, then either one
+    // encoded block or one per partition - so an early `None` means no block, and the caller has
+    // already committed the source. With no partitions the `splits.is_empty()` path below emits the
+    // single block exactly as the reference does when its splitter is off.
+    let splits = if state.parameters.block_splitter {
+        derive_block_splits(
+            &literals,
+            &codes,
+            &state.fse_tables,
+            prev_table.as_ref(),
+            state.parameters.strategy,
+            &lit_offsets,
+        )
+    } else {
+        alloc::vec::Vec::new()
+    };
 
     if splits.is_empty() {
         // Single block: same rule the caller applies, but from the pass already done. Collecting
@@ -797,14 +804,16 @@ fn choose_table<'a>(
             // `ZSTD_buildCTable`, which drops one occurrence of the last symbol. The estimate is
             // only ever compared against other estimates, so it answers a slightly different
             // question than the build does, and that is the reference's behaviour.
-            let (probs, acc_log) = normalize_histogram(stream.counts, max_log, false, None);
+            let mut probs = [0i32; 256];
+            let (len, acc_log) =
+                normalize_histogram(stream.counts, max_log, false, None, &mut probs);
             // `compressedCost = (NCountCost << 3) + ZSTD_entropyCost(...)`: the description is
             // rounded up to whole bytes before being priced, because `FSE_writeNCount` returns a
             // byte count. Pricing the exact bits made the encoded option look up to seven bits
             // cheaper than the reference thinks it is, which is enough to lose a comparison it
             // wins.
             let compressed =
-                description_bits(&probs, acc_log) + entropy_cost(stream.counts, max, nb_seq);
+                description_bits(&probs[..len], acc_log) + entropy_cost(stream.counts, max, nb_seq);
             let basic = cross_entropy_cost(default, default_log, stream.counts, max);
             // `ERROR(GENERIC)` in the reference is a huge number, so an unusable repeat
             // simply loses every comparison; `None` says the same thing.
@@ -827,9 +836,10 @@ fn choose_table<'a>(
             // different distributions, and using the estimate's one here wrote a description the
             // reference never writes - a single differing bit in the first byte, and a frame that
             // was one byte short.
-            let (probs, acc_log) =
-                normalize_histogram(stream.counts, max_log, false, Some(stream.last));
-            return FseTableMode::Encoded(build_table_from_probabilities(&probs, acc_log));
+            let mut probs = [0i32; 256];
+            let (len, acc_log) =
+                normalize_histogram(stream.counts, max_log, false, Some(stream.last), &mut probs);
+            return FseTableMode::Encoded(build_table_from_probabilities(&probs[..len], acc_log));
         }
 
         // `dynamicFse_nbSeq_min` = `((1 << defaultLog) * (10 - strategy)) >> 3`. The
@@ -884,9 +894,15 @@ fn encode_sequences(
 ) {
     let last = codes.len() - 1;
     let code = codes[last];
-    let mut ll_state = ll_mode.table().map(|t| t.start_slot(code.ll));
-    let mut ml_state = ml_mode.table().map(|t| t.start_slot(code.ml));
-    let mut of_state = of_mode.table().map(|t| t.start_slot(code.of));
+    // The three tables are resolved once, outside the loop. `write_transition` used to take the
+    // `FseTableMode` and call `table()` itself, which is a match per symbol per lane: three of them
+    // for every sequence, on the hottest loop of the sequences section.
+    let ll_table = ll_mode.table();
+    let ml_table = ml_mode.table();
+    let of_table = of_mode.table();
+    let mut ll_state = ll_table.map(|t| t.start_slot(code.ll));
+    let mut ml_state = ml_table.map(|t| t.start_slot(code.ml));
+    let mut of_state = of_table.map(|t| t.start_slot(code.of));
 
     writer.write_bits(code.ll_add, code.ll_bits as usize);
     writer.write_bits(code.ml_add, code.ml_bits as usize);
@@ -895,18 +911,18 @@ fn encode_sequences(
     // encode backwards so the decoder reads the first sequence first
     if codes.len() > 1 {
         for code in codes[..last].iter().rev() {
-            write_transition(of_mode, code.of, &mut of_state, writer);
-            write_transition(ml_mode, code.ml, &mut ml_state, writer);
-            write_transition(ll_mode, code.ll, &mut ll_state, writer);
+            write_transition(of_table, code.of, &mut of_state, writer);
+            write_transition(ml_table, code.ml, &mut ml_state, writer);
+            write_transition(ll_table, code.ll, &mut ll_state, writer);
 
             writer.write_bits(code.ll_add, code.ll_bits as usize);
             writer.write_bits(code.ml_add, code.ml_bits as usize);
             writer.write_bits(code.of_add, code.of_bits as usize);
         }
     }
-    write_state(ml_mode, ml_state, writer);
-    write_state(of_mode, of_state, writer);
-    write_state(ll_mode, ll_state, writer);
+    write_state(ml_table, ml_state, writer);
+    write_state(of_table, of_state, writer);
+    write_state(ll_table, ll_state, writer);
 
     #[cfg(feature = "instrumentation")]
     {
@@ -932,13 +948,14 @@ fn encode_sequences(
 
 /// Writes the bits that move the decoder from `state` to the state for `code`.
 /// An RLE stream has no state and spends no bits here.
+#[inline]
 fn write_transition(
-    mode: &FseTableMode<'_>,
+    table: Option<&FSETable>,
     code: u8,
     state: &mut Option<usize>,
     writer: &mut BitWriter<&mut Vec<u8>>,
 ) {
-    let (Some(table), Some(slot)) = (mode.table(), state.as_mut()) else {
+    let (Some(table), Some(slot)) = (table, state.as_mut()) else {
         return;
     };
     // One arithmetic step and two array reads, where this used to search the symbol's
@@ -950,8 +967,13 @@ fn write_transition(
 
 /// Writes the state the decoder starts from, which is the state we ended at
 /// because the stream is read backwards.
-fn write_state(mode: &FseTableMode<'_>, slot: Option<usize>, writer: &mut BitWriter<&mut Vec<u8>>) {
-    let (Some(table), Some(slot)) = (mode.table(), slot) else {
+#[inline]
+fn write_state(
+    table: Option<&FSETable>,
+    slot: Option<usize>,
+    writer: &mut BitWriter<&mut Vec<u8>>,
+) {
+    let (Some(table), Some(slot)) = (table, slot) else {
         return;
     };
     writer.write_bits(slot as u64, table.table_size.ilog2() as usize);
@@ -1870,11 +1892,13 @@ mod table_choice {
                     for symbol in &counts {
                         histogram[*symbol as usize] += 1;
                     }
-                    let (probs, acc_log) =
-                        super::normalize_histogram(&histogram, max_log, false, None);
-                    let table = super::build_table_from_probabilities(&probs, acc_log);
+                    let mut probs = [0i32; 256];
+                    let (len, acc_log) =
+                        super::normalize_histogram(&histogram, max_log, false, None, &mut probs);
+                    let probs = &probs[..len];
+                    let table = super::build_table_from_probabilities(probs, acc_log);
                     assert_eq!(
-                        super::description_bits(&probs, acc_log),
+                        super::description_bits(probs, acc_log),
                         super::ncount_bits(&table),
                         "estimate and writer disagree for {counts:?} at max_log {max_log}"
                     );

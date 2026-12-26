@@ -302,6 +302,43 @@ mod tests {
     use crate::decoding::FrameDecoder;
     use alloc::vec::Vec;
 
+    /// The window in the frame header must follow the number of blocks the matcher
+    /// keeps: the decoder allocates exactly that much history, and a frame that
+    /// declares less than it uses would decode into garbage.
+    #[test]
+    fn window_blocks_change_the_declared_window() {
+        let block = super::super::match_generator::SLICE_SIZE;
+        for blocks in 1..=super::super::match_generator::MAX_WINDOW_BLOCKS {
+            let data = vec![0u8; block * blocks + 1024];
+            let mut output: Vec<u8> = Vec::new();
+            let mut compressor =
+                FrameCompressor::with_window_blocks(super::CompressionLevel::Fastest, blocks);
+            compressor.set_source(data.as_slice());
+            compressor.set_drain(&mut output);
+            compressor.compress();
+
+            // Window descriptor sits right after the magic and the frame header
+            // descriptor, which is `0x00` here (no content size, no dictionary).
+            let descriptor = output[5];
+            let exponent = descriptor >> 3;
+            let window_log = 10 + exponent as u32;
+            let expected_log = (block * blocks).next_power_of_two().ilog2();
+            assert_eq!(
+                window_log, expected_log,
+                "{blocks} block(s) should declare windowLog {expected_log}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "window blocks must be between")]
+    fn window_blocks_are_bounded() {
+        let _: FrameCompressor<&[u8], Vec<u8>, _> = FrameCompressor::with_window_blocks(
+            super::CompressionLevel::Fastest,
+            super::super::match_generator::MAX_WINDOW_BLOCKS + 1,
+        );
+    }
+
     #[test]
     fn frame_starts_with_magic_num() {
         let mock_data = [1_u8, 2, 3].as_slice();

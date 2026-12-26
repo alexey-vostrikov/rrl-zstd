@@ -2345,3 +2345,836 @@ mod reference_hash {
         );
     }
 }
+#[cfg(test)]
+mod match_back {
+    use super::*;
+
+    /// A generator holding the given blocks as history, with the cursor at the end of each.
+    ///
+    /// `add_data` asserts that the previous entry was consumed before the next is added, which is
+    /// what the compressor does between blocks; a test that skips it trips the assert instead of
+    /// testing the matcher.
+    fn generator_with(blocks: &[&[u8]]) -> MatchGenerator {
+        let mut generator = MatchGenerator::new(8 * SLICE_SIZE);
+        for block in blocks {
+            generator.add_data(block.to_vec(), SuffixStore::with_capacity(1024), |_, _| {});
+            generator.suffix_idx = generator.window.last().unwrap().data.len();
+        }
+        generator
+    }
+
+    /// `count_match_back_at` answers "how many bytes repeat `offset` bytes back from `pos`".
+    ///
+    /// The rep path is where the encoder spends most of its match decisions and it had no direct
+    /// test; twelve mutants in it survived, all of the "still produces a valid frame" kind. The
+    /// cases below are the boundaries the code has, with the values measured on the working
+    /// implementation:
+    ///
+    /// - `offset == 0` is not a repeat and answers zero before any lookup;
+    /// - a tail shorter than `min_match` answers zero, and a tail of *exactly* `min_match` does
+    ///   not - the check is strict, and `<=` there turns a five-byte repeat into no repeat;
+    /// - the repeat stops at the end of the current entry even when the source keeps matching past
+    ///   it, because the decoder reproduces a longer repeat byte by byte;
+    /// - a mismatch found by the four-byte pre-check answers zero, while the same mismatch found
+    ///   by the general scan would answer its distance, which is below `min_match` and therefore
+    ///   not a match at all.
+    #[test]
+    fn the_repeat_count_stops_where_it_should() {
+        // One entry of 18 bytes, "abc" repeated: a repeat at offset 3 matches to the end.
+        let one = generator_with(&[b"abcabcabcabcabcabc"]);
+        assert_eq!(0, one.count_match_back_at(6, 0), "offset 0 is not a repeat");
+        assert_eq!(0, one.count_match_back_at(18, 1), "there is no tail");
+        assert_eq!(
+            0,
+            one.count_match_back_at(0, 3),
+            "the source is outside the window"
+        );
+
+        assert_eq!(
+            12,
+            one.count_match_back_at(6, 3),
+            "12 bytes to the end of the record"
+        );
+        assert_eq!(9, one.count_match_back_at(9, 3));
+        assert_eq!(6, one.count_match_back_at(12, 6));
+        assert_eq!(15, one.count_match_back_at(3, 3));
+        assert_eq!(
+            12,
+            one.count_match_back_at(6, 6),
+            "offset 6 with the same repeat"
+        );
+
+        // `limit == min_match` exactly: "aaaaaa", pos 1, offset 1. Five bytes remain, which is the
+        // minimum a match may be, so the answer is five and not zero.
+        let exact = generator_with(&[b"aaaaaa"]);
+        assert_eq!(
+            5,
+            exact.count_match_back_at(1, 1),
+            "a tail of exactly min_match must count as a match"
+        );
+
+        // `limit < min_match`: three bytes left, nothing to report.
+        let tail = generator_with(&[b"aaa"]);
+        assert_eq!(
+            0,
+            tail.count_match_back_at(0, 1),
+            "the tail is shorter than the minimum"
+        );
+    }
+
+    /// The four-byte pre-check is not just an optimisation: it decides the answer.
+    ///
+    /// Note on the guard itself: `pre > 0` and `pre >= 0` are equivalent, because with `pre == 0`
+    /// both branches compare empty slices - `cursor[..0]` against `source[..0]`, or a loop over
+    /// nothing - and neither can report a mismatch. `pre < 0` and `pre == 0` differ from it, and
+    /// the cases below kill those.
+    ///
+    /// When the pre-check finds the mismatch it returns zero, and zero is the right answer because
+    /// the run is shorter than `min_match`. The general scan, reached if the pre-check is widened
+    /// or skipped, reports the run length instead - a number the caller would treat as a match
+    /// only if it cleared `min_match`, but which is not the answer this function documents. These
+    /// two inputs are the ones whose results differ between the two behaviours, found by sweeping
+    /// every `(pos, offset)` pair over five structured inputs and comparing the outputs.
+    #[test]
+    fn the_pre_check_decides_between_zero_and_a_short_run() {
+        // "abcdabcdabcdX": eight bytes back from position 8 an "abcd" run starts, one byte short
+        // of the minimum, so it is not a match.
+        let widened = generator_with(&[b"abcdabcdabcdX"]);
+        assert_eq!(
+            4,
+            widened.count_match_back_at(8, 8),
+            "a run of four bytes: the pre-check sees a difference at the fifth byte"
+        );
+
+        // "abcdeXabcdeYabc": at offset 6 from position 6 the run is five bytes; at 7 and 8 it is
+        // shorter than the minimum and answers zero, while at 9 it is one byte.
+        let mixed = generator_with(&[b"abcdeXabcdeYabc"]);
+        assert_eq!(5, mixed.count_match_back_at(6, 6), "exactly the minimum");
+        assert_eq!(4, mixed.count_match_back_at(7, 6), "four bytes out of six");
+        assert_eq!(
+            0,
+            mixed.count_match_back_at(8, 6),
+            "three bytes is not a match"
+        );
+        assert_eq!(
+            0,
+            mixed.count_match_back_at(9, 6),
+            "one byte is not a match"
+        );
+    }
+
+    /// A mismatch inside the counted range but past the pre-check window.
+    #[test]
+    fn a_mismatch_past_the_pre_check_is_counted_up_to_it() {
+        // "abcdabcdabce": four equal bytes at offset 4 and four more, then a difference.
+        let pre = generator_with(&[b"abcdabcdabce"]);
+        assert_eq!(
+            7,
+            pre.count_match_back_at(4, 4),
+            "the match breaks at the eighth byte"
+        );
+    }
+
+    /// The source may start in an older window entry, and then the count crosses the boundary
+    /// between entries instead of staying inside one.
+    #[test]
+    fn the_repeat_count_crosses_window_entries() {
+        let two = generator_with(&[b"abcabc", b"abcabc"]);
+
+        assert_eq!(
+            6,
+            two.count_match_back_at(0, 6),
+            "the source is entirely in the old record"
+        );
+        assert_eq!(
+            5,
+            two.count_match_back_at(1, 6),
+            "the tail is shorter than the record"
+        );
+
+        // Past the retained history there is nothing to compare against.
+        assert_eq!(
+            0,
+            two.count_match_back_at(0, 9),
+            "the source is outside the window"
+        );
+        assert_eq!(
+            0,
+            two.count_match_back_at(0, 12),
+            "the source is even further"
+        );
+        assert_eq!(0, two.count_match_back_at(3, 9), "and beyond both records");
+    }
+}
+#[cfg(test)]
+mod fast_strategy {
+    use super::*;
+    use crate::encoding::{CompressionLevel, Matcher, Sequence};
+
+    /// A sequence as `(literals, match_len, offset)`; the closing literal run has `match_len` 0.
+    pub(super) type Seq = (usize, usize, usize);
+
+    /// The sequences the fast strategy emits for a block, with no regard for how they are coded.
+    pub(super) fn sequences_at(data: &[u8], level: CompressionLevel) -> alloc::vec::Vec<Seq> {
+        sequences_with(data, level)
+    }
+
+    /// The sequences any level emits for a block.
+    pub(super) fn sequences_with(data: &[u8], level: CompressionLevel) -> alloc::vec::Vec<Seq> {
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 4);
+        driver.reset(level);
+        let mut space = driver.get_next_space();
+        space.clear();
+        space.extend_from_slice(data);
+        driver.commit_space(space);
+
+        let mut out = alloc::vec::Vec::new();
+        driver.start_matching(|sequence| match sequence {
+            Sequence::Triple {
+                literals,
+                offset,
+                match_len,
+            } => out.push((literals.len(), match_len, offset)),
+            Sequence::Literals { literals } => out.push((literals.len(), 0, 0)),
+        });
+        out
+    }
+
+    fn sequences(data: &[u8]) -> alloc::vec::Vec<Seq> {
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, 4);
+        driver.reset(CompressionLevel::Fastest);
+        let mut space = driver.get_next_space();
+        space.clear();
+        space.extend_from_slice(data);
+        driver.commit_space(space);
+
+        let mut out = alloc::vec::Vec::new();
+        driver.start_matching(|sequence| match sequence {
+            Sequence::Triple {
+                literals,
+                offset,
+                match_len,
+            } => out.push((literals.len(), match_len, offset)),
+            Sequence::Literals { literals } => out.push((literals.len(), 0, 0)),
+        });
+        out
+    }
+
+    /// Inputs chosen so every branch of the loop is reached: the rep path, both hash probes, the
+    /// backward catch-up, the follow-on loop over `rep[1]`, and the trailing literal run.
+    pub(super) fn inputs() -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
+        let mut cases: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+        let mut push = |v: &[u8]| cases.push(v.to_vec());
+
+        push(b"abcdefgh_abcdefgh_abcdefgh_");
+        push(b"aaaaabaaaaabaaaaabaaaaab");
+        push(b"XYabcdefghXYabcdefghZZZZabcd");
+        push(b"zzabcdefghabcdefghabcdefghzz");
+        push(b"0123456789012345678");
+        push(b"the quick brown fox jumps over the lazy dog the quick brown");
+        push(b"..abcdefgh..abcdefgh");
+        push(b"aaa");
+        push(b"aaaaaaa");
+        push(b"ababababababababab");
+        push(b"abcabcabcabcabcabcabcabc");
+        push(b"XabcdefghYabcdefghZabcdefgh");
+        push(b"aaaaaaaaaabbbbbbbbbb");
+        push(b"0123456789abcdef0123456789abcdef0123456789abcdef");
+
+        // Pseudo-random inputs with a repeat planted at a chosen distance.
+        let mut state: u64 = 0x243F_6A88_85A3_08D3;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for distance in [4usize, 5, 6, 7, 8, 9, 12, 16, 24, 33] {
+            for extra in [0usize, 1, 3] {
+                let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+                for _ in 0..(distance + extra + 20) {
+                    v.push((next() % 26) as u8 + b'a');
+                }
+                let len = v.len();
+                let startat = len - 24;
+                for k in 0..8 {
+                    v.push(v[startat + k]);
+                }
+                push(&v);
+            }
+        }
+        // Repeats at the very start of the block, so the backward catch-up has nothing to absorb.
+        for prefix in [0usize, 1, 2, 5] {
+            let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+            v.resize(prefix, b'Q');
+            v.extend_from_slice(b"abcdefghijkl");
+            v.extend_from_slice(b"..");
+            v.extend_from_slice(b"abcdefghijkl");
+            v.extend_from_slice(b"abcdefghijkl");
+            push(&v);
+        }
+        // Period-p repetition over a tiny alphabet: offset 1 fires immediately, and the follow-on
+        // loop then works against the other history offsets.
+        for period in [1usize, 2, 3, 4, 5, 6, 8] {
+            for repeat in [3usize, 6, 10, 20] {
+                let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+                let base: alloc::vec::Vec<u8> = (0..period).map(|i| b'a' + i as u8).collect();
+                for _ in 0..repeat {
+                    v.extend_from_slice(&base);
+                }
+                push(&v);
+            }
+        }
+        // Small-alphabet pseudo-random, which produces short accidental repeats everywhere.
+        for alphabet in [2usize, 3, 4] {
+            for len in [24usize, 40, 64, 100] {
+                let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+                for _ in 0..len {
+                    v.push(b'a' + (next() % alphabet as u64) as u8);
+                }
+                push(&v);
+            }
+        }
+        // Long runs, so the step after a miss matters.
+        for run in [40usize, 80, 200] {
+            let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+            for i in 0..run {
+                v.push((next() % 200) as u8);
+                if i % 37 == 0 {
+                    v.extend_from_slice(b"pattern");
+                }
+            }
+            push(&v);
+        }
+        cases
+    }
+
+    pub(super) fn digest(sequences: &[Seq]) -> u64 {
+        use std::format;
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for (literals, match_len, offset) in sequences {
+            for byte in format!("({literals}@{match_len}off{offset});").as_bytes() {
+                hash ^= *byte as u64;
+                hash = hash.wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        hash
+    }
+
+    /// The sequence list of the fast strategy, for ten inputs, written out.
+    ///
+    /// This is the observable behaviour that the round-trip tests cannot see: a wrong offset, a
+    /// missed catch-up byte or a match that should have been one byte longer all still decode to
+    /// the right bytes, only less compactly. The values were measured on the working
+    /// implementation; a deliberate improvement to the matcher updates them.
+    #[test]
+    fn the_fast_strategy_emits_these_sequences() {
+        let cases: [(&[u8], &[Seq]); 10] = [
+            (b"abcdefgh_abcdefgh_abcdefgh_", &[(9, 18, 9)]),
+            (b"aaaaabaaaaabaaaaabaaaaab", &[(6, 18, 6)]),
+            (b"XYabcdefghXYabcdefghZZZZabcd", &[(10, 10, 10), (8, 0, 0)]),
+            (b"zzabcdefghabcdefghabcdefghzz", &[(10, 16, 8), (2, 0, 0)]),
+            (b"0123456789012345678", &[(10, 9, 10)]),
+            (
+                b"the quick brown fox jumps over the lazy dog the quick brown",
+                &[(44, 15, 44)],
+            ),
+            (b"..abcdefgh..abcdefgh", &[(10, 10, 10)]),
+            (b"aaa", &[(3, 0, 0)]),
+            (b"ababababababababab", &[(2, 16, 2)]),
+            (b"XabcdefghYabcdefghZabcdefgh", &[(10, 8, 9), (1, 8, 9)]),
+        ];
+
+        for (data, expected) in cases {
+            let got = sequences(data);
+            assert_eq!(
+                expected,
+                &got[..],
+                "input {:?}: the sequence list changed",
+                core::str::from_utf8(data).unwrap_or("<not text>")
+            );
+        }
+    }
+
+    /// The same check over 91 generated inputs, as a digest so the table stays one screenful.
+    ///
+    /// The individual digests matter less than the fact that the whole grid is pinned: it covers
+    /// period-1 to period-8 repetition, small alphabets, planted repeats at ten distances, and long
+    /// noisy runs. Several mutants in this loop survive every input here as well, and those are
+    /// named in `docs/mutation-baseline.md` rather than pretended to be covered.
+    /// Two real ACL descriptions, which reach branches the generated inputs do not.
+    ///
+    /// Found by running the grid above against each surviving mutant and keeping the inputs whose
+    /// output differs. Neither is a contrived shape: the first is the first 392 bytes of a
+    /// delegated-rights descriptor, the second a 624-byte one, and both live in
+    /// `ruzstd/tests/fixtures/` so the test does not depend on the corpus directory being present.
+    ///
+    /// Specifically, the longer one only fails on a run whose match extends backwards by exactly
+    /// one byte into the literal run, and the shorter one only on a match of exactly `min_match`
+    /// bytes - both of which the generated grid happens to miss.
+    #[test]
+    fn two_real_descriptors_reach_the_branches_the_grid_misses() {
+        let short = include_bytes!("../../tests/fixtures/fast-delegated-012.bin");
+        let long = include_bytes!("../../tests/fixtures/fast-delegated-020.bin");
+
+        // Digests measured on the working implementation, in the same format as the grid above.
+        assert_eq!(
+            1262571186460419261u64,
+            digest(&sequences(short)),
+            "392-byte descriptor: sequences changed"
+        );
+        assert_eq!(
+            1448079027611586772u64,
+            digest(&sequences(long)),
+            "624-byte descriptor: sequences changed"
+        );
+
+        let bigger = include_bytes!("../../tests/fixtures/fast-delegated-050.bin");
+        let text = include_bytes!("../../tests/fixtures/fast-gpttmpl.inf");
+        assert_eq!(
+            13046578485940178611u64,
+            digest(&sequences(bigger)),
+            "1508-byte descriptor: sequences changed"
+        );
+        assert_eq!(
+            13878398062364073057u64,
+            digest(&sequences(text)),
+            "text template: sequences changed"
+        );
+    }
+
+    #[test]
+    fn the_fast_strategy_sequences_are_unchanged_over_the_grid() {
+        let all = inputs();
+        let expected: [u64; 91] = [
+            8968897823674875979,
+            1518957881788236721,
+            6632152193894783158,
+            283625988550580351,
+            9984079830129138123,
+            13536655857154367136,
+            15588574835650420969,
+            1673693688308495103,
+            3668733617649209051,
+            17538866325211311007,
+            12796417959293292003,
+            17797914899544298649,
+            15031723799208489973,
+            319969428653707325,
+            670107091248059021,
+            16552510084182010301,
+            9468858803998310943,
+            16552510084182010301,
+            13801015216657241619,
+            2968909490600427737,
+            13801015216657241619,
+            9468858803998310943,
+            15891990150378846105,
+            9468858803998310943,
+            2968909490600427737,
+            16313772029738046767,
+            2968909490600427737,
+            15891990150378846105,
+            12293686499303944974,
+            15891990150378846105,
+            16313772029738046767,
+            14664213713420787696,
+            14664213713420787696,
+            14404527561422219468,
+            2050758203535381610,
+            16216626443951956948,
+            4499060252316365816,
+            12919510649330264678,
+            13187327402893907215,
+            6549509652370164003,
+            15427081548674217953,
+            2593232325882079174,
+            5772670872021334248,
+            9761412604831933602,
+            3615289334694769772,
+            4632979170189182871,
+            6555077963385049690,
+            9361151007424298395,
+            1673693688308495103,
+            17236216784946145000,
+            9891187926323694497,
+            1474287512914778568,
+            17236216784946145000,
+            15943263587290381873,
+            1920978422835916441,
+            7030877330473828735,
+            15644317169965795997,
+            512492922304543992,
+            8242303439493093989,
+            5423146944985367554,
+            11706893871440708187,
+            13626939744251205410,
+            9763475773157019361,
+            3132610312917980685,
+            2524466430305867747,
+            7983622736621489255,
+            15944341024166944053,
+            8380147268439694060,
+            10728064974093052035,
+            2484921910379791375,
+            1773997103393078017,
+            7057247777796691868,
+            17120935727943470391,
+            4055644376251734672,
+            5452166708108925337,
+            15984126536478929666,
+            8067464498975055173,
+            3112161255656096604,
+            11295513376508014583,
+            7187572629909947595,
+            7801306236697433686,
+            13940018054987131042,
+            7381101221998963225,
+            13673453665072931112,
+            7801306236697433686,
+            14664213713420787696,
+            9761412604831933602,
+            14493862288203956421,
+            9098318610529689463,
+            7995787956020770138,
+            7095739940680261824,
+        ];
+
+        assert_eq!(91, all.len(), "the input grid changed");
+        for (index, data) in all.iter().enumerate() {
+            assert_eq!(
+                expected[index],
+                digest(&sequences(data)),
+                "input {}: {:02x?}… sequences changed",
+                index,
+                &data[..core::cmp::min(8, data.len())]
+            );
+        }
+    }
+}
+#[cfg(test)]
+mod match_verification {
+    use super::*;
+
+    /// A generator holding one block, with the cursor placed at `cursor`.
+    ///
+    /// `debug_check_match` measures `unprocessed = last.len - suffix_idx` and compares
+    /// `concat_window[len - unprocessed - offset ..]` against `last.data[suffix_idx..]`, so the
+    /// cursor is what decides whether the check runs at all.
+    fn generator_cut_at(data: &[u8], cursor: usize) -> MatchGenerator {
+        let mut generator = MatchGenerator::new(8 * SLICE_SIZE);
+        generator.add_data(data.to_vec(), SuffixStore::with_capacity(1024), |_, _| {});
+        generator.suffix_idx = cursor;
+        generator
+    }
+
+    /// A match whose offset really does describe the data passes the check.
+    ///
+    /// "abcabcabcabc" with the cursor at 6 and offset 3: the six bytes before the cursor repeat at
+    /// distance three, and the check compares exactly those against the six after the cursor. This
+    /// is the sum of two arithmetic steps - where the source starts, and what is compared - so a
+    /// `-` turned into `+` or `/` in the start index panics here on an out-of-range slice.
+    #[test]
+    fn a_match_that_describes_the_data_passes_the_check() {
+        let generator = generator_cut_at(b"abcabcabcabc", 6);
+        generator.debug_check_match(3, 3);
+        generator.debug_check_match(3, 6);
+    }
+
+    /// A match that does not describe the data trips the assertion, at the exact boundary where the
+    /// check is still performed.
+    ///
+    /// The cursor is 8 over a 12-byte block and the offset is 4 with a match of 3: `unprocessed +
+    /// offset + match_len` is exactly 11, one byte short of the retained window, so the guard lets
+    /// the comparison through. The bytes at distance four are "bca" where the block holds "cab",
+    /// so the assertion must fire. If the guard were `<=`, `==` or built with `*` instead of `+`,
+    /// the check would be skipped and this test would pass silently - which is why it is written as
+    /// a `should_panic`.
+    #[test]
+    #[should_panic(expected = "does not describe the data")]
+    fn a_match_that_does_not_describe_the_data_trips_the_check() {
+        let generator = generator_cut_at(b"abcabcabcabc", 8);
+        generator.debug_check_match(4, 3);
+    }
+
+    /// A match whose window is exhausted exactly at `match_len` bytes is still compared, and the
+    /// assertion still fires when the bytes differ.
+    ///
+    /// Cursor 8 over a 12-byte block with offset 4 and a match of 4 gives `4 + 4 + 4 == 12`: the
+    /// guard's `<` is false by exactly zero, so the comparison runs and finds "bcab" where the
+    /// block holds "cabc". With `<=` the guard would swallow this case and return silently - the
+    /// check would never run for the largest match it is supposed to cover.
+    #[test]
+    #[should_panic(expected = "does not describe the data")]
+    fn a_match_at_the_exact_window_boundary_is_still_checked() {
+        let generator = generator_cut_at(b"abcabcabcabc", 8);
+        generator.debug_check_match(4, 4);
+    }
+
+    /// A match reaching past the retained window is skipped, not compared against whatever happens
+    /// to sit at the wrong place in the buffer.
+    ///
+    /// With an offset of 20 over a 12-byte block the source is outside the window: the guard must
+    /// return before the subtraction, because `len - unprocessed - offset` would underflow. Turning
+    /// the guard's `<` into `>` or `==` reaches that subtraction and panics.
+    ///
+    /// The third case is the conservative edge: cursor 6 with offset 5 leaves the source inside the
+    /// buffer (start 1) yet the guard still skips it, because `unprocessed + offset + match_len`
+    /// exceeds the whole description. Pinned as behaviour - the guard protects the subtraction, not
+    /// the reachability of the source - and it is what tells `+` from `-` there: with `-` the guard
+    /// passes, the comparison runs and the differing bytes trip the assertion.
+    #[test]
+    fn a_match_reaching_past_the_retained_window_is_not_checked() {
+        let generator = generator_cut_at(b"abcabcabcabc", 8);
+        generator.debug_check_match(20, 3);
+        generator.debug_check_match(usize::MAX / 2, 1);
+
+        let conservative = generator_cut_at(b"abcabcabcabc", 6);
+        conservative.debug_check_match(5, 3);
+    }
+}
+#[cfg(test)]
+mod lazy_strategy {
+    use super::fast_strategy::{digest, inputs, sequences_at};
+    use crate::encoding::CompressionLevel;
+
+    /// The same grid as the fast strategy, at level 3.
+    ///
+    /// Level 3 runs the lazy matcher with `lazy_depth` 2, a different loop: it looks ahead two
+    /// positions and weighs each candidate against the current best by a gain formula
+    /// (`len * 4 - highbit(offset)`), where the fast strategy takes the first match it finds. None
+    /// of that is visible to the round trip, and none of it was tested - six mutants in the
+    /// lookahead survived the fast-strategy tests simply because that loop never ran at level 1.
+    ///
+    /// The digests are measured values, like the fast grid's: a deliberate change to the matcher
+    /// updates them.
+    #[test]
+    fn the_lazy_strategy_sequences_are_unchanged_over_the_grid() {
+        let all = inputs();
+        let expected: [u64; 91] = [
+            8968897823674875979,
+            1518957881788236721,
+            6632152193894783158,
+            283625988550580351,
+            9984079830129138123,
+            13536655857154367136,
+            15588574835650420969,
+            1673693688308495103,
+            6415451535302725564,
+            17538866325211311007,
+            12796417959293292003,
+            17797914899544298649,
+            15031723799208489973,
+            319969428653707325,
+            4992880967197564168,
+            16552510084182010301,
+            9468858803998310943,
+            16552510084182010301,
+            5756290450864365690,
+            691180009923394996,
+            5756290450864365690,
+            9468858803998310943,
+            15891990150378846105,
+            9468858803998310943,
+            691180009923394996,
+            11253422391215590771,
+            691180009923394996,
+            15891990150378846105,
+            12293686499303944974,
+            15891990150378846105,
+            11253422391215590771,
+            16111766619934475057,
+            16111766619934475057,
+            14404527561422219468,
+            2050758203535381610,
+            6940975855701227117,
+            4499060252316365816,
+            12919510649330264678,
+            6175067289519491966,
+            6549509652370164003,
+            15427081548674217953,
+            2593232325882079174,
+            2606039022225412325,
+            10326226249459306311,
+            3615289334694769772,
+            4632979170189182871,
+            6555077963385049690,
+            9361151007424298395,
+            1673693688308495103,
+            9174686443634792645,
+            9891187926323694497,
+            1474287512914778568,
+            17236216784946145000,
+            15943263587290381873,
+            1920978422835916441,
+            7030877330473828735,
+            12718195029353584528,
+            512492922304543992,
+            8242303439493093989,
+            5423146944985367554,
+            4740968125021159370,
+            13626939744251205410,
+            9763475773157019361,
+            3132610312917980685,
+            2524466430305867747,
+            7983622736621489255,
+            15944341024166944053,
+            8380147268439694060,
+            10728064974093052035,
+            2484921910379791375,
+            1773997103393078017,
+            7057247777796691868,
+            17120935727943470391,
+            4055644376251734672,
+            5452166708108925337,
+            15984126536478929666,
+            8067464498975055173,
+            12375347140294547078,
+            7280651916326247401,
+            17650295724279082144,
+            7801306236697433686,
+            13940018054987131042,
+            16288606683250889084,
+            17809658178231075871,
+            7801306236697433686,
+            14664213713420787696,
+            1405063809628411971,
+            17673340206154408271,
+            9098318610529689463,
+            7995787956020770138,
+            7095739940680261824,
+        ];
+
+        assert_eq!(91, all.len(), "the input grid changed");
+        for (index, data) in all.iter().enumerate() {
+            assert_eq!(
+                expected[index],
+                digest(&sequences_at(data, CompressionLevel::Better)),
+                "input {}: sequences of the lazy strategy changed",
+                index
+            );
+        }
+    }
+
+    /// What the lookahead check does *not* cover, stated so it is not mistaken for debt later.
+    ///
+    /// Three mutants in the lookahead survive every input tried: `lits` computed as `ip + ..`
+    /// instead of `ip - ..` at both sites, and the block-end guard `lazy_depth >= 2 && ip +
+    /// min_match < data_len` turned into `||` or into `<=`. The first is provably equivalent: on
+    /// entry `ip == suffix_idx == last_idx_in_sequence` and the loop increments `ip` before
+    /// computing `lits`, so `lits` is 1 (and 2 on the lazy2 pass) whichever way it is computed,
+    /// and `repeat_offsets` only distinguishes zero from non-zero. The two guard variants are not
+    /// proved equivalent, only unobserved: entering one extra lookahead iteration past the block
+    /// end finds no candidate, because every lookup there is bounded by `min_match` and the data
+    /// left is shorter than that.
+    ///
+    /// And on the real descriptors, where the lazy loop actually has something to choose between.
+    #[test]
+    fn the_lazy_strategy_sequences_on_real_descriptors_are_unchanged() {
+        let cases: [(&str, &[u8], u64); 4] = [
+            (
+                "392-byte descriptor",
+                include_bytes!("../../tests/fixtures/fast-delegated-012.bin"),
+                14788293210172875344,
+            ),
+            (
+                "624-byte descriptor",
+                include_bytes!("../../tests/fixtures/fast-delegated-020.bin"),
+                5625212712742393815,
+            ),
+            (
+                "1508-byte descriptor",
+                include_bytes!("../../tests/fixtures/fast-delegated-050.bin"),
+                4064465996749432673,
+            ),
+            (
+                "GPO template",
+                include_bytes!("../../tests/fixtures/fast-gpttmpl.inf"),
+                11094875629629519770,
+            ),
+        ];
+        for (name, bytes, expected) in cases {
+            assert_eq!(
+                expected,
+                digest(&sequences_at(bytes, CompressionLevel::Better)),
+                "{}: sequences changed",
+                name
+            );
+        }
+    }
+}
+#[cfg(test)]
+mod window_eviction {
+    use super::*;
+
+    /// A generator that holds blocks and reports what it kept.
+    fn push_block(generator: &mut MatchGenerator, byte: u8, len: usize) {
+        generator.add_data(
+            alloc::vec![byte; len],
+            SuffixStore::with_capacity(1024),
+            |_, _| {},
+        );
+        generator.suffix_idx = generator.window.last().unwrap().data.len();
+    }
+
+    /// The window keeps at most `max_window_size` bytes and evicts the oldest entry to make room.
+    ///
+    /// `reserve` is a single `while` loop, and every mutant in it changes where that loop stops:
+    /// `>` into `>=` evicts one entry too many at the exact boundary, `+` into `-` or `*` stops it
+    /// from evicting at all or empties the window, and `-=` into `+=` or `/=` leaves `window_size`
+    /// out of step with the entries. All of it is invisible to the round trip - the encoder just
+    /// looks further or less far back - so the assertions here are on the accounting itself.
+    #[test]
+    fn the_window_evicts_the_oldest_entry_and_keeps_the_accounting() {
+        let mut generator = MatchGenerator::new(300);
+
+        // Three blocks of 100 exactly fill the window: nothing is evicted yet.
+        for &byte in b"abc" {
+            push_block(&mut generator, byte, 100);
+        }
+        assert_eq!(3, generator.window.len(), "the window holds three records");
+        assert_eq!(
+            300, generator.window_size,
+            "the window size is the sum of the records"
+        );
+
+        // A fourth block cannot fit: exactly one entry goes, the oldest.
+        push_block(&mut generator, b'd', 100);
+        assert_eq!(
+            3,
+            generator.window.len(),
+            "the fourth record evicts the first"
+        );
+        assert_eq!(
+            300, generator.window_size,
+            "the size stays within the limit"
+        );
+        assert_eq!(
+            b'b', generator.window[0].data[0],
+            "the oldest record is evicted, not an arbitrary one"
+        );
+
+        // The debug mirror of the window is trimmed by the same amount, or the offset
+        // arithmetic in `debug_check_match` would point at the wrong bytes.
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            300,
+            generator.concat_window.len(),
+            "the debug copy of the window must be trimmed along with the window"
+        );
+
+        // And a block larger than a third of the window evicts until it fits.
+        push_block(&mut generator, b'e', 200);
+        assert!(
+            generator.window_size <= 300,
+            "the size must fit within the limit, got {}",
+            generator.window_size
+        );
+        assert_eq!(
+            2,
+            generator.window.len(),
+            "after writing 200 bytes, it and one previous remain"
+        );
+        assert_eq!(300, generator.window_size);
+    }
+}

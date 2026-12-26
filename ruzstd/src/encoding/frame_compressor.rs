@@ -3074,7 +3074,6 @@ mod tests {
 
     /// `--no-check` must produce the frame the reference produces: header flag clear, and no
     /// trailing four bytes. Compressing the same data twice and diffing the lengths pins both.
-    #[cfg(feature = "hash")]
     #[test]
     fn the_checksum_flag_can_be_cleared() {
         let data = b"the checksum is four bytes at the end of the frame, and a flag in the header";
@@ -3109,7 +3108,6 @@ mod tests {
         assert_eq!(&data[..], decoded.as_slice());
     }
 
-    #[cfg(feature = "hash")]
     #[test]
     fn checksum_two_frames_reused_compressor() {
         // Compress the same data twice using the same compressor and verify that:

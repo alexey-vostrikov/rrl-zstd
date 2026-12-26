@@ -1060,3 +1060,190 @@ fn read_symbol_table(
         }
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_descriptor_is_low_nibble_plus_absolute_minimum() {
+        for (descriptor, window_log) in [(0x00, 11), (0x01, 12), (0x05, 16), (0x0F, 26)] {
+            assert_eq!(
+                decode_window_descriptor(descriptor).expect("valid descriptor"),
+                window_log
+            );
+        }
+    }
+
+    #[test]
+    fn window_descriptor_reserved_nibble_is_named() {
+        for descriptor in [0x10, 0x80, 0xF0] {
+            match decode_window_descriptor(descriptor) {
+                Err(Error::ReservedWindowDescriptorBits { descriptor: got }) => {
+                    assert_eq!(got, descriptor);
+                }
+                other => panic!("expected ReservedWindowDescriptorBits, got {:?}", other),
+            }
+        }
+    }
+
+    /// The decoded ML symbol already adds `MINMATCH`, so a frame cannot reach the v0.4 guard.
+    /// This calls the executor directly: v0.4 rejects a three-byte match by name, v0.3 copies it.
+    #[test]
+    fn v04_rejects_a_match_shorter_than_minmatch() {
+        let mut output = b"ABCD".to_vec();
+        let mut literal_position = 0usize;
+        execute_sequence(
+            &mut output,
+            b"",
+            &mut literal_position,
+            0,
+            MIN_MATCH - 1,
+            1,
+            &V03_PARAMS,
+            0,
+            0,
+        )
+        .expect("v0.3 has no match-length floor");
+        assert_eq!(output, b"ABCDDDD");
+
+        let mut output = b"ABCD".to_vec();
+        let mut literal_position = 0usize;
+        match execute_sequence(
+            &mut output,
+            b"",
+            &mut literal_position,
+            0,
+            MIN_MATCH - 1,
+            1,
+            &V04_PARAMS,
+            0,
+            0,
+        ) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert!(reason.contains("MINMATCH"), "unexpected reason: {}", reason);
+            }
+            other => panic!("expected a named short-match error, got {:?}", other),
+        }
+    }
+
+    /// v0.5's Huffman table description is accepted by the shared `huff0` reader, but that reader
+    /// builds a different table: v0.5's FSE weight stream ends on the state becoming zero, while
+    /// the shared (v1.x/v0.6) reader ends on the bitstream overflowing.
+    ///
+    /// This is the concrete answer to "is the wire format the same": the table syntax is the same,
+    /// but the termination rule is not, and using the shared reader silently decodes one literal
+    /// wrong (U+2019 becomes `E4 80 99`). The legacy reader is therefore kept for v0.5.
+    #[test]
+    fn v05_huffman_weights_need_the_legacy_fse_termination() {
+        const FRAME: &[u8] = include_bytes!("../../tests/fixtures/legacy/frame_v05.zst");
+        // Body starts at 8; its literals header is 3 bytes; the table payload is 125 bytes.
+        let payload = &FRAME[11..11 + 125];
+        assert_eq!(payload[0], 0x1E, "FSE-compressed weight description");
+
+        let mut modern = HuffmanTable::new();
+        let used = modern
+            .build_decoder(payload)
+            .expect("accepted syntactically") as usize;
+        assert_eq!(used, 31);
+        assert_eq!(modern.max_num_bits, 8);
+
+        let mut legacy_table = HuffmanTable::new();
+        assert_eq!(
+            read_huffman_table(&mut legacy_table, payload, 0, 0).unwrap(),
+            31
+        );
+        let modern_weights = modern.encoder_weights();
+        let legacy_weights = legacy_table.encoder_weights();
+        assert_eq!(legacy_weights.len(), 227);
+        assert_eq!(modern_weights.len(), 229);
+        assert_ne!(modern_weights, legacy_weights);
+
+        let mut bits = BitReaderReversed::new(&payload[used..]);
+        skip_end_marker(&mut bits, 0, 0).expect("single stream end marker");
+        let mut decoder = HuffmanDecoder::new(&modern);
+        decoder.init_state(&mut bits);
+        let mut decoded = Vec::new();
+        while decoded.len() < 172 {
+            decoded.push(decoder.decode_symbol());
+            decoder.next_state(&mut bits);
+        }
+
+        let legacy = huffman_literals(payload, 172, &V05_PARAMS, true, 0, 0)
+            .expect("the legacy path reads the table");
+        let apostrophe = [0xE2, 0x80, 0x99];
+        assert!(legacy.windows(3).any(|window| window == apostrophe));
+        assert!(!decoded.windows(3).any(|window| window == apostrophe));
+    }
+
+    /// v0.5's `MaxLL`/`MaxML` replacement is a shifted `u16`, not v0.4's three-byte value.
+    #[test]
+    fn v05_length_extension_is_the_shifted_u16_spelling() {
+        let mut position = 0;
+        assert_eq!(
+            extend_length(
+                63,
+                &[255, 0x34, 0x12, 0x00],
+                &mut position,
+                LengthExtension::ShiftedU16,
+                0,
+                0,
+            )
+            .unwrap(),
+            0x1234 >> 1
+        );
+        assert_eq!(position, 3);
+
+        let mut position = 0;
+        assert_eq!(
+            extend_length(
+                63,
+                &[255, 0x03, 0x00, 0x01],
+                &mut position,
+                LengthExtension::ShiftedU16,
+                0,
+                0,
+            )
+            .unwrap(),
+            0x8001
+        );
+        // The reference's `dumps = de - 1` late correction backs up one byte at the end.
+        assert_eq!(position, 3);
+
+        let mut position = 0;
+        assert_eq!(
+            extend_length(
+                63,
+                &[255, 0x34, 0x12, 0x00],
+                &mut position,
+                LengthExtension::LittleEndian24,
+                0,
+                0,
+            )
+            .unwrap(),
+            0x1234
+        );
+        assert_eq!(position, 3);
+    }
+
+    /// v0.5's one-byte count treats `0xFF` as an ordinary two-byte value.
+    ///
+    /// Only the v0.6/v0.7 `EscapedMarker` arm gives `0xFF` the long-form meaning, and that arm is
+    /// named and refused here because this build has no v0.6/v0.7 decoder.
+    #[test]
+    fn v05_one_byte_count_has_no_0xff_escape() {
+        assert_eq!(
+            decode_nb_sequences(&[0x7F], NbSeqSchema::OneByte, 0, 0).unwrap(),
+            (0x7F, 1)
+        );
+        assert_eq!(
+            decode_nb_sequences(&[0xFF, 0x01], NbSeqSchema::OneByte, 0, 0).unwrap(),
+            (((0xFFusize - 0x80) << 8) | 1, 2)
+        );
+        match decode_nb_sequences(&[0xFF, 0x01], NbSeqSchema::EscapedMarker, 0, 0) {
+            Err(Error::Corrupt { reason, .. }) => {
+                assert!(reason.contains("0xFF"), "unexpected reason: {}", reason);
+            }
+            other => panic!("expected a named 0xFF refusal, got {:?}", other),
+        }
+    }
+}

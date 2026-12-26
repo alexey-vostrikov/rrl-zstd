@@ -13,6 +13,10 @@ pub(crate) mod offset_history;
 #[allow(dead_code)]
 pub(crate) mod opt;
 pub mod parameters;
+/// The pre-block splitter: `zstd_preSplit.c`, which cuts a 128 KiB block in two where the content
+/// changes character. Used by the optimal parsers only.
+pub(crate) mod presplit;
+
 pub(crate) mod util;
 
 mod frame_compressor;

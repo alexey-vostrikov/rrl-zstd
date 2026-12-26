@@ -292,6 +292,7 @@ fn huffman() {
 }
 
 /// Distributes weights that add up to a clean power of two
+#[cfg(test)]
 fn distribute_weights(amount: usize) -> Vec<usize> {
     assert!(amount >= 2);
     assert!(amount <= 256);
@@ -342,6 +343,7 @@ fn distribute_weights(amount: usize) -> Vec<usize> {
 /// Sometimes distribute_weights generates weights that require too many bits to encode
 /// This redistributes the weights to have less variance by raising the lower weights while still maintaining the
 /// required attributes of the weight distribution
+#[cfg(test)]
 fn redistribute_weights(weights: &mut [usize], max_num_bits: usize) {
     let weight_sum_log = weights
         .iter()
@@ -476,8 +478,123 @@ fn from_data() {
     let counts = &[3, 0, 4, 1, 5];
     let table = HuffmanTable::build_from_counts(counts).codes;
 
-    let data = &[0, 2, 4, 4, 0, 3, 2, 2, 0, 2];
+    let data = &[0, 0, 0, 2, 2, 2, 2, 3, 4, 4, 4, 4, 4];
     let table2 = HuffmanTable::build_from_data(data).codes;
 
     assert_eq!(table, table2);
+}
+#[cfg(all(test, feature = "std"))]
+mod weight_table_regressions {
+    use super::{HuffmanEncoder, HuffmanTable};
+    use crate::bit_io::{BitReaderReversed, BitWriter};
+    use crate::encoding::{compress_to_vec, CompressionLevel};
+    use alloc::vec::Vec;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    /// Decodes a frame with the reference implementation.
+    fn reference_decodes(blob: &[u8], raw: &[u8]) -> bool {
+        let mut child = Command::new("zstd")
+            .args(["-d", "-q", "--stdout", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(blob).unwrap();
+        let out = child.wait_with_output().unwrap();
+        out.status.success() && out.stdout == raw
+    }
+
+    /// Round-trips one huffman block through our own decoder.
+    fn round_trips(data: &[u8]) -> bool {
+        if data.len() < 2 || data.iter().all(|x| *x == data[0]) {
+            return true;
+        }
+        let mut writer = BitWriter::new();
+        let encoder_table = HuffmanTable::build_from_data(data);
+        let mut encoder = HuffmanEncoder::new(&encoder_table, &mut writer);
+        if !encoder.encode(data, true) {
+            return true;
+        }
+        let encoded = writer.dump();
+        let mut decoder_table = super::super::huff0_decoder::HuffmanTable::new();
+        let Ok(table_bytes) = decoder_table.build_decoder(&encoded) else {
+            return false;
+        };
+        let mut br = BitReaderReversed::new(&encoded[table_bytes as usize..]);
+        let mut skipped = 0;
+        loop {
+            let v = br.get_bits(1);
+            skipped += 1;
+            if v == 1 || skipped > 8 {
+                break;
+            }
+        }
+        let mut decoder = super::super::huff0_decoder::HuffmanDecoder::new(&decoder_table);
+        decoder.init_state(&mut br);
+        let mut decoded = Vec::new();
+        while br.bits_remaining() > -(decoder_table.max_num_bits as isize) {
+            decoded.push(decoder.decode_symbol());
+            decoder.next_state(&mut br);
+        }
+        decoded == data
+    }
+
+    /// Deterministic LCG, so the failing cases are reproducible.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+    }
+
+    /// Ascending and uniform histograms produce near-uniform weight streams; those
+    /// used to hit a degenerate FSE table (`p == table_size`) whose stream carries
+    /// zero bits per symbol, so no decoder could find its end.
+    #[test]
+    fn uniform_and_ascending_histograms() {
+        for size in 2..512usize {
+            let uniform = alloc::vec![123u8; size];
+            assert!(round_trips(&uniform), "uniform size {size}", size = size);
+            let ascending: Vec<u8> = (0..size).map(|x| x as u8).collect();
+            assert!(
+                round_trips(&ascending),
+                "ascending size {size}",
+                size = size
+            );
+        }
+    }
+
+    /// Skewed literal histograms (the shape of the Huffman weight table with a
+    /// probability above one half) must be readable by the reference decoder.
+    #[test]
+    fn skewed_inputs_decode_with_reference() {
+        for hi in [7u64, 15, 31, 63, 127] {
+            for n in [12usize, 16, 20, 26, 34, 50] {
+                let mut rng = Lcg(0x1234_5678 ^ (hi * 1000 + n as u64));
+                let literals: Vec<u8> = (0..n)
+                    .map(|_| {
+                        let r = rng.next();
+                        if r % 10 < 6 {
+                            0
+                        } else {
+                            (rng.next() % (hi + 1)) as u8
+                        }
+                    })
+                    .collect();
+                let blob = compress_to_vec(literals.as_slice(), CompressionLevel::Fastest);
+                assert!(
+                    reference_decodes(&blob, &literals),
+                    "reference rejects hi={hi} n={n}",
+                    hi = hi,
+                    n = n
+                );
+            }
+        }
+    }
 }

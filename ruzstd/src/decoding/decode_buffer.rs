@@ -9,7 +9,6 @@ pub struct DecodeBuffer {
 
     pub window_size: usize,
     total_output_counter: u64,
-    #[cfg(feature = "hash")]
     pub hash: crate::xxhash64::XxHash64,
 }
 
@@ -35,7 +34,6 @@ impl DecodeBuffer {
             dict_content: Vec::new(),
             window_size,
             total_output_counter: 0,
-            #[cfg(feature = "hash")]
             hash: crate::xxhash64::XxHash64::with_seed(0),
         }
     }
@@ -46,7 +44,6 @@ impl DecodeBuffer {
         self.buffer.reserve(self.window_size);
         self.dict_content.clear();
         self.total_output_counter = 0;
-        #[cfg(feature = "hash")]
         {
             self.hash.reset();
         }
@@ -233,7 +230,6 @@ impl DecodeBuffer {
     /// drain the buffer completely
     pub fn drain(&mut self) -> Vec<u8> {
         let (slice1, slice2) = self.buffer.as_slices();
-        #[cfg(feature = "hash")]
         {
             self.hash.write(slice1);
             self.hash.write(slice2);
@@ -299,7 +295,6 @@ impl DecodeBuffer {
 
         if n1 != 0 {
             let (written1, res1) = write_bytes(&slice1[..n1]);
-            #[cfg(feature = "hash")]
             self.hash.write(&slice1[..written1]);
             drain_guard.amount += written1;
 
@@ -310,7 +305,6 @@ impl DecodeBuffer {
             // Partial writes SHOULD never happen without res1 being an error, but lets just protect against it anyways.
             if written1 == n1 && n2 != 0 {
                 let (written2, res2) = write_bytes(&slice2[..n2]);
-                #[cfg(feature = "hash")]
                 self.hash.write(&slice2[..written2]);
                 drain_guard.amount += written2;
 

@@ -19,7 +19,7 @@ pub(crate) mod decode_buffer;
 pub mod decseqdump;
 pub(crate) mod dictionary;
 pub(crate) mod frame;
-/// The v0.2/v0.3 legacy decoder. One frame loop, with the version differences in parameters.
+/// The v0.2-v0.5 legacy decoder. One frame loop, with the version differences in parameters.
 pub(crate) mod legacy;
 // `ZSTD_getFrameHeader`, re-exported for the CLI's `-l`: the listing parses headers without
 // decoding, and a second header parser here would be a second thing to keep in step.

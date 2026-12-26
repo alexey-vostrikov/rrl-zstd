@@ -17,8 +17,8 @@
 //!
 //! * **Levels 16..=22 are refused.** They are the optimal parsers, which this crate does not
 //!   implement; level 15 is the deepest that runs.
-//! * **`--no-check` is refused.** The XXH64 checksum is compiled into the frame (`hash` feature),
-//!   so dropping it would produce different bytes.
+//! * **`--no-check` drops the frame's XXH64 checksum**, writing the reference's no-checksum
+//!   frame; the checksum is on by default.
 //! * **The threading flags are real workers over a fixed layout.** The default and every `-T#`
 //!   (including `-T0`, which asks the reference for auto) write the reference's multithreaded job
 //!   layout; `-T#` is how many jobs may run at once (unset is one, `-T0` is the machine's

@@ -1,11 +1,9 @@
 //! Utilities and interfaces for encoding an entire frame. Allows reusing resources
 
-#[cfg(feature = "hash")]
 use crate::xxhash64::XxHash64;
 use alloc::sync::Arc;
 use core::convert::TryInto;
 
-#[cfg(feature = "hash")]
 use super::{
     block_header::BlockHeader, frame_header::FrameHeader, levels::*,
     match_generator::MatchGeneratorDriver, CompressionLevel, Matcher,
@@ -39,11 +37,10 @@ pub struct FrameCompressor<R: Read, W: Write, M: Matcher> {
     compressed_data: Option<W>,
     compression_level: CompressionLevel,
     state: CompressState<M>,
-    #[cfg(feature = "hash")]
     hasher: XxHash64,
-    /// `ZSTD_c_checksumFlag`. On by default when the `hash` feature is compiled in, which is what
-    /// this build always had; `--no-check` turns it off, and then neither the frame header's flag
-    /// nor the trailing four bytes are written - the frame is the reference's no-checksum frame.
+    /// `ZSTD_c_checksumFlag`. On by default, as in the reference; `--no-check` turns it off, and
+    /// then neither the frame header's flag nor the trailing four bytes are written - the frame is
+    /// the reference's no-checksum frame.
     content_checksum: bool,
     /// `ZSTD_c_contentSizeFlag`: whether the frame header carries the source size.
     ///
@@ -119,7 +116,6 @@ pub(crate) struct FrameRun {
     job_is_last: bool,
     /// Whether the running hasher's answer will be used. A ZSTDMT job whose frame checksum the
     /// caller already computed would otherwise hash its whole slice for a digest nobody reads.
-    #[cfg(feature = "hash")]
     skip_hasher: bool,
     /// Bytes the caller has supplied that no block has consumed yet, and whether this frame is
     /// being driven from slices instead of from a `Read`.
@@ -174,7 +170,6 @@ impl Default for FrameRun {
             phase: FramePhase::Start,
             remaining: None,
             job_is_last: false,
-            #[cfg(feature = "hash")]
             skip_hasher: false,
             carried: alloc::vec::Vec::new(),
             carried_last: false,
@@ -653,9 +648,8 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
                 ldm_bucket_size_log: 0,
                 ldm_hash_rate_log: 0,
             },
-            #[cfg(feature = "hash")]
             hasher: XxHash64::with_seed(0),
-            content_checksum: cfg!(feature = "hash"),
+            content_checksum: true,
             content_size: true,
             mt_layout: false,
             mt_job_size: None,
@@ -855,9 +849,9 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
 
     /// `ZSTD_c_checksumFlag`: whether the frame ends with the XXH64 checksum.
     ///
-    /// On when the `hash` feature is compiled in, which is the default here; `--no-check` turns it
-    /// off and the frame is then byte-identical to the reference's no-checksum frame - the header's
-    /// flag byte and the trailing word are the only difference.
+    /// On by default, as in the reference; `--no-check` turns it off and the frame is then
+    /// byte-identical to the reference's no-checksum frame - the header's flag byte and the
+    /// trailing word are the only difference.
     pub fn set_content_checksum(&mut self, enabled: bool) {
         self.content_checksum = enabled;
     }
@@ -1292,9 +1286,8 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 ldm_hash_rate_log: 0,
             },
             compression_level,
-            #[cfg(feature = "hash")]
             hasher: XxHash64::with_seed(0),
-            content_checksum: cfg!(feature = "hash"),
+            content_checksum: true,
             content_size: true,
             mt_layout: false,
             mt_job_size: None,
@@ -1524,7 +1517,6 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // The caller's checksum covers this job's bytes too. The only job that needs the hasher is
         // one that closes a checked frame without a checksum from its caller; every other job
         // would hash its slice for an answer nobody reads.
-        #[cfg(feature = "hash")]
         {
             self.frame.skip_hasher = frame_checksum.is_some() || !self.content_checksum;
         }
@@ -1897,7 +1889,6 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             tables.ml_repeat = dictionary.ml_repeat;
             tables.of_repeat = dictionary.of_repeat;
         }
-        #[cfg(feature = "hash")]
         if reset_hasher {
             self.hasher.reset();
         }
@@ -1929,7 +1920,6 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         frame.stream_in.clear();
         frame.stream_pos = 0;
         frame.job_is_last = false;
-        #[cfg(feature = "hash")]
         {
             frame.skip_hasher = false;
         }
@@ -2196,7 +2186,6 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
     ) -> Result<bool, crate::encoding::EncodingError> {
         let block_len = uncompressed_data.len();
         // As we read, hash that data too, unless this job's checksum came from its caller.
-        #[cfg(feature = "hash")]
         if !self.frame.skip_hasher {
             self.hasher.write(&uncompressed_data);
         }
@@ -2297,9 +2286,6 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
     ) -> Result<(), crate::encoding::EncodingError> {
         // With the checksum on, the header's flag is set and a 32-bit hash closes the frame;
         // `--no-check` writes neither.
-        #[cfg(not(feature = "hash"))]
-        let _ = checksum;
-        #[cfg(feature = "hash")]
         if self.content_checksum {
             let content_checksum = checksum.unwrap_or_else(|| self.hasher.finish() as u32);
             self.compressed_data
@@ -3074,7 +3060,6 @@ mod tests {
 
     /// `--no-check` must produce the frame the reference produces: header flag clear, and no
     /// trailing four bytes. Compressing the same data twice and diffing the lengths pins both.
-    #[cfg(feature = "hash")]
     #[test]
     fn the_checksum_flag_can_be_cleared() {
         let data = b"the checksum is four bytes at the end of the frame, and a flag in the header";
@@ -3109,7 +3094,6 @@ mod tests {
         assert_eq!(&data[..], decoded.as_slice());
     }
 
-    #[cfg(feature = "hash")]
     #[test]
     fn checksum_two_frames_reused_compressor() {
         // Compress the same data twice using the same compressor and verify that:

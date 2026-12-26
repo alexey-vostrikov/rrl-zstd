@@ -564,14 +564,17 @@ impl From<HuffmanTableError> for DictionaryDecodeError {
 
 /// Which part of a legacy frame a decoding error came from.
 ///
-/// The legacy v0.2/v0.3 frame has no window descriptor, content size or checksum: its header is
-/// the four-byte magic and then a sequence of three-byte block headers. Naming the section makes a
-/// truncated or malformed frame say where it stopped.
+/// A v0.2/v0.3 legacy frame has no window descriptor, content size or checksum: its header is the
+/// four-byte magic and then a sequence of three-byte block headers. A v0.4/v0.5 frame adds one
+/// header byte, the window descriptor. Naming the section makes a truncated or malformed frame say
+/// where it stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LegacyFrameSection {
     /// The four-byte magic number at the start of the frame.
     Magic,
+    /// The window descriptor byte after the magic (v0.4 and later).
+    FrameHeader,
     /// A three-byte block header.
     BlockHeader,
     /// The body of a block (raw bytes, one RLE byte, or a compressed block).
@@ -586,6 +589,7 @@ impl fmt::Display for LegacyFrameSection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Magic => f.write_str("magic number"),
+            Self::FrameHeader => f.write_str("frame header"),
             Self::BlockHeader => f.write_str("block header"),
             Self::BlockBody => f.write_str("block body"),
             Self::Literals => f.write_str("literals section"),
@@ -594,7 +598,7 @@ impl fmt::Display for LegacyFrameSection {
     }
 }
 
-/// Why a legacy v0.2/v0.3 frame could not be decoded.
+/// Why a legacy v0.2-v0.5 frame could not be decoded.
 ///
 /// The legacy decoders in the reference have no named errors of their own; they return the same
 /// `ERROR(corruption_detected)` for every malformed field. This type is deliberately more precise:
@@ -628,6 +632,11 @@ pub enum LegacyDecodeError {
         offset: u64,
         reason: &'static str,
     },
+    /// The reserved bits (7-4) of the v0.4/v0.5 window descriptor are not zero.
+    ///
+    /// The valid field is `windowLog = (byte & 15) + 11`; the high nibble has no meaning and the
+    /// reference refuses it with `frameParameter_unsupported`.
+    ReservedWindowDescriptorBits { descriptor: u8 },
     /// An FSE table description in the sequence section could not be read.
     FseTable(FSETableError),
     /// A Huffman table or literal bitstream could not be decoded.
@@ -662,6 +671,10 @@ impl fmt::Display for LegacyDecodeError {
             } => write!(
                 f,
                 "corrupt legacy frame in block {block_index} at byte {offset}: {reason}"
+            ),
+            Self::ReservedWindowDescriptorBits { descriptor } => write!(
+                f,
+                "legacy window descriptor 0x{descriptor:02X} has the reserved bits set; bits 7-4 must be zero"
             ),
             Self::FseTable(error) => write!(f, "corrupt legacy FSE table: {error:?}"),
             Self::HuffmanTable(error) => write!(f, "corrupt legacy Huffman table: {error:?}"),
@@ -741,7 +754,7 @@ pub enum FrameDecoderError {
     ReservedBitSet {
         descriptor: u8,
     },
-    /// A legacy v0.2/v0.3 frame could not be decoded.
+    /// A legacy v0.2-v0.5 frame could not be decoded.
     ///
     /// The error is kept at the top level, like `UnsupportedLegacyVersion`, so a caller can match
     /// the concrete legacy failure without digging through the v1.x block errors.

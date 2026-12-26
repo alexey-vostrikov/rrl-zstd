@@ -290,8 +290,16 @@ pub enum CompressionLevel {
     /// Roughly equivalent to Zstd level 7-9: the reference's `lazy2` search,
     /// looking up to two bytes ahead.
     Better,
-    /// The same `lazy2` search as [`Self::Better`]: the reference levels past 9
-    /// add optimal parsing over a chain, which this crate does not implement.
+    /// The strongest row the reference tabulates: numeric level 19, `btultra2` over a
+    /// binary tree, with the optimal parser pricing whole sequences. The window, table
+    /// widths and minimum match follow the source size exactly as they do for
+    /// [`CompressionLevel::numeric(19)`]; an unknown size keeps the row's own window.
+    ///
+    /// This used to be a second copy of [`Self::Better`]'s `lazy2` row, which made the
+    /// name promise nothing and produced the same frame to the byte. The strategy now is
+    /// the reference's, but the name is not claimed to be byte-identical to numeric 19 in
+    /// the frame header on tiny sources: this crate's window is counted in 128 KiB
+    /// blocks, so it cannot advertise a window below that.
     Best,
     /// The reference's greedy search (`ZSTD_compressBlock_greedy`, which is
     /// `ZSTD_compressBlock_lazy_generic` with depth 0 in zstd 1.4.8): it walks the

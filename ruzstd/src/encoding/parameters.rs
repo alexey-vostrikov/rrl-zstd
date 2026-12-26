@@ -301,11 +301,12 @@ pub struct CompressionParameterOverrides {
 /// Everything that decides what the encoder emits, per level.
 ///
 /// The four `Option` fields are the reference's table columns beyond the ones this crate grew
-/// up with. They are `None` for every named level, which keeps those levels' behaviour byte for
-/// byte what it was, and `Some` for every numeric level, where they are read: `hash_log` sizes
-/// the fast strategies' tables, `chain_log` sizes dfast's short table, `search_log` is what
-/// `chain_depth` is derived from, and `target_length` is the fast loop's initial step and the
-/// optimal parser's `sufficient_len`; see its field.
+/// up with. They are `None` for every measured named level, which keeps those levels' behaviour
+/// byte for byte what it was, and `Some` for every numeric level (and for `Best`, which is the
+/// numeric 19 row), where they are read: `hash_log` sizes the fast strategies' tables,
+/// `chain_log` sizes dfast's short table, `search_log` is what `chain_depth` is derived from,
+/// and `target_length` is the fast loop's initial step and the optimal parser's
+/// `sufficient_len`; see its field.
 ///
 /// Keeping them as `Option` rather than defaulting to a number is what lets a parameter search
 /// tell "not applicable to this strategy" from "zero", instead of reporting a configuration it
@@ -378,6 +379,13 @@ pub struct CompressionParameters {
     /// bytes are windowLog 11..14, and levels 4 to 8 diverged on all of them because the port ran
     /// the row finder where the reference runs the chain.
     pub row_finder: bool,
+    /// Whether [`Self::row_finder`] was set by the caller rather than resolved from the row.
+    ///
+    /// `--no-row-match-finder` must survive a later window change; the `auto` answer must not.
+    /// `ZSTD_CCtx_setParameter(ZSTD_c_useRowMatchFinder, ...)` and
+    /// `ZSTD_resolveRowMatchFinderMode` are two different stages in the reference, and only the
+    /// first one is sticky.
+    pub row_finder_locked: bool,
     /// Whether the post-block splitter runs: `ZSTD_resolveBlockSplitterMode`, `strategy >= btopt`
     /// **and** `windowLog >= 17`.
     ///
@@ -660,6 +668,19 @@ const DEFAULT_PARAMETERS: [[ReferenceRow; 23]; 4] = [
     ],
 ];
 
+/// The numeric level `Best` is defined to be: the reference's 19, `btultra2`.
+///
+/// `Best` is not a point on the numeric axis - the reference has no named levels - but the owner's
+/// decision is that its promise ("stronger than `Better`") is kept by the strongest tabulated row
+/// rather than by a second copy of `Better`'s lazy2 row. That row is resolved by
+/// [`CompressionParameters::for_numeric_level`], so the window follows the source exactly as it
+/// does for `CompressionLevel::numeric(19)`, instead of taking
+/// [`super::match_generator::DEFAULT_WINDOW_BLOCKS`].
+const BEST_NUMERIC: NumericLevel = match NumericLevel::new(19) {
+    Some(level) => level,
+    None => panic!("19 is a tabulated numeric level"),
+};
+
 /// `ZSTD_getCParams`'s answer, for `--show-default-cparams` only.
 ///
 /// The seven numbers are the reference's own, printed before any `--zstd=` value is pasted over
@@ -874,11 +895,13 @@ impl CompressionParameters {
     ///
     /// A numeric level ([`CompressionLevel::Numeric`]) takes its row from
     /// `ZSTD_defaultCParameters` for the size's band and is described in
-    /// [`Self::for_numeric_level`]. A named level keeps the measured table it always had, so
+    /// [`Self::for_numeric_level`]. A measured named level keeps the table it always had, so
     /// that adding the numeric axis cannot move a byte of what [`CompressionLevel::Fastest`],
     /// [`CompressionLevel::Default`] and the rest emit; see [`Self::for_named_level`].
+    /// [`CompressionLevel::Best`] is the exception by decision: it is the numeric 19 row and
+    /// goes through the numeric resolver, source-sized window included.
     ///
-    /// For a named level the level decides the search and the size decides how much of it is
+    /// For a measured named level the level decides the search and the size decides how much of it is
     /// worth spending. Only two knobs move with the size, because only two of ours correspond to
     /// the reference's row:
     ///
@@ -900,6 +923,12 @@ impl CompressionParameters {
     pub const fn for_size(level: CompressionLevel, src_size: Option<u64>) -> Self {
         match level {
             CompressionLevel::Numeric(numeric) => Self::for_numeric_level(numeric, src_size),
+            // `Best` is the numeric 19 row by decision, not a measured named row. It therefore
+            // has to go through the numeric resolver: that is the path that shrinks the window,
+            // the table widths and `min_match` to the source. Resolving it as a named level would
+            // keep the unknown-size window and turn the strongest level into a weaker one on
+            // every source smaller than its row.
+            CompressionLevel::Best => Self::for_numeric_level(BEST_NUMERIC, src_size),
             _ => Self::for_named_level(level, src_size),
         }
     }
@@ -937,6 +966,7 @@ impl CompressionParameters {
         if let Some(enabled) = mode {
             if self.strategy.supports_row_finder() {
                 parameters.row_finder = enabled;
+                parameters.row_finder_locked = true;
             }
         }
         parameters
@@ -957,7 +987,16 @@ impl CompressionParameters {
     /// first bytes, and a frame 21 bytes larger than the reference's.
     pub const fn with_window_log_and_dict(self, window_log: u32, dict_size: usize) -> Self {
         let mut parameters = self;
-        let mut hash_log = match self.hash_log {
+        // The row finder and the splitter are resolved from the *final* window
+        // (`ZSTD_resolveRowMatchFinderMode`, `ZSTD_resolveBlockSplitterMode`), after every
+        // override, including the patch window `FIO_adjustParamsForPatchFromMode` sets. A forced
+        // row finder keeps the caller's answer. Done before the named-level return below, whose
+        // row still has a window even though it carries no table width.
+        if !parameters.row_finder_locked {
+            parameters.row_finder = parameters.strategy.supports_row_finder() && window_log > 14;
+        }
+        parameters.block_splitter = parameters.strategy.uses_opt_parser() && window_log >= 17;
+        let mut hash_log = match parameters.hash_log {
             Some(hash_log) => hash_log,
             None => return parameters,
         };
@@ -1343,13 +1382,15 @@ impl CompressionParameters {
             // `windowLog > 14`, the reference's lower bound. The window that matters here is the
             // one the row resolved to, after the shrink to the source in `ZSTD_adjustCParams`.
             row_finder: strategy.supports_row_finder() && window_log > 14,
+            row_finder_locked: false,
             block_splitter: strategy.uses_opt_parser() && window_log >= 17,
             window_log,
         }
     }
 
-    /// The named levels' parameters, value for value. Split out of [`Self::for_size`] so the
-    /// numeric path cannot change a byte of what the named levels emit.
+    /// The measured named levels' parameters, value for value. Split out of [`Self::for_size`]
+    /// so the numeric path cannot change a byte of what those levels emit. `Best` is not one of
+    /// them: it resolves through [`Self::for_numeric_level`] with the numeric 19 row.
     const fn for_named_level(level: CompressionLevel, src_size: Option<u64>) -> Self {
         let base = Self::from_level(level);
         let band = SizeBand::of(src_size);
@@ -1375,8 +1416,14 @@ impl CompressionParameters {
             // the 1.4.8 tree, not read off the table by eye.
             (CompressionLevel::Greedy, SizeBand::Large | SizeBand::Medium) => 5,
             (CompressionLevel::Greedy, _) => 4,
-            (CompressionLevel::Better | CompressionLevel::Best, SizeBand::Large) => 5,
-            (CompressionLevel::Better | CompressionLevel::Best, _) => 4,
+            (CompressionLevel::Better, SizeBand::Large) => 5,
+            (CompressionLevel::Better, _) => 4,
+            // Unreachable: `for_size` resolves `Best` through `for_numeric_level`, whose row owns
+            // `min_match` (3) and the window. Keeping an arm keeps the match exhaustive; making it
+            // panic is better than giving a second, silent answer if the dispatch above changes.
+            (CompressionLevel::Best, _) => {
+                panic!("Best is resolved through for_numeric_level, not for_named_level")
+            }
             // The reference's dfast rows drop `minMatch` to 4 below 256 KiB. That is not taken
             // here: this crate's floor is 5 (`match_generator::MIN_MATCH_LEN`, asserted by
             // `no_level_asks_for_a_match_shorter_than_the_format_allows`), and dfast uses the
@@ -1407,11 +1454,13 @@ impl CompressionParameters {
                 CompressionLevel::Default
                 | CompressionLevel::DoubleFast
                 | CompressionLevel::Greedy
-                | CompressionLevel::Better
-                | CompressionLevel::Best,
+                | CompressionLevel::Better,
                 true,
             ) => {
                 16 // windowLog 21
+            }
+            (CompressionLevel::Best, _) => {
+                panic!("Best is resolved through for_numeric_level, not for_named_level")
             }
             _ => base.window_blocks,
         };
@@ -1472,9 +1521,12 @@ impl CompressionParameters {
             CompressionLevel::Greedy => (5, 3, Strategy::Greedy),
             // 24 is where the 1.1 MB book clears the one-percent criterion with margin while the
             // 13.9 MB book still finishes under 700 ms; see the comment on the field.
-            CompressionLevel::Better | CompressionLevel::Best => {
-                (5, 24, Strategy::Lazy { depth: 2 })
-            }
+            CompressionLevel::Better => (5, 24, Strategy::Lazy { depth: 2 }),
+            // The named level with a numeric definition: `Best` is the reference's level 19,
+            // `btultra2`, resolved by the same function the numeric axis uses. An unknown size
+            // keeps that row's own window, exactly as `CompressionLevel::numeric(19)` does;
+            // `for_size` shrinks it to the source.
+            CompressionLevel::Best => return Self::for_numeric_level(BEST_NUMERIC, None),
             // The reference's `ZSTD_dfast`, which in zstd 1.6.0 is the strategy of levels 3 and 4
             // (`ZSTD_defaultCParameters`, row "any srcSize > 256 KB": `{21, 16, 17, 1, 5, 0,
             // ZSTD_dfast}` for level 3 and `{21, 18, 18, 1, 5, 0, ZSTD_dfast}` for level 4). Levels
@@ -1516,6 +1568,7 @@ impl CompressionParameters {
             // These levels carry no `hashLog`, so the driver cannot build a row finder for them
             // whatever this says; it stays false rather than claiming a mode nothing acts on.
             row_finder: false,
+            row_finder_locked: false,
             block_splitter: false,
             // `DEFAULT_WINDOW_BLOCKS` is two blocks of 128 KiB, i.e. `windowLog` 18.
             window_log: 17 + super::match_generator::DEFAULT_WINDOW_BLOCKS.trailing_zeros(),

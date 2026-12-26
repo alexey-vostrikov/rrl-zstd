@@ -44,10 +44,11 @@ pub(crate) mod blocks;
 
 /// XXH64 over the frame's bytes, for the checksum the format carries.
 ///
-/// Ours rather than `twox-hash`, at 0.72 instructions per byte against the reference's 0.97 for the
-/// same 65 520-byte input. End to end that is worth 0.3 % of the frame's instructions, so it is
-/// here for control of a fixed cost and for dropping a dependency from the encode path, not as a
-/// headline win.
+/// Ours rather than `twox-hash`: 0.721 instructions per byte against twox-hash's 0.752 and the C
+/// reference's `ZSTD_XXH64_update` at 0.969 on the same 65 520-byte input. The replacement is
+/// worth the measured 0.031 Ir/byte - 0.12 % of a level-5 run on that input, 0.68 % in the best
+/// corpus cell - so it is here for control of a fixed cost and for dropping the dependency from a
+/// default build, not as a headline win. `docs/checksum-cost.md` has both profiles.
 #[cfg(feature = "hash")]
 pub(crate) mod xxhash64;
 

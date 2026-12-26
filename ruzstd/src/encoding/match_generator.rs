@@ -173,6 +173,8 @@ pub mod counters {
     pub static TREE_SEARCHES: AtomicU64 = AtomicU64::new(0);
     /// Bytes compared inside tree descents, which is what a repetitive input makes expensive.
     pub static TREE_COMPARED: AtomicU64 = AtomicU64::new(0);
+    /// `OptMatch` candidates handed to the optimal parser, across all searches.
+    pub static TREE_CANDIDATES: AtomicU64 = AtomicU64::new(0);
     /// Times the tree buffer was trimmed, each of which throws the whole tree away.
     pub static TREE_TRIMS: AtomicU64 = AtomicU64::new(0);
     /// Positions re-inserted after a trim, i.e. work that a stable buffer would not have done.
@@ -230,6 +232,7 @@ pub mod counters {
         pub tree_nodes: u64,
         pub tree_searches: u64,
         pub tree_compared: u64,
+        pub tree_candidates: u64,
         pub tree_trims: u64,
         pub tree_reinserts: u64,
         pub tree_skips: u64,
@@ -256,6 +259,7 @@ pub mod counters {
             tree_nodes: TREE_NODES.load(Ordering::Relaxed),
             tree_searches: TREE_SEARCHES.load(Ordering::Relaxed),
             tree_compared: TREE_COMPARED.load(Ordering::Relaxed),
+            tree_candidates: TREE_CANDIDATES.load(Ordering::Relaxed),
             tree_trims: TREE_TRIMS.load(Ordering::Relaxed),
             tree_reinserts: TREE_REINSERTS.load(Ordering::Relaxed),
             tree_skips: TREE_SKIPS.load(Ordering::Relaxed),
@@ -282,6 +286,7 @@ pub mod counters {
         TREE_NODES.store(0, Ordering::Relaxed);
         TREE_SEARCHES.store(0, Ordering::Relaxed);
         TREE_COMPARED.store(0, Ordering::Relaxed);
+        TREE_CANDIDATES.store(0, Ordering::Relaxed);
         TREE_TRIMS.store(0, Ordering::Relaxed);
         TREE_REINSERTS.store(0, Ordering::Relaxed);
         TREE_SKIPS.store(0, Ordering::Relaxed);
@@ -336,6 +341,11 @@ pub mod counters {
     #[inline(always)]
     pub fn tree_compared(n: usize) {
         TREE_COMPARED.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn tree_candidate() {
+        TREE_CANDIDATES.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline(always)]
@@ -437,6 +447,7 @@ pub mod counters {
         pub tree_nodes: u64,
         pub tree_searches: u64,
         pub tree_compared: u64,
+        pub tree_candidates: u64,
         pub tree_trims: u64,
         pub tree_reinserts: u64,
         pub tree_skips: u64,
@@ -475,6 +486,9 @@ pub mod counters {
 
     #[inline(always)]
     pub fn tree_compared(_n: usize) {}
+
+    #[inline(always)]
+    pub fn tree_candidate() {}
 
     #[inline(always)]
     pub fn tree_trim() {}
@@ -2474,6 +2488,7 @@ impl BtTree {
             counters::tree_ahead(self.next_to_update - curr);
             return 0;
         }
+        counters::tree_search();
         // `ZSTD_updateTree_internal`, which `ZSTD_btGetAllMatches_internal` does next: the forward
         // pass skips positions when it steps over literals, and this fills them in.
         self.update_tree(data, curr, nb_compares, mls, iend);
@@ -2515,6 +2530,7 @@ impl BtTree {
                     let rep_min = if mls == 3 { 3 } else { MATCH_ACCEPT_LEN };
                     if rep_len >= rep_min && rep_len > best_length {
                         best_length = rep_len;
+                        counters::tree_candidate();
                         out.push(OptMatch {
                             off_base: rep_code - u32::from(ll0) + 1,
                             offset: rep_offset as u32,
@@ -2550,6 +2566,7 @@ impl BtTree {
                     // takes 24 bytes at offset 301.
                     best_length = mlen;
                     let offset = (curr - match_index3) as u32;
+                    counters::tree_candidate();
                     out.push(OptMatch {
                         off_base: offset + 3,
                         offset,
@@ -2584,6 +2601,10 @@ impl BtTree {
         let bt_low = curr.saturating_sub(self.mask);
 
         let mut budget = nb_compares;
+        // The two tails are slices of the buffer from the block's start; the descent's loop
+        // already knows `match_index + match_length < curr + match_length <= iend`, so neither
+        // needs `count_forward`'s bound computation or a second look at the block end.
+        let s: &[u8] = &data[..iend - self.base];
         while budget > 0 && match_index >= window_low {
             if match_index >= curr {
                 counters::tree_backwards();
@@ -2593,13 +2614,10 @@ impl BtTree {
             counters::tree_node();
             let node = match_index & self.mask;
             let mut match_length = common_smaller.min(common_larger);
-            let counted = count_forward(
-                data,
-                self.base,
-                curr + match_length,
-                match_index + match_length,
-                iend,
-            );
+            let a_rel = curr + match_length - self.base;
+            let b_rel = match_index + match_length - self.base;
+            let (counted, match_is_smaller) =
+                MatchGenerator::common_prefix_len_and_order(s, a_rel, b_rel);
             counters::tree_compared(counted);
             match_length += counted;
 
@@ -2608,6 +2626,7 @@ impl BtTree {
                     match_end_idx = match_index + match_length;
                 }
                 best_length = match_length;
+                counters::tree_candidate();
                 out.push(OptMatch {
                     off_base: (curr - match_index + 3) as u32,
                     offset: (curr - match_index) as u32,
@@ -2621,8 +2640,7 @@ impl BtTree {
             if match_length == iend - curr {
                 break;
             }
-            if data[match_index + match_length - self.base] < data[curr + match_length - self.base]
-            {
+            if match_is_smaller {
                 if let Some(slot) = smaller_ptr {
                     self.set(slot, match_index as u32);
                 }
@@ -3092,12 +3110,13 @@ impl MatchGeneratorDriver {
         // window wider than 14 bits, which is every input this project measures. `chain_depth` is
         // left alone - it still records the walk the reference derives from `searchLog`, and
         // `register_upto` is what decides not to fill the suffix store for these levels.
-        // The named levels (`Fastest`/`Default`/`Better`/`Best`) carry no `hashLog`: they are this
-        // crate's own transcription, and the row finder has no default for it - a zero there
+        // The measured named levels (`Fastest`/`Default`/`Better`) carry no `hashLog`: they are
+        // this crate's own transcription, and the row finder has no default for it - a zero there
         // collapses `rowHashLog = hashLog - rowLog` to nothing and every key lands in one slot,
         // which is not a slow configuration but a wrong one (level `Default` produced 1965 bytes
         // where the chain path gives 824). Requiring it explicitly keeps that failure loud instead
-        // of silent; those levels stay on the chain path until they name a table.
+        // of silent; those levels stay on the chain path until they name a table. `Best` is the
+        // numeric 19 row and does carry the row's `hashLog`, like every other numeric level.
         self.match_generator.row = if parameters.row_finder {
             parameters.hash_log.map(|hash_log| {
                 RowFinder::new(
@@ -5901,6 +5920,47 @@ impl MatchGenerator {
         }
     }
 
+    /// [`Self::common_prefix_len_from`] and the ordering of the first differing byte, in one place.
+    ///
+    /// The optimal parser's search needs both numbers for every visited node: how far the two
+    /// suffixes agree, and which one is larger at the first disagreement, which decides the child
+    /// it follows. Computing them separately loads both bytes a second time, through two bounds
+    /// checks, after the word compare has already established where they differ. On `acl` at L22
+    /// the search visits 14 677 888 nodes and compares 6 444 654 bytes, so nearly every node stops
+    /// inside the first word: the mismatch is already in `x ^ y`.
+    ///
+    /// Returns `(count, match_is_smaller)`. The second value is the reference's
+    /// `match[matchLength] < ip[matchLength]` (`zstd_opt.c:759`), with `match = s[b]` and
+    /// `ip = s[a]`. When the count reaches the end of the buffer there is no such byte: the answer
+    /// is `false` and the caller's `match_length == iend - curr` check stops it before it reads.
+    /// Reading it here instead panicked the 64 MiB `large_dictionary` fixture at index 262 146 of
+    /// a 262 146-byte buffer.
+    #[inline(always)]
+    fn common_prefix_len_and_order(s: &[u8], a: usize, b: usize) -> (usize, bool) {
+        if s.len() - a >= 8 {
+            let x = read64(s, a);
+            let y = read64(s, b);
+            if x != y {
+                let counted = ((x ^ y).trailing_zeros() >> 3) as usize;
+                let shift = 8 * counted as u32;
+                let xb = ((x >> shift) & 0xff) as u8;
+                let yb = ((y >> shift) & 0xff) as u8;
+                return (counted, yb < xb);
+            }
+            let counted = Self::common_prefix_len_slow(s, a, b, 8);
+            if a + counted == s.len() {
+                return (counted, false);
+            }
+            (counted, s[b + counted] < s[a + counted])
+        } else {
+            let counted = Self::common_prefix_len_slow(s, a, b, 0);
+            if a + counted == s.len() {
+                return (counted, false);
+            }
+            (counted, s[b + counted] < s[a + counted])
+        }
+    }
+
     /// The rest of [`Self::common_prefix_len_from`], kept out of the descent's loop.
     #[inline(never)]
     #[cold]
@@ -7274,7 +7334,17 @@ impl MatchGenerator {
         // 669 inside it; the noDict loop kept running there and chose a candidate 461 bytes back
         // where the reference took 481 252.
         let end_abs = dropped + iend;
-        let dict_start = end_abs.saturating_sub(window).max(WINDOW_START_INDEX);
+        // `ZSTD_getLowestMatchIndex`: while a dictionary is loaded and valid the reference
+        // answers `window.lowLimit`, i.e. the dictionary's first byte - the whole dictionary is
+        // reachable even when its far end is more than a window away. Without one it answers
+        // `endIndex - maxDistance`. Using the end-relative bound here rejected every candidate
+        // in the loaded suffix except its last 8 KiB, and the noDict loop then ran where the
+        // reference calls the extDict compressor: matched offsets differed above 64 KiB sources.
+        let dict_start = if dict_end != 0 {
+            dict_low.max(WINDOW_START_INDEX)
+        } else {
+            end_abs.saturating_sub(window).max(WINDOW_START_INDEX)
+        };
         let dict_limit = segment_start.max(WINDOW_START_INDEX);
         let ext_dict = (dict_start < dict_limit).then_some((dict_start, dict_limit));
 
@@ -8037,6 +8107,15 @@ impl MatchGenerator {
             // candidates against, so it has to follow the same `window + blockSize` period the
             // CLI's input buffer does.
             let block_start = dfast.dropped + dfast.buf.len() - data.len();
+            // The first source block after a seeded dictionary or prefix is non-contiguous with
+            // it, so `ZSTD_window_update` sets `window.dictLimit` to this block's first byte.
+            // The periodic-slide test below only fires for windows above one block; a patch
+            // window is at most the source's bit length, so without this assignment
+            // `segment_start` stayed at the reserved index and the extDict loop was never
+            // entered on `--patch-from`.
+            if dfast.dict_end != 0 && dfast.segment_start == WINDOW_START_INDEX {
+                dfast.segment_start = block_start;
+            }
             let block_bytes = SLICE_SIZE.min(window);
             if window > block_bytes
                 && Self::slides_at_now(

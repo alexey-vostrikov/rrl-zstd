@@ -172,6 +172,7 @@ pub const SUPPORT: &[Support] = &[
     ok("-q"),
     ok("--progress"),
     ok("--no-progress"),
+    ok("--fake-stderr-is-console"),
     ok("-r"),
     no(
         "--filelist",
@@ -329,6 +330,23 @@ pub fn support_for(key: &str) -> Option<&'static Support> {
     SUPPORT.iter().find(|entry| entry.key == key)
 }
 
+/// `--[no-]progress`: the reference's `FIO_progressSetting_e`.
+///
+/// The three states matter because the default depends on where standard error points: a console
+/// gets progress, a redirected stderr does not, and `--progress` overrides both. See
+/// `zstdcli.c:1599`, which resolves `auto` to `never` when stderr is not a console.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProgressSetting {
+    /// Show progress only when standard error is a console, or when `--fake-stderr-is-console`
+    /// says to treat it as one.
+    #[default]
+    Auto,
+    /// `--no-progress`.
+    Never,
+    /// `--progress`: show it even when stderr is redirected, and even under `-q`.
+    Always,
+}
+
 /// Everything the command line said, resolved.
 #[derive(Debug)]
 pub struct Options {
@@ -387,6 +405,7 @@ pub struct Options {
     pub force: bool,
     /// `--rm`.
     pub remove_source: bool,
+
     /// `--[no-]check` and `-C`: whether the frame carries the XXH64 checksum. `None` keeps the
     /// build's default, which is on when the `hash` feature is compiled in.
     pub checksum_flag: Option<bool>,
@@ -396,6 +415,16 @@ pub struct Options {
     pub pass_through: Option<bool>,
     /// `-q` count.
     pub quiet: u8,
+    /// `--[no-]progress`.
+    pub progress: ProgressSetting,
+    /// How many files this run was given (`fCtx->nbFilesTotal`).
+    ///
+    /// Set by `main` once the input list is expanded. It decides whether the summary is per file or
+    /// one line for the run, which is the reference's `FIO_shouldDisplayFileSummary`.
+    pub file_count: usize,
+    /// `--fake-stderr-is-console`: the reference's own test hook, which makes `UTIL_isConsole` say
+    /// yes for stderr without one. Its `cli-tests` drive the progress paths through it.
+    pub fake_stderr_is_console: bool,
     /// `--output-dir-flat`: every output goes into this directory, without the input's own path.
     pub output_dir: Option<PathBuf>,
     /// `--exclude-compressed`: skip an input that is already a zstd file.
@@ -438,6 +467,9 @@ impl Default for Options {
             checksum_flag: None,
             pass_through: None,
             quiet: 0,
+            progress: ProgressSetting::Auto,
+            fake_stderr_is_console: false,
+            file_count: 0,
             output_dir: None,
             exclude_compressed: false,
             memory_limit: None,
@@ -745,11 +777,9 @@ fn apply_long(
         "no-dictID" => record(options, "--no-dictID"),
         "compress-literals" => options.literal_compression = Some(true),
         "no-compress-literals" => options.literal_compression = Some(false),
-        "progress" | "no-progress" => note(
-            options,
-            &format!("--{name}"),
-            "nothing is printed while working",
-        ),
+        "progress" => options.progress = ProgressSetting::Always,
+        "no-progress" => options.progress = ProgressSetting::Never,
+        "fake-stderr-is-console" => options.fake_stderr_is_console = true,
         "sparse" | "no-sparse" => record(options, &format!("--{name}")),
         "priority" => {
             if value.is_none() {

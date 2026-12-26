@@ -1,3 +1,192 @@
+//! Incremental compression: feeding a frame in chunks instead of as one `Read`.
+//!
+//! [`FrameCompressor`] reads its source to end-of-file and cannot stop in between. That is fine for
+//! a file and wrong for a socket, a pipe, or anything whose data arrives over time. This module
+//! drives the same encoder a block at a time and gives the caller the produced bytes as they appear
+//! instead of writing them to a `Write`.
+//!
+//! ```
+//! use ruzstd::encoding::stream::{CompressStream, EndDirective};
+//! use ruzstd::encoding::CompressionLevel;
+//!
+//! # fn main() -> Result<(), ruzstd::encoding::EncodingError> {
+//! let mut encoder = CompressStream::new(CompressionLevel::Default);
+//! let mut out = [0u8; 4096];
+//! let mut frame = Vec::new();
+//!
+//! for chunk in [b"first piece, ".as_slice(), b"second piece.".as_slice()] {
+//!     let mut progress = encoder.compress_chunk(chunk, &mut out, EndDirective::Continue)?;
+//!     frame.extend_from_slice(&out[..progress.written]);
+//!     // A full output slice means there may be more to take; a partial one means there is not.
+//!     while progress.written == out.len() {
+//!         progress = encoder.compress_chunk(&[], &mut out, EndDirective::Continue)?;
+//!         frame.extend_from_slice(&out[..progress.written]);
+//!     }
+//! }
+//! loop {
+//!     let progress = encoder.compress_chunk(&[], &mut out, EndDirective::End)?;
+//!     frame.extend_from_slice(&out[..progress.written]);
+//!     if progress.remaining == 0 {
+//!         break;
+//!     }
+//! }
+//! # assert!(!frame.is_empty());
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The frame this produces is byte-for-byte the frame [`FrameCompressor::compress`] produces for the
+//! same source and level, whatever the chunk sizes are. That property is the point of the module:
+//! block boundaries are the encoder's decision, never the caller's chunking.
+//!
+//! [`FrameCompressor::compress`]: super::FrameCompressor::compress
+
+use alloc::vec::Vec;
+
+use crate::encoding::frame_compressor::FrameCompressor;
+use crate::encoding::match_generator::{MatchGeneratorDriver, SLICE_SIZE};
+use crate::encoding::{CompressionLevel, EncodingError};
+use crate::io::ErrorKind;
+
+/// What the caller wants to happen after the bytes it just handed over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndDirective {
+    /// Collect more data; the encoder decides when to emit a block.
+    Continue,
+    /// Emit everything handed over so far as at least one block and keep the frame open. What is
+    /// written is decodable up to this point, though a decoder reports a truncated frame until it
+    /// sees [`EndDirective::End`].
+    Flush,
+    /// Emit the rest and close the frame. Anything handed over after this starts a new frame.
+    End,
+}
+
+/// What one [`CompressStream::compress_chunk`] call did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamProgress {
+    /// Source bytes taken from the input slice.
+    pub read: usize,
+    /// Bytes written into the output slice.
+    pub written: usize,
+    /// Bytes the encoder still holds: output that did not fit into the slice, plus source it has
+    /// not yet formed into a block.
+    ///
+    /// This is a report, not an instruction. Buffered source on `Continue` is normal and stays
+    /// buffered until a full block accumulates, so a caller must not loop on it - the signal to call
+    /// again is that the output slice came back full.
+    pub remaining: usize,
+}
+
+/// A `WouldBlock` error, built the way the active `io` module wants it.
+///
+/// The two modules have the same shape but not the same constructor: `std`'s takes anything that is
+/// an `Error`, the no-std one takes a boxed `Display`. One helper keeps that difference out of the
+/// call site.
+fn would_block(message: &'static str) -> crate::io::Error {
+    #[cfg(feature = "std")]
+    {
+        crate::io::Error::new(ErrorKind::WouldBlock, message)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        crate::io::Error::new(ErrorKind::WouldBlock, alloc::boxed::Box::new(message))
+    }
+}
+
+/// An encoder that takes its source in pieces and hands the frame back as it goes.
+///
+/// Nothing larger than one block of source is ever buffered, so the memory this needs does not grow
+/// with the stream. See the module documentation for the shape of a call.
+pub struct CompressStream {
+    inner: FrameCompressor<&'static [u8], Vec<u8>, MatchGeneratorDriver>,
+}
+
+impl CompressStream {
+    /// An encoder for `level`, with the same defaults as [`FrameCompressor::new`]: the checksum on,
+    /// the content size written when it is known.
+    ///
+    /// [`FrameCompressor::new`]: super::FrameCompressor::new
+    pub fn new(level: CompressionLevel) -> Self {
+        let mut inner = FrameCompressor::new(level);
+        inner.stream_start();
+        Self { inner }
+    }
+
+    /// The parameters this encoder will use, for a caller that reports them.
+    pub fn parameters(&self) -> &super::CompressionParameters {
+        self.inner.parameters()
+    }
+
+    /// Compress as much of `input` as it can, write what it can into `output`, and report both.
+    ///
+    /// `input` and `output` may be any size, including one byte. A call makes progress in one of
+    /// three ways - it takes input, it writes output, or it closes the frame. If it can do none of
+    /// those it returns [`ErrorKind::WouldBlock`], which means "give me a bigger output slice"; it
+    /// never spins.
+    ///
+    /// The whole input is always taken: the encoder buffers at most one block of source, so there is
+    /// nothing to defer. The output may not fit, which is what `remaining` reports.
+    pub fn compress_chunk(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        end: EndDirective,
+    ) -> Result<StreamProgress, EncodingError> {
+        if output.is_empty() {
+            return Err(EncodingError::Destination(would_block(
+                "the output slice is empty",
+            )));
+        }
+        if self.inner.stream_not_started() {
+            // Writes the header into the encoder's own buffer; it leaves with the first block, or
+            // with the drain below when no block is due yet.
+            self.inner.begin_frame()?;
+        }
+        self.inner.stream_push(input);
+        let read = input.len();
+
+        let end_input = !matches!(end, EndDirective::Continue);
+        let mut written = 0usize;
+        loop {
+            // A block exists when the encoder has one to make: a full block's worth for `Continue`,
+            // any buffered bytes for `Flush`, and for `End` a block even when nothing is left - an
+            // empty last block is what closes a frame whose source ended on a block boundary.
+            let buffered = self.inner.stream_buffered();
+            let make_block = match end {
+                EndDirective::Continue => buffered >= SLICE_SIZE,
+                EndDirective::Flush => buffered > 0,
+                EndDirective::End => buffered > 0 || !self.inner.stream_finished(),
+            };
+            if !make_block {
+                break;
+            }
+            let Some((block, last_block)) = self.inner.read_block(end_input)? else {
+                break;
+            };
+            let finished = self.inner.encode_block(block, last_block)?;
+            // Push it out before making another, so a small output slice is never overrun.
+            written += self.inner.stream_drain_into(&mut output[written..]);
+            if finished {
+                self.inner.finish_frame()?;
+                break;
+            }
+            if written == output.len() {
+                // Full: hand control back. The rest stays in the drain.
+                break;
+            }
+        }
+
+        // The header, when no block was due, and any block output the slice could not take.
+        written += self.inner.stream_drain_into(&mut output[written..]);
+        let remaining = self.inner.stream_pending();
+        Ok(StreamProgress {
+            read,
+            written,
+            remaining,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

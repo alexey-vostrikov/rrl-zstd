@@ -26,12 +26,17 @@ mod args;
 mod format;
 mod list;
 
+use std::cell::Cell;
+use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::rc::Rc;
+use std::time::SystemTime;
 
-use crate::args::OutputFormat;
+use crate::args::{OutputFormat, ProgressSetting};
 use ruzstd::decoding::errors::FrameDecoderError;
 use ruzstd::decoding::FrameDecoder;
 use ruzstd::decoding::StreamingDecoder;
@@ -39,7 +44,6 @@ use ruzstd::encoding::parameters::Strategy;
 use ruzstd::encoding::{CompressionLevel, CompressionParameters, FrameCompressor};
 
 use args::{Effect, Mode, Options};
-use format::size_field;
 
 /// Suffixes a decompressed file loses, and what it loses them for.
 ///
@@ -67,6 +71,8 @@ const SUFFIXES: [(&str, &str); 10] = [
 /// The reference's version line. Byte for byte: `cli-tests/basic/version.sh` matches it with a glob
 /// that requires this exact shape, and a script that parses `zstd -V` expects it.
 const VERSION: &str = "*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***\n";
+/// What the reference calls `stdoutmark`: the name it shows for standard output in a summary.
+const STDOUT_MARK: &str = "/*stdout*\\";
 
 /// `-h`: the short usage block, also printed after `Incorrect parameter`.
 ///
@@ -82,7 +88,7 @@ fn main() -> ExitCode {
     // single argument is read.
     let mut argv = std::env::args_os();
     let program = argv.next().unwrap_or_default();
-    let options = match args::parse_named(&program, argv) {
+    let mut options = match args::parse_named(&program, argv) {
         Ok(options) => options,
         Err(error) => {
             // The reference's two shapes: an unacceptable key is followed by the short usage block,
@@ -111,6 +117,12 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         _ => {}
+    }
+
+    // `zstdcli.c` opens a run at level 3 with the banner, once, before any file work: `-v` prints
+    // it, `-q` does not, and `--version` has already returned by now.
+    if options.display_level() >= 3 {
+        eprint!("{VERSION}");
     }
 
     // Accepted keys with no effect on the output. Printed unless -q, because a user who asked for
@@ -218,7 +230,11 @@ fn main() -> ExitCode {
     // and a script that checks the status sees the number. Kept as the largest code asked for so
     // far, so several bad inputs still answer with the most specific failure rather than the last.
     let mut exit_code: u8 = 0;
-    for input in jobs {
+    // `fCtx->nbFilesTotal` and the two totals the multi-file summary is printed from.
+    options.file_count = jobs.len();
+    let mut totals = Counts::default();
+    let mut processed = 0u32;
+    for (index, input) in jobs.iter().enumerate() {
         // `FIO_compressFilename`/`FIO_decompressSrcFile` refuse a directory by name, in a shape of
         // its own: no `path: ` prefix, a trailing space, `-- ignored`. Without `-r` that is the
         // answer for a directory argument, and the run counts as failed.
@@ -232,8 +248,8 @@ fn main() -> ExitCode {
         // The source is opened here rather than inside `run_one` because `FIO_openSrcFile`'s
         // sentences carry the name in their own grammar - `zstd: can't stat x : ... -- ignored ` -
         // and prefixing them with `x: ` would say it twice.
-        let reader = match open_source(&options, &input) {
-            Ok(reader) => reader,
+        let source = match open_source(&options, input) {
+            Ok(opened) => opened,
             Err(message) => {
                 if options.quiet < 2 {
                     eprintln!("zstd: {message}");
@@ -242,21 +258,29 @@ fn main() -> ExitCode {
                 continue;
             }
         };
-        if let Err(error) = run_one(&options, &input, reader) {
-            // A broken pledge is one of the reference's numbered errors, printed in its own shape:
-            // `zstd: error 11 : Src size is incorrect` with a trailing space and no input name.
-            // Every other failure keeps the `name: text` form.
-            if error == SRC_SIZE_INCORRECT {
-                if options.quiet < 2 {
-                    eprintln!("zstd: error 11 : {error} ");
-                }
-                exit_code = exit_code.max(11);
-            } else if options.quiet < 2 {
-                eprintln!("zstd: {}: {error}", display_name(&input));
+        match run_one(&options, input, source, index) {
+            Ok(counts) => {
+                totals.read += counts.read;
+                totals.written += counts.written;
+                processed += 1;
             }
-            failed = true;
+            Err(error) => {
+                // A broken pledge is one of the reference's numbered errors, printed in its own shape:
+                // `zstd: error 11 : Src size is incorrect` with a trailing space and no input name.
+                // Every other failure keeps the `name: text` form.
+                if error == SRC_SIZE_INCORRECT {
+                    if options.quiet < 2 {
+                        eprintln!("zstd: error 11 : {error} ");
+                    }
+                    exit_code = exit_code.max(11);
+                } else if options.quiet < 2 {
+                    eprintln!("zstd: {}: {error}", display_name(input));
+                }
+                failed = true;
+            }
         }
     }
+    report_multiple(&options, processed, totals);
     if failed {
         ExitCode::from(exit_code.max(1))
     } else {
@@ -379,6 +403,204 @@ fn strerror(error: &io::Error) -> String {
     }
 }
 
+/// A file read through C's stream rather than the descriptor, because that is the interface the
+/// race tests interpose on.
+///
+/// `source-identity.c` replaces the file inside its `fopen` wrapper, and `parent-race.c` swaps the
+/// parent directory inside `fopen` and `fclose`. A port that opens with `File::open` never passes
+/// through either, so those scripts cannot tell a correct port from one that ignores the race -
+/// they would fail on the message alone. Going through `fopen`/`fread`/`fclose` is therefore not
+/// ceremony: it is the only way the same interception happens.
+struct SourceFile {
+    stream: *mut core::ffi::c_void,
+}
+
+// This crate has no `libc` dependency, so the four symbols are declared here.
+//
+// `fileio.c` opens sources with `fopen(…, "rb")`, reads with `fread` and closes with `fclose`;
+// declaring exactly those keeps the interception points identical.
+extern "C" {
+    fn fopen(
+        path: *const core::ffi::c_char,
+        mode: *const core::ffi::c_char,
+    ) -> *mut core::ffi::c_void;
+    fn fread(
+        buffer: *mut core::ffi::c_void,
+        size: usize,
+        count: usize,
+        stream: *mut core::ffi::c_void,
+    ) -> usize;
+    fn fclose(stream: *mut core::ffi::c_void) -> core::ffi::c_int;
+    fn ferror(stream: *mut core::ffi::c_void) -> core::ffi::c_int;
+    fn fileno(stream: *mut core::ffi::c_void) -> core::ffi::c_int;
+}
+
+impl SourceFile {
+    fn open(path: &Path) -> io::Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let name = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::from_raw_os_error(22))?;
+        // SAFETY: `name` is NUL-terminated and outlives the call, and "rb\0" is a valid mode.
+        let stream = unsafe { fopen(name.as_ptr(), b"rb\0".as_ptr().cast()) };
+        if stream.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { stream })
+    }
+
+    /// `fstat(fileno(f))`, spelled through `/proc` so that no `struct stat` has to be laid out here.
+    ///
+    /// The link is followed, which is what `fstat` reports: the file behind the descriptor.
+    fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        // SAFETY: the stream is one this type opened and has not closed.
+        let fd = unsafe { fileno(self.stream) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        std::fs::metadata(format!("/proc/self/fd/{fd}"))
+    }
+}
+
+impl Read for SourceFile {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        // SAFETY: the destination is `buffer.len()` live bytes, and the stream is open.
+        let read = unsafe { fread(buffer.as_mut_ptr().cast(), 1, buffer.len(), self.stream) };
+        // A short count means end of file or an error, and `fread` does not say which; the stream
+        // does. Without this an unreadable input would look like an empty one.
+        if read == 0 && unsafe { ferror(self.stream) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(read)
+    }
+}
+
+impl Drop for SourceFile {
+    fn drop(&mut self) {
+        // SAFETY: the stream came from `fopen` in `open` and is closed exactly once, here.
+        unsafe {
+            fclose(self.stream);
+        }
+    }
+}
+
+/// What the opened source says about itself.
+///
+/// `FIO_compressFilename_dstFile` copies it onto the output with `UTIL_setFDStat`, which is why the
+/// mode and the modification time are carried here rather than re-stat'ed later: a second stat
+/// would measure the path again, and the whole point of the identity check is that the path may no
+/// longer name the file that was read.
+#[derive(Clone, Copy)]
+struct Origin {
+    mode: u32,
+    modified: Option<SystemTime>,
+    size: u64,
+}
+
+/// A directory held open for the length of one file's run, and the names resolved through it.
+///
+/// `UTIL_openParentDir` is the reference's answer to a parent directory that is swapped while a run
+/// is in flight: it opens the directory once, before any name inside it is looked at, and every
+/// later step - the source's `openat`, the destination's creation, the source's removal - goes
+/// through that descriptor rather than through the path again. A run that re-resolves `work/job`
+/// each time follows whatever `work` points at *now*, which is how an output ends up in a directory
+/// the user never named.
+///
+/// The descriptor is opened with `O_PATH`, which is what makes a search-only parent work: `chmod
+/// 300` on a directory forbids listing it but permits traversal, and `O_PATH|O_DIRECTORY` needs
+/// neither read nor write. `search-only-parent-race.sh` exists for exactly that.
+struct PinnedDir {
+    dir: File,
+    /// The path as the user wrote it, for deciding whether a name belongs here.
+    path: PathBuf,
+}
+
+/// `O_PATH | O_DIRECTORY`, from the kernel's asm-generic `fcntl.h`. The same on every architecture
+/// this crate builds for on Linux (x86_64, aarch64, riscv64 all take these values).
+const O_PATH_DIRECTORY: i32 = 0o10000000 | 0o200000;
+
+impl PinnedDir {
+    /// `UTIL_openParentDir`: pin the directory that holds `path`, or `None` when there is none.
+    ///
+    /// A bare name such as `job` has the empty parent, which is the current directory - the same
+    /// thing `open(".", O_PATH)` gives the reference.
+    fn pin(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_PATH_DIRECTORY)
+            .open(&parent)
+            .ok()?;
+        Some(Self { dir, path: parent })
+    }
+
+    /// The same name reached through the descriptor: `/proc/self/fd/N/name`.
+    ///
+    /// A `*at` call would be the obvious spelling and is what the reference uses, but there is no
+    /// `libc` here to borrow the flags from, whereas the descriptor is already an ordinary path
+    /// component under `/proc` - and the kernel resolves it to the directory this run pinned.
+    fn child(&self, path: &Path) -> Option<PathBuf> {
+        if !self.holds(path) {
+            return None;
+        }
+        let name = path.file_name()?;
+        let mut through = PathBuf::from(format!("/proc/self/fd/{}", self.dir.as_raw_fd()));
+        through.push(name);
+        Some(through)
+    }
+
+    /// Whether `path` names something directly inside the pinned directory.
+    fn holds(&self, path: &Path) -> bool {
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        parent == self.path
+    }
+}
+
+/// Create (or truncate) a destination, preferring the pinned directory.
+///
+/// `FIO_openDstFile` takes the descriptor of the source's parent and reuses it when the destination
+/// lives in the same directory, which is the default `x` -> `x.zst` case and the one a race aims
+/// at. With `-o` naming another directory the run pins that one instead, still before the file is
+/// created.
+fn create_output(pinned: Option<&PinnedDir>, path: &Path) -> io::Result<File> {
+    if let Some(child) = pinned.and_then(|dir| dir.child(path)) {
+        return File::create(child);
+    }
+    // A destination in another directory gets its own pin, so a swap that lands between this point
+    // and the write does not redirect it either. The pin is bound to a name rather than built
+    // inline: it owns the descriptor the path is resolved through, and dropping it before the
+    // `create` would leave the name dangling - which the summary test caught as an `ENOENT` on a
+    // path that had just been produced.
+    let own = PinnedDir::pin(path);
+    match own.as_ref().and_then(|dir| dir.child(path)) {
+        Some(child) => File::create(child),
+        None => File::create(path),
+    }
+}
+
+/// Everything `FIO_openSrcFile` hands back: the stream, what it says about itself, and the
+/// directory it was reached through.
+///
+/// One struct rather than a tuple, because the three travel together to every later step - the
+/// destination's creation, the mode transfer, and `--rm` - and a tuple that long is unreadable at
+/// the call sites as well as in the signature.
+struct OpenedSource {
+    reader: Box<dyn Read>,
+    origin: Option<Origin>,
+    pinned: Option<PinnedDir>,
+}
+
 /// `FIO_openSrcFile` (`fileio.c:833`): stat the name, refuse what is not a file, open it, and
 /// re-check that what was opened is what was stat'ed.
 ///
@@ -392,12 +614,20 @@ fn strerror(error: &io::Error) -> String {
 /// rather than a wrong answer: the reference compares `st_dev`/`st_ino` from `stat` with the ones
 /// from `fstat` on the opened descriptor. Without it a name that was replaced in that window is
 /// silently read as whatever it points at now.
-fn open_source(options: &Options, input: &Path) -> Result<Box<dyn Read>, String> {
+fn open_source(options: &Options, input: &Path) -> Result<OpenedSource, String> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
     if input == Path::new("-") {
-        return Ok(Box::new(io::stdin()));
+        return Ok(OpenedSource {
+            reader: Box::new(io::stdin()),
+            origin: None,
+            pinned: None,
+        });
     }
+    // The directory is pinned before the path is measured, so that the measurement, the open and
+    // every later step agree on which directory they mean - `UTIL_openParentDir` is called at the
+    // same point in the reference.
+    let pinned = PinnedDir::pin(input);
     let name = input.display().to_string();
     let before = match std::fs::metadata(input) {
         Ok(meta) => meta,
@@ -416,7 +646,8 @@ fn open_source(options: &Options, input: &Path) -> Result<Box<dyn Read>, String>
     if !accepted {
         return Err(format!("{} is not a regular file -- ignored ", name));
     }
-    let file = File::open(input).map_err(|error| format!("{}: {} ", name, strerror(&error)))?;
+    let file =
+        SourceFile::open(input).map_err(|error| format!("{}: {} ", name, strerror(&error)))?;
     let after = file.metadata().map_err(|error| {
         format!(
             "can't stat open file {} : {} -- ignored ",
@@ -427,11 +658,76 @@ fn open_source(options: &Options, input: &Path) -> Result<Box<dyn Read>, String>
     if before.dev() != after.dev() || before.ino() != after.ino() {
         return Err(format!("{} changed while opening -- ignored", name));
     }
-    Ok(Box::new(file))
+    // The mode comes from the opened file, not from `before`: a `chmod` landing between the two
+    // stats must reach the output, which is what `source-identity.sh`'s last case asserts.
+    let origin = Some(Origin {
+        mode: after.mode(),
+        modified: after.modified().ok(),
+        size: after.len(),
+    });
+    Ok(OpenedSource {
+        reader: Box::new(file),
+        origin,
+        pinned,
+    })
+}
+
+/// `UTIL_setFDStat`: copy the source's permissions and modification time onto the output.
+///
+/// The mode is masked to `0777` because ownership bits are not ours to set: the reference does the
+/// same, and for the same reason - a setuid bit carried over from the source would be a privilege
+/// hole opened by a decompression.
+fn transfer_stat(pinned: Option<&PinnedDir>, path: &Path, origin: &Origin) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Reached through the pin when the output lives in the directory that was opened for it, so a
+    // swap landing between the create and this step cannot move the mode onto a stranger.
+    let target = pinned
+        .and_then(|dir| dir.child(path))
+        .unwrap_or_else(|| path.to_path_buf());
+
+    std::fs::set_permissions(
+        &target,
+        std::fs::Permissions::from_mode(origin.mode & 0o777),
+    )
+    .map_err(|error| {
+        format!(
+            "cannot set the mode of {}: {}",
+            path.display(),
+            strerror(&error)
+        )
+    })?;
+    if let Some(modified) = origin.modified {
+        // `UTIL_utimeInDir`: the output is timestamped like the source, so a later run can tell
+        // whether the archive is stale without decompressing it.
+        let file = File::options()
+            .write(true)
+            .open(&target)
+            .map_err(|error| format!("cannot open {}: {}", path.display(), strerror(&error)))?;
+        file.set_times(std::fs::FileTimes::new().set_modified(modified))
+            .map_err(|error| {
+                format!(
+                    "cannot set the time of {}: {}",
+                    path.display(),
+                    strerror(&error)
+                )
+            })?;
+    }
+    Ok(())
 }
 
 /// One input file, or standard input.
-fn run_one(options: &Options, input: &Path, reader: Box<dyn Read>) -> Result<(), String> {
+fn run_one(
+    options: &Options,
+    input: &Path,
+    source: OpenedSource,
+    index: usize,
+) -> Result<Counts, String> {
+    let OpenedSource {
+        reader,
+        origin,
+        pinned,
+    } = source;
     // `--stream-size=N`: the reference sets `pledgedSrcSize` from it only when the file's own size
     // is unknown, which for standard input is always. A named file keeps its real size.
     let (reader, source_size) = if input == Path::new("-") {
@@ -458,16 +754,16 @@ fn run_one(options: &Options, input: &Path, reader: Box<dyn Read>) -> Result<(),
             None => (reader, None),
         }
     } else {
-        (reader, std::fs::metadata(input).ok().map(|meta| meta.len()))
+        (reader, origin.map(|origin| origin.size))
     };
 
     match options.mode {
-        Mode::Compress => compress(options, input, reader, source_size),
-        Mode::Decompress => decompress(options, input, reader, false),
-        Mode::Test => decompress(options, input, reader, true),
+        Mode::Compress => compress(options, input, reader, source_size, origin, pinned, index),
+        Mode::Decompress => decompress(options, input, reader, false, pinned.as_ref()),
+        Mode::Test => decompress(options, input, reader, true, pinned.as_ref()),
         // Unreachable: `main` handles `-l` before it walks the inputs.
-        Mode::List => Ok(()),
-        Mode::Help | Mode::FullHelp | Mode::Version => Ok(()),
+        Mode::List => Ok(Counts::default()),
+        Mode::Help | Mode::FullHelp | Mode::Version => Ok(Counts::default()),
     }
 }
 
@@ -476,7 +772,11 @@ fn compress(
     input: &Path,
     reader: Box<dyn Read>,
     source_size: Option<u64>,
-) -> Result<(), String> {
+    origin: Option<Origin>,
+    pinned: Option<PinnedDir>,
+    index: usize,
+) -> Result<Counts, String> {
+    let pinned = pinned.as_ref();
     let numeric = options.level.number();
 
     let sink = destination(options, input, true)?;
@@ -508,11 +808,10 @@ fn compress(
             .compress(&raw);
         let frame = ruzstd::encoding::gzip::wrap(level, &payload, &raw);
         let mut out: Box<dyn Write> = match &sink {
-            Some(path) => {
-                Box::new(BufWriter::new(File::create(path).map_err(|error| {
-                    format!("cannot create {}: {error}", path.display())
-                })?))
-            }
+            Some(path) => Box::new(BufWriter::new(
+                create_output(pinned, path)
+                    .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
+            )),
             None => {
                 refuse_console(options, true)?;
                 Box::new(BufWriter::new(io::stdout()))
@@ -520,7 +819,10 @@ fn compress(
         };
         out.write_all(&frame)
             .map_err(|error| format!("cannot write the output: {error}"))?;
-        return Ok(());
+        return Ok(Counts {
+            read: raw.len() as u64,
+            written: frame.len() as u64,
+        });
     }
     #[cfg(feature = "lz4")]
     if options.format == OutputFormat::Lz4 {
@@ -539,11 +841,10 @@ fn compress(
         let frame = ruzstd::encoding::lz4::wrap(&raw, level, checksum, true)
             .map_err(|error| format!("--format=lz4 refused: {error}"))?;
         let mut out: Box<dyn Write> = match &sink {
-            Some(path) => {
-                Box::new(BufWriter::new(File::create(path).map_err(|error| {
-                    format!("cannot create {}: {error}", path.display())
-                })?))
-            }
+            Some(path) => Box::new(BufWriter::new(
+                create_output(pinned, path)
+                    .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
+            )),
             None => {
                 refuse_console(options, true)?;
                 Box::new(BufWriter::new(io::stdout()))
@@ -551,7 +852,10 @@ fn compress(
         };
         out.write_all(&frame)
             .map_err(|error| format!("cannot write the output: {error}"))?;
-        return Ok(());
+        return Ok(Counts {
+            read: raw.len() as u64,
+            written: frame.len() as u64,
+        });
     }
     #[cfg(feature = "lzma")]
     if matches!(options.format, OutputFormat::Xz | OutputFormat::Lzma) {
@@ -567,11 +871,10 @@ fn compress(
             .map_err(|error| format!("cannot read the input: {error}"))?;
         let frame = ruzstd::encoding::lzma::compress(numeric, plain, &raw)?;
         let mut out: Box<dyn Write> = match &sink {
-            Some(path) => {
-                Box::new(BufWriter::new(File::create(path).map_err(|error| {
-                    format!("cannot create {}: {error}", path.display())
-                })?))
-            }
+            Some(path) => Box::new(BufWriter::new(
+                create_output(pinned, path)
+                    .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
+            )),
             None => {
                 refuse_console(options, true)?;
                 Box::new(BufWriter::new(io::stdout()))
@@ -579,7 +882,10 @@ fn compress(
         };
         out.write_all(&frame)
             .map_err(|error| format!("cannot write the output: {error}"))?;
-        return Ok(());
+        return Ok(Counts {
+            read: raw.len() as u64,
+            written: frame.len() as u64,
+        });
     }
     // `--long` and the strategy: checked here, before the output file exists.
     //
@@ -613,11 +919,10 @@ fn compress(
         }
     }
     let target: Box<dyn Write> = match &sink {
-        Some(path) => {
-            Box::new(BufWriter::new(File::create(path).map_err(|error| {
-                format!("cannot create {}: {error}", path.display())
-            })?))
-        }
+        Some(path) => Box::new(BufWriter::new(
+            create_output(pinned, path)
+                .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
+        )),
         None => {
             refuse_console(options, true)?;
             Box::new(BufWriter::new(io::stdout()))
@@ -667,8 +972,10 @@ fn compress(
     // calls `ZSTD_ps_auto`, and an explicit setting overrides it for the strategies that have a
     // choice - see `CompressionParameters::with_row_match_finder`.
     compressor.set_row_match_finder(options.row_match_finder);
-    compressor.set_source(reader);
-    let mut target = target;
+    let read_count = Rc::new(Cell::new(0u64));
+    let written_count = Rc::new(Cell::new(0u64));
+    compressor.set_source(Counting::new(reader, Rc::clone(&read_count)));
+    let mut target = Counting::new(target, Rc::clone(&written_count));
     compressor.set_drain(&mut target);
     compressor.compress();
     target
@@ -676,11 +983,73 @@ fn compress(
         .map_err(|error| format!("cannot flush: {error}"))?;
     drop(target);
 
-    if let Some(path) = &sink {
-        report(options, input, path, source_size)?;
+    // `UTIL_setFDStat`: the destination takes the source's mode and modification time. Only when the
+    // source is a regular file and the sink is a real file, which is the reference's `transferStat` -
+    // standard input has no mode to copy, and standard output cannot carry one.
+    if let (Some(path), Some(origin)) = (&sink, origin) {
+        transfer_stat(pinned, path, &origin)?;
     }
-    finish_source(options, input);
-    Ok(())
+
+    let read = read_count.get();
+    let produced = written_count.get();
+    let verbose = options.display_level() > 3;
+    let showing_progress = should_display_progress(options, input);
+    if showing_progress {
+        print_compress_progress(options, input, index, read, source_size, produced, verbose);
+    }
+    if should_display_file_summary(options, input) {
+        if showing_progress {
+            // The reference blanks the meter's line before the summary goes over it.
+            clear_progress_line();
+        }
+        let target_name = match &sink {
+            Some(path) => path.display().to_string(),
+            None => STDOUT_MARK.to_string(),
+        };
+        report(input, &target_name, read, produced, verbose);
+    }
+    finish_source(options, input, pinned);
+    Ok(Counts {
+        read,
+        written: produced,
+    })
+}
+
+/// A stream that counts the bytes passing through it.
+///
+/// The compressor owns both ends - it is handed the reader and a `&mut` to the drain - so the
+/// summary's sizes and the progress meter's counters have to come back out through a cell rather
+/// than a return value. Counting here is also the honest answer for a stream: the reference's
+/// summary for standard input reports the bytes it read, not a size it never knew.
+struct Counting<T> {
+    inner: T,
+    count: Rc<Cell<u64>>,
+}
+
+impl<T> Counting<T> {
+    fn new(inner: T, count: Rc<Cell<u64>>) -> Self {
+        Self { inner, count }
+    }
+}
+
+impl<R: Read> Read for Counting<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.count.set(self.count.get() + read as u64);
+        Ok(read)
+    }
+}
+
+impl<W: Write> Write for Counting<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.count.set(self.count.get() + written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// Decode, to a file or to the sink. `test_only` is `--test`: the output goes nowhere and the
@@ -690,7 +1059,8 @@ fn decompress(
     input: &Path,
     reader: Box<dyn Read>,
     test_only: bool,
-) -> Result<(), String> {
+    pinned: Option<&PinnedDir>,
+) -> Result<Counts, String> {
     // The destination is resolved once: asking twice would create the file twice, and the second
     // answer could differ from the first.
     let sink = if test_only {
@@ -729,12 +1099,12 @@ fn decompress(
     // `unknown header`, unless pass-through is on, in which case there is nothing to fail about.
     if head.len() < 4 && detected == Detected::Unknown {
         if passes_through && !test_only {
-            let mut target = open_sink(options, sink.as_deref())?;
+            let mut target = open_sink(options, sink.as_deref(), pinned)?;
             io::copy(&mut reader, &mut target).map_err(|error| format!("cannot copy: {error}"))?;
             target
                 .flush()
                 .map_err(|error| format!("cannot flush: {error}"))?;
-            return Ok(());
+            return Ok(Counts::default());
         }
         return Err("unknown header ".to_string());
     }
@@ -742,7 +1112,8 @@ fn decompress(
         Detected::Lz4 => {
             #[cfg(feature = "lz4")]
             {
-                return decompress_lz4(options, input, reader, test_only, sink.as_deref());
+                return decompress_lz4(options, input, reader, test_only, sink.as_deref(), pinned)
+                    .map(|()| Counts::default());
             }
             #[cfg(not(feature = "lz4"))]
             {
@@ -755,7 +1126,8 @@ fn decompress(
         Detected::Gzip => {
             #[cfg(feature = "zlib")]
             {
-                return decompress_gzip(options, input, reader, test_only, sink.as_deref());
+                return decompress_gzip(options, input, reader, test_only, sink.as_deref(), pinned)
+                    .map(|()| Counts::default());
             }
             #[cfg(not(feature = "zlib"))]
             {
@@ -768,7 +1140,8 @@ fn decompress(
         Detected::Xz => {
             #[cfg(feature = "lzma")]
             {
-                return decompress_lzma(options, input, reader, test_only, sink.as_deref());
+                return decompress_lzma(options, input, reader, test_only, sink.as_deref(), pinned)
+                    .map(|()| Counts::default());
             }
             // A recognised format with no decoder in this build. The reference links liblzma and
             // decodes it; saying which feature is missing is the difference between "this build"
@@ -786,13 +1159,13 @@ fn decompress(
             // `FIO_passThrough`: an input this build cannot read is copied unchanged when -f asked
             // for it, and refused with the reference's own wording otherwise.
             if passes_through && !test_only {
-                let mut target = open_sink(options, sink.as_deref())?;
+                let mut target = open_sink(options, sink.as_deref(), pinned)?;
                 io::copy(&mut reader, &mut target)
                     .map_err(|error| format!("cannot copy: {error}"))?;
                 target
                     .flush()
                     .map_err(|error| format!("cannot flush: {error}"))?;
-                return Ok(());
+                return Ok(Counts::default());
             }
             return Err("unsupported format ".to_string());
         }
@@ -800,11 +1173,10 @@ fn decompress(
     }
 
     let mut target: Box<dyn Write> = match &sink {
-        Some(path) => {
-            Box::new(BufWriter::new(File::create(path).map_err(|error| {
-                format!("cannot create {}: {error}", path.display())
-            })?))
-        }
+        Some(path) => Box::new(BufWriter::new(
+            create_output(pinned, path)
+                .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
+        )),
         None if test_only => Box::new(io::sink()),
         None => {
             refuse_console(options, false)?;
@@ -896,21 +1268,14 @@ fn decompress(
         .map_err(|error| format!("cannot flush: {error}"))?;
     drop(target);
 
-    if test_only {
-        if options.quiet == 0 {
-            // `DISPLAY_SUMMARY("%-20s: %llu bytes \n", ...)`: the byte count, not a frame count.
-            // `-t` prints the same line as a real decompression, which is how a script can compare
-            // the two runs.
-            let _ = (frames, skips);
-            eprintln!("{:<20}: {} bytes ", display_name(input), written);
-        }
-    } else if sink.is_some() && options.quiet == 0 {
-        eprintln!("{:<20}: {} bytes ", display_name(input), written);
-    }
+    // `DISPLAY_SUMMARY("%-20s: %llu bytes \n", ...)`: the byte count, not a frame count. `-t` prints
+    // the same line as a real decompression, which is how a script can compare the two runs.
+    let _ = (frames, skips);
+    report_decompressed(options, input, written);
     if !test_only {
-        finish_source(options, input);
+        finish_source(options, input, pinned);
     }
-    Ok(())
+    Ok(Counts { read: 0, written })
 }
 
 /// Whether the input starts with an lz4 magic, peeking so the bytes stay for the decoder.
@@ -969,6 +1334,7 @@ fn decompress_lz4(
     mut reader: impl Read,
     test_only: bool,
     sink: Option<&Path>,
+    pinned: Option<&PinnedDir>,
 ) -> Result<(), String> {
     let mut bytes = Vec::new();
     reader
@@ -977,7 +1343,7 @@ fn decompress_lz4(
     // The name is added once, by the caller: these helpers are called from inside the same
     // function that prints `zstd: <file>: ...`, and spelling it here produced it twice.
     let decoded = ruzstd::decoding::lz4::decompress(&bytes).map_err(|error| error.to_string())?;
-    write_decoded(options, input, &decoded, test_only, sink)
+    write_decoded(options, input, &decoded, test_only, sink, pinned)
 }
 
 /// `-d`/`-t` for an `xz` or `.lzma` stream.
@@ -995,6 +1361,7 @@ fn decompress_lzma(
     mut reader: impl Read,
     test_only: bool,
     sink: Option<&Path>,
+    pinned: Option<&PinnedDir>,
 ) -> Result<(), String> {
     let mut bytes = Vec::new();
     reader
@@ -1002,7 +1369,7 @@ fn decompress_lzma(
         .map_err(|error| format!("cannot read: {error}"))?;
     let limit = options.memory_limit.map_or(u64::MAX, u64::from);
     let decoded = ruzstd::encoding::lzma::decompress(&bytes, limit)?;
-    write_decoded(options, input, &decoded, test_only, sink)
+    write_decoded(options, input, &decoded, test_only, sink, pinned)
 }
 
 /// `-d`/`-t` for a gzip member (or several, which the reference decodes one after another).
@@ -1016,6 +1383,7 @@ fn decompress_gzip(
     mut reader: impl Read,
     test_only: bool,
     sink: Option<&Path>,
+    pinned: Option<&PinnedDir>,
 ) -> Result<(), String> {
     let mut bytes = Vec::new();
     reader
@@ -1023,18 +1391,23 @@ fn decompress_gzip(
         .map_err(|error| format!("cannot read: {error}"))?;
     let decoded =
         ruzstd::decoding::inflate::decompress(&bytes).map_err(|error| error.to_string())?;
-    write_decoded(options, input, &decoded, test_only, sink)
+    write_decoded(options, input, &decoded, test_only, sink, pinned)
 }
 
 /// The destination writer: the file `-o` named, or standard output when the console rules allow it.
 ///
 /// Shared by the three ways an input can end - decoded, passed through, or skipped - so the rule
 /// about writing to a terminal is stated once. `-t` never gets here: it has no output.
-fn open_sink(options: &Options, sink: Option<&Path>) -> Result<Box<dyn Write>, String> {
+fn open_sink(
+    options: &Options,
+    sink: Option<&Path>,
+    pinned: Option<&PinnedDir>,
+) -> Result<Box<dyn Write>, String> {
     match sink {
-        Some(path) => Ok(Box::new(BufWriter::new(File::create(path).map_err(
-            |error| format!("cannot create {}: {error}", path.display()),
-        )?))),
+        Some(path) => Ok(Box::new(BufWriter::new(
+            create_output(pinned, path)
+                .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
+        ))),
         None => {
             refuse_console(options, false)?;
             Ok(Box::new(BufWriter::new(io::stdout())))
@@ -1053,9 +1426,10 @@ fn write_decoded(
     decoded: &[u8],
     test_only: bool,
     sink: Option<&Path>,
+    pinned: Option<&PinnedDir>,
 ) -> Result<(), String> {
     if test_only {
-        if options.quiet == 0 {
+        if should_display_summary(options, input) {
             eprintln!("{} : OK", input.display());
         }
         return Ok(());
@@ -1063,11 +1437,10 @@ fn write_decoded(
 
     let written = decoded.len() as u64;
     let mut target: Box<dyn Write> = match sink {
-        Some(path) => {
-            Box::new(BufWriter::new(File::create(path).map_err(|error| {
-                format!("cannot create {}: {error}", path.display())
-            })?))
-        }
+        Some(path) => Box::new(BufWriter::new(
+            create_output(pinned, path)
+                .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
+        )),
         None => {
             refuse_console(options, false)?;
             Box::new(BufWriter::new(io::stdout()))
@@ -1081,10 +1454,8 @@ fn write_decoded(
         .map_err(|error| format!("cannot flush: {error}"))?;
     drop(target);
 
-    if sink.is_some() && options.quiet == 0 {
-        eprintln!("{:<20}: {} bytes ", display_name(input), written);
-    }
-    finish_source(options, input);
+    report_decompressed(options, input, written);
+    finish_source(options, input, pinned);
     Ok(())
 }
 
@@ -1244,51 +1615,241 @@ fn strip_suffix(path: &Path) -> Option<PathBuf> {
     })
 }
 
+/// What one file contributed to the run's totals.
+///
+/// `fCtx->totalBytesInput` and `totalBytesOutput`: the multi-file summary prints both, and the
+/// per-file one prints its own pair, so every path that compresses or decompresses reports them.
+#[derive(Default, Clone, Copy)]
+struct Counts {
+    read: u64,
+    written: u64,
+}
+
+/// `FIO_shouldDisplayFileSummary`: one file, or a verbose run.
+///
+/// With several files the reference prints one summary for the run instead of one per file, and
+/// only `-vvv` brings the per-file lines back.
+fn should_display_file_summary(options: &Options, input: &Path) -> bool {
+    should_display_summary(options, input)
+        && (options.file_count <= 1 || effective_level(options, input) >= 3)
+}
+
+/// `FIO_shouldDisplayMultipleFileSummary` and the line it prints.
+///
+/// `%3d files compressed : %.2f%% (%6.*f%4s => %6.*f%4s)` for compression and
+/// `%d files decompressed : %6llu bytes total ` for decompression - two different sentences, which
+/// is why the mode is asked here rather than inferred from the totals.
+fn report_multiple(options: &Options, processed: u32, totals: Counts) {
+    if processed == 0 || options.file_count <= 1 {
+        return;
+    }
+    // The run-level summary answers to the display level alone. Borrowing a file's name here was
+    // wrong: the "is the output standard output" adjustment is about the data stream, and a run of
+    // several files has no single one to ask about.
+    let level = options.display_level();
+    if !summary_enabled(options, level) {
+        return;
+    }
+    let verbose = level > 3;
+    if progress_enabled(options, level) {
+        clear_progress_line();
+    }
+    match options.mode {
+        Mode::Compress => {
+            if totals.read == 0 {
+                eprintln!(
+                    "{:3} files compressed : ({} => {})",
+                    processed,
+                    crate::format::size_field_at(0, verbose, 6),
+                    crate::format::size_field_at(totals.written, verbose, 6)
+                );
+            } else {
+                eprintln!(
+                    "{:3} files compressed : {:.2}% ({} => {})",
+                    processed,
+                    100.0 * totals.written as f64 / totals.read as f64,
+                    crate::format::size_field_at(totals.read, verbose, 6),
+                    crate::format::size_field_at(totals.written, verbose, 6)
+                );
+            }
+        }
+        _ => eprintln!(
+            "{} files decompressed : {:>6} bytes total ",
+            processed, totals.written
+        ),
+    }
+}
+
+/// Whether standard error counts as a console.
+///
+/// `UTIL_isConsole(stderr)` in the reference, with its tests' own override: `--fake-stderr-is-console`
+/// exists so the progress paths can be exercised from a script, which is exactly what
+/// `tests/cli-tests/progress/*` does.
+fn stderr_is_console(options: &Options) -> bool {
+    options.fake_stderr_is_console || io::stderr().is_terminal()
+}
+
+/// Whether this file's output goes to standard output.
+fn writes_to_stdout(options: &Options, input: &Path) -> bool {
+    options.to_stdout || (options.output.is_none() && input == Path::new("-"))
+}
+
+/// The display level, after the reference's one automatic adjustment.
+///
+/// `zstdcli.c:1596`: `if (hasStdout && (g_displayLevel==2)) g_displayLevel=1;` - a run whose output
+/// is standard output prints no summary by default, because the summary would land in the data.
+fn effective_level(options: &Options, input: &Path) -> i16 {
+    let level = options.display_level();
+    if writes_to_stdout(options, input) && level == 2 {
+        1
+    } else {
+        level
+    }
+}
+
+/// `SHOULD_DISPLAY_SUMMARY()`: `displayLevel >= 2 || progressSetting == always`, and at least level
+/// one, because the line itself is printed with `DISPLAYLEVEL(1, ...)`.
+fn should_display_summary(options: &Options, input: &Path) -> bool {
+    summary_enabled(options, effective_level(options, input))
+}
+
+/// The summary rule on a level alone, for a caller that has no input of its own - the run-level
+/// summary being the one case.
+fn summary_enabled(options: &Options, level: i16) -> bool {
+    level >= 1 && (level >= 2 || options.progress == ProgressSetting::Always)
+}
+
+/// The progress rule on a level alone.
+fn progress_enabled(options: &Options, level: i16) -> bool {
+    options.progress != ProgressSetting::Never
+        && (options.progress == ProgressSetting::Always || stderr_is_console(options))
+        && summary_enabled(options, level)
+}
+
+/// `SHOULD_DISPLAY_PROGRESS()`: the summary's gate, the progress setting, and a console to write to.
+///
+/// `zstdcli.c:1599` resolves `auto` to `never` when stderr is not a console, so the three states
+/// collapse to two questions here.
+fn should_display_progress(options: &Options, input: &Path) -> bool {
+    progress_enabled(options, effective_level(options, input))
+}
+
+/// `DISPLAY_PROGRESS("\r%79s\r", "")`: blank the line the meter writes over.
+///
+/// It goes out with `\r` and no newline: everything the reference prints between the start of a file
+/// and its summary is one line, which is why its tests match a whole run against one glob.
+fn clear_progress_line() {
+    eprint!("\r{:79}\r", "");
+}
+
+/// `Compress: i/N files. Current: name ` and then `Read:%6.*f%4s `/`%6.*f%4s`, then ` ==> %2.f%%`.
+///
+/// The prefixed form appears only when the run holds more than one file, which is the reference's
+/// `if (fCtx->nbFilesTotal > 1)`. The name is padded into eighteen columns and, past that, keeps
+/// only its tail with a leading `...`, so the meter does not jump around as names change length.
+fn print_compress_progress(
+    options: &Options,
+    input: &Path,
+    index: usize,
+    consumed: u64,
+    total: Option<u64>,
+    produced: u64,
+    verbose: bool,
+) {
+    let share = produced as f64 / (consumed + u64::from(consumed == 0)) as f64 * 100.0;
+    clear_progress_line();
+    if options.file_count > 1 {
+        let name = display_name(input);
+        let shown = if name.chars().count() > 18 {
+            format!("...{}", &name[name.len().saturating_sub(15)..])
+        } else {
+            format!("{name:>18}")
+        };
+        eprint!(
+            "Compress: {}/{} files. Current: {shown} ",
+            index + 1,
+            options.file_count
+        );
+    }
+    eprint!(
+        "Read:{} ",
+        crate::format::size_field_at(consumed, verbose, 6)
+    );
+    if let Some(total) = total {
+        eprint!("/{}", crate::format::size_field_at(total, verbose, 6));
+    }
+    eprint!(" ==> {share:2.0}%");
+}
+
+/// `\r%-20.20s : %.*f%s...     ` - the decompression meter, which carries no ratio.
+fn print_decompress_progress(name: &str, written: u64, verbose: bool) {
+    clear_progress_line();
+    eprint!(
+        "\r{name:<20.20} : {}...     ",
+        crate::format::size_plain(written, verbose)
+    );
+}
+
+/// The decompression meter and summary: `Decompressed : N B` while working, then
+/// `%-20s: %llu bytes `.
+///
+/// Both are gated the same way the compression ones are, which is why `-q` silences them and
+/// `--progress` brings them back.
+fn report_decompressed(options: &Options, input: &Path, written: u64) {
+    let verbose = options.display_level() > 3;
+    let name = display_name(input);
+    let showing_progress = should_display_progress(options, input);
+    if showing_progress {
+        print_decompress_progress(&name, written, verbose);
+        // The reference blanks the meter's line before printing the summary over it.
+        clear_progress_line();
+    }
+    if should_display_file_summary(options, input) {
+        eprintln!("{name:<20}: {written} bytes ");
+    }
+}
+
 /// `FIO_compressFilename_dstFile`'s closing line.
 ///
 /// `%-20s :%6.2f%%   (%6.*f%s => %6.*f%s, %s) \n` - the name in twenty columns, the ratio in six,
 /// then both sizes in six with their unit, and the target last. It is reproduced character for
 /// character (including the space before the newline) because the reference's tests compare it as
 /// text.
-fn report(
-    options: &Options,
-    input: &Path,
-    output: &Path,
-    source_size: Option<u64>,
-) -> Result<(), String> {
-    if options.quiet > 0 {
-        return Ok(());
-    }
-    let compressed = std::fs::metadata(output)
-        .map(|meta| meta.len())
-        .map_err(|error| format!("cannot stat {}: {error}", output.display()))?;
-    // The ratio needs an input size; a stream has none until it has been read, and the reference
-    // then prints the same line with two spaces where the ratio would be rather than inventing one.
-    // `util.c` stops scaling sizes above display level 3, which is `-vv`, not `-v`.
-    let verbose = options.display_level() > 3;
-    match source_size {
-        Some(source) if source > 0 => eprintln!(
+fn report(input: &Path, target_name: &str, source: u64, produced: u64, verbose: bool) {
+    // The name and the ratio come from what was actually read and written, not from a stat: a
+    // stream has no size to stat, and the reference's own summary for standard input shows the
+    // bytes it read.
+    if source > 0 {
+        eprintln!(
             "{:<20} :{:>6.2}%   ({} => {}, {}) ",
-            input.display(),
-            100.0 * compressed as f64 / source as f64,
-            size_field(source, verbose),
-            size_field(compressed, verbose),
-            output.display()
-        ),
-        _ => eprintln!(
+            display_name(input),
+            100.0 * produced as f64 / source as f64,
+            crate::format::size_field(source, verbose),
+            crate::format::size_field(produced, verbose),
+            target_name
+        );
+    } else {
+        eprintln!(
             "{:<20} :  ({} => {}, {}) ",
-            input.display(),
-            size_field(0, verbose),
-            size_field(compressed, verbose),
-            output.display()
-        ),
+            display_name(input),
+            crate::format::size_field(0, verbose),
+            crate::format::size_field(produced, verbose),
+            target_name
+        );
     }
-    Ok(())
 }
 
-fn finish_source(options: &Options, input: &Path) {
+/// `UTIL_removeInDir`: `--rm` deletes the source it read, not the name it was given.
+///
+/// The removal goes through the pinned directory when there is one, which is what makes
+/// `--rm` safe under a swapped parent: the entry removed is the one that was read, and a
+/// replacement that appeared at the same path is left alone.
+fn finish_source(options: &Options, input: &Path, pinned: Option<&PinnedDir>) {
     if options.remove_source && input != Path::new("-") {
-        if let Err(error) = std::fs::remove_file(input) {
+        let target = pinned
+            .and_then(|dir| dir.child(input))
+            .unwrap_or_else(|| input.to_path_buf());
+        if let Err(error) = std::fs::remove_file(&target) {
             eprintln!("zstd: --rm: cannot remove {}: {error}", input.display());
         }
     }

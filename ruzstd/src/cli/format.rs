@@ -85,6 +85,16 @@ pub fn size_field(size: u64, verbose: bool) -> String {
     )
 }
 
+/// The size the way `%*.*f%s` renders it, with no field width: `6 B`, `1.5 KiB`.
+///
+/// The progress lines use this form - `Read:%6.*f%4s` writes the number and the unit separately,
+/// and the decompression line writes them joined - so the human-readable conversion is shared with
+/// [`size_field`] rather than reimplemented beside it.
+pub fn size_plain(size: u64, verbose: bool) -> String {
+    let human = human_size(size, verbose);
+    format!("{:.*}{}", human.precision, human.value, human.suffix)
+}
+
 /// The size in a field of `width` columns with the suffix right-aligned in four (`%*.*f%4s`).
 ///
 /// The listing needs two widths of the same shape - six for a single file's compressed size, eight

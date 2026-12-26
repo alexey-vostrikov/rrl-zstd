@@ -1,4 +1,4 @@
-//! The v0.2-v0.6 legacy decoders.
+//! The v0.2-v0.7 legacy decoders.
 //!
 //! v0.2 and v0.3 are the same format. The normalised diff of the reference's `zstd_v02.c` and
 //! `zstd_v03.c` is 22 meaningful lines, and only two of them change decoding behaviour:
@@ -34,6 +34,15 @@
 //!   Unlike v0.6/v0.7, `0xFF` has no special long form.
 //! * A `MaxLL`/`MaxML` replacement above 255 is a shifted little-endian `u16`, optionally extended
 //!   by one high byte, not v0.4's three little-endian bytes.
+//!
+//! v0.7 is the bridge back to the modern format. Its frame descriptor is the v1.x one, parsed by
+//! [`FrameDescriptor`]: `dictID` in bits 0-1, `checksumFlag` in bit 2, the only reserved bit is 3,
+//! `directMode` in bit 5 and `fcsID` in bits 6-7. A non-direct frame carries one fractional-window
+//! byte (`windowLog = (byte >> 3) + 10`, `windowSize = base + base/8 * mantissa`); a direct frame
+//! carries no window byte and uses its content size. Literals keep v0.5's header, but type `1`
+//! changed from `IS_PCH` (a dictionary table) to `lbt_repeat` (the frame context's table), and the
+//! sequence tables and three repeat offsets (`[1, 4, 8]`) also live in the frame context. The
+//! offset-code bases are algebraically v0.6's, so the sequence decoder is shared.
 //!
 //! v0.6 adds the first legacy content-size field and changes several sequence constants. Its
 //! frame descriptor is still one byte, but `windowLog = (byte & 15) + 12`, bit 5 is the only
@@ -71,13 +80,43 @@
 //!   a 16-bit length in the next two bytes, otherwise the second byte is the low eight bits and
 //!   bit 0 of the control byte is the ninth.
 //!
-//! ## Later versions
+//! ## Later versions and the schema table
 //!
 //! v0.6/v0.7 keep v0.5's one-byte sequence count and its two-byte form, adding exactly one branch:
 //! first byte `0xFF` is a little-endian `u16` plus `LONGNBSEQ`. [`NbSeqSchema::EscapedMarker`]
 //! names that branch, and [`decode_nb_sequences`] writes it next to the v0.5 arm so the difference
-//! is one `if`, not a comment. v0.7 also changes the frame descriptor again and shares a Huffman
-//! table between blocks; [`HuffmanTableScope`] and [`ContentSizeSchema`] reserve those shapes.
+//! is one `if`, not a comment.
+//!
+//! Every row below is a field of `LegacyFormatParams` or an arm of one of its schema enums. The
+//! v0.1 row is the only legacy format outside this decoder: its on-disk magic is big-endian and
+//! `detect_format` names it `UnsupportedLegacyVersion { version: 1 }`.
+//!
+//! | element | v0.2 | v0.3 | v0.4 | v0.5 | v0.6 | v0.7 | v0.1 |
+//! |---|---|---|---|---|---|---|---|
+//! | header schema | magic only | magic only | nibble window | nibble window | nibble window | v1.x descriptor | big-endian magic, unsupported |
+//! | `windowLog` minimum | — | — | 11 | 11 | 12 | 10 | — |
+//! | reserved descriptor bits | — | — | `0xF0` | `0xF0` | `0x20` | `0x08` | — |
+//! | content size | none | none | none | none | bits 6-7, 0/1/2/8 B | `fcsID`, 0/1/2/4/8 B | — |
+//! | dictID / checksum / direct | — | — | — | — | — | bits 0-1 / bit 2 / bit 5 | — |
+//! | window shape | — | — | power of two | power of two | power of two | fractional | — |
+//! | minimum match | 4 | 4 | 4 | 4 | 3 | 3 | — |
+//! | literals header | compact | compact | compact | V05 | V05 | V05 | — |
+//! | literals type 1 | raw | raw | raw | `IS_PCH` (refused) | `IS_PCH` (refused) | `lbt_repeat` | — |
+//! | Huffman reader | state-zero | state-zero | state-zero | state-zero | shared | shared | — |
+//! | Huffman table scope | per block | per block | per block | per block | per block | frame context | — |
+//! | `nbSeq` | LE16 | LE16 | LE16 | one byte / 2 B | one byte / 2 B + `0xFF` | one byte / 2 B + `0xFF` | — |
+//! | `dumps` field | yes | yes | yes | yes | no | no | — |
+//! | length extension | LE24 | LE24 | LE24 | shifted u16 | bitstream | bitstream | — |
+//! | FSE type numbers | v0.2 | v0.2 | v0.2 | V05 | V05 | V05 | — |
+//! | raw sequence table | fixed bits | fixed bits | fixed bits | fixed bits | default norms | default norms | — |
+//! | sequence table scope | per block | per block | per block | per block | per block | frame context | — |
+//! | repeat offsets | one | one | one | one | three, per block | three, frame context | — |
+//! | sequence bit order | V02 | V02 | V02 | V05 | V06 | V06 | — |
+//! | `MaxLL`/`MaxML`/`MaxOff` | 63/127/31 | 63/127/31 | 63/127/31 | 63/127/31 | 35/52/28 | 35/52/28 | — |
+//! | table-log limit LL/Off/ML | 10/9/10 | 10/9/10 | 10/9/10 | 10/9/10 | 9/8/9 | 9/8/9 | — |
+//! | minimum compressed block | 11 | 11 | 11 | 3 | 3 | 3 | — |
+//! | exact sequence bitstream | yes | yes | yes | no | no | no | — |
+//!
 //! Adding a version remains a new row in [`params_for`] plus the arm that implements its schema,
 //! never a new frame loop.
 use crate::bit_io::BitReaderReversed;
@@ -88,7 +127,7 @@ use crate::io::{ErrorKind, Read};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::frame::FrameFormat;
+use super::frame::{FrameDescriptor, FrameFormat};
 
 /// The reference's `BLOCKSIZE` (`zstd_v02.c`): a legacy block's regenerated size is at most this.
 const LEGACY_BLOCK_SIZE: usize = 128 * 1024;
@@ -96,6 +135,11 @@ const LEGACY_BLOCK_SIZE: usize = 128 * 1024;
 const MIN_MATCH: usize = 4;
 /// `LONGNBSEQ` in `zstd_v06.c`: added to the little-endian `u16` after a `0xFF` count marker.
 const LONG_NBSEQ: usize = 0x7F00;
+/// `ZSTDv07_WINDOWLOG_ABSOLUTEMIN`: the third value this constant took (11 for v0.4/v0.5, 12 for
+/// v0.6, 10 for v0.7).
+const V07_WINDOWLOG_ABSOLUTEMIN: u8 = 10;
+/// `ZSTDv07_WINDOWLOG_MAX` on a 64-bit target.
+const V07_WINDOWLOG_MAX: u8 = 27;
 
 /// `offsetPrefix[]` in `ZSTD_decodeSequence` (`zstd_v02.c:2640`).
 ///
@@ -163,6 +207,62 @@ fn v06_default_norm(table_index: u8) -> (u8, &'static [i32]) {
         1 => (5, &V06_OF_DEFAULT_NORM),
         _ => (6, &V06_ML_DEFAULT_NORM),
     }
+}
+
+/// The shape of a legacy frame header.
+///
+/// v0.2/v0.3 have only the magic. v0.4-v0.6 add one descriptor byte whose low nibble is the
+/// window-log offset; v0.6 uses bits 6-7 for the content size and leaves bit 4 outside the
+/// reserved mask. v0.7 is the modern (v1.x) descriptor: `dictID`, `checksumFlag`, `directMode`
+/// and `fcsID` in the same bit positions, a fractional window descriptor, and the rule that a
+/// direct-mode frame always carries at least a one-byte content size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameHeaderSchema {
+    /// v0.2/v0.3: the frame header is exactly the four-byte magic.
+    MagicOnly,
+    /// v0.4-v0.6: one descriptor byte, `windowLog = (byte & 15) + minimum`.
+    WindowNibble {
+        /// v0.4/v0.5: 11; v0.6: 12.
+        window_log_absolute_min: u8,
+        /// v0.4/v0.5: `0xF0`; v0.6: `0x20`.
+        reserved_mask: u8,
+        /// v0.6's bits 6-7 content-size field, or absent before it.
+        content_size: ContentSizeSchema,
+        /// Whether bit 4 selects the minimum match length (v0.6 documents it, then ignores it).
+        min_match_from_descriptor: bool,
+    },
+    /// v0.7: the v1.x descriptor. The field layout is shared with [`super::frame::FrameDescriptor`].
+    V07,
+}
+
+/// What literals-block type `1` means.
+///
+/// The number is the same in v0.5/v0.6 and v0.7, but its meaning changed: a precomputed table
+/// from a dictionary became a table repeated from the frame context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiteralTypeOne {
+    /// `IS_PCH`: literals need a dictionary's static Huffman table.
+    PrecomputedTable,
+    /// `lbt_repeat`: literals reuse the frame context's Huffman table.
+    RepeatTable,
+}
+
+/// How long a sequence table lives in a legacy frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SequenceTableScope {
+    /// v0.2-v0.6: every block describes its own tables; a `STATIC` type is unreachable.
+    PerBlock,
+    /// v0.7: a block may reuse the tables built by an earlier block (`fseEntropy`).
+    FrameContext,
+}
+
+/// Whether the three repeat offsets survive a block boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RepeatOffsetScope {
+    /// v0.6 resets the three offsets to `1` at the start of every block.
+    PerBlock,
+    /// v0.7 keeps `dctx->rep` across blocks, starting from `[1, 4, 8]`.
+    FrameContext,
 }
 
 /// How a legacy frame spells its sequence count.
@@ -288,15 +388,13 @@ pub(crate) enum HuffmanTableReader {
 
 /// How long a Huffman table lives in a legacy frame.
 ///
-/// v0.2/v0.3 describe a fresh table in every compressed block. v0.7 can carry a table in the frame
-/// context and let later blocks reuse it. Only [`Self::PerBlock`] is reachable today; the other
-/// variant reserves the place.
+/// v0.2-v0.6 describe a fresh table in every compressed block. v0.7 carries one table in the frame
+/// context (`litEntropy`) and lets later blocks repeat it (`lbt_repeat`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HuffmanTableScope {
     /// The table is built from the literals header of every compressed block.
     PerBlock,
-    /// A table from the frame context is shared by later blocks (v0.7). Not implemented.
-    #[allow(dead_code)]
+    /// A table from the frame context is shared by later blocks (v0.7).
     FrameContext,
 }
 
@@ -333,34 +431,22 @@ pub(crate) struct LegacyFormatParams {
     ///
     /// v0.2: true. v0.3/v0.4: false (the reference simply copies from the output cursor).
     pub reject_zero_offset: bool,
-    /// Whether the frame header carries the one-byte window descriptor introduced by v0.4.
-    ///
-    /// v0.2/v0.3: false, the header is exactly the magic. v0.4 and later: true.
-    pub window_descriptor: bool,
-    /// Base of the descriptor's window-log nibble.
-    ///
-    /// v0.4/v0.5: 11 (`ZSTDv05_WINDOWLOG_ABSOLUTEMIN`). v0.6: 12
-    /// (`ZSTDv06_WINDOWLOG_ABSOLUTEMIN`). This moved; it is not the same constant.
-    pub window_log_absolute_min: u8,
-    /// Bits of the frame descriptor that are reserved and must be zero.
-    ///
-    /// v0.4/v0.5: `0xF0` (the high nibble). v0.6: `0x20` only; bit 4 became the minimum
-    /// match-length selector and bits 6-7 became the content-size selector.
-    pub window_descriptor_reserved_mask: u8,
-    /// Whether the header carries a content size, and how its bits are spelled.
-    pub content_size_schema: ContentSizeSchema,
-    /// Whether descriptor bit 4 selects a three-byte or four-byte minimum match.
-    ///
-    /// v0.6 is the only legacy descriptor with such a bit, but its reference decoder ignores it
-    /// and hardcodes `MINMATCH` = 3. The v0.6 row therefore keeps this false and stores 3 in
-    /// [`Self::min_match`]; the bit remains outside the reserved mask so its presence is legal.
-    pub min_match_from_descriptor: bool,
+    /// The frame-header schema this version uses.
+    pub frame_header: FrameHeaderSchema,
     /// The minimum match length when the descriptor does not select one.
     pub min_match: usize,
     /// When a sequence moves `seqState.prevOffset`.
     pub prev_offset_update: PrevOffsetUpdate,
     /// How repeat offsets are tracked.
     pub repeat_offset_schema: RepeatOffsetSchema,
+    /// The three initial repeat offsets of a `Triple` schema.
+    pub initial_repeat_offsets: [usize; 3],
+    /// Whether the repeat offsets survive a block boundary.
+    pub repeat_offset_scope: RepeatOffsetScope,
+    /// The lifetime of the sequence tables this version uses.
+    pub sequence_table_scope: SequenceTableScope,
+    /// What literals-block type `1` means in this version.
+    pub literal_type_one: LiteralTypeOne,
     /// Whether a match shorter than [`MIN_MATCH`] is rejected.
     ///
     /// v0.4's `ZSTD_execSequence` has `op > oend_8 || matchLength < MINMATCH`. The first half is
@@ -423,20 +509,20 @@ pub(crate) struct LegacyFormatParams {
 pub(crate) const V02_PARAMS: LegacyFormatParams = LegacyFormatParams {
     initial_prev_offset: 1,
     initial_sequence_offset: 0,
+    initial_repeat_offsets: [1, 1, 1],
     reject_zero_offset: true,
-    window_descriptor: false,
-    window_log_absolute_min: 11,
-    window_descriptor_reserved_mask: 0xF0,
-    content_size_schema: ContentSizeSchema::Absent,
-    min_match_from_descriptor: false,
+    frame_header: FrameHeaderSchema::MagicOnly,
     min_match: 4,
     prev_offset_update: PrevOffsetUpdate::Always,
     repeat_offset_schema: RepeatOffsetSchema::Single,
+    repeat_offset_scope: RepeatOffsetScope::PerBlock,
     require_min_match_length: false,
     nb_seq_schema: NbSeqSchema::U16Le,
     huffman_table_scope: HuffmanTableScope::PerBlock,
+    sequence_table_scope: SequenceTableScope::PerBlock,
     huffman_table_reader: HuffmanTableReader::LegacyStateZero,
     literals_header: LegacyLiteralsHeader::Compact,
+    literal_type_one: LiteralTypeOne::PrecomputedTable,
     length_extension: LengthExtension::LittleEndian24,
     dumps_field: true,
     sequence_table_encoding: SequenceTableEncoding::V02,
@@ -459,20 +545,20 @@ pub(crate) const V02_PARAMS: LegacyFormatParams = LegacyFormatParams {
 pub(crate) const V03_PARAMS: LegacyFormatParams = LegacyFormatParams {
     initial_prev_offset: 4,
     initial_sequence_offset: 4,
+    initial_repeat_offsets: [1, 1, 1],
     reject_zero_offset: false,
-    window_descriptor: false,
-    window_log_absolute_min: 11,
-    window_descriptor_reserved_mask: 0xF0,
-    content_size_schema: ContentSizeSchema::Absent,
-    min_match_from_descriptor: false,
+    frame_header: FrameHeaderSchema::MagicOnly,
     min_match: 4,
     prev_offset_update: PrevOffsetUpdate::Always,
     repeat_offset_schema: RepeatOffsetSchema::Single,
+    repeat_offset_scope: RepeatOffsetScope::PerBlock,
     require_min_match_length: false,
     nb_seq_schema: NbSeqSchema::U16Le,
     huffman_table_scope: HuffmanTableScope::PerBlock,
+    sequence_table_scope: SequenceTableScope::PerBlock,
     huffman_table_reader: HuffmanTableReader::LegacyStateZero,
     literals_header: LegacyLiteralsHeader::Compact,
+    literal_type_one: LiteralTypeOne::PrecomputedTable,
     length_extension: LengthExtension::LittleEndian24,
     dumps_field: true,
     sequence_table_encoding: SequenceTableEncoding::V02,
@@ -495,20 +581,25 @@ pub(crate) const V03_PARAMS: LegacyFormatParams = LegacyFormatParams {
 pub(crate) const V04_PARAMS: LegacyFormatParams = LegacyFormatParams {
     initial_prev_offset: 4,
     initial_sequence_offset: 4,
+    initial_repeat_offsets: [1, 1, 1],
     reject_zero_offset: false,
-    window_descriptor: true,
-    window_log_absolute_min: 11,
-    window_descriptor_reserved_mask: 0xF0,
-    content_size_schema: ContentSizeSchema::Absent,
-    min_match_from_descriptor: false,
+    frame_header: FrameHeaderSchema::WindowNibble {
+        window_log_absolute_min: 11,
+        reserved_mask: 0xF0,
+        content_size: ContentSizeSchema::Absent,
+        min_match_from_descriptor: false,
+    },
     min_match: 4,
     prev_offset_update: PrevOffsetUpdate::UnlessRepeatWithLiterals,
     repeat_offset_schema: RepeatOffsetSchema::Single,
+    repeat_offset_scope: RepeatOffsetScope::PerBlock,
     require_min_match_length: true,
     nb_seq_schema: NbSeqSchema::U16Le,
     huffman_table_scope: HuffmanTableScope::PerBlock,
+    sequence_table_scope: SequenceTableScope::PerBlock,
     huffman_table_reader: HuffmanTableReader::LegacyStateZero,
     literals_header: LegacyLiteralsHeader::Compact,
+    literal_type_one: LiteralTypeOne::PrecomputedTable,
     length_extension: LengthExtension::LittleEndian24,
     dumps_field: true,
     sequence_table_encoding: SequenceTableEncoding::V02,
@@ -536,20 +627,25 @@ pub(crate) const V04_PARAMS: LegacyFormatParams = LegacyFormatParams {
 pub(crate) const V05_PARAMS: LegacyFormatParams = LegacyFormatParams {
     initial_prev_offset: 1,
     initial_sequence_offset: 1,
+    initial_repeat_offsets: [1, 1, 1],
     reject_zero_offset: false,
-    window_descriptor: true,
-    window_log_absolute_min: 11,
-    window_descriptor_reserved_mask: 0xF0,
-    content_size_schema: ContentSizeSchema::Absent,
-    min_match_from_descriptor: false,
+    frame_header: FrameHeaderSchema::WindowNibble {
+        window_log_absolute_min: 11,
+        reserved_mask: 0xF0,
+        content_size: ContentSizeSchema::Absent,
+        min_match_from_descriptor: false,
+    },
     min_match: 4,
     prev_offset_update: PrevOffsetUpdate::UnlessRepeatWithLiterals,
     repeat_offset_schema: RepeatOffsetSchema::Single,
+    repeat_offset_scope: RepeatOffsetScope::PerBlock,
     require_min_match_length: false,
     nb_seq_schema: NbSeqSchema::OneByte,
     huffman_table_scope: HuffmanTableScope::PerBlock,
+    sequence_table_scope: SequenceTableScope::PerBlock,
     huffman_table_reader: HuffmanTableReader::LegacyStateZero,
     literals_header: LegacyLiteralsHeader::V05,
+    literal_type_one: LiteralTypeOne::PrecomputedTable,
     length_extension: LengthExtension::ShiftedU16,
     dumps_field: true,
     sequence_table_encoding: SequenceTableEncoding::V05,
@@ -578,25 +674,73 @@ pub(crate) const V05_PARAMS: LegacyFormatParams = LegacyFormatParams {
 pub(crate) const V06_PARAMS: LegacyFormatParams = LegacyFormatParams {
     initial_prev_offset: 1,
     initial_sequence_offset: 1,
+    initial_repeat_offsets: [1, 1, 1],
     reject_zero_offset: false,
-    window_descriptor: true,
-    window_log_absolute_min: 12,
-    window_descriptor_reserved_mask: 0x20,
-    content_size_schema: ContentSizeSchema::V06,
+    frame_header: FrameHeaderSchema::WindowNibble {
+        window_log_absolute_min: 12,
+        reserved_mask: 0x20,
+        content_size: ContentSizeSchema::V06,
+        min_match_from_descriptor: false,
+    },
     // The reference's descriptor comment calls bit 4 a minimum-match selector (4 when clear, 3
     // when set), but `ZSTDv06_decodeFrameParams` only stores `windowLog` and `frameContentSize`,
     // and `ZSTDv06_decodeSequence` hardcodes `MINMATCH` = 3. Setting bit 4 on the fixture leaves
     // the reference's output unchanged, so match length must not read it. The field stays a
     // parameter for versions whose decoder does consume such a bit; v0.6 fixes it at 3.
-    min_match_from_descriptor: false,
     min_match: 3,
     prev_offset_update: PrevOffsetUpdate::UnlessRepeatWithLiterals,
     repeat_offset_schema: RepeatOffsetSchema::Triple,
+    repeat_offset_scope: RepeatOffsetScope::PerBlock,
     require_min_match_length: false,
     nb_seq_schema: NbSeqSchema::EscapedMarker,
     huffman_table_scope: HuffmanTableScope::PerBlock,
+    sequence_table_scope: SequenceTableScope::PerBlock,
     huffman_table_reader: HuffmanTableReader::Shared,
     literals_header: LegacyLiteralsHeader::V05,
+    literal_type_one: LiteralTypeOne::PrecomputedTable,
+    length_extension: LengthExtension::Bitstream,
+    dumps_field: false,
+    sequence_table_encoding: SequenceTableEncoding::V05,
+    raw_sequence_table: RawSequenceTable::DefaultNorm,
+    sequence_decode_order: SequenceDecodeOrder::V06,
+    max_literal_length: 35,
+    max_match_length: 52,
+    max_offset_code: 28,
+    literal_raw_bits: 6,
+    offset_raw_bits: 5,
+    match_raw_bits: 7,
+    literal_table_log: 9,
+    offset_table_log: 8,
+    match_table_log: 9,
+    min_compressed_block: 3,
+    require_exact_sequence_bitstream: false,
+};
+
+/// Parameters of v0.7 `0xFD2FB527`.
+///
+/// v0.7 adopts the v1.x frame descriptor: `dictID`, `checksumFlag`, `directMode` and `fcsID` live
+/// in the same bit positions, the window descriptor is fractional and its logarithm starts at 10,
+/// and the reserved bit is `0x08`. Its literals and sequence payloads stay the v0.5/v0.6 spelling.
+/// Two tables now live in the frame context: the Huffman table (`litEntropy`) and the three FSE
+/// sequence tables (`fseEntropy`), and the three repeat offsets survive block boundaries starting
+/// from `[1, 4, 8]`.
+pub(crate) const V07_PARAMS: LegacyFormatParams = LegacyFormatParams {
+    initial_prev_offset: 1,
+    initial_sequence_offset: 1,
+    initial_repeat_offsets: [1, 4, 8],
+    reject_zero_offset: false,
+    frame_header: FrameHeaderSchema::V07,
+    min_match: 3,
+    prev_offset_update: PrevOffsetUpdate::UnlessRepeatWithLiterals,
+    repeat_offset_schema: RepeatOffsetSchema::Triple,
+    repeat_offset_scope: RepeatOffsetScope::FrameContext,
+    require_min_match_length: false,
+    nb_seq_schema: NbSeqSchema::EscapedMarker,
+    huffman_table_scope: HuffmanTableScope::FrameContext,
+    sequence_table_scope: SequenceTableScope::FrameContext,
+    huffman_table_reader: HuffmanTableReader::Shared,
+    literals_header: LegacyLiteralsHeader::V05,
+    literal_type_one: LiteralTypeOne::RepeatTable,
     length_extension: LengthExtension::Bitstream,
     dumps_field: false,
     sequence_table_encoding: SequenceTableEncoding::V05,
@@ -627,27 +771,39 @@ pub(crate) fn params_for(format: FrameFormat) -> Option<&'static LegacyFormatPar
         FrameFormat::V04 => &V04_PARAMS,
         FrameFormat::V05 => &V05_PARAMS,
         FrameFormat::V06 => &V06_PARAMS,
+        FrameFormat::V07 => &V07_PARAMS,
         _ => return None,
     })
 }
 
 /// A decoded legacy frame, held whole.
 ///
-/// v0.6 is the first legacy version with a content size; earlier versions have none. Only v0.4 and
-/// later declare a window. A match may refer to any byte decoded earlier in the frame, so keeping
-/// the frame's output is the simplest faithful history; the chunk API below serves it out in
-/// pieces. v0.2-v0.6 frames are small (the format predates long-distance matching), and this is a
-/// skeleton for the later legacy versions rather than a claim that every future one should be
-/// buffered this way.
+/// v0.6 is the first legacy version with a content size and v0.7 keeps one. Only v0.4 and later
+/// declare a window; v0.2/v0.3 and a direct-mode v0.7 frame do not. A match may refer to any byte
+/// decoded earlier in the frame, so keeping the frame's output is the simplest faithful history;
+/// the chunk API below serves it out in pieces. Legacy frames are small (the format predates
+/// long-distance matching), and this is a skeleton rather than a claim that every future version
+/// should be buffered this way.
+#[derive(Debug)]
 pub(crate) struct DecodedLegacyFrame {
     pub output: Vec<u8>,
     pub bytes_read: u64,
     pub blocks: usize,
-    /// `windowLog` from the v0.4+ window descriptor, or `None` when the header has no descriptor.
+    /// `windowLog` from the v0.4+ window descriptor, or `None` when the header has no descriptor
+    /// (v0.2/v0.3, and a direct-mode v0.7 frame).
     pub window_log: Option<u8>,
+    /// The declared window size: `1 << windowLog` for v0.4-v0.6, the fractional value for v0.7, and
+    /// the content size for a direct-mode v0.7 frame.
+    pub window_size: Option<u64>,
+    /// The dictionary id a v0.7 header carries, read but not enforced (this decoder has no legacy
+    /// dictionary API). `None` when the field is absent or zero.
+    pub dict_id: Option<u32>,
+    /// Whether a v0.7 header sets descriptor bit 2. v0.7's checksum is not validated here; the
+    /// one-shot reference only updates its hash and never compares it either.
+    pub checksum_flag: bool,
 }
 
-/// Decode one v0.2-v0.6 frame.
+/// Decode one v0.2-v0.7 frame.
 ///
 /// `magic` is the four bytes already read by the caller's version dispatch; `source` starts after
 /// it. The header stage validates that the magic is the one belonging to `format`, reads the
@@ -675,27 +831,56 @@ pub(crate) fn decode_frame(
     let mut output = Vec::new();
     let mut bytes_read = 4u64;
     let mut window_log = None;
+    let mut window_size = None;
     let mut content_size = None;
+    let mut dict_id = None;
+    let mut checksum_flag = false;
     let mut min_match = params.min_match;
 
-    if params.window_descriptor {
-        let mut descriptor = [0u8; 1];
-        read_exact(
-            &mut source,
-            &mut descriptor,
-            Section::FrameHeader,
-            0,
-            bytes_read,
-        )?;
-        bytes_read += 1;
-        let descriptor = descriptor[0];
-        window_log = Some(decode_window_descriptor(descriptor, params)?);
-        if params.min_match_from_descriptor {
-            min_match = if descriptor & 0x10 != 0 { 4 } else { 3 };
+    // The header is selected by its schema, not by a version test. v0.4-v0.6 have one descriptor
+    // byte; v0.7 has the modern descriptor and reuses `FrameDescriptor`'s field layout.
+    match params.frame_header {
+        FrameHeaderSchema::MagicOnly => {}
+        FrameHeaderSchema::WindowNibble {
+            window_log_absolute_min,
+            reserved_mask,
+            content_size: content_size_schema,
+            min_match_from_descriptor,
+        } => {
+            let mut descriptor = [0u8; 1];
+            read_exact(
+                &mut source,
+                &mut descriptor,
+                Section::FrameHeader,
+                0,
+                bytes_read,
+            )?;
+            bytes_read += 1;
+            let descriptor = descriptor[0];
+            let log = decode_window_descriptor(descriptor, window_log_absolute_min, reserved_mask)?;
+            window_log = Some(log);
+            window_size = Some(1u64 << log);
+            if min_match_from_descriptor {
+                min_match = if descriptor & 0x10 != 0 { 4 } else { 3 };
+            }
+            content_size = read_content_size(
+                &mut source,
+                descriptor,
+                content_size_schema,
+                &mut bytes_read,
+            )?;
         }
-        content_size = read_content_size(&mut source, descriptor, params, &mut bytes_read)?;
+        FrameHeaderSchema::V07 => {
+            let header = read_v07_header(&mut source, &mut bytes_read)?;
+            window_log = header.window_log;
+            window_size = header.window_size;
+            content_size = header.content_size;
+            dict_id = header.dict_id;
+            checksum_flag = header.checksum_flag;
+        }
     }
 
+    let mut context = LegacyFrameContext::new(params);
     let mut block_index = 0usize;
 
     loop {
@@ -738,6 +923,7 @@ pub(crate) fn decode_frame(
                     &body,
                     &mut output,
                     params,
+                    &mut context,
                     min_match,
                     block_index,
                     body_offset,
@@ -799,27 +985,167 @@ pub(crate) fn decode_frame(
         bytes_read,
         blocks: block_index,
         window_log,
+        window_size,
+        dict_id,
+        checksum_flag,
     })
 }
 
-/// Decode a legacy window descriptor byte into `windowLog`.
+/// Decode a v0.4-v0.6 window descriptor byte into `windowLog`.
 ///
-/// `windowLog = (byte & 15) + params.window_log_absolute_min`; the absolute minimum moved from 11
-/// in v0.4/v0.5 to 12 in v0.6. The reserved mask also moved: v0.4/v0.5 reserve bits 7-4, while
-/// v0.6 reserves only bit 5 and uses bit 4 for the minimum match length. The reference checks the
-/// reserved bits before it returns the parameters, so a frame with garbage there is refused rather
-/// than decoded with a smaller or larger window.
-fn decode_window_descriptor(descriptor: u8, params: &LegacyFormatParams) -> Result<u8, Error> {
-    if descriptor & params.window_descriptor_reserved_mask != 0 {
-        if params.window_descriptor_reserved_mask == 0xF0 {
+/// `windowLog = (byte & 15) + minimum`; the absolute minimum moved from 11 in v0.4/v0.5 to 12 in
+/// v0.6. The reserved mask also moved: v0.4/v0.5 reserve bits 7-4, while v0.6 reserves only bit 5
+/// and uses bit 4 for the minimum match length. The reference checks the reserved bits before it
+/// returns the parameters, so a frame with garbage there is refused rather than decoded with a
+/// smaller or larger window.
+fn decode_window_descriptor(
+    descriptor: u8,
+    window_log_absolute_min: u8,
+    reserved_mask: u8,
+) -> Result<u8, Error> {
+    if descriptor & reserved_mask != 0 {
+        if reserved_mask == 0xF0 {
             return Err(Error::ReservedWindowDescriptorBits { descriptor });
         }
         return Err(Error::ReservedFrameDescriptorBits {
             descriptor,
-            mask: params.window_descriptor_reserved_mask,
+            mask: reserved_mask,
         });
     }
-    Ok((descriptor & 0x0F) + params.window_log_absolute_min)
+    Ok((descriptor & 0x0F) + window_log_absolute_min)
+}
+
+/// The fields a v0.7 frame header contributes to the decoder.
+struct V07Header {
+    window_log: Option<u8>,
+    window_size: Option<u64>,
+    content_size: Option<u64>,
+    dict_id: Option<u32>,
+    checksum_flag: bool,
+}
+
+/// Read the v0.7 header after the magic.
+///
+/// This deliberately reuses [`FrameDescriptor`] from the v1.x parser: v0.7's descriptor has the
+/// same `dictID`/`checksum`/`directMode`/`fcsID` bit positions, the same reserved bit 3, and the
+/// same field-size rules. Only the payload spelling differs from v1.x, and only in that v0.7's
+/// `directMode` byte is called `single_segment_flag` there. A non-direct frame carries one
+/// fractional-window byte: `windowLog = (byte >> 3) + 10`,
+/// `windowSize = (1 << windowLog) + ((1 << windowLog) >> 3) * (byte & 7)`.
+fn read_v07_header(source: &mut impl Read, bytes_read: &mut u64) -> Result<V07Header, Error> {
+    let mut descriptor = [0u8; 1];
+    read_exact(
+        source,
+        &mut descriptor,
+        Section::FrameHeader,
+        0,
+        *bytes_read,
+    )?;
+    *bytes_read += 1;
+    let descriptor = descriptor[0];
+    let fields = FrameDescriptor(descriptor);
+
+    // v0.7 reserves bit 3 only. Bit 4 is documented as unused and may be any value.
+    if fields.reserved_flag() {
+        return Err(Error::ReservedFrameDescriptorBits {
+            descriptor,
+            mask: 0x08,
+        });
+    }
+
+    let mut window_log = None;
+    let mut window_size = None;
+    if !fields.single_segment_flag() {
+        let mut window_descriptor = [0u8; 1];
+        read_exact(
+            source,
+            &mut window_descriptor,
+            Section::FrameHeader,
+            0,
+            *bytes_read,
+        )?;
+        *bytes_read += 1;
+        let window_descriptor = window_descriptor[0];
+        let log = (window_descriptor >> 3) + V07_WINDOWLOG_ABSOLUTEMIN;
+        if log > V07_WINDOWLOG_MAX {
+            return Err(Error::WindowLogTooLarge { window_log: log });
+        }
+        let base = 1u64 << log;
+        window_log = Some(log);
+        window_size = Some(base + (base >> 3) * u64::from(window_descriptor & 7));
+    }
+
+    let dict_len = fields.dictionary_id_bytes().map_err(|_| Error::Corrupt {
+        block_index: 0,
+        offset: *bytes_read,
+        reason: "v0.7 dictionary-id size flag is invalid",
+    })? as usize;
+    let mut dict_id = None;
+    if dict_len != 0 {
+        let mut bytes = [0u8; 8];
+        read_exact(
+            source,
+            &mut bytes[..dict_len],
+            Section::FrameHeader,
+            0,
+            *bytes_read,
+        )?;
+        *bytes_read += dict_len as u64;
+        let mut value = 0u32;
+        for (index, byte) in bytes[..dict_len].iter().enumerate() {
+            value |= u32::from(*byte) << (8 * index);
+        }
+        if value != 0 {
+            dict_id = Some(value);
+        }
+    }
+
+    let fcs_len = fields
+        .frame_content_size_bytes()
+        .map_err(|_| Error::Corrupt {
+            block_index: 0,
+            offset: *bytes_read,
+            reason: "v0.7 content-size flag is invalid",
+        })? as usize;
+    let mut content_size = None;
+    if fcs_len != 0 {
+        let mut bytes = [0u8; 8];
+        read_exact(
+            source,
+            &mut bytes[..fcs_len],
+            Section::FrameHeader,
+            0,
+            *bytes_read,
+        )?;
+        *bytes_read += fcs_len as u64;
+        let mut value = 0u64;
+        for (index, byte) in bytes[..fcs_len].iter().enumerate() {
+            value |= u64::from(*byte) << (8 * index);
+        }
+        if fcs_len == 2 {
+            value += 256;
+        }
+        content_size = Some(value);
+    }
+
+    // The reference's `if (!windowSize) windowSize = frameContentSize;` covers direct mode and the
+    // (impossible for v0.7) non-direct frame without a window byte.
+    if window_size.is_none() {
+        window_size = content_size;
+    }
+    if let Some(size) = window_size {
+        if size > (1u64 << V07_WINDOWLOG_MAX) {
+            return Err(Error::WindowSizeTooLarge { window_size: size });
+        }
+    }
+
+    Ok(V07Header {
+        window_log,
+        window_size,
+        content_size,
+        dict_id,
+        checksum_flag: fields.content_checksum_flag(),
+    })
 }
 
 /// Read the optional content-size field that follows a v0.6 frame descriptor.
@@ -830,10 +1156,10 @@ fn decode_window_descriptor(descriptor: u8, params: &LegacyFormatParams) -> Resu
 fn read_content_size(
     source: &mut impl Read,
     descriptor: u8,
-    params: &LegacyFormatParams,
+    schema: ContentSizeSchema,
     bytes_read: &mut u64,
 ) -> Result<Option<u64>, Error> {
-    if params.content_size_schema != ContentSizeSchema::V06 {
+    if schema != ContentSizeSchema::V06 {
         return Ok(None);
     }
     let field_size = match descriptor >> 6 {
@@ -893,11 +1219,36 @@ fn read_exact(
     Ok(())
 }
 
+/// The entropy state that can outlive one compressed block.
+///
+/// v0.2-v0.6 reset it for every block; v0.7 keeps the Huffman table (`litEntropy`),
+/// the three sequence tables (`fseEntropy`) and the three repeat offsets in the frame context.
+struct LegacyFrameContext {
+    huffman: HuffmanTable,
+    lit_entropy: bool,
+    sequence_tables: [Option<SymbolTable>; 3],
+    fse_entropy: bool,
+    repeat_offsets: [usize; 3],
+}
+
+impl LegacyFrameContext {
+    fn new(params: &LegacyFormatParams) -> Self {
+        Self {
+            huffman: HuffmanTable::new(),
+            lit_entropy: false,
+            sequence_tables: [None, None, None],
+            fse_entropy: false,
+            repeat_offsets: params.initial_repeat_offsets,
+        }
+    }
+}
+
 /// Decode one compressed block: literals first, then the sequence section, appending to `output`.
 fn decode_compressed_block(
     body: &[u8],
     output: &mut Vec<u8>,
     params: &LegacyFormatParams,
+    context: &mut LegacyFrameContext,
     min_match: usize,
     block_index: usize,
     body_offset: u64,
@@ -911,12 +1262,14 @@ fn decode_compressed_block(
     }
 
     let output_start = output.len();
-    let (literals, literals_used) = decode_literals(body, params, block_index, body_offset)?;
+    let (literals, literals_used) =
+        decode_literals(body, params, context, block_index, body_offset)?;
     decode_sequences(
         &body[literals_used..],
         &literals,
         output,
         params,
+        context,
         min_match,
         block_index,
         body_offset + literals_used as u64,
@@ -940,14 +1293,17 @@ fn decode_compressed_block(
 fn decode_literals(
     body: &[u8],
     params: &LegacyFormatParams,
+    context: &mut LegacyFrameContext,
     block_index: usize,
     body_offset: u64,
 ) -> Result<(Vec<u8>, usize), Error> {
     match params.literals_header {
         LegacyLiteralsHeader::Compact => {
-            decode_literals_compact(body, params, block_index, body_offset)
+            decode_literals_compact(body, params, context, block_index, body_offset)
         }
-        LegacyLiteralsHeader::V05 => decode_literals_v05(body, params, block_index, body_offset),
+        LegacyLiteralsHeader::V05 => {
+            decode_literals_v05(body, params, context, block_index, body_offset)
+        }
     }
 }
 
@@ -955,6 +1311,7 @@ fn decode_literals(
 fn decode_literals_compact(
     body: &[u8],
     params: &LegacyFormatParams,
+    context: &mut LegacyFrameContext,
     block_index: usize,
     body_offset: u64,
 ) -> Result<(Vec<u8>, usize), Error> {
@@ -1028,7 +1385,9 @@ fn decode_literals_compact(
                 &body[5..5 + compressed_size],
                 literal_size,
                 params,
+                HuffmanTableSource::Fresh,
                 false,
+                context,
                 block_index,
                 body_offset + 5,
             )?;
@@ -1045,6 +1404,7 @@ fn decode_literals_compact(
 fn decode_literals_v05(
     body: &[u8],
     params: &LegacyFormatParams,
+    context: &mut LegacyFrameContext,
     block_index: usize,
     body_offset: u64,
 ) -> Result<(Vec<u8>, usize), Error> {
@@ -1102,18 +1462,25 @@ fn decode_literals_v05(
                 &body[header_len..header_len + compressed_size],
                 literal_size,
                 params,
+                HuffmanTableSource::Fresh,
                 single_stream,
+                context,
                 block_index,
                 body_offset + header_len as u64,
             )?;
             Ok((literals, header_len + compressed_size))
         }
-        // IS_PCH
-        1 => Err(Error::Corrupt {
-            block_index,
-            offset: body_offset,
-            reason: "v0.5 precomputed Huffman literals need a dictionary's static table",
-        }),
+        // Type 1 changed meaning: v0.5/v0.6 `IS_PCH`, v0.7 `lbt_repeat`.
+        1 => match params.literal_type_one {
+            LiteralTypeOne::PrecomputedTable => Err(Error::Corrupt {
+                block_index,
+                offset: body_offset,
+                reason: "precomputed Huffman literals need a dictionary's static table",
+            }),
+            LiteralTypeOne::RepeatTable => {
+                decode_repeated_literals(body, params, context, block_index, body_offset)
+            }
+        },
         // IS_RAW
         2 => {
             let (header_len, literal_size) = v05_raw_or_rle_size(body, lh_size);
@@ -1170,6 +1537,69 @@ fn v05_raw_or_rle_size(body: &[u8], lh_size: u8) -> (usize, usize) {
     }
 }
 
+/// Decode a v0.7 `lbt_repeat` literals section.
+///
+/// The reference only supports `lhSize == 1`, the 2-2-10-10 header, and always decodes one stream
+/// with the frame context's table. No table description follows the header.
+fn decode_repeated_literals(
+    body: &[u8],
+    params: &LegacyFormatParams,
+    context: &mut LegacyFrameContext,
+    block_index: usize,
+    body_offset: u64,
+) -> Result<(Vec<u8>, usize), Error> {
+    if body.len() < 3 {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: body_offset,
+            reason: "repeated Huffman literals header needs three bytes",
+        });
+    }
+    if (body[0] >> 4) & 3 != 1 {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: body_offset,
+            reason: "repeated Huffman literals only support the 2-2-10-10 header",
+        });
+    }
+    let literal_size = (((body[0] & 15) as usize) << 6) + (body[1] >> 2) as usize;
+    let compressed_size = (((body[1] & 3) as usize) << 8) + body[2] as usize;
+    if literal_size > LEGACY_BLOCK_SIZE {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: body_offset,
+            reason: "repeated Huffman literals exceed the legacy block size",
+        });
+    }
+    if 3 + compressed_size > body.len() {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: body_offset,
+            reason: "repeated Huffman literals run past the compressed block",
+        });
+    }
+    let literals = huffman_literals(
+        &body[3..3 + compressed_size],
+        literal_size,
+        params,
+        HuffmanTableSource::Reused,
+        true,
+        context,
+        block_index,
+        body_offset + 3,
+    )?;
+    Ok((literals, 3 + compressed_size))
+}
+
+/// Where a Huffman literals section gets its table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HuffmanTableSource {
+    /// The section starts with a table description; build it into the frame context.
+    Fresh,
+    /// Reuse the table already in the frame context (`lbt_repeat`).
+    Reused,
+}
+
 /// Decode a legacy Huffman literals payload.
 ///
 /// The payload starts with the weight header. v0.2-v0.4 then always carry the fixed four-stream
@@ -1181,32 +1611,47 @@ fn huffman_literals(
     source: &[u8],
     output_size: usize,
     params: &LegacyFormatParams,
+    table_source: HuffmanTableSource,
     single_stream: bool,
+    context: &mut LegacyFrameContext,
     block_index: usize,
     section_offset: u64,
 ) -> Result<Vec<u8>, Error> {
-    if params.huffman_table_scope != HuffmanTableScope::PerBlock {
-        return Err(Error::Corrupt {
-            block_index,
-            offset: section_offset,
-            reason: "this build only implements per-block legacy Huffman tables",
-        });
-    }
-    if source.is_empty() {
-        return Err(Error::Corrupt {
-            block_index,
-            offset: section_offset,
-            reason: "empty Huffman literals payload",
-        });
-    }
-
-    let mut table = HuffmanTable::new();
-    let header_len = match params.huffman_table_reader {
-        HuffmanTableReader::LegacyStateZero => {
-            read_huffman_table(&mut table, source, block_index, section_offset)?
+    let header_len = match table_source {
+        HuffmanTableSource::Fresh => {
+            if source.is_empty() {
+                return Err(Error::Corrupt {
+                    block_index,
+                    offset: section_offset,
+                    reason: "empty Huffman literals payload",
+                });
+            }
+            let header_len = match params.huffman_table_reader {
+                HuffmanTableReader::LegacyStateZero => {
+                    read_huffman_table(&mut context.huffman, source, block_index, section_offset)?
+                }
+                HuffmanTableReader::Shared => context.huffman.build_decoder(source)? as usize,
+            };
+            if params.huffman_table_scope == HuffmanTableScope::FrameContext {
+                context.lit_entropy = true;
+            }
+            header_len
         }
-        HuffmanTableReader::Shared => table.build_decoder(source)? as usize,
+        HuffmanTableSource::Reused => {
+            if params.huffman_table_scope != HuffmanTableScope::FrameContext {
+                return Err(Error::Corrupt {
+                    block_index,
+                    offset: section_offset,
+                    reason: "this legacy version has no frame-context Huffman table to repeat",
+                });
+            }
+            if !context.lit_entropy {
+                return Err(Error::HuffmanTableNotInContext { block_index });
+            }
+            0
+        }
     };
+    let table = &context.huffman;
     let streams = &source[header_len..];
 
     if single_stream {
@@ -1219,7 +1664,7 @@ fn huffman_literals(
         }
         let mut bits = BitReaderReversed::new(streams);
         skip_end_marker(&mut bits, block_index, section_offset)?;
-        let mut decoder = HuffmanDecoder::new(&table);
+        let mut decoder = HuffmanDecoder::new(table);
         decoder.init_state(&mut bits);
         let mut output = Vec::with_capacity(output_size);
         while output.len() < output_size {
@@ -1282,7 +1727,7 @@ fn huffman_literals(
         }
         let mut bits = BitReaderReversed::new(segment);
         skip_end_marker(&mut bits, block_index, section_offset)?;
-        let mut decoder = HuffmanDecoder::new(&table);
+        let mut decoder = HuffmanDecoder::new(table);
         decoder.init_state(&mut bits);
         while bits.bits_remaining() > -(table.max_num_bits as isize) {
             if output.len() == output_size {
@@ -1552,6 +1997,7 @@ fn decode_sequences(
     literals: &[u8],
     output: &mut Vec<u8>,
     params: &LegacyFormatParams,
+    context: &mut LegacyFrameContext,
     min_match: usize,
     block_index: usize,
     section_offset: u64,
@@ -1633,6 +2079,7 @@ fn decode_sequences(
         params.max_literal_length,
         params.literal_table_log,
         params.literal_raw_bits,
+        context,
         block_index,
         section_offset,
     )?;
@@ -1645,6 +2092,7 @@ fn decode_sequences(
         params.max_offset_code,
         params.offset_table_log,
         params.offset_raw_bits,
+        context,
         block_index,
         section_offset,
     )?;
@@ -1657,9 +2105,14 @@ fn decode_sequences(
         params.max_match_length,
         params.match_table_log,
         params.match_raw_bits,
+        context,
         block_index,
         section_offset,
     )?;
+
+    if params.sequence_table_scope == SequenceTableScope::FrameContext && nb_sequences != 0 {
+        context.fse_entropy = true;
+    }
 
     let bitstream = &source[position..];
     let mut bits = BitReaderReversed::new(bitstream);
@@ -1678,12 +2131,21 @@ fn decode_sequences(
             SequenceDecodeOrder::V06,
             "the triple repeat-offset schema is the v0.6 sequence order"
         );
-        let mut previous_offsets = [1usize; 3];
+        let persist_repeats = params.repeat_offset_scope == RepeatOffsetScope::FrameContext;
+        let mut previous_offsets = if persist_repeats {
+            context.repeat_offsets
+        } else {
+            params.initial_repeat_offsets
+        };
         for _ in 0..nb_sequences {
             let literal_code = ll_table.peek(ll_state);
             let match_code = ml_table.peek(ml_state);
             let offset_code = of_table.peek(of_state);
 
+            // v0.7 rebased `OF_base` by subtracting two from every code >= 2 and dropped the
+            // `offset -= 2` step. The two spellings are algebraically identical, so v0.6's table
+            // and subtraction decode both versions; only the repeat predicates differ, and they
+            // agree for every reachable offset (`offset < 3` here is `ofCode <= 1` there).
             let mut offset = if offset_code == 0 {
                 0
             } else {
@@ -1741,6 +2203,9 @@ fn decode_sequences(
                 block_index,
                 section_offset,
             )?;
+        }
+        if persist_repeats {
+            context.repeat_offsets = previous_offsets;
         }
     } else {
         let mut dump_position = 0usize;
@@ -2000,6 +2465,7 @@ fn read_symbol_table(
     max_symbol: u8,
     max_log: u8,
     raw_bits: u8,
+    context: &mut LegacyFrameContext,
     block_index: usize,
     section_offset: u64,
 ) -> Result<SymbolTable, Error> {
@@ -2019,25 +2485,43 @@ fn read_symbol_table(
         SequenceTableEncoding::V05 => match table_type {
             0 => Kind::Raw,
             1 => Kind::Rle,
-            2 => return Err(Error::Corrupt {
-                block_index,
-                offset: section_offset + *position as u64,
-                reason:
-                    "v0.5/v0.6 static sequence tables need an earlier table, not a standalone frame",
-            }),
+            2 => {
+                if params.sequence_table_scope != SequenceTableScope::FrameContext {
+                    return Err(Error::Corrupt {
+                        block_index,
+                        offset: section_offset + *position as u64,
+                        reason: "this legacy version has no earlier sequence table to repeat",
+                    });
+                }
+                if !context.fse_entropy {
+                    return Err(Error::Corrupt {
+                        block_index,
+                        offset: section_offset + *position as u64,
+                        reason: "static sequence table appears before any block built one",
+                    });
+                }
+                return match &context.sequence_tables[table_index as usize] {
+                    Some(table) => Ok(table.clone()),
+                    None => Err(Error::Corrupt {
+                        block_index,
+                        offset: section_offset + *position as u64,
+                        reason: "static sequence table has no table in the frame context",
+                    }),
+                };
+            }
             3 => Kind::Fse,
             _ => unreachable!("sequence table type is two bits"),
         },
     };
 
-    match kind {
+    let table = match kind {
         Kind::Raw => match params.raw_sequence_table {
-            RawSequenceTable::FixedBits => Ok(SymbolTable::Raw { bits: raw_bits }),
+            RawSequenceTable::FixedBits => SymbolTable::Raw { bits: raw_bits },
             RawSequenceTable::DefaultNorm => {
                 let (accuracy_log, probabilities) = v06_default_norm(table_index);
                 let mut table = FSETable::new(max_symbol);
                 table.build_from_probabilities(accuracy_log, probabilities)?;
-                Ok(SymbolTable::Fse(table))
+                SymbolTable::Fse(table)
             }
         },
         Kind::Rle => {
@@ -2051,7 +2535,8 @@ fn read_symbol_table(
             let symbol = source[*position];
             *position += 1;
             let symbol = if params.raw_sequence_table == RawSequenceTable::DefaultNorm {
-                // v0.6 rejects a symbol above that table's `Max*` before building its RLE table.
+                // v0.6/v0.7 reject a symbol above that table's `Max*` before building its RLE
+                // table.
                 if symbol > max_symbol {
                     return Err(Error::Corrupt {
                         block_index,
@@ -2067,7 +2552,7 @@ fn read_symbol_table(
             } else {
                 symbol
             };
-            Ok(SymbolTable::Rle(symbol))
+            SymbolTable::Rle(symbol)
         }
         Kind::Fse => {
             let mut table = FSETable::new(max_symbol);
@@ -2080,9 +2565,14 @@ fn read_symbol_table(
                 });
             }
             *position += used;
-            Ok(SymbolTable::Fse(table))
+            SymbolTable::Fse(table)
         }
+    };
+
+    if params.sequence_table_scope == SequenceTableScope::FrameContext {
+        context.sequence_tables[table_index as usize] = Some(table.clone());
     }
+    Ok(table)
 }
 
 #[cfg(test)]

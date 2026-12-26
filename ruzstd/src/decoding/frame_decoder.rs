@@ -372,12 +372,39 @@ impl FrameDecoder {
     /// The `windowLog` a decoded legacy frame declared in its header.
     ///
     /// v0.4 introduced a five-byte legacy header whose fifth byte is a window descriptor:
-    /// `windowLog = (byte & 15) + 11`; v0.5 keeps that base, v0.6 uses 12. v0.2 and v0.3 have no
-    /// descriptor and return `None`, as does a decoder with no legacy frame open. Current v1.x
-    /// frames use
+    /// `windowLog = (byte & 15) + 11`; v0.5 keeps that base, v0.6 uses 12. v0.7 uses the modern
+    /// descriptor: `windowLog = (byte >> 3) + 10`, or no window byte at all in direct mode. v0.2,
+    /// v0.3 and a direct-mode v0.7 frame return `None`, as does a decoder with no legacy frame
+    /// open. Current v1.x frames use
     /// [`FrameHeader::window_size`](crate::decoding::frame::FrameHeader) instead.
     pub fn legacy_window_log(&self) -> Option<u8> {
         self.legacy.as_ref()?.frame.window_log
+    }
+
+    /// The window size a decoded legacy frame declared in its header.
+    ///
+    /// v0.4-v0.6 have a power-of-two window (`1 << windowLog`). v0.7 adds a fractional mantissa,
+    /// and a direct-mode v0.7 frame uses its content size as the window. `None` means the header
+    /// declared neither.
+    pub fn legacy_window_size(&self) -> Option<u64> {
+        self.legacy.as_ref()?.frame.window_size
+    }
+
+    /// The dictionary id a decoded v0.7 frame carries, if it is non-zero.
+    ///
+    /// The field is parsed so a caller can report it; this decoder has no legacy dictionary API,
+    /// and a frame that actually needs dictionary bytes fails when a match reaches before the
+    /// decoded output.
+    pub fn legacy_dictionary_id(&self) -> Option<u32> {
+        self.legacy.as_ref()?.frame.dict_id
+    }
+
+    /// Whether a decoded legacy frame's header sets the v0.7 checksum flag.
+    pub fn legacy_checksum_flag(&self) -> bool {
+        self.legacy
+            .as_ref()
+            .map(|legacy| legacy.frame.checksum_flag)
+            .unwrap_or(false)
     }
 
     /// init() will allocate all needed buffers if it is the first time this decoder is used
@@ -408,9 +435,9 @@ impl FrameDecoder {
             return self.reset_current(source);
         }
 
-        // An explicitly selected v0.7 format is still refused before any bytes are read. That
-        // keeps `set_format(V07)` an answer about the selection, not about the bytes that happen
-        // to follow.
+        // Every legacy variant currently has a row in `params_for`. Keeping this check here means
+        // a future legacy variant without a decoder is refused by its number before any bytes are
+        // read, rather than after a header parse.
         if let Some(version) = self.format.legacy_version() {
             if legacy::params_for(self.format).is_none() {
                 return Err(err::UnsupportedLegacyVersion { version });
@@ -468,7 +495,8 @@ impl FrameDecoder {
             }
             other => {
                 // The same table that names a version's parameters is the one that says whether a
-                // version has a decoder. v0.7 has a magic but no row.
+                // version has a decoder. v0.2-v0.7 all have rows; v0.1 never reaches here because
+                // detection refuses its big-endian magic by number.
                 let Some(params) = legacy::params_for(other) else {
                     return Err(err::UnsupportedLegacyVersion {
                         version: other
@@ -587,7 +615,7 @@ impl FrameDecoder {
 
     /// Returns the checksum that was read from the data. Only available after all bytes have been read. It is the last 4 bytes of a zstd-frame
     pub fn get_checksum_from_data(&self) -> Option<u32> {
-        // Legacy v0.2-v0.6 frames have no content checksum field.
+        // Legacy v0.2-v0.6 frames have no content checksum field; v0.7 reports its descriptor bit.
         let state = self.state.as_ref()?;
 
         state.check_sum
@@ -601,7 +629,7 @@ impl FrameDecoder {
     /// `ZSTD_getFrameHeader`'s `fParams.checksumFlag`.
     pub fn content_checksum_flag(&self) -> bool {
         if self.legacy.is_some() {
-            return false;
+            return self.legacy_checksum_flag();
         }
         self.state
             .as_ref()

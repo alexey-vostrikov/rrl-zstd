@@ -193,7 +193,7 @@ pub(crate) fn read_frame_header_with_format(
     if !format.is_magicless() {
         // This is the v1.x/magicless header reader, not the frame decoder: it has a `FrameHeader`
         // spelling only for v1.x. A legacy format is refused by name here, before consuming the
-        // magic; `FrameDecoder` dispatches v0.2-v0.6 to `legacy::decode_frame`.
+        // magic; `FrameDecoder` dispatches v0.2-v0.7 to `legacy::decode_frame`.
         if let Some(version) = format.legacy_version() {
             return Err(err::UnsupportedLegacyVersion { version });
         }
@@ -201,7 +201,7 @@ pub(crate) fn read_frame_header_with_format(
         r.read_exact(&mut buf).map_err(err::MagicNumberReadError)?;
         bytes_read = 4;
 
-        // The dispatcher: the magic decides which parser the frame goes to. v0.2-v0.6 are decoded
+        // The dispatcher: the magic decides which parser the frame goes to. v0.2-v0.7 are decoded
         // by `legacy::decode_frame`; this header reader refuses every legacy magic by name because
         // its result type has no legacy spelling.
         match detect_format(&buf) {

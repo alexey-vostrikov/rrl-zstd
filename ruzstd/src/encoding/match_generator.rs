@@ -76,15 +76,17 @@ const MATCH_ACCEPT_LEN: usize = 4;
 /// The largest window the built-in matcher will build: sixteen blocks, i.e. a 2 MiB
 /// window (`windowLog = 21`).
 ///
-/// This is not a preference but the widest column the parameter table asks for:
-/// `ZSTD_defaultCParameters` caps every level from 3 up at `windowLog` 21, and
-/// `CompressionParameters::for_size` returns sixteen blocks for a large source since that cap
-/// was adopted. The guard used to say eight, which no longer matched the table, and the
-/// mismatch was invisible in release builds because `set_window_blocks` only checks it with
-/// `debug_assert!`; a debug build compressed anything over 1 MiB and panicked with "window
-/// blocks out of range". The window the header advertises is what the decoder allocates, so
-/// the constant and the table have to agree.
-pub const MAX_WINDOW_BLOCKS: usize = 16;
+/// The widest window this matcher can build: 1024 blocks of 128 KiB, i.e. `windowLog` 27.
+///
+/// This is the reference's own ceiling - `ZSTD_WINDOWLOG_MAX_64` is 31, and `--long` without a
+/// value asks for 27 - so the table cannot name a window this refuses by size. It is not a tuning
+/// value: `set_window_blocks` only allocates what a source needs (`for_size` caps the count at the
+/// row's `windowLog`), so a small input never pays for this.
+///
+/// The guard itself is checked with `debug_assert!`, so it costs nothing in release; two earlier
+/// values of it (8, then 16) were each "the widest the table asks for" and each turned out to be
+/// wrong for a larger source, and the mismatch only showed as a panic on inputs above the window.
+pub const MAX_WINDOW_BLOCKS: usize = 1024;
 
 /// The window the built-in matcher uses unless told otherwise: two blocks (256 KiB,
 /// `windowLog = 18`). One block cannot reach into the previous block at all, which on
@@ -2571,6 +2573,14 @@ impl Matcher for MatchGeneratorDriver {
     }
 
     fn start_matching(&mut self, mut handle_sequence: impl for<'a> FnMut(Sequence<'a>)) {
+        // `--long`: the reference's `ZSTD_ldm_blockCompress`. Routed before the per-strategy
+        // dispatch because the long matches cut the block into segments, and every strategy has to
+        // see those boundaries.
+        if self.match_generator.ldm_applies() {
+            self.match_generator
+                .start_matching_with_ldm(&mut handle_sequence);
+            return;
+        }
         if self.match_generator.opt_level > 0 || self.match_generator.bt_opt {
             self.match_generator
                 .start_matching_opt(&mut handle_sequence);
@@ -2590,6 +2600,16 @@ impl Matcher for MatchGeneratorDriver {
     }
     fn skip_matching(&mut self) {
         self.match_generator.skip_matching();
+    }
+}
+
+impl MatchGeneratorDriver {
+    /// Turn the long-distance matcher on or off for the next frame.
+    ///
+    /// `None` is the reference's default (`ldmFlag = 0`); `--long=N` is what fills the parameters
+    /// in, through [`crate::encoding::ldm::LdmParams::adjust`].
+    pub(crate) fn set_ldm(&mut self, params: Option<crate::encoding::ldm::LdmParams>) {
+        self.match_generator.ldm = params.map(crate::encoding::ldm::LdmState::new);
     }
 }
 
@@ -2908,6 +2928,18 @@ pub(crate) struct MatchGenerator {
     /// The rest of a match longer than [`MAX_MATCH_LEN`]: (offset, remaining).
     /// Emitted as zero-literal sequences before any new match is searched.
     pending_long: Option<(usize, usize, u32)>,
+    /// The long-distance matcher, when `--long` asked for it. `None` on every other run, so the
+    /// whole feature costs one `Option` test per block rather than a branch per position.
+    ldm: Option<super::ldm::LdmState>,
+    /// The end of the stretch the matcher may search right now, as an index into the last window
+    /// entry. `None` means the whole block.
+    ///
+    /// This is what makes the reference's `ZSTD_ldm_blockCompress` expressible here: it compresses
+    /// the literals *between* two long matches as a segment of their own
+    /// (`blockCompressor(ms, seqStore, rep, ip, sequence.litLength)`), then stores the long match,
+    /// then continues. The reference gets away with a sub-range call because its block compressor
+    /// takes `(src, srcSize)`; ours walks to the end of the entry, so the end has to be told.
+    segment_end: Option<usize>,
     /// How far ahead to look for a better match before committing to one:
     /// 0 for the fast strategy, 1 for lazy, 2 for lazy2 - the reference's
     /// `ZSTD_compressBlock_lazy_generic` depth parameter.
@@ -3042,6 +3074,8 @@ impl MatchGenerator {
             suffix_idx: 0,
             last_idx_in_sequence: 0,
             pending_long: None,
+            ldm: None,
+            segment_end: None,
             lazy_depth: 0,
             greedy: false,
             min_match: MIN_MATCH_LEN,
@@ -3140,11 +3174,15 @@ impl MatchGenerator {
 
             let last_entry = self.window.last().unwrap();
             let data_slice = &last_entry.data;
+            // The end of what this call may search: the whole block, or the segment
+            // `ZSTD_ldm_blockCompress` handed the block compressor - the literals between two long
+            // matches. The reference bounds the same range by `iend = src + srcSize`.
+            let block_end = self.block_end();
 
             // We already reached the end of the window, check if we need to return a Literals{}
-            if self.suffix_idx >= data_slice.len() {
+            if self.suffix_idx >= block_end {
                 if self.last_idx_in_sequence != self.suffix_idx {
-                    let literals = &data_slice[self.last_idx_in_sequence..];
+                    let literals = &data_slice[self.last_idx_in_sequence..block_end];
                     self.last_idx_in_sequence = self.suffix_idx;
                     handle_sequence(Sequence::Literals { literals });
                     return true;
@@ -3156,7 +3194,6 @@ impl MatchGenerator {
             // Same tail bound as the reference: it loops `while (ip < ilimit)` with
             // `ilimit = iend - 8`, so the last position it searches leaves exactly eight bytes - the
             // comparison is against the bound, not against the level's key length.
-            let data_slice = &data_slice[self.suffix_idx..];
             // The row path stops eight bytes earlier: `ilimit = iend - 8 - ZSTD_ROW_HASH_CACHE_SIZE`
             // in `ZSTD_compressBlock_lazy_generic`, because it keeps a prefetched cache of the next
             // eight positions' hashes. Searching into that span finds matches the reference does not
@@ -3167,12 +3204,12 @@ impl MatchGenerator {
             } else {
                 SEARCH_TAIL
             };
-            if data_slice.len() <= tail.max(self.min_match) {
+            if block_end - self.suffix_idx <= tail.max(self.min_match) {
                 let last_idx_in_sequence = self.last_idx_in_sequence;
-                self.last_idx_in_sequence = last_entry.data.len();
-                self.suffix_idx = last_entry.data.len();
+                self.last_idx_in_sequence = block_end;
+                self.suffix_idx = block_end;
                 handle_sequence(Sequence::Literals {
-                    literals: &last_entry.data[last_idx_in_sequence..],
+                    literals: &last_entry.data[last_idx_in_sequence..block_end],
                 });
                 return true;
             }
@@ -3954,8 +3991,17 @@ impl MatchGenerator {
         let last = self.window.last().unwrap();
         if offset <= pos {
             // Source and cursor in the same block: one comparison, no entry lookup. This is the
-            // common case and it cannot cross a boundary by construction.
-            return Self::common_prefix_len(&last.data[pos - offset..], &last.data[pos..]);
+            // common case and it cannot cross a boundary by construction. The end is bounded by
+            // [`Self::block_end`], which is the reference's `iend`: a match may not run past the
+            // segment it is being searched in.
+            let end = self.block_end().min(last.data.len());
+            if pos >= end {
+                return 0;
+            }
+            return Self::common_prefix_len(
+                &last.data[pos - offset..end - offset],
+                &last.data[pos..end],
+            );
         }
         // The source starts before this block, so the match may run from one entry into the
         // next. Comparing inside the entry that holds the source's first byte - which is what
@@ -3969,6 +4015,130 @@ impl MatchGenerator {
         self.count_match_back_at(pos, offset)
     }
 
+    /// `ZSTD_ldm_limitTableUpdate`: after a long match, let the search structures catch up only
+    /// part of the way.
+    ///
+    /// The reference calls this before compressing each literal segment. Without it the tree is
+    /// walked over the whole body of the long match - tens of thousands of positions - before the
+    /// next segment starts, which is work the reference deliberately skips: it advances its
+    /// insertion cursor to within `1024` of the current position and no further.
+    fn limit_table_update(&mut self, at: usize) {
+        if at > self.insert_idx + 1024 {
+            let gap = at - self.insert_idx - 1024;
+            self.insert_idx = at - gap.min(512);
+        }
+    }
+
+    /// Whether `--long` can be honoured for the configured strategy.
+    ///
+    /// The reference has two LDM paths. Below `btopt` it compresses the literals between two long
+    /// matches as a segment of their own and stores the long match verbatim; from `btopt` up the
+    /// long matches are only candidates for the optimal parser. The first path is what
+    /// [`Self::start_matching_with_ldm`] implements, and it needs the per-position loop that walks
+    /// `suffix_idx` - which the `fast` and `dfast` strategies do not have: they run one whole-block
+    /// pass of their own. Asking for `--long` there is a configuration this crate refuses rather
+    /// than a frame it produces differently.
+    fn ldm_applies(&self) -> bool {
+        self.ldm.is_some()
+            && self.fast.is_none()
+            && self.dfast.is_none()
+            && self.opt_level == 0
+            && !self.bt_opt
+    }
+
+    /// `ZSTD_ldm_blockCompress`, the path for strategies below `btopt`.
+    ///
+    /// For every long match the reference compresses the literals in front of it as a segment of
+    /// their own (`blockCompressor(ms, seqStore, rep, ip, sequence.litLength)`), stores the long
+    /// match as a full offset while rotating the repeat history by hand, and continues past it.
+    /// The segment is what [`Self::block_end`] bounds; the long match is stored here rather than
+    /// searched, so its offset may reach much further back than the level's window.
+    fn start_matching_with_ldm(&mut self, handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>)) {
+        // Two frames of reference, and they must not be confused: `suffix_idx` and
+        // `segment_end` index the last window entry, while the LDM's table holds positions in the
+        // frame, so the mirror hands it `flat`-relative bounds.
+        let block_len = self.window.last().unwrap().data.len();
+        let flat_start = self.flat.len() - block_len;
+        let block_end = block_len;
+
+        // The sequences come from the contiguous mirror, which carries the history the long
+        // matches reach into. `base` keeps the table's positions absolute across a trim.
+        let base = self.flat_dropped;
+        let mut ldm = self.ldm.take().expect("ldm_applies checked this");
+        let seqs = ldm.generate(&self.flat, base, flat_start, flat_start + block_len);
+        self.ldm = Some(ldm);
+
+        let mut ip = 0;
+        for raw in seqs {
+            let lit_end = ip + raw.lit_length as usize;
+            if lit_end > block_end {
+                break;
+            }
+            // 1. The literals in front of the long match, compressed by the level's own search.
+            //    Its trailing literals are not forwarded: they belong to the long match's sequence,
+            //    exactly as `ZSTD_ldm_blockCompress` passes `newLitLength` to `ZSTD_storeSeq`.
+            let mut tail_len = 0usize;
+            self.limit_table_update(ip);
+            self.segment_end = Some(lit_end);
+            self.suffix_idx = ip;
+            self.last_idx_in_sequence = ip;
+            while self.next_sequence(|sequence| match sequence {
+                Sequence::Literals { literals } => tail_len = literals.len(),
+                triple => handle_sequence(triple),
+            }) {}
+            self.segment_end = None;
+
+            // 2. The long match itself, as a full offset. The reference rotates the repeat history
+            //    for it by hand instead of letting `code_offset` pick a repcode: even an offset
+            //    equal to `rep[0]` is stored as `offset + 3` here.
+            let offset = raw.offset as usize;
+            let match_len = raw.match_length as usize;
+            if match_len == 0 || offset == 0 || lit_end + match_len > block_end {
+                ip = lit_end;
+                continue;
+            }
+            {
+                let data = &self.window.last().unwrap().data;
+                let literals = &data[lit_end - tail_len..lit_end];
+                self.rep[2] = self.rep[1];
+                self.rep[1] = self.rep[0];
+                self.rep[0] = offset as u32;
+                handle_sequence(Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                    off_base: Some(offset as u32 + 3),
+                });
+            }
+            ip = lit_end + match_len;
+            self.suffix_idx = ip;
+            self.last_idx_in_sequence = ip;
+        }
+
+        // 3. The literals after the last long match, which is the reference's final
+        //    `blockCompressor(ms, seqStore, rep, ip, iend - ip)`, preceded by the same limited
+        //    catch-up.
+        self.limit_table_update(ip);
+        self.segment_end = Some(block_end);
+        self.suffix_idx = ip;
+        self.last_idx_in_sequence = ip;
+        while self.next_sequence(&mut *handle_sequence) {}
+        self.segment_end = None;
+    }
+
+    /// The end of the stretch the current call may search, as an index into the last window entry.
+    ///
+    /// The reference's block compressor takes `(src, srcSize)` and bounds every match by
+    /// `iend = src + srcSize`. Ours walks to the end of the entry, so when
+    /// `ZSTD_ldm_blockCompress` compresses the literals between two long matches as a segment of
+    /// their own, the end has to be told separately.
+    fn block_end(&self) -> usize {
+        match self.segment_end {
+            Some(end) => end,
+            None => self.window.last().map_or(0, |entry| entry.data.len()),
+        }
+    }
+
     /// Number of bytes that match when starting `offset` bytes before the cursor.
     ///
     /// The result is bounded by the end of the current entry only: a repeat may
@@ -3979,7 +4149,7 @@ impl MatchGenerator {
             return 0;
         }
         let last = self.window.last().unwrap();
-        let limit = last.data.len() - pos;
+        let limit = self.block_end().saturating_sub(pos);
         if limit < self.min_match {
             return 0;
         }

@@ -7368,7 +7368,9 @@ mod salted_hash_values {
         let mut found = None;
         let mut pos = 0;
         while pos + 8 <= data.len() {
-            if let Some(found_match) = finder.search(&data, pos, 1 << 4, false) {
+            // The test's buffer is the whole range: no LDM segment here.
+            let end = finder.base + data.len();
+            if let Some(found_match) = finder.search(&data, pos, end, 1 << 4, false) {
                 found = Some((pos, found_match));
                 break;
             }

@@ -42,3 +42,12 @@ rustc-dep-of-std = ["dep:core", "dep:alloc"]
 [[bench]]
 name = "decode_all"
 harness = false
+
+# The command line binary, built only with `--features cli`. It is named `zstd` on purpose: a script
+# that calls `zstd` must be able to call this one unchanged, and the arguments are the reference's.
+# `src/cli` is not auto-discovered as a binary, so an explicit entry is what keeps a plain
+# `cargo build` from compiling it.
+[[bin]]
+name = "zstd"
+path = "src/cli/main.rs"
+required-features = ["cli"]

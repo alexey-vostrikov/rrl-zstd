@@ -1094,6 +1094,7 @@ fn count_forward(buf: &[u8], base: usize, a: usize, b: usize, end: usize) -> usi
 /// candidate and the repeat are all pointers into the same array, advanced by adding to
 /// them. Positions in `table` are absolute, so discarding the oldest bytes shifts
 /// `dropped` instead of rebasing every entry.
+#[derive(Default)]
 struct FastWindow {
     buf: Vec<u8>,
     /// Absolute position of `buf[0]`.
@@ -1234,6 +1235,7 @@ impl FastWindow {
 ///
 /// Positions are absolute, so trimming the oldest bytes moves `dropped` instead of rebasing the
 /// tables - the same trick [`FastWindow`] uses.
+#[derive(Default)]
 struct DFastWindow {
     buf: Vec<u8>,
     /// Absolute position of `buf[0]`.
@@ -6259,7 +6261,7 @@ mod dubt {
         tree.nodes[2 * ((pos + 7) & tree.mask)] = (pos - 16) as u32;
         tree.hash[bucket] = (pos + 7) as u32;
 
-        match tree.best_match(&data, pos, 32, super::MIN_MATCH_LEN) {
+        match tree.best_match_within(&data, pos, data.len(), 32, super::MIN_MATCH_LEN) {
             None => {}
             Some((offset, len)) => {
                 assert!(
@@ -8172,7 +8174,7 @@ mod bt_tree {
 
         assert_eq!(
             Some((40, 40)),
-            tree.best_match(&data, 41, 8, MIN_MATCH_LEN),
+            tree.best_match_within(&data, 41, data.len(), 8, MIN_MATCH_LEN),
             "the second repetition of a one in full"
         );
     }

@@ -17,9 +17,9 @@ use std::path::PathBuf;
 /// `--format`: which container to write.
 ///
 /// The reference writes zstd by default and switches to another container when asked: gzip around
-/// zlib's deflate, an lz4 frame, or `xz`/`lzma` around liblzma. Of those this crate implements the
-/// first three; `xz` and `lzma` are refused as unimplemented, because there is no LZMA2 codec here
-/// to wrap - the reference's own support for them lives in liblzma, not in its sources.
+/// zlib's deflate, an lz4 frame, or `xz`/`lzma` around liblzma. All three are implemented, each
+/// behind its own feature: `xz` and `lzma` wrap the same LZMA2/LZMA1 codec the reference links,
+/// through `xz-core`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 #[allow(dead_code)] // which variants are reachable depends on the enabled codec features
 pub enum OutputFormat {
@@ -29,6 +29,10 @@ pub enum OutputFormat {
     Gzip,
     /// `--format=lz4`: the `lz4` feature's frame and block compressor.
     Lz4,
+    /// `--format=xz`: LZMA2 inside the xz container, as liblzma's `lzma_easy_encoder` writes it.
+    Xz,
+    /// `--format=lzma`: LZMA1 in the `.lzma` container, as `lzma_alone_encoder` writes it.
+    Lzma,
 }
 
 /// What the run is for - the reference's `g_decompress`, `g_testMode`, `g_listMode` and friends.
@@ -261,8 +265,7 @@ pub const SUPPORT: &[Support] = &[
     no(
         "--format",
         Effect::Frame,
-        "only --format=zstd is written here; gzip and lz4 need their features, xz and lzma are \
-         unimplemented",
+        "only --format=zstd is written here; gzip, lz4, xz and lzma need their features",
     ),
     // Decompression
     ok("-l"),
@@ -347,7 +350,10 @@ pub struct Options {
     /// `--format`: the container to write.
     // Parsed in every configuration so a value this build cannot write is refused by name, but
     // only read when a second codec is compiled in.
-    #[cfg_attr(not(any(feature = "zlib", feature = "lz4")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "zlib", feature = "lz4", feature = "lzma")),
+        allow(dead_code)
+    )]
     pub format: OutputFormat,
     pub ultra: bool,
     /// `--long[=N]`: `windowLog` for the long-distance matcher, `None` when the flag is absent.
@@ -750,17 +756,21 @@ fn apply_long(
                     Effect::Frame,
                     "--format=lz4 is not compiled in: this build has no lz4 codec",
                 )),
-                // A named refusal rather than the table's general one: `--format` is honoured, the
-                // *value* is what this build cannot deliver, and a user who asked for xz must not
-                // be told the flag itself is missing. `xz` and `lzma` are not "another feature you
-                // can enable": the `lzma` feature is a build-time refusal, because there is no
-                // liblzma port here at all, and saying `unimplemented` is the difference between a
-                // user waiting for a flag and knowing to use `xz` itself.
-                "xz" | "lzma" => options.unsupported.push((
+                #[cfg(feature = "lzma")]
+                "xz" => options.format = OutputFormat::Xz,
+                #[cfg(not(feature = "lzma"))]
+                "xz" => options.unsupported.push((
                     "--format",
                     Effect::Frame,
-                    "unimplemented: this crate has no LZMA2 codec, so `xz` and `lzma` frames \
-                     cannot be written or read; use the `xz` program for them",
+                    "--format=xz is not compiled in: this build has no LZMA2 codec",
+                )),
+                #[cfg(feature = "lzma")]
+                "lzma" => options.format = OutputFormat::Lzma,
+                #[cfg(not(feature = "lzma"))]
+                "lzma" => options.unsupported.push((
+                    "--format",
+                    Effect::Frame,
+                    "--format=lzma is not compiled in: this build has no LZMA1 codec",
                 )),
                 // A typo also lands here. Naming the accepted values is more useful than calling the
                 // value unimplemented, which would suggest it exists somewhere.

@@ -266,6 +266,19 @@ pub const SUPPORT: &[Support] = &[
     ),
     // Decompression
     ok("-l"),
+    // Asynchronous I/O changes when bytes are read, not which bytes or what they become: the frame
+    // is identical either way, so accepting it silently is the honest thing. The reference has both
+    // spellings and its own tests pass them.
+    no(
+        "--asyncio",
+        Effect::None,
+        "this build reads synchronously; the bytes and the frame are the same either way",
+    ),
+    no(
+        "--no-asyncio",
+        Effect::None,
+        "this build already reads synchronously",
+    ),
     ok("--test"),
     ok("-M"),
     no(
@@ -509,8 +522,21 @@ impl Options {
     /// `passThrough = prefs->overwrite && !strcmp(dstFileName, stdoutmark)` when the flag was not
     /// given: the reference passes a non-frame through only when it would have written to standard
     /// output and is allowed to overwrite.
-    pub fn passes_through(&self) -> bool {
-        self.pass_through.unwrap_or(self.force && self.to_stdout)
+    /// The reference's `g_displayLevel`: it starts at 2, `-v` adds one and `-q` takes one away, and
+    /// several messages - the summary line included - are gated on the value rather than on a flag.
+    pub fn display_level(&self) -> i16 {
+        2 + i16::from(self.verbose) - i16::from(self.quiet)
+    }
+
+    /// Whether an input this build cannot read is copied unchanged - `FIO_decompressDstFile`'s
+    /// `passThrough = prefs->overwrite && dstFileName == stdoutmark`, plus the explicit flag.
+    ///
+    /// `to_stdout` is not just `-c`: a decompression whose input is standard input writes to
+    /// standard output by default, and `zstd -df < file` passes the file through for that reason.
+    /// Passing it in keeps this a question about the *job*, which is what the reference asks too.
+    /// The same rule for one job, whose destination is known.
+    pub fn passes_through_to(&self, to_stdout: bool) -> bool {
+        self.pass_through.unwrap_or(self.force && to_stdout)
     }
 }
 
@@ -624,7 +650,7 @@ fn apply_long(
         // effect. Validating the spelling here keeps that answer; actually adapting the level per
         // block is a separate question, recorded as an unsupported key.
         // `FIO_setPassThroughFlag`: `--pass-through` copies an input that is not a frame as-is,
-        // `--no-pass-through` refuses it. The default is resolved in `Options::passes_through`.
+        // `--no-pass-through` refuses it. The default is resolved in `Options::passes_through_to`.
         // `--memory` and its two aliases: the number carries the reference's suffixes, so `32LB`
         // is an incorrect parameter and `4G` overflows a 32-bit unsigned int.
         // `--output-dir-flat`: the reference refuses an empty name with this exact sentence, and
@@ -677,6 +703,8 @@ fn apply_long(
         }
         "single-thread" => record(options, "--single-thread"),
         "rsyncable" => record(options, "--rsyncable"),
+        "asyncio" => record(options, "--asyncio"),
+        "no-asyncio" => record(options, "--no-asyncio"),
         "no-dictID" => record(options, "--no-dictID"),
         "compress-literals" => record(options, "--compress-literals"),
         "no-compress-literals" => record(options, "--no-compress-literals"),
@@ -772,16 +800,24 @@ fn apply_short(
     _whole: &str,
     rest: &mut Vec<std::ffi::OsString>,
 ) -> Result<(), ParseError> {
-    // `-#`: the reference treats a leading digit as the level and nothing else follows.
-    if body.starts_with(|c: char| c.is_ascii_digit()) {
-        // No range check here: the reference reduces a level that is too high rather than refusing
-        // it, and that correction is `resolve`'s job once `--ultra` has been seen.
-        options.level = Level::Numeric(read_number("-#", body)?);
-        return Ok(());
-    }
-
     let mut chars = body.char_indices().peekable();
     while let Some((index, letter)) = chars.next() {
+        // `-#` is the level, and the reference keeps walking the cluster afterwards: `-7f` is level
+        // seven with `--force`, not a malformed level. `readU32FromChar` takes every following
+        // digit, so `-19f` is level nineteen and force.
+        if letter.is_ascii_digit() {
+            let digits: String = body[index..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            // No range check here: a level past the maximum is reduced, not refused, and that
+            // correction is `resolve`'s job.
+            options.level = Level::Numeric(read_number("-#", &digits)?);
+            for _ in 1..digits.len() {
+                chars.next();
+            }
+            continue;
+        }
         // The argument of a key that takes one: the rest of this cluster, or the next argument.
         let mut take_value = |rest: &mut Vec<std::ffi::OsString>| -> Result<String, ParseError> {
             let tail: String = body[index + letter.len_utf8()..].to_string();
@@ -1025,6 +1061,24 @@ mod tests {
             Some(PathBuf::from("out.zst")),
             parsed(&["-oout.zst", "in.zst"]).output
         );
+    }
+
+    /// A cluster keeps going after its digits. `-7f` is level seven with `--force` - the reference
+    /// walks the characters of a short argument and takes a level as one of them, so the level does
+    /// not have to be alone. `compression/row-match-finder.sh` writes exactly that.
+    #[test]
+    fn a_level_does_not_have_to_be_the_whole_cluster() {
+        let options = parsed(&["-7f", "file"]);
+        assert_eq!(Level::Numeric(7), options.level);
+        assert!(options.force);
+
+        // Several digits, then a key: `-19q`.
+        let options = parsed(&["-19q", "file"]);
+        assert_eq!(Level::Numeric(19), options.level);
+        assert_eq!(1, options.quiet);
+
+        // And the level is not mistaken for the head of a longer number when a key follows at once.
+        assert_eq!(Level::Numeric(1), parsed(&["-1q", "file"]).level);
     }
 
     #[test]

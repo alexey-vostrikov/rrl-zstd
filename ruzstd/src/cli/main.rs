@@ -24,6 +24,7 @@
 
 mod args;
 mod format;
+mod list;
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
@@ -39,7 +40,7 @@ use ruzstd::encoding::parameters::Strategy;
 use ruzstd::encoding::{CompressionLevel, CompressionParameters, FrameCompressor};
 
 use args::{Effect, Mode, Options};
-use format::fmt_size;
+use format::size_field;
 
 /// Suffixes a decompressed file loses, longest first so `.zstd` is not read as `.zst` plus `d`.
 const SUFFIXES: [&str; 2] = [".zstd", ".zst"];
@@ -123,19 +124,29 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
-    if options.output.is_some() && inputs(&options).len() > 1 {
-        eprintln!(
-            "zstd: -o names one output file, and {} inputs were given",
-            inputs(&options).len()
-        );
-        return ExitCode::from(1);
+    // `-r` first: the reference expands the name list in `zstdcli.c` before any file work, so a
+    // directory and the files inside it are indistinguishable from the moment the operation starts.
+    let mut jobs = inputs(&options);
+    if options.recursive {
+        // `followLinks` in the reference is 1 under `-f`, which is the only switch that sets it.
+        jobs = expand_inputs(&jobs, options.force, options.quiet);
     }
 
     // `--exclude-compressed`: an input that is already a frame is skipped rather than compressed
     // again, which is what keeps `x.zst` from becoming `x.zst.zst`.
-    let mut jobs = inputs(&options);
     if options.exclude_compressed && options.mode == Mode::Compress {
         jobs.retain(|path| !has_frame_suffix(path));
+    }
+
+    // One output name cannot serve several files. The check is here rather than before expansion
+    // because `-o x` over a directory that holds one file is legitimate, and that is the case the
+    // reference also accepts; two files would have to be concatenated, and `-o` here does not.
+    if options.output.is_some() && jobs.len() > 1 {
+        eprintln!(
+            "zstd: -o names one output file, and {} inputs were given",
+            jobs.len()
+        );
+        return ExitCode::from(1);
     }
 
     // `--output-dir-flat` drops the input's directories, so two inputs can want the same output.
@@ -172,11 +183,32 @@ fn main() -> ExitCode {
         }
     }
 
+    // `-l` is a pass of its own: the column header and the total span the whole run, and a listing
+    // seeks, so it is not something `run_one` can do file by file.
+    if options.mode == Mode::List {
+        let names: Vec<String> = jobs.iter().map(|job| job.display().to_string()).collect();
+        return if list::list_all(&names, options.display_level()) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
+    }
+
     let mut failed = false;
     for input in jobs {
+        // `FIO_compressFilename`/`FIO_decompressSrcFile` refuse a directory by name, in a shape of
+        // its own: no `path: ` prefix, a trailing space, `-- ignored`. Without `-r` that is the
+        // answer for a directory argument, and the run counts as failed.
+        if input != Path::new("-") && input.is_dir() {
+            if options.quiet < 2 {
+                eprintln!("zstd: {} is a directory -- ignored ", input.display());
+            }
+            failed = true;
+            continue;
+        }
         if let Err(error) = run_one(&options, &input) {
             if options.quiet < 2 {
-                eprintln!("zstd: {}: {error}", input.display());
+                eprintln!("zstd: {}: {error}", display_name(&input));
             }
             failed = true;
         }
@@ -216,17 +248,79 @@ fn inputs(options: &Options) -> Vec<PathBuf> {
     }
 }
 
+/// `-r`: a directory argument becomes the files inside it, recursively - `UTIL_expandFNT`.
+///
+/// The order is the filesystem's, not sorted, because the reference fills its list from `readdir`
+/// and never sorts it: two runs over the same tree process the same files in the same order, but a
+/// test that expected alphabetical order would be testing something the reference does not promise.
+///
+/// A name that is not a directory is kept as given, whether or not it exists - the reference makes
+/// the same distinction, and a missing file has to fail at open time with the name the user typed.
+fn expand_inputs(inputs: &[PathBuf], follow_links: bool, quiet: u8) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for input in inputs {
+        if input.is_dir() {
+            collect_files(input, follow_links, quiet, &mut out);
+        } else {
+            out.push(input.clone());
+        }
+    }
+    out
+}
+
+/// One directory, `UTIL_prepareFileList`.
+fn collect_files(dir: &Path, follow_links: bool, quiet: u8, out: &mut Vec<PathBuf>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            // The reference prints this and contributes no files: a directory it cannot read is not
+            // a failed run, it is a directory it never saw. Silently dropping it would hide a typo
+            // in a path, so it is said out loud at the level the reference uses.
+            if quiet < 2 {
+                eprintln!("Cannot open directory '{}': {}", dir.display(), error);
+            }
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        // The link test comes before the directory test, so a symlink to a directory is skipped too
+        // - which is the reference's order and the reason `-f` is what enables following links.
+        let is_link = entry
+            .file_type()
+            .map(|kind| kind.is_symlink())
+            .unwrap_or(false);
+        if is_link && !follow_links {
+            if quiet < 2 {
+                eprintln!("Warning : {} is a symbolic link, ignoring", path.display());
+            }
+            continue;
+        }
+        if path.is_dir() {
+            collect_files(&path, follow_links, quiet, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+/// The name the reference gives an input in its own messages: standard input is `/*stdin*\`, not
+/// `-`, and a script that matches the message sees the same token either way.
+fn display_name(input: &Path) -> String {
+    if input == Path::new("-") {
+        "/*stdin*\\".to_string()
+    } else {
+        input.display().to_string()
+    }
+}
+
 /// One input file, or standard input.
 fn run_one(options: &Options, input: &Path) -> Result<(), String> {
     let from_stdin = input == Path::new("-");
     let reader: Box<dyn Read> = if from_stdin {
         Box::new(io::stdin())
     } else {
-        let file = File::open(input).map_err(|error| format!("cannot open: {error}"))?;
-        if file.metadata().map(|meta| meta.is_dir()).unwrap_or(false) {
-            return Err("is a directory; -r is parsed but not implemented".to_string());
-        }
-        Box::new(file)
+        Box::new(File::open(input).map_err(|error| format!("cannot open: {error}"))?)
     };
     let source_size = if from_stdin {
         None
@@ -238,7 +332,8 @@ fn run_one(options: &Options, input: &Path) -> Result<(), String> {
         Mode::Compress => compress(options, input, reader, source_size),
         Mode::Decompress => decompress(options, input, reader, false),
         Mode::Test => decompress(options, input, reader, true),
-        Mode::List => list(options, input, reader),
+        // Unreachable: `main` handles `-l` before it walks the inputs.
+        Mode::List => Ok(()),
         Mode::Help | Mode::FullHelp | Mode::Version => Ok(()),
     }
 }
@@ -414,16 +509,88 @@ fn decompress(
     };
     let mut reader = BufReader::new(reader);
 
-    // `FIO_determineCompressedFormat`: the reference picks the decoder from the input's first
-    // bytes, which is why `zstd -d file.gz` needs no flag. The peek does not consume, so a
-    // non-lz4 input reaches the zstd path exactly as before.
-    #[cfg(feature = "lz4")]
-    if peek_is_lz4(&mut reader)? {
-        return decompress_lz4(options, input, reader, test_only, sink.as_deref());
+    // Where this job's output goes decides the pass-through default: `-c`, or standard input with
+    // no `-o`, both mean standard output, and only then does `-f` imply copying an unknown input.
+    let passes_through =
+        options.passes_through_to(options.to_stdout || (sink.is_none() && input == Path::new("-")));
+
+    // `FIO_determineCompressedFormat`: the reference picks the decoder from the input's first four
+    // bytes, which is why `zstd -d file.gz` needs no flag. `fill_buf` is a peek, so the bytes the
+    // decision used are still there for whatever reads next.
+    let head = reader
+        .fill_buf()
+        .map_err(|error| format!("cannot read: {error}"))?;
+    // `fileio.c` rejects an empty source before it looks at a magic number: "srcFile is empty
+    // (which is invalid)".
+    if head.is_empty() {
+        return Err("unexpected end of file".to_string());
     }
-    #[cfg(feature = "zlib")]
-    if peek_is_gzip(&mut reader)? {
-        return decompress_gzip(options, input, reader, test_only, sink.as_deref());
+    let detected = detect(head);
+    // Fewer than four bytes cannot be a magic, and the reference says so rather than guessing:
+    // `unknown header`, unless pass-through is on, in which case there is nothing to fail about.
+    if head.len() < 4 && detected == Detected::Unknown {
+        if passes_through && !test_only {
+            let mut target = open_sink(options, sink.as_deref())?;
+            io::copy(&mut reader, &mut target).map_err(|error| format!("cannot copy: {error}"))?;
+            target
+                .flush()
+                .map_err(|error| format!("cannot flush: {error}"))?;
+            return Ok(());
+        }
+        return Err("unknown header ".to_string());
+    }
+    match detected {
+        Detected::Lz4 => {
+            #[cfg(feature = "lz4")]
+            {
+                return decompress_lz4(options, input, reader, test_only, sink.as_deref());
+            }
+            #[cfg(not(feature = "lz4"))]
+            {
+                return Err(
+                    "lz4 file cannot be uncompressed (built without the `lz4` feature) -- ignored"
+                        .to_string(),
+                );
+            }
+        }
+        Detected::Gzip => {
+            #[cfg(feature = "zlib")]
+            {
+                return decompress_gzip(options, input, reader, test_only, sink.as_deref());
+            }
+            #[cfg(not(feature = "zlib"))]
+            {
+                return Err(
+                    "gzip file cannot be uncompressed (built without the `zlib` feature) -- ignored"
+                        .to_string(),
+                );
+            }
+        }
+        Detected::Xz => {
+            // A recognised format with no decoder here. The reference links liblzma and decodes it;
+            // this crate has no LZMA2 codec at all, so the answer names the format and the way out
+            // instead of pretending the file is not compressed.
+            return Err(
+                "xz/lzma file cannot be uncompressed: this crate has no LZMA2 decoder, \
+                        use the `xz` program -- ignored"
+                    .to_string(),
+            );
+        }
+        Detected::Unknown => {
+            // `FIO_passThrough`: an input this build cannot read is copied unchanged when -f asked
+            // for it, and refused with the reference's own wording otherwise.
+            if passes_through && !test_only {
+                let mut target = open_sink(options, sink.as_deref())?;
+                io::copy(&mut reader, &mut target)
+                    .map_err(|error| format!("cannot copy: {error}"))?;
+                target
+                    .flush()
+                    .map_err(|error| format!("cannot flush: {error}"))?;
+                return Ok(());
+            }
+            return Err("unsupported format ".to_string());
+        }
+        Detected::Zstd => {}
     }
 
     let mut target: Box<dyn Write> = match &sink {
@@ -446,6 +613,7 @@ fn decompress(
         decoder.set_max_window_size(u64::from(limit));
     }
     let mut frames = 0usize;
+    let mut skips = 0usize;
     let mut written = 0u64;
     loop {
         // A frame per turn: the reference decodes a concatenation of frames, and a decoder that
@@ -457,18 +625,37 @@ fn decompress(
         {
             break;
         }
-        // `FIO_passThrough`: the reference copies an input that is not a frame unchanged when
-        // pass-through is on, which is how `zstdcat not-compressed` prints the file. The decision
-        // comes before the decoder touches the input: a decoder consumes the bytes it tried to read
-        // as a magic, and a pass-through after that would lose them.
-        if frames == 0
-            && !test_only
-            && options.passes_through()
-            && !starts_with_a_frame(&mut reader)?
-        {
-            written += io::copy(&mut reader, &mut target)
-                .map_err(|error| format!("cannot copy: {error}"))?;
-            break;
+        // A skippable frame is a length and that many bytes to ignore: the reference's decoder walks
+        // past it and continues, which is how a file can carry metadata ahead of its images. It is
+        // not an error and it is not a frame in the summary - it is a skip.
+        if let Some(length) = skippable_payload(
+            reader
+                .fill_buf()
+                .map_err(|error| format!("cannot read: {error}"))?,
+        ) {
+            reader.consume(8);
+            let mut payload = (&mut reader).take(length);
+            let skipped = io::copy(&mut payload, &mut io::sink())
+                .map_err(|error| format!("cannot read: {error}"))?;
+            if skipped != length {
+                return Err(format!(
+                    "premature end of skippable frame: {skipped} of {length} bytes"
+                ));
+            }
+            skips += 1;
+            continue;
+        }
+        // Every turn is a frame: the reference re-runs its magic check inside the loop, so a frame
+        // followed by bytes that are not one ends in `unsupported format`, not in a decoder error.
+        // The peek comes before the decoder touches the input, because a decoder consumes what it
+        // read as a magic.
+        if frames > 0 && !starts_with_a_frame(&mut reader)? {
+            if passes_through && !test_only {
+                written += io::copy(&mut reader, &mut target)
+                    .map_err(|error| format!("cannot copy: {error}"))?;
+                break;
+            }
+            return Err("unsupported format ".to_string());
         }
         {
             let stream = StreamingDecoder::new_with_decoder(&mut reader, &mut decoder);
@@ -505,12 +692,14 @@ fn decompress(
 
     if test_only {
         if options.quiet == 0 {
-            eprintln!("{} : OK, {frames} frame(s)", input.display());
+            // `DISPLAY_SUMMARY("%-20s: %llu bytes \n", ...)`: the byte count, not a frame count.
+            // `-t` prints the same line as a real decompression, which is how a script can compare
+            // the two runs.
+            let _ = (frames, skips);
+            eprintln!("{:<20}: {} bytes ", display_name(input), written);
         }
-    } else if let Some(path) = &sink {
-        if options.quiet == 0 {
-            eprintln!("{} : {}", path.display(), fmt_size(written as f64));
-        }
+    } else if sink.is_some() && options.quiet == 0 {
+        eprintln!("{:<20}: {} bytes ", display_name(input), written);
     }
     if !test_only {
         finish_source(options, input);
@@ -519,20 +708,46 @@ fn decompress(
 }
 
 /// Whether the input starts with an lz4 magic, peeking so the bytes stay for the decoder.
-#[cfg(feature = "lz4")]
-fn peek_is_lz4(reader: &mut impl BufRead) -> Result<bool, String> {
-    let head = reader
-        .fill_buf()
-        .map_err(|error| format!("cannot read: {error}"))?;
-    Ok(ruzstd::decoding::lz4::starts_with_frame(head))
+/// What the first four bytes say the input is, in `FIO_determineCompressedFormat`'s order.
+///
+/// The order is not alphabetical and not "most likely first": it is the reference's, and it decides
+/// which decoder sees a file that could be read as two things.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Detected {
+    Zstd,
+    Gzip,
+    Xz,
+    Lz4,
+    /// No magic this build knows: the reference's `unsupported format`, or a pass-through.
+    Unknown,
 }
 
-#[cfg(feature = "zlib")]
-fn peek_is_gzip(reader: &mut impl BufRead) -> Result<bool, String> {
-    let head = reader
-        .fill_buf()
-        .map_err(|error| format!("cannot read: {error}"))?;
-    Ok(ruzstd::decoding::inflate::starts_with_frame(head))
+/// The magic numbers, compared as the reference compares them - two bytes for gzip and xz, four for
+/// zstd and lz4 - so a three-byte file cannot match a two-byte test it does not have the bytes for.
+fn detect(head: &[u8]) -> Detected {
+    if head.len() >= 4 {
+        let magic = [head[0], head[1], head[2], head[3]];
+        let zstd = magic == [0x28, 0xb5, 0x2f, 0xfd];
+        // A skippable frame is zstd's too: the reference hands it to the same decoder, which skips it.
+        let skippable = magic[1..] == [0x2a, 0x4d, 0x18] && (0x50..=0x5f).contains(&magic[0]);
+        if zstd || skippable {
+            return Detected::Zstd;
+        }
+        if magic == [0x04, 0x22, 0x4d, 0x18] || magic == [0x02, 0x21, 0x4c, 0x18] {
+            return Detected::Lz4;
+        }
+    }
+    if head.len() >= 2 {
+        if head[0] == 0x1f && head[1] == 0x8b {
+            return Detected::Gzip;
+        }
+        // xz has a six-byte magic, of which the first two are enough; lzma has none, and `5d 00`
+        // is the properties byte plus the first dictionary-size byte - the reference's own test.
+        if (head[0] == 0xfd && head[1] == 0x37) || (head[0] == 0x5d && head[1] == 0x00) {
+            return Detected::Xz;
+        }
+    }
+    Detected::Unknown
 }
 
 /// `-d`/`-t` for an lz4 frame.
@@ -580,6 +795,22 @@ fn decompress_gzip(
     write_decoded(options, input, &decoded, test_only, sink)
 }
 
+/// The destination writer: the file `-o` named, or standard output when the console rules allow it.
+///
+/// Shared by the three ways an input can end - decoded, passed through, or skipped - so the rule
+/// about writing to a terminal is stated once. `-t` never gets here: it has no output.
+fn open_sink(options: &Options, sink: Option<&Path>) -> Result<Box<dyn Write>, String> {
+    match sink {
+        Some(path) => Ok(Box::new(BufWriter::new(File::create(path).map_err(
+            |error| format!("cannot create {}: {error}", path.display()),
+        )?))),
+        None => {
+            refuse_console(options, false)?;
+            Ok(Box::new(BufWriter::new(io::stdout())))
+        }
+    }
+}
+
 /// Write a already-decoded buffer to the sink, or report `OK` for `-t`.
 ///
 /// Both format decoders end here; the destination rules are the reference's (`FIO_openDstFile`,
@@ -619,13 +850,28 @@ fn write_decoded(
         .map_err(|error| format!("cannot flush: {error}"))?;
     drop(target);
 
-    if let Some(path) = sink {
-        if options.quiet == 0 {
-            eprintln!("{} : {}", path.display(), fmt_size(written as f64));
-        }
+    if sink.is_some() && options.quiet == 0 {
+        eprintln!("{:<20}: {} bytes ", display_name(input), written);
     }
     finish_source(options, input);
     Ok(())
+}
+
+/// The payload length of a skippable frame, if the bytes at the head of the input are one.
+///
+/// The header is eight bytes: a magic whose low nibble is `5`, `2a 4d 18`, and a little-endian
+/// payload length. A short read cannot be a header, so it is left to the caller's other cases.
+fn skippable_payload(head: &[u8]) -> Option<u64> {
+    if head.len() < 8 {
+        return None;
+    }
+    let magic = [head[0], head[1], head[2], head[3]];
+    if magic[1..] != [0x2a, 0x4d, 0x18] || !(0x50..=0x5f).contains(&magic[0]) {
+        return None;
+    }
+    Some(u64::from(u32::from_le_bytes([
+        head[4], head[5], head[6], head[7],
+    ])))
 }
 
 /// The frame magics a decoder accepts: zstd itself, or a skippable frame, which the reference also
@@ -647,44 +893,6 @@ fn starts_with_a_frame(reader: &mut impl BufRead) -> Result<bool, String> {
 }
 
 /// `-l`: what the frame header says, without decoding the blocks.
-fn list(options: &Options, input: &Path, reader: Box<dyn Read>) -> Result<(), String> {
-    let compressed = std::fs::metadata(input).map(|meta| meta.len()).unwrap_or(0);
-    let mut reader = BufReader::new(reader);
-    let mut decoder = FrameDecoder::new();
-    decoder
-        .init(&mut reader)
-        .map_err(|error| format!("not a zstd frame: {error}"))?;
-    let content = decoder.content_size();
-    // The checksum's four bytes sit after the last block, so reading the *value* would mean
-    // decoding the frame. `-l` is a header read, and the header says whether a checksum is there:
-    // that flag is what a reader of `zstd -l` is looking at, and reporting "None" from a value that
-    // is simply not read yet would be wrong.
-    let checksum = if decoder.content_checksum_flag() {
-        "XXH64"
-    } else {
-        "None"
-    };
-    if options.quiet == 0 {
-        println!("Frames  Compressed  Uncompressed  Check  Filename");
-    }
-    // A frame with no content size in its header - which is every frame this build writes - says
-    // so rather than printing a zero that reads like an empty file.
-    let uncompressed = if content == 0 {
-        "unknown".to_string()
-    } else {
-        content.to_string()
-    };
-    println!(
-        "{:>6}  {:>10}  {:>12}  {:>5}  {}",
-        1,
-        compressed,
-        uncompressed,
-        checksum,
-        input.display()
-    );
-    Ok(())
-}
-
 /// Where the output goes, or `None` for standard output.
 fn destination(
     options: &Options,
@@ -792,7 +1000,12 @@ fn strip_suffix(path: &Path) -> Option<PathBuf> {
         .find_map(|suffix| text.strip_suffix(suffix).map(PathBuf::from))
 }
 
-/// The reference's closing line: `name : ratio% ( in => out bytes, target )`.
+/// `FIO_compressFilename_dstFile`'s closing line.
+///
+/// `%-20s :%6.2f%%   (%6.*f%s => %6.*f%s, %s) \n` - the name in twenty columns, the ratio in six,
+/// then both sizes in six with their unit, and the target last. It is reproduced character for
+/// character (including the space before the newline) because the reference's tests compare it as
+/// text.
 fn report(
     options: &Options,
     input: &Path,
@@ -805,20 +1018,24 @@ fn report(
     let compressed = std::fs::metadata(output)
         .map(|meta| meta.len())
         .map_err(|error| format!("cannot stat {}: {error}", output.display()))?;
-    // The reference's shape, with the two counts in units: `name : ratio%   ( in => out, target )`.
+    // The ratio needs an input size; a stream has none until it has been read, and the reference
+    // then prints the same line with two spaces where the ratio would be rather than inventing one.
+    // `util.c` stops scaling sizes above display level 3, which is `-vv`, not `-v`.
+    let verbose = options.display_level() > 3;
     match source_size {
         Some(source) if source > 0 => eprintln!(
-            "{} : {:5.2}%   ( {} => {}, {} )",
+            "{:<20} :{:>6.2}%   ({} => {}, {}) ",
             input.display(),
             100.0 * compressed as f64 / source as f64,
-            fmt_size(source as f64),
-            fmt_size(compressed as f64),
+            size_field(source, verbose),
+            size_field(compressed, verbose),
             output.display()
         ),
         _ => eprintln!(
-            "{} => {}, {}",
+            "{:<20} :  ({} => {}, {}) ",
             input.display(),
-            fmt_size(compressed as f64),
+            size_field(0, verbose),
+            size_field(compressed, verbose),
             output.display()
         ),
     }

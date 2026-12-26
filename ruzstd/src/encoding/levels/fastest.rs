@@ -2,7 +2,10 @@ use crate::{
     common::MAX_BLOCK_SIZE,
     encoding::{
         block_header::BlockHeader,
-        blocks::{compress_block, compressed::compress_block_split},
+        blocks::{
+            compress_block,
+            compressed::{compress_block_split, min_gain},
+        },
         frame_compressor::CompressState,
         Matcher,
     },
@@ -56,7 +59,13 @@ pub fn compress_fastest<M: Matcher>(
         // If compression does not shrink the block, store it raw instead.
         // Also preserve the format guard that compressed blocks must not
         // exceed the maximum block size.
-        if compressed_size >= block_size as usize || compressed_size > MAX_BLOCK_SIZE as usize {
+        // `ZSTD_minGain`: a block that saves only a handful of bytes costs more than it saves
+        // once its header is added, and the reference stores it raw. Comparing against the bare
+        // block size kept a 8 KiB partition of high-entropy input compressed (8183 of 8192 bytes)
+        // where the reference writes 8192 raw bytes, and the frames differed by those nine.
+        let max_c_size = (block_size as usize)
+            .saturating_sub(min_gain(block_size as usize, state.parameters.strategy));
+        if compressed_size >= max_c_size || compressed_size > MAX_BLOCK_SIZE as usize {
             let header = BlockHeader {
                 last_block,
                 block_type: crate::blocks::block::BlockType::Raw,

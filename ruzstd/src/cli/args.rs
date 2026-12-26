@@ -996,7 +996,8 @@ mod tests {
     /// touched, and they must never be reported as merely noted.
     #[test]
     fn frame_changing_keys_are_refused() {
-        for (args, key) in [
+        #[allow(unused_mut)]
+        let mut cases: Vec<(Vec<&str>, &str)> = vec![
             (vec!["--long=27", "f"], "--long"),
             (vec!["--adapt", "f"], "--adapt"),
             (vec!["-B1024", "f"], "-B"),
@@ -1006,13 +1007,34 @@ mod tests {
                 vec!["--no-compress-literals", "f"],
                 "--no-compress-literals",
             ),
-            (vec!["--format=gzip", "f"], "--format"),
             (vec!["--stream-size=100", "f"], "--stream-size"),
             (vec!["--size-hint=1000", "f"], "--size-hint"),
             (vec!["-D", "dict", "f"], "-D"),
-        ] {
+        ];
+        // `--format=gzip` is only refusable when the `zlib` feature is compiled out; with it, the
+        // format is written and the test below pins the value that is still refused.
+        #[cfg(not(feature = "zlib"))]
+        cases.push((vec!["--format=gzip", "f"], "--format"));
+        for (args, key) in cases {
             assert_eq!(vec![key], refused(&args), "{args:?} must refuse {key}");
         }
+    }
+
+    /// `--format` takes four values in the reference's help; this build writes two of them, and the
+    /// other two have to be refused by the value's name rather than silently ignored.
+    #[test]
+    fn format_values_are_either_written_or_named() {
+        assert!(parse([std::ffi::OsString::from("--format=zstd"), "f".into()]).is_ok());
+        assert_eq!(vec!["--format"], refused(&["--format=xz", "f"]));
+        assert_eq!(vec!["--format"], refused(&["--format=lzma", "f"]));
+        #[cfg(feature = "zlib")]
+        {
+            let options = parsed(&["--format=gzip", "f"]);
+            assert_eq!(OutputFormat::Gzip, options.format);
+            assert!(options.refusals().is_empty());
+        }
+        #[cfg(not(feature = "zlib"))]
+        assert_eq!(vec!["--format"], refused(&["--format=gzip", "f"]));
     }
 
     /// `-T#` and `-M#` do not change the frame, so they are accepted; the run says so on stderr.

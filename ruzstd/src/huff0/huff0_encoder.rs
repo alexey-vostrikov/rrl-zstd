@@ -531,7 +531,84 @@ impl HuffmanTable {
         Self::build_from_counts(&counts[..=max as usize])
     }
 
+    /// `HUF_compress`'s `HUF_flags_optimalDepth` path: probe the depth instead of guessing it.
+    ///
+    /// `ZSTD_compressLiterals` sets that flag when `strategy >= HUF_OPTIMAL_DEPTH_THRESHOLD`, and
+    /// `huf.h:117` defines the threshold as `ZSTD_btultra` - so levels 18 and above probe while 16
+    /// and 17 do not. That is exactly the split that showed up in the frames: 16 and 17 matched
+    /// byte for byte, 18 to 22 did not, and the difference sat in the table description
+    /// (295 bytes against 292 on the 400 KB log's block 1) rather than in the data.
+    ///
+    /// The probe walks `minTableLog ..= 11` and keeps the depth with the smallest
+    /// `description + payload`, stopping when the size stops improving (`HUF_optimalTableLog`,
+    /// `huf_compress.c:1287`).
+    pub fn build_from_data_optimal(data: &[u8]) -> Self {
+        const MAX_TABLE_LOG: u32 = 11;
+        let mut counts = [0usize; 256];
+        let mut max = 0;
+        for x in data {
+            counts[*x as usize] += 1;
+            max = max.max(*x);
+        }
+        let counts = &counts[..=max as usize];
+        // `HUF_cardinality` / `HUF_minTableLog`: enough bits for the symbols that occur at all.
+        let cardinality = counts.iter().filter(|&&count| count != 0).count() as u32;
+        let min_table_log = highest_bit_set(cardinality.max(1) as usize) as u32;
+        let mut counts_u32 = [0u32; 256];
+        for (symbol, &count) in counts.iter().enumerate() {
+            counts_u32[symbol] = count as u32;
+        }
+
+        let mut best_size = usize::MAX - 1;
+        let mut best_table = None;
+        let mut guess = min_table_log;
+        while guess <= MAX_TABLE_LOG {
+            let (table, max_bits) = Self::build_from_counts_at_log(counts, guess);
+            // The tree came out shallower than asked for, and there is still room to try: no
+            // deeper request can help.
+            if max_bits < guess && guess > min_table_log {
+                break;
+            }
+            let Some(description) = table.description_len() else {
+                guess += 1;
+                continue;
+            };
+            let new_size = table.estimated_compressed_size(&counts_u32) + description;
+            if new_size > best_size + 1 {
+                break;
+            }
+            if new_size < best_size {
+                best_size = new_size;
+                best_table = Some(table);
+            }
+            guess += 1;
+        }
+        match best_table {
+            Some(table) => table,
+            // No depth produced a describable table; fall back to the estimate so the caller sees
+            // the same shape it would have without the probe.
+            None => Self::build_from_counts(counts),
+        }
+    }
+
     pub fn build_from_counts(counts: &[usize]) -> Self {
+        let total: usize = counts.iter().sum();
+        let max_symbol_value = counts.len() - 1;
+        let depth = huf_optimal_table_log(total, max_symbol_value);
+        Self::build_from_counts_at_log(counts, depth).0
+    }
+
+    /// The same table, with the depth given rather than guessed.
+    ///
+    /// `HUF_buildCTable_wksp` takes `maxNbBits` as an argument, and
+    /// [`Self::build_from_counts`] fills it from the cheap `FSE_optimalTableLog_internal` estimate.
+    /// That estimate is what the reference uses **only** while `HUF_flags_optimalDepth` is off;
+    /// from `ZSTD_btultra` up it probes every depth instead (see
+    /// [`Self::build_from_data_optimal`]). This form exists so the probe can drive it.
+    ///
+    /// Returns the table and the depth it actually used (`HUF_buildCTable_wksp`'s `maxBits`), which
+    /// is what the probe compares against the depth it asked for.
+    pub fn build_from_counts_at_log(counts: &[usize], depth: u32) -> (Self, u32) {
         // Ported from the reference's `HUF_buildCTable_wksp` (zstd 1.4.8):
         // sort symbols by decreasing count, merge the two least frequent nodes
         // until one root remains, then cap the tree depth at 11 bits like the
@@ -556,9 +633,6 @@ impl HuffmanTable {
         // `HUF_optimalTableLog` decides how many bits the tree may use; the cap is what the
         // description is measured in, so a fixed 11 describes more weights than a short run can pay
         // for.
-        let total: usize = counts.iter().sum();
-        let max_symbol_value = counts.len() - 1;
-        let depth = huf_optimal_table_log(total, max_symbol_value);
         let max_nb_bits = set_max_height(&mut nodes, non_null_rank, depth);
 
         // Canonical code lengths per symbol, then translate to the weight space
@@ -571,7 +645,7 @@ impl HuffmanTable {
             .iter()
             .map(|&nb| if nb == 0 { 0 } else { max_nb_bits - nb + 1 })
             .collect::<alloc::vec::Vec<usize>>();
-        Self::build_from_weights(&weights)
+        (Self::build_from_weights(&weights), max_nb_bits as u32)
     }
 
     pub fn build_from_weights(weights: &[usize]) -> Self {

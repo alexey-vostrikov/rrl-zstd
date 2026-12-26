@@ -128,12 +128,11 @@ fn write_payload<M: Matcher>(
     // still rolls back to raw literals when the table does not pay for itself. Skipping the
     // attempt below that bound is not the same as skipping the rollback: it saves the histogram,
     // the sort and the table description, which the size test then throws away.
-    #[cfg(feature = "instrumentation")]
-    let lit_start_len = writer.index() / 8;
     if let Some(table) = compress_literals(
         literals,
         state.last_huff_table.as_ref(),
         state.parameters.strategy,
+        state.parameters.target_length.unwrap_or(0),
         &mut writer,
     ) {
         state.last_huff_table.replace(table);
@@ -234,29 +233,6 @@ fn write_payload<M: Matcher>(
             dynamic_mult,
         );
 
-        #[cfg(feature = "instrumentation")]
-        let _modes_trace = {
-            fn name(m: &FseTableMode<'_>) -> &'static str {
-                match m {
-                    FseTableMode::Predefined(_) => "pre",
-                    FseTableMode::Rle(_) => "rle",
-                    FseTableMode::RepeateLast(_) => "rep",
-                    FseTableMode::Encoded(_) => "new",
-                }
-            }
-            let byte = encode_fse_table_modes(&ll_mode, &ml_mode, &of_mode);
-            std::eprintln!(
-                "MODES nb={} mode=0x{:02x} ll={} ml={} of={} rep_ll={} rep_ml={} rep_of={}",
-                codes.len(),
-                byte,
-                name(&ll_mode),
-                name(&ml_mode),
-                name(&of_mode),
-                state.fse_tables.ll_previous.is_some(),
-                state.fse_tables.ml_previous.is_some(),
-                state.fse_tables.of_previous.is_some(),
-            );
-        };
         writer.write_bits(encode_fse_table_modes(&ll_mode, &ml_mode, &of_mode), 8);
 
         encode_table(&ll_mode, &mut writer);
@@ -1125,9 +1101,30 @@ fn compress_literals(
     literals: &[u8],
     last_table: Option<&huff0_encoder::HuffmanTable>,
     strategy: crate::encoding::parameters::Strategy,
+    target_length: u32,
     writer: &mut BitWriter<&mut Vec<u8>>,
 ) -> Option<huff0_encoder::HuffmanTable> {
     let reset_idx = writer.index();
+
+    // `ZSTD_literalsCompressionIsDisabled`: the `fast` strategy with a widened step never
+    // compresses literals at all.
+    //
+    // ```c
+    // return (cctxParams->cParams.strategy == ZSTD_fast) && (cctxParams->cParams.targetLength > 0);
+    // ```
+    //
+    // `targetLength` is the fast loop's step, so it is set exactly by the `--fast=N` levels and by
+    // no positive level: level 1's row has `targetLength = 0`, row 0 - the baseline the negative
+    // levels are built on - has 1. That asymmetry is the whole reason level 1 matched the reference
+    // byte for byte on the 8.6 MB log while `-1` was 21 % smaller than it: we compressed literals
+    // the reference stores raw. Measured on `log.txt`, `-1`: 583 281 against 743 121.
+    //
+    // The check comes before every other one in the reference, including the "too small to bother"
+    // floor, so it is first here too.
+    if strategy == crate::encoding::parameters::Strategy::Fast && target_length > 0 {
+        raw_literals(literals, writer);
+        return None;
+    }
 
     // A block whose bytes are all matches has no literals at all. An empty histogram has no
     // Huffman tree to build - `build_from_data` would walk an all-zero count array backwards and
@@ -1135,15 +1132,6 @@ fn compress_literals(
     // a one-byte header declaring zero literals, exactly as `ZSTD_noCompressLiterals` does.
     if literals.is_empty() {
         raw_literals(literals, writer);
-        return None;
-    }
-
-    // All literals the same byte: RLE, as the reference does. A Huffman table for a one-symbol
-    // histogram has a zero-length code for that symbol, so it cannot encode anything - and the
-    // treeless path would hand the data to the previous block's table, which does not know the
-    // symbol at all.
-    if literals.iter().all(|&byte| byte == literals[0]) {
-        rle_literals(literals, writer);
         return None;
     }
 
@@ -1180,6 +1168,17 @@ fn compress_literals(
         return None;
     }
 
+    // RLE comes *after* the size floor, not before it. `ZSTD_compressLiterals` reaches the RLE form
+    // only through `HUF_compress` returning 1, so a run shorter than `ZSTD_minLiteralsToCompress`
+    // is stored raw even when every byte is identical - and the type byte is what shows it: on a
+    // 20 MB input the final block holds one literal, we wrote `0x09` (type 01, RLE) where the
+    // reference writes `0x08` (type 00, raw). A Huffman table over a one-symbol histogram has a
+    // zero-length code, so RLE is the only compression left at that size.
+    if literals.iter().all(|&byte| byte == literals[0]) {
+        rle_literals(literals, writer);
+        return None;
+    }
+
     let mut counts = [0u32; 256];
     for &byte in literals {
         counts[byte as usize] += 1;
@@ -1192,7 +1191,15 @@ fn compress_literals(
     let prefer_repeat = strategy.reference_index() < 4 && literals.len() <= 1024;
     let reusable = last_table.filter(|table| table.covers(literals));
 
-    let new_encoder_table = huff0_encoder::HuffmanTable::build_from_data(literals);
+    // `HUF_flags_optimalDepth` is set from `ZSTD_btultra` up (`huf.h:117`), so those levels probe
+    // the Huffman depth instead of taking the FSE estimate. Levels 16 and 17 keep the estimate -
+    // which is why they matched byte for byte while 18 did not.
+    let optimal_depth = strategy.reference_index() >= 8;
+    let new_encoder_table = if optimal_depth {
+        huff0_encoder::HuffmanTable::build_from_data_optimal(literals)
+    } else {
+        huff0_encoder::HuffmanTable::build_from_data(literals)
+    };
     let (encoder_table, new_table) = match reusable {
         Some(previous) if prefer_repeat => (previous, false),
         Some(previous) => match new_encoder_table.description_len() {

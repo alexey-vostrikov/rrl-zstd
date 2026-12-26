@@ -3866,7 +3866,9 @@ mod fast_strategy {
 
         for level in [5u8, 7] {
             let mut driver = MatchGeneratorDriver::new(BLOCK, 4);
-            driver.reset(CompressionLevel::Numeric(NumericLevel::new(level).unwrap()));
+            driver.reset(CompressionLevel::Numeric(
+                NumericLevel::new(i32::from(level)).unwrap(),
+            ));
             let mut covered_total = 0usize;
             for (block_no, chunk) in data.chunks(BLOCK).enumerate() {
                 let mut out: alloc::vec::Vec<(usize, usize, usize)> = alloc::vec::Vec::new();

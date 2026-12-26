@@ -982,7 +982,7 @@ mod tests {
         }
         // The numeric rows that ask for 4 are the reason this floor is a divergence rather
         // than a transcription: every one of them must land on 5 here.
-        for level in 1..=9u8 {
+        for level in 1..=9i32 {
             for size in [
                 1024u64, 16384, 100_000, 131_072, 200_000, 262_144, 8_600_000,
             ] {
@@ -1000,7 +1000,7 @@ mod tests {
     /// One row of `docs/cparams-1.4.8.tsv`.
     struct DumpRow {
         size: u64,
-        level: u8,
+        level: i32,
         window_log: u32,
         chain_log: u32,
         hash_log: u32,
@@ -1040,6 +1040,9 @@ mod tests {
                         "lazy" => "lazy",
                         "lazy2" => "lazy2",
                         "btlazy2" => "btlazy2",
+                        "btopt" => "btopt",
+                        "btultra" => "btultra",
+                        "btultra2" => "btultra2",
                         other => panic!("unexpected strategy {}", other),
                     },
                 }
@@ -1056,6 +1059,9 @@ mod tests {
             "lazy" => Strategy::Lazy { depth: 1 },
             "lazy2" => Strategy::Lazy { depth: 2 },
             "btlazy2" => Strategy::BtLazy2,
+            "btopt" => Strategy::BtOpt,
+            "btultra" => Strategy::BtUltra,
+            "btultra2" => Strategy::BtUltra2,
             other => panic!("unexpected strategy {}", other),
         }
     }
@@ -1082,7 +1088,11 @@ mod tests {
         let block = super::super::match_generator::SLICE_SIZE;
 
         let rows = dump_rows();
-        assert_eq!(81, rows.len(), "nine levels over nine sizes");
+        assert_eq!(
+            297,
+            rows.len(),
+            "33 levels (-10..=22) over nine sizes: the whole axis, negative levels included"
+        );
 
         for row in rows {
             let case = format!("size {} level {}", row.size, row.level);
@@ -1129,7 +1139,7 @@ mod tests {
             assert_eq!(
                 Some(row.target_length),
                 params.target_length,
-                "{case}: targetLength is carried, not read"
+                "{case}: targetLength (the fast loop's step for negative levels)"
             );
             assert_eq!(
                 core::cmp::max(row.min_match, MIN_MATCH_LEN as u32),
@@ -1145,7 +1155,8 @@ mod tests {
             // `1 << searchLog` probes count the bucket head, so the walk behind it is one less.
             let walks_a_chain = !matches!(params.strategy, Strategy::Fast | Strategy::DFast);
             let expected_depth = if walks_a_chain {
-                ((1u32 << row.search_log) - 1) as u8
+                let probes = (1u32 << row.search_log) - 1;
+                (if probes > 255 { 255 } else { probes }) as u8
             } else {
                 0
             };
@@ -1199,7 +1210,7 @@ mod tests {
     /// `ZSTD_CONTENTSIZE_UNKNOWN`.
     #[test]
     fn an_unknown_source_size_takes_the_large_row() {
-        for level in 1..=9u8 {
+        for level in 1..=9i32 {
             let unknown_size =
                 CompressionParameters::for_size(CompressionLevel::numeric(level), None);
             let large =
@@ -1236,9 +1247,12 @@ mod tests {
     }
 
     /// The number is either a level or an error; there is no third answer.
+    ///
+    /// The axis is the reference's whole one now: -999 to 22. Level 0 is a real level there - row
+    /// 0, the base the negative levels are built on - and 10..=22 are the rows above `lazy2`.
     #[test]
-    fn numeric_levels_outside_one_to_nine_are_refused() {
-        for level in [0u8, 10, 19, 255] {
+    fn numeric_levels_outside_the_axis_are_refused() {
+        for level in [-1000i32, -999 - 1, 23, 24, 255] {
             assert_eq!(None, NumericLevel::new(level), "level {level} was accepted");
             assert_eq!(
                 Err(super::super::InvalidCompressionLevel(level)),
@@ -1246,21 +1260,83 @@ mod tests {
                 "level {level} must be reported, not rounded"
             );
         }
-        assert_eq!(Some(1), NumericLevel::new(1).map(NumericLevel::get));
-        assert_eq!(Some(9), NumericLevel::new(9).map(NumericLevel::get));
+        assert_eq!(Some(-999), NumericLevel::new(-999).map(NumericLevel::get));
+        assert_eq!(Some(0), NumericLevel::new(0).map(NumericLevel::get));
+        assert_eq!(Some(22), NumericLevel::new(22).map(NumericLevel::get));
         assert_eq!(Some(7), CompressionLevel::numeric(7).number());
         assert_eq!(None, CompressionLevel::Fastest.number());
     }
 
     #[test]
-    #[should_panic(expected = "outside 1..=9")]
-    fn numeric_level_zero_panics_instead_of_falling_back() {
-        let _ = CompressionLevel::numeric(0);
+    #[should_panic(expected = "outside -999..=22")]
+    fn numeric_level_above_the_axis_panics_instead_of_falling_back() {
+        let _ = CompressionLevel::numeric(23);
     }
 
     #[test]
-    #[should_panic(expected = "outside 1..=9")]
-    fn numeric_level_ten_panics_instead_of_falling_back() {
-        let _ = CompressionLevel::numeric(10);
+    #[should_panic(expected = "outside -999..=22")]
+    fn numeric_level_below_the_axis_panics_instead_of_falling_back() {
+        let _ = CompressionLevel::numeric(-1000);
+    }
+
+    /// Level 0 is the reference's row 0 unchanged, and a negative level is the same row with the
+    /// fast loop's step set from `-level` - the mechanism `--fast=N` uses.
+    #[test]
+    fn level_zero_means_the_default_level_and_negatives_step_wider() {
+        // `0 == default`: level 0 resolves to level 3's row, not to row 0.
+        let zero = CompressionParameters::for_size(CompressionLevel::numeric(0), Some(8_600_000));
+        let three = CompressionParameters::for_size(CompressionLevel::numeric(3), Some(8_600_000));
+        assert_eq!(zero.strategy, three.strategy);
+        assert_eq!(zero.window_blocks, three.window_blocks);
+        assert_eq!(zero.min_match, three.min_match);
+        assert_eq!(zero.target_length, Some(0));
+
+        // A negative level is row 0 with the step widened: same tables, larger targetLength.
+        let minus_one =
+            CompressionParameters::for_size(CompressionLevel::numeric(-1), Some(8_600_000));
+        let minus_five =
+            CompressionParameters::for_size(CompressionLevel::numeric(-5), Some(8_600_000));
+        assert_eq!(minus_one.window_blocks, minus_five.window_blocks);
+        assert_eq!(minus_one.hash_log, minus_five.hash_log);
+        assert_eq!(minus_one.strategy, minus_five.strategy);
+        assert_eq!(minus_one.target_length, Some(1));
+        assert_eq!(minus_five.target_length, Some(5));
+        // Row 0 keeps its own `targetLength` of 1, so `--fast=1` is the row unchanged.
+        assert_eq!(minus_one.strategy, Strategy::Fast);
+    }
+
+    /// Which levels run depends on the source size, because the four rows disagree: at 8.6 MB
+    /// levels 10 to 15 are `lazy2`/`btlazy2`, while at 1 KiB level 11 is already `btopt`.
+    ///
+    /// This is why "level 16 and above needs the optimal parser" is wrong as a rule about numbers,
+    /// and why the refusal lives on the resolved strategy rather than on `NumericLevel`.
+    #[test]
+    fn whether_a_high_level_runs_depends_on_the_source_size() {
+        let large = |level: i32| {
+            CompressionParameters::for_size(CompressionLevel::numeric(level), Some(8_600_000))
+        };
+        let tiny = |level: i32| {
+            CompressionParameters::for_size(CompressionLevel::numeric(level), Some(1024))
+        };
+        for level in 10..=15i32 {
+            assert!(
+                large(level).strategy.is_implemented(),
+                "level {} at 8.6 MB must run",
+                level
+            );
+        }
+        for level in 16..=22i32 {
+            assert!(
+                !large(level).strategy.is_implemented(),
+                "level {} at 8.6 MB names a parser this crate lacks",
+                level
+            );
+        }
+        // The disagreeing band: the same levels at 1 KiB are optimal parsers from 11 on.
+        assert!(tiny(10).strategy.is_implemented(), "level 10 at 1 KiB");
+        assert!(!tiny(11).strategy.is_implemented(), "level 11 at 1 KiB");
+        // A strategy is always named, never substituted: 22 is `btultra2` everywhere.
+        assert_eq!(large(22).strategy, Strategy::BtUltra2);
+        assert_eq!(tiny(22).strategy, Strategy::BtUltra2);
     }
 }

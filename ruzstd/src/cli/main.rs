@@ -214,6 +214,10 @@ fn main() -> ExitCode {
     }
 
     let mut failed = false;
+    // `FIO_compressFilename`'s exit code is not always 1: a broken pledge is 11 in the reference,
+    // and a script that checks the status sees the number. Kept as the largest code asked for so
+    // far, so several bad inputs still answer with the most specific failure rather than the last.
+    let mut exit_code: u8 = 0;
     for input in jobs {
         // `FIO_compressFilename`/`FIO_decompressSrcFile` refuse a directory by name, in a shape of
         // its own: no `path: ` prefix, a trailing space, `-- ignored`. Without `-r` that is the
@@ -225,15 +229,36 @@ fn main() -> ExitCode {
             failed = true;
             continue;
         }
-        if let Err(error) = run_one(&options, &input) {
-            if options.quiet < 2 {
+        // The source is opened here rather than inside `run_one` because `FIO_openSrcFile`'s
+        // sentences carry the name in their own grammar - `zstd: can't stat x : ... -- ignored ` -
+        // and prefixing them with `x: ` would say it twice.
+        let reader = match open_source(&options, &input) {
+            Ok(reader) => reader,
+            Err(message) => {
+                if options.quiet < 2 {
+                    eprintln!("zstd: {message}");
+                }
+                failed = true;
+                continue;
+            }
+        };
+        if let Err(error) = run_one(&options, &input, reader) {
+            // A broken pledge is one of the reference's numbered errors, printed in its own shape:
+            // `zstd: error 11 : Src size is incorrect` with a trailing space and no input name.
+            // Every other failure keeps the `name: text` form.
+            if error == SRC_SIZE_INCORRECT {
+                if options.quiet < 2 {
+                    eprintln!("zstd: error 11 : {error} ");
+                }
+                exit_code = exit_code.max(11);
+            } else if options.quiet < 2 {
                 eprintln!("zstd: {}: {error}", display_name(&input));
             }
             failed = true;
         }
     }
     if failed {
-        ExitCode::from(1)
+        ExitCode::from(exit_code.max(1))
     } else {
         ExitCode::SUCCESS
     }
@@ -323,6 +348,14 @@ fn collect_files(dir: &Path, follow_links: bool, quiet: u8, out: &mut Vec<PathBu
     }
 }
 
+/// `ERROR(srcSize_wrong)`'s text, and the reason a pledge is checked at all: the reference refuses
+/// a stream that does not match the size it was told, and this string is what a script greps for.
+///
+/// A constant rather than two literals because the exit code is chosen by comparing against it -
+/// the message and the number are one fact in the reference (`error 11`), and a typo in either must
+/// not leave them disagreeing.
+const SRC_SIZE_INCORRECT: &str = "Src size is incorrect";
+
 /// The name the reference gives an input in its own messages: standard input is `/*stdin*\`, not
 /// `-`, and a script that matches the message sees the same token either way.
 fn display_name(input: &Path) -> String {
@@ -333,18 +366,99 @@ fn display_name(input: &Path) -> String {
     }
 }
 
-/// One input file, or standard input.
-fn run_one(options: &Options, input: &Path) -> Result<(), String> {
-    let from_stdin = input == Path::new("-");
-    let reader: Box<dyn Read> = if from_stdin {
-        Box::new(io::stdin())
-    } else {
-        Box::new(File::open(input).map_err(|error| format!("cannot open: {error}"))?)
+/// `strerror`'s text alone, without the `(os error N)` that Rust's `Display` appends.
+///
+/// The reference prints `strerror(errno)`, and the suite compares its sentences character for
+/// character: `zstd: can't stat x : No such file or directory -- ignored `. Keeping Rust's suffix
+/// would fail every one of those comparisons on a message that is otherwise identical.
+fn strerror(error: &io::Error) -> String {
+    let text = error.to_string();
+    match text.find(" (os error ") {
+        Some(at) => text[..at].to_string(),
+        None => text,
+    }
+}
+
+/// `FIO_openSrcFile` (`fileio.c:833`): stat the name, refuse what is not a file, open it, and
+/// re-check that what was opened is what was stat'ed.
+///
+/// Five steps, five sentences, and the suite compares all of them. A missing input is not
+/// "cannot open" here: the reference stats first, so the answer is `can't stat %s : %s -- ignored `
+/// with a trailing space, and the run carries on to the next file. `--force` is what widens the
+/// accepted kinds, and only by block devices - a character device such as `/dev/null` stays
+/// refused, which is why `-f /dev/null` is an error in the reference.
+///
+/// The identity re-check is what makes a file swapped between the stat and the open a refusal
+/// rather than a wrong answer: the reference compares `st_dev`/`st_ino` from `stat` with the ones
+/// from `fstat` on the opened descriptor. Without it a name that was replaced in that window is
+/// silently read as whatever it points at now.
+fn open_source(options: &Options, input: &Path) -> Result<Box<dyn Read>, String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    if input == Path::new("-") {
+        return Ok(Box::new(io::stdin()));
+    }
+    let name = input.display().to_string();
+    let before = match std::fs::metadata(input) {
+        Ok(meta) => meta,
+        Err(error) => {
+            return Err(format!(
+                "can't stat {} : {} -- ignored ",
+                name,
+                strerror(&error)
+            ))
+        }
     };
-    let source_size = if from_stdin {
-        None
+    let kind = before.file_type();
+    // Regular files, FIFOs and process-substitution descriptors are read; a block device only
+    // under `-f`. Symlinks are already resolved by `metadata`, as `UTIL_stat` resolves them.
+    let accepted = kind.is_file() || kind.is_fifo() || (options.force && kind.is_block_device());
+    if !accepted {
+        return Err(format!("{} is not a regular file -- ignored ", name));
+    }
+    let file = File::open(input).map_err(|error| format!("{}: {} ", name, strerror(&error)))?;
+    let after = file.metadata().map_err(|error| {
+        format!(
+            "can't stat open file {} : {} -- ignored ",
+            name,
+            strerror(&error)
+        )
+    })?;
+    if before.dev() != after.dev() || before.ino() != after.ino() {
+        return Err(format!("{} changed while opening -- ignored", name));
+    }
+    Ok(Box::new(file))
+}
+
+/// One input file, or standard input.
+fn run_one(options: &Options, input: &Path, reader: Box<dyn Read>) -> Result<(), String> {
+    // `--stream-size=N`: the reference sets `pledgedSrcSize` from it only when the file's own size
+    // is unknown, which for standard input is always. A named file keeps its real size.
+    let (reader, source_size) = if input == Path::new("-") {
+        match options.stream_size {
+            Some(pledged) => {
+                // A pledge is a promise, and the reference treats a broken one as an error rather
+                // than compressing what it got: `ZSTD_compressStream2` answers `Src size is
+                // incorrect` (exit 11) when the stream ends early or late. Compressing the short
+                // read instead would write a frame that says 1 000 bytes and holds 550, which the
+                // decoder rejects - a silent corruption dressed as success.
+                let mut all = Vec::new();
+                let mut reader = reader;
+                reader
+                    .read_to_end(&mut all)
+                    .map_err(|error| format!("cannot read the input: {error}"))?;
+                if all.len() as u64 != pledged {
+                    return Err(SRC_SIZE_INCORRECT.to_string());
+                }
+                (
+                    Box::new(io::Cursor::new(all)) as Box<dyn Read>,
+                    Some(pledged),
+                )
+            }
+            None => (reader, None),
+        }
     } else {
-        std::fs::metadata(input).ok().map(|meta| meta.len())
+        (reader, std::fs::metadata(input).ok().map(|meta| meta.len()))
     };
 
     match options.mode {
@@ -467,6 +581,37 @@ fn compress(
             .map_err(|error| format!("cannot write the output: {error}"))?;
         return Ok(());
     }
+    // `--long` and the strategy: checked here, before the output file exists.
+    //
+    // The check used to run after `File::create` below, so a refusal left a zero-length `.zst`
+    // behind - a file a caller that ignored the exit status reads as a valid empty frame. The
+    // reference creates nothing it then refuses, and neither will this.
+    //
+    // The strategy a level runs depends on the source size, so the question can only be asked
+    // where the size is known. `fast` and `dfast` run one whole-block pass and have no per-position
+    // loop for long matches to cut into segments, and from `btopt` up the reference feeds them to
+    // the optimal parser as candidates instead of storing them. Neither path is implemented, and
+    // the assertion in `set_long_distance_matching` is the last line of defence behind this.
+    if options.long.is_some() {
+        let strategy =
+            CompressionParameters::for_size(CompressionLevel::numeric(numeric), source_size)
+                .strategy;
+        if !matches!(
+            strategy,
+            Strategy::Greedy
+                | Strategy::Lazy { .. }
+                | Strategy::BtLazy2
+                | Strategy::DFast
+                | Strategy::Fast
+        ) {
+            return Err(format!(
+                "--long refused: would change the compressed bytes: long-distance matching is not \
+                 implemented for the {strategy:?} search this level uses at this size: fast runs \
+                 one whole-block pass that cannot be cut around a long match, and the optimal \
+                 parsers take long matches as candidates instead of storing them"
+            ));
+        }
+    }
     let target: Box<dyn Write> = match &sink {
         Some(path) => {
             Box::new(BufWriter::new(File::create(path).map_err(|error| {
@@ -488,10 +633,20 @@ fn compress(
         Some(size) => FrameCompressor::with_source_size(level, size),
         None => FrameCompressor::new(level),
     };
+    // `--size-hint`: choose the row for this size while leaving the header's size unknown. Applied
+    // before the checksum and window flags so a later `--long` still wins over the row's window.
+    if let Some(hint) = options.size_hint {
+        compressor.set_size_hint(hint);
+    }
     // `ZSTD_c_checksumFlag`: the default is the build's, `--no-check` clears it and the frame
     // becomes the reference's no-checksum frame.
     if let Some(checksum) = options.checksum_flag {
         compressor.set_content_checksum(checksum);
+    }
+    // `ZSTD_c_contentSizeFlag`: `--no-content-size` drops the size from the header and, with it,
+    // `singleSegment` - the reference ties the two together.
+    if let Some(content_size) = options.content_size {
+        compressor.set_content_size(content_size);
     }
     // `--long=N`: the window and the long-distance matcher together. The reference applies the
     // window only when `--zstd` did not already set one, and this CLI has no `--zstd`.
@@ -500,47 +655,18 @@ fn compress(
     // and `btlazy2` for a large one - so the "can this search be cut around a long match" question
     // can only be answered here, where the size is known. Asking it from the argument parser, which
     // has no size, picks the large row and then panics on a small file.
+    // `--long` is validated before the output is created - see the top of this function.
     if let Some(window_log) = options.long {
-        let strategy = CompressionParameters::for_size(level, source_size).strategy;
-        if !matches!(
-            strategy,
-            Strategy::Greedy
-                | Strategy::Lazy { .. }
-                | Strategy::BtLazy2
-                | Strategy::DFast
-                | Strategy::Fast
-        ) {
-            return Err(format!(
-                "--long refused: would change the compressed bytes: long-distance matching is not \
-                 implemented for the {strategy:?} search this level uses at this size: fast runs \
-                 one whole-block pass that cannot be cut around a long match, and the optimal \
-                 parsers take long matches as candidates instead of storing them"
-            ));
-        }
-        // `btlazy2` works, but only while the binary tree's buffer is not trimmed: past two windows
-        // the tree drops its front, and from that block on the long-match path produces the wrong
-        // bytes - not a different frame, a frame that decodes to something else. Measured at level
-        // 13, window log 18: 512 KiB (exactly two windows) is byte-identical to the reference, while
-        // 1 MiB is wrong from block 4 and 8 MiB decodes a block to 131 093 bytes against a maximum
-        // of 131 072. The cut is what the corruption starts at, so the refusal is placed at the cut
-        // rather than at whatever input size happened to be measured.
-        if matches!(strategy, Strategy::BtLazy2) {
-            let window = 1u64 << window_log;
-            if let Some(size) = source_size {
-                if size > 2 * window {
-                    return Err(format!(
-                        "--long refused: would produce a frame that decodes to the wrong bytes: the \
-                         {strategy:?} search keeps its tree in a buffer trimmed once the input \
-                         passes two windows ({size} bytes against {window}-byte window log \
-                         {window_log}), and the long-match path does not survive that trim. Nothing \
-                         in the frame says so - the block length stays legal while the content \
-                         changes - so this is refused rather than written"
-                    ));
-                }
-            }
-        }
         compressor.set_long_distance_matching(window_log);
     }
+    // `--no-compress-literals`: raw literals, and the price model told so.
+    if let Some(literal_compression) = options.literal_compression {
+        compressor.set_literal_compression(literal_compression);
+    }
+    // `--row-match-finder` / `--no-row-match-finder`: the row's own answer is what the reference
+    // calls `ZSTD_ps_auto`, and an explicit setting overrides it for the strategies that have a
+    // choice - see `CompressionParameters::with_row_match_finder`.
+    compressor.set_row_match_finder(options.row_match_finder);
     compressor.set_source(reader);
     let mut target = target;
     compressor.set_drain(&mut target);

@@ -132,6 +132,7 @@ fn write_payload<M: Matcher>(
         state.last_huff_table.as_ref(),
         state.parameters.strategy,
         state.parameters.target_length.unwrap_or(0),
+        state.compressed_literals,
         &mut writer,
     ) {
         state.last_huff_table.replace(table);
@@ -345,6 +346,7 @@ pub fn compress_block_split<M: Matcher>(
             prev_table.as_ref(),
             state.parameters.strategy,
             &lit_offsets,
+            state.compressed_literals,
         )
     } else {
         alloc::vec::Vec::new()
@@ -1153,9 +1155,18 @@ fn compress_literals(
     last_table: Option<&huff0_encoder::HuffmanTable>,
     strategy: crate::encoding::parameters::Strategy,
     target_length: u32,
+    compressed: bool,
     writer: &mut BitWriter<&mut Vec<u8>>,
 ) -> Option<huff0_encoder::HuffmanTable> {
     let reset_idx = writer.index();
+
+    // `--no-compress-literals`: `ZSTD_literalsCompressionIsDisabled` is true because the mode is
+    // `ZSTD_ps_disable` rather than because of the `fast` rule below, and the answer is the same -
+    // `ZSTD_noCompressLiterals`, which is the raw form with no table.
+    if !compressed {
+        raw_literals(literals, writer);
+        return None;
+    }
 
     // `ZSTD_literalsCompressionIsDisabled`: the `fast` strategy with a widened step never
     // compresses literals at all.
@@ -1405,13 +1416,18 @@ const LONG_NB_SEQ: usize = 0x7F00;
 fn estimate_literals(
     literals: &[u8],
     last_table: Option<&huff0_encoder::HuffmanTable>,
-    // The estimator's literal thresholds are flat - 63 - while the encoder's depend on the
-    // strategy. Kept in the signature so a caller cannot forget that this is the *estimate*.
-    _strategy: crate::encoding::parameters::Strategy,
+    strategy: crate::encoding::parameters::Strategy,
+    compressed: bool,
 ) -> usize {
     let lit_size = literals.len();
     let header = 3 + usize::from(lit_size >= 1024) + usize::from(lit_size >= 16384);
 
+    // `if (hufMetadata->hType == set_basic) return litSize;`: with literal compression disabled the
+    // metadata says `set_basic` for every chunk, so the estimate is the raw run and no tree is
+    // grown for it. This is what the block splitter reads, so getting it wrong moves the cuts.
+    if !compressed {
+        return lit_size;
+    }
     if literals.is_empty() {
         return lit_size; // `set_basic`: nothing to write but the run itself
     }
@@ -1436,7 +1452,20 @@ fn estimate_literals(
         return lit_size;
     }
 
-    let candidate = huff0_encoder::HuffmanTable::build_from_data(literals);
+    // `ZSTD_buildBlockEntropyStats` passes `HUF_flags_optimalDepth` when the strategy is
+    // `btultra` or above (`zstd_compress.c:3775`, `huf.h:117`), so the *estimator* probes the
+    // depth there exactly as the encoder does. Taking the cheap path here priced a table the
+    // reference never builds: at level 19 on the 8 MiB fixture the chunk of 2 065 literals came
+    // out 69 bytes of description against 62, and 1 322 of payload against 1 328 - seven bytes
+    // more of header and six fewer of data, a net one. That one byte decided a split: the halves
+    // estimated 30 854 against 30 855 for the whole, where the reference saw 30 854 against
+    // 30 854 and kept the block, and the frame came out 17 bytes larger through five levels'
+    // worth of segmentation that followed from it.
+    let candidate = if strategy.reference_index() >= 8 {
+        huff0_encoder::HuffmanTable::build_from_data_optimal(literals)
+    } else {
+        huff0_encoder::HuffmanTable::build_from_data(literals)
+    };
     // `if (repeat == HUF_repeat_check && !HUF_validateCTable(...)) repeat = HUF_repeat_none;`
     //
     // This is the rule this estimate was missing, and it is not the same question as `covers()`:
@@ -1621,10 +1650,11 @@ fn estimate_block_size(
     fse_tables: &crate::encoding::frame_compressor::FseTables,
     last_huff_table: Option<&huff0_encoder::HuffmanTable>,
     strategy: crate::encoding::parameters::Strategy,
+    compressed_literals: bool,
 ) -> usize {
     let counts = Histograms::of(codes);
     let seq_size = estimate_sequences(&counts, codes, fse_tables, strategy);
-    let lit_size_est = estimate_literals(literals, last_huff_table, strategy);
+    let lit_size_est = estimate_literals(literals, last_huff_table, strategy, compressed_literals);
     #[cfg(feature = "instrumentation")]
     if std::env::var_os("CMP").is_some() && matches!(codes.len(), 1909 | 954 | 477 | 478 | 955) {
         std::eprintln!(
@@ -1655,6 +1685,7 @@ fn derive_splits_helper(
     fse_tables: &crate::encoding::frame_compressor::FseTables,
     last_huff_table: Option<&huff0_encoder::HuffmanTable>,
     strategy: crate::encoding::parameters::Strategy,
+    compressed_literals: bool,
 ) {
     if end - start < MIN_SEQUENCES_BLOCK_SPLITTING || splits.len() >= MAX_NB_BLOCK_SPLITS {
         return;
@@ -1669,6 +1700,7 @@ fn derive_splits_helper(
         fse_tables,
         last_huff_table,
         strategy,
+        compressed_literals,
     );
     let e1 = estimate_chunk(
         start,
@@ -1679,6 +1711,7 @@ fn derive_splits_helper(
         fse_tables,
         last_huff_table,
         strategy,
+        compressed_literals,
     );
     let e2 = estimate_chunk(
         mid,
@@ -1689,6 +1722,7 @@ fn derive_splits_helper(
         fse_tables,
         last_huff_table,
         strategy,
+        compressed_literals,
     );
     #[cfg(feature = "instrumentation")]
     if std::env::var_os("SPLIT2").is_some() {
@@ -1705,6 +1739,7 @@ fn derive_splits_helper(
             fse_tables,
             last_huff_table,
             strategy,
+            compressed_literals,
         );
         if splits.len() >= MAX_NB_BLOCK_SPLITS {
             return;
@@ -1720,6 +1755,7 @@ fn derive_splits_helper(
             fse_tables,
             last_huff_table,
             strategy,
+            compressed_literals,
         );
     }
 }
@@ -1740,6 +1776,7 @@ fn estimate_chunk(
     fse_tables: &crate::encoding::frame_compressor::FseTables,
     last_huff_table: Option<&huff0_encoder::HuffmanTable>,
     strategy: crate::encoding::parameters::Strategy,
+    compressed_literals: bool,
 ) -> usize {
     let lit_start = seq_lit_offsets[start];
     let lit_end = if end == codes.len() {
@@ -1753,6 +1790,7 @@ fn estimate_chunk(
         fse_tables,
         last_huff_table,
         strategy,
+        compressed_literals,
     )
 }
 
@@ -1767,6 +1805,7 @@ pub(crate) fn derive_block_splits(
     last_huff_table: Option<&huff0_encoder::HuffmanTable>,
     strategy: crate::encoding::parameters::Strategy,
     seq_lit_offsets: &[usize],
+    compressed_literals: bool,
 ) -> alloc::vec::Vec<u32> {
     let mut splits = alloc::vec::Vec::new();
     if codes.len() <= 4 {
@@ -1782,8 +1821,75 @@ pub(crate) fn derive_block_splits(
         fse_tables,
         last_huff_table,
         strategy,
+        compressed_literals,
     );
     splits
+}
+
+#[cfg(test)]
+mod literal_estimate_depth {
+    use super::estimate_literals;
+    use crate::encoding::parameters::Strategy;
+    use crate::huff0::huff0_encoder::HuffmanTable;
+    use alloc::vec::Vec;
+
+    /// The 2 065-literal chunk of the 8 MiB fixture's 89th block, where the depth probe and the
+    /// cheap estimate disagree - the only witness this crate has of the two paths pricing
+    /// differently at the same size.
+    const CHUNK: &[u8] = include_bytes!("../../../tests/fixtures/literal-chunk-depth-2065.bin");
+
+    fn price_of(table: &HuffmanTable, literals: &[u8]) -> usize {
+        let mut counts = [0u32; 256];
+        for &byte in literals {
+            counts[byte as usize] += 1;
+        }
+        let header = 3 + usize::from(literals.len() >= 1024) + usize::from(literals.len() >= 16384);
+        let payload = table.estimated_compressed_size(&counts);
+        let description = table.description_len().unwrap_or(usize::MAX);
+        description + payload + if literals.len() < 256 { 0 } else { 6 } + header
+    }
+
+    /// `ZSTD_buildBlockEntropyStats` passes `HUF_flags_optimalDepth` from `btultra` up
+    /// (`zstd_compress.c:3775`, `huf.h:117`), so the estimator probes the depth there exactly as
+    /// the encoder does. The cheap path is not a substitute: on this chunk it prices 1 401 where
+    /// the probe prices 1 400.
+    ///
+    /// Why one byte matters: the estimate feeds
+    /// `estimatedFirstHalfSize + estimatedSecondHalfSize < estimatedOriginalSize`, and on this
+    /// block the halves came to 30 854 either way while the whole came to 30 855 with the cheap
+    /// table and 30 854 with the probe. One byte decided a split, the reference kept the block
+    /// whole, and the frame came out 17 bytes larger at level 19 on the 8 MiB fixture.
+    #[test]
+    fn the_estimate_uses_the_depth_the_encoder_would() {
+        let literals: Vec<u8> = CHUNK.to_vec();
+        let optimal = HuffmanTable::build_from_data_optimal(&literals);
+        let cheap = HuffmanTable::build_from_data(&literals);
+
+        // The premise: on this chunk the two tables differ, and the cheap one is the larger.
+        assert_eq!(
+            cheap.description_len(),
+            Some(69),
+            "description of the cheap table"
+        );
+        assert_eq!(
+            optimal.description_len(),
+            Some(62),
+            "description of the search table"
+        );
+        assert_eq!(price_of(&cheap, &literals), 1401, "cheap estimate");
+        assert_eq!(price_of(&optimal, &literals), 1400, "search estimate");
+
+        assert_eq!(
+            estimate_literals(&literals, None, Strategy::BtUltra2, true),
+            1400,
+            "from btultra on, the estimate must use a depth-search table"
+        );
+        assert_eq!(
+            estimate_literals(&literals, None, Strategy::Lazy { depth: 2 }, true),
+            1401,
+            "below btultra there is no search, and the estimate stays on the cheap table"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2028,6 +2134,7 @@ mod section_direct {
             sequences: Vec::new(),
             codes: Vec::new(),
             src_size: None,
+            compressed_literals: true,
         }
     }
 

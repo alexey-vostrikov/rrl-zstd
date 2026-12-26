@@ -428,6 +428,155 @@ fn a_corrupted_checksum_is_detected() {
 // The recorded differences: keys the reference honours and this build refuses.
 // ---------------------------------------------------------------------------------------------
 
+/// A refused run creates no output file.
+///
+/// The `--long` check used to run after `File::create`, so a refusal left a zero-length `.zst`
+/// behind - a file that a caller ignoring the exit status reads as a valid empty frame. The check
+/// now runs before the sink exists, and this pins that: the refusal is the run, and the run leaves
+/// nothing behind.
+///
+/// Level 13 on a small source is `btopt`, where this port does not implement long-distance
+/// matching, so the refusal is predictable; level 3 on the same source is `greedy`, which does, and
+/// it must still write its file.
+#[test]
+fn a_refused_run_leaves_no_output_file() {
+    let scratch = Scratch::new("refusal-leaves-no-output");
+    fs::write(scratch.path.join("small.bin"), b"abcabcabc\0\0\0").expect("write");
+
+    let refused = run(
+        &scratch,
+        &["-f", "-13", "--long", "small.bin", "-o", "small.zst"],
+    );
+    assert_eq!(Some(1), refused.status.code(), "refusal fails the run");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("--long refused"),
+        "the refusal must say why: {}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(
+        !scratch.path.join("small.zst").exists(),
+        "a refusal must not leave a truncated frame behind"
+    );
+
+    // The same source at a level whose strategy can carry long matches still writes its output,
+    // so the refusal is about this level and not about `--long` in general.
+    let accepted = run(
+        &scratch,
+        &["-f", "-3", "--long", "small.bin", "-o", "small3.zst"],
+    );
+    assert_eq!(Some(0), accepted.status.code(), "level 3 accepts --long");
+    assert!(
+        scratch
+            .path
+            .join("small3.zst")
+            .metadata()
+            .is_ok_and(|m| m.len() > 0),
+        "an accepted run writes a non-empty frame"
+    );
+}
+
+/// `FIO_openSrcFile`'s sentences, character for character, on the five ways a source can be unfit.
+///
+/// The reference stats before it opens, so a missing name is `can't stat x : ... -- ignored ` -
+/// with a space before the newline, and the run carries on rather than stopping. A character device
+/// stays refused even under `-f`, which only widens the accepted kinds to block devices. These
+/// sentences are what `cltools/zstdgrep.sh`, `cltools/zstdless.sh` and `dictionaries/*` compare, so
+/// an "improved" message is a failed test: the wording is the interface.
+#[test]
+fn the_source_open_sentences_match_the_reference() {
+    let scratch = Scratch::new("source-open-sentences");
+
+    // Missing: stat fails, so the sentence is about stat, not about opening.
+    let missing = run(&scratch, &["-q", "absent.bin", "-o", "absent.zst"]);
+    assert_eq!(
+        Some(1),
+        missing.status.code(),
+        "a missing source fails the run"
+    );
+    assert_eq!(
+        "zstd: can't stat absent.bin : No such file or directory -- ignored \n",
+        String::from_utf8_lossy(&missing.stderr),
+        "the space before the newline is part of the phrase"
+    );
+    assert!(!scratch.path.join("absent.zst").exists(), "no output");
+
+    // Not a regular file: the name comes first, no colon after it, `-- ignored` at the end.
+    for name in ["/dev/null", "/dev/zero"] {
+        let refused = run(&scratch, &["-q", name, "-o", "device.zst"]);
+        assert_eq!(Some(1), refused.status.code(), "{name} must be refused");
+        assert_eq!(
+            format!("zstd: {name} is not a regular file -- ignored \n"),
+            String::from_utf8_lossy(&refused.stderr),
+            "{name}"
+        );
+    }
+
+    // `-f` widens the accepted kinds to block devices and no further: a character device is still
+    // refused, which is why `zstd -f /dev/null` is an error in the reference too.
+    let forced = run(&scratch, &["-f", "-q", "/dev/null", "-o", "device.zst"]);
+    assert_eq!(
+        Some(1),
+        forced.status.code(),
+        "-f must not admit a character device"
+    );
+    assert!(
+        String::from_utf8_lossy(&forced.stderr).contains("is not a regular file"),
+        "-f must not change the sentence"
+    );
+}
+
+/// A broken pledge is the reference's `error 11`, in its own sentence.
+///
+/// The status matters as much as the text: `FIO_compressFilename` returns 11 for
+/// `ERROR(srcSize_wrong)` and 1 for everything else, and a script that checks `$?` sees the number.
+/// The printing differs too - the numbered errors carry no input name and end with a space - so
+/// both halves are pinned here rather than only the message.
+#[test]
+fn a_broken_pledge_answers_error_eleven() {
+    let scratch = Scratch::new("pledge-broken");
+    let output = run_in(
+        &scratch.path,
+        &["-q", "--stream-size=1000"],
+        Some(b"only twelve\n"),
+    );
+    assert_eq!(Some(11), output.status.code(), "the reference's code is 11");
+    assert_eq!(
+        "zstd: error 11 : Src size is incorrect \n",
+        String::from_utf8_lossy(&output.stderr),
+        "the number, colon and space before the newline are part of the phrase"
+    );
+
+    // A pledge that holds compresses, so the refusal is about the mismatch and not about the flag.
+    let matched = run_in(
+        &scratch.path,
+        &["-q", "--stream-size=12"],
+        Some(b"only twelve\n"),
+    );
+    assert_eq!(
+        Some(0),
+        matched.status.code(),
+        "a matching pledge compresses"
+    );
+}
+
+/// `strerror`'s text is compared without Rust's `(os error N)` suffix.
+///
+/// The check lives here rather than on the whole sentence because the sentence already pins it: if
+/// the suffix came back, the equality above would fail. What this pins is that the *suffix* is what
+/// differs, so a future change to the message format is read as a message change and not as a
+/// syscall change.
+#[test]
+fn a_strerror_is_printed_without_rusts_os_error_suffix() {
+    let scratch = Scratch::new("strerror-suffix");
+    let output = run(&scratch, &["-q", "absent.bin", "-o", "absent.zst"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("os error"),
+        "Rust's suffix must not reach the reference's sentence: {}",
+        stderr
+    );
+}
+
 /// The refusals of `playTests.sh`'s `--[no-]compress-literals` and `--no-check` blocks: this build
 /// refuses them by name instead of producing a different frame.
 #[test]
@@ -436,12 +585,9 @@ fn keys_that_would_change_the_frame_are_refused_by_name() {
     scratch.input("tmp", 4096);
 
     for (args, key) in [
-        (
-            vec!["--no-compress-literals", "tmp"],
-            "--no-compress-literals",
-        ),
-        (vec!["--compress-literals", "tmp"], "--compress-literals"),
-        (vec!["--long=28", "tmp"], "--long"),
+        // `--long=28` used to be here, and the ceiling was 27. It is 31 now - the format's own
+        // `ZSTD_WINDOWLOG_MAX_64` - so the first value that is still refused is 32.
+        (vec!["--long=32", "tmp"], "--long"),
         (vec!["-B4096", "tmp"], "-B"),
     ] {
         let output = run(&scratch, &args);

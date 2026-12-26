@@ -541,6 +541,12 @@ fn test_ll_default() {
     assert!(table.decode[59].base_line == 32);
 }
 
+/// Run a test body in a worker thread and fail if it does not finish within thirty seconds.
+///
+/// The padding-skip loop in `decode_sequences` becomes a spin under a mutation of
+/// `skipped_bits += 1`: a stream with no marker then never reaches the `> 8` exit. Without a
+/// deadline the test binary hangs until cargo-mutants' timeout and the verdict is TIMEOUT instead
+/// of CAUGHT. A panic in the worker is re-raised unchanged in the test thread.
 #[cfg(test)]
 fn with_deadline<T, F>(what: &'static str, seconds: u64, f: F) -> T
 where
@@ -564,6 +570,7 @@ where
         }
     }
 }
+
 /// The RLE mode of the sequence tables, which our own encoder never emits.
 ///
 /// When a table holds a single symbol the format lets the block say so in one byte instead of

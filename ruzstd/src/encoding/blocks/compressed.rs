@@ -5,7 +5,10 @@ use crate::{
     encoding::frame_compressor::CompressState,
     encoding::offset_history::code_offset,
     encoding::{Matcher, Sequence},
-    fse::fse_encoder::{build_table_from_histogram, FSETable},
+    fse::fse_encoder::{
+        build_table_from_histogram, build_table_from_probabilities, description_bits,
+        normalize_histogram, FSETable,
+    },
     huff0::huff0_encoder,
 };
 
@@ -40,9 +43,11 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
     // literals section
 
     let mut writer = BitWriter::from(output);
-    // Always try Huffman and keep whichever is smaller: `compress_literals` rolls
-    // back to raw literals when the table does not pay for itself, so a length
-    // threshold on top of that only loses the cases where it would have paid.
+    // Whether to try Huffman at all is decided inside `compress_literals`, which keeps the
+    // reference's own bound (`srcSize <= 63`, or 6 with a reusable table) and then, above it,
+    // still rolls back to raw literals when the table does not pay for itself. Skipping the
+    // attempt below that bound is not the same as skipping the rollback: it saves the histogram,
+    // the sort and the table description, which the size test then throws away.
     if let Some(table) =
         compress_literals(&literals_vec, state.last_huff_table.as_ref(), &mut writer)
     {
@@ -83,11 +88,14 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             crate::encoding::parameters::Strategy::DFast => (false, 8),
             crate::encoding::parameters::Strategy::Greedy => (false, 7),
             crate::encoding::parameters::Strategy::Lazy { .. } => (true, 9),
+            // `ZSTD_btlazy2` sits above `ZSTD_lazy` in the reference's strategy ordering, so it
+            // takes the same cost comparison `lazy`/`lazy2` do.
+            crate::encoding::parameters::Strategy::BtLazy2 => (true, 9),
             crate::encoding::parameters::Strategy::None => (false, 9),
         };
         let ll_mode = choose_table(
             state.fse_tables.ll_previous.as_ref(),
-            Some(&state.fse_tables.ll_default),
+            Some(&*state.fse_tables.ll_default),
             LL_DEFAULT_LOG,
             &Stream {
                 codes: &codes,
@@ -101,7 +109,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
         );
         let ml_mode = choose_table(
             state.fse_tables.ml_previous.as_ref(),
-            Some(&state.fse_tables.ml_default),
+            Some(&*state.fse_tables.ml_default),
             ML_DEFAULT_LOG,
             &Stream {
                 codes: &codes,
@@ -118,7 +126,7 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
         let of_default = codes
             .iter()
             .all(|c| c.of as usize <= 28)
-            .then_some(&state.fse_tables.of_default);
+            .then_some(&*state.fse_tables.of_default);
         let of_mode = choose_table(
             state.fse_tables.of_previous.as_ref(),
             of_default,
@@ -430,6 +438,9 @@ fn fse_bit_cost(table: &FSETable, counts: &[u32; 256], max: usize) -> Option<usi
 }
 
 /// `ZSTD_NCountCost`: the bytes the table description takes, in bits.
+///
+/// Kept for the tests below, which check the distribution-based estimate against a built table -
+/// the estimate replaced the build in `choose_table`, so this is what keeps the two honest.
 #[cfg(test)]
 fn ncount_bits(table: &FSETable) -> usize {
     let mut writer = BitWriter::new();
@@ -471,8 +482,14 @@ fn choose_table<'a>(
             // and take the cheapest, which is what `ZSTD_selectEncodingType` does above
             // `ZSTD_lazy`. The units are the reference's: bits, with `ncount_bits`
             // counting the table description and `entropy_cost` assuming an ideal table.
-            let encoded = build_table_from_histogram(stream.counts, max_log, false);
-            let compressed = ncount_bits(&encoded) + entropy_cost(stream.counts, max, nb_seq);
+            // The cost of the encoded option, without building its transitions: the description
+            // bits come from the distribution and the payload from the counts. The table itself is
+            // built at the end, and only if this option wins - on small blocks the predefined or
+            // repeat table usually does, and building a table to measure it and then discarding it
+            // was a third of the encode.
+            let (probs, acc_log) = normalize_histogram(stream.counts, max_log, false);
+            let compressed =
+                description_bits(&probs, acc_log) + entropy_cost(stream.counts, max, nb_seq);
             let basic = cross_entropy_cost(default, default_log, stream.counts, max);
             // `ERROR(GENERIC)` in the reference is a huge number, so an unusable repeat
             // simply loses every comparison; `None` says the same thing.
@@ -489,7 +506,7 @@ fn choose_table<'a>(
                 None if basic <= compressed => return FseTableMode::Predefined(default),
                 _ => {}
             }
-            return FseTableMode::Encoded(encoded);
+            return FseTableMode::Encoded(build_table_from_probabilities(&probs, acc_log));
         }
 
         // `dynamicFse_nbSeq_min` = `((1 << defaultLog) * (10 - strategy)) >> 3`. The
@@ -747,6 +764,21 @@ fn compress_literals(
     // symbol at all.
     if literals.iter().all(|&byte| byte == literals[0]) {
         rle_literals(literals, writer);
+        return None;
+    }
+
+    // The reference does not even attempt Huffman on a short literal run: `srcSize <=
+    // COMPRESS_LITERALS_SIZE_MIN` (63) goes straight to `ZSTD_noCompressLiterals`, and the
+    // threshold drops to 6 when a previous table is reusable, because then only the treeless
+    // header is at stake. Building the tree costs a histogram over the run, a sort, and the
+    // table description - all of which is wasted when the description cannot pay for itself.
+    //
+    // Measured on a 172-byte ACL descriptor, where the whole fixed cost is 18 us: this is
+    // where a large part of it sat. `literals.len() == 0` and the all-equal case are handled
+    // above, so the comparison happens only for a run that could have been compressed.
+    let min_lit_size = if last_table.is_some() { 6 } else { 63 };
+    if literals.len() <= min_lit_size {
+        raw_literals(literals, writer);
         return None;
     }
 

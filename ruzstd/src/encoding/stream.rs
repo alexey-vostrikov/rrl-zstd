@@ -5,6 +5,52 @@
 //! drives the same encoder a block at a time and gives the caller the produced bytes as they appear
 //! instead of writing them to a `Write`.
 //!
+//! # The directive state machine
+//!
+//! ```text
+//!                 Continue, Flush                     End
+//!   NotStarted ------------------> Open -----------------------> Closing
+//!       ^                            ^                             |
+//!       |                            |                             | End/Flush
+//!       |                            |                             | remaining > 0
+//!       |                            |                             |
+//!       |                            |        End/Flush            |
+//!       |                            +--------- remaining == 0 <---+
+//!       |                                          |
+//!       |                                          | Closed: the next call starts a new frame
+//!       +------------------------------------------+
+//!
+//!   Closing --Continue--> InvalidDirective   (only End and Flush may finish the tail)
+//! ```
+//!
+//! `Open` holds at most one incomplete block of source; a full block leaves on its own. `Flush`
+//! turns whatever is buffered - even a partial block - into an ordinary (non-last) block and keeps
+//! the frame open. `End` emits the rest and the frame epilogue. Once the epilogue is completely out
+//! (`remaining == 0`) the session is closed, and the next `Continue`, `Flush` or `End` begins a new
+//! frame - which is exactly what `ZSTD_compressStream2` does after `ZSTD_e_end` returns 0.
+//!
+//! # `remaining`, progress, and termination
+//!
+//! `remaining` answers "how much still has to leave this encoder before the directive I just gave
+//! it is complete", and it is deliberately *not* the size of everything the encoder holds:
+//!
+//! * On `Continue`, source buffered while waiting for a full block is not owed yet. A 10 000-byte
+//!   `Continue` into a 128 KiB block therefore reports `remaining == 0`, just as the reference
+//!   returns 0 there. A caller that loops `while remaining != 0` must not expect buffered source
+//!   to show up; it makes progress by handing over more input. The signal that output is still
+//!   waiting is `written == output.len()` (a full slice may hide the rest).
+//! * On `End` and `Flush`, everything buffered is already committed to becoming output, so
+//!   `remaining` is non-zero until all of it has been written. While compressed output is still
+//!   queued, `remaining` is exactly that queued amount - the reference's return value. Once the
+//!   queue is empty but source still has to be encoded, it falls back to the buffered source size,
+//!   which can be larger than the compressed bytes that source will become.
+//!
+//! The documented loop below always terminates. Every `End`/`Flush` call either writes at least
+//! one byte, encodes at least one block, or finishes; every `Continue` call either takes its input,
+//! produces output, or has nothing to do and reports `remaining == 0`. An empty `Continue` with a
+//! non-empty but incomplete block is such a no-op: it is not an error, and it does not spin. An
+//! empty output slice is refused before any of this, so zero capacity cannot create a loop either.
+//!
 //! ```
 //! use ruzstd::encoding::stream::{CompressStream, EndDirective};
 //! use ruzstd::encoding::CompressionLevel;
@@ -17,12 +63,14 @@
 //! for chunk in [b"first piece, ".as_slice(), b"second piece.".as_slice()] {
 //!     let mut progress = encoder.compress_chunk(chunk, &mut out, EndDirective::Continue)?;
 //!     frame.extend_from_slice(&out[..progress.written]);
-//!     // A full output slice means there may be more to take; a partial one means there is not.
+//!     // Only a full output slice can hide output. `remaining` staying 0 is normal here:
+//!     // buffered source is not owed until a block fills or a Flush/End asks for it.
 //!     while progress.written == out.len() {
 //!         progress = encoder.compress_chunk(&[], &mut out, EndDirective::Continue)?;
 //!         frame.extend_from_slice(&out[..progress.written]);
 //!     }
 //! }
+//! // Close the frame. `remaining` is non-zero until the epilogue is completely out.
 //! loop {
 //!     let progress = encoder.compress_chunk(&[], &mut out, EndDirective::End)?;
 //!     frame.extend_from_slice(&out[..progress.written]);
@@ -65,15 +113,27 @@ pub enum EndDirective {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamProgress {
     /// Source bytes taken from the input slice.
+    ///
+    /// On a call that accepts input this is the whole slice, even when it is larger than a block.
+    /// The one exception is a call that only drains the tail of an already closed frame: that call
+    /// reports 0 and leaves its input untouched, as `ZSTD_compressStream2` does. Feed that input
+    /// again after `remaining` reaches 0.
     pub read: usize,
     /// Bytes written into the output slice.
     pub written: usize,
-    /// Bytes the encoder still holds: output that did not fit into the slice, plus source it has
-    /// not yet formed into a block.
+    /// How much still has to leave the encoder before the directive just issued is complete.
     ///
-    /// This is a report, not an instruction. Buffered source on `Continue` is normal and stays
-    /// buffered until a full block accumulates, so a caller must not loop on it - the signal to call
-    /// again is that the output slice came back full.
+    /// * `Continue`: only compressed output already produced that the slice could not take.
+    ///   Source buffered waiting for a full block is **not** included - the reference returns 0
+    ///   for a short `Continue` too. Do not wait for this to become non-zero on `Continue`; hand
+    ///   over more input instead.
+    /// * `Flush` / `End`: while compressed output is queued, exactly that queued byte count (the
+    ///   reference's return value); once the queue is empty but buffered source still has to be
+    ///   encoded, the buffered source length. Zero means the directive is complete: for `End`,
+    ///   the frame is closed and fully out.
+    ///
+    /// This is a report, not the only reason to call again. A full output slice can hide output,
+    /// so the documented loop also drains whenever `written == output.len()`.
     pub remaining: usize,
 }
 
@@ -93,6 +153,64 @@ fn would_block(message: &'static str) -> crate::io::Error {
     }
 }
 
+/// The upper end of the reference's `ZSTD_MAX_INPUT_SIZE`, where `ZSTD_compressBound` gives up
+/// and returns 0 instead of a bound. Mirrored only so [`compress_bound`] does not have to wrap.
+#[cfg(target_pointer_width = "64")]
+const ZSTD_MAX_INPUT_SIZE: usize = 0xFF00_FF00_FF00_FF00;
+#[cfg(not(target_pointer_width = "64"))]
+const ZSTD_MAX_INPUT_SIZE: usize = 0xFF00_FF00;
+
+/// The reference's recommended input buffer size, `ZSTD_CStreamInSize()`.
+///
+/// That is one block, [`MAX_BLOCK_SIZE`](crate::common::MAX_BLOCK_SIZE). Reading a full block at a
+/// time keeps a block from being cut at the caller's read boundary: the encoder does not have to
+/// buffer a straddling piece and re-copy it into the next read, so all of the source it was handed
+/// can become the block it is about to emit.
+///
+/// This is a recommendation, not a limit. [`CompressStream::compress_chunk`] accepts any input
+/// size, down to one byte, and block boundaries remain the encoder's decision rather than the
+/// caller's.
+pub const fn stream_in_size() -> usize {
+    crate::common::MAX_BLOCK_SIZE as usize
+}
+
+/// The reference's recommended output buffer size, `ZSTD_CStreamOutSize()`.
+///
+/// The number is `compress_bound(MAX_BLOCK_SIZE) + 3 + 4`: the worst-case compressed block, its
+/// 3-byte block header, and the frame's 4-byte checksum. A full block of incompressible source is
+/// stored as a raw block, for which the bound is `131072 + (131072 >> 8) = 131584`; together with
+/// the header and checksum that is `131591`, the value the reference returns (measured against
+/// `libzstd.a` 1.6.0; the functions are documented in `lib/zstd.h` beside
+/// `ZSTD_CStreamInSize`, and `ZSTD_CStreamOutSize` is implemented as exactly this sum in
+/// `zstd_compress.c`).
+///
+/// What this size buys is one complete worst-case block leaving in a single call: the encoder
+/// pushes it out instead of keeping part of it queued and moving it into the caller's output on
+/// later calls. It is still only a recommendation - the API accepts any output size - but below
+/// it a block may need more than one `Continue` to leave.
+pub const fn stream_out_size() -> usize {
+    compress_bound(crate::common::MAX_BLOCK_SIZE as usize) + 3 + 4
+}
+
+/// The reference's `ZSTD_compressBound()` for one source.
+///
+/// At [`MAX_BLOCK_SIZE`](crate::common::MAX_BLOCK_SIZE) and above the formula reduces to
+/// `src + (src >> 8)`, which is `131584` for a full block; that is the number
+/// [`stream_out_size`] is built from. The margin for sources below 128 KiB and the
+/// `ZSTD_MAX_INPUT_SIZE` cutoff are the reference's too, kept so this agrees with
+/// `ZSTD_compressBound` over its whole domain instead of only on the one argument the module
+/// asks about.
+const fn compress_bound(src_size: usize) -> usize {
+    const BLOCK: usize = crate::common::MAX_BLOCK_SIZE as usize;
+    if src_size >= ZSTD_MAX_INPUT_SIZE {
+        0
+    } else if src_size < BLOCK {
+        src_size + (src_size >> 8) + ((BLOCK - src_size) >> 11)
+    } else {
+        src_size + (src_size >> 8)
+    }
+}
+
 /// An encoder that takes its source in pieces and hands the frame back as it goes.
 ///
 /// Nothing larger than one block of source is ever buffered, so the memory this needs does not grow
@@ -109,6 +227,13 @@ pub struct CompressStream {
     /// the field is a lie for a larger one, so the CLI's own MT path remains the only writer of
     /// multi-job frames.
     mt_layout: bool,
+    /// Source bytes accepted into the current frame.
+    ///
+    /// The reference counts `consumedSrcSize` and compares it with the pledge on every call: more
+    /// than the pledge is refused at once, and an `End` that arrives at any other total is the
+    /// `Src size is incorrect` error. A one-shot `End` is the exception - it replaces the pledge
+    /// with its own input size before this accounting starts.
+    consumed: u64,
 }
 
 impl CompressStream {
@@ -122,6 +247,24 @@ impl CompressStream {
         Self {
             inner,
             mt_layout: false,
+            consumed: 0,
+        }
+    }
+
+    /// An encoder for `level` that pledges the source size, `ZSTD_CCtx_setPledgedSrcSize`.
+    ///
+    /// The header then states the size and uses a single segment when the window covers it. The
+    /// promise is exact for a stream that starts with `Continue` or `Flush`: an `End` at a
+    /// different total is refused with `Src size is incorrect`. A first call that is already
+    /// `End` overrides the pledge with its own input size, exactly as `ZSTD_compressStream2` does,
+    /// so a one-shot use still succeeds when the real size differs.
+    pub fn with_pledged_size(level: CompressionLevel, src_size: u64) -> Self {
+        let mut inner = FrameCompressor::with_source_size(level, src_size);
+        inner.stream_start();
+        Self {
+            inner,
+            mt_layout: false,
+            consumed: 0,
         }
     }
 
@@ -142,6 +285,7 @@ impl CompressStream {
         Self {
             inner,
             mt_layout: false,
+            consumed: 0,
         }
     }
 
@@ -171,13 +315,28 @@ impl CompressStream {
 
     /// Compress as much of `input` as it can, write what it can into `output`, and report both.
     ///
-    /// `input` and `output` may be any size, including one byte. A call makes progress in one of
-    /// three ways - it takes input, it writes output, or it closes the frame. If it can do none of
-    /// those it returns [`ErrorKind::WouldBlock`], which means "give me a bigger output slice"; it
-    /// never spins.
+    /// `input` and `output` may be any size, including one byte. An empty `output` is refused with
+    /// [`ErrorKind::WouldBlock`] before any state changes: a call with no room to write cannot make
+    /// progress, and refusing it is what keeps a caller's retry loop finite.
     ///
-    /// The whole input is always taken: the encoder buffers at most one block of source, so there is
-    /// nothing to defer. The output may not fit, which is what `remaining` reports.
+    /// Input is taken whole except on a call that only drains a closed frame's tail; that call
+    /// reports `read == 0` and must be given the input again once the tail is out. The output may
+    /// not fit; `remaining` says what the current directive still owes, and `written ==
+    /// output.len()` says the slice may be hiding more.
+    ///
+    /// # After `End`
+    ///
+    /// `End` becomes complete when it returns `remaining == 0`. Until then the frame's tail is
+    /// still buffered, and only `End` or `Flush` may be used to drain it. A `Continue` in that
+    /// state would silently discard the input it was given, so this port refuses it with
+    /// [`EncodingError::InvalidDirective`] instead. The reference documents the same restriction
+    /// in `zstd.h` ("only ZSTD_e_end or ZSTD_e_flush operations are allowed") but does not turn it
+    /// into an error; it ignores the new input and drains. Refusing is the safer contract for a
+    /// Rust API.
+    ///
+    /// Once `remaining == 0`, the frame is closed and the next call - with any directive - starts
+    /// a new frame. That includes `Continue` with data, which is how two frames are written back to
+    /// back.
     pub fn compress_chunk(
         &mut self,
         input: &[u8],
@@ -190,42 +349,82 @@ impl CompressStream {
             )));
         }
         if self.inner.stream_finished() && self.inner.stream_pending() > 0 {
-            // The frame is closed but its last bytes did not fit the caller's slice. Keep handing
-            // those out; starting the next frame before they leave would put its header in front
-            // of the previous frame's tail.
+            // The frame is closed but its last bytes did not fit the caller's slice. Only End and
+            // Flush may finish this tail; a Continue here would have to ignore the input, so it is
+            // refused instead. Starting the next frame before the tail leaves would also put its
+            // header in front of the previous frame's bytes.
+            if matches!(end, EndDirective::Continue) {
+                return Err(EncodingError::InvalidDirective(
+                    "Continue after End while the frame's tail is still buffered; call End or Flush until remaining == 0",
+                ));
+            }
             let written = self.inner.stream_drain_into(output);
             return Ok(StreamProgress {
                 read: 0,
                 written,
-                remaining: self.inner.stream_pending(),
+                remaining: self.inner.stream_output_pending(),
             });
         }
-        if self.inner.stream_finished() {
-            // `ZSTD_compressStream2` resets its session when `End` completes; the next call begins
-            // a new frame. `End` as that first call also pledges its input size, which is zero for
-            // the empty call and makes a single-segment content-size-zero header. A `Continue` or
-            // `Flush` leaves the size unknown, exactly as it does on a fresh encoder.
+        if self.inner.stream_finished() || self.inner.stream_not_started() {
+            // The first call of a frame decides the pledge, exactly as
+            // `ZSTD_CCtx_init_compressStream2` does:
+            //
+            // * `End` replaces whatever size was pledged with this call's input size. That is why
+            //   a one-shot `End` with a wrong pledge still succeeds, and why an empty `End` writes
+            //   a single-segment content-size-zero header. It applies after a completed frame too,
+            //   because `End` resets the session (`ZSTD_CCtx_reset(session_only)`).
+            // * `Continue`/`Flush` on a fresh encoder keep an explicit pledge; on a reset session
+            //   there is none left, so the size is unknown.
+            //
+            // The header goes into the encoder's own buffer and leaves with the first block; a
+            // short `Continue` or an empty `Flush` writes nothing at all.
             let src_size = match end {
                 EndDirective::End => Some(input.len() as u64),
-                EndDirective::Continue | EndDirective::Flush => None,
+                EndDirective::Continue | EndDirective::Flush => {
+                    if self.inner.stream_finished() {
+                        None
+                    } else {
+                        self.inner.pledged_size()
+                    }
+                }
             };
             self.inner.stream_restart(src_size)?;
-        } else if self.inner.stream_not_started() {
-            // Writes the header into the encoder's own buffer; it leaves with the first block, or
-            // with the drain below when no block is due yet.
-            self.inner.begin_frame()?;
-            // `begin_frame` starts a run with `job_is_last` clear, which is right for the first
+            // `stream_restart` starts a run with `job_is_last` clear, which is right for the first
             // of several ZSTDMT jobs and wrong for the one job this stream writes.
             if self.mt_layout {
                 self.inner.stream_mark_job_last();
             }
+            self.consumed = 0;
+        }
+        // The reference's pledge check, before the input is accepted: more than the pledge is
+        // refused immediately, and `End` must arrive at exactly the pledged total. A first `End`
+        // has just replaced the pledge with its own size, so it always passes this check.
+        if let Some(pledge) = self.inner.pledged_size() {
+            let total = self
+                .consumed
+                .checked_add(input.len() as u64)
+                .ok_or(EncodingError::SourceSize("Src size is incorrect"))?;
+            let wrong = match end {
+                EndDirective::End => total != pledge,
+                EndDirective::Continue | EndDirective::Flush => total > pledge,
+            };
+            if wrong {
+                return Err(EncodingError::SourceSize("Src size is incorrect"));
+            }
         }
         self.inner.stream_push(input);
         let read = input.len();
+        self.consumed += read as u64;
+
+        // Drain block output a previous call could not hand over before making another block. The
+        // reference does the same: while its output buffer is not empty, a new call flushes it and
+        // stops when the caller's slice fills, without compressing the input it was just given.
+        // The frame header stays behind: the reference holds it until the first block exists, so a
+        // short Continue or an empty Flush writes no bytes.
+        let mut written = self.inner.stream_drain_queued_into(output);
 
         let end_input = !matches!(end, EndDirective::Continue);
-        let mut written = 0usize;
-        loop {
+        while written < output.len() {
             // A block exists when the encoder has one to make: a full block's worth for `Continue`,
             // any buffered bytes for `Flush`, and for `End` a block even when nothing is left - an
             // empty last block is what closes a frame whose source ended on a block boundary.
@@ -245,21 +444,48 @@ impl CompressStream {
                 break;
             };
             let finished = self.inner.encode_block(block, last_block)?;
-            // Push it out before making another, so a small output slice is never overrun.
-            written += self.inner.stream_drain_into(&mut output[written..]);
             if finished {
+                // The checksum is appended to the same queue, so close the frame before draining:
+                // otherwise a large slice would leave four checksum bytes for an extra call.
                 self.inner.finish_frame()?;
-                break;
             }
-            if written == output.len() {
-                // Full: hand control back. The rest stays in the drain.
+            // Push it out before making another, so a small output slice is never overrun. This
+            // drain copies the frame header first, then the block (and the checksum, when last).
+            written += self.inner.stream_drain_into(&mut output[written..]);
+            if finished || written == output.len() {
                 break;
             }
         }
 
-        // The header, when no block was due, and any block output the slice could not take.
-        written += self.inner.stream_drain_into(&mut output[written..]);
-        let remaining = self.inner.stream_pending();
+        // The reference's return value is its unflushed output buffer. Reproduce that whenever
+        // there is output to drain. Only when the queue is empty is the buffered source counted:
+        // that is what keeps `remaining` non-zero for `End`/`Flush` when the input was accepted but
+        // not yet encoded, so a loop on `remaining` cannot stop before the frame is complete.
+        let queued = self.inner.stream_output_pending();
+        let remaining = match end {
+            // Buffered source is not owed on Continue, and neither is the held frame header.
+            EndDirective::Continue => queued,
+            // Flush owes its buffered source; with no source and no output it is already done.
+            EndDirective::Flush => {
+                if queued > 0 {
+                    queued
+                } else {
+                    self.inner.stream_buffered()
+                }
+            }
+            // End always owes an ending: at least an empty last block and the checksum until the
+            // frame is marked done. The `max(1)` covers the case where the caller's slice filled
+            // exactly as the previous block drained and no source is buffered.
+            EndDirective::End => {
+                if queued > 0 {
+                    queued
+                } else if self.inner.stream_finished() {
+                    0
+                } else {
+                    self.inner.stream_buffered().max(1)
+                }
+            }
+        };
         Ok(StreamProgress {
             read,
             written,

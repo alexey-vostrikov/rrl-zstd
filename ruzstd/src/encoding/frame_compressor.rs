@@ -150,6 +150,18 @@ pub(crate) struct FrameRun {
     /// 128 KiB. Holds the frame header until the first block is written, which is what the
     /// reference's single `write` per block does too.
     output: alloc::vec::Vec<u8>,
+    /// A frame header that cannot be serialized yet because the source size it must state is not
+    /// known until the first block has been read.
+    ///
+    /// A one-shot `End` in the reference overwrites the configured pledge with the size of the
+    /// input it was given, so a pledge smaller than the real source must not truncate it and a
+    /// pledge larger must not be written into the header. The blocking API reads a `Read` whose
+    /// length it cannot know in advance; deferring the header until the first block has been read
+    /// lets the one-shot path replace a wrong pledge before any block leaves.
+    pending_header: Option<FrameHeader>,
+    /// Whether the next frame header should be placed in [`Self::pending_header`] instead of
+    /// [`Self::output`]. Set by [`FrameCompressor::begin_frame_deferred`].
+    defer_header: bool,
     /// A block counter that exists only for the tree dump in instrumentation builds; in release it
     /// would be dead weight.
     #[cfg(feature = "instrumentation")]
@@ -174,6 +186,8 @@ impl Default for FrameRun {
             split_level: None,
             splitter: None,
             output: alloc::vec::Vec::new(),
+            pending_header: None,
+            defer_header: false,
             #[cfg(feature = "instrumentation")]
             block_index: 0,
         }
@@ -603,9 +617,13 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
     /// out ahead. It also caps the advertised window at the source size, because the decoder sizes
     /// its buffer from the header.
     ///
-    /// The size must be exact. A caller that passes a smaller number than it actually writes gets
-    /// a window too small for its own data, which the decoder will reject - the same contract the
-    /// reference states for `ZSTD_CCtx_setPledgedSrcSize`.
+    /// The size chooses the parameter row and the frame's advertised window. It is not allowed to
+    /// truncate the source: `try_compress` is the reference's one-shot `End`, and the reference
+    /// replaces the pledge with the input size it was actually given (scenario A/C in
+    /// `scripts/reference/pledge.c`). The header therefore states the real length, while the
+    /// parameters remain the ones chosen here - a source that differs from the pledge gets the
+    /// row and window of the pledged size, not of its own. The exact-size rule still applies to
+    /// the streaming API, where `Continue`/`Flush` establish the pledge before the total is known.
     pub fn with_source_size(compression_level: CompressionLevel, src_size: u64) -> Self {
         let parameters = crate::encoding::parameters::CompressionParameters::for_size(
             compression_level,
@@ -923,6 +941,15 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
         self.state.matcher.set_compressed_literals(enabled);
     }
 
+    /// The size the current frame was pledged, if any.
+    ///
+    /// The streaming API needs this to apply the reference's rule: a first `End` replaces the
+    /// pledge with its own input size, while a stream already initialized by a `Continue`/`Flush`
+    /// must match the original pledge exactly when `End` arrives.
+    pub(crate) fn pledged_size(&self) -> Option<u64> {
+        self.state.src_size
+    }
+
     /// The pledge for the *next* source, when one compressor is reused across sources of different
     /// lengths.
     ///
@@ -1092,6 +1119,13 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             .read_to_end(&mut input)
             .map_err(crate::encoding::EncodingError::Destination)?;
         let total = input.len();
+        // This path owns the whole source before it writes the first header, so it can apply the
+        // same one-shot rule as `try_compress_pledged`: the reference's first `End` replaces the
+        // pledge with the input size. `None` stays unknown - that is the frame a streaming caller
+        // with no size genuinely has, and changing it here would alter every stdin frame.
+        if self.state.src_size.is_some() {
+            self.state.src_size = Some(total as u64);
+        }
         let (job_size, overlap) = self.mt_plan();
         let mut offset = 0usize;
         let mut first = true;
@@ -1249,6 +1283,14 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         if self.mt_layout {
             return self.try_compress_mt();
         }
+        // A pledge on this path is overridden by the source's real size, exactly as
+        // `ZSTD_compressStream2` overwrites it when the first and only directive is `End`
+        // (`ZSTD_CCtx_init_compressStream2`: `if (endOp == ZSTD_e_end) pledgedSrcSize = inSize`).
+        // The old loop instead used the pledge as the end of the source, so a pledge shorter than
+        // the input silently dropped the rest and wrote `Ok`. See `try_compress_pledged`.
+        if self.state.src_size.is_some() {
+            return self.try_compress_pledged();
+        }
         self.begin_frame()?;
         // `None` cannot happen on this path - the blocking call always ends its input - so the loop
         // simply stops, which keeps a future change from silently writing a short frame.
@@ -1260,6 +1302,130 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         self.finish_frame()
     }
 
+    /// `try_compress` for a source whose size the caller pledged.
+    ///
+    /// The reference's one-shot `End` treats the pledge as a hint and writes the size of the input
+    /// it was actually given: `(100,90)` and `(10,90)` both produce a frame that says 90. A
+    /// `Read` does not announce its length, so the header is deferred until the first block has
+    /// been read. If that block already reveals the true end - the source fits in it, or it ran
+    /// past a shorter pledge - the real length is known and the whole source is re-blocked and
+    /// written with it.
+    ///
+    /// When the first block is full and the pledge has bytes left, the header must state the
+    /// pledge and the rest streams as before. A mismatch found only after that header has left
+    /// cannot be corrected; it is refused with the reference's `Src size is incorrect`. The
+    /// important half is that it is never silently truncated: the block loop keeps reading and the
+    /// final byte is probed, so a source that continues past the pledge is an error, not a short
+    /// frame returned as success.
+    fn try_compress_pledged(&mut self) -> Result<(), crate::encoding::EncodingError> {
+        const SRC_SIZE_INCORRECT: &str = "Src size is incorrect";
+        let pledge = self.state.src_size.expect("checked by the caller");
+        self.begin_frame_deferred()?;
+        let Some((first, first_is_last)) = self.read_block(true)? else {
+            // The blocking read never answers `None`; keep that as an error rather than a short
+            // frame if a future change breaks the invariant.
+            return Err(crate::encoding::EncodingError::SourceSize(
+                SRC_SIZE_INCORRECT,
+            ));
+        };
+
+        let first_len = first.len() as u64;
+        // The splitter's carry, if the first read produced one, is returned by the next
+        // `read_block` and counted there; adding it here would count it twice.
+        let mut total = first_len;
+        let mut probe = [0u8; 1];
+        let source = self
+            .uncompressed_data
+            .as_mut()
+            .expect("a source must be set before compressing");
+
+        if first_is_last {
+            // The first block ended the source, either because the `Read` returned zero or because
+            // the pledge ran out. Reading one more byte distinguishes those cases; a pledge that
+            // is larger than the source needs no probe, but the same read answers both.
+            let extra = source
+                .read(&mut probe)
+                .map_err(crate::encoding::EncodingError::Destination)?;
+
+            if extra == 0 {
+                // The source really ended here. `total` is its size, and the header - not yet
+                // emitted - can state it whether or not it matches the pledge.
+                if total != pledge {
+                    self.state.src_size = Some(total);
+                }
+                self.write_pending_header();
+                self.encode_block(first, true)?;
+                return self.finish_frame();
+            }
+
+            // The source outgrew the pledge at a point this one-shot call can still correct: no
+            // block has left yet. Read the rest (the probed byte is the first byte of it), then
+            // write the real size into the deferred header.
+            let mut rest = alloc::vec::Vec::from(&probe[..extra]);
+            source
+                .read_to_end(&mut rest)
+                .map_err(crate::encoding::EncodingError::Destination)?;
+            // Nothing has been encoded yet, so the first piece can be put back in front of the
+            // rest and the whole source re-blocked with the real size. Encoding the piece on its
+            // own first would cut a block at the old pledge and write a different frame from the
+            // reference's - measured on 100 bytes with a pledge of 90: two blocks and 74 bytes
+            // instead of one block and 21.
+            let mut all = first;
+            all.extend_from_slice(&rest);
+            let actual = all.len() as u64;
+            self.state.src_size = Some(actual);
+            self.write_pending_header();
+            self.frame.carried.clear();
+            self.frame.carried_last = false;
+            // Feed the already-read source through the streaming block loop, with `remaining`
+            // set to its length so an exact block multiple still marks the final block last and
+            // does not append an empty one.
+            self.frame.stream_mode = true;
+            self.frame.remaining = Some(actual);
+            self.frame.stream_in = all;
+            self.frame.stream_pos = 0;
+            while let Some((block, last_block)) = self.read_block_stream(true, true)? {
+                if self.encode_block(block, last_block)? {
+                    break;
+                }
+            }
+            self.frame.stream_mode = false;
+            return self.finish_frame();
+        }
+
+        // The first block was full and the pledge still has bytes left, so the header can state the
+        // pledge and the rest streams exactly as it used to. `remaining` is what makes the final
+        // block carry the last flag on an exact block boundary instead of appending an empty one.
+        self.write_pending_header();
+        self.encode_block(first, false)?;
+        while let Some((block, last_block)) = self.read_block(true)? {
+            total += block.len() as u64;
+            if last_block {
+                // The last block came either from end of file or from the pledge running out.
+                // Peeking one byte separates "the source ended here" from "there is more after
+                // the pledge". The header is already out, so a larger source cannot have its size
+                // stated; it is refused rather than silently truncated.
+                let extra = self
+                    .uncompressed_data
+                    .as_mut()
+                    .expect("a source must be set before compressing")
+                    .read(&mut probe)
+                    .map_err(crate::encoding::EncodingError::Destination)?;
+                if extra != 0 || total != pledge {
+                    return Err(crate::encoding::EncodingError::SourceSize(
+                        SRC_SIZE_INCORRECT,
+                    ));
+                }
+                self.encode_block(block, true)?;
+                return self.finish_frame();
+            }
+            self.encode_block(block, false)?;
+        }
+        Err(crate::encoding::EncodingError::SourceSize(
+            SRC_SIZE_INCORRECT,
+        ))
+    }
+
     /// Step one: reset the per-frame state and write the frame header.
     ///
     /// The reset lives here rather than in a constructor so a reused compressor starts clean. The
@@ -1267,7 +1433,46 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
     /// writes the header and the first block together: a separate `write_all` would put the same
     /// bytes on the wire in two calls.
     pub(crate) fn begin_frame(&mut self) -> Result<(), crate::encoding::EncodingError> {
+        self.begin_frame_inner(false)
+    }
+
+    /// Begin a frame whose header is serialized only once the first block's end is known.
+    ///
+    /// The blocking `try_compress` path uses this when the caller pledged a size: the reference's
+    /// one-shot `End` replaces that pledge with the size of the input it was given, so writing the
+    /// header before reading the source would state a size the source may not have.
+    fn begin_frame_deferred(&mut self) -> Result<(), crate::encoding::EncodingError> {
+        self.begin_frame_inner(true)
+    }
+
+    fn begin_frame_inner(&mut self, deferred: bool) -> Result<(), crate::encoding::EncodingError> {
+        self.frame.defer_header = deferred;
         self.begin_job(true, None, true)
+    }
+
+    /// Serialize a header that [`Self::begin_frame_deferred`] held back.
+    fn write_pending_header(&mut self) {
+        if let Some(mut header) = self.frame.pending_header.take() {
+            // The header was built before the first block, when the source size was still the
+            // caller's pledge. Rebuild the three fields that depend on it now that the real size
+            // (or the size this path decided to keep) is final.
+            let window_size = self.state.matcher.window_size();
+            let single_segment =
+                self.content_size && self.state.src_size.is_some_and(|size| size <= window_size);
+            header.frame_content_size = if self.content_size {
+                self.state.src_size
+            } else {
+                None
+            };
+            header.single_segment = single_segment;
+            header.window_size = if single_segment {
+                None
+            } else {
+                Some(window_size)
+            };
+            header.serialize(&mut self.frame.output);
+        }
+        self.frame.defer_header = false;
     }
 
     /// Start one frame or one ZSTDMT job.
@@ -1369,6 +1574,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         frame.remaining = self.state.src_size;
         frame.carried.clear();
         frame.carried_last = false;
+        frame.pending_header = None;
         frame.queued_from = 0;
         frame.savings = 0;
         // `stream_mode` is the caller's choice (`stream_start` sets it) and survives a frame
@@ -1427,7 +1633,11 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                     Some(window_size)
                 },
             };
-            header.serialize(&mut frame.output);
+            if frame.defer_header {
+                frame.pending_header = Some(header);
+            } else {
+                header.serialize(&mut frame.output);
+            }
         }
         frame.phase = FramePhase::Block;
         Ok(())
@@ -1880,13 +2090,23 @@ impl FrameCompressor<&'static [u8], alloc::vec::Vec<u8>, MatchGeneratorDriver> {
         self.frame.phase == FramePhase::Done
     }
 
-    /// Bytes the encoder holds: output it could not hand over yet, plus source no block has taken.
-    pub(crate) fn stream_pending(&self) -> usize {
-        let queued = self
-            .compressed_data
+    /// Block output the encoder has produced but not handed to the caller yet.
+    ///
+    /// This is the quantity `ZSTD_compressStream2` returns in single-threaded mode: its
+    /// `outBuffContentSize - outBuffFlushedSize`. Source that no block has taken is *not*
+    /// included, and neither is the frame header, which the reference keeps out of its output
+    /// buffer until the first block exists.
+    pub(crate) fn stream_output_pending(&self) -> usize {
+        self.compressed_data
             .as_ref()
-            .map_or(0, |queued| queued.len() - self.frame.queued_from);
-        queued + self.frame.output.len() + self.frame.stream_in.len() - self.frame.stream_pos
+            .map_or(0, |queued| queued.len() - self.frame.queued_from)
+    }
+
+    /// Everything the encoder holds: output still queued, the unattached frame header, and source
+    /// no block has taken.
+    pub(crate) fn stream_pending(&self) -> usize {
+        self.stream_output_pending() + self.frame.output.len() + self.frame.stream_in.len()
+            - self.frame.stream_pos
     }
 
     /// Copy out what the encoder has produced, up to `output`'s room, and return how much moved.
@@ -1902,10 +2122,21 @@ impl FrameCompressor<&'static [u8], alloc::vec::Vec<u8>, MatchGeneratorDriver> {
             self.frame.output.drain(..take);
             written += take;
         }
+        written + self.stream_drain_queued_into(&mut output[written..])
+    }
+
+    /// Copy out only block output, leaving the frame header in `frame.output`.
+    ///
+    /// The reference holds the frame header until the first block exists and flushes them
+    /// together; a short `Continue` or an empty `Flush` produces no bytes at all. [`Self::stream_drain_into`]
+    /// is the after-a-block drain, which copies the header first; this one is for an earlier call's
+    /// queued blocks, where the header has already gone with the first of them.
+    pub(crate) fn stream_drain_queued_into(&mut self, output: &mut [u8]) -> usize {
+        let mut written = 0;
         if let Some(queued) = self.compressed_data.as_mut() {
             let from = self.frame.queued_from;
-            let take = (queued.len() - from).min(output.len() - written);
-            output[written..written + take].copy_from_slice(&queued[from..from + take]);
+            let take = (queued.len() - from).min(output.len());
+            output[..take].copy_from_slice(&queued[from..from + take]);
             self.frame.queued_from += take;
             written += take;
             // Only when everything has been handed over is the buffer emptied; until then the

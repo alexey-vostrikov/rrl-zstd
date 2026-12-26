@@ -8,7 +8,7 @@
 //! <https://github.com/facebook/zstd/tree/dev/lib/dictBuilder>
 
 use super::DictParams;
-use crate::dictionary::frequency::estimate_frequency;
+use crate::dictionary::frequency::WindowIndex;
 use core::convert::TryInto;
 use std::collections::HashMap;
 use std::vec::Vec;
@@ -65,23 +65,23 @@ pub struct Context {
 /// Returns the highest scoring segment of one epoch.
 ///
 /// `epoch` is the slice of the collection being mined - its `segment_size` chunks are the
-/// candidates. `collection_sample` is the representative sample the k-mers are scored against;
+/// candidates. `sample` is the representative sample the k-mers are scored against, already indexed;
 /// the two are different buffers, and passing the sample as the epoch (or the reverse) makes the
 /// choice degenerate.
 pub fn pick_best_segment(
     params: &DictParams,
     ctx: &mut Context,
     epoch: &'_ [u8],
-    collection_sample: &[u8],
+    sample: &WindowIndex,
 ) -> Segment {
     let mut segments = epoch.chunks(params.segment_size as usize);
     let first = segments.next().expect("an epoch is at least one segment");
     let mut best_segment: &[u8] = first;
-    let mut top_segment_score: usize = score_segment(ctx, collection_sample, first);
+    let mut top_segment_score: usize = score_segment(ctx, sample, first);
     // Score the remaining segments, keeping the best one. The first is scored up front so the
     // borrow of `epoch` that names the winner does not fight with the iterator.
     for segment in segments {
-        let segment_score = score_segment(ctx, collection_sample, segment);
+        let segment_score = score_segment(ctx, sample, segment);
         if segment_score > top_segment_score {
             best_segment = segment;
             top_segment_score = segment_score;
@@ -96,8 +96,10 @@ pub fn pick_best_segment(
 
 /// Given a segment, compute the score (or usefulness) of that segment against the entire epoch.
 ///
-/// `score_segment` modifies `ctx.frequencies`.
-fn score_segment(ctx: &mut Context, collection_sample: &[u8], segment: &[u8]) -> usize {
+/// `score_segment` modifies `ctx.frequencies`. The sample is passed as an index rather than as
+/// bytes: the count of a k-mer in it is a lookup, where scanning it per k-mer made a real sample
+/// set take minutes.
+fn score_segment(ctx: &mut Context, sample: &WindowIndex, segment: &[u8]) -> usize {
     let mut segment_score = 0;
     // Determine the score of each overlapping k-mer
     for window in segment.windows(K) {
@@ -106,7 +108,7 @@ fn score_segment(ctx: &mut Context, collection_sample: &[u8], segment: &[u8]) ->
         if ctx.frequencies.contains_key(kmer) {
             continue;
         }
-        let kmer_score = estimate_frequency(kmer, collection_sample);
+        let kmer_score = sample.count(kmer);
         ctx.frequencies.insert(*kmer, kmer_score);
         segment_score += kmer_score;
     }

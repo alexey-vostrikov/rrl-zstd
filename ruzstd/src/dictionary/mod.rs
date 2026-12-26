@@ -26,6 +26,7 @@ mod cover;
 mod frequency;
 mod reservoir;
 
+use crate::dictionary::frequency::WindowIndex;
 use crate::dictionary::reservoir::create_sample;
 use alloc::vec;
 use core::cmp::Reverse;
@@ -170,6 +171,10 @@ pub fn create_raw_dict_from_source<R: io::Read, W: io::Write>(
     );
     vprintln!("create_dict: creating {sample_size} byte sample of collection");
     let collection_sample = create_sample(&mut collection.as_slice(), sample_size);
+    // The sample is indexed once: every k-mer's count in it is then a lookup. Without this the
+    // builder scanned the whole sample per k-mer, which is quadratic in the collection size -
+    // measured at 272 s for 50 files of 64 KB against 4 s for five, i.e. unusable on a real set.
+    let sample_index = WindowIndex::new(&collection_sample, K);
 
     // A collection of segments to be used in the final dictionary.
     //
@@ -198,7 +203,7 @@ pub fn create_raw_dict_from_source<R: io::Read, W: io::Write>(
     let max_segments = usize::max(1, dict_size / params.segment_size as usize);
     for epoch in collection.chunks(epoch_size) {
         epoch_counter += 1;
-        let best_segment = pick_best_segment(&params, &mut ctx, epoch, &collection_sample);
+        let best_segment = pick_best_segment(&params, &mut ctx, epoch, &sample_index);
         vprintln!(
             "\tcreate_dict: epoch {epoch_counter}/{num_epochs} has best segment score {}",
             best_segment.score

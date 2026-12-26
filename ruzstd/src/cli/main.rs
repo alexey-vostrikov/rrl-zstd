@@ -163,6 +163,19 @@ fn main() -> ExitCode {
         jobs = expand_inputs(&jobs, options.force, options.quiet);
     }
 
+    // `--train` writes one file from many inputs, so it is not a job in the loop below: the
+    // reference handles it in `zstdcli.c` before any per-file work, and so does this. The name list
+    // is already expanded, because `setup_once` trains with `-r files`.
+    if options.mode == Mode::Train {
+        // Standard input is not a sample: with no names the set is empty, which is `no-inputs.sh`.
+        let names: Vec<PathBuf> = if options.files.is_empty() {
+            Vec::new()
+        } else {
+            jobs
+        };
+        return train(&options, &names);
+    }
+
     // `--exclude-compressed`: an input that is already a frame is skipped rather than compressed
     // again, which is what keeps `x.zst` from becoming `x.zst.zst`.
     if options.exclude_compressed && options.mode == Mode::Compress {
@@ -716,6 +729,163 @@ fn transfer_stat(pinned: Option<&PinnedDir>, path: &Path, origin: &Origin) -> Re
     Ok(())
 }
 
+/// `SAMPLESIZE_MAX` (`dibio.c:46`): the most one file contributes when it is one sample.
+///
+/// The reference truncates a larger file rather than refusing it, and says so at level 2 when the
+/// file is more than twice the limit.
+const SAMPLE_MAX_BYTES: u64 = 128 * 1024;
+
+/// `MAX_SAMPLES_SIZE` (`dibio.c:53`): the whole training set is capped at 2 GB.
+const TRAINING_BYTES_MAX: u64 = 2 * 1024 * 1024 * 1024;
+
+/// `MIN((size_t)INT_MAX, (size_t)-1 / sizeof(size_t))` (`dibio.c:274`): the count has to fit both
+/// an `int` and a `size_t` array allocation.
+const SAMPLES_MAX: u64 = i32::MAX as u64;
+
+/// `dibio.c:379`: fewer samples than this is refused, not warned about.
+const MIN_SAMPLES: u64 = 5;
+
+/// `--train`: build a dictionary from the sample set and write it where `-o` said.
+///
+/// The reference's three trainers - fastCover, COVER and legacy - all sit behind the same sample
+/// walk in `programs/dibio.c`, and so does this: the counting, the two refusals and their wording
+/// are the reference's, and only the trainer itself is this crate's own
+/// (`dictionary::create_raw_dict_from_source`, an LMC raw-content builder). That difference is
+/// stated at level 2 rather than hidden, because it is the one thing here that is not a port.
+fn train(options: &Options, names: &[PathBuf]) -> ExitCode {
+    let training = options
+        .training()
+        .expect("Mode::Train and Options::training go together");
+    let level = options.display_level();
+    // One file per sample, or chunks of `--split` bytes. `chunk` of zero means "one file per
+    // sample", which is what the reference's `chunkSize ? … : 1` says.
+    let chunk = training
+        .split
+        .filter(|size| *size > 0)
+        .map(|size| size as u64);
+
+    let mut samples: u64 = 0;
+    let mut total: u64 = 0;
+    for path in names {
+        // `DiB_getFileSize`: a size that cannot be read is negative there, and zero is an empty
+        // file. Both are skipped - at level 3, because a training set routinely holds a stray empty
+        // file and warning about it would drown the real messages.
+        let size = match std::fs::metadata(path) {
+            Ok(meta) => meta.len(),
+            Err(_) => {
+                if level >= 3 {
+                    eprintln!(
+                        "Sample file '{}' is unreadable or stat failed, skipping...",
+                        path.display()
+                    );
+                }
+                continue;
+            }
+        };
+        if size == 0 {
+            if level >= 3 {
+                eprintln!(
+                    "Sample file '{}' has zero size, skipping...",
+                    path.display()
+                );
+            }
+            continue;
+        }
+        let count = match chunk {
+            // `(fileSize - 1) / chunkSize + 1`: the last partial chunk counts, without overflowing
+            // the numerator the way `ceil(fileSize / chunkSize)` would.
+            Some(width) => (size - 1) / width + 1,
+            None => 1,
+        };
+        if count > SAMPLES_MAX - samples {
+            eprintln!("Error 14 : too many samples for dictionary training");
+            return ExitCode::from(14);
+        }
+        samples += count;
+        total += match chunk {
+            Some(_) => size,
+            None => size.min(SAMPLE_MAX_BYTES),
+        };
+    }
+
+    if samples < MIN_SAMPLES {
+        if level >= 2 {
+            eprintln!("!  Warning : nb of samples too low for proper processing !");
+            eprintln!("!  Please provide _one file per sample_.");
+            eprintln!("!  Alternatively, split file(s) into fixed-size samples, with --split=#");
+        }
+        eprintln!("Error 14 : nb of samples too low");
+        return ExitCode::from(14);
+    }
+    if total < training.max_dict_size as u64 * 8 && level >= 2 {
+        eprintln!("!  Warning : data size of samples too small for target dictionary size ");
+        eprintln!("!  Samples should be about 100x larger than target dictionary size ");
+    }
+
+    // The set the builder sees: each file's first `SAMPLE_MAX_BYTES`, or the file whole when it is
+    // being cut into chunks, capped by the run's memory limit and the reference's 2 GB ceiling.
+    let mut budget = total.min(TRAINING_BYTES_MAX);
+    if let Some(limit) = options.memory_limit {
+        budget = budget.min(u64::from(limit));
+    }
+    let mut collection: Vec<u8> = Vec::with_capacity(budget.min(64 * 1024 * 1024) as usize);
+    for path in names {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let take = match chunk {
+            Some(_) => bytes.len(),
+            None => bytes.len().min(SAMPLE_MAX_BYTES as usize),
+        };
+        let room = budget.saturating_sub(collection.len() as u64) as usize;
+        collection.extend_from_slice(&bytes[..take.min(room).min(bytes.len())]);
+        if collection.len() as u64 >= budget {
+            break;
+        }
+    }
+    if level >= 2 {
+        eprintln!(
+            "!  Warning : the trainer is this crate's own (LMC raw content), not the reference's \
+             {:?} trainer; the dictionary is usable but its bytes are not the reference's ",
+            training.trainer
+        );
+        // `--dictID` is written into the header of a *formatted* dictionary. This builder produces
+        // raw content, which has no header at all - so the id has nowhere to go, and saying so is
+        // better than accepting the key and dropping it.
+        if let Some(id) = training.dict_id {
+            eprintln!(
+                "!  Warning : a raw-content dictionary has no header, so --dictID={id} is not \
+                 written into it "
+            );
+        }
+    }
+
+    let mut dictionary: Vec<u8> = Vec::new();
+    ruzstd::dictionary::create_raw_dict_from_source(
+        collection.as_slice(),
+        collection.len(),
+        &mut dictionary,
+        training.max_dict_size,
+    );
+
+    let name = options
+        .output
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("dictionary"));
+    if let Err(error) = std::fs::write(&name, &dictionary) {
+        eprintln!("zstd: {}: {} ", name.display(), strerror(&error));
+        return ExitCode::from(1);
+    }
+    if level >= 2 {
+        eprintln!(
+            "Save dictionary of size {} into file {} ",
+            dictionary.len(),
+            name.display()
+        );
+    }
+    ExitCode::SUCCESS
+}
+
 /// One input file, or standard input.
 fn run_one(
     options: &Options,
@@ -763,6 +933,9 @@ fn run_one(
         Mode::Test => decompress(options, input, reader, true, pinned.as_ref()),
         // Unreachable: `main` handles `-l` before it walks the inputs.
         Mode::List => Ok(Counts::default()),
+        // Unreachable: `main` handles `--train` before it walks the inputs, because one dictionary
+        // is written for the whole run rather than one output per input.
+        Mode::Train => Ok(Counts::default()),
         Mode::Help | Mode::FullHelp | Mode::Version => Ok(Counts::default()),
     }
 }
@@ -1643,10 +1816,13 @@ fn report_multiple(options: &Options, processed: u32, totals: Counts) {
     if processed == 0 || options.file_count <= 1 {
         return;
     }
-    // The run-level summary answers to the display level alone. Borrowing a file's name here was
-    // wrong: the "is the output standard output" adjustment is about the data stream, and a run of
-    // several files has no single one to ask about.
-    let level = options.display_level();
+    // The run-level summary answers to the display level alone, but that level is lowered once for
+    // the whole run when the output is standard output (`zstdcli.c:1596`: `hasStdout &&
+    // g_displayLevel==2 -> 1`). Using the per-file level here was wrong in the other direction: it
+    // asked about one file's destination and silenced the summary whenever *that* file happened to
+    // go to stdout. `pass-through.sh` caught it - `zstd -dcf a b` printed `2 files decompressed`
+    // where the reference prints nothing.
+    let level = run_level(options);
     if !summary_enabled(options, level) {
         return;
     }
@@ -1701,6 +1877,21 @@ fn writes_to_stdout(options: &Options, input: &Path) -> bool {
 fn effective_level(options: &Options, input: &Path) -> i16 {
     let level = options.display_level();
     if writes_to_stdout(options, input) && level == 2 {
+        1
+    } else {
+        level
+    }
+}
+
+/// The display level of the run as a whole: `zstdcli.c:1596` lowers level 2 to 1 once, when the
+/// `-o`/`-c` target is standard output.
+///
+/// This differs from `effective_level` in what it asks about: that one asks where *this file's*
+/// bytes go - a bare `zstd -d x.zst` writes to a file while standard input writes to the console -
+/// and this one asks what the command line named, which is what the reference's `hasStdout` means.
+fn run_level(options: &Options) -> i16 {
+    let level = options.display_level();
+    if options.to_stdout && level == 2 {
         1
     } else {
         level

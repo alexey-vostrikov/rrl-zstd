@@ -369,11 +369,14 @@ mod tests {
                 &[0x28, 0xB5, 0x2F, 0xFD, 0x23, 0x78, 0x56, 0x34, 0x12, 0x05],
                 10,
             ),
-            // Window descriptor: exponent in bits 7..3, mantissa always zero here. A request for
-            // 1024 is rounded up to 2048, which is the `else { 1 }` arm of the exponent: the
-            // format's minimum window is 1 KiB and exponent zero would claim less.
+            // Window descriptor: exponent in bits 7..3, mantissa always zero - the reference never
+            // writes one, because its window is a power of two.
             (
-                "window 1024 rounds up to 2048",
+                // The reference writes `(windowLog - 10) << 3` with no mantissa, so a 1 KiB window
+                // is exponent 0 - `0x00`. This case used to assert `0x08` (2048) on the reasoning
+                // that "1 KiB is the format's minimum, zero would claim less"; zero claims exactly
+                // 1024, which is what `--size-hint=1024` produces in the reference.
+                "window 1024 is exponent zero",
                 FrameHeader {
                     frame_content_size: None,
                     single_segment: false,
@@ -381,7 +384,7 @@ mod tests {
                     dictionary_id: None,
                     window_size: Some(1024),
                 },
-                &[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x08],
+                &[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00],
                 6,
             ),
             (
@@ -460,11 +463,13 @@ mod tests {
             );
 
             // Without a single segment the window comes from the descriptor, and it is rounded up
-            // to a power of two because the mantissa is never written.
+            // to a power of two because the mantissa is never written. The floor is the format's
+            // 1 KiB, not 2 KiB: a 1024-byte window now serializes as exponent zero and parses back
+            // as 1024, so a `.max(2048)` here was compensating for the encoder's old rounding.
             let expected_window = if single_segment {
                 frame_content_size.unwrap_or(0)
             } else {
-                window_size.expect("window").next_power_of_two().max(2048)
+                window_size.expect("window").next_power_of_two().max(1024)
             };
             assert_eq!(
                 expected_window,

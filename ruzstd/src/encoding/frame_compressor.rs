@@ -1214,8 +1214,87 @@ mod tests {
         // Pinned: with the block-relative cursor this input compressed to a frame that the debug
         // assertion in `debug_check_match` rejects outright ("match at offset … does not describe
         // the data"), and in a release build to one whose second block is written from the wrong
-        // positions. 10 613 is what the corrected conversion produces.
-        assert_eq!(10_613, output.len(), "frame size of the chained path");
+        // positions. 10 613 was the corrected conversion's own size; 10 612 is what the reference
+        // binary emits for the same input at level 5 with the row finder off, and the two frames
+        // now compare byte for byte.
+        assert_eq!(10_612, output.len(), "frame size of the chained path");
+    }
+
+    /// Frames the reference binary writes, pinned byte for byte.
+    ///
+    /// Every other test in this file checks this crate against itself - a round trip, a size, a
+    /// digest of its own output. Those cannot see a matcher that is wrong in the same way
+    /// everywhere, and two such differences survived a green suite: the frame's first block used
+    /// to be emitted as RLE, and the search used to start at the first byte instead of the second.
+    /// These four inputs are short enough to carry the reference's bytes verbatim, and they are the
+    /// shapes that exposed both: one identical byte, a run of ten thousand, and a short periodic
+    /// text at the levels whose strategies differ (greedy, lazy, btlazy2).
+    ///
+    /// The bytes come from `zstd --single-thread -<level>` of the 1.6.0 reference, with the source
+    /// size known - which is why the compressor is built with `with_source_size`.
+    #[test]
+    fn the_frames_match_the_reference_byte_for_byte() {
+        fn frame(data: &[u8], level: i32) -> Vec<u8> {
+            let mut output = Vec::new();
+            let mut compressor = FrameCompressor::with_source_size(
+                super::CompressionLevel::numeric(level),
+                data.len() as u64,
+            );
+            compressor.set_source(data);
+            compressor.set_drain(&mut output);
+            compressor.compress();
+            output
+        }
+
+        const PERIODIC: &[u8] = b"aaaaabaaaaabaaaaabaaaaab";
+
+        // Reference: 28b52ffd24186d000018616261030029074020816303885a5dbd
+        assert_eq!(
+            "28b52ffd24186d000018616261030029074020816303885a5dbd",
+            frame(PERIODIC, 4)
+                .iter()
+                .map(|b| alloc::format!("{b:02x}"))
+                .collect::<alloc::string::String>(),
+            "level 4 (greedy) on periodic input"
+        );
+        // Reference: 28b52ffd24185500001061620200292e58ee0a885a5dbd
+        assert_eq!(
+            "28b52ffd24185500001061620200292e58ee0a885a5dbd",
+            frame(PERIODIC, 5)
+                .iter()
+                .map(|b| alloc::format!("{b:02x}"))
+                .collect::<alloc::string::String>(),
+            "level 5 (lazy) on periodic input"
+        );
+        // Reference: 28b52ffd2418650000306161616161620100f14a11885a5dbd
+        assert_eq!(
+            "28b52ffd2418650000306161616161620100f14a11885a5dbd",
+            frame(PERIODIC, 9)
+                .iter()
+                .map(|b| alloc::format!("{b:02x}"))
+                .collect::<alloc::string::String>(),
+            "level 9 (btlazy2) on periodic input"
+        );
+
+        let zeros = alloc::vec![0u8; 10_000];
+        // Reference: 28b52ffd6410264d0000080001000c07de09010144e310
+        assert_eq!(
+            "28b52ffd6410264d0000080001000c07de09010144e310",
+            frame(&zeros, 5)
+                .iter()
+                .map(|b| alloc::format!("{b:02x}"))
+                .collect::<alloc::string::String>(),
+            "level 5 (lazy) on 10 000 zeros"
+        );
+        // Reference: 28b52ffd6410264d000010000001000b8707580144e310
+        assert_eq!(
+            "28b52ffd6410264d000010000001000b8707580144e310",
+            frame(&zeros, 9)
+                .iter()
+                .map(|b| alloc::format!("{b:02x}"))
+                .collect::<alloc::string::String>(),
+            "level 9 (btlazy2) on 10 000 zeros"
+        );
     }
 
     /// A source larger than eight blocks must not trip the window guard.

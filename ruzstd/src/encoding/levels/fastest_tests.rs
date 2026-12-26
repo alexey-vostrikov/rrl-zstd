@@ -41,9 +41,17 @@ fn block_types_are_chosen_per_block() {
     let kinds = block_types(&frame);
 
     assert_eq!(kinds.len(), 3, "expected three blocks, got {kinds:?}");
-    assert_eq!(kinds[0], BlockKind::Rle, "the zero run should be RLE");
+    assert_eq!(
+        kinds[0],
+        BlockKind::Compressed,
+        "the first block must not be RLE"
+    );
     assert_eq!(kinds[1], BlockKind::Raw, "random bytes should stay raw");
     assert_eq!(kinds[2], BlockKind::Compressed, "text should compress");
+    assert!(
+        !kinds.contains(&BlockKind::Rle),
+        "a zero run must not be RLE when it is the frame's first block"
+    );
 
     // And the frame still describes the input exactly.
     extern crate std;

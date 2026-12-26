@@ -751,7 +751,11 @@ mod tests {
     /// window only in the larger cases but already beyond what a 512-byte matcher would find.
     #[test]
     fn sequences_match_the_reference() {
-        let data = repeating_input(16384);
+        // The two reserved bytes every frame carries in front of its window: positions below
+        // `WINDOW_START_INDEX` are not data, and the LDM's low bound starts there. Without them
+        // this call describes a frame shape the compressor never produces.
+        let mut data = alloc::vec![0u8; crate::encoding::match_generator::WINDOW_START_INDEX];
+        data.extend_from_slice(&repeating_input(16384));
         let params = LdmParams {
             window_log: 18,
             hash_log: 11,
@@ -760,7 +764,12 @@ mod tests {
             bucket_size_log: 4,
         };
         let mut state = LdmState::new(params);
-        let seqs = state.generate(&data, 0, 0, data.len());
+        let seqs = state.generate(
+            &data,
+            0,
+            crate::encoding::match_generator::WINDOW_START_INDEX,
+            data.len(),
+        );
 
         let got: Vec<(u32, u32, u32)> = seqs
             .iter()

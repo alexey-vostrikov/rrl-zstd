@@ -1,0 +1,1062 @@
+//! The v0.2/v0.3 legacy decoders.
+//!
+//! v0.2 and v0.3 are the same format. The normalised diff of the reference's `zstd_v02.c` and
+//! `zstd_v03.c` is 22 meaningful lines, and only two of them change decoding behaviour:
+//!
+//! * v0.2 rejects a zero sequence offset (`if (sequence.offset == 0) return ERROR(...)`); v0.3 has
+//!   no such check.
+//! * v0.2 starts `seqState.prevOffset` at 1; v0.3 starts it at 4 (`sequence.offset = 4` as well).
+//!   These are the first and second entries of the v1.x `INITIAL_REP_OFFSETS = [1, 4, 8]`.
+//!
+//! Everything version-specific is therefore a field of [`LegacyFormatParams`], selected once by
+//! [`params_for`]. The frame loop below is one loop for both versions: header, then blocks, then
+//! the literals and sequence sections of a compressed block, then output. There is no
+//! `if version == ...` anywhere in it.
+//!
+//! ## What is shared with v1.x and what is not
+//!
+//! The text of the reference's v0.2 decoder has only 2-8% in common with our v1.x decoder, so this
+//! is a separate decoder, not a branch in the v1.x one. The entropy primitives *are* shared: an FSE
+//! table description and a Huffman table description use the same wire format in v0.2/v0.3 as in
+//! v1.x, so [`FSETable`] and [`HuffmanTable`] are reused for what they describe. Their *readers*
+//! are not all interchangeable: the old Huffman weight stream ends on the FSE state becoming zero
+//! rather than on the v1.x "bits exhausted" rule, so that small loop is written here. The block
+//! header, literals header, the sequence section's `dumps` field and the sequence bitstream are
+//! the old format and are decoded here.
+//!
+//! ## Silent corners of the old format
+//!
+//! * A compressed block's first byte selects the literals spelling with its low two bits:
+//!   `0`/`3` Huffman, `1` raw, `2` RLE. The Huffman literal header is five bytes, not the v1.x
+//!   variable header.
+//! * A block header is 24 bits little-endian: the top two bits are the type and the low 21 bits are
+//!   the size (`in[2] + in[1]<<8 + (in[0]&7)<<16`).
+//! * The sequence section's dump length has a pre-1.0 encoding: bit 1 of the control byte selects
+//!   a 16-bit length in the next two bytes, otherwise the second byte is the low eight bits and
+//!   bit 0 of the control byte is the ninth.
+//!
+//! ## Reserved room for later versions
+//!
+//! The v0.5 sequence count is one byte and v0.6/v0.7 escape it with `0x7F`/`0xFF`; v0.7 also shares
+//! a Huffman table between blocks. [`NbSeqSchema`] and [`HuffmanTableScope`] name those shapes now,
+//! so adding a version is a new row in [`params_for`] plus the arm that implements its schema, not
+//! a new frame loop.
+use crate::bit_io::BitReaderReversed;
+use crate::decoding::errors::{LegacyDecodeError as Error, LegacyFrameSection as Section};
+use crate::fse::FSETable;
+use crate::huff0::{HuffmanDecoder, HuffmanTable};
+use crate::io::{ErrorKind, Read};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use super::frame::FrameFormat;
+
+/// The reference's `BLOCKSIZE` (`zstd_v02.c`): a legacy block's regenerated size is at most this.
+const LEGACY_BLOCK_SIZE: usize = 128 * 1024;
+/// The reference's `MaxLL`.
+const MAX_LITERAL_LENGTH: usize = 63;
+/// The reference's `MaxML`.
+const MAX_MATCH_LENGTH: usize = 127;
+/// The reference's `MINMATCH`.
+const MIN_MATCH: usize = 4;
+/// `MIN_CBLOCK_SIZE` in `zstd_v02.c`: `3 + (2 + 2 + 3 + 1)`.
+const MIN_COMPRESSED_BLOCK: usize = 11;
+/// `MaxOff` in `zstd_v02.c`.
+const MAX_OFFSET_CODE: u8 = 31;
+
+/// `offsetPrefix[]` in `ZSTD_decodeSequence` (`zstd_v02.c:2640`).
+///
+/// Entries 0, 27..=31 are never used to build an offset: code 0 means "repeat the previous
+/// offset", and codes 27..=31 are outside the reference's `MaxOff`. They are kept at the
+/// reference's values so an out-of-range code cannot index a shorter array.
+const OFFSET_PREFIX: [usize; 32] = [
+    1, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072,
+    262144, 524288, 1048576, 2097152, 4194304, 8388608, 16777216, 33554432, 1, 1, 1, 1, 1,
+];
+
+/// How a legacy frame spells its sequence count.
+///
+/// v0.2/v0.3 write a little-endian `u16`. v0.5 writes one byte. v0.6/v0.7 use `0x7F`/`0xFF` as
+/// escape markers for larger counts. Only [`Self::U16Le`] is reachable from a supported version
+/// today; the other variants reserve the place in the parameter structure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NbSeqSchema {
+    /// Two-byte little-endian count (v0.2, v0.3).
+    U16Le,
+    /// One byte, 255 escapes (v0.5). Not implemented: no supported version uses it.
+    #[allow(dead_code)]
+    OneByte,
+    /// `0x7F`/`0xFF` escape markers (v0.6, v0.7). Not implemented.
+    #[allow(dead_code)]
+    EscapedMarker,
+}
+
+/// How long a Huffman table lives in a legacy frame.
+///
+/// v0.2/v0.3 describe a fresh table in every compressed block. v0.7 can carry a table in the frame
+/// context and let later blocks reuse it. Only [`Self::PerBlock`] is reachable today; the other
+/// variant reserves the place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HuffmanTableScope {
+    /// The table is built from the literals header of every compressed block.
+    PerBlock,
+    /// A table from the frame context is shared by later blocks (v0.7). Not implemented.
+    #[allow(dead_code)]
+    FrameContext,
+}
+
+/// Everything that differs between the legacy versions this decoder understands.
+///
+/// The decoder takes this structure, never a version number: adding a version means adding a row
+/// to [`params_for`] and, if it uses a new schema, implementing that schema's arm. The frame loop,
+/// block loop and sequence execution do not change.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LegacyFormatParams {
+    /// `seqState.prevOffset` before the first sequence of a compressed block.
+    ///
+    /// v0.2: 1 (`INITIAL_REP_OFFSETS[0]`); v0.3: 4 (`INITIAL_REP_OFFSETS[1]`).
+    pub initial_prev_offset: usize,
+    /// Whether a sequence whose computed offset is zero is an error.
+    ///
+    /// v0.2: true. v0.3: false (the reference simply copies from the output cursor).
+    pub reject_zero_offset: bool,
+    /// The sequence-count spelling this version uses.
+    pub nb_seq_schema: NbSeqSchema,
+    /// The lifetime of the Huffman table this version uses.
+    pub huffman_table_scope: HuffmanTableScope,
+}
+
+/// Parameters of v0.2 `0xFD2FB522`.
+pub(crate) const V02_PARAMS: LegacyFormatParams = LegacyFormatParams {
+    initial_prev_offset: 1,
+    reject_zero_offset: true,
+    nb_seq_schema: NbSeqSchema::U16Le,
+    huffman_table_scope: HuffmanTableScope::PerBlock,
+};
+
+/// Parameters of v0.3 `0xFD2FB523`.
+pub(crate) const V03_PARAMS: LegacyFormatParams = LegacyFormatParams {
+    initial_prev_offset: 4,
+    reject_zero_offset: false,
+    nb_seq_schema: NbSeqSchema::U16Le,
+    huffman_table_scope: HuffmanTableScope::PerBlock,
+};
+
+/// The one version-selection point of the legacy decoder.
+///
+/// `None` means the format is either current v1.x/magicless (the caller keeps its own path) or a
+/// legacy version this build does not decode (the caller reports `UnsupportedLegacyVersion`).
+/// A new legacy version is one row here.
+pub(crate) fn params_for(format: FrameFormat) -> Option<&'static LegacyFormatParams> {
+    Some(match format {
+        FrameFormat::V02 => &V02_PARAMS,
+        FrameFormat::V03 => &V03_PARAMS,
+        _ => return None,
+    })
+}
+
+/// A decoded legacy frame, held whole.
+///
+/// Legacy frames have no content size and no window descriptor, and a match may refer to any byte
+/// decoded earlier in the frame. Keeping the frame's output is therefore the simplest faithful
+/// history; the chunk API below serves it out in pieces. v0.2/v0.3 frames are small (the format
+/// predates long-distance matching), and this is a skeleton for the later legacy versions rather
+/// than a claim that every future one should be buffered this way.
+pub(crate) struct DecodedLegacyFrame {
+    pub output: Vec<u8>,
+    pub bytes_read: u64,
+    pub blocks: usize,
+}
+
+/// Decode one v0.2/v0.3 frame.
+///
+/// `magic` is the four bytes already read by the caller's version dispatch; `source` starts at the
+/// first block header. The header stage validates that the magic is the one belonging to `format`,
+/// then the single loop reads block headers, block bodies, and for compressed bodies the literals
+/// and sequence sections. The version-specific parts come from `params`.
+pub(crate) fn decode_frame(
+    magic: [u8; 4],
+    mut source: impl Read,
+    format: FrameFormat,
+    params: &'static LegacyFormatParams,
+) -> Result<DecodedLegacyFrame, Error> {
+    // Header stage: the legacy header is exactly the magic. `detect_format` has already chosen the
+    // version; this is the second half of the same statement, so a caller cannot hand v0.3 bytes to
+    // the v0.2 parameters by accident.
+    let magic_number = u32::from_le_bytes(magic);
+    if Some(magic_number) != format.magic_number() {
+        return Err(Error::Corrupt {
+            block_index: 0,
+            offset: 0,
+            reason: "magic number does not match the selected legacy format",
+        });
+    }
+
+    let mut output = Vec::new();
+    let mut bytes_read = 4u64;
+    let mut block_index = 0usize;
+
+    loop {
+        let mut header = [0u8; 3];
+        read_exact(
+            &mut source,
+            &mut header,
+            Section::BlockHeader,
+            block_index,
+            bytes_read,
+        )?;
+        bytes_read += 3;
+
+        let block_type = header[0] >> 6;
+        let content_size =
+            header[2] as usize + ((header[1] as usize) << 8) + (((header[0] & 7) as usize) << 16);
+        if content_size > LEGACY_BLOCK_SIZE {
+            return Err(Error::Corrupt {
+                block_index,
+                offset: bytes_read - 3,
+                reason: "block size exceeds the legacy 128 KiB limit",
+            });
+        }
+        let block_output_start = output.len();
+
+        match block_type {
+            // bt_compressed
+            0 => {
+                let body_offset = bytes_read;
+                let mut body = vec![0u8; content_size];
+                read_exact(
+                    &mut source,
+                    &mut body,
+                    Section::BlockBody,
+                    block_index,
+                    body_offset,
+                )?;
+                bytes_read += content_size as u64;
+                decode_compressed_block(&body, &mut output, params, block_index, body_offset)?;
+            }
+            // bt_raw
+            1 => {
+                let start = output.len();
+                output.resize(start + content_size, 0);
+                read_exact(
+                    &mut source,
+                    &mut output[start..],
+                    Section::BlockBody,
+                    block_index,
+                    bytes_read,
+                )?;
+                bytes_read += content_size as u64;
+            }
+            // bt_rle
+            2 => {
+                let mut literal = [0u8; 1];
+                read_exact(
+                    &mut source,
+                    &mut literal,
+                    Section::BlockBody,
+                    block_index,
+                    bytes_read,
+                )?;
+                bytes_read += 1;
+                output.resize(output.len() + content_size, literal[0]);
+            }
+            // bt_end
+            3 => break,
+            // Two bits cannot hold anything else.
+            _ => unreachable!("block type is two bits"),
+        }
+
+        if output.len() - block_output_start > LEGACY_BLOCK_SIZE {
+            return Err(Error::Corrupt {
+                block_index,
+                offset: bytes_read,
+                reason: "a block produced more than 128 KiB",
+            });
+        }
+        block_index += 1;
+    }
+
+    Ok(DecodedLegacyFrame {
+        output,
+        bytes_read,
+        blocks: block_index,
+    })
+}
+
+/// Read exactly `buf.len()` bytes, turning a short source into a section-specific error.
+fn read_exact(
+    source: &mut impl Read,
+    buf: &mut [u8],
+    section: Section,
+    block_index: usize,
+    offset: u64,
+) -> Result<(), Error> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match source.read(&mut buf[filled..]) {
+            Ok(0) => {
+                return Err(Error::TruncatedFrame {
+                    section,
+                    block_index,
+                    offset,
+                    needed: buf.len(),
+                    available: filled,
+                })
+            }
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(source) => {
+                return Err(Error::Read {
+                    section,
+                    block_index,
+                    source,
+                })
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Decode one compressed block: literals first, then the sequence section, appending to `output`.
+fn decode_compressed_block(
+    body: &[u8],
+    output: &mut Vec<u8>,
+    params: &LegacyFormatParams,
+    block_index: usize,
+    body_offset: u64,
+) -> Result<(), Error> {
+    if body.len() < MIN_COMPRESSED_BLOCK {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: body_offset,
+            reason: "compressed block is shorter than the legacy minimum of 11 bytes",
+        });
+    }
+
+    let output_start = output.len();
+    let (literals, literals_used) = decode_literals(body, params, block_index, body_offset)?;
+    decode_sequences(
+        &body[literals_used..],
+        &literals,
+        output,
+        params,
+        block_index,
+        body_offset + literals_used as u64,
+    )?;
+
+    if output.len() - output_start > LEGACY_BLOCK_SIZE {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: body_offset,
+            reason: "compressed block produced more than 128 KiB",
+        });
+    }
+    Ok(())
+}
+
+/// Decode the literals section of a compressed block.
+///
+/// Returns the regenerated literals and the number of bytes the section occupied in `body`.
+fn decode_literals(
+    body: &[u8],
+    params: &LegacyFormatParams,
+    block_index: usize,
+    body_offset: u64,
+) -> Result<(Vec<u8>, usize), Error> {
+    let spelling = body[0] & 3;
+    match spelling {
+        // IS_RAW
+        1 => {
+            let literal_size = ((u32::from_le_bytes([body[0], body[1], body[2], body[3]])
+                & 0xFF_FFFF)
+                >> 2) as usize;
+            if literal_size > LEGACY_BLOCK_SIZE {
+                return Err(Error::Corrupt {
+                    block_index,
+                    offset: body_offset,
+                    reason: "raw literals exceed the legacy block size",
+                });
+            }
+            if body.len() < 3 + literal_size {
+                return Err(Error::Corrupt {
+                    block_index,
+                    offset: body_offset,
+                    reason: "raw literals run past the compressed block",
+                });
+            }
+            Ok((body[3..3 + literal_size].to_vec(), 3 + literal_size))
+        }
+        // IS_RLE
+        2 => {
+            let literal_size = ((u32::from_le_bytes([body[0], body[1], body[2], body[3]])
+                & 0xFF_FFFF)
+                >> 2) as usize;
+            if literal_size > LEGACY_BLOCK_SIZE {
+                return Err(Error::Corrupt {
+                    block_index,
+                    offset: body_offset,
+                    reason: "RLE literals exceed the legacy block size",
+                });
+            }
+            Ok((vec![body[3]; literal_size], 4))
+        }
+        // Huffman; the reference's `default:` shares case 0, so 3 lands here too.
+        _ => {
+            if body.len() < 6 {
+                return Err(Error::Corrupt {
+                    block_index,
+                    offset: body_offset,
+                    reason: "Huffman literals header needs six bytes",
+                });
+            }
+            let literal_size = ((u32::from_le_bytes([body[0], body[1], body[2], body[3]])
+                & 0x1F_FFFF)
+                >> 2) as usize;
+            let compressed_size = ((u32::from_le_bytes([body[2], body[3], body[4], body[5]])
+                & 0xFF_FFFF)
+                >> 5) as usize;
+            if literal_size > LEGACY_BLOCK_SIZE {
+                return Err(Error::Corrupt {
+                    block_index,
+                    offset: body_offset,
+                    reason: "Huffman literals exceed the legacy block size",
+                });
+            }
+            if compressed_size + 5 > body.len() {
+                return Err(Error::Corrupt {
+                    block_index,
+                    offset: body_offset,
+                    reason: "Huffman literals run past the compressed block",
+                });
+            }
+            let literals = huffman_literals(
+                &body[5..5 + compressed_size],
+                literal_size,
+                params,
+                block_index,
+                body_offset + 5,
+            )?;
+            Ok((literals, 5 + compressed_size))
+        }
+    }
+}
+
+/// Decode a legacy Huffman literals payload.
+///
+/// The payload starts with the weight header and continues with the fixed four-stream jump table
+/// and four backward bitstreams. The old decoder always uses four streams (`HUF_decompress4X2` or
+/// `4X4`); there is no one-stream spelling.
+fn huffman_literals(
+    source: &[u8],
+    output_size: usize,
+    params: &LegacyFormatParams,
+    block_index: usize,
+    section_offset: u64,
+) -> Result<Vec<u8>, Error> {
+    if params.huffman_table_scope != HuffmanTableScope::PerBlock {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: section_offset,
+            reason: "this build only implements per-block legacy Huffman tables",
+        });
+    }
+    if source.is_empty() {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: section_offset,
+            reason: "empty Huffman literals payload",
+        });
+    }
+
+    let mut table = HuffmanTable::new();
+    let header_len = read_huffman_table(&mut table, source, block_index, section_offset)?;
+    let streams = &source[header_len..];
+    // Jump table (6 bytes) plus at least one byte in each of four streams.
+    if streams.len() < 10 {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: section_offset + header_len as u64,
+            reason: "Huffman literals stream is shorter than its four-stream jump table",
+        });
+    }
+
+    let length1 = u16::from_le_bytes([streams[0], streams[1]]) as usize;
+    let length2 = u16::from_le_bytes([streams[2], streams[3]]) as usize;
+    let length3 = u16::from_le_bytes([streams[4], streams[5]]) as usize;
+    let first = 6usize;
+    let second = first.checked_add(length1).ok_or(Error::Corrupt {
+        block_index,
+        offset: section_offset,
+        reason: "Huffman stream jump table overflows",
+    })?;
+    let third = second.checked_add(length2).ok_or(Error::Corrupt {
+        block_index,
+        offset: section_offset,
+        reason: "Huffman stream jump table overflows",
+    })?;
+    let fourth = third.checked_add(length3).ok_or(Error::Corrupt {
+        block_index,
+        offset: section_offset,
+        reason: "Huffman stream jump table overflows",
+    })?;
+    if fourth > streams.len() {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: section_offset + header_len as u64,
+            reason: "Huffman stream jump table runs past the literals payload",
+        });
+    }
+
+    let segments = [
+        &streams[first..second],
+        &streams[second..third],
+        &streams[third..fourth],
+        &streams[fourth..],
+    ];
+    let mut output = Vec::with_capacity(output_size);
+    for segment in segments {
+        if segment.is_empty() {
+            return Err(Error::Corrupt {
+                block_index,
+                offset: section_offset + header_len as u64,
+                reason: "empty Huffman stream",
+            });
+        }
+        let mut bits = BitReaderReversed::new(segment);
+        skip_end_marker(&mut bits, block_index, section_offset)?;
+        let mut decoder = HuffmanDecoder::new(&table);
+        decoder.init_state(&mut bits);
+        while bits.bits_remaining() > -(table.max_num_bits as isize) {
+            if output.len() == output_size {
+                return Err(Error::Corrupt {
+                    block_index,
+                    offset: section_offset,
+                    reason: "Huffman literals decoded past their declared size",
+                });
+            }
+            output.push(decoder.decode_symbol());
+            decoder.next_state(&mut bits);
+        }
+    }
+
+    if output.len() != output_size {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: section_offset,
+            reason: "Huffman literals decoded to the wrong size",
+        });
+    }
+    Ok(output)
+}
+
+/// Build a legacy Huffman table, returning the bytes its header consumed.
+///
+/// `HUF_readStats` in `zstd_v02.c` has three header spellings, and its FSE weight decoder has the
+/// old state-based termination rule rather than the v1.x reader's "bits exhausted" one. Both are
+/// implemented here; only the table construction itself is shared with v1.x.
+fn read_huffman_table(
+    table: &mut HuffmanTable,
+    source: &[u8],
+    block_index: usize,
+    section_offset: u64,
+) -> Result<usize, Error> {
+    let header = source[0];
+    if header >= 242 {
+        // HUF_readStats: static int l[14] = { 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 127, 128 };
+        const RLE_WEIGHT_COUNTS: [usize; 14] = [1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 127, 128];
+        let count = RLE_WEIGHT_COUNTS[(header - 242) as usize];
+        table.build_from_weights(&vec![1u8; count])?;
+        return Ok(1);
+    }
+
+    if header >= 128 {
+        // Incompressible: direct four-bit weights, two per byte.
+        let count = header as usize - 127;
+        let encoded = count.div_ceil(2);
+        if 1 + encoded > source.len() {
+            return Err(Error::Corrupt {
+                block_index,
+                offset: section_offset,
+                reason: "legacy Huffman weight list runs past its header",
+            });
+        }
+        let mut weights = Vec::with_capacity(count);
+        for index in 0..count {
+            let byte = source[1 + index / 2];
+            weights.push(if index % 2 == 0 {
+                byte >> 4
+            } else {
+                byte & 0x0F
+            });
+        }
+        table.build_from_weights(&weights)?;
+        return Ok(1 + encoded);
+    }
+
+    // FSE-compressed weights. `header` is the total size of the weight description that follows
+    // the one-byte length, including its own FSE table description.
+    if 1 + header as usize > source.len() {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: section_offset,
+            reason: "legacy Huffman weight description runs past its header",
+        });
+    }
+    let payload = &source[1..1 + header as usize];
+    let mut fse = FSETable::new(255);
+    let table_bytes = fse.build_decoder(payload, 6)?;
+    if table_bytes >= payload.len() {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: section_offset,
+            reason: "legacy Huffman weight FSE table has no bitstream",
+        });
+    }
+
+    let mut bits = BitReaderReversed::new(&payload[table_bytes..]);
+    skip_end_marker(&mut bits, block_index, section_offset)?;
+    let symbol_table = SymbolTable::Fse(fse);
+    let mut state1 = symbol_table.init(&mut bits);
+    let mut state2 = symbol_table.init(&mut bits);
+    let mut weights = Vec::new();
+    loop {
+        // `FSE_decompress_usingDTable_generic`'s tail loop: stop when the stream has ended and the
+        // first state is zero, before emitting that state's symbol.
+        if bits.bits_remaining() == 0 && state1 == 0 {
+            break;
+        }
+        if weights.len() >= 255 {
+            return Err(Error::Corrupt {
+                block_index,
+                offset: section_offset,
+                reason: "legacy Huffman weight list exceeds 255 entries",
+            });
+        }
+        weights.push(symbol_table.decode(&mut state1, &mut bits));
+
+        if bits.bits_remaining() == 0 && state2 == 0 {
+            break;
+        }
+        if weights.len() >= 255 {
+            return Err(Error::Corrupt {
+                block_index,
+                offset: section_offset,
+                reason: "legacy Huffman weight list exceeds 255 entries",
+            });
+        }
+        weights.push(symbol_table.decode(&mut state2, &mut bits));
+    }
+    if bits.bits_remaining() != 0 || state1 != 0 || state2 != 0 {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: section_offset,
+            reason: "legacy Huffman weight bitstream did not end in both zero states",
+        });
+    }
+
+    table.build_from_weights(&weights)?;
+    Ok(1 + header as usize)
+}
+
+/// Skip the zero padding at the end of a backward bitstream and its first one bit.
+///
+/// The old `BIT_initDStream` folds this into initialisation (`bitsConsumed = 8 - highbit(last)`).
+/// Our shared reader leaves it to the caller, as the v1.x literals decoder does.
+fn skip_end_marker(
+    bits: &mut BitReaderReversed<'_>,
+    block_index: usize,
+    offset: u64,
+) -> Result<(), Error> {
+    let mut skipped = 0;
+    loop {
+        let value = bits.get_bits(1);
+        skipped += 1;
+        if value == 1 {
+            return Ok(());
+        }
+        if skipped > 8 {
+            return Err(Error::Corrupt {
+                block_index,
+                offset,
+                reason: "bitstream has no end marker",
+            });
+        }
+    }
+}
+
+/// One decoded FSE/RLE/raw symbol table.
+enum SymbolTable {
+    Fse(FSETable),
+    Rle(u8),
+    Raw { bits: u8 },
+}
+
+impl SymbolTable {
+    fn init(&self, bits: &mut BitReaderReversed<'_>) -> u32 {
+        match self {
+            Self::Fse(table) => bits.get_bits(table.accuracy_log) as u32,
+            Self::Rle(_) => 0,
+            Self::Raw { bits: log } => bits.get_bits(*log) as u32,
+        }
+    }
+
+    fn decode(&self, state: &mut u32, bits: &mut BitReaderReversed<'_>) -> u8 {
+        match self {
+            Self::Fse(table) => {
+                let entry = table.decode[*state as usize];
+                *state = entry.base_line + bits.get_bits(entry.num_bits) as u32;
+                entry.symbol
+            }
+            Self::Rle(symbol) => *symbol,
+            Self::Raw { bits: log } => {
+                let symbol = *state as u8;
+                *state = bits.get_bits(*log) as u32;
+                symbol
+            }
+        }
+    }
+}
+
+/// Decode the sequence section of a compressed block and execute its sequences against `output`.
+fn decode_sequences(
+    source: &[u8],
+    literals: &[u8],
+    output: &mut Vec<u8>,
+    params: &LegacyFormatParams,
+    block_index: usize,
+    section_offset: u64,
+) -> Result<(), Error> {
+    if source.len() < 5 {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: section_offset,
+            reason: "sequence section is shorter than its fixed header",
+        });
+    }
+
+    let nb_sequences = match params.nb_seq_schema {
+        NbSeqSchema::U16Le => u16::from_le_bytes([source[0], source[1]]) as usize,
+        _ => {
+            return Err(Error::Corrupt {
+                block_index,
+                offset: section_offset,
+                reason: "sequence-count schema is not implemented for this legacy version",
+            })
+        }
+    };
+    let mut position = 2usize;
+    let control = source[position];
+    position += 1;
+
+    let literal_length_type = (control >> 6) & 3;
+    let offset_type = (control >> 4) & 3;
+    let match_length_type = (control >> 2) & 3;
+
+    // The old dumps length: bit 1 chooses a big-endian 16-bit length in the next two bytes;
+    // otherwise the next byte is the low eight bits and bit 0 of the control byte is bit 8.
+    let dumps_length = if control & 2 != 0 {
+        if position + 2 > source.len() {
+            return Err(Error::Corrupt {
+                block_index,
+                offset: section_offset + position as u64,
+                reason: "sequence dumps length runs past the section",
+            });
+        }
+        let length = source[position + 1] as usize + ((source[position] as usize) << 8);
+        position += 2;
+        length
+    } else {
+        if position + 1 > source.len() {
+            return Err(Error::Corrupt {
+                block_index,
+                offset: section_offset + position as u64,
+                reason: "sequence dumps length runs past the section",
+            });
+        }
+        let length = source[position] as usize + (((control & 1) as usize) << 8);
+        position += 1;
+        length
+    };
+    if position + dumps_length > source.len() {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: section_offset + position as u64,
+            reason: "sequence dumps run past the section",
+        });
+    }
+    let dumps = &source[position..position + dumps_length];
+    position += dumps_length;
+
+    let ll_table = read_symbol_table(
+        source,
+        &mut position,
+        literal_length_type,
+        0,
+        MAX_LITERAL_LENGTH as u8,
+        10,
+        6,
+        block_index,
+        section_offset,
+    )?;
+    let of_table = read_symbol_table(
+        source,
+        &mut position,
+        offset_type,
+        1,
+        MAX_OFFSET_CODE,
+        9,
+        5,
+        block_index,
+        section_offset,
+    )?;
+    let ml_table = read_symbol_table(
+        source,
+        &mut position,
+        match_length_type,
+        2,
+        MAX_MATCH_LENGTH as u8,
+        10,
+        7,
+        block_index,
+        section_offset,
+    )?;
+
+    let bitstream = &source[position..];
+    let mut bits = BitReaderReversed::new(bitstream);
+    skip_end_marker(&mut bits, block_index, section_offset + position as u64)?;
+
+    // The reference initialises the three states in this order: LL, Off, ML.
+    let mut ll_state = ll_table.init(&mut bits);
+    let mut of_state = of_table.init(&mut bits);
+    let mut ml_state = ml_table.init(&mut bits);
+
+    let mut literal_position = 0usize;
+    let mut dump_position = 0usize;
+    let mut state_prev_offset = params.initial_prev_offset;
+    let mut sequence_offset = 0usize;
+
+    for _ in 0..nb_sequences {
+        let mut literal_length = ll_table.decode(&mut ll_state, &mut bits) as usize;
+
+        // `prevOffset = litLength ? seq->offset : seqState->prevOffset;`
+        let previous_offset = if literal_length != 0 {
+            sequence_offset
+        } else {
+            state_prev_offset
+        };
+        // `seqState->prevOffset = seq->offset;` before the new offset is stored.
+        state_prev_offset = sequence_offset;
+
+        if literal_length == MAX_LITERAL_LENGTH {
+            literal_length = extend_length(
+                literal_length,
+                dumps,
+                &mut dump_position,
+                block_index,
+                section_offset,
+            )?;
+        }
+
+        let offset_code = of_table.decode(&mut of_state, &mut bits);
+        let offset_bits = offset_code.saturating_sub(1);
+        let mut offset = OFFSET_PREFIX[offset_code as usize] + bits.get_bits(offset_bits) as usize;
+        if offset_code == 0 {
+            offset = previous_offset;
+        }
+
+        let mut match_length = ml_table.decode(&mut ml_state, &mut bits) as usize;
+        if match_length == MAX_MATCH_LENGTH {
+            match_length = extend_length(
+                match_length,
+                dumps,
+                &mut dump_position,
+                block_index,
+                section_offset,
+            )?;
+        }
+        match_length += MIN_MATCH;
+
+        if params.reject_zero_offset && offset == 0 {
+            return Err(Error::Corrupt {
+                block_index,
+                offset: section_offset,
+                reason: "sequence offset is zero; this legacy version rejects it",
+            });
+        }
+
+        execute_sequence(
+            output,
+            literals,
+            &mut literal_position,
+            literal_length,
+            match_length,
+            offset,
+            block_index,
+            section_offset,
+        )?;
+        sequence_offset = offset;
+    }
+
+    // The reference requires the FSE streams to be consumed exactly; otherwise the count and the
+    // bitstream disagree.
+    if bits.bits_remaining() != 0 {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: section_offset,
+            reason: "sequence bitstream was not consumed exactly",
+        });
+    }
+
+    // The last literal segment is not part of any sequence.
+    if literal_position > literals.len() {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: section_offset,
+            reason: "sequence literals run past the literals section",
+        });
+    }
+    output.extend_from_slice(&literals[literal_position..]);
+    Ok(())
+}
+
+/// Apply the reference's `MaxLL`/`MaxML` extension from the `dumps` byte string.
+///
+/// `add < 255` adds one byte; `add == 255` replaces the length with the next three little-endian
+/// bytes. The reference's late `dumps = de - 1` correction is reproduced as a saturating index so
+/// corrupt data cannot read past the slice.
+fn extend_length(
+    length: usize,
+    dumps: &[u8],
+    position: &mut usize,
+    block_index: usize,
+    section_offset: u64,
+) -> Result<usize, Error> {
+    let add = if *position < dumps.len() {
+        let value = dumps[*position];
+        *position += 1;
+        value
+    } else {
+        0
+    };
+    let mut extended = length;
+    if add < 255 {
+        extended += add as usize;
+    } else if *position + 3 <= dumps.len() {
+        extended = dumps[*position] as usize
+            | ((dumps[*position + 1] as usize) << 8)
+            | ((dumps[*position + 2] as usize) << 16);
+        *position += 3;
+    }
+    if *position >= dumps.len() && !dumps.is_empty() {
+        *position = dumps.len() - 1;
+    }
+    // The reference cannot fail here either; this only keeps a corrupt length from making the
+    // output allocation unbounded.
+    if extended > LEGACY_BLOCK_SIZE {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: section_offset,
+            reason: "extended literal or match length exceeds the legacy block size",
+        });
+    }
+    Ok(extended)
+}
+
+/// Execute one sequence: copy literals, then copy the match.
+#[allow(clippy::too_many_arguments)]
+fn execute_sequence(
+    output: &mut Vec<u8>,
+    literals: &[u8],
+    literal_position: &mut usize,
+    literal_length: usize,
+    match_length: usize,
+    offset: usize,
+    block_index: usize,
+    section_offset: u64,
+) -> Result<(), Error> {
+    if literal_length > literals.len() - *literal_position {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: section_offset,
+            reason: "literal length exceeds the literals section",
+        });
+    }
+    // Offset may reach through the literals about to be copied: `offset > oLitEnd - base`.
+    if offset > output.len() + literal_length {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: section_offset,
+            reason: "match offset exceeds the bytes decoded so far",
+        });
+    }
+
+    output.extend_from_slice(&literals[*literal_position..*literal_position + literal_length]);
+    *literal_position += literal_length;
+
+    if offset == 0 {
+        // v0.3 accepts this and copies from the output cursor, which is uninitialised memory in
+        // the reference's one-shot API. Deterministic zeroes are the safe stand-in; no valid frame
+        // reaches this, because the copy would not describe any input byte.
+        output.resize(output.len() + match_length, 0);
+        return Ok(());
+    }
+
+    let start = output.len() - offset;
+    for source in start..start + match_length {
+        let byte = output[source];
+        output.push(byte);
+    }
+    Ok(())
+}
+
+/// Read one FSE symbol table description and advance `position`.
+#[allow(clippy::too_many_arguments)]
+fn read_symbol_table(
+    source: &[u8],
+    position: &mut usize,
+    table_type: u8,
+    table_index: u8,
+    max_symbol: u8,
+    max_log: u8,
+    raw_bits: u8,
+    block_index: usize,
+    section_offset: u64,
+) -> Result<SymbolTable, Error> {
+    match table_type {
+        // bt_raw
+        1 => Ok(SymbolTable::Raw { bits: raw_bits }),
+        // bt_rle
+        2 => {
+            if *position >= source.len() {
+                return Err(Error::Corrupt {
+                    block_index,
+                    offset: section_offset + *position as u64,
+                    reason: "RLE symbol table byte runs past the section",
+                });
+            }
+            let symbol = source[*position];
+            *position += 1;
+            // The reference masks the offset table's RLE symbol with `MaxOff`; the other two
+            // tables are used as stored.
+            Ok(SymbolTable::Rle(if table_index == 1 {
+                symbol & MAX_OFFSET_CODE
+            } else {
+                symbol
+            }))
+        }
+        // bt_compressed, and the reference's default arm
+        _ => {
+            let mut table = FSETable::new(max_symbol);
+            let used = table.build_decoder(&source[*position..], max_log)?;
+            if used == 0 {
+                return Err(Error::Corrupt {
+                    block_index,
+                    offset: section_offset + *position as u64,
+                    reason: "empty FSE table description",
+                });
+            }
+            *position += used;
+            Ok(SymbolTable::Fse(table))
+        }
+    }
+}

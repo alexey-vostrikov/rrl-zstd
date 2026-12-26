@@ -13,8 +13,9 @@ use crate::io::Read;
 ///   number `0xFD2FB528`. This is the default, and what [`read_frame_header`] expects.
 /// * [`FrameFormat::V07`] through [`FrameFormat::V02`] are the six legacy formats recognised by
 ///   this crate. Their magic numbers are `0xFD2FB527` down to `0xFD2FB522`, read little-endian
-///   exactly like the v1.x magic. A decoder dispatches them to the legacy parser; until that
-///   parser lands, opening one returns [`UnsupportedLegacyVersion`](crate::decoding::errors::FrameDecoderError::UnsupportedLegacyVersion).
+///   exactly like the v1.x magic. A decoder dispatches them to the legacy parser: v0.2 and v0.3
+///   decode, and v0.4-v0.7 return
+///   [`UnsupportedLegacyVersion`](crate::decoding::errors::FrameDecoderError::UnsupportedLegacyVersion).
 /// * [`FrameFormat::Zstd1Magicless`] is the same v1.x frame without those four bytes. The decoder
 ///   cannot recognise it by itself, so the caller has to say so before the first header. It is
 ///   the reference's `ZSTD_f_zstd1_magicless`.
@@ -190,8 +191,9 @@ pub(crate) fn read_frame_header_with_format(
     let mut bytes_read = 0;
 
     if !format.is_magicless() {
-        // A legacy format selected explicitly has no parser yet. Refuse by name, before consuming
-        // the magic, rather than letting the v1.x parser produce a misleading header error.
+        // This is the v1.x/magicless header reader, not the frame decoder: it has a `FrameHeader`
+        // spelling only for v1.x. A legacy format is refused by name here, before consuming the
+        // magic; `FrameDecoder` dispatches v0.2/v0.3 to `legacy::decode_frame`.
         if let Some(version) = format.legacy_version() {
             return Err(err::UnsupportedLegacyVersion { version });
         }
@@ -199,8 +201,9 @@ pub(crate) fn read_frame_header_with_format(
         r.read_exact(&mut buf).map_err(err::MagicNumberReadError)?;
         bytes_read = 4;
 
-        // The dispatcher: the magic decides which parser the frame goes to. Today only v1.x has
-        // one; the six legacy magics are recognised by `detect_format` and refused by name.
+        // The dispatcher: the magic decides which parser the frame goes to. v0.2/v0.3 are decoded
+        // by `legacy::decode_frame`; this header reader refuses every legacy magic by name because
+        // its result type has no legacy spelling.
         match detect_format(&buf) {
             Ok(FrameFormat::V1) => {}
             Ok(legacy) => {

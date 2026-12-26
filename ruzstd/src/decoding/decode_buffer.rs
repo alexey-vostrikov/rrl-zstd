@@ -336,8 +336,8 @@ fn write_all_bytes(mut sink: impl Write, buf: &[u8]) -> (usize, Result<(), Error
 
 #[cfg(test)]
 mod tests {
-    use super::DecodeBuffer;
-    use crate::io::{Error, ErrorKind, Write};
+    use super::{write_all_bytes, DecodeBuffer};
+    use crate::io::{Error, ErrorKind, Read, Write};
 
     extern crate std;
     use alloc::vec;
@@ -429,7 +429,13 @@ mod tests {
             assert_eq!(decode_buf.len(), 100);
             decode_buf.repeat(10, 50).unwrap();
             assert_eq!(decode_buf.len(), 150);
+            let mut spins = 0;
             loop {
+                spins += 1;
+                assert!(
+                    spins <= 10_000,
+                    "drain_to_window_size_writer does not advance"
+                );
                 match decode_buf.drain_to_window_size_writer(&mut short_writer) {
                     Ok(written) => {
                         if written == 0 {
@@ -449,7 +455,10 @@ mod tests {
         }
 
         assert_eq!(short_writer.buf.len(), repeats * 50);
+        let mut spins = 0;
         loop {
+            spins += 1;
+            assert!(spins <= 10_000, "drain_to_writer does not advance");
             match decode_buf.drain_to_writer(&mut short_writer) {
                 Ok(written) => {
                     if written == 0 {
@@ -466,5 +475,218 @@ mod tests {
             }
         }
         assert_eq!(short_writer.buf.len(), repeats * 50 + 100);
+    }
+
+    /// `total_output` counts every block's output, and the two repeat branches meet correctly
+    /// at the buffer boundary and in the dictionary path.
+    #[test]
+    fn total_output_and_repeat_boundaries_are_golden() {
+        let mut buf = DecodeBuffer::new(32);
+        assert_eq!(0, buf.total_output(), "empty buffer emitted nothing");
+        buf.push(b"abcd");
+        assert_eq!(4, buf.total_output());
+        buf.repeat(2, 3).expect("overlapping copy");
+        assert_eq!(7, buf.total_output());
+        assert_eq!(b"abcdcdc", &buf.drain()[..]);
+        assert_eq!(
+            7,
+            buf.total_output(),
+            "drain does not change the frame counter"
+        );
+        buf.reset(16);
+        assert_eq!(0, buf.total_output(), "reset zeroes the frame counter");
+
+        // offset == buffer.len() is an in-buffer repeat, not a dictionary repeat. Once the
+        // frame is past its window the dictionary branch rejects the offset, so the two paths
+        // are distinguishable.
+        let mut buf = DecodeBuffer::new(2);
+        buf.push(b"abcd");
+        assert_eq!(4, buf.total_output());
+        buf.repeat(4, 2)
+            .expect("offset == len copies from the buffer");
+        assert_eq!(6, buf.total_output());
+        assert_eq!(b"abcdab", &buf.drain()[..]);
+
+        // end_idx == buf_len: match_length equals offset, so the chunked path would perform
+        // the same single copy as the direct path.
+        let mut buf = DecodeBuffer::new(2);
+        buf.push(b"abcd");
+        buf.repeat(4, 4)
+            .expect("repeat exactly to the end of the buffer");
+        assert_eq!(8, buf.total_output());
+        assert_eq!(b"abcdabcd", &buf.drain()[..]);
+
+        // Dictionary match that starts in the dictionary and continues in the output: the
+        // frame offset advances by the dictionary bytes and then by the repeated bytes.
+        let mut buf = DecodeBuffer::new(4096);
+        buf.dict_content.extend_from_slice(b"ABCDWXYZ");
+        buf.repeat(4, 6).expect("dictionary and repeat");
+        assert_eq!(6, buf.total_output());
+        assert_eq!(b"WXYZWX", &buf.drain()[..]);
+
+        // Equality of bytes_from_dict and match_length is the all-dictionary case at the
+        // boundary of the two branches.
+        let mut buf = DecodeBuffer::new(4096);
+        buf.dict_content.extend_from_slice(b"ABCDWXYZ");
+        buf.repeat(4, 4).expect("match entirely in the dictionary");
+        assert_eq!(4, buf.total_output());
+        assert_eq!(b"WXYZ", &buf.drain()[..]);
+    }
+
+    /// A partial write without an error must stop after the first ring slice: the second slice
+    /// is only reachable when the first was written completely. The condition in `drain_to` is
+    /// `written1 == n1 && n2 != 0`; with `||` a partial first slice lets the second slice
+    /// through and both the return value and the retained buffer expose it.
+    #[test]
+    fn drain_to_partial_first_slice_stops_before_second() {
+        // Force a wrapped ring buffer with two non-empty slices. Capacity is 9 after pushing 6.
+        let mut buf = DecodeBuffer::new(16);
+        buf.push(b"abcdef");
+        let mut first = [0u8; 2];
+        assert_eq!(2, buf.read_all(&mut first).unwrap());
+        assert_eq!(b"ab", &first);
+        // head = 2, tail = 6; appending 4 wraps into [6..9] and [0..1].
+        buf.push(b"GHIJ");
+        assert_eq!(8, buf.len());
+
+        let mut calls = 0usize;
+        let mut seen: Vec<u8> = Vec::new();
+        let written = buf
+            .drain_to(8, |slice| {
+                calls += 1;
+                if calls == 1 {
+                    // Write two bytes and report Ok(()) without finishing the slice: a
+                    // short write with no error, which the guard must respect.
+                    seen.extend_from_slice(&slice[..2]);
+                    (2, Ok(()))
+                } else {
+                    seen.extend_from_slice(slice);
+                    (slice.len(), Ok(()))
+                }
+            })
+            .expect("partial write without error");
+        assert_eq!(2, written, "only the first write is accounted for");
+        assert_eq!(1, calls, "second half of the ring must not be called");
+        assert_eq!(b"cd", &seen[..]);
+        assert_eq!(6, buf.len());
+        assert_eq!(b"efGHIJ", &buf.drain()[..]);
+    }
+
+    /// `write_all_bytes` must not call the sink with an empty slice after the buffer is fully
+    /// written; a writer that rejects empty writes exposes the off-by-one in `written <= len`.
+    #[test]
+    fn write_all_bytes_does_not_probe_with_empty_slice() {
+        struct NoEmptyWriter {
+            buf: Vec<u8>,
+            emptied: bool,
+        }
+        impl Write for NoEmptyWriter {
+            fn write(&mut self, buf: &[u8]) -> std::result::Result<usize, Error> {
+                if buf.is_empty() {
+                    self.emptied = true;
+                    return Err(Error::from(ErrorKind::Other));
+                }
+                self.buf.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::result::Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        let mut sink = NoEmptyWriter {
+            buf: Vec::new(),
+            emptied: false,
+        };
+        let (written, result) = write_all_bytes(&mut sink, b"abc");
+        assert_eq!(3, written);
+        assert!(
+            result.is_ok(),
+            "empty write must not be called: {:?}",
+            result
+        );
+        assert!(!sink.emptied, "writer received an empty slice");
+        assert_eq!(b"abc", &sink.buf[..]);
+    }
+
+    /// Window/drain methods and their exact return values: the contract is that the last
+    /// `window_size` bytes stay in the buffer until the frame ends, and each drain variant
+    /// reports the number of bytes it actually moved.
+    #[test]
+    fn window_and_drain_return_values_are_exact() {
+        let mut buf = DecodeBuffer::new(4);
+        assert_eq!(None, buf.can_drain_to_window_size());
+        let mut sink: Vec<u8> = Vec::new();
+        assert_eq!(0, buf.drain_to_window_size_writer(&mut sink).unwrap());
+        assert!(sink.is_empty());
+
+        // `Read` must return 0 when the buffer has nothing drainable.
+        let mut target = [0u8; 4];
+        assert_eq!(0, buf.read(&mut target).unwrap());
+
+        buf.push(b"12345");
+        assert_eq!(Some(1), buf.can_drain_to_window_size());
+        let mut sink: Vec<u8> = Vec::new();
+        assert_eq!(1, buf.drain_to_window_size_writer(&mut sink).unwrap());
+        assert_eq!(b"1", &sink[..]);
+        assert_eq!(4, buf.len());
+
+        buf.push(b"XYZ");
+        assert_eq!(7, buf.len());
+        let mut sink: Vec<u8> = Vec::new();
+        assert_eq!(7, buf.drain_to_writer(&mut sink).unwrap());
+        assert_eq!(b"2345XYZ", &sink[..]);
+        assert_eq!(0, buf.len());
+
+        buf.push(b"abcdef");
+        let mut target = [0xAAu8; 4];
+        assert_eq!(4, buf.read_all(&mut target).unwrap());
+        assert_eq!(b"abcd", &target[..]);
+        assert_eq!(2, buf.len());
+    }
+
+    /// `read` and `read_all` report zero once they have drained the buffer. If either reports
+    /// progress without removing bytes the caller loops forever; running the drain loop under
+    /// the watchdog turns that mutation into a fast failure.
+    #[test]
+    fn read_and_read_all_terminate_under_watchdog() {
+        crate::tests::with_watchdog("DecodeBuffer::read/read_all drain loop", || {
+            let mut buf = DecodeBuffer::new(4);
+            let mut target = [0u8; 4];
+            loop {
+                let n = buf.read(&mut target).expect("read");
+                if n == 0 {
+                    break;
+                }
+            }
+
+            let mut buf = DecodeBuffer::new(8);
+            buf.push(b"abcdef");
+            let mut target = [0u8; 4];
+            let mut total = 0usize;
+            loop {
+                let n = buf.read_all(&mut target).expect("read_all");
+                if n == 0 {
+                    break;
+                }
+                total += n;
+            }
+            assert_eq!(6, total, "read_all must yield all bytes");
+        });
+    }
+
+    /// Chunked repeat writes in `offset`-sized pieces and terminates on the last short piece.
+    /// Under `while copied_counter_left >= 0` the loop spins forever at zero; the watchdog turns
+    /// the hang into a test failure instead of a 300 s timeout.
+    #[test]
+    fn chunked_repeat_terminates_under_watchdog() {
+        crate::tests::with_watchdog("DecodeBuffer::repeat_in_chunks", || {
+            let mut buf = DecodeBuffer::new(64);
+            buf.push(b"abc");
+            buf.repeat(3, 10).expect("repeat in parts");
+            assert_eq!(13, buf.len());
+            assert_eq!(13, buf.total_output());
+            assert_eq!(b"abcabcabcabca", &buf.drain()[..]);
+        });
     }
 }

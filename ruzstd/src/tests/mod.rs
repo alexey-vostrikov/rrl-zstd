@@ -36,7 +36,10 @@ where
         Ok(Ok(value)) => value,
         Ok(Err(payload)) => std::panic::resume_unwind(payload),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            panic!("{}: did not finish within 30 s (watchdog)", what)
+            // The worker is detached and may be spinning forever; leave no chance for the
+            // harness to wait on other hung tests. A non-zero process exit is a test failure.
+            std::eprintln!("{}: did not finish within 30 s (watchdog)", what);
+            std::process::exit(101);
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             panic!("{}: worker thread did not send a result", what)
@@ -96,24 +99,54 @@ impl crate::io_nostd::Read for std::fs::File {
 }
 
 #[cfg(all(test, feature = "std"))]
-#[allow(dead_code)]
-fn assure_error_impl() {
-    // not a real test just there to throw an compiler error if Error is not derived correctly
+fn assure_error_impl(observed: &mut bool) {
+    // The coercion below is the compile-time check; the calls on the trait object make the body
+    // observable at runtime, so replacing the function with `()` cannot pass unnoticed.
 
     use crate::decoding::errors::FrameDecoderError;
-    let _err: &dyn std::error::Error = &FrameDecoderError::NotYetInitialized;
+    use alloc::string::ToString;
+    let error = FrameDecoderError::NotYetInitialized;
+    let dynamic: &dyn std::error::Error = &error;
+    *observed = dynamic.source().is_none() && !dynamic.to_string().is_empty();
 }
 
 #[cfg(all(test, feature = "std"))]
-#[allow(dead_code)]
-fn assure_decoder_send_sync() {
-    // not a real test just there to throw an compiler error if FrameDecoder is Send + Sync
+fn assure_decoder_send_sync(observed: &mut bool) {
+    // Compile-time check that FrameDecoder is Send + Sync, completed by an actual hand-off to a
+    // worker thread. `observed` is set only after the worker has finished, so a body replaced
+    // with `()` leaves it false and the caller's assertion fails.
 
     use crate::decoding::FrameDecoder;
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<FrameDecoder>();
+
+    let (sender, receiver) = std::sync::mpsc::channel();
     let decoder = FrameDecoder::new();
-    std::thread::spawn(move || {
+    let worker = std::thread::spawn(move || {
         drop(decoder);
+        sender.send(()).expect("worker must report completion");
     });
+    worker.join().expect("worker must not panic");
+    receiver.recv().expect("worker must send completion");
+    *observed = true;
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn compile_time_assurances_are_observed_at_runtime() {
+    let mut error_impl = false;
+    assure_error_impl(&mut error_impl);
+    assert!(
+        error_impl,
+        "FrameDecoderError must implement std::error::Error and report a usable Display/source"
+    );
+
+    let mut decoder_send_sync = false;
+    assure_decoder_send_sync(&mut decoder_send_sync);
+    assert!(
+        decoder_send_sync,
+        "FrameDecoder must be Send + Sync and survive being dropped in another thread"
+    );
 }
 
 #[test]
@@ -1639,32 +1672,34 @@ fn decode_buffer_window_accounting() {
 /// bytes at offset k is copied in k-byte pieces, and the last piece is shorter.
 #[test]
 fn decode_buffer_repeats_overlapping_matches() {
-    use crate::decoding::decode_buffer::DecodeBuffer;
+    crate::tests::with_watchdog("decode_buffer_repeats_overlapping_matches", || {
+        use crate::decoding::decode_buffer::DecodeBuffer;
 
-    let mut buf = DecodeBuffer::new(4096);
-    buf.push(b"ab");
+        let mut buf = DecodeBuffer::new(4096);
+        buf.push(b"ab");
 
-    // offset 2, length 8: the copy reads bytes it is itself writing.
-    buf.repeat(2, 8).expect("overlapping copy");
-    assert_eq!(10, buf.len());
-    assert_eq!(b"ababababab", &buf.drain()[..]);
+        // offset 2, length 8: the copy reads bytes it is itself writing.
+        buf.repeat(2, 8).expect("overlapping copy");
+        assert_eq!(10, buf.len());
+        assert_eq!(b"ababababab", &buf.drain()[..]);
 
-    // Offset 1 is the degenerate case: one byte repeated for the whole length.
-    let mut buf = DecodeBuffer::new(4096);
-    buf.push(b"Q");
-    buf.repeat(1, 32).expect("single-byte run");
-    assert_eq!(33, buf.len());
-    assert!(
-        buf.drain().iter().all(|b| *b == b'Q'),
-        "run of the wrong byte"
-    );
+        // Offset 1 is the degenerate case: one byte repeated for the whole length.
+        let mut buf = DecodeBuffer::new(4096);
+        buf.push(b"Q");
+        buf.repeat(1, 32).expect("single-byte run");
+        assert_eq!(33, buf.len());
+        assert!(
+            buf.drain().iter().all(|b| *b == b'Q'),
+            "run of the wrong byte"
+        );
 
-    // An offset larger than what the buffer holds is an error the caller can see, not a panic.
-    // It is the signature of a truncated frame or a corrupted dictionary id.
-    let mut buf = DecodeBuffer::new(4096);
-    buf.push(b"xy");
-    let err = buf.repeat(5, 3);
-    assert!(err.is_err(), "an offset past the buffer must be an error");
+        // An offset larger than what the buffer holds is an error the caller can see, not a panic.
+        // It is the signature of a truncated frame or a corrupted dictionary id.
+        let mut buf = DecodeBuffer::new(4096);
+        buf.push(b"xy");
+        let err = buf.repeat(5, 3);
+        assert!(err.is_err(), "an offset past the buffer must be an error");
+    });
 }
 
 /// The block decoder's state machine and its two size guards, driven directly.

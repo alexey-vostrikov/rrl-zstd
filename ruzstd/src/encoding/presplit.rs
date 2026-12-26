@@ -300,6 +300,33 @@ mod tests {
         assert_eq!(splitter.split_block(&block, 4), 128 << 10);
     }
 
+    /// `fromBorders` pins the same two blocks against the reference's own answers.
+    ///
+    /// Measured with `~/.cache/rrl-zstd-ref/ct/splitgolden.c`, which calls `ZSTD_splitBlock` at
+    /// level 0 on the very bytes these helpers build: a uniform block is not split (131 072) and a
+    /// block whose halves share nothing cuts at 65 536. This is the level the automatic path picks
+    /// for `fast`, so getting it wrong leaves levels 1 and 2 with the reference's block sizes but
+    /// not its boundaries.
+    #[test]
+    fn the_border_comparison_matches_the_reference() {
+        let mut block = alloc::vec![0u8; 128 << 10];
+        fill_uniform(&mut block);
+        let mut splitter = PreSplitter::new();
+        assert_eq!(
+            splitter.split_block(&block, 0),
+            128 << 10,
+            "uniform block: the reference does not split"
+        );
+
+        fill_switch(&mut block);
+        let mut splitter = PreSplitter::new();
+        assert_eq!(
+            splitter.split_block(&block, 0),
+            64 << 10,
+            "changing content: the reference splits in half"
+        );
+    }
+
     /// A block whose two halves share nothing splits exactly in the middle, and on every level the
     /// automatic path can derive - the coarse levels sample less but see the same discontinuity.
     #[test]
@@ -329,7 +356,7 @@ mod tests {
         // Index 0 (unused) is `ZSTD_fast`: `splitLevels[1] = 0`, the `fromBorders` path.
         assert_eq!(presplit_mode(Strategy::Fast), PreSplit::FromBorders);
         // `splitLevels[2] = 1`: the reference does not split this one at all.
-        assert_eq!(presplit_mode(Strategy::DFast), PreSplit::Never);
+        assert_eq!(presplit_mode(Strategy::DFast), PreSplit::ByChunks(1));
         // `splitLevels[3] = 2`: `greedy`.
         assert_eq!(presplit_mode(Strategy::Greedy), PreSplit::ByChunks(2));
         assert_eq!(

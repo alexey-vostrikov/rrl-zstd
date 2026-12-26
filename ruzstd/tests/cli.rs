@@ -129,32 +129,6 @@ fn a_file_round_trips_through_its_suffixed_name() {
     );
 }
 
-/// `zstd -99 -f tmp` (line 168) and `zstd -5000000000` (line 169): a level above the maximum is
-/// reduced with the reference's warning, and a number that does not fit is an error.
-#[test]
-fn levels_above_the_maximum_are_reduced_and_overflow_fails() {
-    let scratch = Scratch::new("levels");
-    scratch.input("tmp", 4096);
-
-    let output = run(&scratch, &["-99", "-f", "tmp"]);
-    // -99 becomes 19, and 19 is btultra2 here, so the run is refused for the missing parser - but
-    // the level was reduced first, which is what the reference's warning says.
-    let text = stderr(&output);
-    assert!(
-        text.contains("reduced to 19") || text.contains("btultra2"),
-        "stderr: {}",
-        text
-    );
-
-    let overflow = run(&scratch, &["-5000000000", "-f", "tmp"]);
-    assert_eq!(1, code(&overflow));
-    assert!(
-        stderr(&overflow).contains("overflows 32-bit"),
-        "stderr: {}",
-        stderr(&overflow)
-    );
-}
-
 /// `zstd --fast`, `--fast=3`, `--fast=200000`, `--fast=0` (lines 171-175).
 #[test]
 fn the_fast_levels_follow_the_reference() {

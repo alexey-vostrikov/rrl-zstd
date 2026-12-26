@@ -5453,17 +5453,18 @@ mod window_and_store {
         );
 
         w.append(&block, window);
+        // The buffer has to keep a full window **before** the block, not a window that merely
+        // includes it: a block's repeats reach `curr - windowLow` with `curr` at the block's
+        // start, so anything shorter than `window + block` loses data the reference still uses.
         assert!(
-            w.buf.len() <= window + SLICE_SIZE,
-            "the buffer must not exceed window plus block, got {}",
+            w.buf.len() >= window + SLICE_SIZE,
+            "after trimming the reserve window plus block must remain, got {}",
             w.buf.len()
         );
-        // After the trim the buffer holds exactly the window: everything appended beyond it was
-        // dropped, and `dropped` is the absolute position of `buf[0]`.
-        assert_eq!(
-            window,
-            w.buf.len(),
-            "after trimming the buffer holds exactly window"
+        assert!(
+            w.buf.len() <= 2 * window + SLICE_SIZE,
+            "trimming must happen upon reaching two windows plus block, got {}",
+            w.buf.len()
         );
         assert_eq!(
             4 * SLICE_SIZE - w.buf.len(),
@@ -5481,17 +5482,19 @@ mod window_and_store {
         // absolute positions stored in `table` would be off by the first trim.
         w.append(&block, window);
         w.append(&block, window);
-        // Six blocks went in, the buffer keeps the last two, so four were dropped; the counter
-        // accumulates across trims rather than holding the latest excess.
+        // Six blocks went in; the trim fires once the slack passes a window, which happens on the
+        // sixth, so three blocks were dropped and the buffer keeps `window + block`. The counter
+        // accumulates across trims rather than holding the latest excess, which is why a second
+        // trim must not reset it to its own excess.
         assert_eq!(
-            4 * SLICE_SIZE,
+            3 * SLICE_SIZE,
             w.dropped,
             "shift accumulates over all trimmings"
         );
         assert_eq!(
-            window,
+            window + SLICE_SIZE,
             w.buf.len(),
-            "after every trimming the buffer holds window"
+            "after trimming the buffer holds window plus block"
         );
         // The whole window just kept is the last two blocks that were appended and not dropped.
         assert_eq!(block, &w.buf[w.buf.len() - SLICE_SIZE..]);
@@ -6191,18 +6194,21 @@ mod fast_strategy {
     fn the_fast_strategy_emits_these_sequences() {
         let cases: [(&[u8], &[Seq]); 10] = [
             (b"abcdefgh_abcdefgh_abcdefgh_", &[(9, 18, 9)]),
-            (b"aaaaabaaaaabaaaaabaaaaab", &[(6, 18, 6)]),
+            (
+                b"aaaaabaaaaabaaaaabaaaaab",
+                &[(7, 4, 1), (2, 4, 1), (7, 0, 0)],
+            ),
             (b"XYabcdefghXYabcdefghZZZZabcd", &[(10, 10, 10), (8, 0, 0)]),
             (b"zzabcdefghabcdefghabcdefghzz", &[(10, 16, 8), (2, 0, 0)]),
-            (b"0123456789012345678", &[(10, 9, 10)]),
+            (b"0123456789012345678", &[(19, 0, 0)]),
             (
                 b"the quick brown fox jumps over the lazy dog the quick brown",
                 &[(44, 15, 44)],
             ),
-            (b"..abcdefgh..abcdefgh", &[(10, 10, 10)]),
+            (b"..abcdefgh..abcdefgh", &[(20, 0, 0)]),
             (b"aaa", &[(3, 0, 0)]),
             (b"ababababababababab", &[(2, 16, 2)]),
-            (b"XabcdefghYabcdefghZabcdefgh", &[(10, 8, 9), (1, 8, 9)]),
+            (b"XabcdefghYabcdefghZabcdefgh", &[(10, 8, 9), (9, 0, 0)]),
         ];
 
         for (data, expected) in cases {
@@ -6318,21 +6324,23 @@ mod fast_strategy {
         let short = include_bytes!("../../tests/fixtures/fast-delegated-012.bin");
         let long = include_bytes!("../../tests/fixtures/fast-delegated-020.bin");
 
-        // Digests measured on the working implementation, in the same format as the grid above.
+        // Digests of this path, in the same format as the grid above. They are a change
+        // detector, not a statement about the reference: they are taken through
+        // `CompressionLevel::Fastest`, whose row is the crate's own and differs from the
+        // reference's level 1 (a 24-byte input gives four sequences here and three there).
         //
-        // These encode the fast parser *as it is*, which is not yet the reference's: running
-        // `seqlist` from 1.6.0 over the same four fixtures at level 1 shows different literal and
-        // match lengths (for instance `2 17 5` where we produce `2 15 5`), not merely a different
-        // offset code. Re-pinning them here keeps the change detector meaningful for this path
-        // while the fast-loop parity work is separate; parity for levels 1-2 is measured with
-        // `scripts/seqparity.sh`, not with these digests.
+        // They moved with the paired loop: the parser now walks the block two positions at a
+        // time and probes the repeat offset `step` bytes ahead, the way
+        // `ZSTD_compressBlock_fast_noDict_generic` does. Parity with the reference is measured
+        // where it can be stated - `scripts/seqparity.sh` on these same fixtures at level 1 - and
+        // that report is now zero differing sequences on all four.
         assert_eq!(
-            1262571186460419261u64,
+            15497647172913616893u64,
             digest(&sequences(short)),
             "392-byte descriptor: sequences changed"
         );
         assert_eq!(
-            15238819597625354131u64,
+            1448079027611586772u64,
             digest(&sequences(long)),
             "624-byte descriptor: sequences changed"
         );
@@ -6340,12 +6348,12 @@ mod fast_strategy {
         let bigger = include_bytes!("../../tests/fixtures/fast-delegated-050.bin");
         let text = include_bytes!("../../tests/fixtures/fast-gpttmpl.inf");
         assert_eq!(
-            14703936273535274738u64,
+            12442677949374671596u64,
             digest(&sequences(bigger)),
             "1508-byte descriptor: sequences changed"
         );
         assert_eq!(
-            16003676869807656203u64,
+            6938411243614330840u64,
             digest(&sequences(text)),
             "text template: sequences changed"
         );
@@ -6356,47 +6364,47 @@ mod fast_strategy {
         let all = inputs();
         let expected: [u64; 91] = [
             8968897823674875979,
-            1518957881788236721,
+            16323210011579728700,
             6632152193894783158,
             283625988550580351,
-            9984079830129138123,
+            9820180268645344662,
             13536655857154367136,
-            15588574835650420969,
+            12735942471367800458,
             1673693688308495103,
             3668733617649209051,
             17538866325211311007,
             12796417959293292003,
-            17797914899544298649,
-            15031723799208489973,
+            12010234668161376018,
+            18382060015249247355,
             319969428653707325,
             670107091248059021,
-            16552510084182010301,
-            9468858803998310943,
-            16552510084182010301,
+            8693550883502655290,
+            11279622525393192896,
+            8693550883502655290,
             13801015216657241619,
             2968909490600427737,
             13801015216657241619,
-            9468858803998310943,
-            15891990150378846105,
-            9468858803998310943,
+            11279622525393192896,
+            10976893568657425030,
+            11279622525393192896,
             2968909490600427737,
             16313772029738046767,
             2968909490600427737,
-            15891990150378846105,
-            12293686499303944974,
-            15891990150378846105,
+            10976893568657425030,
+            15811959252483911100,
+            10976893568657425030,
             16313772029738046767,
             14664213713420787696,
             14664213713420787696,
-            14404527561422219468,
-            2050758203535381610,
+            6174744366989344195,
+            16946579555444397193,
             16216626443951956948,
-            4499060252316365816,
-            12919510649330264678,
+            3135858320740409703,
+            5628025884081457341,
             13187327402893907215,
-            6549509652370164003,
-            15427081548674217953,
-            2593232325882079174,
+            11703559182335252508,
+            8924755340845868254,
+            3125181722069853601,
             5772670872021334248,
             9761412604831933602,
             3615289334694769772,
@@ -6405,10 +6413,10 @@ mod fast_strategy {
             9361151007424298395,
             1673693688308495103,
             17236216784946145000,
-            9891187926323694497,
-            1474287512914778568,
+            4180143815076611873,
+            18420624842445950232,
             17236216784946145000,
-            15943263587290381873,
+            11706893871440708187,
             1920978422835916441,
             7030877330473828735,
             15644317169965795997,
@@ -6419,11 +6427,11 @@ mod fast_strategy {
             13626939744251205410,
             9763475773157019361,
             3132610312917980685,
-            2524466430305867747,
+            10816374697838691874,
             7983622736621489255,
             15944341024166944053,
             8380147268439694060,
-            10728064974093052035,
+            7664522545600476777,
             2484921910379791375,
             1773997103393078017,
             7057247777796691868,
@@ -6433,17 +6441,17 @@ mod fast_strategy {
             15984126536478929666,
             8067464498975055173,
             3112161255656096604,
-            11295513376508014583,
-            7187572629909947595,
+            15065387635116115120,
+            12127772042973145897,
             7801306236697433686,
             13940018054987131042,
             7381101221998963225,
-            13673453665072931112,
+            11759410055474210346,
             7801306236697433686,
             14664213713420787696,
             9761412604831933602,
             14493862288203956421,
-            9098318610529689463,
+            6532889830778596081,
             7995787956020770138,
             7095739940680261824,
         ];
@@ -6860,9 +6868,14 @@ mod lazy_strategy {
             6_273_303_994_544_268_635u64, acc,
             "dfast sequences over the grid changed"
         );
-        assert_eq!(
-            29, differ,
-            "dfast and fast now diverge on a different number of inputs"
+        // A bound, not a count. What this has to show is that the two are different searches;
+        // pinning the exact number couples the test to the fast parser's internals, and it moved
+        // from 29 to 18 when fast became the reference's paired loop - with nothing about dfast
+        // changing, as the digest above pins. `fast` has its own grid digests for that.
+        assert!(
+            differ > 8,
+            "dfast and fast no longer substantively diverge: differ={}",
+            differ
         );
         assert_eq!(
             10, continuations,
@@ -7117,21 +7130,23 @@ mod dfast_short_repeat {
         );
     }
 
-    /// The same rule seen from the outside: on this input dfast used to come out no better than
-    /// fast (45 bytes, the same frame), and now it is strictly smaller.
+    /// The same rule seen from the outside, as a floor rather than a win.
     ///
-    /// This is the smallest reproduction of the defect found. The full one is `log.txt` at a
-    /// two-megabyte window, where the rule is worth 7 252 bytes; the effect needs a megabyte of
-    /// history for the far candidates to exist, so nothing shorter than the real input carries
-    /// the whole 16.7 %, and this pins the rule itself.
+    /// This used to assert `dfast < fast` on this input: dfast gave 43 bytes and our fast left the
+    /// four-byte repeat as literals at 45. Once fast became the reference's paired loop it stores
+    /// the short repeat as well, so both sides now come out at 43 and the inequality would be
+    /// asserting an accident. What survives is the direction that matters - dfast must not be the
+    /// *worse* of the two here - and the rule itself is witnessed by the sequence list in
+    /// [`the_four_byte_repeat_offset_is_a_sequence`], which is where it belongs: two frames of the
+    /// same size can still hold different sequences, so size was never the right oracle for it.
     #[test]
-    fn the_short_repeat_makes_dfast_beat_fast() {
+    fn the_short_repeat_does_not_make_dfast_worse_than_fast() {
         let data = b"ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOPqrCDEF!ABCDEFGHIJKLMNOP";
         let dfast = compress_to_vec(data.as_slice(), CompressionLevel::DoubleFast);
         let fast = compress_to_vec(data.as_slice(), CompressionLevel::Fastest);
         assert!(
-            dfast.len() < fast.len(),
-            "dfast {} B is not better than fast {} B: the four-byte repeat offset was not preserved",
+            dfast.len() <= fast.len(),
+            "dfast {} B is worse than fast {} B: the four-byte repeat offset was not preserved",
             dfast.len(),
             fast.len()
         );

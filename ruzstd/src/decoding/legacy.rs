@@ -1,15 +1,42 @@
-//! The v0.2/v0.3 legacy decoders.
+//! The v0.2-v0.5 legacy decoders.
 //!
 //! v0.2 and v0.3 are the same format. The normalised diff of the reference's `zstd_v02.c` and
 //! `zstd_v03.c` is 22 meaningful lines, and only two of them change decoding behaviour:
 //!
 //! * v0.2 rejects a zero sequence offset (`if (sequence.offset == 0) return ERROR(...)`); v0.3 has
 //!   no such check.
-//! * v0.2 starts `seqState.prevOffset` at 1; v0.3 starts it at 4 (`sequence.offset = 4` as well).
-//!   These are the first and second entries of the v1.x `INITIAL_REP_OFFSETS = [1, 4, 8]`.
+//! * v0.2 starts `seqState.prevOffset` at 1 and leaves `sequence.offset` at zero; v0.3 starts both
+//!   at 4 (`seqState.prevOffset = sequence.offset = 4`). These are the first and second entries of
+//!   the v1.x `INITIAL_REP_OFFSETS = [1, 4, 8]`.
+//!
+//! v0.4 is the first real break: the normalised diff against v0.3 is 59.17% similarity and 2 186
+//! changed lines. Four changes affect decoding:
+//!
+//! * The frame header grows from four bytes to five. Byte 4 is the window descriptor:
+//!   `windowLog = (byte & 15) + 11`, and bits 7-4 are reserved and must be zero.
+//! * `seqState.prevOffset` is updated only when `offsetCode | !litLength`: a repeat code with
+//!   literals does not move it.
+//! * `sequence.offset` is still initialised to 4, but as a separate statement from
+//!   `seqState.prevOffset`; v0.2's zero initial sequence offset cannot occur here.
+//! * `ZSTD_execSequence` adds the guard `op > oend_8 || matchLength < MINMATCH` in the
+//!   external-dictionary branch.
+//!
+//! v0.5 is the first version whose break is a *parsing schema* rather than a constant. Five
+//! changes affect decoding:
+//!
+//! * The frame header stays at five bytes with the v0.4 window descriptor, but the initial repeat
+//!   offset drops back to 1 (v0.4 used 4).
+//! * The literals header moves its selector to the high two bits, uses bits 5-4 for the header
+//!   length, and lets a Huffman payload be one stream or four. The Huffman table's wire format is
+//!   unchanged.
+//! * Sequence-table type numbers are renumbered: `0` raw, `1` RLE, `2` static, `3` dynamic.
+//! * `nbSeq` is one byte; `0` means none and `>= 0x80` selects `((first - 0x80) << 8) | second`.
+//!   Unlike v0.6/v0.7, `0xFF` has no special long form.
+//! * A `MaxLL`/`MaxML` replacement above 255 is a shifted little-endian `u16`, optionally extended
+//!   by one high byte, not v0.4's three little-endian bytes.
 //!
 //! Everything version-specific is therefore a field of [`LegacyFormatParams`], selected once by
-//! [`params_for`]. The frame loop below is one loop for both versions: header, then blocks, then
+//! [`params_for`]. The frame loop below is one loop for all versions: header, then blocks, then
 //! the literals and sequence sections of a compressed block, then output. There is no
 //! `if version == ...` anywhere in it.
 //!
@@ -17,7 +44,7 @@
 //!
 //! The text of the reference's v0.2 decoder has only 2-8% in common with our v1.x decoder, so this
 //! is a separate decoder, not a branch in the v1.x one. The entropy primitives *are* shared: an FSE
-//! table description and a Huffman table description use the same wire format in v0.2/v0.3 as in
+//! table description and a Huffman table description use the same wire format in v0.2-v0.5 as in
 //! v1.x, so [`FSETable`] and [`HuffmanTable`] are reused for what they describe. Their *readers*
 //! are not all interchangeable: the old Huffman weight stream ends on the FSE state becoming zero
 //! rather than on the v1.x "bits exhausted" rule, so that small loop is written here. The block
@@ -26,9 +53,9 @@
 //!
 //! ## Silent corners of the old format
 //!
-//! * A compressed block's first byte selects the literals spelling with its low two bits:
-//!   `0`/`3` Huffman, `1` raw, `2` RLE. The Huffman literal header is five bytes, not the v1.x
-//!   variable header.
+//! * A v0.2-v0.4 compressed block's first byte selects the literals spelling with its low two
+//!   bits: `0`/`3` Huffman, `1` raw, `2` RLE. The Huffman literal header is five bytes, not the
+//!   v1.x variable header. v0.5 uses the high two bits and a separate header-length field.
 //! * A block header is 24 bits little-endian: the top two bits are the type and the low 21 bits are
 //!   the size (`in[2] + in[1]<<8 + (in[0]&7)<<16`).
 //! * The sequence section's dump length has a pre-1.0 encoding: bit 1 of the control byte selects
@@ -37,10 +64,12 @@
 //!
 //! ## Reserved room for later versions
 //!
-//! The v0.5 sequence count is one byte and v0.6/v0.7 escape it with `0x7F`/`0xFF`; v0.7 also shares
-//! a Huffman table between blocks. [`NbSeqSchema`] and [`HuffmanTableScope`] name those shapes now,
-//! so adding a version is a new row in [`params_for`] plus the arm that implements its schema, not
-//! a new frame loop.
+//! v0.6/v0.7 keep v0.5's one-byte sequence count and its two-byte form, adding exactly one branch:
+//! first byte `0xFF` is a little-endian `u16` plus `LONGNBSEQ`. [`NbSeqSchema::EscapedMarker`]
+//! names that branch, and [`decode_nb_sequences`] writes it next to the v0.5 arm so the difference
+//! is one `if`, not a comment. v0.7 also shares a Huffman table between blocks;
+//! [`HuffmanTableScope`] names that shape. Adding a version remains a new row in [`params_for`]
+//! plus the arm that implements its schema, never a new frame loop.
 use crate::bit_io::BitReaderReversed;
 use crate::decoding::errors::{LegacyDecodeError as Error, LegacyFrameSection as Section};
 use crate::fse::FSETable;
@@ -59,8 +88,8 @@ const MAX_LITERAL_LENGTH: usize = 63;
 const MAX_MATCH_LENGTH: usize = 127;
 /// The reference's `MINMATCH`.
 const MIN_MATCH: usize = 4;
-/// `MIN_CBLOCK_SIZE` in `zstd_v02.c`: `3 + (2 + 2 + 3 + 1)`.
-const MIN_COMPRESSED_BLOCK: usize = 11;
+/// `ZSTD_WINDOWLOG_ABSOLUTEMIN` in `zstd_v04.c`: the base of the window-descriptor nibble.
+const LEGACY_WINDOWLOG_ABSOLUTEMIN: u8 = 11;
 /// `MaxOff` in `zstd_v02.c`.
 const MAX_OFFSET_CODE: u8 = 31;
 
@@ -76,19 +105,73 @@ const OFFSET_PREFIX: [usize; 32] = [
 
 /// How a legacy frame spells its sequence count.
 ///
-/// v0.2/v0.3 write a little-endian `u16`. v0.5 writes one byte. v0.6/v0.7 use `0x7F`/`0xFF` as
-/// escape markers for larger counts. Only [`Self::U16Le`] is reachable from a supported version
-/// today; the other variants reserve the place in the parameter structure.
+/// v0.2/v0.3 write a little-endian `u16`. v0.5 writes one byte; `0` means none and `>= 0x80`
+/// selects a two-byte count `((first - 0x80) << 8) | second`. **v0.5 has no `0xFF` long form.**
+/// v0.6/v0.7 keep that two-byte form and add exactly one branch: first byte `0xFF` means a
+/// little-endian `u16` plus `LONGNBSEQ` (`0x7F00`). [`Self::EscapedMarker`] names that extra
+/// branch; it is not selected by [`params_for`] because this build has no v0.6/v0.7 decoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NbSeqSchema {
-    /// Two-byte little-endian count (v0.2, v0.3).
+    /// Two-byte little-endian count (v0.2-v0.4).
     U16Le,
-    /// One byte, 255 escapes (v0.5). Not implemented: no supported version uses it.
-    #[allow(dead_code)]
+    /// One byte with a two-byte form starting at `0x80`; no `0xFF` escape (v0.5).
     OneByte,
-    /// `0x7F`/`0xFF` escape markers (v0.6, v0.7). Not implemented.
+    /// [`Self::OneByte`] plus the `0xFF` long form (v0.6, v0.7). Not reachable yet.
     #[allow(dead_code)]
     EscapedMarker,
+}
+
+/// How a legacy compressed block spells its literals header.
+///
+/// v0.2-v0.4 use one header shape, selected by the low two bits of the first byte. v0.5 replaces
+/// it with the first byte's high two bits and a separate header-length field; a Huffman payload
+/// may then be one stream or four. This is a framing difference, not a Huffman table difference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LegacyLiteralsHeader {
+    /// Low two bits: `0`/`3` Huffman, `1` raw, `2` RLE (v0.2-v0.4).
+    Compact,
+    /// High two bits and `lhSize` bits 5-4 (v0.5).
+    V05,
+}
+
+/// How a `MaxLL`/`MaxML` escape spells its replacement length.
+///
+/// v0.2-v0.4 read three little-endian bytes when the first `dumps` byte is 255. v0.5 reads two
+/// little-endian bytes, shifts them right one, and uses the low bit of that word to choose whether
+/// a third byte supplies the high bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LengthExtension {
+    /// `dumps[0] | dumps[1] << 8 | dumps[2] << 16` (v0.2-v0.4).
+    LittleEndian24,
+    /// `(LE16 | high_byte << 16) >> 1` (v0.5).
+    ShiftedU16,
+}
+
+/// How the sequence section's three FSE tables name raw, RLE and compressed spellings.
+///
+/// v0.2-v0.4 reuse the block-type numbers (`1` raw, `2` RLE, otherwise an FSE description).
+/// v0.5 numbers them `0` raw, `1` RLE, `2` static and `3` dynamic. The values moved; the table
+/// wire format did not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SequenceTableEncoding {
+    /// Raw=1, RLE=2, FSE=0/3 (v0.2-v0.4).
+    V02,
+    /// Raw=0, RLE=1, static=2, dynamic=3 (v0.5).
+    V05,
+}
+
+/// The order in which one sequence consumes state-update bits.
+///
+/// v0.2-v0.4 decode the literal-length symbol (peek and update), then the offset symbol (peek and
+/// update), then the offset's extra bits, then the match-length symbol. v0.5 *peeks* both LL and
+/// Off, reads the offset's extra bits, then updates Off and LL in that order, and only then decodes
+/// ML. The symbols are the same; the bit order on the shared backward stream is not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SequenceDecodeOrder {
+    /// LL update, Off update, offset bits, ML update (v0.2-v0.4).
+    V02,
+    /// LL peek, Off peek, offset bits, Off update, LL update, ML update (v0.5).
+    V05,
 }
 
 /// How long a Huffman table lives in a legacy frame.
@@ -105,6 +188,19 @@ pub(crate) enum HuffmanTableScope {
     FrameContext,
 }
 
+/// When a sequence moves `seqState.prevOffset`.
+///
+/// v0.2/v0.3 assign unconditionally (`seqState->prevOffset = seq->offset;`). v0.4 assigns only
+/// when `offsetCode | !litLength`: a repeat code (`offsetCode == 0`) with at least one literal
+/// keeps the previous value, the same repeat-offset rule v1.x uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrevOffsetUpdate {
+    /// Every sequence moves `prevOffset` to the previous sequence's offset.
+    Always,
+    /// A repeat code with literals leaves `prevOffset` where it was (v0.4).
+    UnlessRepeatWithLiterals,
+}
+
 /// Everything that differs between the legacy versions this decoder understands.
 ///
 /// The decoder takes this structure, never a version number: adding a version means adding a row
@@ -114,32 +210,130 @@ pub(crate) enum HuffmanTableScope {
 pub(crate) struct LegacyFormatParams {
     /// `seqState.prevOffset` before the first sequence of a compressed block.
     ///
-    /// v0.2: 1 (`INITIAL_REP_OFFSETS[0]`); v0.3: 4 (`INITIAL_REP_OFFSETS[1]`).
+    /// v0.2: 1 (`INITIAL_REP_OFFSETS[0]`); v0.3/v0.4: 4 (`INITIAL_REP_OFFSETS[1]`).
     pub initial_prev_offset: usize,
+    /// The `seq->offset` visible to the first sequence, before it has decoded one.
+    ///
+    /// v0.2 leaves this at zero (`memset` only); v0.3 and v0.4 set it to 4. It is what a first
+    /// sequence with a non-zero literal length reads when its offset code is zero.
+    pub initial_sequence_offset: usize,
     /// Whether a sequence whose computed offset is zero is an error.
     ///
-    /// v0.2: true. v0.3: false (the reference simply copies from the output cursor).
+    /// v0.2: true. v0.3/v0.4: false (the reference simply copies from the output cursor).
     pub reject_zero_offset: bool,
+    /// Whether the frame header carries the one-byte window descriptor introduced by v0.4.
+    ///
+    /// v0.2/v0.3: false, the header is exactly the magic. v0.4: true, the header is five bytes.
+    pub window_descriptor: bool,
+    /// When a sequence moves `seqState.prevOffset`.
+    pub prev_offset_update: PrevOffsetUpdate,
+    /// Whether a match shorter than [`MIN_MATCH`] is rejected.
+    ///
+    /// v0.4's `ZSTD_execSequence` has `op > oend_8 || matchLength < MINMATCH`. The first half is
+    /// a wild-copy guard tied to a fixed destination end; this decoder buffers into a `Vec` and
+    /// does not wild-copy, so only the match-length floor is representable. A decoded ML symbol
+    /// already adds [`MIN_MATCH`], so only a direct call can reach the guard; it is a named
+    /// defence in depth, not a path a frame can take.
+    pub require_min_match_length: bool,
     /// The sequence-count spelling this version uses.
     pub nb_seq_schema: NbSeqSchema,
     /// The lifetime of the Huffman table this version uses.
     pub huffman_table_scope: HuffmanTableScope,
+    /// The literals-header shape this version uses.
+    pub literals_header: LegacyLiteralsHeader,
+    /// How `MaxLL`/`MaxML` escapes spell their replacement length.
+    pub length_extension: LengthExtension,
+    /// How the sequence tables' raw/RLE/compressed type numbers are spelled.
+    pub sequence_table_encoding: SequenceTableEncoding,
+    /// The order in which a sequence consumes state-update bits.
+    pub sequence_decode_order: SequenceDecodeOrder,
+    /// The smallest compressed block body this version accepts.
+    ///
+    /// v0.2-v0.4: 11 (`MIN_CBLOCK_SIZE` = 3 literals bytes + 8 sequence bytes). v0.5: 3
+    /// (`1 litCSize + 1 RLE or RAW + 1 nbSeq`).
+    pub min_compressed_block: usize,
+    /// Whether the sequence bitstream must be consumed exactly after the last sequence.
+    ///
+    /// The v0.2-v0.4 path requires it. v0.5's reference loop stops on the sequence count and only
+    /// checks that every declared sequence ran; trailing padding is not an error there.
+    pub require_exact_sequence_bitstream: bool,
 }
 
 /// Parameters of v0.2 `0xFD2FB522`.
 pub(crate) const V02_PARAMS: LegacyFormatParams = LegacyFormatParams {
     initial_prev_offset: 1,
+    initial_sequence_offset: 0,
     reject_zero_offset: true,
+    window_descriptor: false,
+    prev_offset_update: PrevOffsetUpdate::Always,
+    require_min_match_length: false,
     nb_seq_schema: NbSeqSchema::U16Le,
     huffman_table_scope: HuffmanTableScope::PerBlock,
+    literals_header: LegacyLiteralsHeader::Compact,
+    length_extension: LengthExtension::LittleEndian24,
+    sequence_table_encoding: SequenceTableEncoding::V02,
+    sequence_decode_order: SequenceDecodeOrder::V02,
+    min_compressed_block: 11,
+    require_exact_sequence_bitstream: true,
 };
 
 /// Parameters of v0.3 `0xFD2FB523`.
 pub(crate) const V03_PARAMS: LegacyFormatParams = LegacyFormatParams {
     initial_prev_offset: 4,
+    initial_sequence_offset: 4,
     reject_zero_offset: false,
+    window_descriptor: false,
+    prev_offset_update: PrevOffsetUpdate::Always,
+    require_min_match_length: false,
     nb_seq_schema: NbSeqSchema::U16Le,
     huffman_table_scope: HuffmanTableScope::PerBlock,
+    literals_header: LegacyLiteralsHeader::Compact,
+    length_extension: LengthExtension::LittleEndian24,
+    sequence_table_encoding: SequenceTableEncoding::V02,
+    sequence_decode_order: SequenceDecodeOrder::V02,
+    min_compressed_block: 11,
+    require_exact_sequence_bitstream: true,
+};
+
+/// Parameters of v0.4 `0xFD2FB524`.
+pub(crate) const V04_PARAMS: LegacyFormatParams = LegacyFormatParams {
+    initial_prev_offset: 4,
+    initial_sequence_offset: 4,
+    reject_zero_offset: false,
+    window_descriptor: true,
+    prev_offset_update: PrevOffsetUpdate::UnlessRepeatWithLiterals,
+    require_min_match_length: true,
+    nb_seq_schema: NbSeqSchema::U16Le,
+    huffman_table_scope: HuffmanTableScope::PerBlock,
+    literals_header: LegacyLiteralsHeader::Compact,
+    length_extension: LengthExtension::LittleEndian24,
+    sequence_table_encoding: SequenceTableEncoding::V02,
+    sequence_decode_order: SequenceDecodeOrder::V02,
+    min_compressed_block: 11,
+    require_exact_sequence_bitstream: true,
+};
+
+/// Parameters of v0.5 `0xFD2FB525`.
+///
+/// v0.5 is the first version whose difference is a *parsing schema*, not a constant: it moved the
+/// literals header to the high two bits, renumbered the sequence-table types, changed the
+/// `MaxLL`/`MaxML` escape spelling, and wrote `nbSeq` as one byte with a two-byte form and no
+/// `0xFF` long form. Its initial repeat value is back to 1, as in v0.2, not v0.4's 4.
+pub(crate) const V05_PARAMS: LegacyFormatParams = LegacyFormatParams {
+    initial_prev_offset: 1,
+    initial_sequence_offset: 1,
+    reject_zero_offset: false,
+    window_descriptor: true,
+    prev_offset_update: PrevOffsetUpdate::UnlessRepeatWithLiterals,
+    require_min_match_length: false,
+    nb_seq_schema: NbSeqSchema::OneByte,
+    huffman_table_scope: HuffmanTableScope::PerBlock,
+    literals_header: LegacyLiteralsHeader::V05,
+    length_extension: LengthExtension::ShiftedU16,
+    sequence_table_encoding: SequenceTableEncoding::V05,
+    sequence_decode_order: SequenceDecodeOrder::V05,
+    min_compressed_block: 3,
+    require_exact_sequence_bitstream: false,
 };
 
 /// The one version-selection point of the legacy decoder.
@@ -151,29 +345,34 @@ pub(crate) fn params_for(format: FrameFormat) -> Option<&'static LegacyFormatPar
     Some(match format {
         FrameFormat::V02 => &V02_PARAMS,
         FrameFormat::V03 => &V03_PARAMS,
+        FrameFormat::V04 => &V04_PARAMS,
+        FrameFormat::V05 => &V05_PARAMS,
         _ => return None,
     })
 }
 
 /// A decoded legacy frame, held whole.
 ///
-/// Legacy frames have no content size and no window descriptor, and a match may refer to any byte
-/// decoded earlier in the frame. Keeping the frame's output is therefore the simplest faithful
-/// history; the chunk API below serves it out in pieces. v0.2/v0.3 frames are small (the format
-/// predates long-distance matching), and this is a skeleton for the later legacy versions rather
-/// than a claim that every future one should be buffered this way.
+/// Legacy frames have no content size, and only v0.4 and later declare a window. A match may refer
+/// to any byte decoded earlier in the frame, so keeping the frame's output is the simplest faithful
+/// history; the chunk API below serves it out in pieces. v0.2-v0.5 frames are small (the
+/// format predates long-distance matching), and this is a skeleton for the later legacy versions
+/// rather than a claim that every future one should be buffered this way.
 pub(crate) struct DecodedLegacyFrame {
     pub output: Vec<u8>,
     pub bytes_read: u64,
     pub blocks: usize,
+    /// `windowLog` from the v0.4+ window descriptor, or `None` when the header has no descriptor.
+    pub window_log: Option<u8>,
 }
 
-/// Decode one v0.2/v0.3 frame.
+/// Decode one v0.2-v0.5 frame.
 ///
-/// `magic` is the four bytes already read by the caller's version dispatch; `source` starts at the
-/// first block header. The header stage validates that the magic is the one belonging to `format`,
-/// then the single loop reads block headers, block bodies, and for compressed bodies the literals
-/// and sequence sections. The version-specific parts come from `params`.
+/// `magic` is the four bytes already read by the caller's version dispatch; `source` starts after
+/// it. The header stage validates that the magic is the one belonging to `format`, reads the
+/// window descriptor when the version has one, then the single loop reads block headers, block
+/// bodies, and for compressed bodies the literals and sequence sections. The version-specific
+/// parts come from `params`.
 pub(crate) fn decode_frame(
     magic: [u8; 4],
     mut source: impl Read,
@@ -194,6 +393,21 @@ pub(crate) fn decode_frame(
 
     let mut output = Vec::new();
     let mut bytes_read = 4u64;
+    let mut window_log = None;
+
+    if params.window_descriptor {
+        let mut descriptor = [0u8; 1];
+        read_exact(
+            &mut source,
+            &mut descriptor,
+            Section::FrameHeader,
+            0,
+            bytes_read,
+        )?;
+        bytes_read += 1;
+        window_log = Some(decode_window_descriptor(descriptor[0])?);
+    }
+
     let mut block_index = 0usize;
 
     loop {
@@ -280,7 +494,20 @@ pub(crate) fn decode_frame(
         output,
         bytes_read,
         blocks: block_index,
+        window_log,
     })
+}
+
+/// Decode the v0.4/v0.5 window descriptor byte into `windowLog`.
+///
+/// `windowLog = (byte & 15) + ZSTD_WINDOWLOG_ABSOLUTEMIN` (11), and bits 7-4 are reserved. The
+/// reference checks the reserved nibble before it returns the parameters, so a frame with garbage
+/// there is refused rather than decoded with a smaller or larger window.
+fn decode_window_descriptor(descriptor: u8) -> Result<u8, Error> {
+    if descriptor >> 4 != 0 {
+        return Err(Error::ReservedWindowDescriptorBits { descriptor });
+    }
+    Ok((descriptor & 0x0F) + LEGACY_WINDOWLOG_ABSOLUTEMIN)
 }
 
 /// Read exactly `buf.len()` bytes, turning a short source into a section-specific error.
@@ -325,11 +552,11 @@ fn decode_compressed_block(
     block_index: usize,
     body_offset: u64,
 ) -> Result<(), Error> {
-    if body.len() < MIN_COMPRESSED_BLOCK {
+    if body.len() < params.min_compressed_block {
         return Err(Error::Corrupt {
             block_index,
             offset: body_offset,
-            reason: "compressed block is shorter than the legacy minimum of 11 bytes",
+            reason: "compressed block is shorter than this legacy version's minimum",
         });
     }
 
@@ -356,8 +583,25 @@ fn decode_compressed_block(
 
 /// Decode the literals section of a compressed block.
 ///
-/// Returns the regenerated literals and the number of bytes the section occupied in `body`.
+/// Returns the regenerated literals and the number of bytes the section occupied in `body`. The
+/// version chooses only which header schema parses the section; the Huffman table and stream
+/// decoders are shared.
 fn decode_literals(
+    body: &[u8],
+    params: &LegacyFormatParams,
+    block_index: usize,
+    body_offset: u64,
+) -> Result<(Vec<u8>, usize), Error> {
+    match params.literals_header {
+        LegacyLiteralsHeader::Compact => {
+            decode_literals_compact(body, params, block_index, body_offset)
+        }
+        LegacyLiteralsHeader::V05 => decode_literals_v05(body, params, block_index, body_offset),
+    }
+}
+
+/// v0.2-v0.4 literals: selector in the low two bits, fixed three/four/five-byte headers.
+fn decode_literals_compact(
     body: &[u8],
     params: &LegacyFormatParams,
     block_index: usize,
@@ -433,6 +677,7 @@ fn decode_literals(
                 &body[5..5 + compressed_size],
                 literal_size,
                 params,
+                false,
                 block_index,
                 body_offset + 5,
             )?;
@@ -441,15 +686,150 @@ fn decode_literals(
     }
 }
 
+/// v0.5 literals: selector in the high two bits, a header-length field in bits 5-4, and a
+/// Huffman payload that may be one stream (`bit 4`) or four.
+///
+/// The header layouts are the reference's `ZSTDv05_decodeLiteralsBlock`. `IS_PCH` (the precomputed
+/// table spelling) needs a table from a dictionary; a standalone frame cannot reach it.
+fn decode_literals_v05(
+    body: &[u8],
+    params: &LegacyFormatParams,
+    block_index: usize,
+    body_offset: u64,
+) -> Result<(Vec<u8>, usize), Error> {
+    let spelling = body[0] >> 6;
+    let lh_size = (body[0] >> 4) & 3;
+    match spelling {
+        // IS_HUFv05
+        0 => {
+            if body.len() < 5 {
+                return Err(Error::Corrupt {
+                    block_index,
+                    offset: body_offset,
+                    reason: "v0.5 Huffman literals header needs five bytes",
+                });
+            }
+            let (header_len, literal_size, compressed_size, single_stream) = match lh_size {
+                0 | 1 => (
+                    3,
+                    (((body[0] & 15) as usize) << 6) + (body[1] >> 2) as usize,
+                    (((body[1] & 3) as usize) << 8) + body[2] as usize,
+                    body[0] & 16 != 0,
+                ),
+                2 => (
+                    4,
+                    (((body[0] & 15) as usize) << 10)
+                        + ((body[1] as usize) << 2)
+                        + (body[2] >> 6) as usize,
+                    (((body[2] & 63) as usize) << 8) + body[3] as usize,
+                    false,
+                ),
+                _ => (
+                    5,
+                    (((body[0] & 15) as usize) << 14)
+                        + ((body[1] as usize) << 6)
+                        + (body[2] >> 2) as usize,
+                    (((body[2] & 3) as usize) << 16) + ((body[3] as usize) << 8) + body[4] as usize,
+                    false,
+                ),
+            };
+            if literal_size > LEGACY_BLOCK_SIZE {
+                return Err(Error::Corrupt {
+                    block_index,
+                    offset: body_offset,
+                    reason: "v0.5 Huffman literals exceed the legacy block size",
+                });
+            }
+            if header_len + compressed_size > body.len() {
+                return Err(Error::Corrupt {
+                    block_index,
+                    offset: body_offset,
+                    reason: "v0.5 Huffman literals run past the compressed block",
+                });
+            }
+            let literals = huffman_literals(
+                &body[header_len..header_len + compressed_size],
+                literal_size,
+                params,
+                single_stream,
+                block_index,
+                body_offset + header_len as u64,
+            )?;
+            Ok((literals, header_len + compressed_size))
+        }
+        // IS_PCH
+        1 => Err(Error::Corrupt {
+            block_index,
+            offset: body_offset,
+            reason: "v0.5 precomputed Huffman literals need a dictionary's static table",
+        }),
+        // IS_RAW
+        2 => {
+            let (header_len, literal_size) = v05_raw_or_rle_size(body, lh_size);
+            if literal_size > LEGACY_BLOCK_SIZE {
+                return Err(Error::Corrupt {
+                    block_index,
+                    offset: body_offset,
+                    reason: "v0.5 raw literals exceed the legacy block size",
+                });
+            }
+            if header_len + literal_size > body.len() {
+                return Err(Error::Corrupt {
+                    block_index,
+                    offset: body_offset,
+                    reason: "v0.5 raw literals run past the compressed block",
+                });
+            }
+            Ok((
+                body[header_len..header_len + literal_size].to_vec(),
+                header_len + literal_size,
+            ))
+        }
+        // IS_RLE
+        _ => {
+            let (header_len, literal_size) = v05_raw_or_rle_size(body, lh_size);
+            if literal_size > LEGACY_BLOCK_SIZE {
+                return Err(Error::Corrupt {
+                    block_index,
+                    offset: body_offset,
+                    reason: "v0.5 RLE literals exceed the legacy block size",
+                });
+            }
+            if header_len + 1 > body.len() {
+                return Err(Error::Corrupt {
+                    block_index,
+                    offset: body_offset,
+                    reason: "v0.5 RLE literals have no repeated byte",
+                });
+            }
+            Ok((vec![body[header_len]; literal_size], header_len + 1))
+        }
+    }
+}
+
+/// The shared v0.5 raw/RLE header: one, two or three bytes, size in the low bits of the first.
+fn v05_raw_or_rle_size(body: &[u8], lh_size: u8) -> (usize, usize) {
+    match lh_size {
+        0 | 1 => (1, (body[0] & 31) as usize),
+        2 => (2, (((body[0] & 15) as usize) << 8) + body[1] as usize),
+        _ => (
+            3,
+            (((body[0] & 15) as usize) << 16) + ((body[1] as usize) << 8) + body[2] as usize,
+        ),
+    }
+}
+
 /// Decode a legacy Huffman literals payload.
 ///
-/// The payload starts with the weight header and continues with the fixed four-stream jump table
-/// and four backward bitstreams. The old decoder always uses four streams (`HUF_decompress4X2` or
-/// `4X4`); there is no one-stream spelling.
+/// The payload starts with the weight header. v0.2-v0.4 then always carry the fixed four-stream
+/// jump table and four backward bitstreams (`HUF_decompress4X2` or `4X4`). v0.5 may instead carry a
+/// single backward bitstream; the extra `single_stream` flag comes from its literals header. The
+/// table encoding itself is shared in both cases.
 fn huffman_literals(
     source: &[u8],
     output_size: usize,
     params: &LegacyFormatParams,
+    single_stream: bool,
     block_index: usize,
     section_offset: u64,
 ) -> Result<Vec<u8>, Error> {
@@ -471,6 +851,27 @@ fn huffman_literals(
     let mut table = HuffmanTable::new();
     let header_len = read_huffman_table(&mut table, source, block_index, section_offset)?;
     let streams = &source[header_len..];
+
+    if single_stream {
+        if streams.is_empty() {
+            return Err(Error::Corrupt {
+                block_index,
+                offset: section_offset + header_len as u64,
+                reason: "empty single-stream Huffman literals payload",
+            });
+        }
+        let mut bits = BitReaderReversed::new(streams);
+        skip_end_marker(&mut bits, block_index, section_offset)?;
+        let mut decoder = HuffmanDecoder::new(&table);
+        decoder.init_state(&mut bits);
+        let mut output = Vec::with_capacity(output_size);
+        while output.len() < output_size {
+            output.push(decoder.decode_symbol());
+            decoder.next_state(&mut bits);
+        }
+        return Ok(output);
+    }
+
     // Jump table (6 bytes) plus at least one byte in each of four streams.
     if streams.len() < 10 {
         return Err(Error::Corrupt {
@@ -700,19 +1101,85 @@ impl SymbolTable {
         }
     }
 
-    fn decode(&self, state: &mut u32, bits: &mut BitReaderReversed<'_>) -> u8 {
+    /// The symbol the current state points at, without consuming any bits.
+    fn peek(&self, state: u32) -> u8 {
+        match self {
+            Self::Fse(table) => table.decode[state as usize].symbol,
+            Self::Rle(symbol) => *symbol,
+            Self::Raw { .. } => state as u8,
+        }
+    }
+
+    /// Consume the bits that move the state to the next symbol.
+    fn update(&self, state: &mut u32, bits: &mut BitReaderReversed<'_>) {
         match self {
             Self::Fse(table) => {
                 let entry = table.decode[*state as usize];
                 *state = entry.base_line + bits.get_bits(entry.num_bits) as u32;
-                entry.symbol
             }
-            Self::Rle(symbol) => *symbol,
+            Self::Rle(_) => {}
             Self::Raw { bits: log } => {
-                let symbol = *state as u8;
                 *state = bits.get_bits(*log) as u32;
-                symbol
             }
+        }
+    }
+
+    /// Peek the symbol and update the state, in that order.
+    fn decode(&self, state: &mut u32, bits: &mut BitReaderReversed<'_>) -> u8 {
+        let symbol = self.peek(*state);
+        self.update(state, bits);
+        symbol
+    }
+}
+
+/// Read a legacy sequence count, returning it and the bytes its spelling occupied.
+///
+/// v0.5 and v0.6/v0.7 share the one-byte form and its two-byte extension. The **only** difference
+/// is the `EscapedMarker` arm's `first == 0xFF` branch: v0.5 treats `0xFF` as the ordinary two-byte
+/// value `((0xFF - 0x80) << 8) | second`, while v0.6/v0.7 read a little-endian `u16` and add
+/// `LONGNBSEQ`. That long form belongs to versions this build does not decode, so it is named and
+/// refused rather than guessed.
+fn decode_nb_sequences(
+    source: &[u8],
+    schema: NbSeqSchema,
+    block_index: usize,
+    section_offset: u64,
+) -> Result<(usize, usize), Error> {
+    let first = match source.first() {
+        Some(byte) => *byte,
+        None => {
+            return Err(Error::Corrupt {
+                block_index,
+                offset: section_offset,
+                reason: "sequence section has no sequence count",
+            })
+        }
+    };
+
+    match schema {
+        NbSeqSchema::U16Le => Ok((u16::from_le_bytes([source[0], source[1]]) as usize, 2)),
+        NbSeqSchema::OneByte | NbSeqSchema::EscapedMarker => {
+            if first == 0 {
+                return Ok((0, 1));
+            }
+            if first <= 0x7F {
+                return Ok((first as usize, 1));
+            }
+            if schema == NbSeqSchema::EscapedMarker && first == 0xFF {
+                return Err(Error::Corrupt {
+                    block_index,
+                    offset: section_offset,
+                    reason: "the v0.6/v0.7 0xFF sequence-count long form is not implemented",
+                });
+            }
+            if source.len() < 2 {
+                return Err(Error::Corrupt {
+                    block_index,
+                    offset: section_offset,
+                    reason: "two-byte sequence count is missing its second byte",
+                });
+            }
+            Ok(((((first as usize) - 0x80) << 8) | source[1] as usize, 2))
         }
     }
 }
@@ -726,7 +1193,7 @@ fn decode_sequences(
     block_index: usize,
     section_offset: u64,
 ) -> Result<(), Error> {
-    if source.len() < 5 {
+    if params.nb_seq_schema == NbSeqSchema::U16Le && source.len() < 5 {
         return Err(Error::Corrupt {
             block_index,
             offset: section_offset,
@@ -734,17 +1201,21 @@ fn decode_sequences(
         });
     }
 
-    let nb_sequences = match params.nb_seq_schema {
-        NbSeqSchema::U16Le => u16::from_le_bytes([source[0], source[1]]) as usize,
-        _ => {
-            return Err(Error::Corrupt {
-                block_index,
-                offset: section_offset,
-                reason: "sequence-count schema is not implemented for this legacy version",
-            })
-        }
-    };
-    let mut position = 2usize;
+    let (nb_sequences, mut position) =
+        decode_nb_sequences(source, params.nb_seq_schema, block_index, section_offset)?;
+    if nb_sequences == 0 && params.nb_seq_schema != NbSeqSchema::U16Le {
+        // v0.5 returns after the single zero byte: there is no control byte, no dumps, no tables
+        // and no bitstream. Only the last literal segment remains.
+        output.extend_from_slice(literals);
+        return Ok(());
+    }
+    if position >= source.len() {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: section_offset + position as u64,
+            reason: "sequence section has no control byte",
+        });
+    }
     let control = source[position];
     position += 1;
 
@@ -791,6 +1262,7 @@ fn decode_sequences(
         source,
         &mut position,
         literal_length_type,
+        params.sequence_table_encoding,
         0,
         MAX_LITERAL_LENGTH as u8,
         10,
@@ -802,6 +1274,7 @@ fn decode_sequences(
         source,
         &mut position,
         offset_type,
+        params.sequence_table_encoding,
         1,
         MAX_OFFSET_CODE,
         9,
@@ -813,6 +1286,7 @@ fn decode_sequences(
         source,
         &mut position,
         match_length_type,
+        params.sequence_table_encoding,
         2,
         MAX_MATCH_LENGTH as u8,
         10,
@@ -833,10 +1307,15 @@ fn decode_sequences(
     let mut literal_position = 0usize;
     let mut dump_position = 0usize;
     let mut state_prev_offset = params.initial_prev_offset;
-    let mut sequence_offset = 0usize;
+    let mut sequence_offset = params.initial_sequence_offset;
 
     for _ in 0..nb_sequences {
-        let mut literal_length = ll_table.decode(&mut ll_state, &mut bits) as usize;
+        let mut literal_length = if params.sequence_decode_order == SequenceDecodeOrder::V05 {
+            // v0.5 peeks LL and only consumes its state bits after the offset's extra bits.
+            ll_table.peek(ll_state) as usize
+        } else {
+            ll_table.decode(&mut ll_state, &mut bits) as usize
+        };
 
         // `prevOffset = litLength ? seq->offset : seqState->prevOffset;`
         let previous_offset = if literal_length != 0 {
@@ -844,32 +1323,59 @@ fn decode_sequences(
         } else {
             state_prev_offset
         };
-        // `seqState->prevOffset = seq->offset;` before the new offset is stored.
-        state_prev_offset = sequence_offset;
 
         if literal_length == MAX_LITERAL_LENGTH {
             literal_length = extend_length(
                 literal_length,
                 dumps,
                 &mut dump_position,
+                params.length_extension,
                 block_index,
                 section_offset,
             )?;
         }
 
-        let offset_code = of_table.decode(&mut of_state, &mut bits);
-        let offset_bits = offset_code.saturating_sub(1);
-        let mut offset = OFFSET_PREFIX[offset_code as usize] + bits.get_bits(offset_bits) as usize;
-        if offset_code == 0 {
-            offset = previous_offset;
+        let mut offset;
+        let offset_code;
+        let mut match_length;
+        if params.sequence_decode_order == SequenceDecodeOrder::V05 {
+            offset_code = of_table.peek(of_state);
+            let offset_bits = offset_code.saturating_sub(1);
+            offset = OFFSET_PREFIX[offset_code as usize] + bits.get_bits(offset_bits) as usize;
+            if offset_code == 0 {
+                offset = previous_offset;
+            }
+            // `if (offsetCode | !litLength) seqState->prevOffset = seq->offset;`
+            if offset_code != 0 || literal_length == 0 {
+                state_prev_offset = sequence_offset;
+            }
+            // v0.5 updates the offset state, then the literal-length state, then decodes ML.
+            of_table.update(&mut of_state, &mut bits);
+            ll_table.update(&mut ll_state, &mut bits);
+            match_length = ml_table.decode(&mut ml_state, &mut bits) as usize;
+        } else {
+            offset_code = of_table.decode(&mut of_state, &mut bits);
+            let offset_bits = offset_code.saturating_sub(1);
+            offset = OFFSET_PREFIX[offset_code as usize] + bits.get_bits(offset_bits) as usize;
+            if offset_code == 0 {
+                offset = previous_offset;
+            }
+            // v0.4: `if (offsetCode | !litLength) seqState->prevOffset = seq->offset;`, before
+            // `seq->offset` becomes the offset just decoded. v0.2/v0.3 assign unconditionally.
+            if params.prev_offset_update == PrevOffsetUpdate::Always
+                || offset_code != 0
+                || literal_length == 0
+            {
+                state_prev_offset = sequence_offset;
+            }
+            match_length = ml_table.decode(&mut ml_state, &mut bits) as usize;
         }
-
-        let mut match_length = ml_table.decode(&mut ml_state, &mut bits) as usize;
         if match_length == MAX_MATCH_LENGTH {
             match_length = extend_length(
                 match_length,
                 dumps,
                 &mut dump_position,
+                params.length_extension,
                 block_index,
                 section_offset,
             )?;
@@ -891,15 +1397,16 @@ fn decode_sequences(
             literal_length,
             match_length,
             offset,
+            params,
             block_index,
             section_offset,
         )?;
         sequence_offset = offset;
     }
 
-    // The reference requires the FSE streams to be consumed exactly; otherwise the count and the
-    // bitstream disagree.
-    if bits.bits_remaining() != 0 {
+    // v0.2-v0.4 require the FSE streams to be consumed exactly. v0.5 stops on its sequence
+    // count and tolerates trailing padding, so it does not run this check.
+    if params.require_exact_sequence_bitstream && bits.bits_remaining() != 0 {
         return Err(Error::Corrupt {
             block_index,
             offset: section_offset,
@@ -921,13 +1428,16 @@ fn decode_sequences(
 
 /// Apply the reference's `MaxLL`/`MaxML` extension from the `dumps` byte string.
 ///
-/// `add < 255` adds one byte; `add == 255` replaces the length with the next three little-endian
-/// bytes. The reference's late `dumps = de - 1` correction is reproduced as a saturating index so
-/// corrupt data cannot read past the slice.
+/// Both spellings add one byte when it is below 255. The replacement above 255 is the version
+/// difference: v0.2-v0.4 read three little-endian bytes, while v0.5 reads a little-endian `u16`,
+/// shifts the word right one, and uses the low bit of that word to decide whether a third byte
+/// supplies the high bits. The reference's late `dumps = de - 1` correction is reproduced as a
+/// saturating index so corrupt data cannot read past the slice.
 fn extend_length(
     length: usize,
     dumps: &[u8],
     position: &mut usize,
+    extension: LengthExtension,
     block_index: usize,
     section_offset: u64,
 ) -> Result<usize, Error> {
@@ -941,11 +1451,29 @@ fn extend_length(
     let mut extended = length;
     if add < 255 {
         extended += add as usize;
-    } else if *position + 3 <= dumps.len() {
-        extended = dumps[*position] as usize
-            | ((dumps[*position + 1] as usize) << 8)
-            | ((dumps[*position + 2] as usize) << 16);
-        *position += 3;
+    } else {
+        match extension {
+            LengthExtension::LittleEndian24 => {
+                if *position + 3 <= dumps.len() {
+                    extended = dumps[*position] as usize
+                        | ((dumps[*position + 1] as usize) << 8)
+                        | ((dumps[*position + 2] as usize) << 16);
+                    *position += 3;
+                }
+            }
+            LengthExtension::ShiftedU16 => {
+                if *position + 2 <= dumps.len() {
+                    let mut value =
+                        dumps[*position] as usize | ((dumps[*position + 1] as usize) << 8);
+                    *position += 2;
+                    if value & 1 != 0 && *position < dumps.len() {
+                        value += (dumps[*position] as usize) << 16;
+                        *position += 1;
+                    }
+                    extended = value >> 1;
+                }
+            }
+        }
     }
     if *position >= dumps.len() && !dumps.is_empty() {
         *position = dumps.len() - 1;
@@ -971,9 +1499,17 @@ fn execute_sequence(
     literal_length: usize,
     match_length: usize,
     offset: usize,
+    params: &LegacyFormatParams,
     block_index: usize,
     section_offset: u64,
 ) -> Result<(), Error> {
+    if params.require_min_match_length && match_length < MIN_MATCH {
+        return Err(Error::Corrupt {
+            block_index,
+            offset: section_offset,
+            reason: "match length is shorter than MINMATCH",
+        });
+    }
     if literal_length > literals.len() - *literal_position {
         return Err(Error::Corrupt {
             block_index,
@@ -1015,6 +1551,7 @@ fn read_symbol_table(
     source: &[u8],
     position: &mut usize,
     table_type: u8,
+    encoding: SequenceTableEncoding,
     table_index: u8,
     max_symbol: u8,
     max_log: u8,
@@ -1022,11 +1559,37 @@ fn read_symbol_table(
     block_index: usize,
     section_offset: u64,
 ) -> Result<SymbolTable, Error> {
-    match table_type {
-        // bt_raw
-        1 => Ok(SymbolTable::Raw { bits: raw_bits }),
-        // bt_rle
-        2 => {
+    enum Kind {
+        Raw,
+        Rle,
+        Fse,
+    }
+
+    let kind = match encoding {
+        SequenceTableEncoding::V02 => match table_type {
+            1 => Kind::Raw,
+            2 => Kind::Rle,
+            // bt_compressed and the reference's default arm
+            _ => Kind::Fse,
+        },
+        SequenceTableEncoding::V05 => match table_type {
+            0 => Kind::Raw,
+            1 => Kind::Rle,
+            2 => {
+                return Err(Error::Corrupt {
+                    block_index,
+                    offset: section_offset + *position as u64,
+                    reason: "v0.5 static sequence tables need a dictionary, not a standalone frame",
+                })
+            }
+            3 => Kind::Fse,
+            _ => unreachable!("sequence table type is two bits"),
+        },
+    };
+
+    match kind {
+        Kind::Raw => Ok(SymbolTable::Raw { bits: raw_bits }),
+        Kind::Rle => {
             if *position >= source.len() {
                 return Err(Error::Corrupt {
                     block_index,
@@ -1044,8 +1607,7 @@ fn read_symbol_table(
                 symbol
             }))
         }
-        // bt_compressed, and the reference's default arm
-        _ => {
+        Kind::Fse => {
             let mut table = FSETable::new(max_symbol);
             let used = table.build_decoder(&source[*position..], max_log)?;
             if used == 0 {
@@ -1060,6 +1622,7 @@ fn read_symbol_table(
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

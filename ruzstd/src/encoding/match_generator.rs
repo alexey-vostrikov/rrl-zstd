@@ -227,12 +227,12 @@ impl Matcher for MatchGeneratorDriver {
         let vec_pool = &mut self.vec_pool;
         let suffix_pool = &mut self.suffix_pool;
         // 0 is the fast strategy, 1 lazy, 2 lazy2 - the reference's `depth`. The code
-        // only compares it against zero and against two, so the level's value is the
-        // strategy and not a count; naming the strategy keeps that visible.
+        // only compares it against zero and against two, so the value is the strategy
+        // and not a count. `Default` used to say 4, which behaved exactly like 2 and
+        // invited the reading that the level has a second, independent knob here.
         self.match_generator.lazy_depth = match level {
             CompressionLevel::Fastest | CompressionLevel::Uncompressed => 0,
-            CompressionLevel::Default => 4,
-            CompressionLevel::Better | CompressionLevel::Best => 2,
+            CompressionLevel::Default | CompressionLevel::Better | CompressionLevel::Best => 2,
         };
         // How many older occurrences of the same bucket to walk. The reference spells
         // this as `searchLog` and gives level 8 a searchLog of 3, i.e. `1 << 3` = 8

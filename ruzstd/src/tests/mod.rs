@@ -1149,7 +1149,11 @@ fn huffman_weight_headers_report_the_expected_error() {
     use alloc::format;
 
     let cases = inputs();
-    assert_eq!(cases.len(), EXPECTED_HUFF0.len(), "number of cases changed");
+    assert_eq!(
+        cases.len(),
+        EXPECTED_HUFF0.len(),
+        "number of cases changed"
+    );
     for ((label, data), (want_label, want)) in cases.iter().zip(EXPECTED_HUFF0) {
         assert_eq!(label, want_label);
         let mut table = HuffmanTable::new();
@@ -1430,20 +1434,12 @@ fn decode_buffer_window_accounting() {
     );
     let drained = buf.drain_to_window_size().expect("there is an excess");
     assert_eq!(b"0123", &drained[..], "not the first excess was given");
-    assert_eq!(
-        16,
-        buf.len(),
-        "after the flush exactly the window must remain"
-    );
+    assert_eq!(16, buf.len(), "after the flush exactly the window must remain");
     assert!(
         buf.can_drain_to_window_size().is_none(),
         "after the flush the window is not exceeded"
     );
-    assert_eq!(
-        b"456789abcdefghij",
-        &buf.drain()[..],
-        "remainder did not match"
-    );
+    assert_eq!(b"456789abcdefghij", &buf.drain()[..], "remainder did not match");
 
     // read_all takes what fits, not what was asked: a short target is a normal read, not an error.
     let mut buf = DecodeBuffer::new(64);
@@ -1497,7 +1493,10 @@ fn decode_buffer_repeats_overlapping_matches() {
     let mut buf = DecodeBuffer::new(4096);
     buf.push(b"xy");
     let err = buf.repeat(5, 3);
-    assert!(err.is_err(), "an offset past the buffer must be an error");
+    assert!(
+        err.is_err(),
+        "an offset past the buffer must be an error"
+    );
 }
 
 /// The block decoder's state machine and its two size guards, driven directly.
@@ -1866,7 +1865,10 @@ fn literals_section_header_forms() {
         .unwrap();
     assert_eq!(4, used, "compressed/2 takes four bytes");
     assert_eq!(Some(4), s.num_streams, "size_format 2 — four streams");
-    assert!(s.compressed_size.is_some(), "compressed size must appear");
+    assert!(
+        s.compressed_size.is_some(),
+        "compressed size must appear"
+    );
 
     // Compressed, size_format 3: five bytes.
     let mut s = LiteralsSection::new();
@@ -2413,7 +2415,10 @@ fn scratch_reset_and_dictionary_init() {
         scratch.literals_buffer.is_empty(),
         "literals must be cleared"
     );
-    assert!(scratch.sequences.is_empty(), "sequences must be cleared");
+    assert!(
+        scratch.sequences.is_empty(),
+        "sequences must be cleared"
+    );
     assert_eq!(0, scratch.buffer.len(), "buffer must be cleared");
     assert_eq!(None, scratch.fse.ll_rle, "the rle flag must be reset");
     assert_eq!(
@@ -2467,8 +2472,7 @@ fn decode_buffer_dictionary_repeats_and_drain_variants() {
     // bytes" would be the whole slice, and a mix-up between them would pass.
     let mut buf = DecodeBuffer::new(4096);
     buf.dict_content.extend_from_slice(b"ABCDWXYZ");
-    buf.repeat(4, 6)
-        .expect("match from the dictionary and beyond");
+    buf.repeat(4, 6).expect("match from the dictionary and beyond");
     assert_eq!(b"WXYZWX", &buf.drain()[..]);
 
     // Match entirely inside the dictionary: one slice from the tail, nothing repeated.
@@ -2485,10 +2489,7 @@ fn decode_buffer_dictionary_repeats_and_drain_variants() {
     let written = buf
         .drain_to_window_size_writer(&mut sink)
         .expect("flush into the writer");
-    assert_eq!(
-        8, written,
-        "the flush must yield exactly the excess over the window"
-    );
+    assert_eq!(8, written, "the flush must yield exactly the excess over the window");
     assert_eq!(b"01234567", &sink[..]);
     assert_eq!(8, buf.len(), "the window must remain in the buffer");
 
@@ -2915,10 +2916,7 @@ fn raw_and_rle_blocks_decode_from_hand_built_frames() {
     // A decoder with no frame pending reports finished - there is nothing left to read - which is
     // how the state machine distinguishes "done" from "mid-frame".
     let mut decoder = FrameDecoder::new();
-    assert!(
-        decoder.is_finished(),
-        "with no frame there is nothing to read"
-    );
+    assert!(decoder.is_finished(), "with no frame there is nothing to read");
     decoder.init(&mut source).expect("header");
     let mut out: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
     decoder
@@ -3134,7 +3132,7 @@ fn a_fixed_input_compresses_to_fixed_sizes() {
     // the reference's 4 283.
     let cases = [
         ("fastest", CompressionLevel::Fastest, 927usize),
-        ("default", CompressionLevel::Default, 847),
+        ("default", CompressionLevel::Default, 846),
         ("better", CompressionLevel::Better, 792),
         ("best", CompressionLevel::Best, 792),
     ];

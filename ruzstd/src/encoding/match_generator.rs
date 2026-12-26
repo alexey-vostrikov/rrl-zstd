@@ -551,6 +551,20 @@ impl BtTree {
         if let Some(slot) = larger_ptr {
             self.set(slot, 0);
         }
+    #[cfg(test)]
+    fn insert_one(&mut self, data: &[u8], curr: usize, nb_compares: u32) -> usize {
+        let iend = data.len();
+        // The reference asserts `ip <= iend - 8`: the hash reads eight bytes. A block shorter than
+        // that has no tree to speak of, and nothing to insert.
+        if curr + 8 > iend {
+            return 1;
+        }
+        let h = fast_hash(data, curr, MIN_MATCH_LEN, self.hash_log);
+        let match_index = self.hash[h] as usize;
+        self.hash[h] = curr as u32;
+
+        counters::tree_insert();
+        let (best_length, match_end_idx) = self.descend(data, curr, match_index, nb_compares);
 
         let positions = if best_length > 384 {
             192.min(best_length - 384)
@@ -570,6 +584,7 @@ impl BtTree {
     }
 
     /// `ZSTD_updateTree_internal`: catch the tree up to `target` (exclusive).
+    #[cfg(test)]
     fn update_tree(&mut self, data: &[u8], target: usize, nb_compares: u32) {
         let mut idx = self.next_to_update;
         while idx < target {
@@ -3036,7 +3051,10 @@ fn a_match_longer_than_the_length_code_is_split_and_round_trips() {
     }) {}
 
     assert_eq!(data.len(), reconstructed.len(), "restore length");
-    assert_eq!(data, reconstructed, "restore did not match the source");
+    assert_eq!(
+        data, reconstructed,
+        "restore did not match the source"
+    );
     assert!(
         triples >= 3,
         "a match of {} bytes must split into at least three sequences, got {}",
@@ -3050,6 +3068,47 @@ fn a_match_longer_than_the_length_code_is_split_and_round_trips() {
     );
 }
 
+#[cfg(test)]
+#[cfg(test)]
+mod dubt {
+    use super::BtTree;
+
+    /// A link that points forward must not become a match with a negative distance.
+    ///
+    /// A descent walks node children that a correct tree only ever points backwards with. When one
+    /// of them does point at or past the cursor - a chain link read as a tree child, which is what
+    /// a long run of unsorted candidates produces - the distance `pos - match_index` underflows and
+    /// the frame cannot be decoded. The corrupt link is written by hand here because it is a state
+    /// the encoder only reaches after megabytes of input; the guard that rejects it is what this
+    /// pins, and the reference states the same invariant as `assert(matchIndex < curr)`.
+    #[test]
+    fn a_forward_link_cannot_become_a_negative_distance() {
+        let data = b"0123456".repeat(5_000);
+        let pos = 5_000;
+        let mut tree = BtTree::new(10, 14, 1 << 16);
+        tree.prepare();
+        tree.update_dubt(&data, pos);
+
+        // The bucket head now points seven bytes ahead of the cursor, and that node holds an older
+        // position so the walk has somewhere to go if it is not stopped.
+        let bucket = super::fast_hash(&data, pos, super::MIN_MATCH_LEN, 10);
+        tree.nodes[2 * ((pos + 7) & tree.mask)] = (pos - 16) as u32;
+        tree.hash[bucket] = (pos + 7) as u32;
+
+        match tree.best_match(&data, pos, 32) {
+            None => {}
+            Some((offset, len)) => {
+                assert!(
+                    offset >= 1 && offset <= pos,
+                    "offset {} at {}: not a distance inside the buffer",
+                    offset,
+                    pos
+                );
+                assert!(len >= super::MIN_MATCH_LEN, "len {}", len);
+            }
+        }
+    }
+}
 #[cfg(test)]
 mod window_and_store {
     use super::{FastWindow, SuffixStore, MIN_MATCH_LEN, SLICE_SIZE};
@@ -3118,10 +3177,7 @@ mod window_and_store {
         // history plus the block just appended.
         w.append(&block, window);
         assert_eq!(3 * SLICE_SIZE, w.buf.len());
-        assert_eq!(
-            0, w.dropped,
-            "at exactly window + block there is no trimming"
-        );
+        assert_eq!(0, w.dropped, "at exactly window + block there is no trimming");
 
         w.append(&block, window);
         assert!(
@@ -3131,11 +3187,7 @@ mod window_and_store {
         );
         // After the trim the buffer holds exactly the window: everything appended beyond it was
         // dropped, and `dropped` is the absolute position of `buf[0]`.
-        assert_eq!(
-            window,
-            w.buf.len(),
-            "after trimming the buffer holds exactly window"
-        );
+        assert_eq!(window, w.buf.len(), "after trimming the buffer holds exactly window");
         assert_eq!(
             4 * SLICE_SIZE - w.buf.len(),
             w.dropped,
@@ -3159,11 +3211,7 @@ mod window_and_store {
             w.dropped,
             "shift accumulates over all trimmings"
         );
-        assert_eq!(
-            window,
-            w.buf.len(),
-            "after every trimming the buffer holds window"
-        );
+        assert_eq!(window, w.buf.len(), "after every trimming the buffer holds window");
         // The whole window just kept is the last two blocks that were appended and not dropped.
         assert_eq!(block, &w.buf[w.buf.len() - SLICE_SIZE..]);
     }
@@ -3182,11 +3230,7 @@ mod window_and_store {
         // does with it.
         w.cur_len = 1000;
 
-        assert_eq!(
-            1000,
-            w.current().len(),
-            "current is exactly the block length"
-        );
+        assert_eq!(1000, w.current().len(), "current is exactly the block length");
         assert!(
             w.current().iter().all(|&b| b == b'B'),
             "current must not contain history"
@@ -3206,11 +3250,7 @@ mod window_and_store {
 
         // Nothing inserted: every bucket is empty.
         let key = store.short_key(&key_bytes);
-        assert_eq!(
-            None,
-            store.get_key(key),
-            "an empty bucket yields no position"
-        );
+        assert_eq!(None, store.get_key(key), "an empty bucket yields no position");
         assert_eq!(None, store.previous(0), "an empty chain yields no position");
 
         // Position zero must survive the round trip - it is the case the offset encoding exists
@@ -3224,11 +3264,7 @@ mod window_and_store {
 
         // A chained insert links the older position behind the newer one.
         store.insert(&key_bytes, 7, true);
-        assert_eq!(
-            Some(7),
-            store.get_key(key),
-            "the bucket holds a fresh position"
-        );
+        assert_eq!(Some(7), store.get_key(key), "the bucket holds a fresh position");
         assert_eq!(
             Some(0),
             store.previous(7),
@@ -3317,11 +3353,7 @@ mod window_and_store {
 
         let slice = SLICE_SIZE;
         let mut driver = MatchGeneratorDriver::new(slice, 2);
-        assert_eq!(
-            2 * slice as u64,
-            driver.window_size(),
-            "the window is two blocks"
-        );
+        assert_eq!(2 * slice as u64, driver.window_size(), "the window is two blocks");
 
         // The same count is a no-op: the generator is kept, not rebuilt.
         driver.set_window_blocks(2);
@@ -3549,11 +3581,7 @@ mod match_back {
             "the source is outside the window"
         );
 
-        assert_eq!(
-            12,
-            one.count_match_back_at(6, 3),
-            "12 bytes to the end of the record"
-        );
+        assert_eq!(12, one.count_match_back_at(6, 3), "12 bytes to the end of the record");
         assert_eq!(9, one.count_match_back_at(9, 3));
         assert_eq!(6, one.count_match_back_at(12, 6));
         assert_eq!(15, one.count_match_back_at(3, 3));
@@ -3574,11 +3602,7 @@ mod match_back {
 
         // `limit < min_match`: three bytes left, nothing to report.
         let tail = generator_with(&[b"aaa"]);
-        assert_eq!(
-            0,
-            tail.count_match_back_at(0, 1),
-            "the tail is shorter than the minimum"
-        );
+        assert_eq!(0, tail.count_match_back_at(0, 1), "the tail is shorter than the minimum");
     }
 
     /// The four-byte pre-check is not just an optimisation: it decides the answer.
@@ -3645,24 +3669,16 @@ mod match_back {
             two.count_match_back_at(0, 6),
             "the source is entirely in the old record"
         );
-        assert_eq!(
-            5,
-            two.count_match_back_at(1, 6),
-            "the tail is shorter than the record"
-        );
+        assert_eq!(5, two.count_match_back_at(1, 6), "the tail is shorter than the record");
 
         // Past the retained history there is nothing to compare against.
+        assert_eq!(0, two.count_match_back_at(0, 9), "the source is outside the window");
+        assert_eq!(0, two.count_match_back_at(0, 12), "the source is even further");
         assert_eq!(
             0,
-            two.count_match_back_at(0, 9),
-            "the source is outside the window"
+            two.count_match_back_at(3, 9),
+            "and beyond both records"
         );
-        assert_eq!(
-            0,
-            two.count_match_back_at(0, 12),
-            "the source is even further"
-        );
-        assert_eq!(0, two.count_match_back_at(3, 9), "and beyond both records");
     }
 }
 
@@ -3932,12 +3948,7 @@ mod fast_strategy {
                 });
 
                 let covered: usize = out.iter().map(|(l, m, _)| l + m).sum();
-                assert_eq!(
-                    chunk.len(),
-                    covered,
-                    "level {}: coverage is incomplete",
-                    level
-                );
+                assert_eq!(chunk.len(), covered, "level {}: coverage is incomplete", level);
                 covered_total += covered;
 
                 // The first sequence of every block after the first is the one that shows the
@@ -4223,7 +4234,7 @@ mod lazy_strategy {
         let all = inputs();
         let expected: [u64; 91] = [
             8968897823674875979,
-            1518957881788236721,
+            5174142651110581123,
             6632152193894783158,
             283625988550580351,
             9984079830129138123,
@@ -4269,7 +4280,7 @@ mod lazy_strategy {
             3615289334694769772,
             4632979170189182871,
             6555077963385049690,
-            9361151007424298395,
+            354014808022977913,
             1673693688308495103,
             9174686443634792645,
             9891187926323694497,
@@ -4298,14 +4309,14 @@ mod lazy_strategy {
             4055644376251734672,
             5452166708108925337,
             15984126536478929666,
-            8067464498975055173,
+            16809095645870831537,
             12375347140294547078,
-            7280651916326247401,
-            10837279225483886139,
+            931519051117919111,
+            16142959066107418504,
             7801306236697433686,
             13940018054987131042,
             16288606683250889084,
-            17809658178231075871,
+            12036522342035325620,
             7801306236697433686,
             14664213713420787696,
             1405063809628411971,
@@ -4371,7 +4382,7 @@ mod lazy_strategy {
             "greedy sequences over the grid changed"
         );
         assert_eq!(
-            7, differ,
+            6, differ,
             "greedy and lazy2 now diverge on a different number of inputs"
         );
         assert_eq!(
@@ -4481,22 +4492,22 @@ mod lazy_strategy {
             (
                 "392-byte descriptor",
                 include_bytes!("../../tests/fixtures/fast-delegated-012.bin"),
-                14788293210172875344,
+                11973629946534509964,
             ),
             (
                 "624-byte descriptor",
                 include_bytes!("../../tests/fixtures/fast-delegated-020.bin"),
-                10479253704501200376,
+                885715453956777315,
             ),
             (
                 "1508-byte descriptor",
                 include_bytes!("../../tests/fixtures/fast-delegated-050.bin"),
-                17078387986630209668,
+                6378007192159306750,
             ),
             (
                 "GPO template",
                 include_bytes!("../../tests/fixtures/fast-gpttmpl.inf"),
-                17441891992879107883,
+                13189828514978909655,
             ),
         ];
         for (name, bytes, expected) in cases {
@@ -4540,10 +4551,7 @@ mod window_eviction {
             push_block(&mut generator, byte, 100);
         }
         assert_eq!(3, generator.window.len(), "the window holds three records");
-        assert_eq!(
-            300, generator.window_size,
-            "the window size is the sum of the records"
-        );
+        assert_eq!(300, generator.window_size, "the window size is the sum of the records");
 
         // A fourth block cannot fit: exactly one entry goes, the oldest.
         push_block(&mut generator, b'd', 100);
@@ -4552,10 +4560,7 @@ mod window_eviction {
             generator.window.len(),
             "the fourth record evicts the first"
         );
-        assert_eq!(
-            300, generator.window_size,
-            "the size stays within the limit"
-        );
+        assert_eq!(300, generator.window_size, "the size stays within the limit");
         assert_eq!(
             b'b', generator.window[0].data[0],
             "the oldest record is evicted, not an arbitrary one"
@@ -4731,8 +4736,8 @@ mod bt_tree {
     #[test]
     fn the_insert_reports_the_reference_skip() {
         let data = alloc::vec![b'x'; 4096];
-        let mut tree = BtTree::new(6, 6);
-        tree.prepare(data.len());
+        let mut tree = BtTree::new(6, 6, 1 << 16);
+        tree.prepare();
 
         // Position 0 is never a candidate - the descent stops at index 0, as the reference's does -
         // so the first two inserts find an empty tree and advance by one.
@@ -4753,6 +4758,58 @@ mod bt_tree {
         );
     }
 
+    /// The tree reaches back into the block before the one it is searching.
+    ///
+    /// This is what `ZSTD-1.26.11` was about. The tree used to be rebuilt for every block, so a
+    /// match that started in an earlier block of the window was invisible to it: levels 13..=15,
+    /// whose window is many blocks, produced a frame twice the reference's size. The check needs no
+    /// tree internals - two identical blocks, and the second one must be one match of the first.
+    #[test]
+    fn the_tree_reaches_into_the_previous_block() {
+        // Periodic enough for the tree to have a bucket to descend, varied enough that the match
+        // is the whole block and not a longer run.
+        let block: alloc::vec::Vec<u8> = (0..2000usize)
+            .map(|i| ((i % 97) as u8).wrapping_add(((i / 97) % 5) as u8))
+            .collect();
+
+        let parameters = CompressionParameters {
+            window_blocks: 2,
+            min_match: 5,
+            chain_depth: 31,
+            strategy: Strategy::BtLazy2,
+            hash_log: Some(16),
+            chain_log: Some(17),
+            search_log: Some(5),
+            target_length: Some(0),
+        };
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, parameters.window_blocks);
+        driver.reset_with(&parameters);
+
+        let mut sequences: alloc::vec::Vec<Seq> = alloc::vec::Vec::new();
+        for _ in 0..2 {
+            let mut space = driver.get_next_space();
+            space.clear();
+            space.extend_from_slice(&block);
+            driver.commit_space(space);
+            sequences.clear();
+            driver.start_matching(|sequence| match sequence {
+                Sequence::Triple {
+                    offset, match_len, ..
+                } => sequences.push((0, match_len, offset)),
+                Sequence::Literals { literals } => sequences.push((literals.len(), 0, 0)),
+            });
+        }
+
+        let found = sequences
+            .iter()
+            .find(|(_, length, offset)| *offset == block.len() && *length >= block.len() / 2);
+        assert!(
+            found.is_some(),
+            "the second block must match the first at its own length; sequences: {:?}",
+            sequences
+        );
+    }
+
     /// A search descends from the newest occupant of the bucket to an older position with the
     /// same five bytes, which is the whole point of the tree.
     ///
@@ -4766,13 +4823,13 @@ mod bt_tree {
         data.extend_from_slice(&unit);
         assert_eq!(81, data.len(), "the input the number was taken on");
 
-        let mut tree = BtTree::new(8, 8);
-        tree.prepare(data.len());
+        let mut tree = BtTree::new(8, 8, 1 << 16);
+        tree.prepare();
         tree.update_tree(&data, 41, 8);
 
         assert_eq!(
             Some((40, 40)),
-            tree.best_match(&data, 41, MIN_MATCH_LEN, 8),
+            tree.best_match(&data, 41, 8),
             "the second repetition of a one in full"
         );
     }

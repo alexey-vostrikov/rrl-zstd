@@ -615,3 +615,138 @@ fn every_conversion_is_frozen() {
         assert_eq!(got_text, want_text, "text after conversion of {want_label}");
     }
 }
+
+/// Exact text for every `FrameFormatError` variant: the `Display` impl has no mutable operators
+/// inside the match, so its mutation site replaces the whole body with `Ok(Default::default())`.
+#[test]
+fn frame_format_error_display_is_exact_for_every_variant() {
+    let table: [(FrameFormatError, &str); 4] = [
+        (
+            FrameFormatError::TooShort { got: 3 },
+            "Not enough bytes for a zstd magic number: got 3, need 4",
+        ),
+        (
+            FrameFormatError::NotZstd {
+                magic_number: 0x1234_ABCD,
+            },
+            "Not a zstd frame: magic number 0x1234ABCD is neither zstd nor a known legacy version",
+        ),
+        (
+            FrameFormatError::SkippableFrame {
+                magic_number: 0x184D_2A50,
+            },
+            "Skippable frame with magic number 0x184D2A50; it has no zstd format version",
+        ),
+        (
+            FrameFormatError::UnsupportedLegacyVersion { version: 1 },
+            "Unsupported legacy zstd format version 1 (v0.1); this build does not decode it",
+        ),
+    ];
+    for (error, expected) in table {
+        assert_eq!(error.to_string(), expected, "{error:?}");
+    }
+}
+
+/// `is_truncated` is true for `TruncatedFrame` and false for every other variant, so the two
+/// boolean-replacement mutants both fail on the table.
+#[test]
+fn legacy_is_truncated_is_true_only_for_truncated_frame() {
+    let table: [(&str, LegacyDecodeError, bool); 11] = [
+        (
+            "TruncatedFrame",
+            LegacyDecodeError::TruncatedFrame {
+                section: LegacyFrameSection::BlockBody,
+                block_index: 2,
+                offset: 7,
+                needed: 4,
+                available: 1,
+            },
+            true,
+        ),
+        (
+            "Read",
+            LegacyDecodeError::Read {
+                section: LegacyFrameSection::Magic,
+                block_index: 0,
+                source: io(),
+            },
+            false,
+        ),
+        (
+            "Corrupt",
+            LegacyDecodeError::Corrupt {
+                block_index: 1,
+                offset: 9,
+                reason: "bad field",
+            },
+            false,
+        ),
+        (
+            "ReservedWindowDescriptorBits",
+            LegacyDecodeError::ReservedWindowDescriptorBits { descriptor: 0x10 },
+            false,
+        ),
+        (
+            "ReservedFrameDescriptorBits",
+            LegacyDecodeError::ReservedFrameDescriptorBits {
+                descriptor: 0x20,
+                mask: 0x20,
+            },
+            false,
+        ),
+        (
+            "HuffmanTableNotInContext",
+            LegacyDecodeError::HuffmanTableNotInContext { block_index: 0 },
+            false,
+        ),
+        (
+            "WindowLogTooLarge",
+            LegacyDecodeError::WindowLogTooLarge { window_log: 32 },
+            false,
+        ),
+        (
+            "WindowSizeTooLarge",
+            LegacyDecodeError::WindowSizeTooLarge {
+                window_size: 1 << 42,
+            },
+            false,
+        ),
+        (
+            "ContentSizeMismatch",
+            LegacyDecodeError::ContentSizeMismatch {
+                declared: 10,
+                actual: 9,
+            },
+            false,
+        ),
+        (
+            "FseTable",
+            LegacyDecodeError::FseTable(FSETableError::AccLogIsZero),
+            false,
+        ),
+        (
+            "HuffmanTable",
+            LegacyDecodeError::HuffmanTable(HuffmanTableError::SourceIsEmpty),
+            false,
+        ),
+    ];
+    for (label, error, expected) in table {
+        assert_eq!(error.is_truncated(), expected, "{label}");
+    }
+}
+
+/// The wrapping `LegacyDecodeError` reports the inner error through `source()`, not `None`.
+#[test]
+fn frame_decoder_error_legacy_source_is_the_inner_error() {
+    let outer = FrameDecoderError::LegacyDecodeError(LegacyDecodeError::Corrupt {
+        block_index: 2,
+        offset: 15,
+        reason: "bad field",
+    });
+    let source = StdError::source(&outer)
+        .expect("FrameDecoderError::LegacyDecodeError must expose its inner error");
+    assert_eq!(
+        source.to_string(),
+        "corrupt legacy frame in block 2 at byte 15: bad field"
+    );
+}

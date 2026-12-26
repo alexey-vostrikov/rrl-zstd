@@ -261,6 +261,20 @@ fn truncated_dictionary() {
         "the content must be exactly the bytes after the history"
     );
 
+    // Exactly at the end of the content is still inside it: the format allows `1..=dictContentSize`.
+    // A `>` mutated to `>=` would reject this equal boundary even though the offset names the last
+    // byte of the prefix, so the accepted result and the restored history pin the inclusive side.
+    let mut at_end = raw.clone();
+    at_end[history_start..history_start + 4].copy_from_slice(&300u32.to_le_bytes());
+    let dict =
+        Dictionary::decode_dict(&at_end).expect("offset exactly at the content size is allowed");
+    assert_eq!(
+        [300, 10, 0xEF],
+        dict.offset_hist,
+        "boundary offset is returned as is"
+    );
+    assert_eq!(300, dict.dict_content.len(), "content is not truncated");
+
     // An offset one past the end of the content is refused on its own, and the error names the word
     // and the size, so the failure says which of the three is wrong.
     let mut too_far = raw.clone();
@@ -275,5 +289,97 @@ fn truncated_dictionary() {
             })
         ),
         "an offset one byte past the content must be rejected"
+    );
+}
+
+/// The four table-size guards of `decode_dict` compared at their exact byte boundaries.
+///
+/// The fixture's known tables are 55 bytes (Huffman), 16 (offsets FSE), 41 (match-length FSE) and
+/// 18 (literal-length FSE). `build_decoder` reports the exact number of bytes it consumed, so the
+/// input cut at each cumulative total leaves `raw_tables.len() == size` at the guard that follows:
+/// at 55, 71, 112 and 130. The first three must still reach the next decoder and report *its*
+/// error, not `NotEnoughBytes`: a guard that uses `<=` or `==` stops at the equality and returns
+/// `NotEnoughBytes` instead. The byte on each side of every boundary is pinned as well, so the
+/// truncation errors and the inclusive end are golden rather than merely "some error".
+#[test]
+fn dictionary_table_boundaries_are_golden() {
+    use crate::bit_io::GetBitsError;
+    use crate::decoding::errors::{FSETableError, HuffmanTableError};
+    use alloc::vec::Vec;
+
+    const TABLES: [u8; 130] = [
+        54, 16, 192, 155, 4, 0, 207, 59, 239, 121, 158, 116, 220, 93, 114, 229, 110, 41, 249, 95,
+        165, 255, 83, 202, 254, 68, 74, 159, 63, 161, 100, 151, 137, 21, 184, 183, 189, 100, 235,
+        209, 251, 174, 91, 75, 91, 185, 19, 39, 75, 146, 98, 177, 249, 14, 4, 35, 0, 0, 0, 40, 40,
+        20, 10, 12, 204, 37, 196, 1, 173, 122, 0, 4, 0, 128, 1, 2, 2, 25, 32, 27, 27, 22, 24, 26,
+        18, 12, 12, 15, 16, 11, 69, 37, 225, 48, 20, 12, 6, 2, 161, 80, 40, 20, 44, 137, 145, 204,
+        46, 0, 0, 0, 0, 0, 116, 253, 16, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+
+    let decode = |tables_len: usize| -> Result<Dictionary, DictionaryDecodeError> {
+        let mut raw: Vec<u8> = Vec::from([0x37, 0xA4, 0x30, 0xEC, 0x01, 0x21, 0x23, 0x47]);
+        let tables = tables_len.min(TABLES.len());
+        raw.extend_from_slice(&TABLES[..tables]);
+        raw.resize(raw.len() + (tables_len - tables), 0);
+        Dictionary::decode_dict(&raw)
+    };
+
+    macro_rules! got_bits {
+        ($len:expr, $wanted:expr, $left:expr) => {
+            assert!(
+                matches!(
+                    decode($len),
+                    Err(DictionaryDecodeError::FSETableError(
+                        FSETableError::GetBitsError(GetBitsError::NotEnoughRemainingBits {
+                            requested,
+                            remaining
+                        })
+                    )) if requested == $wanted && remaining == $left
+                ),
+                "cut {} must report GetBits({}, {})",
+                $len,
+                $wanted,
+                $left
+            )
+        };
+    }
+
+    // 54: one byte short of the Huffman table (header 54 asks for 54 weight bytes, 53 present).
+    assert!(matches!(
+        decode(54),
+        Err(DictionaryDecodeError::HuffmanTableError(
+            HuffmanTableError::NotEnoughBytesForWeights {
+                got_bytes: 53,
+                expected_bytes: 54
+            }
+        ))
+    ));
+    // 55: exact end of Huffman; the offsets table sees zero bytes. `NotEnoughBytes` instead of
+    // this FSE error means the equality guard fired.
+    got_bits!(55, 4, 0);
+    // 56: one byte past Huffman; the offsets table has a header nibble and nothing to finish with.
+    got_bits!(56, 9, 4);
+
+    // 70/71/72: one byte short of offsets, exact end of offsets, one byte past offsets.
+    got_bits!(70, 2, 1);
+    got_bits!(71, 4, 0);
+    got_bits!(72, 10, 4);
+
+    // 111/112/113: one byte short of match lengths, exact end, one byte past.
+    got_bits!(111, 3, 2);
+    got_bits!(112, 4, 0);
+    got_bits!(113, 10, 4);
+
+    // 129/130/131: one byte short of literal lengths, exact end, one byte past. At 130 the literal
+    // table consumes the remainder and the next guard (twelve history bytes) is the one that
+    // reports NotEnoughBytes; at 131 one byte of history is present, still short of twelve.
+    got_bits!(129, 3, 1);
+    assert!(
+        matches!(decode(130), Err(DictionaryDecodeError::NotEnoughBytes)),
+        "exact end of all four tables leaves no room for the twelve history bytes"
+    );
+    assert!(
+        matches!(decode(131), Err(DictionaryDecodeError::NotEnoughBytes)),
+        "one history byte is still short of the twelve"
     );
 }

@@ -531,7 +531,15 @@ impl LdmState {
                 // bound from `maxDist = 1 << windowLog` at the *end* of the chunk, which is why it
                 // is computed from `block_end` and not from the position being searched.
                 let max_dist = 1usize << self.params.window_log;
-                let lowest_index = base + block_end.saturating_sub(max_dist);
+                // `ZSTD_ldm_generateSequences_internal` keeps `lowestIndex = dictLimit`, the
+                // window's low limit in absolute frame positions, and skips a candidate with
+                // `cur->offset <= lowestIndex`. `dictLimit` starts at `ZSTD_WINDOW_START_INDEX`,
+                // so the frame's first byte - index 2 - is never an LDM source. Without that floor
+                // the bound saturated to zero at the start of a frame and the first split became a
+                // candidate: on the `ldm.rs` fixture the frame then differed from the reference at
+                // byte 1 042 of 1 075.
+                let lowest_index = (base + block_end.saturating_sub(max_dist))
+                    .max(crate::encoding::match_generator::WINDOW_START_INDEX);
                 // The same bound in `window` coordinates, which is what the byte comparisons use.
                 let low_limit = lowest_index.saturating_sub(base);
                 for &entry in self.bucket(hash) {
@@ -751,7 +759,11 @@ mod tests {
     /// window only in the larger cases but already beyond what a 512-byte matcher would find.
     #[test]
     fn sequences_match_the_reference() {
-        let data = repeating_input(16384);
+        // The two reserved bytes every frame carries in front of its window: positions below
+        // `WINDOW_START_INDEX` are not data, and the LDM's low bound starts there. Without them
+        // this call describes a frame shape the compressor never produces.
+        let mut data = alloc::vec![0u8; crate::encoding::match_generator::WINDOW_START_INDEX];
+        data.extend_from_slice(&repeating_input(16384));
         let params = LdmParams {
             window_log: 18,
             hash_log: 11,
@@ -760,7 +772,12 @@ mod tests {
             bucket_size_log: 4,
         };
         let mut state = LdmState::new(params);
-        let seqs = state.generate(&data, 0, 0, data.len());
+        let seqs = state.generate(
+            &data,
+            0,
+            crate::encoding::match_generator::WINDOW_START_INDEX,
+            data.len(),
+        );
 
         let got: Vec<(u32, u32, u32)> = seqs
             .iter()

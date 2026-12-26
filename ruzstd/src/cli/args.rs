@@ -238,11 +238,8 @@ pub const SUPPORT: &[Support] = &[
         Effect::Frame,
         "block sizing is not implemented",
     ),
-    no(
-        "--no-dictID",
-        Effect::Frame,
-        "no dictionary support, so there is no dictionary ID to withhold",
-    ),
+    // `ZSTD_c_dictIDFlag = 0`: the frame omits the field, the dictionary is still applied.
+    ok("--no-dictID"),
     // With `zlib` the flag is honoured for `zstd` and `gzip`; the other values are refused by the
     // parser, which can name the value the user actually asked for. Without it, gzip is refusable
     // here with the flag itself as the reason.
@@ -471,6 +468,13 @@ pub struct Options {
     pub split: Option<usize>,
     /// `--dictID=N`.
     pub dict_id: Option<u32>,
+    /// `--no-dictID`: `ZSTD_c_dictIDFlag = 0` on a compressing run.
+    ///
+    /// The dictionary is still loaded and searched; only the header's dictionary-id field is
+    /// suppressed, so a decoder must be given the same dictionary by hand. The reference keeps
+    /// this in the frame parameters (`fParams.dictIDFlag`), which is why it is a separate field
+    /// from `dict_id`, the training run's chosen id.
+    pub no_dict_id: bool,
     /// `-B`/`--block-size`: the chunk size for `--bench` and, in a training run, `--split`'s twin.
     pub block_size: Option<u64>,
     /// `--row-match-finder` / `--no-row-match-finder`: `ZSTD_c_useRowMatchFinder`.
@@ -569,6 +573,7 @@ impl Default for Options {
             max_dict_size: None,
             split: None,
             dict_id: None,
+            no_dict_id: false,
             block_size: None,
             row_match_finder: None,
             to_stdout: false,
@@ -995,7 +1000,7 @@ fn apply_long(
         "rsyncable" => record(options, "--rsyncable"),
         "asyncio" => record(options, "--asyncio"),
         "no-asyncio" => record(options, "--no-asyncio"),
-        "no-dictID" => record(options, "--no-dictID"),
+        "no-dictID" => options.no_dict_id = true,
         "compress-literals" => options.literal_compression = Some(true),
         "no-compress-literals" => options.literal_compression = Some(false),
         "progress" => options.progress = ProgressSetting::Always,

@@ -362,6 +362,16 @@ pub trait Matcher {
     /// May change after a call to reset with a different compression level
     fn window_size(&self) -> u64;
 
+    /// The largest block this matcher can encode.
+    ///
+    /// Not a tuning value: the format ties it to the window. A decoder sizes its window from the
+    /// frame header and rejects a block larger than it (`fParams.blockSizeMax = MIN(windowSize,
+    /// ZSTD_BLOCKSIZE_MAX)`), so a matcher with a narrow window must also emit narrow blocks. The
+    /// default is the format's maximum, which is right for a matcher whose window never narrows.
+    fn block_size(&self) -> usize {
+        1024 * 128
+    }
+
     /// `ZSTD_loadDictionaryContent`: put a dictionary into the match state as history.
     ///
     /// Called once, right after a reset and before the first block, so the first block can find

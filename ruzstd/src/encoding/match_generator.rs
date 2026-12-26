@@ -19,10 +19,18 @@ use super::Sequence;
 /// it rather than repeating the number.
 pub(crate) const MIN_MATCH_LEN: usize = 5;
 
-/// The largest window the built-in matcher will build: eight blocks, i.e. a 1 MiB
-/// window (`windowLog = 20`). Larger windows cost memory and decode time without
-/// paying for themselves on the data this crate targets.
-pub const MAX_WINDOW_BLOCKS: usize = 8;
+/// The largest window the built-in matcher will build: sixteen blocks, i.e. a 2 MiB
+/// window (`windowLog = 21`).
+///
+/// This is not a preference but the widest column the parameter table asks for:
+/// `ZSTD_defaultCParameters` caps every level from 3 up at `windowLog` 21, and
+/// `CompressionParameters::for_size` returns sixteen blocks for a large source since that cap
+/// was adopted. The guard used to say eight, which no longer matched the table, and the
+/// mismatch was invisible in release builds because `set_window_blocks` only checks it with
+/// `debug_assert!`; a debug build compressed anything over 1 MiB and panicked with "window
+/// blocks out of range". The window the header advertises is what the decoder allocates, so
+/// the constant and the table have to agree.
+pub const MAX_WINDOW_BLOCKS: usize = 16;
 
 /// The window the built-in matcher uses unless told otherwise: two blocks (256 KiB,
 /// `windowLog = 18`). One block cannot reach into the previous block at all, which on
@@ -71,6 +79,26 @@ const FAST_HASH_READ: usize = 8;
 /// since each iteration probes two adjacent ones.
 const FAST_STEP_SHIFT: usize = 13;
 
+/// The reference's `kSearchStrength`, `8`: the dfast search step is
+/// `((ip - anchor) >> DFAST_STEP_SHIFT) + 1`.
+///
+/// Kept at the reference's value rather than the 13 [`FAST_STEP_SHIFT`] uses. A port with a
+/// different step would scan different positions and stop being comparable with the original, and
+/// the fast strategy's 13 was measured for its own loop.
+const DFAST_STEP_SHIFT: usize = 8;
+
+/// Bits of the long (eight-byte key) table in [`DFastWindow`]: `hashLog` of the reference's dfast
+/// row, `ZSTD_getCParams(3, 8_600_000, 0)` in zstd 1.4.8.
+const DFAST_HASH_LOG: u32 = 17;
+
+/// Bits of the short (`min_match`-byte key) table: the same row's `chainLog`, where
+/// `zstd_double_fast.c` keeps its *short* table (`hBitsS = cParams->chainLog`).
+///
+/// A different number from [`DFAST_HASH_LOG`] on purpose - the reference's two tables are not
+/// symmetric, and deriving one from the other would hash the same bytes into a different table
+/// size than the original does.
+const DFAST_CHAIN_LOG: u32 = 16;
+
 /// Hash of the key at `at`, exactly `ZSTD_hashPtr`: read eight bytes, keep the top
 /// `mls` of them, multiply by the prime for that length, take the top `hlog` bits.
 ///
@@ -101,6 +129,16 @@ fn fast_hash(buf: &[u8], at: usize, mls: usize, hlog: u32) -> usize {
 #[inline(always)]
 fn read32(buf: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
+}
+
+/// Eight bytes at `at` as a little-endian word, the reference's `MEM_read64`.
+///
+/// The caller must ensure eight bytes exist: this is the pre-check of the long table, where the
+/// alternative - a four-byte check followed by a count - would accept a candidate the original
+/// rejects on its first differing byte inside the word.
+#[inline(always)]
+fn read64(buf: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(<[u8; 8]>::try_from(&buf[at..at + 8]).expect("eight bytes"))
 }
 
 /// Length of the common prefix of `buf[a..end]` and `buf[b..end]`, eight bytes at a
@@ -211,6 +249,75 @@ impl FastWindow {
     }
 }
 
+/// The reference's dfast strategy, ported: `ZSTD_compressBlock_doubleFast_generic` from zstd
+/// 1.4.8, with its `extDict` variant folded into the single flat buffer the fast window already
+/// uses (one buffer means the prefix and the current block are contiguous, which is exactly what
+/// the `noDict` path of the original assumes).
+///
+/// Two tables, and they are not interchangeable:
+///
+/// * `table_long` is keyed on **eight** bytes with [`DFAST_HASH_LOG`] bits - the reference's
+///   `hashLong` (`ms->hashTable`, `hBitsL = cParams->hashLog`);
+/// * `table_short` is keyed on `mls` = `min_match` bytes with [`DFAST_CHAIN_LOG`] bits - the
+///   reference's `hashSmall`, which lives in the *chain* table (`hBitsS = cParams->chainLog`).
+///
+/// Positions are absolute, so trimming the oldest bytes moves `dropped` instead of rebasing the
+/// tables - the same trick [`FastWindow`] uses.
+struct DFastWindow {
+    buf: Vec<u8>,
+    /// Absolute position of `buf[0]`.
+    dropped: usize,
+    table_long: Vec<u32>,
+    table_short: Vec<u32>,
+    hbits_l: u32,
+    hbits_s: u32,
+    /// Short-table key length: the reference's `mls`, i.e. `minMatch` for this strategy.
+    mls: usize,
+    /// Shortest match worth a sequence here; see [`FastWindow::min_emit`].
+    min_emit: usize,
+    /// How far back a match may reach: the window the frame declares.
+    window: usize,
+    /// Length of the block being compressed.
+    cur_len: usize,
+}
+
+impl DFastWindow {
+    fn new(window_size: usize, mls: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(window_size + SLICE_SIZE),
+            dropped: 0,
+            table_long: alloc::vec![0u32; 1 << DFAST_HASH_LOG],
+            table_short: alloc::vec![0u32; 1 << DFAST_CHAIN_LOG],
+            hbits_l: DFAST_HASH_LOG,
+            hbits_s: DFAST_CHAIN_LOG,
+            mls,
+            min_emit: mls,
+            window: window_size,
+            cur_len: 0,
+        }
+    }
+
+    /// The block being compressed: what a raw block has to reproduce verbatim.
+    fn current(&self) -> &[u8] {
+        &self.buf[self.buf.len() - self.cur_len..]
+    }
+
+    /// Append a block and keep at most `window_size` bytes of history.
+    ///
+    /// Unlike [`FastWindow::append`] this does not re-derive `mls` from the block size: the
+    /// reference's dfast takes `mls` from `cParams->minMatch`, which the table already fixed for
+    /// the source's size band, so both tables keep their key lengths for the whole frame.
+    fn append(&mut self, data: &[u8], window_size: usize) {
+        self.buf.extend_from_slice(data);
+        let limit = window_size + data.len();
+        if self.buf.len() > limit {
+            let excess = self.buf.len() - window_size;
+            self.buf.drain(..excess);
+            self.dropped += excess;
+        }
+    }
+}
+
 /// How many bytes shorter than the best hashed match a repeat-offset match may
 /// be and still win.
 ///
@@ -220,6 +327,47 @@ impl FastWindow {
 /// bytes on the corpus; zero is kept so the choice is only made when a repeat
 /// match is at least as long.
 const REP_MATCH_SLACK: usize = 0;
+
+/// Whether the greedy path runs the reference's repeat test one byte *ahead* of the cursor.
+///
+/// `ZSTD_compressBlock_lazy_generic` opens with `start = ip + 1` and, for `dictMode ==
+/// ZSTD_noDict`, tests `MEM_read32(ip+1-offset_1) == MEM_read32(ip+1)`; at `depth == 0` a hit
+/// jumps straight to `_storeSequence`, so the match wins without any hash search at the cursor.
+/// That is the reference's greedy, and it is not the lookahead check the lazy path runs at the
+/// cursor: this one reads one byte further and preempts the search instead of competing with it.
+///
+/// Kept **on**, and measured rather than assumed. On this line the same test in the *lazy* path
+/// was measured harmful (+8.9 % of size on the corpus, ZSTD-1.25), and that verdict does not
+/// transfer: at depth 0 the test replaces the search instead of competing with it, so its effect is
+/// a different one. Frame sizes with the test off -> on, on the twelve acceptance inputs at the
+/// greedy level:
+///
+/// ```text
+/// jsonl.jsonl        432 983 ->   326 235   -24.65 %
+/// log.txt             37 938 ->    42 067   +10.88 %
+/// data.xml         2 272 798 -> 2 295 511    +1.00 %
+/// doc.pdf            423 828 ->   411 454    -2.92 %
+/// photo.jpg        4 376 496 -> 4 379 741    +0.07 %
+/// image.bmp       16 029 522 ->16 029 520    -0.00 %
+/// old.doc            111 204 ->   111 276    +0.06 %
+/// random.bin       8 388 813 -> 8 388 813     0.00 %
+/// repeat.txt             637 ->       615    -3.45 %
+/// sharedStrings   16 534 733 ->16 539 489    +0.03 %
+/// sheet1.xml       2 323 010 -> 2 283 415    -1.70 %
+/// book             9 730 857 -> 9 730 431    -0.00 %
+/// total           60 662 819 ->60 538 567    -0.20 %
+/// ```
+///
+/// So it is a wash in total with a +11 % / -25 % split between two files, not the +8.9 % loss the
+/// lazy path showed: the reference's greedy has this test, and it is left in. The reason the two
+/// big movers are the two they are is visible in the sequences: the test fires on the frame's very
+/// first position, where the history still holds the initial offset 1, so on a run of one byte it
+/// spends a sequence where the hash chain had a longer match (see
+/// `the_greedy_strategy_is_not_the_lazy_one`), and on a log whose records repeat at a fixed
+/// distance it is what keeps the match going past each record boundary. `log.txt` still comes out
+/// at 42 067 against 44 114 for our lazy2 at level 8, and `jsonl.jsonl` at 326 235 against
+/// 321 686.
+const GREEDY_REP_AHEAD: bool = true;
 
 /// This is the default implementation of the `Matcher` trait. It allocates and reuses the buffers when possible.
 pub struct MatchGeneratorDriver {
@@ -277,13 +425,21 @@ impl MatchGeneratorDriver {
             suffixes.reset_slots();
             suffix_pool.push(suffixes);
         });
-        // After the reset, which drops it: the fast strategy keeps its own loop and hash table,
-        // the others search the suffix store. The key length is `min_match`, as the reference ties
-        // `mls` to the minimum match.
+        // After the reset, which drops them: the fast strategy keeps its own loop and hash table,
+        // the others search the suffix store, and greedy is the only one that tests the repeat
+        // offset ahead of the cursor. The key length is `min_match`, as the reference ties `mls` to
+        // the minimum match.
+        self.match_generator.greedy = parameters.strategy.is_greedy();
         let min_match = self.match_generator.min_match;
         let window = self.match_generator.max_window_size;
         self.match_generator.fast = if parameters.strategy.uses_fast_window() {
             Some(FastWindow::new(window, min_match))
+        } else {
+            None
+        };
+        // dfast's short table is keyed on the same `min_match` bytes the reference calls `mls`.
+        self.match_generator.dfast = if parameters.strategy.uses_dfast_window() {
+            Some(DFastWindow::new(window, min_match))
         } else {
             None
         };
@@ -316,8 +472,8 @@ impl Matcher for MatchGeneratorDriver {
     }
 
     fn get_last_space(&mut self) -> &[u8] {
-        if let Some(fast) = self.match_generator.fast.as_ref() {
-            return fast.current();
+        if let Some(space) = self.match_generator.own_window() {
+            return space;
         }
         self.match_generator.window.last().unwrap().data.as_slice()
     }
@@ -325,11 +481,11 @@ impl Matcher for MatchGeneratorDriver {
     fn commit_space(&mut self, space: Vec<u8>) {
         let vec_pool = &mut self.vec_pool;
         let suffix_pool = &mut self.suffix_pool;
-        if self.match_generator.fast.is_some() {
-            // The fast strategy copies the block into its own buffer, so the caller's
+        if self.match_generator.own_window().is_some() {
+            // The flat-window strategies copy the block into their own buffer, so the caller's
             // vector goes straight back to the pool - and it is not zeroed, because the
             // next reader overwrites it before looking at it.
-            self.match_generator.commit_fast(&space);
+            self.match_generator.commit_flat_window(&space);
             vec_pool.push(space);
             return;
         }
@@ -358,6 +514,11 @@ impl Matcher for MatchGeneratorDriver {
         if self.match_generator.fast.is_some() {
             self.match_generator
                 .start_matching_fast(&mut handle_sequence);
+            return;
+        }
+        if self.match_generator.dfast.is_some() {
+            self.match_generator
+                .start_matching_dfast(&mut handle_sequence);
             return;
         }
         while self.match_generator.next_sequence(&mut handle_sequence) {}
@@ -487,6 +648,12 @@ pub(crate) struct MatchGenerator {
     /// 0 for the fast strategy, 1 for lazy, 2 for lazy2 - the reference's
     /// `ZSTD_compressBlock_lazy_generic` depth parameter.
     lazy_depth: u8,
+    /// Whether this is the reference's greedy loop rather than fast or lazy.
+    ///
+    /// Greedy shares `lazy_depth` 0 with the fast strategy, so the depth cannot say it: it runs
+    /// the suffix-store scan like lazy, without the lookahead, and it is the only strategy that
+    /// tests the first repeat offset one byte ahead of the cursor.
+    greedy: bool,
     /// Shortest match we are willing to emit. The reference keeps this per level and
     /// per source size in `ZSTD_defaultCParameters`, and uses the same number as the
     /// hash key length (`mls` in `zstd_fast.c`). For sources up to 256 KB - the whole
@@ -514,6 +681,12 @@ pub(crate) struct MatchGenerator {
     /// chain; the fast strategy needs none of that, and its loop is a port of the
     /// reference's, so it keeps its own flat buffer and hash table.
     fast: Option<FastWindow>,
+    /// State of the dfast strategy, present only when the level uses it.
+    ///
+    /// A second flat window rather than a flag on [`Self::fast`]: dfast has two tables of
+    /// different key lengths and a different probe order, and folding the two loops together would
+    /// make the fast level pay for branches it never takes.
+    dfast: Option<DFastWindow>,
 }
 
 impl MatchGenerator {
@@ -529,10 +702,12 @@ impl MatchGenerator {
             last_idx_in_sequence: 0,
             pending_long: None,
             lazy_depth: 0,
+            greedy: false,
             min_match: MIN_MATCH_LEN,
             chain_depth: 0,
             rep: crate::encoding::offset_history::INITIAL_REP_OFFSETS,
             fast: None,
+            dfast: None,
         }
     }
 
@@ -545,6 +720,8 @@ impl MatchGenerator {
         self.pending_long = None;
         self.rep = crate::encoding::offset_history::INITIAL_REP_OFFSETS;
         self.fast = None;
+        self.dfast = None;
+        self.greedy = false;
         self.window.drain(..).for_each(|entry| {
             reuse_space(entry.data, entry.suffixes);
         });
@@ -624,8 +801,40 @@ impl MatchGenerator {
                 return true;
             }
 
+            // Whether a stored sequence is followed by the reference's "check immediate repcode"
+            // loop. The lazy levels run it; so does greedy, which is the point of the loop: on data
+            // with long periodic matches greedy would otherwise end every match at the first byte
+            // where the hash chain has nothing better, and lose to its own lazy sibling.
+            let chase_reps = self.greedy || (!SIMPLE && self.lazy_depth > 0);
+
+            // The reference's depth-0 pre-search test: `start = ip + 1`, and for `noDict`
+            // `MEM_read32(ip+1-offset_1) == MEM_read32(ip+1)` jumps straight to `_storeSequence`.
+            // One byte is skipped into the literals, and no hash search runs at the cursor.
+            if self.greedy && GREEDY_REP_AHEAD {
+                let offset_1 = self.rep[0] as usize;
+                if let Some(len) = self.rep_match_from(self.suffix_idx + 1, offset_1) {
+                    self.store_match(
+                        handle_sequence,
+                        self.suffix_idx + 1,
+                        offset_1,
+                        len,
+                        chase_reps,
+                    );
+                    return true;
+                }
+            }
+
             let literals_len = self.suffix_idx - self.last_idx_in_sequence;
-            let candidate = self.candidate_at::<SIMPLE>(self.suffix_idx, literals_len);
+            // Greedy searches the hash chain and nothing else. The reference's depth-0 path has no
+            // repeat-offset probe at the cursor either: its rep handling is the `ip + 1` test above
+            // and the follow-on loop after each sequence, and adding the three-at-the-cursor probe
+            // that the lazy levels use would make this something the reference does not have.
+            let candidate = if self.greedy {
+                self.hash_candidate_at::<SIMPLE>(self.suffix_idx)
+                    .map(|(offset, len)| (offset, len, true))
+            } else {
+                self.candidate_at::<SIMPLE>(self.suffix_idx, literals_len)
+            };
 
             // The lazy decision of the reference (`ZSTD_compressBlock_lazy_generic`
             // with depth 1 or 2): after a match is found at the cursor, keep
@@ -727,7 +936,11 @@ impl MatchGenerator {
 
             if let Some((offset, mut match_len, hashed)) = candidate {
                 if hashed {
-                    let back = self.extend_backwards(offset, literals_len);
+                    // The budget is the literal run as it stands *now*. The lookahead above may
+                    // have moved the cursor forward, and the run it started from is stale by then;
+                    // passing the stale value capped the catch-up short.
+                    let run = self.suffix_idx - self.last_idx_in_sequence;
+                    let back = self.extend_backwards(offset, run);
                     if back > 0 {
                         // The absorbed bytes were going to be literals; the match
                         // now starts `back` earlier and ends at the same place.
@@ -737,33 +950,13 @@ impl MatchGenerator {
                 }
                 #[cfg(debug_assertions)]
                 self.debug_check_match(offset, match_len);
-                // Register the whole match body, including the part past the
-                // chunk we emit now: the continuation sequences refer to the same
-                // periodic data.
-                self.add_suffixes_till(self.suffix_idx + match_len);
-
-                // All literals that were not included between this match and the last are now included here
-                let last_entry = self.window.last().unwrap();
-                let literals = &last_entry.data[self.last_idx_in_sequence..self.suffix_idx];
-
-                let chunk = match_len.min(MAX_MATCH_LEN);
-                // Update the indexes, all indexes upto and including the current index have been included in a sequence now
-                self.suffix_idx += chunk;
-                self.last_idx_in_sequence = self.suffix_idx;
-                crate::encoding::offset_history::code_offset(
-                    &mut self.rep,
-                    offset as u32,
-                    literals.len() as u32,
-                );
-                if chunk < match_len {
-                    self.pending_long = Some((offset, match_len - chunk));
-                }
-                handle_sequence(Sequence::Triple {
-                    literals,
+                self.store_match(
+                    handle_sequence,
+                    self.suffix_idx,
                     offset,
-                    match_len: chunk,
-                });
-
+                    match_len,
+                    chase_reps,
+                );
                 return true;
             }
 
@@ -794,6 +987,82 @@ impl MatchGenerator {
             // one past the last byte, and `&data[self.suffix_idx..]` above would panic otherwise.
             let step = ((self.suffix_idx - self.last_idx_in_sequence) >> 8) + 1;
             self.suffix_idx = (self.suffix_idx + step).min(data.len());
+        }
+    }
+
+    /// Store one match at `match_start` and then run the reference's `check immediate repcode`
+    /// loop over `rep[1]`.
+    ///
+    /// `match_start` is the cursor itself for the lazy and greedy hash paths, and one byte past it
+    /// for greedy's forward repeat test, which is why it is a parameter rather than read from
+    /// `self.suffix_idx`. The literals of the sequence are everything between the previous
+    /// sequence's end and `match_start`.
+    ///
+    /// The follow-on loop (`zstd_lazy.c`, right after `_storeSequence`): the second repeat offset
+    /// often continues the match the previous one ended with, and each such continuation is stored
+    /// as a sequence with *no* literals, swapping the two repeat offsets. This is what keeps the
+    /// reference's literal count near zero on data with long periodic matches - on 8.6 MB of a log
+    /// it emits 4 167 literal bytes in 44 222 sequences where we emitted 16 600 in 43 583, and the
+    /// gap is the whole of that file's deficit.
+    fn store_match(
+        &mut self,
+        handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>),
+        match_start: usize,
+        offset: usize,
+        match_len: usize,
+        chase_reps: bool,
+    ) {
+        // Register the whole match body, including the part past the chunk we emit now: the
+        // continuation sequences refer to the same periodic data.
+        self.add_suffixes_till(match_start + match_len);
+
+        // All literals that were not included between this match and the last are now included here
+        let last_entry = self.window.last().unwrap();
+        let literals = &last_entry.data[self.last_idx_in_sequence..match_start];
+
+        let chunk = match_len.min(MAX_MATCH_LEN);
+        // Update the indexes, all indexes upto and including the current index have been included in a sequence now
+        self.suffix_idx = match_start + chunk;
+        self.last_idx_in_sequence = self.suffix_idx;
+        crate::encoding::offset_history::code_offset(
+            &mut self.rep,
+            offset as u32,
+            literals.len() as u32,
+        );
+        if chunk < match_len {
+            self.pending_long = Some((offset, match_len - chunk));
+        }
+        handle_sequence(Sequence::Triple {
+            literals,
+            offset,
+            match_len: chunk,
+        });
+
+        // Skipped when the match was cut at `MAX_MATCH_LEN`: the remainder is already queued in
+        // `pending_long` and the cursor does not point past the chunk.
+        if !chase_reps || chunk != match_len {
+            return;
+        }
+        loop {
+            let offset_2 = self.rep[1] as usize;
+            let Some(len) = self.rep_match_at(offset_2) else {
+                break;
+            };
+            let chunk = len.min(MAX_MATCH_LEN);
+            self.add_suffixes_till(self.suffix_idx + chunk);
+            self.suffix_idx += chunk;
+            self.last_idx_in_sequence = self.suffix_idx;
+            // Zero literals: the history rotates the way the reference's explicit swap does
+            // (`offset = offset_2; offset_2 = offset_1; offset_1 = offset`).
+            crate::encoding::offset_history::code_offset(&mut self.rep, offset_2 as u32, 0);
+            handle_sequence(Sequence::Triple {
+                literals: &[],
+                offset: offset_2,
+                match_len: chunk,
+            });
+            if chunk < len {
+                break;
+            }
         }
     }
 
@@ -899,6 +1168,50 @@ impl MatchGenerator {
             }
         }
         candidate
+    }
+
+    /// Longest match at the cursor through an existing repeat offset, over the whole window.
+    ///
+    /// The reference's `check immediate repcode` loop tests `MEM_read32(ip) == MEM_read32(ip -
+    /// offset_2)` and then counts; the distance may reach into an older window entry, so every
+    /// entry is tried the way `hash_candidate_at` tries them. Returns the longest match at or
+    /// above the minimum length, because a shorter one is not worth a sequence here.
+    fn rep_match_at(&self, offset: usize) -> Option<usize> {
+        self.rep_match_from(self.suffix_idx, offset)
+    }
+
+    /// Longest match through `offset` starting at `pos` instead of at the cursor.
+    ///
+    /// `pos` exists because the reference's greedy tests its repeat offset at `ip + 1` before it
+    /// searches; everything else asks at the cursor, which is [`Self::rep_match_at`].
+    fn rep_match_from(&self, pos: usize, offset: usize) -> Option<usize> {
+        if offset == 0 {
+            return None;
+        }
+        let last = self.window.last()?;
+        if pos >= last.data.len() {
+            return None;
+        }
+        let cursor = &last.data[pos..];
+        let mut best: Option<usize> = None;
+        for entry in self.window.iter().rev() {
+            let cursor_in_entry = entry.base_offset + pos;
+            if cursor_in_entry < offset {
+                continue;
+            }
+            let source = cursor_in_entry - offset;
+            if source >= entry.data.len() {
+                continue;
+            }
+            let len = Self::common_prefix_len(&entry.data[source..], cursor);
+            // The reference tests four bytes and accepts whatever it counts, independent of
+            // `minMatch`; keeping the comparison at four is also worth 1 075 bytes on the log
+            // over requiring `min_match`.
+            if len >= 4 && best.is_none_or(|b| len > b) {
+                best = Some(len);
+            }
+        }
+        best
     }
 
     /// Best match that can be written as a repeat code.
@@ -1466,6 +1779,264 @@ impl MatchGenerator {
         });
     }
 
+    /// The reference's dfast strategy for one block, ported from
+    /// `ZSTD_compressBlock_doubleFast_generic` (zstd 1.4.8) with its `extDict` variant folded in.
+    ///
+    /// The order of the search is the algorithm, so it is kept:
+    ///
+    /// 1. the *first* repeat offset, one byte ahead of the cursor (one word comparison);
+    /// 2. the long table's candidate, eight bytes at a time;
+    /// 3. only if the long table missed, the short table's candidate - and even then it is not
+    ///    stored yet: the long table is probed one byte further on first, and the short candidate
+    ///    is what gets written only when that second look misses too.
+    ///
+    /// Every probed position goes into *both* tables before any comparison happens, so a position
+    /// that turns out to be a hash collision still overwrites the slot it landed in. That is the
+    /// reference's semantics, and it is why this is not two independent copies of the fast loop:
+    /// the short table exists only to open the door to the long table one byte on.
+    ///
+    /// After a stored match the reference registers two more positions in both tables (`curr+2`
+    /// and `ip-2` for the long table, `curr+2` and `ip-1` for the short one) and then chases the
+    /// second repeat offset with no literals. That chase is the same `_storeSequence2` block
+    /// [`Self::store_match`] runs for the suffix-store strategies; dfast keeps no window entries
+    /// to walk it through, so it is the loop from `zstd_double_fast.c` itself, which is what
+    /// `store_match` was ported from in the first place.
+    fn start_matching_dfast(&mut self, handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>)) {
+        let Some(dfast) = self.dfast.take() else {
+            return;
+        };
+        let DFastWindow {
+            buf,
+            dropped,
+            mut table_long,
+            mut table_short,
+            hbits_l,
+            hbits_s,
+            mls,
+            min_emit,
+            window,
+            cur_len,
+        } = dfast;
+        let iend = buf.len();
+        let start = iend - cur_len;
+        let mut rep = self.rep;
+
+        if cur_len > FAST_HASH_READ {
+            let ilimit = iend - FAST_HASH_READ;
+            let mut ip = start;
+            let mut anchor = start;
+            // `ip += (dictAndPrefixLength == 0)`: with no prefix at all - the first block of a
+            // frame - the reference starts one byte in. There is nothing behind position 0 to
+            // match against, and the byte it steps over becomes the first literal.
+            if dropped + ip == 0 {
+                ip += 1;
+            }
+
+            macro_rules! emit {
+                ($lit_end:expr, $off:expr, $len:expr) => {{
+                    let lit_len = $lit_end - anchor;
+                    crate::encoding::offset_history::code_offset(
+                        &mut rep,
+                        $off as u32,
+                        lit_len as u32,
+                    );
+                    handle_sequence(Sequence::Triple {
+                        literals: &buf[anchor..$lit_end],
+                        offset: $off,
+                        match_len: $len,
+                    });
+                }};
+            }
+
+            while ip < ilimit {
+                let h2 = fast_hash(&buf, ip, 8, hbits_l);
+                let h = fast_hash(&buf, ip, mls, hbits_s);
+                let curr = dropped + ip;
+                let match_index_l = table_long[h2] as usize;
+                let match_index_s = table_short[h] as usize;
+                // Both tables, before any comparison - the reference's
+                // `hashLong[h2] = hashSmall[h] = curr`.
+                table_long[h2] = curr as u32;
+                table_short[h] = curr as u32;
+
+                // (match start, offset, length) of the sequence to store, if any.
+                let mut found: Option<(usize, usize, usize)> = None;
+
+                // 1. The first repeat offset, one byte ahead.
+                let rep0 = rep[0] as usize;
+                if rep0 > 0 && ip + 5 <= iend {
+                    if let Some(source) = (ip + 1)
+                        .checked_sub(rep0)
+                        .filter(|source| *source + window > ip)
+                    {
+                        if read32(&buf, source) == read32(&buf, ip + 1) {
+                            let len = 4 + count_forward(&buf, source + 4, ip + 5, iend);
+                            if len >= min_emit {
+                                found = Some((ip + 1, rep0, len));
+                            }
+                        }
+                    }
+                }
+
+                // 2. The long table: the reference's eight-byte pre-check, then a count. No
+                // catch-up beyond `anchor`, and none past the oldest byte the buffer still holds.
+                if found.is_none() && match_index_l > dropped {
+                    let at = match_index_l - dropped;
+                    if at + FAST_HASH_READ <= iend
+                        && at + window >= ip
+                        && read64(&buf, at) == read64(&buf, ip)
+                    {
+                        let mut len = 8 + count_forward(&buf, at + 8, ip + 8, iend);
+                        let offset = ip - at;
+                        let mut at = at;
+                        let mut match_start = ip;
+                        while match_start > anchor && at > 0 && buf[match_start - 1] == buf[at - 1]
+                        {
+                            match_start -= 1;
+                            at -= 1;
+                            len += 1;
+                        }
+                        found = Some((match_start, offset, len));
+                    }
+                }
+
+                // 3. The short table. A hit here means "look one byte further in the long table
+                // first"; only when that misses is the short candidate the one stored.
+                if found.is_none() && match_index_s > dropped {
+                    let short_at = match_index_s - dropped;
+                    if short_at + window >= ip && read32(&buf, short_at) == read32(&buf, ip) {
+                        let h3 = fast_hash(&buf, ip + 1, 8, hbits_l);
+                        let match_index_l3 = table_long[h3] as usize;
+                        table_long[h3] = (curr + 1) as u32;
+                        let mut long_one_ahead = false;
+                        if match_index_l3 > dropped {
+                            let at3 = match_index_l3 - dropped;
+                            if at3 + FAST_HASH_READ <= iend
+                                && at3 + window > ip
+                                && read64(&buf, at3) == read64(&buf, ip + 1)
+                            {
+                                let mut len = 8 + count_forward(&buf, at3 + 8, ip + 9, iend);
+                                let mut at3 = at3;
+                                let mut match_start = ip + 1;
+                                let offset = match_start - at3;
+                                while match_start > anchor
+                                    && at3 > 0
+                                    && buf[match_start - 1] == buf[at3 - 1]
+                                {
+                                    match_start -= 1;
+                                    at3 -= 1;
+                                    len += 1;
+                                }
+                                found = Some((match_start, offset, len));
+                                long_one_ahead = true;
+                            }
+                        }
+                        if !long_one_ahead {
+                            let mut at = short_at;
+                            let mut match_start = ip;
+                            let mut len = 4 + count_forward(&buf, at + 4, ip + 4, iend);
+                            let offset = ip - at;
+                            while match_start > anchor
+                                && at > 0
+                                && buf[match_start - 1] == buf[at - 1]
+                            {
+                                match_start -= 1;
+                                at -= 1;
+                                len += 1;
+                            }
+                            found = Some((match_start, offset, len));
+                        }
+                    }
+                }
+
+                let Some((match_start, offset, len)) = found else {
+                    // 4. Nothing: step, further the longer the literal run has grown. The
+                    // reference's `((ip-anchor) >> kSearchStrength) + 1`, and nothing else - the
+                    // dfast loop does not read `targetLength`, which its rows carry as zero.
+                    ip += ((ip - anchor) >> DFAST_STEP_SHIFT) + 1;
+                    continue;
+                };
+
+                emit!(match_start, offset, len);
+                ip = match_start + len;
+                anchor = ip;
+
+                if ip <= ilimit {
+                    // Complementary insertion. The position the match started two bytes on and
+                    // the one two bytes back from its end, in both tables; `curr` is the loop-top
+                    // position, which the one-byte-ahead paths have moved past, and the original
+                    // keeps it for exactly this reason.
+                    let to_insert = curr - dropped + 2;
+                    if to_insert + FAST_HASH_READ <= iend {
+                        let h = fast_hash(&buf, to_insert, 8, hbits_l);
+                        table_long[h] = (dropped + to_insert) as u32;
+                        let h = fast_hash(&buf, to_insert, mls, hbits_s);
+                        table_short[h] = (dropped + to_insert) as u32;
+                    }
+                    if ip >= 2 && ip - 2 + FAST_HASH_READ <= iend {
+                        let h = fast_hash(&buf, ip - 2, 8, hbits_l);
+                        table_long[h] = (dropped + ip - 2) as u32;
+                    }
+                    let h = fast_hash(&buf, ip - 1, mls, hbits_s);
+                    table_short[h] = (dropped + ip - 1) as u32;
+
+                    // `_storeSequence2`: the second repeat offset usually continues the match the
+                    // previous one ended with. Each continuation is a sequence with no literals,
+                    // both tables register its position, and the two offsets swap - which is what
+                    // `code_offset` does with an empty literal run.
+                    while ip <= ilimit {
+                        let offset_2 = rep[1] as usize;
+                        if offset_2 == 0 {
+                            break;
+                        }
+                        let Some(source) = ip.checked_sub(offset_2) else {
+                            break;
+                        };
+                        if ip + 4 > iend || read32(&buf, source) != read32(&buf, ip) {
+                            break;
+                        }
+                        let len = 4 + count_forward(&buf, source + 4, ip + 4, iend);
+                        if ip + FAST_HASH_READ <= iend {
+                            let h = fast_hash(&buf, ip, 8, hbits_l);
+                            table_long[h] = (dropped + ip) as u32;
+                        }
+                        let h = fast_hash(&buf, ip, mls, hbits_s);
+                        table_short[h] = (dropped + ip) as u32;
+                        emit!(ip, offset_2, len);
+                        ip += len;
+                        anchor = ip;
+                    }
+                }
+            }
+
+            if anchor < iend {
+                handle_sequence(Sequence::Literals {
+                    literals: &buf[anchor..iend],
+                });
+            }
+        } else if cur_len > 0 {
+            handle_sequence(Sequence::Literals {
+                literals: &buf[start..iend],
+            });
+        }
+
+        self.rep = rep;
+        self.suffix_idx = cur_len;
+        self.last_idx_in_sequence = cur_len;
+        self.dfast = Some(DFastWindow {
+            buf,
+            dropped,
+            table_long,
+            table_short,
+            hbits_l,
+            hbits_s,
+            mls,
+            min_emit,
+            window,
+            cur_len,
+        });
+    }
+
     /// Process bytes and add the suffixes to the suffix store up to a specific index
     #[inline(always)]
     fn add_suffixes_till(&mut self, idx: usize) {
@@ -1480,9 +2051,9 @@ impl MatchGenerator {
 
     /// Skip matching for the whole current window entry
     fn skip_matching(&mut self) {
-        if self.fast.is_some() {
-            // The fast strategy has no suffix store to fill; the block is already in its
-            // buffer and simply will not be searched (an RLE block has nothing to find).
+        if self.own_window().is_some() {
+            // The flat-window strategies have no suffix store to fill; the block is already in
+            // their buffer and simply will not be searched (an RLE block has nothing to find).
             self.suffix_idx = 0;
             self.last_idx_in_sequence = 0;
             self.pending_long = None;
@@ -1496,13 +2067,30 @@ impl MatchGenerator {
         self.pending_long = None;
     }
 
-    /// Hand a block to the fast strategy, which needs no window entry and no suffix
-    /// store. Separate from [`Self::add_data`] so the slow path keeps its arguments.
-    fn commit_fast(&mut self, data: &[u8]) {
+    /// The current block of whichever flat-window strategy is running, if any.
+    ///
+    /// Both flat-window strategies (fast and dfast) keep their own buffer and skip the suffix
+    /// store entirely; the rest of the driver has to know that without naming either of them, or a
+    /// third one would have to touch every one of those call sites again.
+    fn own_window(&self) -> Option<&[u8]> {
+        match (self.fast.as_ref(), self.dfast.as_ref()) {
+            (Some(fast), _) => Some(fast.current()),
+            (None, Some(dfast)) => Some(dfast.current()),
+            (None, None) => None,
+        }
+    }
+
+    /// Hand a block to whichever flat-window strategy is running, which needs no window entry and
+    /// no suffix store. Separate from [`Self::add_data`] so the slow path keeps its arguments.
+    fn commit_flat_window(&mut self, data: &[u8]) {
+        let window = self.max_window_size;
         if let Some(fast) = self.fast.as_mut() {
-            let window = self.max_window_size;
             fast.append(data, window);
             fast.cur_len = data.len();
+        }
+        if let Some(dfast) = self.dfast.as_mut() {
+            dfast.append(data, window);
+            dfast.cur_len = data.len();
         }
         self.suffix_idx = 0;
         self.last_idx_in_sequence = 0;
@@ -1517,12 +2105,12 @@ impl MatchGenerator {
         suffixes: SuffixStore,
         reuse_space: impl FnMut(Vec<u8>, SuffixStore),
     ) {
-        if self.fast.is_some() {
-            // Level 1 keeps neither a window entry nor a suffix store: everything its
-            // search needs lives in `FastWindow`. Maintaining both meant copying every
+        if self.own_window().is_some() {
+            // The fast levels keep neither a window entry nor a suffix store: everything their
+            // search needs lives in the flat window. Maintaining both meant copying every
             // block twice and zeroing a block-sized buffer per commit for data that
             // nothing would read.
-            self.commit_fast(&data);
+            self.commit_flat_window(&data);
             return;
         }
         assert!(
@@ -3080,7 +3668,7 @@ mod lazy_strategy {
             8067464498975055173,
             12375347140294547078,
             7280651916326247401,
-            17650295724279082144,
+            10837279225483886139,
             7801306236697433686,
             13940018054987131042,
             16288606683250889084,
@@ -3103,6 +3691,137 @@ mod lazy_strategy {
                 index
             );
         }
+    }
+
+    /// The greedy strategy is a fourth loop, not a different name for the lazy one.
+    ///
+    /// A round trip cannot see the difference - every one of these sequence lists decodes back to
+    /// the same bytes - so the witness is the sequences themselves, and there are three of them,
+    /// each of which fails if greedy stops being greedy:
+    ///
+    /// - the sequences of the whole grid hash to one digest, pinned below;
+    /// - greedy and lazy2 disagree on 7 of the 91 inputs, and on `aaaaabaaaaabaaaaabaaaaab` they
+    ///   disagree about every byte. Greedy takes the reference's `start = ip + 1` repeat test on
+    ///   the very first position, where the history still holds the frame's initial offset 1, so
+    ///   it emits a four-byte match after one literal and then continues through the second repeat
+    ///   offset; lazy2 skips that one position and emits the single 18-byte match at offset 6.
+    ///   Wiring greedy to `Strategy::Lazy { depth: 0 }` would make this list `[(6, 18, 6)]`;
+    /// - greedy emits a zero-literal continuation on 10 of the inputs: the `check immediate
+    ///   repcode` loop is wired into this path, not only into the lazy one.
+    ///
+    /// The numbers are measured on the working implementation, like the fast and lazy grid
+    /// digests; a deliberate change to the matcher updates them.
+    #[test]
+    fn the_greedy_strategy_is_not_the_lazy_one() {
+        let all = inputs();
+        let mut differ = 0;
+        let mut continuations = 0;
+        let mut acc: u64 = 0xcbf2_9ce4_8422_2325;
+        for data in &all {
+            let greedy = sequences_at(data, CompressionLevel::Greedy);
+            if greedy != sequences_at(data, CompressionLevel::Better) {
+                differ += 1;
+            }
+            if greedy
+                .iter()
+                .any(|(literals, match_len, _)| *literals == 0 && *match_len > 0)
+            {
+                continuations += 1;
+            }
+            acc ^= digest(&greedy);
+            acc = acc.wrapping_mul(0x100_0000_01b3);
+        }
+
+        assert_eq!(91, all.len(), "the input grid changed");
+        assert_eq!(
+            2_475_631_624_120_615_048u64, acc,
+            "greedy sequences over the grid changed"
+        );
+        assert_eq!(
+            7, differ,
+            "greedy and lazy2 now diverge on a different number of inputs"
+        );
+        assert_eq!(
+            10, continuations,
+            "greedy stopped extending the match via the second repeat offset"
+        );
+
+        assert_eq!(
+            &[(1, 4, 1), (2, 4, 1), (0, 13, 6)],
+            sequences_at(b"aaaaabaaaaabaaaaabaaaaab", CompressionLevel::Greedy).as_slice(),
+            "the repeat offset check for a position ahead or the continuation loop did not work"
+        );
+    }
+
+    /// The dfast strategy is a fifth loop, not the fast one under another name.
+    ///
+    /// The reference separates them by state and by search order: `ZSTD_compressBlock_fast` has
+    /// one table keyed on `mls` bytes and probes the position and the next one with it, while
+    /// `ZSTD_compressBlock_doubleFast_generic` keeps a long (eight-byte) table *and* a short
+    /// (`mls`-byte) one, prefers the long candidate, and only lets a short-table hit open a second
+    /// look at the long table one byte further on. None of that is visible in a round trip - both
+    /// decode to the same bytes - so the witness is the sequence list:
+    ///
+    /// - the sequences of the whole grid hash to one digest, pinned below;
+    /// - dfast and fast disagree on 28 of the 91 inputs;
+    /// - dfast continues a match through the second repeat offset with no literals on 9 of them;
+    /// - `ABCDExxxABCDEQQQABCDEZZZyyyy` is a match only the *short* table finds: the eight-byte
+    ///   keys of the two occurrences differ at the seventh byte, and fast (whose key is `mls`
+    ///   bytes, 6 or 7) misses it entirely while dfast emits a five-byte match at offset 8;
+    /// - `0123456789012345678` shows the reference's `ip += (dictAndPrefixLength == 0)`: with no
+    ///   prefix the first position is stepped over and never hashed, so the nine-byte match at
+    ///   offset 10 that the fast loop finds does not exist here.
+    ///
+    /// Wiring `Strategy::DFast` to [`FastWindow`], or to one table, makes every one of these fail.
+    #[test]
+    fn the_dfast_strategy_is_not_the_fast_one() {
+        let all = inputs();
+        let mut differ = 0;
+        let mut continuations = 0;
+        let mut acc: u64 = 0xcbf2_9ce4_8422_2325;
+        for data in &all {
+            let dfast = sequences_at(data, CompressionLevel::DoubleFast);
+            if dfast != sequences_at(data, CompressionLevel::Fastest) {
+                differ += 1;
+            }
+            if dfast
+                .iter()
+                .any(|(literals, match_len, _)| *literals == 0 && *match_len > 0)
+            {
+                continuations += 1;
+            }
+            acc ^= digest(&dfast);
+            acc = acc.wrapping_mul(0x100_0000_01b3);
+        }
+
+        assert_eq!(91, all.len(), "the input grid changed");
+        assert_eq!(
+            17_408_222_788_298_527_144u64, acc,
+            "dfast sequences over the grid changed"
+        );
+        assert_eq!(
+            28, differ,
+            "dfast and fast now diverge on a different number of inputs"
+        );
+        assert_eq!(
+            9, continuations,
+            "dfast stopped extending the match via the second repeat offset"
+        );
+
+        assert_eq!(
+            &[(16, 5, 8), (7, 0, 0)],
+            sequences_at(
+                b"ABCDExxxABCDEQQQABCDEZZZyyyy",
+                CompressionLevel::DoubleFast
+            )
+            .as_slice(),
+            "the short table stopped finding a match that fast does not have"
+        );
+        assert_eq!(
+            &[(19, 0, 0)],
+            sequences_at(b"0123456789012345678", CompressionLevel::DoubleFast).as_slice(),
+            "the first position of the frame stopped being skipped"
+        );
     }
 
     /// What the lookahead check does *not* cover, stated so it is not mistaken for debt later.
@@ -3129,17 +3848,17 @@ mod lazy_strategy {
             (
                 "624-byte descriptor",
                 include_bytes!("../../tests/fixtures/fast-delegated-020.bin"),
-                5625212712742393815,
+                10479253704501200376,
             ),
             (
                 "1508-byte descriptor",
                 include_bytes!("../../tests/fixtures/fast-delegated-050.bin"),
-                4064465996749432673,
+                17078387986630209668,
             ),
             (
                 "GPO template",
                 include_bytes!("../../tests/fixtures/fast-gpttmpl.inf"),
-                11094875629629519770,
+                17441891992879107883,
             ),
         ];
         for (name, bytes, expected) in cases {

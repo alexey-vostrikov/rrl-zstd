@@ -12,7 +12,7 @@
 //! a table of "reasonable" values but a transcription of the current behaviour, and a golden test
 //! pins the frame sizes so that a transcription error cannot pass unnoticed.
 
-use super::CompressionLevel;
+use super::{CompressionLevel, NumericLevel};
 
 /// How a level searches for matches.
 ///
@@ -32,6 +32,31 @@ pub enum Strategy {
     ///
     /// `depth` 2 is `lazy2`, which is what every level above the first uses here.
     Lazy { depth: u8 },
+    /// The reference's `ZSTD_compressBlock_greedy`, which in 1.4.8 is
+    /// `ZSTD_compressBlock_lazy_generic` with `depth == 0`.
+    ///
+    /// It walks the same bucket chain as [`Strategy::Lazy`] and commits to what it finds at the
+    /// cursor without looking ahead. What makes it a variant rather than `Lazy { depth: 0 }` is
+    /// the other half of the reference's depth-0 path: before searching, it tests the *first*
+    /// repeat offset one byte ahead of the cursor and, on a hit, stores that match immediately
+    /// with no hash search at all. The bytes up to that byte become the literals of the sequence.
+    ///
+    /// Unlike [`Strategy::Fast`] it searches the suffix store, so it keeps a chain and can find a
+    /// match behind a bucket collision; unlike [`Strategy::Lazy`] it never pays for a second
+    /// probe.
+    Greedy,
+    /// The reference's `ZSTD_dfast`, ported from `ZSTD_compressBlock_doubleFast_generic`.
+    ///
+    /// Two hash tables instead of one: a long one keyed on eight bytes (`hashLog` bits) and a short
+    /// one keyed on `minMatch` bytes (`chainLog` bits). A candidate from the long table is tried
+    /// first; when only the short table hits, the long table is probed one byte further on before
+    /// the short candidate is accepted. Every probed position is written into both tables, and
+    /// unlike [`Strategy::Fast`] the loop has no growing step term from `targetLength` - in 1.4.8
+    /// `targetLength` is not read by `zstd_double_fast.c` at all.
+    ///
+    /// It keeps a flat window and its own tables, like [`Strategy::Fast`], so it is not a depth of
+    /// the suffix-store search: `lazy_depth` is 0 and `chain_depth` is 0 for it.
+    DFast,
     /// No matching at all: literals are emitted as they are.
     ///
     /// [`CompressionLevel::Uncompressed`] is the only user. Note that it is *not* [`Strategy::Fast`]
@@ -47,22 +72,44 @@ impl Strategy {
     pub const fn lazy_depth(self) -> u8 {
         match self {
             Strategy::Lazy { depth } => depth,
-            Strategy::Fast | Strategy::None => 0,
+            Strategy::Greedy | Strategy::Fast | Strategy::DFast | Strategy::None => 0,
         }
+    }
+
+    /// Whether this strategy is the reference's greedy loop.
+    ///
+    /// Kept as its own question rather than derived from `lazy_depth() == 0`: the fast strategy
+    /// and the no-op strategy share that depth, and neither runs the greedy loop.
+    pub const fn is_greedy(self) -> bool {
+        matches!(self, Strategy::Greedy)
     }
 
     /// Whether this strategy keeps a [`super::match_generator::FastWindow`].
     pub const fn uses_fast_window(self) -> bool {
         matches!(self, Strategy::Fast)
     }
+
+    /// Whether this strategy keeps a [`super::match_generator::DFastWindow`].
+    ///
+    /// Separate from [`Self::uses_fast_window`] because the two windows are different state - one
+    /// table against two - and a single flag would let the wrong loop read the wrong tables.
+    pub const fn uses_dfast_window(self) -> bool {
+        matches!(self, Strategy::DFast)
+    }
 }
 
 /// Everything that decides what the encoder emits, per level.
 ///
-/// The three `Option` fields are the reference's parameters this crate does not implement yet.
-/// They are here on purpose: a search over parameters has to be able to name them and report them
-/// as inapplicable, rather than silently treating "not implemented" as "zero" and returning a
-/// result for a configuration it never evaluated.
+/// The four `Option` fields are the reference's table columns beyond the ones this crate grew
+/// up with. They are `None` for every named level, which keeps those levels' behaviour byte for
+/// byte what it was, and `Some` for every numeric level, where they are read: `hash_log` sizes
+/// the fast strategies' tables, `chain_log` sizes dfast's short table, `search_log` is what
+/// `chain_depth` is derived from. `target_length` is carried and documented but not read; see
+/// its field.
+///
+/// Keeping them as `Option` rather than defaulting to a number is what lets a parameter search
+/// tell "not applicable to this strategy" from "zero", instead of reporting a configuration it
+/// never ran.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CompressionParameters {
     /// Window size in 128 KiB blocks, i.e. what the frame header advertises as `windowLog`.
@@ -80,17 +127,40 @@ pub struct CompressionParameters {
     pub chain_depth: u8,
     /// Which search runs.
     pub strategy: Strategy,
-    /// The reference's `hashLog`. **Not used.**
+    /// The reference's `hashLog`: bits of the fast strategies' hash table.
     ///
-    /// The fast strategy sizes its table from the key length and its own constants; the suffix
-    /// store is sized from the window. Carrying the field lets a parameter search report it as
-    /// inapplicable instead of silently ignoring it.
+    /// `Some` for numeric levels and `None` for the named ones. It sizes
+    /// [`super::match_generator::FastWindow`]'s table and the *long* table of
+    /// [`super::match_generator::DFastWindow`], which is the same thing the reference's
+    /// `hBitsL = cParams->hashLog` does. It does not size the suffix store: that store keeps
+    /// one slot per bucket plus a chain, sized from the block length, not the reference's
+    /// open-addressing chain table, so its bucket count is not this parameter.
     pub hash_log: Option<u32>,
-    /// The reference's `searchLog`. **Not used**, and not equivalent to [`Self::chain_depth`]:
-    /// that one is a chain walk, this one counts table entries per bucket.
+    /// The reference's `chainLog`.
+    ///
+    /// `Some` for numeric levels. It sizes dfast's *short* table (`hBitsS = cParams->chainLog`
+    /// in `zstd_double_fast.c`), which is keyed on the minimum match length and is a different
+    /// size from the long table on purpose. The suffix-store strategies do not read it: their
+    /// bucket count is fixed by the block length.
+    pub chain_log: Option<u32>,
+    /// The reference's `searchLog`, the number of table entries per bucket the chain search
+    /// visits.
+    ///
+    /// It is not stored directly: the matcher's [`Self::chain_depth`] is derived from it as
+    /// `(1 << search_log) - 1`, because our store probes the bucket head plus `chain_depth`
+    /// older entries while the reference's `ZSTD_HcFindBestMatch_generic` counts
+    /// `nbAttempts = 1 << searchLog` probes in total. The number is kept as well so a report
+    /// can print the reference's column rather than our translation of it.
     pub search_log: Option<u32>,
     /// The reference's `targetLength`, the match length at which the search stops early.
-    /// **Not used**: the search has no early exit yet.
+    ///
+    /// **Carried, not read.** Two places in the reference use it: the optimal parser
+    /// (`zstd_opt.c`), which this crate does not have, and `zstd_fast.c`'s step
+    /// `stepSize = targetLength + !targetLength + 1`, which our fast loop replaces with its own
+    /// measured step (`FAST_STEP_SHIFT`, 13 rather than the reference's 8). Wiring the number
+    /// into that step would imitate the reference's timing on a loop whose step was chosen for
+    /// different reasons, so it stays inert and is documented instead. Every row this crate
+    /// reaches has `targetLength` 0, 2, 4, 8 or 16; none of them change a byte today.
     pub target_length: Option<u32>,
 }
 
@@ -137,13 +207,144 @@ impl SizeBand {
             Some(_) => SizeBand::Tiny,
         }
     }
+
+    /// Row index into [`DEFAULT_PARAMETERS`], in the reference's `tableID` order: 0 is the
+    /// "any srcSize" row, 3 the "srcSize <= 16 KB" one.
+    const fn index(self) -> usize {
+        match self {
+            SizeBand::Large => 0,
+            SizeBand::Medium => 1,
+            SizeBand::Small => 2,
+            SizeBand::Tiny => 3,
+        }
+    }
 }
+
+/// The reference's strategy column, named as `zstd_compress.c` names it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ReferenceStrategy {
+    Fast,
+    DFast,
+    Greedy,
+    Lazy,
+    Lazy2,
+    /// Binary-tree lazy. This crate has no tree and cannot run this row as written; the row
+    /// falls back to [`Strategy::Lazy`] at depth 2, which is the same search without the tree.
+    BtLazy2,
+}
+
+/// One row of `ZSTD_defaultCParameters`: `(W, C, H, S, L, TL, strategy)` plus the decoded names.
+#[derive(Copy, Clone, Debug)]
+struct ReferenceRow {
+    window_log: u32,
+    chain_log: u32,
+    hash_log: u32,
+    search_log: u32,
+    min_match: u32,
+    target_length: u32,
+    strategy: ReferenceStrategy,
+}
+
+/// Shorthand for the table below, so each row stays one line and reads like the C source.
+const fn ref_row(
+    window_log: u32,
+    chain_log: u32,
+    hash_log: u32,
+    search_log: u32,
+    min_match: u32,
+    target_length: u32,
+    strategy: ReferenceStrategy,
+) -> ReferenceRow {
+    ReferenceRow {
+        window_log,
+        chain_log,
+        hash_log,
+        search_log,
+        min_match,
+        target_length,
+        strategy,
+    }
+}
+
+/// `ZSTD_defaultCParameters` from zstd 1.4.8, for levels 1 to 9.
+///
+/// Indexed `[band][level]`; index 0 of the level axis is the reference's "base for negative
+/// levels", which is not level 0 and is unreachable through
+/// [`crate::encoding::NumericLevel`]. It is kept so the level axis is the reference's own.
+///
+/// Transcribed from `lib/compress/zstd_compress.c` and cross-checked against
+/// `ZSTD_getCParams` output in `docs/cparams-1.4.8.tsv`, which
+/// `scripts/cparams_dump.c` regenerates. The 262 144-byte row is the boundary case: the
+/// reference compares `<=`, so it takes the `<= 256 KB` row, and the dump agrees.
+const DEFAULT_PARAMETERS: [[ReferenceRow; 10]; 4] = [
+    // "default" - for any srcSize > 256 KB
+    [
+        ref_row(19, 12, 13, 1, 6, 1, ReferenceStrategy::Fast), // base for negative levels
+        ref_row(19, 13, 14, 1, 7, 0, ReferenceStrategy::Fast), // level 1
+        ref_row(20, 15, 16, 1, 6, 0, ReferenceStrategy::Fast), // level 2
+        ref_row(21, 16, 17, 1, 5, 0, ReferenceStrategy::DFast), // level 3
+        ref_row(21, 18, 18, 1, 5, 0, ReferenceStrategy::DFast), // level 4
+        ref_row(21, 18, 19, 2, 5, 2, ReferenceStrategy::Greedy), // level 5
+        ref_row(21, 19, 19, 3, 5, 4, ReferenceStrategy::Greedy), // level 6
+        ref_row(21, 19, 19, 3, 5, 8, ReferenceStrategy::Lazy), // level 7
+        ref_row(21, 19, 19, 3, 5, 16, ReferenceStrategy::Lazy2), // level 8
+        ref_row(21, 19, 20, 4, 5, 16, ReferenceStrategy::Lazy2), // level 9
+    ],
+    // for srcSize <= 256 KB
+    [
+        ref_row(18, 12, 13, 1, 5, 1, ReferenceStrategy::Fast),
+        ref_row(18, 13, 14, 1, 6, 0, ReferenceStrategy::Fast),
+        ref_row(18, 14, 14, 1, 5, 0, ReferenceStrategy::DFast),
+        ref_row(18, 16, 16, 1, 4, 0, ReferenceStrategy::DFast),
+        ref_row(18, 16, 17, 2, 5, 2, ReferenceStrategy::Greedy),
+        ref_row(18, 18, 18, 3, 5, 2, ReferenceStrategy::Greedy),
+        ref_row(18, 18, 19, 3, 5, 4, ReferenceStrategy::Lazy),
+        ref_row(18, 18, 19, 4, 4, 4, ReferenceStrategy::Lazy),
+        ref_row(18, 18, 19, 4, 4, 8, ReferenceStrategy::Lazy2),
+        ref_row(18, 18, 19, 5, 4, 8, ReferenceStrategy::Lazy2),
+    ],
+    // for srcSize <= 128 KB
+    [
+        ref_row(17, 12, 12, 1, 5, 1, ReferenceStrategy::Fast),
+        ref_row(17, 12, 13, 1, 6, 0, ReferenceStrategy::Fast),
+        ref_row(17, 13, 15, 1, 5, 0, ReferenceStrategy::Fast),
+        ref_row(17, 15, 16, 2, 5, 0, ReferenceStrategy::DFast),
+        ref_row(17, 17, 17, 2, 4, 0, ReferenceStrategy::DFast),
+        ref_row(17, 16, 17, 3, 4, 2, ReferenceStrategy::Greedy),
+        ref_row(17, 17, 17, 3, 4, 4, ReferenceStrategy::Lazy),
+        ref_row(17, 17, 17, 3, 4, 8, ReferenceStrategy::Lazy2),
+        ref_row(17, 17, 17, 4, 4, 8, ReferenceStrategy::Lazy2),
+        ref_row(17, 17, 17, 5, 4, 8, ReferenceStrategy::Lazy2),
+    ],
+    // for srcSize <= 16 KB
+    [
+        ref_row(14, 12, 13, 1, 5, 1, ReferenceStrategy::Fast),
+        ref_row(14, 14, 15, 1, 5, 0, ReferenceStrategy::Fast),
+        ref_row(14, 14, 15, 1, 4, 0, ReferenceStrategy::Fast),
+        ref_row(14, 14, 15, 2, 4, 0, ReferenceStrategy::DFast),
+        ref_row(14, 14, 14, 4, 4, 2, ReferenceStrategy::Greedy),
+        ref_row(14, 14, 14, 3, 4, 4, ReferenceStrategy::Lazy),
+        ref_row(14, 14, 14, 4, 4, 8, ReferenceStrategy::Lazy2),
+        ref_row(14, 14, 14, 6, 4, 8, ReferenceStrategy::Lazy2),
+        ref_row(14, 14, 14, 8, 4, 8, ReferenceStrategy::Lazy2),
+        // The one row this crate cannot run as written. Only level 9 at 16 KiB and below lands
+        // on it; every larger band serves level 9 with `lazy2`.
+        ref_row(14, 15, 14, 5, 4, 8, ReferenceStrategy::BtLazy2),
+    ],
+];
 
 impl CompressionParameters {
     /// The parameters for `level` on a source of `src_size` bytes.
     ///
-    /// The level decides the search; the size decides how much of it is worth spending. Only two
-    /// knobs move with the size, because only two of ours correspond to the reference's row:
+    /// A numeric level ([`CompressionLevel::Numeric`]) takes its row from
+    /// `ZSTD_defaultCParameters` for the size's band and is described in
+    /// [`Self::for_numeric_level`]. A named level keeps the measured table it always had, so
+    /// that adding the numeric axis cannot move a byte of what [`CompressionLevel::Fastest`],
+    /// [`CompressionLevel::Default`] and the rest emit; see [`Self::for_named_level`].
+    ///
+    /// For a named level the level decides the search and the size decides how much of it is
+    /// worth spending. Only two knobs move with the size, because only two of ours correspond to
+    /// the reference's row:
     ///
     /// - `min_match`, transcribed from `ZSTD_defaultCParameters` for this level and band. This is
     ///   the knob that matters on small inputs: a descriptor of 1.5 KB gains 5 bytes from a
@@ -155,10 +356,147 @@ impl CompressionParameters {
     ///   bytes - the whole input fits in one block either way - but it does change what the
     ///   decoder allocates, and the window descriptor in the header.
     ///
-    /// `chain_depth` stays on the level's measured value. The reference's `searchLog` does not
-    /// translate: its table keeps several candidates per bucket, ours keeps one slot and walks a
-    /// chain, so `1 << searchLog` would be a different quantity wearing the same name.
+    /// A named level's `chain_depth` stays on its measured value. The reference's `searchLog` does
+    /// not translate: its table keeps several candidates per bucket, ours keeps one slot and
+    /// walks a chain, so `1 << searchLog` would be a different quantity wearing the same name.
+    /// Numeric levels do derive it, as `(1 << searchLog) - 1`, because there is a row to derive
+    /// it from and a measured depth would be a second opinion about the same level.
     pub const fn for_size(level: CompressionLevel, src_size: Option<u64>) -> Self {
+        match level {
+            CompressionLevel::Numeric(numeric) => Self::for_numeric_level(numeric, src_size),
+            _ => Self::for_named_level(level, src_size),
+        }
+    }
+
+    /// A numeric level's row, translated into this crate's parameters.
+    ///
+    /// The reference resolves `(level, srcSize)` in two steps and both are reproduced here:
+    ///
+    /// 1. `ZSTD_getCParams_internal` picks `ZSTD_defaultCParameters[tableID][level]` with
+    ///    `tableID = (rSize <= 256K) + (rSize <= 128K) + (rSize <= 16K)`, which is
+    ///    [`SizeBand`]. The strategy moves between the rows, and not monotonically: level 2 is
+    ///    `fast` in three bands and `dfast` only in the one at or below 256 KiB; level 4 is
+    ///    `greedy` in that band and in the one at or below 16 KiB but `dfast` in the other two;
+    ///    level 5 is `lazy` only at or below 16 KiB. That is why the level alone cannot choose
+    ///    a row.
+    /// 2. `ZSTD_adjustCParams_internal` shrinks the row to the source: `windowLog` down to
+    ///    `ceil(log2(srcSize))` (not below 10), `hashLog` to `windowLog + 1`, and `chainLog`
+    ///    to `windowLog` - or `windowLog + 1` for the tree strategies, whose `cycleLog` is one
+    ///    below their `chainLog`.
+    ///
+    /// Two deliberate divergences, both visible in the fields:
+    ///
+    /// * `min_match` is floored at [`super::match_generator::MIN_MATCH_LEN`] (5). Eighteen of
+    ///   the 81 rows ask for 4 - levels 2 to 9 in the `<= 16 KB` band, 4 to 9 in `<= 128 KB`,
+    ///   and 3 and 7 to 9 in `<= 256 KB` - which this crate cannot emit: 5 is the shortest match
+    ///   the format's sequence codes allow here, and dfast/`fast` also use the number as a hash
+    ///   key length, so a 4 would change which bytes are hashed as well as the shortest
+    ///   sequence.
+    /// * `window_blocks` cannot go below one 128 KiB block, so a source under 128 KiB declares
+    ///   `windowLog` 17 where the reference declares what the source needs (10 for a 1 KiB
+    ///   frame). Nothing about the compressed bytes changes - the input is one block either
+    ///   way - but the header's promise is larger.
+    const fn for_numeric_level(level: NumericLevel, src_size: Option<u64>) -> Self {
+        // `ZSTD_HASHLOG_MIN` and `ZSTD_WINDOWLOG_ABSOLUTEMIN` from the reference.
+        const HASH_LOG_MIN: u32 = 6;
+        const WINDOW_LOG_ABSOLUTEMIN: u32 = 10;
+
+        let band = SizeBand::of(src_size);
+        let row = DEFAULT_PARAMETERS[band.index()][level.get() as usize];
+
+        let (window_log, chain_log, hash_log) = match src_size {
+            None => (row.window_log, row.chain_log, row.hash_log),
+            Some(size) => {
+                // `ZSTD_adjustCParams_internal` with no dictionary: `srcLog` is the bit length
+                // of the source, floored at `ZSTD_HASHLOG_MIN`.
+                let src_log = if size < (1u64 << HASH_LOG_MIN) {
+                    HASH_LOG_MIN
+                } else {
+                    (size - 1).ilog2() + 1
+                };
+                let mut window_log = row.window_log;
+                if window_log > src_log {
+                    window_log = src_log;
+                }
+                if window_log < WINDOW_LOG_ABSOLUTEMIN {
+                    window_log = WINDOW_LOG_ABSOLUTEMIN;
+                }
+                let mut hash_log = row.hash_log;
+                if hash_log > window_log + 1 {
+                    hash_log = window_log + 1;
+                }
+                // `ZSTD_cycleLog(chainLog, strategy) - 1` for the tree strategies.
+                let cycle_log = if matches!(row.strategy, ReferenceStrategy::BtLazy2) {
+                    row.chain_log - 1
+                } else {
+                    row.chain_log
+                };
+                let mut chain_log = row.chain_log;
+                if cycle_log > window_log {
+                    chain_log -= cycle_log - window_log;
+                }
+                (window_log, chain_log, hash_log)
+            }
+        };
+
+        // A 2 MiB window is sixteen 128 KiB blocks; anything narrower needs one, because that
+        // is the smallest window the matcher builds.
+        let cap_blocks = if window_log >= 17 {
+            1usize << (window_log - 17)
+        } else {
+            1
+        };
+        let window_blocks = match src_size {
+            None => cap_blocks,
+            Some(size) => {
+                let block = super::match_generator::SLICE_SIZE as u64;
+                let mut needed = size.div_ceil(block);
+                if needed == 0 {
+                    needed = 1;
+                }
+                if needed > cap_blocks as u64 {
+                    needed = cap_blocks as u64;
+                }
+                needed as usize
+            }
+        };
+
+        // The format's floor, not the row's number, when the row asks for 4.
+        let min_match = if row.min_match < super::match_generator::MIN_MATCH_LEN as u32 {
+            super::match_generator::MIN_MATCH_LEN
+        } else {
+            row.min_match as usize
+        };
+
+        // `nbAttempts = 1 << searchLog` counts the bucket head too, so the number of older
+        // entries this store walks is one less. The largest row reaches 8, i.e. 255.
+        let chain_depth = ((1u32 << row.search_log) - 1) as u8;
+
+        let (strategy, chain_depth) = match row.strategy {
+            ReferenceStrategy::Fast => (Strategy::Fast, 0),
+            ReferenceStrategy::DFast => (Strategy::DFast, 0),
+            ReferenceStrategy::Greedy => (Strategy::Greedy, chain_depth),
+            ReferenceStrategy::Lazy => (Strategy::Lazy { depth: 1 }, chain_depth),
+            ReferenceStrategy::Lazy2 | ReferenceStrategy::BtLazy2 => {
+                (Strategy::Lazy { depth: 2 }, chain_depth)
+            }
+        };
+
+        Self {
+            window_blocks,
+            min_match,
+            chain_depth,
+            strategy,
+            hash_log: Some(hash_log),
+            chain_log: Some(chain_log),
+            search_log: Some(row.search_log),
+            target_length: Some(row.target_length),
+        }
+    }
+
+    /// The named levels' parameters, value for value. Split out of [`Self::for_size`] so the
+    /// numeric path cannot change a byte of what the named levels emit.
+    const fn for_named_level(level: CompressionLevel, src_size: Option<u64>) -> Self {
         let base = Self::from_level(level);
         let band = SizeBand::of(src_size);
 
@@ -178,9 +516,50 @@ impl CompressionParameters {
             (CompressionLevel::Default, SizeBand::Medium) => 4,
             (CompressionLevel::Default, SizeBand::Small) => 5,
             (CompressionLevel::Default, SizeBand::Tiny) => 4,
+            // The reference's greedy row is its level 5, and its `minMatch` climbs with the size
+            // the same way: 4 up to 128 KiB, then 5. Measured with `ZSTD_getCParams(5, ..)` in
+            // the 1.4.8 tree, not read off the table by eye.
+            (CompressionLevel::Greedy, SizeBand::Large | SizeBand::Medium) => 5,
+            (CompressionLevel::Greedy, _) => 4,
             (CompressionLevel::Better | CompressionLevel::Best, SizeBand::Large) => 5,
             (CompressionLevel::Better | CompressionLevel::Best, _) => 4,
+            // The reference's dfast rows drop `minMatch` to 4 below 256 KiB. That is not taken
+            // here: this crate's floor is 5 (`match_generator::MIN_MATCH_LEN`, asserted by
+            // `no_level_asks_for_a_match_shorter_than_the_format_allows`), and dfast uses the
+            // number as its short-table key length, so a 4 would change which bytes that table
+            // hashes as well as the shortest sequence written. The large-source value is kept for
+            // every band and the divergence is written down rather than hidden.
+            (CompressionLevel::DoubleFast, _) => base.min_match,
             (CompressionLevel::Uncompressed, _) => base.min_match,
+            // Unreachable: `for_size` dispatches numeric levels before this function. The arm
+            // exists because the match must stay exhaustive on the enum.
+            (CompressionLevel::Numeric(_), _) => base.min_match,
+        };
+
+        // The reference raises the window with the source and then caps it per level:
+        // `ZSTD_getCParams` returns `windowLog = min(log2(srcSize), 19)` for level 1 and
+        // `min(log2(srcSize), 21)` for levels 3 and 8. Copied, and it is the largest single lever
+        // left on real data: on 8.6 MB of JSONL the window alone takes 442 526 to 319 579
+        // (-28 %, against the reference's 402 961) and on 20.6 MB of XML 2 523 870 to 2 207 557
+        // (-12.5 %, against its 2 507 976). The 13.9 MB book gains 0.4 %. It costs time - the
+        // search now walks sixteen window entries instead of two - and that cost is measured in
+        // `docs/entropy-baseline.md` rather than waved away.
+        //
+        // Unknown size keeps the old cap. The declared window is a memory promise the decoder
+        // pays for, and "not declared" is not evidence that the source is large.
+        let window_cap = match (level, src_size.is_some()) {
+            (CompressionLevel::Fastest, true) => 4, // windowLog 19
+            (
+                CompressionLevel::Default
+                | CompressionLevel::DoubleFast
+                | CompressionLevel::Greedy
+                | CompressionLevel::Better
+                | CompressionLevel::Best,
+                true,
+            ) => {
+                16 // windowLog 21
+            }
+            _ => base.window_blocks,
         };
 
         // A window larger than the source cannot be used, and the reference lowers it for the same
@@ -193,8 +572,8 @@ impl CompressionParameters {
                 if needed == 0 {
                     needed = 1;
                 }
-                if needed > base.window_blocks as u64 {
-                    needed = base.window_blocks as u64;
+                if needed > window_cap as u64 {
+                    needed = window_cap as u64;
                 }
                 needed as usize
             }
@@ -221,15 +600,55 @@ impl CompressionParameters {
             // `searchLog` of 3 from the reference does not mean the same thing. 4 is the value the
             // size sweep landed on for this level.
             CompressionLevel::Default => (5, 4, Strategy::Lazy { depth: 2 }),
+            // The reference's greedy, which is its level 5 for sources above 256 KiB and its
+            // level 4 below that. `ZSTD_getCParams(5, 8_600_000, 0)` on the 1.4.8 tree gives
+            // `minMatch` 5, `searchLog` 2, `targetLength` 2, strategy `ZSTD_greedy`.
+            //
+            // `searchLog` 2 is the number that matters: `ZSTD_HcFindBestMatch_generic` walks at
+            // most `nbAttempts = 1 << searchLog` chain entries, i.e. four. This store's chain walk
+            // probes the bucket head and then up to `chain_depth` older entries, so four probes is
+            // `chain_depth` 3. A larger tree band below 256 KiB uses `searchLog` 3; the depth is
+            // kept on the level rather than the band because only `min_match` and the window are
+            // allowed to move with the size here (see `only_the_minimum_match_and_the_window`).
+            //
+            // `targetLength` 2 is inert on this path in 1.4.8: it is read by the optimal parser
+            // (`zstd_opt.c`) and as the fast loop's step size (`zstd_fast.c`), and nothing in
+            // `ZSTD_HcFindBestMatch_generic` looks at it. It stays `None` rather than being
+            // carried as a number that would do nothing.
+            CompressionLevel::Greedy => (5, 3, Strategy::Greedy),
             // 24 is where the 1.1 MB book clears the one-percent criterion with margin while the
             // 13.9 MB book still finishes under 700 ms; see the comment on the field.
             CompressionLevel::Better | CompressionLevel::Best => {
                 (5, 24, Strategy::Lazy { depth: 2 })
             }
+            // The reference's `ZSTD_dfast`, which in zstd 1.4.8 is the strategy of levels 3 and 4
+            // (`ZSTD_defaultCParameters`, row "any srcSize > 256 KB": `{21, 16, 17, 1, 5, 0,
+            // ZSTD_dfast}` for level 3 and `{21, 18, 18, 1, 5, 0, ZSTD_dfast}` for level 4). Levels
+            // 1 and 2 of that table are `ZSTD_fast`, not `dfast` - the two read the same, one hash
+            // table, and our own `Fast` is the port of level 1. The dfast row is transcribed from
+            // `ZSTD_getCParams(3, 8_600_000, 0)` and `(3, 20_600_000, 0)`, which return the same
+            // numbers because both sources fall in the same band:
+            //
+            // ```text
+            // size 8.6 MB / 20.6 MB, level 3 (dfast), from ZSTD_getCParams in the 1.4.8 tree:
+            //   windowLog 21  hashLog 17  chainLog 16  searchLog 1  minMatch 5  targetLength 0
+            // ```
+            //
+            // `hashLog` sizes the *long* (eight-byte) table and `chainLog` the *short*
+            // (`minMatch`-byte) one - in `zstd_double_fast.c` `hashLong` is `ms->hashTable` with
+            // `hBitsL = hashLog` and `hashSmall` is `ms->chainTable` with `hBitsS = chainLog`. The
+            // two are not symmetric (17 against 16) and are not derived from one another.
+            // `searchLog` 1 is inert here: nothing in `ZSTD_compressBlock_doubleFast_generic` walks
+            // a chain or counts attempts. `targetLength` 0 likewise: the function does not read it,
+            // it hashes `minMatch` bytes and searches with a fixed `(distance >> kSearchStrength)`.
+            CompressionLevel::DoubleFast => (5, 0, Strategy::DFast),
             // Level 0 emits literals and never searches.
             CompressionLevel::Uncompressed => {
                 (super::match_generator::MIN_MATCH_LEN, 0, Strategy::None)
             }
+            // The reference's numeric axis. A level with no size is resolved against the large
+            // band, which is what the reference does with an unknown source size.
+            CompressionLevel::Numeric(numeric) => return Self::for_numeric_level(numeric, None),
         };
         Self {
             window_blocks: super::match_generator::DEFAULT_WINDOW_BLOCKS,
@@ -237,6 +656,7 @@ impl CompressionParameters {
             chain_depth,
             strategy,
             hash_log: None,
+            chain_log: None,
             search_log: None,
             target_length: None,
         }
@@ -262,6 +682,7 @@ impl CompressionParameters {
 mod tests {
     use super::*;
     use crate::encoding::match_generator::{DEFAULT_WINDOW_BLOCKS, MIN_MATCH_LEN};
+    use core::convert::TryFrom;
 
     /// The table, spelled out. `from_level` is a transcription of what the encoder did before this
     /// type existed, so the test asserts the transcription rather than deriving it from the same
@@ -284,6 +705,7 @@ mod tests {
             (CompressionLevel::Default, 5, 4, Strategy::Lazy { depth: 2 }),
             (CompressionLevel::Better, 5, 24, Strategy::Lazy { depth: 2 }),
             (CompressionLevel::Best, 5, 24, Strategy::Lazy { depth: 2 }),
+            (CompressionLevel::Greedy, 5, 3, Strategy::Greedy),
         ];
         for (level, min_match, chain_depth, strategy) in cases {
             let p = CompressionParameters::from_level(level);
@@ -297,19 +719,24 @@ mod tests {
         }
     }
 
-    /// The unimplemented knobs stay absent, per level, so that a parameter search is told "does not
-    /// apply" instead of reading a zero and reporting a configuration it never ran.
+    /// The named levels keep the reference's extra columns absent, per level, so a parameter
+    /// search is told "does not apply" instead of reading a zero and reporting a configuration it
+    /// never ran. Numeric levels are the ones that fill them; see
+    /// `every_numeric_row_matches_the_reference_dump`.
     #[test]
-    fn the_unimplemented_knobs_are_reported_absent_not_zero() {
+    fn the_named_levels_report_the_reference_columns_absent() {
         for level in [
             CompressionLevel::Uncompressed,
             CompressionLevel::Fastest,
             CompressionLevel::Default,
+            CompressionLevel::Greedy,
+            CompressionLevel::DoubleFast,
             CompressionLevel::Better,
             CompressionLevel::Best,
         ] {
             let p = CompressionParameters::from_level(level);
             assert_eq!(None, p.hash_log, "{level:?}: hash_log");
+            assert_eq!(None, p.chain_log, "{level:?}: chain_log");
             assert_eq!(None, p.search_log, "{level:?}: search_log");
             assert_eq!(None, p.target_length, "{level:?}: target_length");
         }
@@ -326,6 +753,37 @@ mod tests {
         assert_eq!(0, fastest.strategy.lazy_depth());
         assert!(!uncompressed.strategy.uses_fast_window());
         assert!(fastest.strategy.uses_fast_window());
+    }
+
+    /// Greedy shares `lazy_depth` 0 with the fast strategy and with the no-op one, so the depth
+    /// cannot say which loop runs. Anything that went by the depth alone - a parameter search
+    /// reporting the strategy, or the matcher choosing its loop - would run the fast loop for the
+    /// greedy level, which is a different table and a different search entirely.
+    #[test]
+    fn greedy_is_neither_fast_nor_lazy_at_depth_zero() {
+        let greedy = CompressionParameters::from_level(CompressionLevel::Greedy);
+        assert!(greedy.strategy.is_greedy());
+        assert_eq!(0, greedy.strategy.lazy_depth());
+        assert!(!greedy.strategy.uses_fast_window());
+        assert!(
+            greedy.chain_depth > 0,
+            "greedy walks the chain; a depth of zero would be the fast loop"
+        );
+        for level in [
+            CompressionLevel::Uncompressed,
+            CompressionLevel::Fastest,
+            CompressionLevel::Default,
+            CompressionLevel::Better,
+            CompressionLevel::Best,
+        ] {
+            assert!(
+                !CompressionParameters::from_level(level)
+                    .strategy
+                    .is_greedy(),
+                "{:?} is not greedy",
+                level
+            );
+        }
     }
 
     /// The boundaries are inclusive on the smaller side, exactly as the reference's comparisons
@@ -372,23 +830,37 @@ mod tests {
     /// allocates from the header, so advertising 256 KiB for a 1.5 KB frame is a cost with no
     /// benefit.
     #[test]
-    fn the_window_is_capped_by_the_source() {
+    fn the_window_follows_the_source_size_up_to_the_reference_cap() {
         let base = CompressionParameters::from_level(CompressionLevel::Default);
         let small = CompressionParameters::for_size(CompressionLevel::Default, Some(1500));
         let exact = CompressionParameters::for_size(
             CompressionLevel::Default,
             Some(super::super::match_generator::SLICE_SIZE as u64),
         );
-        let big = CompressionParameters::for_size(CompressionLevel::Default, Some(1 << 30));
+        // `ZSTD_getCParams`: `windowLog = min(log2(srcSize), 21)` for level 3. Sixteen 128 KiB
+        // blocks is 2 MiB, i.e. windowLog 21.
+        let two_meg = CompressionParameters::for_size(CompressionLevel::Default, Some(2 << 20));
+        let huge = CompressionParameters::for_size(CompressionLevel::Default, Some(1 << 30));
 
         assert_eq!(1, small.window_blocks, "a 1.5 KB source needs one block");
         assert_eq!(1, exact.window_blocks, "one block of source is one block");
         assert_eq!(
-            base.window_blocks, big.window_blocks,
-            "a huge source keeps the level's window, it does not grow it"
+            16, two_meg.window_blocks,
+            "2 MiB of source is sixteen blocks"
+        );
+        assert_eq!(
+            16, huge.window_blocks,
+            "the cap holds, the window does not grow further"
         );
 
-        // Unknown size keeps the level's window rather than guessing.
+        // Level 1 caps at windowLog 19, four blocks, as the reference's level 1 does.
+        assert_eq!(
+            4,
+            CompressionParameters::for_size(CompressionLevel::Fastest, Some(1 << 30)).window_blocks
+        );
+
+        // Unknown size keeps the level's window rather than guessing: the header's window is a
+        // promise the decoder pays for, and an undeclared size is not evidence of a large source.
         assert_eq!(
             base.window_blocks,
             CompressionParameters::for_size(CompressionLevel::Default, None).window_blocks
@@ -403,6 +875,8 @@ mod tests {
             CompressionLevel::Uncompressed,
             CompressionLevel::Fastest,
             CompressionLevel::Default,
+            CompressionLevel::Greedy,
+            CompressionLevel::DoubleFast,
             CompressionLevel::Better,
             CompressionLevel::Best,
         ] {
@@ -414,12 +888,44 @@ mod tests {
             );
             assert_eq!(base.strategy, sized.strategy, "{level:?}: strategy");
             assert_eq!(base.hash_log, sized.hash_log, "{level:?}: hash_log");
+            assert_eq!(base.chain_log, sized.chain_log, "{level:?}: chain_log");
             assert_eq!(base.search_log, sized.search_log, "{level:?}: search_log");
             assert_eq!(
                 base.target_length, sized.target_length,
                 "{level:?}: target_length"
             );
         }
+    }
+
+    /// The dfast row, spelled out: `ZSTD_getCParams(3, 8_600_000, 0)` and
+    /// `(3, 20_600_000, 0)` on the 1.4.8 tree both return
+    /// `windowLog 21, hashLog 17, chainLog 16, searchLog 1, minMatch 5, targetLength 0`, i.e. the
+    /// `{ 21, 16, 17, 1, 5, 0, ZSTD_dfast }` row of `ZSTD_defaultCParameters`.
+    ///
+    /// The numbers that land in [`CompressionParameters`] are the ones the matcher reads: the
+    /// minimum match (which dfast also uses as its short-table key length) and the window. The two
+    /// table sizes are constants of the strategy - `zstd_double_fast.c` takes them from `hashLog`
+    /// and `chainLog`, and they differ - so they are asserted where they live, in
+    /// `match_generator`.
+    #[test]
+    fn the_dfast_level_carries_the_reference_level_three_row() {
+        let base = CompressionParameters::from_level(CompressionLevel::DoubleFast);
+        assert_eq!(Strategy::DFast, base.strategy);
+        assert_eq!(5, base.min_match, "minMatch of the level-3 dfast row");
+        assert_eq!(
+            0, base.chain_depth,
+            "dfast has no chain: a depth here would put it on the suffix-store path"
+        );
+        assert_eq!(0, base.strategy.lazy_depth());
+        assert!(!base.strategy.uses_fast_window());
+        assert!(base.strategy.uses_dfast_window());
+        assert!(!base.strategy.is_greedy());
+
+        // windowLog 21 is sixteen 128 KiB blocks, and the source size caps it exactly as it caps
+        // the other levels at that window.
+        let large = CompressionParameters::for_size(CompressionLevel::DoubleFast, Some(1 << 30));
+        assert_eq!(16, large.window_blocks, "windowLog 21");
+        assert_eq!(5, large.min_match);
     }
 
     /// A minimum match below the format's floor would ask the encoder for sequences it cannot write.
@@ -429,6 +935,8 @@ mod tests {
             CompressionLevel::Uncompressed,
             CompressionLevel::Fastest,
             CompressionLevel::Default,
+            CompressionLevel::Greedy,
+            CompressionLevel::DoubleFast,
             CompressionLevel::Better,
             CompressionLevel::Best,
         ] {
@@ -438,5 +946,49 @@ mod tests {
                 level
             );
         }
+        // The numeric rows that ask for 4 are the reason this floor is a divergence rather
+        // than a transcription: every one of them must land on 5 here.
+        for level in 1..=9u8 {
+            for size in [
+                1024u64, 16384, 100_000, 131_072, 200_000, 262_144, 8_600_000,
+            ] {
+                let params =
+                    CompressionParameters::for_size(CompressionLevel::numeric(level), Some(size));
+                assert!(
+                    params.min_match >= MIN_MATCH_LEN,
+                    "level {level} at {size}: min_match {} is below the format floor",
+                    params.min_match
+                );
+            }
+        }
+    }
+
+    /// The number is either a level or an error; there is no third answer.
+    #[test]
+    fn numeric_levels_outside_one_to_nine_are_refused() {
+        for level in [0u8, 10, 19, 255] {
+            assert_eq!(None, NumericLevel::new(level), "level {level} was accepted");
+            assert_eq!(
+                Err(super::super::InvalidCompressionLevel(level)),
+                NumericLevel::try_from(level),
+                "level {level} must be reported, not rounded"
+            );
+        }
+        assert_eq!(Some(1), NumericLevel::new(1).map(NumericLevel::get));
+        assert_eq!(Some(9), NumericLevel::new(9).map(NumericLevel::get));
+        assert_eq!(Some(7), CompressionLevel::numeric(7).number());
+        assert_eq!(None, CompressionLevel::Fastest.number());
+    }
+
+    #[test]
+    #[should_panic(expected = "outside 1..=9")]
+    fn numeric_level_zero_panics_instead_of_falling_back() {
+        let _ = CompressionLevel::numeric(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "outside 1..=9")]
+    fn numeric_level_ten_panics_instead_of_falling_back() {
+        let _ = CompressionLevel::numeric(10);
     }
 }

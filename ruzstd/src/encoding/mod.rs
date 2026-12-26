@@ -10,8 +10,17 @@ pub(crate) mod util;
 
 mod frame_compressor;
 mod levels;
+/// Every sequence the encoder emits, in order, behind the `instrumentation` feature, re-exported for
+/// the `seqdump` example.
+#[cfg(feature = "instrumentation")]
+pub use blocks::compressed::seqdump;
+
 pub use frame_compressor::FrameCompressor;
 pub use match_generator::MatchGeneratorDriver;
+
+/// The matcher's deterministic counters, for measuring what a change costs without timing it.
+/// Empty when the `instrumentation` feature is off.
+pub use match_generator::counters;
 pub use parameters::{CompressionParameters, Strategy, MAX_WINDOW_BLOCKS};
 
 use crate::io::{Read, Write};

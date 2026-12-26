@@ -73,6 +73,19 @@ use core::convert::TryFrom;
 pub enum EncodingError {
     /// The drain rejected a write: the destination is full, closed, or otherwise unusable.
     Destination(crate::io::Error),
+    /// The caller asked for a directive the stream state does not allow.
+    ///
+    /// The reference leaves this as a caller contract in `zstd.h` rather than an error; see
+    /// [`crate::encoding::stream::CompressStream::compress_chunk`] for which state is refused and
+    /// why this port reports it instead of silently ignoring the input.
+    InvalidDirective(&'static str),
+    /// The source size did not match the size the caller pledged.
+    ///
+    /// The reference's `ERROR(srcSize_wrong)` (`Src size is incorrect`, error 11). A one-shot
+    /// `End` overwrites the pledge with the input it was given, but a stream that was initialized
+    /// by an earlier `Continue`/`Flush` keeps the pledge and must match it exactly when `End`
+    /// arrives - both too little and too much are refused.
+    SourceSize(&'static str),
 }
 
 #[cfg(feature = "std")]
@@ -80,6 +93,7 @@ impl std::error::Error for EncodingError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             EncodingError::Destination(source) => Some(source),
+            EncodingError::InvalidDirective(_) | EncodingError::SourceSize(_) => None,
         }
     }
 }
@@ -90,6 +104,10 @@ impl core::fmt::Display for EncodingError {
             EncodingError::Destination(error) => {
                 write!(f, "the sink refused the write: {error}")
             }
+            EncodingError::InvalidDirective(message) => {
+                write!(f, "invalid directive: {message}")
+            }
+            EncodingError::SourceSize(message) => write!(f, "{message}"),
         }
     }
 }

@@ -119,7 +119,7 @@ fn reference(
                     .join(", ");
                 panic!(
                     "mt-layout: no {} reference; looked in {}. \
-                     The MT layout needs a build-mt directory (see docs/mt-layout.md)",
+                     The reference is built on demand from the pinned zstd tarball (tests/common/reference.rs)",
                     label, searched
                 )
             }),

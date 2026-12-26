@@ -443,3 +443,5 @@ fn encode_job(config: &MtJobConfig, job: &Job, reused: &mut JobEncoder) -> Resul
         .take_drain()
         .ok_or_else(|| "a job encoder lost its drain".to_string())
 }
+#[cfg(test)]
+mod tests;

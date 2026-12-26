@@ -250,16 +250,16 @@ enum Threading {
 fn reference_for(threading: Threading) -> Option<&'static Path> {
     match reference() {
         Reference::Usable(path) => {
-            tally(true);
+            tally(true, Some(OracleLayout::Single));
             Some(path)
         }
         Reference::Multithreaded(path) => match threading {
             Threading::Any => {
-                tally(true);
+                tally(true, Some(OracleLayout::Mt));
                 Some(path)
             }
             Threading::Single => {
-                tally(false);
+                tally(false, None);
                 None
             }
         },
@@ -268,7 +268,7 @@ fn reference_for(threading: Threading) -> Option<&'static Path> {
                 "reference {} is unavailable, comparison skipped",
                 path.display()
             );
-            tally(false);
+            tally(false, None);
             None
         }
         Reference::NotRunnable { path, reason } => panic!(
@@ -281,6 +281,8 @@ fn reference_for(threading: Threading) -> Option<&'static Path> {
 
 static COMPARED: AtomicUsize = AtomicUsize::new(0);
 static SKIPPED: AtomicUsize = AtomicUsize::new(0);
+static SINGLE_LAYOUT: AtomicUsize = AtomicUsize::new(0);
+static MT_LAYOUT: AtomicUsize = AtomicUsize::new(0);
 static TALLY_REGISTERED: std::sync::Once = std::sync::Once::new();
 
 /// Printed at process exit, after the test harness's own summary.
@@ -296,18 +298,43 @@ extern "C" fn print_tally() {
         COMPARED.load(Ordering::SeqCst),
         SKIPPED.load(Ordering::SeqCst)
     );
+    let _ = writeln!(
+        std::io::stderr(),
+        "layout comparisons: {} single + {} mt",
+        SINGLE_LAYOUT.load(Ordering::SeqCst),
+        MT_LAYOUT.load(Ordering::SeqCst)
+    );
 }
 
 unsafe extern "C" {
     fn atexit(callback: extern "C" fn()) -> i32;
 }
 
-fn tally(compared: bool) {
+/// Which layout the oracle itself writes. `Threading::Any` tests use the single-threaded oracle
+/// when it is present, so their successful comparison belongs to the single column.
+#[derive(Clone, Copy)]
+enum OracleLayout {
+    Single,
+    Mt,
+}
+
+fn tally(compared: bool, layout: Option<OracleLayout>) {
     TALLY_REGISTERED.call_once(|| unsafe {
         atexit(print_tally);
     });
     let counter = if compared { &COMPARED } else { &SKIPPED };
     counter.fetch_add(1, Ordering::SeqCst);
+    if compared {
+        match layout {
+            Some(OracleLayout::Single) => {
+                SINGLE_LAYOUT.fetch_add(1, Ordering::SeqCst);
+            }
+            Some(OracleLayout::Mt) => {
+                MT_LAYOUT.fetch_add(1, Ordering::SeqCst);
+            }
+            None => {}
+        }
+    }
 }
 
 /// A level that runs in every band.

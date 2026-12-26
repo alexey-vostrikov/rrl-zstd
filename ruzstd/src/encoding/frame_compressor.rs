@@ -1770,6 +1770,15 @@ impl FrameCompressor<&'static [u8], alloc::vec::Vec<u8>, MatchGeneratorDriver> {
         self.frame.carried.clear();
     }
 
+    /// Mark the job this stream is writing as the frame's last.
+    ///
+    /// The streaming encoder writes one job; a multi-job frame comes from [`Self::try_compress_mt`]
+    /// or the CLI's worker pool, both of which set the flag per job. Without this the MT-layout
+    /// stream would never set a block's last bit and would close with an empty trailing block.
+    pub(crate) fn stream_mark_job_last(&mut self) {
+        self.frame.job_is_last = true;
+    }
+
     /// Give the encoder more source bytes.
     pub(crate) fn stream_push(&mut self, input: &[u8]) {
         self.frame.stream_in.extend_from_slice(input);

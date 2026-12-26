@@ -14,7 +14,10 @@ keywords = ["zstd", "zstandard", "decompression"]
 categories = ["compression"]
 
 [dependencies]
-# Locked behind the `hash` feature flag
+# The XXH32 the lz4 container's checksums need, behind the `lz4` feature. It is deliberately not
+# part of `hash`: the zstd encoder and decoder use this crate's own `xxhash64`, and a default
+# build (which includes `hash`) no longer pulls a hash crate it does not call. The lz4 modules are
+# production code, not tests, so this is an ordinary optional dependency rather than a dev one.
 twox-hash = { version = "2.0", default-features = false, features = ["xxhash64", "xxhash32"], optional = true }
 fastrand = {version = "2.3.0", optional = true }
 # Locked behind the `lzma` feature. `--format=xz` and `--format=lzma` in the reference are calls
@@ -32,6 +35,9 @@ alloc = { version = "1.0.0", optional = true, package = "rustc-std-workspace-all
 
 [dev-dependencies]
 criterion = "0.5"
+# Tests only: `xxhash64`'s unit tests pin our XXH64 against the crate this replaced, length by
+# length, and the lz4 tests build frames with its XXH32. Not a feature dependency of `hash`.
+twox-hash = { version = "2.0", default-features = false, features = ["xxhash64", "xxhash32"] }
 # `O_NONBLOCK` for the FIFO tests: a read end opened without it blocks in `open` until a writer
 # arrives, which is exactly the test failure mode it exists to rule out. Dev-only: it is not part
 # of the binary or of the library build.
@@ -78,13 +84,16 @@ instrumentation = ["std"]
 # flag away, and so the two can still be compared on one input.
 fast-step-13 = []
 dict_builder = ["std", "dep:fastrand"]
-hash = ["dep:twox-hash"]
+# Ours is the only XXH64 on this path. `twox-hash` moved to `lz4` because that container's XXH32
+# is the one thing here still calling it; keeping it in `hash` made every default build compile a
+# dependency the zstd path does not use.
+hash = []
 # `--format=gzip`: zlib's algorithms copied into this crate, no external dependency. Off by
 # default because it is a second codec, not part of the zstd surface.
 zlib = []
-# `--format=lz4`: the frame container and the block compressor, copied the same way. Needs `hash`
-# for the XXH32 the frame's checksums are.
-lz4 = ["hash"]
+# `--format=lz4`: the frame container and the block compressor, copied the same way. Needs
+# `twox-hash` for the XXH32 the frame's checksums are, and `hash` because the CLI surface has it.
+lz4 = ["hash", "dep:twox-hash"]
 # `--format=xz` and `--format=lzma`. The reference does not implement these either: `fileio.c` calls
 # liblzma, and `programs/Makefile` only links it when `HAVE_LZMA` is defined. The codec therefore
 # comes from `xz-core`, a pure-Rust port of XZ Utils 5.8, whose frames were verified byte-identical
@@ -118,4 +127,11 @@ required-features = ["cli"]
 [[test]]
 name = "cli"
 path = "tests/cli.rs"
+required-features = ["cli"]
+
+# The scaled `tests/largeDictionary.c` port. It drives the streaming encoder and, for the parity
+# half, the CLI binary, so it lives behind the same feature as the CLI.
+[[test]]
+name = "large_dictionary"
+path = "tests/large_dictionary.rs"
 required-features = ["cli"]

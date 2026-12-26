@@ -1185,6 +1185,7 @@ fn decode_nb_sequences(
 }
 
 /// Decode the sequence section of a compressed block and execute its sequences against `output`.
+#[allow(clippy::too_many_arguments)]
 fn decode_sequences(
     source: &[u8],
     literals: &[u8],
@@ -1631,7 +1632,7 @@ mod tests {
     fn window_descriptor_is_low_nibble_plus_absolute_minimum() {
         for (descriptor, window_log) in [(0x00, 11), (0x01, 12), (0x05, 16), (0x0F, 26)] {
             assert_eq!(
-                decode_window_descriptor(descriptor).expect("valid descriptor"),
+                decode_window_descriptor(descriptor, &V05_PARAMS).expect("valid descriptor"),
                 window_log
             );
         }
@@ -1640,7 +1641,7 @@ mod tests {
     #[test]
     fn window_descriptor_reserved_nibble_is_named() {
         for descriptor in [0x10, 0x80, 0xF0] {
-            match decode_window_descriptor(descriptor) {
+            match decode_window_descriptor(descriptor, &V05_PARAMS) {
                 Err(Error::ReservedWindowDescriptorBits { descriptor: got }) => {
                     assert_eq!(got, descriptor);
                 }
@@ -1788,10 +1789,8 @@ mod tests {
         assert_eq!(position, 3);
     }
 
-    /// v0.5's one-byte count treats `0xFF` as an ordinary two-byte value.
-    ///
-    /// Only the v0.6/v0.7 `EscapedMarker` arm gives `0xFF` the long-form meaning, and that arm is
-    /// named and refused here because this build has no v0.6/v0.7 decoder.
+    /// v0.5's one-byte count treats `0xFF` as an ordinary two-byte value; only the v0.6
+    /// `EscapedMarker` arm gives it the `LE16 + LONGNBSEQ` meaning.
     #[test]
     fn v05_one_byte_count_has_no_0xff_escape() {
         assert_eq!(
@@ -1802,11 +1801,33 @@ mod tests {
             decode_nb_sequences(&[0xFF, 0x01], NbSeqSchema::OneByte, 0, 0).unwrap(),
             (((0xFFusize - 0x80) << 8) | 1, 2)
         );
+    }
+
+    /// v0.6's `0xFF` marker reads a little-endian `u16` and adds `LONGNBSEQ`.
+    #[test]
+    fn v06_ff_count_is_le16_plus_longnbseq() {
+        assert_eq!(
+            decode_nb_sequences(&[0xFF, 0x00, 0x00], NbSeqSchema::EscapedMarker, 0, 0).unwrap(),
+            (LONG_NBSEQ, 3)
+        );
+        assert_eq!(
+            decode_nb_sequences(&[0xFF, 0x01, 0x00], NbSeqSchema::EscapedMarker, 0, 0).unwrap(),
+            (LONG_NBSEQ + 1, 3)
+        );
+        // The ordinary two-byte form still starts at 0x80 and has no long-form bias.
+        assert_eq!(
+            decode_nb_sequences(&[0xFE, 0x01], NbSeqSchema::EscapedMarker, 0, 0).unwrap(),
+            (((0xFEusize - 0x80) << 8) | 1, 2)
+        );
         match decode_nb_sequences(&[0xFF, 0x01], NbSeqSchema::EscapedMarker, 0, 0) {
             Err(Error::Corrupt { reason, .. }) => {
-                assert!(reason.contains("0xFF"), "unexpected reason: {}", reason);
+                assert!(
+                    reason.contains("long sequence count"),
+                    "unexpected reason: {}",
+                    reason
+                );
             }
-            other => panic!("expected a named 0xFF refusal, got {:?}", other),
+            other => panic!("expected a named truncated long count, got {:?}", other),
         }
     }
 }

@@ -89,11 +89,11 @@ fn v01_is_refused_by_name_from_both_spellings() {
 
 /// The legacy versions this build still has no parser for keep their named refusal.
 ///
-/// v0.2 through v0.5 are decoded now (see the tests below); v0.6 and v0.7 are still recognised by
-/// magic and refused with their own number, never with a generic bad-magic error.
+/// v0.2 through v0.6 are decoded now (see the tests below); v0.7 is still recognised by magic and
+/// refused with its own number, never with a generic bad-magic error.
 #[test]
 fn unimplemented_legacy_fixtures_are_refused_with_their_version() {
-    for (frame, version) in [(V06, 6), (V07, 7)] {
+    for (frame, version) in [(V07, 7)] {
         let mut decoder = FrameDecoder::new();
         let error = decoder
             .reset(Cursor::new(frame))
@@ -123,15 +123,16 @@ fn decode_all(frame: &[u8]) -> Result<Vec<u8>, FrameDecoderError> {
     Ok(output)
 }
 
-/// All four supported fixtures decode to `block.txt` byte for byte, including U+2019.
+/// All five supported fixtures decode to `block.txt` byte for byte, including U+2019.
 #[test]
-fn v02_through_v05_decode_the_fixture_byte_for_byte() {
+fn v02_through_v06_decode_the_fixture_byte_for_byte() {
     let mut decoded = 0;
     for (frame, format) in [
         (V02, FrameFormat::V02),
         (V03, FrameFormat::V03),
         (V04, FrameFormat::V04),
         (V05, FrameFormat::V05),
+        (V06, FrameFormat::V06),
     ] {
         decoded += 1;
         let mut decoder = FrameDecoder::new();
@@ -155,8 +156,8 @@ fn v02_through_v05_decode_the_fixture_byte_for_byte() {
         assert!(decoder.is_finished());
     }
     assert_eq!(
-        decoded, 4,
-        "the report must cover all four versions (4 of 4)"
+        decoded, 5,
+        "the report must cover all five versions (5 of 5)"
     );
 }
 
@@ -165,12 +166,13 @@ fn v02_through_v05_decode_the_fixture_byte_for_byte() {
 /// This exercises the path `decompress_chunk` takes through the legacy decoder: incomplete input
 /// is a wait, the frame is opened when its last byte arrives, and output is drained across calls.
 #[test]
-fn v02_through_v05_decode_through_decompress_chunk() {
+fn v02_through_v06_decode_through_decompress_chunk() {
     for (frame, format) in [
         (V02, FrameFormat::V02),
         (V03, FrameFormat::V03),
         (V04, FrameFormat::V04),
         (V05, FrameFormat::V05),
+        (V06, FrameFormat::V06),
     ] {
         let mut decoder = FrameDecoder::new();
         let mut collected = Vec::new();
@@ -585,6 +587,167 @@ fn a_truncated_v04_frame_names_the_missing_section() {
         }) => {}
         other => panic!("expected a block-header truncation, got {:?}", other),
     }
+}
+
+/// The v0.6 fixture carries the first legacy content-size field: descriptor `0x42` selects one
+/// byte (`0xEF` = 239), so its header is six bytes, not five. The window base is 12, not 11.
+#[test]
+fn v06_fixture_declares_content_size_and_window_log_twelve_plus_nibble() {
+    assert_eq!(V06.len(), 178);
+    assert_eq!(V06[..6], [0x26, 0xB5, 0x2F, 0xFD, 0x42, 0xEF]);
+    assert_eq!(V06[4] >> 6, 1, "one-byte content size");
+    assert_eq!(V06[5] as usize, BLOCK.len());
+    assert_eq!(V06[6..9], [0x00, 0x00, 0xA6], "compressed block header");
+
+    let mut decoder = FrameDecoder::new();
+    let mut output = vec![0u8; 1024];
+    let written = decoder.decode_all(V06, &mut output).expect("v0.6 decodes");
+    assert_eq!(&output[..written], BLOCK);
+    assert_eq!(decoder.legacy_window_log(), Some((V06[4] & 15) + 12));
+    assert_eq!(decoder.legacy_window_log(), Some(14));
+
+    // The minimum nibble is the new absolute minimum, 12. This is the check that distinguishes
+    // v0.6 from v0.4/v0.5: reusing 11 makes the assertion below fail.
+    let mut minimum = V06.to_vec();
+    minimum[4] = 0x40; // content-size bit set, window nibble zero
+    let mut output = vec![0u8; 1024];
+    let written = decoder
+        .decode_all(&minimum, &mut output)
+        .expect("windowLog 12 is valid");
+    assert_eq!(&output[..written], BLOCK);
+    assert_eq!(decoder.legacy_window_log(), Some(12));
+}
+
+/// Build a v0.6 frame with one raw block. `descriptor` carries the content-size selector; the
+/// content bytes are supplied verbatim so each field length is exercised.
+fn v06_raw_frame(descriptor: u8, content_size: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0x26, 0xB5, 0x2F, 0xFD, descriptor];
+    frame.extend_from_slice(content_size);
+    let length = data.len();
+    frame.extend_from_slice(&[
+        0x40 | ((length >> 16) & 7) as u8,
+        (length >> 8) as u8,
+        length as u8,
+    ]);
+    frame.extend_from_slice(data);
+    frame.extend_from_slice(&[0xC0, 0x00, 0x00]);
+    frame
+}
+
+/// Descriptor bits 6-7 select a 0-, 1-, 2- or 8-byte content-size field. The two-byte spelling
+/// stores `size - 256`, and the eight-byte spelling stores the size directly.
+#[test]
+fn v06_reads_all_four_content_size_field_lengths() {
+    let data = |length: usize| -> Vec<u8> { (0..length).map(|i| i as u8).collect() };
+    let cases: [(u8, Vec<u8>, usize); 4] = [
+        (0x00, Vec::new(), 200),                    // unknown
+        (0x40, vec![200], 200),                     // one byte
+        (0x80, vec![44, 0], 300),                   // LE16 = 44, plus 256
+        (0xC0, 300u64.to_le_bytes().to_vec(), 300), // eight bytes
+    ];
+    for (descriptor, content_size, length) in cases {
+        let data = data(length);
+        let frame = v06_raw_frame(descriptor, &content_size, &data);
+        let mut decoder = FrameDecoder::new();
+        let mut output = vec![0u8; 1024];
+        let written = decoder
+            .decode_all(&frame, &mut output)
+            .expect("v0.6 content-size spelling decodes");
+        assert_eq!(
+            &output[..written],
+            &data[..],
+            "descriptor 0x{descriptor:02X}"
+        );
+        assert_eq!(decoder.legacy_window_log(), Some(12));
+    }
+}
+
+/// A content size is applied, not ignored: a frame whose blocks regenerate a different number of
+/// bytes is refused by name. Both the one-byte fixture field and an eight-byte field are tested.
+#[test]
+fn v06_content_size_mismatch_is_a_named_error() {
+    let mut frame = V06.to_vec();
+    frame[5] = 238;
+    match decode_all(&frame).expect_err("declared 238, actual 239") {
+        FrameDecoderError::LegacyDecodeError(LegacyDecodeError::ContentSizeMismatch {
+            declared: 238,
+            actual: 239,
+        }) => {}
+        other => panic!("expected ContentSizeMismatch{{238, 239}}, got {:?}", other),
+    }
+
+    let data = vec![0x5Au8; 300];
+    let frame = v06_raw_frame(0xC0, &301u64.to_le_bytes(), &data);
+    match decode_all(&frame).expect_err("declared 301, actual 300") {
+        FrameDecoderError::LegacyDecodeError(LegacyDecodeError::ContentSizeMismatch {
+            declared: 301,
+            actual: 300,
+        }) => {}
+        other => panic!("expected ContentSizeMismatch{{301, 300}}, got {:?}", other),
+    }
+}
+
+/// v0.6 reserves bit 5 only. Bit 4 is not reserved; the reference decoder does not use it for
+/// match length (setting it on the fixture leaves the reference output unchanged), so decoding
+/// with bit 4 set must still reproduce `block.txt`.
+#[test]
+fn v06_reserved_bit_is_only_bit_five() {
+    let mut reserved = V06.to_vec();
+    reserved[4] |= 0x20;
+    match decode_all(&reserved).expect_err("bit 5 is reserved") {
+        FrameDecoderError::LegacyDecodeError(LegacyDecodeError::ReservedFrameDescriptorBits {
+            descriptor,
+            mask,
+        }) => {
+            assert_eq!(descriptor, 0x62);
+            assert_eq!(mask, 0x20);
+        }
+        other => panic!("expected a named v0.6 reserved-bit error, got {:?}", other),
+    }
+    let error = decode_all(&reserved).unwrap_err().to_string();
+    assert!(
+        error.contains("reserved") && error.contains("0x20"),
+        "unexpected message: {}",
+        error
+    );
+
+    let mut bit_four = V06.to_vec();
+    bit_four[4] |= 0x10;
+    assert_eq!(decode_all(&bit_four).expect("bit 4 is not reserved"), BLOCK);
+}
+
+/// Build a v0.6 compressed frame whose sequence section is RLE-only and whose `nbSeq` spelling is
+/// supplied by the caller. Each sequence repeats the last byte three times (v0.6 `MINMATCH`).
+fn v06_repeat_offset_frame(nb_seq: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0x26, 0xB5, 0x2F, 0xFD, 0x00];
+    frame.extend_from_slice(&[0x40, 0x00, 8]);
+    frame.extend_from_slice(b"ABCDEFGH");
+    let mut body = vec![0xC0, 0x00];
+    body.extend_from_slice(nb_seq);
+    // Control 0x54: all three tables RLE; no dumps field in v0.6; LL=0, Off=1, ML=0;
+    // one-byte bitstream containing only its end marker.
+    body.extend_from_slice(&[0x54, 0x00, 0x01, 0x00, 0x01]);
+    frame.extend_from_slice(&[0x00, 0x00, body.len() as u8]);
+    frame.extend_from_slice(&body);
+    frame.extend_from_slice(&[0xC0, 0x00, 0x00]);
+    frame
+}
+
+/// The v0.6 `0xFF` sequence-count escape is `LE16 + LONGNBSEQ` (`0x7F00`), not a one-byte
+/// extension. This end-to-end frame asks for `0x7F00 + 1` sequences, so breaking the constant to
+/// zero makes the expected output length collapse from 97 547 bytes to 11.
+#[test]
+fn v06_ff_sequence_count_is_le16_plus_longnbseq() {
+    let frame = v06_repeat_offset_frame(&[0xFF, 0x01, 0x00]);
+    let mut decoder = FrameDecoder::new();
+    let mut output = vec![0u8; 100_000];
+    let written = decoder
+        .decode_all(&frame, &mut output)
+        .expect("the 0xFF long form decodes");
+    let sequences = 0x7F00 + 1;
+    assert_eq!(written, 8 + sequences * 3);
+    assert_eq!(&output[..8], b"ABCDEFGH");
+    assert!(output[8..written].iter().all(|&byte| byte == b'H'));
 }
 
 /// v0.8 has the v1.x magic and must stay readable through the v1.x path: 239 bytes, byte for byte

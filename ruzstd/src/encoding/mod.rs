@@ -602,3 +602,5 @@ pub enum Sequence<'data> {
     /// These literals will just be copied at the end of the sequence execution by the decoder
     Literals { literals: &'data [u8] },
 }
+#[cfg(test)]
+mod mod_tests;

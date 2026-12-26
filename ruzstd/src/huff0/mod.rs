@@ -43,18 +43,22 @@ pub fn round_trip(data: &[u8]) -> usize {
     let mut decoder = HuffmanDecoder::new(&decoder_table);
 
     let mut br = BitReaderReversed::new(&encoded[table_bytes as usize..]);
-    let mut skipped_bits = 0;
+    let mut skipped_bits: usize = 0;
     loop {
         let val = br.get_bits(1);
         skipped_bits += 1;
-        if val == 1 || skipped_bits > 8 {
+        if skipped_bits > 8 {
+            //if more than 7 bits are 0, this is not the correct end of the bitstream. Either a bug or corrupted data
+            panic!("Corrupted end marker");
+        }
+        if val == 1 {
             break;
         }
     }
-    if skipped_bits > 8 {
-        //if more than 7 bits are 0, this is not the correct end of the bitstream. Either a bug or corrupted data
-        panic!("Corrupted end marker");
-    }
+    assert!(
+        skipped_bits != 0,
+        "the end-marker scan must consume at least the marker bit"
+    );
 
     decoder.init_state(&mut br);
     let mut decoded = Vec::new();
@@ -113,5 +117,63 @@ fn roundtrip() {
                 round_trip(&data);
             }
         }
+    }
+}
+#[test]
+fn round_trip_padding_boundary_counts_and_bytes() {
+    use crate::bit_io::{BitReaderReversed, BitWriter};
+    use alloc::vec::Vec;
+
+    // The end-marker scan consumes one bit per loop step and stops at the marker `1` or once the
+    // count crosses eight. What an encoder-produced stream can actually reach is determined by
+    // its payload length modulo eight: six, seven and eight are the neighbours of the `> 8`
+    // corruption threshold (an aligned payload writes a full-byte marker and reaches eight; nine
+    // skipped bits would need eight zeros before the marker and cannot be produced here).
+    let cases: [(&[u8], &[u8], usize); 3] = [
+        // Payload ends two bits into a byte: six skipped bits.
+        (&[0, 1], &[128, 16, 5], 6),
+        // Payload ends one bit into a byte: seven skipped bits.
+        (&[0, 2, 0, 0, 2, 1], &[129, 33, 116, 3], 7),
+        // Aligned payload: the marker is a full byte and the scan consumes eight bits.
+        (&[4, 0, 1, 3], &[131, 17, 1, 198, 1], 8),
+    ];
+
+    for &(data, golden_encoded, expected_skipped) in &cases {
+        // Golden encoded bytes pin the encoder output on both sides of the padding boundary.
+        let mut writer = BitWriter::new();
+        let encoder_table = huff0_encoder::HuffmanTable::build_from_data(data);
+        let mut encoder = huff0_encoder::HuffmanEncoder::new(&encoder_table, &mut writer);
+        assert!(encoder.encode(data, true), "input {:?} must encode", data);
+        let encoded = writer.dump();
+        assert_eq!(golden_encoded, &encoded[..], "encoded bytes for {data:?}");
+
+        // Exact count: the helper reports every symbol it round-tripped.
+        assert_eq!(
+            data.len(),
+            round_trip(data),
+            "round_trip must report every symbol of {data:?}"
+        );
+
+        // Exact skipped-bit count and decoded bytes at each side of the threshold.
+        let mut decoder_table = HuffmanTable::new();
+        let table_bytes = decoder_table.build_decoder(&encoded).unwrap();
+        let mut br = BitReaderReversed::new(&encoded[table_bytes as usize..]);
+        let mut skipped_bits = 0;
+        loop {
+            let val = br.get_bits(1);
+            skipped_bits += 1;
+            if val == 1 || skipped_bits > 8 {
+                break;
+            }
+        }
+        assert_eq!(expected_skipped, skipped_bits, "skipped bits for {data:?}");
+        let mut decoder = HuffmanDecoder::new(&decoder_table);
+        decoder.init_state(&mut br);
+        let mut decoded = Vec::new();
+        while br.bits_remaining() > -(decoder_table.max_num_bits as isize) {
+            decoded.push(decoder.decode_symbol());
+            decoder.next_state(&mut br);
+        }
+        assert_eq!(data, &decoded[..], "decoded bytes for {data:?}");
     }
 }

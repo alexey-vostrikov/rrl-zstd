@@ -3608,58 +3608,60 @@ mod tests {
     /// final states are not zero.
     #[test]
     fn huffman_table_covers_the_fse_weight_stream_boundaries() {
-        const FRAME: &[u8] = include_bytes!("../../tests/fixtures/legacy/frame_v05.zst");
-        let payload = &FRAME[11..11 + 125];
-        assert_eq!(payload[0], 0x1E);
-        let description = &payload[1..1 + 30];
-        let table_bytes = FSETable::new(255)
-            .build_decoder(description, 6)
-            .expect("fixture FSE description");
-        assert!(table_bytes < 30);
+        crate::tests::with_watchdog("huffman weight stream boundaries", || {
+            const FRAME: &[u8] = include_bytes!("../../tests/fixtures/legacy/frame_v05.zst");
+            let payload = &FRAME[11..11 + 125];
+            assert_eq!(payload[0], 0x1E);
+            let description = &payload[1..1 + 30];
+            let table_bytes = FSETable::new(255)
+                .build_decoder(description, 6)
+                .expect("fixture FSE description");
+            assert!(table_bytes < 30);
 
-        // A description that consumes every byte leaves no bitstream.
-        let mut no_bitstream = vec![table_bytes as u8];
-        no_bitstream.extend_from_slice(&description[..table_bytes]);
-        let mut table = HuffmanTable::new();
-        match read_huffman_table(&mut table, &no_bitstream, 0, 0) {
-            Err(Error::Corrupt { reason, .. }) => {
-                assert_eq!(reason, "legacy Huffman weight FSE table has no bitstream");
-            }
-            other => panic!("expected a named missing weight bitstream, got {:?}", other),
-        }
-
-        // Zeroing the stream removes the end marker.
-        let mut no_marker = Vec::from(&payload[..1 + 30]);
-        no_marker[1 + table_bytes..].fill(0);
-        let mut table = HuffmanTable::new();
-        match read_huffman_table(&mut table, &no_marker, 0, 0) {
-            Err(Error::Corrupt { reason, .. }) => {
-                assert_eq!(reason, "bitstream has no end marker");
-            }
-            other => panic!("expected a named missing end marker, got {:?}", other),
-        }
-
-        // A shorter stream can still end with a marker but leave a state non-zero when the bits
-        // run out. At least one truncation of this real stream does exactly that.
-        let mut saw_nonzero_state = false;
-        for cut in 1..30 - table_bytes {
-            let mut source = vec![(table_bytes + cut) as u8];
-            source.extend_from_slice(&description[..table_bytes]);
-            source.extend_from_slice(&payload[1 + table_bytes..1 + table_bytes + cut]);
+            // A description that consumes every byte leaves no bitstream.
+            let mut no_bitstream = vec![table_bytes as u8];
+            no_bitstream.extend_from_slice(&description[..table_bytes]);
             let mut table = HuffmanTable::new();
-            if let Err(Error::Corrupt { reason, .. }) =
-                read_huffman_table(&mut table, &source, 0, 0)
-            {
-                if reason == "legacy Huffman weight bitstream did not end in both zero states" {
-                    saw_nonzero_state = true;
-                    break;
+            match read_huffman_table(&mut table, &no_bitstream, 0, 0) {
+                Err(Error::Corrupt { reason, .. }) => {
+                    assert_eq!(reason, "legacy Huffman weight FSE table has no bitstream");
+                }
+                other => panic!("expected a named missing weight bitstream, got {:?}", other),
+            }
+
+            // Zeroing the stream removes the end marker.
+            let mut no_marker = Vec::from(&payload[..1 + 30]);
+            no_marker[1 + table_bytes..].fill(0);
+            let mut table = HuffmanTable::new();
+            match read_huffman_table(&mut table, &no_marker, 0, 0) {
+                Err(Error::Corrupt { reason, .. }) => {
+                    assert_eq!(reason, "bitstream has no end marker");
+                }
+                other => panic!("expected a named missing end marker, got {:?}", other),
+            }
+
+            // A shorter stream can still end with a marker but leave a state non-zero when the bits
+            // run out. At least one truncation of this real stream does exactly that.
+            let mut saw_nonzero_state = false;
+            for cut in 1..30 - table_bytes {
+                let mut source = vec![(table_bytes + cut) as u8];
+                source.extend_from_slice(&description[..table_bytes]);
+                source.extend_from_slice(&payload[1 + table_bytes..1 + table_bytes + cut]);
+                let mut table = HuffmanTable::new();
+                if let Err(Error::Corrupt { reason, .. }) =
+                    read_huffman_table(&mut table, &source, 0, 0)
+                {
+                    if reason == "legacy Huffman weight bitstream did not end in both zero states" {
+                        saw_nonzero_state = true;
+                        break;
+                    }
                 }
             }
-        }
-        assert!(
-            saw_nonzero_state,
-            "no truncation of the fixture stream leaves a non-zero final state"
-        );
+            assert!(
+                saw_nonzero_state,
+                "no truncation of the fixture stream leaves a non-zero final state"
+            );
+        });
     }
 
     // ---- length extension -------------------------------------------------------------
@@ -4125,27 +4127,29 @@ mod tests {
     /// that one non-zero state is enough to refuse the stream.
     #[test]
     fn huffman_weight_stream_state_check_is_exact() {
-        const FRAME: &[u8] = include_bytes!("../../tests/fixtures/legacy/frame_v05.zst");
-        let payload = &FRAME[11..11 + 125];
-        let description = &payload[1..1 + 30];
-        let table_bytes = FSETable::new(255)
-            .build_decoder(description, 6)
-            .expect("fixture FSE description");
-        let stream = &payload[1 + table_bytes..1 + 30];
-        let mut built = Vec::new();
-        for cut in 1..=stream.len() {
-            let mut source = vec![(table_bytes + cut) as u8];
-            source.extend_from_slice(&description[..table_bytes]);
-            source.extend_from_slice(&stream[..cut]);
-            let mut table = HuffmanTable::new();
-            built.push(read_huffman_table(&mut table, &source, 0, 0).is_ok());
-        }
-        let expected = [
-            false, false, false, false, false, false, false, false, false, false, false, false,
-            true, false, false, false, false, false, false, false, false, false, false, false,
-            false, true, true,
-        ];
-        assert_eq!(built, expected);
+        crate::tests::with_watchdog("huffman weight stream state check", || {
+            const FRAME: &[u8] = include_bytes!("../../tests/fixtures/legacy/frame_v05.zst");
+            let payload = &FRAME[11..11 + 125];
+            let description = &payload[1..1 + 30];
+            let table_bytes = FSETable::new(255)
+                .build_decoder(description, 6)
+                .expect("fixture FSE description");
+            let stream = &payload[1 + table_bytes..1 + 30];
+            let mut built = Vec::new();
+            for cut in 1..=stream.len() {
+                let mut source = vec![(table_bytes + cut) as u8];
+                source.extend_from_slice(&description[..table_bytes]);
+                source.extend_from_slice(&stream[..cut]);
+                let mut table = HuffmanTable::new();
+                built.push(read_huffman_table(&mut table, &source, 0, 0).is_ok());
+            }
+            let expected = [
+                false, false, false, false, false, false, false, false, false, false, false, false,
+                true, false, false, false, false, false, false, false, false, false, false, false,
+                false, true, true,
+            ];
+            assert_eq!(built, expected);
+        });
     }
     // ---- ZSTD-2.14: direct tests for headers, symbol tables and sequences -----------------
     //
@@ -5182,84 +5186,86 @@ mod tests {
 
     #[test]
     fn decode_sequences_names_truncated_dumps_at_each_boundary() {
-        // Two-byte form, exactly two bytes present: the length itself is readable, so the next
-        // failure is the missing bitstream, not a dumps-length overrun.
-        let mut output = Vec::new();
-        let mut context = LegacyFrameContext::new(&V05_PARAMS);
-        match decode_sequences(
-            &[1, 0x02, 0x00, 0x00],
-            b"",
-            &mut output,
-            &V05_PARAMS,
-            &mut context,
-            4,
-            0,
-            100,
-        ) {
-            Err(Error::Corrupt { offset, reason, .. }) => {
-                assert_eq!(offset, 104, "section offset plus position after the tables");
-                assert!(reason.contains("no end marker"), "{}", reason);
+        crate::tests::with_watchdog("truncated sequence dumps", || {
+            // Two-byte form, exactly two bytes present: the length itself is readable, so the next
+            // failure is the missing bitstream, not a dumps-length overrun.
+            let mut output = Vec::new();
+            let mut context = LegacyFrameContext::new(&V05_PARAMS);
+            match decode_sequences(
+                &[1, 0x02, 0x00, 0x00],
+                b"",
+                &mut output,
+                &V05_PARAMS,
+                &mut context,
+                4,
+                0,
+                100,
+            ) {
+                Err(Error::Corrupt { offset, reason, .. }) => {
+                    assert_eq!(offset, 104, "section offset plus position after the tables");
+                    assert!(reason.contains("no end marker"), "{}", reason);
+                }
+                other => panic!("expected the missing bitstream error, got {:?}", other),
             }
-            other => panic!("expected the missing bitstream error, got {:?}", other),
-        }
 
-        // One-byte form, exactly one byte present.
-        let mut output = Vec::new();
-        let mut context = LegacyFrameContext::new(&V05_PARAMS);
-        match decode_sequences(
-            &[1, 0x54, 0x00],
-            b"",
-            &mut output,
-            &V05_PARAMS,
-            &mut context,
-            4,
-            0,
-            0,
-        ) {
-            Err(Error::Corrupt { reason, .. }) => {
-                assert!(!reason.contains("dumps length runs past"));
+            // One-byte form, exactly one byte present.
+            let mut output = Vec::new();
+            let mut context = LegacyFrameContext::new(&V05_PARAMS);
+            match decode_sequences(
+                &[1, 0x54, 0x00],
+                b"",
+                &mut output,
+                &V05_PARAMS,
+                &mut context,
+                4,
+                0,
+                0,
+            ) {
+                Err(Error::Corrupt { reason, .. }) => {
+                    assert!(!reason.contains("dumps length runs past"));
+                }
+                other => panic!("expected the missing bitstream error, got {:?}", other),
             }
-            other => panic!("expected the missing bitstream error, got {:?}", other),
-        }
 
-        // Neither form may advertise more dumps bytes than remain.
-        let mut output = Vec::new();
-        let mut context = LegacyFrameContext::new(&V05_PARAMS);
-        match decode_sequences(
-            &[1, 0x02, 0x00, 0x05, 1, 2],
-            b"",
-            &mut output,
-            &V05_PARAMS,
-            &mut context,
-            4,
-            0,
-            100,
-        ) {
-            Err(Error::Corrupt { offset, reason, .. }) => {
-                assert!(reason.contains("dumps run past the section"));
-                assert_eq!(offset, 104);
+            // Neither form may advertise more dumps bytes than remain.
+            let mut output = Vec::new();
+            let mut context = LegacyFrameContext::new(&V05_PARAMS);
+            match decode_sequences(
+                &[1, 0x02, 0x00, 0x05, 1, 2],
+                b"",
+                &mut output,
+                &V05_PARAMS,
+                &mut context,
+                4,
+                0,
+                100,
+            ) {
+                Err(Error::Corrupt { offset, reason, .. }) => {
+                    assert!(reason.contains("dumps run past the section"));
+                    assert_eq!(offset, 104);
+                }
+                other => panic!("expected a dumps overrun error, got {:?}", other),
             }
-            other => panic!("expected a dumps overrun error, got {:?}", other),
-        }
 
-        let mut output = Vec::new();
-        let mut context = LegacyFrameContext::new(&V05_PARAMS);
-        match decode_sequences(
-            &[1, 0x54, 0x02, 0xAA],
-            b"",
-            &mut output,
-            &V05_PARAMS,
-            &mut context,
-            4,
-            0,
-            100,
-        ) {
-            Err(Error::Corrupt { offset, reason, .. }) => {
-                assert!(reason.contains("dumps run past the section"));
-                assert_eq!(offset, 103);
+            let mut output = Vec::new();
+            let mut context = LegacyFrameContext::new(&V05_PARAMS);
+            match decode_sequences(
+                &[1, 0x54, 0x02, 0xAA],
+                b"",
+                &mut output,
+                &V05_PARAMS,
+                &mut context,
+                4,
+                0,
+                100,
+            ) {
+                Err(Error::Corrupt { offset, reason, .. }) => {
+                    assert!(reason.contains("dumps run past the section"));
+                    assert_eq!(offset, 103);
+                }
+                other => panic!("expected a one-byte dumps overrun, got {:?}", other),
             }
-            other => panic!("expected a one-byte dumps overrun, got {:?}", other),
-        }
+        });
     }
 
     #[test]
@@ -6233,13 +6239,59 @@ mod tests {
             .expect("an interrupted read is retried");
         assert_eq!(buffer, *b"ABCD");
 
-        struct Failing;
-        impl Read for Failing {
-            fn read(&mut self, _buf: &mut [u8]) -> Result<usize, crate::io::Error> {
-                Err(crate::io::Error::from(ErrorKind::Other))
+        // An Interrupted followed by a different I/O error must surface that error, not treat
+        // every error as retryable and then consume the trailing bytes as success.
+        struct InterruptThenOtherThenData {
+            first: bool,
+            second: bool,
+        }
+        impl Read for InterruptThenOtherThenData {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize, crate::io::Error> {
+                if self.first {
+                    self.first = false;
+                    return Err(crate::io::Error::from(ErrorKind::Interrupted));
+                }
+                if self.second {
+                    self.second = false;
+                    return Err(crate::io::Error::from(ErrorKind::Other));
+                }
+                buf.fill(b'Z');
+                Ok(buf.len())
             }
         }
-        let mut reader = Failing;
+        let mut reader = InterruptThenOtherThenData {
+            first: true,
+            second: true,
+        };
+        let mut buffer = [0u8; 4];
+        match read_exact(&mut reader, &mut buffer, Section::BlockBody, 2, 17) {
+            Err(Error::Read {
+                section,
+                block_index,
+                source,
+            }) => {
+                assert_eq!(section, Section::BlockBody);
+                assert_eq!(block_index, 2);
+                assert_eq!(source.kind(), ErrorKind::Other);
+            }
+            other => panic!("expected a named read error after EINTR, got {:?}", other),
+        }
+
+        // A real error followed by EOF is still that error, and under a guard that retries every
+        // error it finishes instead of hanging.
+        struct FailingOnce {
+            failed: bool,
+        }
+        impl Read for FailingOnce {
+            fn read(&mut self, _buf: &mut [u8]) -> Result<usize, crate::io::Error> {
+                if !self.failed {
+                    self.failed = true;
+                    return Err(crate::io::Error::from(ErrorKind::Other));
+                }
+                Ok(0)
+            }
+        }
+        let mut reader = FailingOnce { failed: false };
         let mut buffer = [0u8; 4];
         match read_exact(&mut reader, &mut buffer, Section::BlockBody, 2, 17) {
             Err(Error::Read {
@@ -6342,5 +6394,294 @@ mod tests {
             .expect("one byte after a full prefix");
         assert_eq!(output.len(), LEGACY_BLOCK_SIZE + 1);
         assert_eq!(output[LEGACY_BLOCK_SIZE], 0x7B);
+    }
+
+    #[test]
+    fn decode_frame_min_match_bit_selects_three_or_four_without_content_size() {
+        use alloc::boxed::Box;
+        // No shipped version sets `min_match_from_descriptor`, so build a v0.6-shaped row whose
+        // descriptor bit 4 is live and compare the exact outputs of a one-sequence block.
+        let params: &'static LegacyFormatParams = Box::leak(Box::new({
+            let mut params = V06_PARAMS;
+            params.min_match = 3;
+            params.frame_header = FrameHeaderSchema::WindowNibble {
+                window_log_absolute_min: 12,
+                reserved_mask: 0x20,
+                content_size: ContentSizeSchema::V06,
+                min_match_from_descriptor: true,
+            };
+            params
+        }));
+
+        fn frame(descriptor: u8) -> Vec<u8> {
+            let (literal_header, _) = v05_raw_rle_header(3, 0, 2);
+            let mut block = literal_header;
+            block.extend_from_slice(b"ABC");
+            block.extend_from_slice(&triple_rle_section(3, 1, 0, &[(0, 0, 0)]));
+            let len = block.len();
+            let mut body = vec![descriptor];
+            body.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+            body.extend_from_slice(&block);
+            body.extend_from_slice(&[0xC0, 0x00, 0x00]);
+            framed(FrameFormat::V06, &body)
+        }
+
+        let clear = frame(0x00);
+        let decoded_clear = decode_frame(
+            [clear[0], clear[1], clear[2], clear[3]],
+            &clear[4..],
+            FrameFormat::V06,
+            params,
+        )
+        .expect("descriptor without bit 4");
+        assert_eq!(decoded_clear.window_log, Some(12));
+        assert_eq!(decoded_clear.output, b"ABCCCC");
+
+        let set = frame(0x10);
+        let decoded_set = decode_frame(
+            [set[0], set[1], set[2], set[3]],
+            &set[4..],
+            FrameFormat::V06,
+            params,
+        )
+        .expect("descriptor with bit 4");
+        assert_eq!(decoded_set.window_log, Some(12));
+        assert_eq!(decoded_set.output, b"ABCCCCC");
+    }
+
+    #[test]
+    fn read_content_size_one_byte_is_the_unbiased_byte() {
+        for (byte, expected) in [(0u8, 0u64), (0x7F, 0x7F), (0xFF, 0xFF)] {
+            let bytes = [byte];
+            let mut source: &[u8] = &bytes;
+            let mut read = 0;
+            assert_eq!(
+                read_content_size(&mut source, 0x40, ContentSizeSchema::V06, &mut read).unwrap(),
+                Some(expected)
+            );
+            assert_eq!(read, 1);
+        }
+
+        // The two-byte form alone adds the 256 bias; zero bytes there decode to 256, not zero.
+        let bytes = [0x00, 0x00];
+        let mut source: &[u8] = &bytes;
+        let mut read = 0;
+        assert_eq!(
+            read_content_size(&mut source, 0x80, ContentSizeSchema::V06, &mut read).unwrap(),
+            Some(256)
+        );
+        assert_eq!(read, 2);
+    }
+
+    #[test]
+    fn decode_repeated_literals_largest_ten_bit_size_passes_the_size_check() {
+        // The 2-2-10-10 header holds ten literal-size bits (max 1023), so the 128 KiB check
+        // is unreachable from this header; the largest representable value must still pass it
+        // and fail only on the absent stream.
+        let body = [0x1F, 0xFC, 0x00];
+        assert_eq!(
+            (((body[0] & 15) as usize) << 6) + (body[1] >> 2) as usize,
+            1023
+        );
+        let mut context = LegacyFrameContext::new(&V07_PARAMS);
+        context.lit_entropy = true;
+        match decode_repeated_literals(&body, &V07_PARAMS, &mut context, 0, 7) {
+            Err(Error::Corrupt { offset, reason, .. }) => {
+                assert_eq!(offset, 10, "body offset plus the three-byte header");
+                assert!(reason.contains("empty single-stream"), "{}", reason);
+            }
+            other => panic!("expected the empty stream error, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn v06_ff_escape_reads_a_full_little_endian_u16() {
+        for extra in [0u16, 0x0100, 0x1234, 0xFFFF] {
+            let bytes = [0xFF, (extra & 0xFF) as u8, (extra >> 8) as u8, 0xAA, 0xBB];
+            assert_eq!(
+                decode_nb_sequences(&bytes, NbSeqSchema::EscapedMarker, 0, 0).unwrap(),
+                (LONG_NBSEQ + extra as usize, 3)
+            );
+        }
+
+        // The ordinary two-byte form has both bytes nonzero and no LONGNBSEQ bias.
+        assert_eq!(
+            decode_nb_sequences(&[0x81, 0x7F], NbSeqSchema::EscapedMarker, 0, 0).unwrap(),
+            (0x017F, 2)
+        );
+        assert_eq!(
+            decode_nb_sequences(&[0xFE, 0xFF], NbSeqSchema::OneByte, 0, 0).unwrap(),
+            (0x7EFF, 2)
+        );
+    }
+
+    #[test]
+    fn decode_sequences_checks_two_byte_dumps_length_at_the_exact_end() {
+        crate::tests::with_watchdog("two-byte dumps at section end", || {
+            // v0.2 count is two bytes and the control byte has bit 1 set, so the
+            // two-byte dumps length starts at position 3. With a five-byte section
+            // position + 2 == len is legal; `position * 2` would wrongly reject it.
+            let mut output = Vec::new();
+            let mut context = LegacyFrameContext::new(&V02_PARAMS);
+            match decode_sequences(
+                &[1, 0, 0x56, 0x00, 0x00],
+                b"",
+                &mut output,
+                &V02_PARAMS,
+                &mut context,
+                4,
+                0,
+                100,
+            ) {
+                Err(Error::Corrupt { offset, reason, .. }) => {
+                    assert!(
+                        !reason.contains("dumps length runs past"),
+                        "the two-byte length fit exactly: {}",
+                        reason
+                    );
+                    assert_eq!(offset, 105, "section offset plus the five-byte header");
+                    assert!(reason.contains("no end marker"), "{}", reason);
+                }
+                other => panic!("expected the missing bitstream error, got {:?}", other),
+            }
+        });
+    }
+
+    #[test]
+    fn decode_sequences_triple_threshold_codes_use_the_exact_bit_widths() {
+        // ML code 31 and LL code 15 are the last base-only symbols; the first extra bit
+        // belongs to ML 32 and LL 16.
+        let prefix: Vec<u8> = (0..40u8).collect();
+
+        let literals: Vec<u8> = (100..115).collect();
+        let section = triple_rle_section(15, 0, 31, &[(0, 0, 0)]);
+        let mut output = prefix.clone();
+        let mut context = LegacyFrameContext::new(&V07_PARAMS);
+        decode_sequences(
+            &section,
+            &literals,
+            &mut output,
+            &V07_PARAMS,
+            &mut context,
+            3,
+            0,
+            0,
+        )
+        .expect("base-only threshold codes");
+        assert_eq!(output, run_ops(&prefix, &literals, &[(15, 31 + 3, 1)]));
+
+        let literals: Vec<u8> = (100..117).collect();
+        let section = triple_rle_section(16, 0, 32, &[(0, 1, 1)]);
+        let mut output = prefix.clone();
+        let mut context = LegacyFrameContext::new(&V07_PARAMS);
+        decode_sequences(
+            &section,
+            &literals,
+            &mut output,
+            &V07_PARAMS,
+            &mut context,
+            3,
+            0,
+            0,
+        )
+        .expect("first extra-bit threshold codes");
+        assert_eq!(output, run_ops(&prefix, &literals, &[(17, 36, 1)]));
+    }
+
+    #[test]
+    fn extend_length_nonzero_high_bytes_use_every_shift() {
+        // All three little-endian bytes are nonzero, including the bits above 0xFFFF.
+        let mut position = 0;
+        assert_eq!(
+            extend_length(
+                0,
+                &[255, 0xAB, 0xCD, 0x01, 0xEE],
+                &mut position,
+                LengthExtension::LittleEndian24,
+                0,
+                0,
+            )
+            .unwrap(),
+            0x01CDAB
+        );
+        assert_eq!(position, 4);
+
+        // The shifted u16 spelling uses both bytes and the optional third byte.
+        let mut position = 0;
+        assert_eq!(
+            extend_length(
+                0,
+                &[255, 0xAB, 0xCD, 0x01, 0xEE],
+                &mut position,
+                LengthExtension::ShiftedU16,
+                0,
+                0,
+            )
+            .unwrap(),
+            0x01CDAB >> 1
+        );
+        assert_eq!(position, 4);
+
+        // A low byte that sets every bit and an odd high byte in the two-byte form.
+        let mut position = 0;
+        assert_eq!(
+            extend_length(
+                0,
+                &[255, 0xFF, 0x01, 0x00],
+                &mut position,
+                LengthExtension::ShiftedU16,
+                0,
+                0,
+            )
+            .unwrap(),
+            0x01FF >> 1
+        );
+        assert_eq!(position, 3, "the optional third byte is read and backed up");
+    }
+
+    #[test]
+    fn read_symbol_table_empty_fse_description_is_an_fse_error_at_nonzero_position() {
+        // An empty tail reaches `FSETable::build_decoder`, which reports the missing accuracy
+        // log as an FSE error before the zero-bytes-read branch can run, even when both the
+        // section offset and the read position are nonzero.
+        let mut position = 4;
+        let mut context = LegacyFrameContext::new(&V05_PARAMS);
+        match read_symbol_table(
+            &[0xAA, 0xBB, 0xCC, 0xDD],
+            &mut position,
+            3,
+            &V05_PARAMS,
+            0,
+            63,
+            10,
+            6,
+            &mut context,
+            0,
+            100,
+        ) {
+            Err(Error::FseTable(_)) => {}
+            other => panic!("expected an FSE table error, got {:?}", other),
+        }
+        assert_eq!(position, 4);
+    }
+
+    #[test]
+    fn skip_end_marker_missing_marker_fails_instead_of_spinning() {
+        crate::tests::with_watchdog("skip_end_marker missing marker", || {
+            // Two zero bits before a one is ordinary padding, but a stream with only zeroes
+            // has no end marker and must stop after more than eight skipped bits.
+            let stream = pack_read_bits(&[0, 0, 1]);
+            let mut bits = BitReaderReversed::new(&stream);
+            skip_end_marker(&mut bits, 0, 0).expect("two zero padding bits");
+
+            let stream = pack_read_bits(&[0; 16]);
+            let mut bits = BitReaderReversed::new(&stream);
+            match skip_end_marker(&mut bits, 0, 0) {
+                Err(Error::Corrupt { reason, .. }) => {
+                    assert!(reason.contains("no end marker"), "{}", reason);
+                }
+                other => panic!("expected a missing end marker, got {:?}", other),
+            }
+        });
     }
 }

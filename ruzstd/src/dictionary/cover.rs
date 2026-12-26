@@ -275,5 +275,43 @@ mod tests {
             },
             "comparison is by score, not by content"
         );
+        assert!(
+            low != high,
+            "segments with different counts must not be equal"
+        );
+    }
+
+    /// On equal scores `pick_best_segment` keeps the first segment, not the last.
+    ///
+    /// A collection of two segments of `2 * K` bytes: a segment of `a` and a segment of `b`. In a 64-byte
+    /// sample each of the k-mers `[a; K]` and `[b; K]` occurs 17 times, so both scores
+    /// equal 17. A strict `>` keeps the first segment; `>=` would overwrite the winner with the second.
+    #[test]
+    fn equal_scores_keep_the_first_segment() {
+        let segment_size = 2 * K;
+        let params = DictParams {
+            segment_size: segment_size as u32,
+        };
+
+        let mut collection: Vec<u8> = Vec::new();
+        collection.extend(core::iter::repeat_n(b'a', segment_size));
+        collection.extend(core::iter::repeat_n(b'b', segment_size));
+
+        let mut ctx = Context {
+            frequencies: std::collections::HashMap::new(),
+        };
+        let best = pick_best_segment(
+            &params,
+            &mut ctx,
+            &collection,
+            &WindowIndex::new(&collection, K),
+        );
+
+        assert_eq!(segment_size, best.raw.len(), "segment of size segment_size");
+        assert_eq!(17, best.score, "both scores equal 17");
+        assert!(
+            best.raw.iter().all(|&byte| byte == b'a'),
+            "on equal scores the first segment wins"
+        );
     }
 }

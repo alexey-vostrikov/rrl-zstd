@@ -653,8 +653,14 @@ mod tests {
             .compress_chunk(input, output, end)
             .expect("stream profile");
         frame.extend_from_slice(&output[..progress.written]);
+        let mut calls = 0usize;
         if matches!(end, EndDirective::End) {
             while progress.remaining != 0 {
+                calls += 1;
+                assert!(
+                    calls < 10_000,
+                    "End drain did not finish within 10 000 calls"
+                );
                 progress = encoder
                     .compress_chunk(&[], output, end)
                     .expect("draining end");
@@ -662,6 +668,11 @@ mod tests {
             }
         } else {
             while progress.written == output.len() {
+                calls += 1;
+                assert!(
+                    calls < 10_000,
+                    "directive drain did not finish within 10 000 calls"
+                );
                 progress = encoder
                     .compress_chunk(&[], output, end)
                     .expect("draining the directive");
@@ -1060,7 +1071,13 @@ mod tests {
             assert_eq!(end - pos, progress.read, "the whole chunk must be accepted");
             // A full slice may hide more output; a partial one means everything is out. Looping on
             // `remaining` instead would spin: buffered source on `Continue` is not a reason to call.
+            let mut drains = 0usize;
             while progress.written == out.len() {
+                drains += 1;
+                assert!(
+                    drains < 1_000_000,
+                    "Continue drain did not finish within 1 000 000 calls"
+                );
                 progress = encoder
                     .compress_chunk(&[], &mut out, EndDirective::Continue)
                     .expect("drain");
@@ -1068,7 +1085,13 @@ mod tests {
             }
             pos = end;
         }
+        let mut ends = 0usize;
         loop {
+            ends += 1;
+            assert!(
+                ends < 1_000_000,
+                "End did not finish within 1 000 000 calls"
+            );
             let progress = encoder
                 .compress_chunk(&[], &mut out, EndDirective::End)
                 .expect("end");
@@ -1279,33 +1302,35 @@ mod tests {
     /// matches the reference's, and that failure only shows up as a size difference.
     #[test]
     fn the_frame_does_not_depend_on_chunk_or_buffer_size() {
-        // Three blocks and a remainder, so the boundary cases all occur: a full block, a split
-        // block, and a partial last one.
-        let data = source(3 * 128 * 1024 + 4321);
-        for level in [
-            CompressionLevel::Fastest,
-            CompressionLevel::Default,
-            CompressionLevel::Better,
-        ] {
-            let expected = blocking_frame(level, &data);
-            for (chunk, out_size) in [
-                (1usize, 65536usize),
-                (100, 4096),
-                (4096, 1),
-                (128 * 1024, 7),
-                (128 * 1024, 200_000),
-                (data.len(), 65536),
+        crate::tests::with_watchdog("the_frame_does_not_depend_on_chunk_or_buffer_size", || {
+            // Three blocks and a remainder, so the boundary cases all occur: a full block, a split
+            // block, and a partial last one.
+            let data = source(3 * 128 * 1024 + 4321);
+            for level in [
+                CompressionLevel::Fastest,
+                CompressionLevel::Default,
+                CompressionLevel::Better,
             ] {
-                let actual = streaming_frame(level, &data, chunk, out_size);
-                assert_eq!(
-                    expected,
-                    actual,
-                    "{level:?}: chunk {chunk}, output {out_size} gave a different frame ({} vs {})",
-                    actual.len(),
-                    expected.len()
-                );
+                let expected = blocking_frame(level, &data);
+                for (chunk, out_size) in [
+                    (1usize, 65536usize),
+                    (100, 4096),
+                    (4096, 1),
+                    (128 * 1024, 7),
+                    (128 * 1024, 200_000),
+                    (data.len(), 65536),
+                ] {
+                    let actual = streaming_frame(level, &data, chunk, out_size);
+                    assert_eq!(
+                        expected,
+                        actual,
+                        "{level:?}: chunk {chunk}, output {out_size} gave a different frame ({} vs {})",
+                        actual.len(),
+                        expected.len()
+                    );
+                }
             }
-        }
+        });
     }
 
     /// An empty output slice is refused, not spun on.
@@ -1340,7 +1365,13 @@ mod tests {
                 .compress_chunk(&data[pos..end], &mut out, EndDirective::Flush)
                 .expect("flush");
             frame.extend_from_slice(&out[..progress.written]);
+            let mut drains = 0usize;
             while progress.written == out.len() {
+                drains += 1;
+                assert!(
+                    drains < 10_000,
+                    "Flush drain did not finish within 10 000 calls"
+                );
                 progress = encoder
                     .compress_chunk(&[], &mut out, EndDirective::Flush)
                     .expect("drain");
@@ -1567,7 +1598,13 @@ mod tests {
             .expect("continue");
         frame.extend_from_slice(&out[..progress.written]);
         assert_eq!(progress.remaining, 0);
+        let mut first_ends = 0usize;
         loop {
+            first_ends += 1;
+            assert!(
+                first_ends < 1024,
+                "first End did not finish within 1024 calls"
+            );
             progress = encoder
                 .compress_chunk(&[], &mut out, EndDirective::End)
                 .expect("end");
@@ -1582,7 +1619,13 @@ mod tests {
             .compress_chunk(b"XYZ", &mut out, EndDirective::Continue)
             .expect("continue after a closed frame");
         frame.extend_from_slice(&out[..progress.written]);
+        let mut second_ends = 0usize;
         loop {
+            second_ends += 1;
+            assert!(
+                second_ends < 1024,
+                "second End did not finish within 1024 calls"
+            );
             progress = encoder
                 .compress_chunk(&[], &mut out, EndDirective::End)
                 .expect("end of the second frame");
@@ -1634,58 +1677,63 @@ mod tests {
     /// otherwise hang the suite instead of failing it.
     #[test]
     fn the_documented_loop_terminates_for_all_buffer_sizes() {
-        let oracle = streamseq_oracle();
-        for data_len in [10_000usize, 300_000] {
-            let data = source(data_len);
-            let reference = oracle_frame(&oracle, 3, &data, data.len(), "continue", None);
-            for out_size in [1usize, 65_536] {
-                let mut encoder = CompressStream::new(CompressionLevel::numeric(3));
-                let mut out = alloc::vec![0u8; out_size];
-                let mut frame = Vec::new();
-                let mut calls = 0usize;
-                let mut progress = encoder
-                    .compress_chunk(&data, &mut out, EndDirective::Continue)
-                    .expect("one continue for the whole source");
-                calls += 1;
-                frame.extend_from_slice(&out[..progress.written]);
-                while progress.written == out.len() {
-                    progress = encoder
-                        .compress_chunk(&[], &mut out, EndDirective::Continue)
-                        .expect("draining continue");
-                    calls += 1;
-                    frame.extend_from_slice(&out[..progress.written]);
-                    assert!(
-                        calls < 100_000,
-                        "continue did not finish within 100 000 calls"
-                    );
-                }
-                loop {
-                    progress = encoder
-                        .compress_chunk(&[], &mut out, EndDirective::End)
-                        .expect("end");
-                    calls += 1;
-                    frame.extend_from_slice(&out[..progress.written]);
-                    if progress.remaining == 0 {
-                        break;
+        crate::tests::with_watchdog(
+            "the_documented_loop_terminates_for_all_buffer_sizes",
+            || {
+                let oracle = streamseq_oracle();
+                for data_len in [10_000usize, 300_000] {
+                    let data = source(data_len);
+                    let reference = oracle_frame(&oracle, 3, &data, data.len(), "continue", None);
+                    for out_size in [1usize, 65_536] {
+                        let mut encoder = CompressStream::new(CompressionLevel::numeric(3));
+                        let mut out = alloc::vec![0u8; out_size];
+                        let mut frame = Vec::new();
+                        let mut calls = 0usize;
+                        let mut progress = encoder
+                            .compress_chunk(&data, &mut out, EndDirective::Continue)
+                            .expect("one continue for the whole source");
+                        calls += 1;
+                        frame.extend_from_slice(&out[..progress.written]);
+                        while progress.written == out.len() {
+                            progress = encoder
+                                .compress_chunk(&[], &mut out, EndDirective::Continue)
+                                .expect("draining continue");
+                            calls += 1;
+                            frame.extend_from_slice(&out[..progress.written]);
+                            assert!(
+                                calls < 100_000,
+                                "continue did not finish within 100 000 calls"
+                            );
+                        }
+                        loop {
+                            progress = encoder
+                                .compress_chunk(&[], &mut out, EndDirective::End)
+                                .expect("end");
+                            calls += 1;
+                            frame.extend_from_slice(&out[..progress.written]);
+                            if progress.remaining == 0 {
+                                break;
+                            }
+                            assert!(calls < 100_000, "end did not finish within 100 000 calls");
+                        }
+                        assert!(
+                            calls < 100_000,
+                            "input {}, output {}: {} calls",
+                            data_len,
+                            out_size,
+                            calls
+                        );
+                        assert_eq!(
+                            reference,
+                            frame,
+                            "input {data_len}, output {out_size}: the frame diverged from the reference ({} vs {})",
+                            frame.len(),
+                            reference.len()
+                        );
                     }
-                    assert!(calls < 100_000, "end did not finish within 100 000 calls");
                 }
-                assert!(
-                    calls < 100_000,
-                    "input {}, output {}: {} calls",
-                    data_len,
-                    out_size,
-                    calls
-                );
-                assert_eq!(
-                    reference,
-                    frame,
-                    "input {data_len}, output {out_size}: the frame diverged from the reference ({} vs {})",
-                    frame.len(),
-                    reference.len()
-                );
-            }
-        }
+            },
+        );
     }
 
     /// Deterministic bytes with no exploitable repetition: a SplitMix64 stream, so neighbouring
@@ -1997,13 +2045,24 @@ mod tests {
         let mut feed = |encoder: &mut CompressStream, input: &[u8], end| {
             let mut progress = encoder.compress_chunk(input, &mut output, end)?;
             frame.extend_from_slice(&output[..progress.written]);
+            let mut calls = 0usize;
             if matches!(end, EndDirective::End) {
                 while progress.remaining != 0 {
+                    calls += 1;
+                    assert!(
+                        calls < 10_000,
+                        "End drain did not finish within 10 000 calls"
+                    );
                     progress = encoder.compress_chunk(&[], &mut output, end)?;
                     frame.extend_from_slice(&output[..progress.written]);
                 }
             } else {
                 while progress.written == output.len() {
+                    calls += 1;
+                    assert!(
+                        calls < 10_000,
+                        "directive drain did not finish within 10 000 calls"
+                    );
                     progress = encoder.compress_chunk(&[], &mut output, end)?;
                     frame.extend_from_slice(&output[..progress.written]);
                 }
@@ -2911,5 +2970,257 @@ mod tests {
             &ours[first_frame.len()..],
             "second frame must be a frame of the default context and follow the first immediately"
         );
+    }
+
+    /// Golden table for `compress_bound` across its whole domain: below one block (including the
+    /// 2048-byte margin step), exactly at the block boundary, above it, and at the reference's
+    /// `ZSTD_MAX_INPUT_SIZE` cutoff. The expectations are literals from the reference formula so
+    /// every comparison and every arithmetic/shift operator is observable.
+    #[test]
+    fn compress_bound_matches_the_reference_golden_table() {
+        let block = stream_in_size();
+        let cases: &[(usize, usize)] = &[
+            (0, 64),
+            (1, 64),
+            (2, 65),
+            (255, 318),
+            (256, 320),
+            (2047, 2117),
+            (2048, 2119),
+            (4096, 4174),
+            (65_535, 65_822),
+            (129_023, 129_527),
+            (block - 2048, 129_529),
+            (block - 2047, 129_529),
+            (block - 1, 131_582),
+            (block, 131_584),
+            (block + 1, 131_585),
+            (block + 255, 131_839),
+            (block + 256, 131_841),
+            (1_048_576, 1_052_672),
+            (1_048_577, 1_052_673),
+        ];
+        for &(src, expected) in cases {
+            assert_eq!(
+                compress_bound(src),
+                expected,
+                "compress_bound({src}) must equal {expected}"
+            );
+        }
+
+        // One below the cutoff still bounds; at and above it the reference gives up with zero.
+        if cfg!(target_pointer_width = "64") {
+            const MAX: usize = 0xFF00_FF00_FF00_FF00;
+            assert_eq!(compress_bound(MAX - 2), 18_446_744_073_709_551_612);
+            assert_eq!(compress_bound(MAX - 1), 18_446_744_073_709_551_613);
+            assert_eq!(compress_bound(MAX), 0);
+            assert_eq!(compress_bound(MAX + 1), 0);
+        } else {
+            const MAX: usize = 0xFF00_FF00;
+            assert_eq!(compress_bound(MAX - 1), 4_294_967_293);
+            assert_eq!(compress_bound(MAX), 0);
+            assert_eq!(compress_bound(MAX + 1), 0);
+        }
+    }
+
+    /// Both fn-level setters on `CompressStream` must reach the encoder: overrides show up in
+    /// `parameters()`, and the MT layout changes the streamed frame for a source with misses.
+    #[test]
+    fn stream_setters_change_parameters_and_mt_frame() {
+        use crate::encoding::parameters::CompressionParameterOverrides;
+
+        let level = CompressionLevel::numeric(1);
+        let mut encoder = CompressStream::new(level);
+        let before = *encoder.parameters();
+        let overrides = CompressionParameterOverrides {
+            window_log: Some(18),
+            hash_log: Some(14),
+            strategy: Some(2),
+            ..Default::default()
+        };
+        encoder.set_compression_parameter_overrides(&overrides);
+        let expected = before.with_overrides(&overrides, None);
+        assert_eq!(
+            encoder.parameters(),
+            &expected,
+            "set_compression_parameter_overrides must apply the overrides"
+        );
+        assert_ne!(
+            encoder.parameters(),
+            &before,
+            "overrides must change the parameters"
+        );
+
+        // The frame under the MT layout must differ from the single-threaded frame for a source
+        // that reaches `DoubleFast`'s contiguous-vs-sliding miss step. Random bytes with occasional
+        // repeated spans (from a fixed seed) produce misses and matches on both sides of that
+        // branch; the two layouts then write different frames.
+        let mut rng = SplitMix64::new(0x1234_5678_9abc_def0);
+        let mut data = Vec::with_capacity(500_000);
+        while data.len() < 500_000 {
+            if rng.below(5) == 0 {
+                let start = rng.below(data.len().max(1));
+                let len = 8 + rng.below(5000);
+                for i in 0..len {
+                    let byte = if start + i < data.len() {
+                        data[start + i]
+                    } else {
+                        0
+                    };
+                    data.push(byte);
+                }
+            } else {
+                data.push(rng.next() as u8);
+            }
+        }
+        data.truncate(500_000);
+        let frame = |mt: bool| {
+            let mut encoder = CompressStream::new(CompressionLevel::DoubleFast);
+            encoder.set_mt_layout(mt);
+            let mut out = alloc::vec![0u8; data.len() * 6 + (1 << 20)];
+            let mut frame = Vec::new();
+            feed_profile(
+                &mut encoder,
+                &data,
+                &mut out,
+                EndDirective::Continue,
+                &mut frame,
+            );
+            feed_profile(&mut encoder, &[], &mut out, EndDirective::End, &mut frame);
+            frame
+        };
+        let single = frame(false);
+        let mt = frame(true);
+        assert_ne!(
+            single,
+            mt,
+            "set_mt_layout(true) must change the stream frame ({} bytes)",
+            single.len()
+        );
+        assert_eq!(
+            data,
+            decode_fully(&mt),
+            "MT frame of the stream must decode"
+        );
+        assert_eq!(
+            data,
+            decode_fully(&single),
+            "single frame of the stream must decode"
+        );
+    }
+
+    /// An empty `End` must emit the header, empty last block and checksum in one call when the
+    /// slice has room. A stall here would make the documented `remaining` loop spin forever.
+    #[test]
+    fn empty_end_emits_the_epilogue_in_one_call_without_looping() {
+        crate::tests::with_watchdog("empty_end_emits_the_epilogue_in_one_call", || {
+            let mut encoder = CompressStream::new(CompressionLevel::numeric(1));
+            let mut out = alloc::vec![0u8; 256];
+            let progress = encoder
+                .compress_chunk(&[], &mut out, EndDirective::End)
+                .expect("empty End");
+            assert_eq!(progress.read, 0);
+            assert!(progress.written > 0, "End must push out the frame");
+            assert_eq!(progress.remaining, 0, "empty End must finish in one call");
+            assert_eq!(
+                b"",
+                decode_fully(&out[..progress.written]).as_slice(),
+                "empty frame must decode to an empty source"
+            );
+        });
+    }
+
+    /// A partial `Continue` stays buffered; `Flush` then emits it as a non-last block and drains
+    /// everything into a generous slice. This pins the directive's `end_input` distinction and
+    /// the block-making loop for both directives.
+    #[test]
+    fn continue_buffers_a_partial_block_and_flush_emits_it() {
+        crate::tests::with_watchdog("continue_buffers_and_flush_emits", || {
+            let data = incompressible(20_000);
+            let mut encoder = CompressStream::new(CompressionLevel::numeric(1));
+            let mut out = alloc::vec![0u8; data.len() * 2 + 1024];
+
+            let continued = encoder
+                .compress_chunk(&data, &mut out, EndDirective::Continue)
+                .expect("partial Continue");
+            assert_eq!(continued.read, data.len());
+            assert_eq!(continued.written, 0, "partial Continue writes nothing");
+            assert_eq!(continued.remaining, 0, "buffered input must not");
+
+            let flushed = encoder
+                .compress_chunk(&[], &mut out, EndDirective::Flush)
+                .expect("Flush of a partial block");
+            assert_eq!(flushed.read, 0);
+            assert!(flushed.written > 0, "Flush must push out the partial block");
+            assert_eq!(
+                flushed.remaining, 0,
+                "generous slice must take all Flush output"
+            );
+
+            // A full block on Continue must also leave without waiting for End.
+            let full = incompressible(stream_in_size());
+            let mut other = CompressStream::new(CompressionLevel::numeric(1));
+            let mut room = alloc::vec![0u8; stream_out_size()];
+            let progressed = other
+                .compress_chunk(&full, &mut room, EndDirective::Continue)
+                .expect("full Continue");
+            assert!(
+                progressed.written > 0,
+                "full block must come out immediately"
+            );
+        });
+    }
+
+    /// `Flush`'s returned `remaining` is the queued output first, and only when the queue is empty
+    /// does it report the buffered source. Both halves are exercised so every comparison on
+    /// `queued` is observable.
+    #[test]
+    fn flush_remaining_reports_queued_output_before_buffered_source() {
+        crate::tests::with_watchdog("flush_remaining_reports_queued_output", || {
+            let data = incompressible(60_000);
+
+            // Queued output: a 16-byte slice leaves most of the block in the queue.
+            let mut encoder = CompressStream::new(CompressionLevel::numeric(1));
+            let mut tiny = [0u8; 16];
+            let first = encoder
+                .compress_chunk(&data, &mut tiny, EndDirective::Flush)
+                .expect("Flush into 16 bytes");
+            assert_eq!(first.read, data.len());
+            assert_eq!(first.written, 16, "first call must fill the slice");
+            assert!(
+                first.remaining > 16,
+                "queue remainder must be larger than the slice, got {}",
+                first.remaining
+            );
+            let mut large = alloc::vec![0u8; data.len() * 2 + 1024];
+            let second = encoder
+                .compress_chunk(&[], &mut large, EndDirective::Flush)
+                .expect("Flush drain");
+            assert_eq!(
+                second.written, first.remaining,
+                "Flush remainder must be exactly the queue"
+            );
+            assert_eq!(second.remaining, 0);
+
+            // Empty queue, buffered source: the next call's output is sized exactly to the queued
+            // tail, so it drains that tail and stops with the new input still buffered.
+            let mut encoder = CompressStream::new(CompressionLevel::numeric(1));
+            let first = encoder
+                .compress_chunk(&data, &mut tiny, EndDirective::Flush)
+                .expect("Flush into 16 bytes");
+            let queued = first.remaining;
+            let new_input = b"XYZ";
+            let mut exact = alloc::vec![0u8; queued];
+            let second = encoder
+                .compress_chunk(new_input, &mut exact, EndDirective::Flush)
+                .expect("Flush exactly into the queue");
+            assert_eq!(second.read, new_input.len());
+            assert_eq!(second.written, queued, "slice must take the whole queue");
+            assert_eq!(
+                second.remaining,
+                new_input.len(),
+                "with an empty queue Flush must return the buffered input"
+            );
+        });
     }
 }

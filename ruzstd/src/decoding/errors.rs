@@ -565,9 +565,9 @@ impl From<HuffmanTableError> for DictionaryDecodeError {
 /// Which part of a legacy frame a decoding error came from.
 ///
 /// A v0.2/v0.3 legacy frame has no window descriptor, content size or checksum: its header is the
-/// four-byte magic and then a sequence of three-byte block headers. A v0.4/v0.5 frame adds one
-/// header byte, the window descriptor. Naming the section makes a truncated or malformed frame say
-/// where it stopped.
+/// four-byte magic and then a sequence of three-byte block headers. A v0.4-v0.6 frame adds one
+/// header byte, the window descriptor; v0.6 then adds an optional content-size field. Naming the
+/// section makes a truncated or malformed frame say where it stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LegacyFrameSection {
@@ -598,7 +598,7 @@ impl fmt::Display for LegacyFrameSection {
     }
 }
 
-/// Why a legacy v0.2-v0.5 frame could not be decoded.
+/// Why a legacy v0.2-v0.6 frame could not be decoded.
 ///
 /// The legacy decoders in the reference have no named errors of their own; they return the same
 /// `ERROR(corruption_detected)` for every malformed field. This type is deliberately more precise:
@@ -637,6 +637,18 @@ pub enum LegacyDecodeError {
     /// The valid field is `windowLog = (byte & 15) + 11`; the high nibble has no meaning and the
     /// reference refuses it with `frameParameter_unsupported`.
     ReservedWindowDescriptorBits { descriptor: u8 },
+    /// A reserved bit of a newer legacy frame descriptor is set.
+    ///
+    /// v0.6 narrows the reserved field to bit 5 only (`mask` = `0x20`); bit 4 is the minimum
+    /// match-length selector and bits 6-7 select the content-size field. The reference refuses a
+    /// set reserved bit with `frameParameter_unsupported` before it reads the content size.
+    ReservedFrameDescriptorBits { descriptor: u8, mask: u8 },
+    /// A frame declared a content size that the decoded blocks did not produce.
+    ///
+    /// v0.6 is the first legacy version with a frame content size. It is an expected output
+    /// length, not an allocation hint: the decoder applies it after the last block and refuses a
+    /// frame whose blocks produce a different number of bytes.
+    ContentSizeMismatch { declared: u64, actual: u64 },
     /// An FSE table description in the sequence section could not be read.
     FseTable(FSETableError),
     /// A Huffman table or literal bitstream could not be decoded.
@@ -675,6 +687,14 @@ impl fmt::Display for LegacyDecodeError {
             Self::ReservedWindowDescriptorBits { descriptor } => write!(
                 f,
                 "legacy window descriptor 0x{descriptor:02X} has the reserved bits set; bits 7-4 must be zero"
+            ),
+            Self::ReservedFrameDescriptorBits { descriptor, mask } => write!(
+                f,
+                "legacy frame descriptor 0x{descriptor:02X} has reserved bits set; mask 0x{mask:02X} must be zero"
+            ),
+            Self::ContentSizeMismatch { declared, actual } => write!(
+                f,
+                "legacy frame declared a content size of {declared} bytes but decoded {actual}"
             ),
             Self::FseTable(error) => write!(f, "corrupt legacy FSE table: {error:?}"),
             Self::HuffmanTable(error) => write!(f, "corrupt legacy Huffman table: {error:?}"),
@@ -754,7 +774,7 @@ pub enum FrameDecoderError {
     ReservedBitSet {
         descriptor: u8,
     },
-    /// A legacy v0.2-v0.5 frame could not be decoded.
+    /// A legacy v0.2-v0.6 frame could not be decoded.
     ///
     /// The error is kept at the top level, like `UnsupportedLegacyVersion`, so a caller can match
     /// the concrete legacy failure without digging through the v1.x block errors.

@@ -1,4 +1,4 @@
-//! The v0.2-v0.5 legacy decoders.
+//! The v0.2-v0.6 legacy decoders.
 //!
 //! v0.2 and v0.3 are the same format. The normalised diff of the reference's `zstd_v02.c` and
 //! `zstd_v03.c` is 22 meaningful lines, and only two of them change decoding behaviour:
@@ -35,6 +35,15 @@
 //! * A `MaxLL`/`MaxML` replacement above 255 is a shifted little-endian `u16`, optionally extended
 //!   by one high byte, not v0.4's three little-endian bytes.
 //!
+//! v0.6 adds the first legacy content-size field and changes several sequence constants. Its
+//! frame descriptor is still one byte, but `windowLog = (byte & 15) + 12`, bit 5 is the only
+//! reserved bit, bits 6-7 select a 0/1/2/8-byte content size, and bit 4 is the selector the
+//! reference's comment calls "minmatch 4(0) or 3(1)". The reference decoder itself stores only
+//! window log and content size, and hardcodes `MINMATCH` = 3; setting bit 4 leaves its output
+//! unchanged, so match length does not read the bit. v0.6 also removed the sequence `dumps`
+//! field, changed `MaxLL`/`MaxML`/`MaxOff` to 35/52/28, made a "raw" sequence table mean the
+//! default FSE distribution, and tracks three repeat offsets instead of one.
+//!
 //! Everything version-specific is therefore a field of [`LegacyFormatParams`], selected once by
 //! [`params_for`]. The frame loop below is one loop for all versions: header, then blocks, then
 //! the literals and sequence sections of a compressed block, then output. There is no
@@ -62,14 +71,15 @@
 //!   a 16-bit length in the next two bytes, otherwise the second byte is the low eight bits and
 //!   bit 0 of the control byte is the ninth.
 //!
-//! ## Reserved room for later versions
+//! ## Later versions
 //!
 //! v0.6/v0.7 keep v0.5's one-byte sequence count and its two-byte form, adding exactly one branch:
 //! first byte `0xFF` is a little-endian `u16` plus `LONGNBSEQ`. [`NbSeqSchema::EscapedMarker`]
 //! names that branch, and [`decode_nb_sequences`] writes it next to the v0.5 arm so the difference
-//! is one `if`, not a comment. v0.7 also shares a Huffman table between blocks;
-//! [`HuffmanTableScope`] names that shape. Adding a version remains a new row in [`params_for`]
-//! plus the arm that implements its schema, never a new frame loop.
+//! is one `if`, not a comment. v0.7 also changes the frame descriptor again and shares a Huffman
+//! table between blocks; [`HuffmanTableScope`] and [`ContentSizeSchema`] reserve those shapes.
+//! Adding a version remains a new row in [`params_for`] plus the arm that implements its schema,
+//! never a new frame loop.
 use crate::bit_io::BitReaderReversed;
 use crate::decoding::errors::{LegacyDecodeError as Error, LegacyFrameSection as Section};
 use crate::fse::FSETable;
@@ -82,16 +92,10 @@ use super::frame::FrameFormat;
 
 /// The reference's `BLOCKSIZE` (`zstd_v02.c`): a legacy block's regenerated size is at most this.
 const LEGACY_BLOCK_SIZE: usize = 128 * 1024;
-/// The reference's `MaxLL`.
-const MAX_LITERAL_LENGTH: usize = 63;
-/// The reference's `MaxML`.
-const MAX_MATCH_LENGTH: usize = 127;
 /// The reference's `MINMATCH`.
 const MIN_MATCH: usize = 4;
-/// `ZSTD_WINDOWLOG_ABSOLUTEMIN` in `zstd_v04.c`: the base of the window-descriptor nibble.
-const LEGACY_WINDOWLOG_ABSOLUTEMIN: u8 = 11;
-/// `MaxOff` in `zstd_v02.c`.
-const MAX_OFFSET_CODE: u8 = 31;
+/// `LONGNBSEQ` in `zstd_v06.c`: added to the little-endian `u16` after a `0xFF` count marker.
+const LONG_NBSEQ: usize = 0x7F00;
 
 /// `offsetPrefix[]` in `ZSTD_decodeSequence` (`zstd_v02.c:2640`).
 ///
@@ -103,21 +107,78 @@ const OFFSET_PREFIX: [usize; 32] = [
     262144, 524288, 1048576, 2097152, 4194304, 8388608, 16777216, 33554432, 1, 1, 1, 1, 1,
 ];
 
+/// `LL_base[]` in `ZSTDv06_decodeSequence`.
+const V06_LL_BASE: [usize; 36] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64,
+    0x80, 0x100, 0x200, 0x400, 0x800, 0x1000, 0x2000, 0x4000, 0x8000, 0x10000,
+];
+
+/// `LL_bits[]` in `ZSTDv06_decodeSequence`.
+const V06_LL_BITS: [u8; 36] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11,
+    12, 13, 14, 15, 16,
+];
+
+/// `ML_base[]` in `ZSTDv06_decodeSequence`.
+const V06_ML_BASE: [usize; 53] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30, 31, 32, 34, 36, 38, 40, 44, 48, 56, 64, 80, 96, 0x80, 0x100, 0x200, 0x400,
+    0x800, 0x1000, 0x2000, 0x4000, 0x8000, 0x10000,
+];
+
+/// `ML_bits[]` in `ZSTDv06_decodeSequence`.
+const V06_ML_BITS: [u8; 53] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+];
+
+/// `OF_base[]` in `ZSTDv06_decodeSequence`.
+const V06_OF_BASE: [usize; 29] = [
+    0, 1, 3, 7, 0xF, 0x1F, 0x3F, 0x7F, 0xFF, 0x1FF, 0x3FF, 0x7FF, 0xFFF, 0x1FFF, 0x3FFF, 0x7FFF,
+    0xFFFF, 0x1FFFF, 0x3FFFF, 0x7FFFF, 0xFFFFF, 0x1FFFFF, 0x3FFFFF, 0x7FFFFF, 0xFFFFFF, 0x1FFFFFF,
+    0x3FFFFFF, 1, 1,
+];
+
+/// `LL_defaultNorm[]` in `zstd_v06.c`.
+const V06_LL_DEFAULT_NORM: [i32; 36] = [
+    4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+    -1, -1, -1, -1,
+];
+
+/// `ML_defaultNorm[]` in `zstd_v06.c`.
+const V06_ML_DEFAULT_NORM: [i32; 53] = [
+    1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1,
+];
+
+/// `OF_defaultNorm[]` in `zstd_v06.c`.
+const V06_OF_DEFAULT_NORM: [i32; 29] = [
+    1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
+];
+
+/// The v0.6 default FSE description for one sequence table.
+fn v06_default_norm(table_index: u8) -> (u8, &'static [i32]) {
+    match table_index {
+        0 => (6, &V06_LL_DEFAULT_NORM),
+        1 => (5, &V06_OF_DEFAULT_NORM),
+        _ => (6, &V06_ML_DEFAULT_NORM),
+    }
+}
+
 /// How a legacy frame spells its sequence count.
 ///
 /// v0.2/v0.3 write a little-endian `u16`. v0.5 writes one byte; `0` means none and `>= 0x80`
 /// selects a two-byte count `((first - 0x80) << 8) | second`. **v0.5 has no `0xFF` long form.**
 /// v0.6/v0.7 keep that two-byte form and add exactly one branch: first byte `0xFF` means a
 /// little-endian `u16` plus `LONGNBSEQ` (`0x7F00`). [`Self::EscapedMarker`] names that extra
-/// branch; it is not selected by [`params_for`] because this build has no v0.6/v0.7 decoder.
+/// branch and is selected by the v0.6 row in [`params_for`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NbSeqSchema {
     /// Two-byte little-endian count (v0.2-v0.4).
     U16Le,
     /// One byte with a two-byte form starting at `0x80`; no `0xFF` escape (v0.5).
     OneByte,
-    /// [`Self::OneByte`] plus the `0xFF` long form (v0.6, v0.7). Not reachable yet.
-    #[allow(dead_code)]
+    /// [`Self::OneByte`] plus the `0xFF` long form (v0.6, v0.7).
     EscapedMarker,
 }
 
@@ -145,6 +206,8 @@ pub(crate) enum LengthExtension {
     LittleEndian24,
     /// `(LE16 | high_byte << 16) >> 1` (v0.5).
     ShiftedU16,
+    /// No `dumps` field: v0.6 carries the extra bits in the sequence bitstream.
+    Bitstream,
 }
 
 /// How the sequence section's three FSE tables name raw, RLE and compressed spellings.
@@ -172,6 +235,55 @@ pub(crate) enum SequenceDecodeOrder {
     V02,
     /// LL peek, Off peek, offset bits, Off update, LL update, ML update (v0.5).
     V05,
+    /// Peek LL, ML and Off, read the offset's extra bits, then ML and LL extras, then update the
+    /// table states in the order LL, ML, Off (v0.6).
+    V06,
+}
+
+/// Whether and how the frame header carries a content size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContentSizeSchema {
+    /// v0.2-v0.5: the header has no content-size field.
+    Absent,
+    /// v0.6: descriptor bits 6-7 select 0, 1, 2 (`LE16 + 256`) or 8 little-endian bytes.
+    V06,
+}
+
+/// How a legacy sequence section spells its "raw" symbol table.
+///
+/// v0.2-v0.5 build a fixed-width raw table (`LLbits`/`Offbits`/`MLbits`). v0.6 changed the same
+/// type number to mean the version's default normalised distribution, read at its default log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RawSequenceTable {
+    /// A fixed-width raw symbol table (v0.2-v0.5).
+    FixedBits,
+    /// The version's default FSE distribution (v0.6).
+    DefaultNorm,
+}
+
+/// How a legacy sequence section tracks repeat offsets.
+///
+/// v0.2-v0.5 keep one `prevOffset`. v0.6 keeps three, with the reference's exchange-and-rotate
+/// rules and an offset-code space starting at one (codes below `3` are repeat selectors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RepeatOffsetSchema {
+    /// One previous offset, as in v0.2-v0.5.
+    Single,
+    /// Three previous offsets, as in v0.6.
+    Triple,
+}
+
+/// Which Huffman-table description reader a version uses.
+///
+/// The wire spelling is shared, but the old FSE weight stream stops when its state becomes zero;
+/// v0.5 uses that rule. v0.6 uses the v1.x rule ("the bitstream overflowed") and can therefore
+/// reuse [`HuffmanTable::build_decoder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HuffmanTableReader {
+    /// The v0.2-v0.5 state-zero termination.
+    LegacyStateZero,
+    /// The v1.x/v0.6 bitstream-overflow termination.
+    Shared,
 }
 
 /// How long a Huffman table lives in a legacy frame.
@@ -223,10 +335,32 @@ pub(crate) struct LegacyFormatParams {
     pub reject_zero_offset: bool,
     /// Whether the frame header carries the one-byte window descriptor introduced by v0.4.
     ///
-    /// v0.2/v0.3: false, the header is exactly the magic. v0.4: true, the header is five bytes.
+    /// v0.2/v0.3: false, the header is exactly the magic. v0.4 and later: true.
     pub window_descriptor: bool,
+    /// Base of the descriptor's window-log nibble.
+    ///
+    /// v0.4/v0.5: 11 (`ZSTDv05_WINDOWLOG_ABSOLUTEMIN`). v0.6: 12
+    /// (`ZSTDv06_WINDOWLOG_ABSOLUTEMIN`). This moved; it is not the same constant.
+    pub window_log_absolute_min: u8,
+    /// Bits of the frame descriptor that are reserved and must be zero.
+    ///
+    /// v0.4/v0.5: `0xF0` (the high nibble). v0.6: `0x20` only; bit 4 became the minimum
+    /// match-length selector and bits 6-7 became the content-size selector.
+    pub window_descriptor_reserved_mask: u8,
+    /// Whether the header carries a content size, and how its bits are spelled.
+    pub content_size_schema: ContentSizeSchema,
+    /// Whether descriptor bit 4 selects a three-byte or four-byte minimum match.
+    ///
+    /// v0.6 is the only legacy descriptor with such a bit, but its reference decoder ignores it
+    /// and hardcodes `MINMATCH` = 3. The v0.6 row therefore keeps this false and stores 3 in
+    /// [`Self::min_match`]; the bit remains outside the reserved mask so its presence is legal.
+    pub min_match_from_descriptor: bool,
+    /// The minimum match length when the descriptor does not select one.
+    pub min_match: usize,
     /// When a sequence moves `seqState.prevOffset`.
     pub prev_offset_update: PrevOffsetUpdate,
+    /// How repeat offsets are tracked.
+    pub repeat_offset_schema: RepeatOffsetSchema,
     /// Whether a match shorter than [`MIN_MATCH`] is rejected.
     ///
     /// v0.4's `ZSTD_execSequence` has `op > oend_8 || matchLength < MINMATCH`. The first half is
@@ -239,23 +373,49 @@ pub(crate) struct LegacyFormatParams {
     pub nb_seq_schema: NbSeqSchema,
     /// The lifetime of the Huffman table this version uses.
     pub huffman_table_scope: HuffmanTableScope,
+    /// Which Huffman-table description reader this version uses.
+    pub huffman_table_reader: HuffmanTableReader,
     /// The literals-header shape this version uses.
     pub literals_header: LegacyLiteralsHeader,
     /// How `MaxLL`/`MaxML` escapes spell their replacement length.
     pub length_extension: LengthExtension,
+    /// Whether the sequence section has the old `dumps` field before its tables.
+    ///
+    /// v0.2-v0.5: true. v0.6 removed it; its length extras are in the sequence bitstream.
+    pub dumps_field: bool,
     /// How the sequence tables' raw/RLE/compressed type numbers are spelled.
     pub sequence_table_encoding: SequenceTableEncoding,
+    /// How a "raw" sequence table is built.
+    pub raw_sequence_table: RawSequenceTable,
     /// The order in which a sequence consumes state-update bits.
     pub sequence_decode_order: SequenceDecodeOrder,
+    /// Highest literal-length symbol (the reference's `MaxLL`).
+    pub max_literal_length: u8,
+    /// Highest match-length symbol (the reference's `MaxML`).
+    pub max_match_length: u8,
+    /// Highest offset symbol (the reference's `MaxOff`).
+    pub max_offset_code: u8,
+    /// Fixed bit width of a raw literal-length table (v0.2-v0.5 `LLbits`).
+    pub literal_raw_bits: u8,
+    /// Fixed bit width of a raw offset table (v0.2-v0.5 `Offbits`).
+    pub offset_raw_bits: u8,
+    /// Fixed bit width of a raw match-length table (v0.2-v0.5 `MLbits`).
+    pub match_raw_bits: u8,
+    /// Highest accepted FSE accuracy log for the literal-length table.
+    pub literal_table_log: u8,
+    /// Highest accepted FSE accuracy log for the offset table.
+    pub offset_table_log: u8,
+    /// Highest accepted FSE accuracy log for the match-length table.
+    pub match_table_log: u8,
     /// The smallest compressed block body this version accepts.
     ///
-    /// v0.2-v0.4: 11 (`MIN_CBLOCK_SIZE` = 3 literals bytes + 8 sequence bytes). v0.5: 3
+    /// v0.2-v0.4: 11 (`MIN_CBLOCK_SIZE` = 3 literals bytes + 8 sequence bytes). v0.5/v0.6: 3
     /// (`1 litCSize + 1 RLE or RAW + 1 nbSeq`).
     pub min_compressed_block: usize,
     /// Whether the sequence bitstream must be consumed exactly after the last sequence.
     ///
-    /// The v0.2-v0.4 path requires it. v0.5's reference loop stops on the sequence count and only
-    /// checks that every declared sequence ran; trailing padding is not an error there.
+    /// The v0.2-v0.4 path requires it. v0.5 and v0.6 stop on the sequence count and tolerate
+    /// trailing padding.
     pub require_exact_sequence_bitstream: bool,
 }
 
@@ -265,14 +425,32 @@ pub(crate) const V02_PARAMS: LegacyFormatParams = LegacyFormatParams {
     initial_sequence_offset: 0,
     reject_zero_offset: true,
     window_descriptor: false,
+    window_log_absolute_min: 11,
+    window_descriptor_reserved_mask: 0xF0,
+    content_size_schema: ContentSizeSchema::Absent,
+    min_match_from_descriptor: false,
+    min_match: 4,
     prev_offset_update: PrevOffsetUpdate::Always,
+    repeat_offset_schema: RepeatOffsetSchema::Single,
     require_min_match_length: false,
     nb_seq_schema: NbSeqSchema::U16Le,
     huffman_table_scope: HuffmanTableScope::PerBlock,
+    huffman_table_reader: HuffmanTableReader::LegacyStateZero,
     literals_header: LegacyLiteralsHeader::Compact,
     length_extension: LengthExtension::LittleEndian24,
+    dumps_field: true,
     sequence_table_encoding: SequenceTableEncoding::V02,
+    raw_sequence_table: RawSequenceTable::FixedBits,
     sequence_decode_order: SequenceDecodeOrder::V02,
+    max_literal_length: 63,
+    max_match_length: 127,
+    max_offset_code: 31,
+    literal_raw_bits: 6,
+    offset_raw_bits: 5,
+    match_raw_bits: 7,
+    literal_table_log: 10,
+    offset_table_log: 9,
+    match_table_log: 10,
     min_compressed_block: 11,
     require_exact_sequence_bitstream: true,
 };
@@ -283,14 +461,32 @@ pub(crate) const V03_PARAMS: LegacyFormatParams = LegacyFormatParams {
     initial_sequence_offset: 4,
     reject_zero_offset: false,
     window_descriptor: false,
+    window_log_absolute_min: 11,
+    window_descriptor_reserved_mask: 0xF0,
+    content_size_schema: ContentSizeSchema::Absent,
+    min_match_from_descriptor: false,
+    min_match: 4,
     prev_offset_update: PrevOffsetUpdate::Always,
+    repeat_offset_schema: RepeatOffsetSchema::Single,
     require_min_match_length: false,
     nb_seq_schema: NbSeqSchema::U16Le,
     huffman_table_scope: HuffmanTableScope::PerBlock,
+    huffman_table_reader: HuffmanTableReader::LegacyStateZero,
     literals_header: LegacyLiteralsHeader::Compact,
     length_extension: LengthExtension::LittleEndian24,
+    dumps_field: true,
     sequence_table_encoding: SequenceTableEncoding::V02,
+    raw_sequence_table: RawSequenceTable::FixedBits,
     sequence_decode_order: SequenceDecodeOrder::V02,
+    max_literal_length: 63,
+    max_match_length: 127,
+    max_offset_code: 31,
+    literal_raw_bits: 6,
+    offset_raw_bits: 5,
+    match_raw_bits: 7,
+    literal_table_log: 10,
+    offset_table_log: 9,
+    match_table_log: 10,
     min_compressed_block: 11,
     require_exact_sequence_bitstream: true,
 };
@@ -301,14 +497,32 @@ pub(crate) const V04_PARAMS: LegacyFormatParams = LegacyFormatParams {
     initial_sequence_offset: 4,
     reject_zero_offset: false,
     window_descriptor: true,
+    window_log_absolute_min: 11,
+    window_descriptor_reserved_mask: 0xF0,
+    content_size_schema: ContentSizeSchema::Absent,
+    min_match_from_descriptor: false,
+    min_match: 4,
     prev_offset_update: PrevOffsetUpdate::UnlessRepeatWithLiterals,
+    repeat_offset_schema: RepeatOffsetSchema::Single,
     require_min_match_length: true,
     nb_seq_schema: NbSeqSchema::U16Le,
     huffman_table_scope: HuffmanTableScope::PerBlock,
+    huffman_table_reader: HuffmanTableReader::LegacyStateZero,
     literals_header: LegacyLiteralsHeader::Compact,
     length_extension: LengthExtension::LittleEndian24,
+    dumps_field: true,
     sequence_table_encoding: SequenceTableEncoding::V02,
+    raw_sequence_table: RawSequenceTable::FixedBits,
     sequence_decode_order: SequenceDecodeOrder::V02,
+    max_literal_length: 63,
+    max_match_length: 127,
+    max_offset_code: 31,
+    literal_raw_bits: 6,
+    offset_raw_bits: 5,
+    match_raw_bits: 7,
+    literal_table_log: 10,
+    offset_table_log: 9,
+    match_table_log: 10,
     min_compressed_block: 11,
     require_exact_sequence_bitstream: true,
 };
@@ -324,14 +538,79 @@ pub(crate) const V05_PARAMS: LegacyFormatParams = LegacyFormatParams {
     initial_sequence_offset: 1,
     reject_zero_offset: false,
     window_descriptor: true,
+    window_log_absolute_min: 11,
+    window_descriptor_reserved_mask: 0xF0,
+    content_size_schema: ContentSizeSchema::Absent,
+    min_match_from_descriptor: false,
+    min_match: 4,
     prev_offset_update: PrevOffsetUpdate::UnlessRepeatWithLiterals,
+    repeat_offset_schema: RepeatOffsetSchema::Single,
     require_min_match_length: false,
     nb_seq_schema: NbSeqSchema::OneByte,
     huffman_table_scope: HuffmanTableScope::PerBlock,
+    huffman_table_reader: HuffmanTableReader::LegacyStateZero,
     literals_header: LegacyLiteralsHeader::V05,
     length_extension: LengthExtension::ShiftedU16,
+    dumps_field: true,
     sequence_table_encoding: SequenceTableEncoding::V05,
+    raw_sequence_table: RawSequenceTable::FixedBits,
     sequence_decode_order: SequenceDecodeOrder::V05,
+    max_literal_length: 63,
+    max_match_length: 127,
+    max_offset_code: 31,
+    literal_raw_bits: 6,
+    offset_raw_bits: 5,
+    match_raw_bits: 7,
+    literal_table_log: 10,
+    offset_table_log: 9,
+    match_table_log: 10,
+    min_compressed_block: 3,
+    require_exact_sequence_bitstream: false,
+};
+
+/// Parameters of v0.6 `0xFD2FB526`.
+///
+/// v0.6 keeps v0.5's literals header and renumbered table types, but the frame descriptor grew a
+/// content size, bit 4 became a minimum-match selector and the reserved mask narrowed to `0x20`.
+/// The sequence section lost the `dumps` field: literal and match lengths above their base tables
+/// are extended by extra bits in the sequence bitstream. Its `MaxLL`/`MaxML`/`MaxOff` are 35/52/28,
+/// not v0.5's 63/127/31, and it tracks three repeat offsets instead of one.
+pub(crate) const V06_PARAMS: LegacyFormatParams = LegacyFormatParams {
+    initial_prev_offset: 1,
+    initial_sequence_offset: 1,
+    reject_zero_offset: false,
+    window_descriptor: true,
+    window_log_absolute_min: 12,
+    window_descriptor_reserved_mask: 0x20,
+    content_size_schema: ContentSizeSchema::V06,
+    // The reference's descriptor comment calls bit 4 a minimum-match selector (4 when clear, 3
+    // when set), but `ZSTDv06_decodeFrameParams` only stores `windowLog` and `frameContentSize`,
+    // and `ZSTDv06_decodeSequence` hardcodes `MINMATCH` = 3. Setting bit 4 on the fixture leaves
+    // the reference's output unchanged, so match length must not read it. The field stays a
+    // parameter for versions whose decoder does consume such a bit; v0.6 fixes it at 3.
+    min_match_from_descriptor: false,
+    min_match: 3,
+    prev_offset_update: PrevOffsetUpdate::UnlessRepeatWithLiterals,
+    repeat_offset_schema: RepeatOffsetSchema::Triple,
+    require_min_match_length: false,
+    nb_seq_schema: NbSeqSchema::EscapedMarker,
+    huffman_table_scope: HuffmanTableScope::PerBlock,
+    huffman_table_reader: HuffmanTableReader::Shared,
+    literals_header: LegacyLiteralsHeader::V05,
+    length_extension: LengthExtension::Bitstream,
+    dumps_field: false,
+    sequence_table_encoding: SequenceTableEncoding::V05,
+    raw_sequence_table: RawSequenceTable::DefaultNorm,
+    sequence_decode_order: SequenceDecodeOrder::V06,
+    max_literal_length: 35,
+    max_match_length: 52,
+    max_offset_code: 28,
+    literal_raw_bits: 6,
+    offset_raw_bits: 5,
+    match_raw_bits: 7,
+    literal_table_log: 9,
+    offset_table_log: 8,
+    match_table_log: 9,
     min_compressed_block: 3,
     require_exact_sequence_bitstream: false,
 };
@@ -347,17 +626,19 @@ pub(crate) fn params_for(format: FrameFormat) -> Option<&'static LegacyFormatPar
         FrameFormat::V03 => &V03_PARAMS,
         FrameFormat::V04 => &V04_PARAMS,
         FrameFormat::V05 => &V05_PARAMS,
+        FrameFormat::V06 => &V06_PARAMS,
         _ => return None,
     })
 }
 
 /// A decoded legacy frame, held whole.
 ///
-/// Legacy frames have no content size, and only v0.4 and later declare a window. A match may refer
-/// to any byte decoded earlier in the frame, so keeping the frame's output is the simplest faithful
-/// history; the chunk API below serves it out in pieces. v0.2-v0.5 frames are small (the
-/// format predates long-distance matching), and this is a skeleton for the later legacy versions
-/// rather than a claim that every future one should be buffered this way.
+/// v0.6 is the first legacy version with a content size; earlier versions have none. Only v0.4 and
+/// later declare a window. A match may refer to any byte decoded earlier in the frame, so keeping
+/// the frame's output is the simplest faithful history; the chunk API below serves it out in
+/// pieces. v0.2-v0.6 frames are small (the format predates long-distance matching), and this is a
+/// skeleton for the later legacy versions rather than a claim that every future one should be
+/// buffered this way.
 pub(crate) struct DecodedLegacyFrame {
     pub output: Vec<u8>,
     pub bytes_read: u64,
@@ -366,13 +647,13 @@ pub(crate) struct DecodedLegacyFrame {
     pub window_log: Option<u8>,
 }
 
-/// Decode one v0.2-v0.5 frame.
+/// Decode one v0.2-v0.6 frame.
 ///
 /// `magic` is the four bytes already read by the caller's version dispatch; `source` starts after
 /// it. The header stage validates that the magic is the one belonging to `format`, reads the
-/// window descriptor when the version has one, then the single loop reads block headers, block
-/// bodies, and for compressed bodies the literals and sequence sections. The version-specific
-/// parts come from `params`.
+/// window descriptor when the version has one, and then the optional content size. The single loop
+/// reads block headers, block bodies, and for compressed bodies the literals and sequence sections.
+/// The version-specific parts come from `params`.
 pub(crate) fn decode_frame(
     magic: [u8; 4],
     mut source: impl Read,
@@ -394,6 +675,8 @@ pub(crate) fn decode_frame(
     let mut output = Vec::new();
     let mut bytes_read = 4u64;
     let mut window_log = None;
+    let mut content_size = None;
+    let mut min_match = params.min_match;
 
     if params.window_descriptor {
         let mut descriptor = [0u8; 1];
@@ -405,7 +688,12 @@ pub(crate) fn decode_frame(
             bytes_read,
         )?;
         bytes_read += 1;
-        window_log = Some(decode_window_descriptor(descriptor[0])?);
+        let descriptor = descriptor[0];
+        window_log = Some(decode_window_descriptor(descriptor, params)?);
+        if params.min_match_from_descriptor {
+            min_match = if descriptor & 0x10 != 0 { 4 } else { 3 };
+        }
+        content_size = read_content_size(&mut source, descriptor, params, &mut bytes_read)?;
     }
 
     let mut block_index = 0usize;
@@ -446,7 +734,14 @@ pub(crate) fn decode_frame(
                     body_offset,
                 )?;
                 bytes_read += content_size as u64;
-                decode_compressed_block(&body, &mut output, params, block_index, body_offset)?;
+                decode_compressed_block(
+                    &body,
+                    &mut output,
+                    params,
+                    min_match,
+                    block_index,
+                    body_offset,
+                )?;
             }
             // bt_raw
             1 => {
@@ -490,6 +785,15 @@ pub(crate) fn decode_frame(
         block_index += 1;
     }
 
+    if let Some(declared) = content_size {
+        if output.len() as u64 != declared {
+            return Err(Error::ContentSizeMismatch {
+                declared,
+                actual: output.len() as u64,
+            });
+        }
+    }
+
     Ok(DecodedLegacyFrame {
         output,
         bytes_read,
@@ -498,16 +802,61 @@ pub(crate) fn decode_frame(
     })
 }
 
-/// Decode the v0.4/v0.5 window descriptor byte into `windowLog`.
+/// Decode a legacy window descriptor byte into `windowLog`.
 ///
-/// `windowLog = (byte & 15) + ZSTD_WINDOWLOG_ABSOLUTEMIN` (11), and bits 7-4 are reserved. The
-/// reference checks the reserved nibble before it returns the parameters, so a frame with garbage
-/// there is refused rather than decoded with a smaller or larger window.
-fn decode_window_descriptor(descriptor: u8) -> Result<u8, Error> {
-    if descriptor >> 4 != 0 {
-        return Err(Error::ReservedWindowDescriptorBits { descriptor });
+/// `windowLog = (byte & 15) + params.window_log_absolute_min`; the absolute minimum moved from 11
+/// in v0.4/v0.5 to 12 in v0.6. The reserved mask also moved: v0.4/v0.5 reserve bits 7-4, while
+/// v0.6 reserves only bit 5 and uses bit 4 for the minimum match length. The reference checks the
+/// reserved bits before it returns the parameters, so a frame with garbage there is refused rather
+/// than decoded with a smaller or larger window.
+fn decode_window_descriptor(descriptor: u8, params: &LegacyFormatParams) -> Result<u8, Error> {
+    if descriptor & params.window_descriptor_reserved_mask != 0 {
+        if params.window_descriptor_reserved_mask == 0xF0 {
+            return Err(Error::ReservedWindowDescriptorBits { descriptor });
+        }
+        return Err(Error::ReservedFrameDescriptorBits {
+            descriptor,
+            mask: params.window_descriptor_reserved_mask,
+        });
     }
-    Ok((descriptor & 0x0F) + LEGACY_WINDOWLOG_ABSOLUTEMIN)
+    Ok((descriptor & 0x0F) + params.window_log_absolute_min)
+}
+
+/// Read the optional content-size field that follows a v0.6 frame descriptor.
+///
+/// Descriptor bits 6-7 select the field size: 0 (unknown), 1, 2 or 8 bytes. The two-byte spelling
+/// stores `size - 256`, exactly as `ZSTDv06_getFrameParams` does. An unknown or absent field
+/// returns `None`; it is not the same as a declared size of zero.
+fn read_content_size(
+    source: &mut impl Read,
+    descriptor: u8,
+    params: &LegacyFormatParams,
+    bytes_read: &mut u64,
+) -> Result<Option<u64>, Error> {
+    if params.content_size_schema != ContentSizeSchema::V06 {
+        return Ok(None);
+    }
+    let field_size = match descriptor >> 6 {
+        0 => return Ok(None),
+        1 => 1,
+        2 => 2,
+        _ => 8,
+    };
+    let mut bytes = [0u8; 8];
+    read_exact(
+        source,
+        &mut bytes[..field_size],
+        Section::FrameHeader,
+        0,
+        *bytes_read,
+    )?;
+    *bytes_read += field_size as u64;
+    let value = match field_size {
+        1 => bytes[0] as u64,
+        2 => u16::from_le_bytes([bytes[0], bytes[1]]) as u64 + 256,
+        _ => u64::from_le_bytes(bytes),
+    };
+    Ok(Some(value))
 }
 
 /// Read exactly `buf.len()` bytes, turning a short source into a section-specific error.
@@ -549,6 +898,7 @@ fn decode_compressed_block(
     body: &[u8],
     output: &mut Vec<u8>,
     params: &LegacyFormatParams,
+    min_match: usize,
     block_index: usize,
     body_offset: u64,
 ) -> Result<(), Error> {
@@ -567,6 +917,7 @@ fn decode_compressed_block(
         &literals,
         output,
         params,
+        min_match,
         block_index,
         body_offset + literals_used as u64,
     )?;
@@ -849,7 +1200,12 @@ fn huffman_literals(
     }
 
     let mut table = HuffmanTable::new();
-    let header_len = read_huffman_table(&mut table, source, block_index, section_offset)?;
+    let header_len = match params.huffman_table_reader {
+        HuffmanTableReader::LegacyStateZero => {
+            read_huffman_table(&mut table, source, block_index, section_offset)?
+        }
+        HuffmanTableReader::Shared => table.build_decoder(source)? as usize,
+    };
     let streams = &source[header_len..];
 
     if single_stream {
@@ -1137,8 +1493,7 @@ impl SymbolTable {
 /// v0.5 and v0.6/v0.7 share the one-byte form and its two-byte extension. The **only** difference
 /// is the `EscapedMarker` arm's `first == 0xFF` branch: v0.5 treats `0xFF` as the ordinary two-byte
 /// value `((0xFF - 0x80) << 8) | second`, while v0.6/v0.7 read a little-endian `u16` and add
-/// `LONGNBSEQ`. That long form belongs to versions this build does not decode, so it is named and
-/// refused rather than guessed.
+/// `LONGNBSEQ` (`0x7F00`). The long form therefore cannot encode a count below 32 512.
 fn decode_nb_sequences(
     source: &[u8],
     schema: NbSeqSchema,
@@ -1166,11 +1521,15 @@ fn decode_nb_sequences(
                 return Ok((first as usize, 1));
             }
             if schema == NbSeqSchema::EscapedMarker && first == 0xFF {
-                return Err(Error::Corrupt {
-                    block_index,
-                    offset: section_offset,
-                    reason: "the v0.6/v0.7 0xFF sequence-count long form is not implemented",
-                });
+                if source.len() < 3 {
+                    return Err(Error::Corrupt {
+                        block_index,
+                        offset: section_offset,
+                        reason: "long sequence count is missing its two little-endian bytes",
+                    });
+                }
+                let extra = u16::from_le_bytes([source[1], source[2]]) as usize;
+                return Ok((extra + LONG_NBSEQ, 3));
             }
             if source.len() < 2 {
                 return Err(Error::Corrupt {
@@ -1191,6 +1550,7 @@ fn decode_sequences(
     literals: &[u8],
     output: &mut Vec<u8>,
     params: &LegacyFormatParams,
+    min_match: usize,
     block_index: usize,
     section_offset: u64,
 ) -> Result<(), Error> {
@@ -1205,8 +1565,8 @@ fn decode_sequences(
     let (nb_sequences, mut position) =
         decode_nb_sequences(source, params.nb_seq_schema, block_index, section_offset)?;
     if nb_sequences == 0 && params.nb_seq_schema != NbSeqSchema::U16Le {
-        // v0.5 returns after the single zero byte: there is no control byte, no dumps, no tables
-        // and no bitstream. Only the last literal segment remains.
+        // v0.5 and v0.6 return after the single zero byte: there is no control byte, no dumps,
+        // no tables and no bitstream. Only the last literal segment remains.
         output.extend_from_slice(literals);
         return Ok(());
     }
@@ -1226,7 +1586,10 @@ fn decode_sequences(
 
     // The old dumps length: bit 1 chooses a big-endian 16-bit length in the next two bytes;
     // otherwise the next byte is the low eight bits and bit 0 of the control byte is bit 8.
-    let dumps_length = if control & 2 != 0 {
+    // v0.6 removed the field entirely.
+    let dumps_length = if !params.dumps_field {
+        0
+    } else if control & 2 != 0 {
         if position + 2 > source.len() {
             return Err(Error::Corrupt {
                 block_index,
@@ -1263,11 +1626,11 @@ fn decode_sequences(
         source,
         &mut position,
         literal_length_type,
-        params.sequence_table_encoding,
+        params,
         0,
-        MAX_LITERAL_LENGTH as u8,
-        10,
-        6,
+        params.max_literal_length,
+        params.literal_table_log,
+        params.literal_raw_bits,
         block_index,
         section_offset,
     )?;
@@ -1275,11 +1638,11 @@ fn decode_sequences(
         source,
         &mut position,
         offset_type,
-        params.sequence_table_encoding,
+        params,
         1,
-        MAX_OFFSET_CODE,
-        9,
-        5,
+        params.max_offset_code,
+        params.offset_table_log,
+        params.offset_raw_bits,
         block_index,
         section_offset,
     )?;
@@ -1287,11 +1650,11 @@ fn decode_sequences(
         source,
         &mut position,
         match_length_type,
-        params.sequence_table_encoding,
+        params,
         2,
-        MAX_MATCH_LENGTH as u8,
-        10,
-        7,
+        params.max_match_length,
+        params.match_table_log,
+        params.match_raw_bits,
         block_index,
         section_offset,
     )?;
@@ -1306,107 +1669,180 @@ fn decode_sequences(
     let mut ml_state = ml_table.init(&mut bits);
 
     let mut literal_position = 0usize;
-    let mut dump_position = 0usize;
-    let mut state_prev_offset = params.initial_prev_offset;
-    let mut sequence_offset = params.initial_sequence_offset;
 
-    for _ in 0..nb_sequences {
-        let mut literal_length = if params.sequence_decode_order == SequenceDecodeOrder::V05 {
-            // v0.5 peeks LL and only consumes its state bits after the offset's extra bits.
-            ll_table.peek(ll_state) as usize
-        } else {
-            ll_table.decode(&mut ll_state, &mut bits) as usize
-        };
+    if params.repeat_offset_schema == RepeatOffsetSchema::Triple {
+        debug_assert_eq!(
+            params.sequence_decode_order,
+            SequenceDecodeOrder::V06,
+            "the triple repeat-offset schema is the v0.6 sequence order"
+        );
+        let mut previous_offsets = [1usize; 3];
+        for _ in 0..nb_sequences {
+            let literal_code = ll_table.peek(ll_state);
+            let match_code = ml_table.peek(ml_state);
+            let offset_code = of_table.peek(of_state);
 
-        // `prevOffset = litLength ? seq->offset : seqState->prevOffset;`
-        let previous_offset = if literal_length != 0 {
-            sequence_offset
-        } else {
-            state_prev_offset
-        };
-
-        if literal_length == MAX_LITERAL_LENGTH {
-            literal_length = extend_length(
-                literal_length,
-                dumps,
-                &mut dump_position,
-                params.length_extension,
-                block_index,
-                section_offset,
-            )?;
-        }
-
-        let mut offset;
-        let offset_code;
-        let mut match_length;
-        if params.sequence_decode_order == SequenceDecodeOrder::V05 {
-            offset_code = of_table.peek(of_state);
-            let offset_bits = offset_code.saturating_sub(1);
-            offset = OFFSET_PREFIX[offset_code as usize] + bits.get_bits(offset_bits) as usize;
-            if offset_code == 0 {
-                offset = previous_offset;
+            let mut offset = if offset_code == 0 {
+                0
+            } else {
+                V06_OF_BASE[offset_code as usize] + bits.get_bits(offset_code) as usize
+            };
+            if offset < 3 {
+                // `if (llCode == 0 && offset <= 1) offset = 1-offset;`
+                if literal_code == 0 && offset <= 1 {
+                    offset = 1 - offset;
+                }
+                if offset != 0 {
+                    let temporary = previous_offsets[offset];
+                    if offset != 1 {
+                        previous_offsets[2] = previous_offsets[1];
+                    }
+                    previous_offsets[1] = previous_offsets[0];
+                    previous_offsets[0] = temporary;
+                    offset = temporary;
+                } else {
+                    offset = previous_offsets[0];
+                }
+            } else {
+                offset -= 2;
+                previous_offsets[2] = previous_offsets[1];
+                previous_offsets[1] = previous_offsets[0];
+                previous_offsets[0] = offset;
             }
-            // `if (offsetCode | !litLength) seqState->prevOffset = seq->offset;`
-            if offset_code != 0 || literal_length == 0 {
-                state_prev_offset = sequence_offset;
-            }
-            // v0.5 updates the offset state, then the literal-length state, then decodes ML.
-            of_table.update(&mut of_state, &mut bits);
+
+            let match_extra = if match_code > 31 {
+                bits.get_bits(V06_ML_BITS[match_code as usize]) as usize
+            } else {
+                0
+            };
+            let match_length = V06_ML_BASE[match_code as usize] + min_match + match_extra;
+            let literal_extra = if literal_code > 15 {
+                bits.get_bits(V06_LL_BITS[literal_code as usize]) as usize
+            } else {
+                0
+            };
+            let literal_length = V06_LL_BASE[literal_code as usize] + literal_extra;
+
+            // The v0.6 reference updates LL, then ML, then Off.
             ll_table.update(&mut ll_state, &mut bits);
-            match_length = ml_table.decode(&mut ml_state, &mut bits) as usize;
-        } else {
-            offset_code = of_table.decode(&mut of_state, &mut bits);
-            let offset_bits = offset_code.saturating_sub(1);
-            offset = OFFSET_PREFIX[offset_code as usize] + bits.get_bits(offset_bits) as usize;
-            if offset_code == 0 {
-                offset = previous_offset;
-            }
-            // v0.4: `if (offsetCode | !litLength) seqState->prevOffset = seq->offset;`, before
-            // `seq->offset` becomes the offset just decoded. v0.2/v0.3 assign unconditionally.
-            if params.prev_offset_update == PrevOffsetUpdate::Always
-                || offset_code != 0
-                || literal_length == 0
-            {
-                state_prev_offset = sequence_offset;
-            }
-            match_length = ml_table.decode(&mut ml_state, &mut bits) as usize;
-        }
-        if match_length == MAX_MATCH_LENGTH {
-            match_length = extend_length(
+            ml_table.update(&mut ml_state, &mut bits);
+            of_table.update(&mut of_state, &mut bits);
+
+            execute_sequence(
+                output,
+                literals,
+                &mut literal_position,
+                literal_length,
                 match_length,
-                dumps,
-                &mut dump_position,
-                params.length_extension,
+                offset,
+                params,
                 block_index,
                 section_offset,
             )?;
         }
-        match_length += MIN_MATCH;
+    } else {
+        let mut dump_position = 0usize;
+        let mut state_prev_offset = params.initial_prev_offset;
+        let mut sequence_offset = params.initial_sequence_offset;
 
-        if params.reject_zero_offset && offset == 0 {
-            return Err(Error::Corrupt {
+        for _ in 0..nb_sequences {
+            let mut literal_length = if params.sequence_decode_order == SequenceDecodeOrder::V05 {
+                // v0.5 peeks LL and only consumes its state bits after the offset's extra bits.
+                ll_table.peek(ll_state) as usize
+            } else {
+                ll_table.decode(&mut ll_state, &mut bits) as usize
+            };
+
+            // `prevOffset = litLength ? seq->offset : seqState->prevOffset;`
+            let previous_offset = if literal_length != 0 {
+                sequence_offset
+            } else {
+                state_prev_offset
+            };
+
+            if literal_length == params.max_literal_length as usize {
+                literal_length = extend_length(
+                    literal_length,
+                    dumps,
+                    &mut dump_position,
+                    params.length_extension,
+                    block_index,
+                    section_offset,
+                )?;
+            }
+
+            let mut offset;
+            let offset_code;
+            let mut match_length;
+            if params.sequence_decode_order == SequenceDecodeOrder::V05 {
+                offset_code = of_table.peek(of_state);
+                let offset_bits = offset_code.saturating_sub(1);
+                offset = OFFSET_PREFIX[offset_code as usize] + bits.get_bits(offset_bits) as usize;
+                if offset_code == 0 {
+                    offset = previous_offset;
+                }
+                // `if (offsetCode | !litLength) seqState->prevOffset = seq->offset;`
+                if offset_code != 0 || literal_length == 0 {
+                    state_prev_offset = sequence_offset;
+                }
+                // v0.5 updates the offset state, then the literal-length state, then decodes ML.
+                of_table.update(&mut of_state, &mut bits);
+                ll_table.update(&mut ll_state, &mut bits);
+                match_length = ml_table.decode(&mut ml_state, &mut bits) as usize;
+            } else {
+                offset_code = of_table.decode(&mut of_state, &mut bits);
+                let offset_bits = offset_code.saturating_sub(1);
+                offset = OFFSET_PREFIX[offset_code as usize] + bits.get_bits(offset_bits) as usize;
+                if offset_code == 0 {
+                    offset = previous_offset;
+                }
+                // v0.4: `if (offsetCode | !litLength) seqState->prevOffset = seq->offset;`, before
+                // `seq->offset` becomes the offset just decoded. v0.2/v0.3 assign unconditionally.
+                if params.prev_offset_update == PrevOffsetUpdate::Always
+                    || offset_code != 0
+                    || literal_length == 0
+                {
+                    state_prev_offset = sequence_offset;
+                }
+                match_length = ml_table.decode(&mut ml_state, &mut bits) as usize;
+            }
+            if match_length == params.max_match_length as usize {
+                match_length = extend_length(
+                    match_length,
+                    dumps,
+                    &mut dump_position,
+                    params.length_extension,
+                    block_index,
+                    section_offset,
+                )?;
+            }
+            match_length += min_match;
+
+            if params.reject_zero_offset && offset == 0 {
+                return Err(Error::Corrupt {
+                    block_index,
+                    offset: section_offset,
+                    reason: "sequence offset is zero; this legacy version rejects it",
+                });
+            }
+
+            execute_sequence(
+                output,
+                literals,
+                &mut literal_position,
+                literal_length,
+                match_length,
+                offset,
+                params,
                 block_index,
-                offset: section_offset,
-                reason: "sequence offset is zero; this legacy version rejects it",
-            });
+                section_offset,
+            )?;
+            sequence_offset = offset;
         }
-
-        execute_sequence(
-            output,
-            literals,
-            &mut literal_position,
-            literal_length,
-            match_length,
-            offset,
-            params,
-            block_index,
-            section_offset,
-        )?;
-        sequence_offset = offset;
     }
 
-    // v0.2-v0.4 require the FSE streams to be consumed exactly. v0.5 stops on its sequence
-    // count and tolerates trailing padding, so it does not run this check.
+    // v0.2-v0.4 require the FSE streams to be consumed exactly. v0.5 and v0.6 stop on their
+    // sequence count and tolerate trailing padding, so they do not run this check.
     if params.require_exact_sequence_bitstream && bits.bits_remaining() != 0 {
         return Err(Error::Corrupt {
             block_index,
@@ -1473,6 +1909,11 @@ fn extend_length(
                     }
                     extended = value >> 1;
                 }
+            }
+            LengthExtension::Bitstream => {
+                // v0.6 has no dumps field and therefore never reaches this function; its extras
+                // are read from the sequence bitstream in `decode_sequences`.
+                unreachable!("the v0.6 length extension is in the sequence bitstream")
             }
         }
     }
@@ -1552,7 +1993,7 @@ fn read_symbol_table(
     source: &[u8],
     position: &mut usize,
     table_type: u8,
-    encoding: SequenceTableEncoding,
+    params: &LegacyFormatParams,
     table_index: u8,
     max_symbol: u8,
     max_log: u8,
@@ -1566,7 +2007,7 @@ fn read_symbol_table(
         Fse,
     }
 
-    let kind = match encoding {
+    let kind = match params.sequence_table_encoding {
         SequenceTableEncoding::V02 => match table_type {
             1 => Kind::Raw,
             2 => Kind::Rle,
@@ -1576,20 +2017,27 @@ fn read_symbol_table(
         SequenceTableEncoding::V05 => match table_type {
             0 => Kind::Raw,
             1 => Kind::Rle,
-            2 => {
-                return Err(Error::Corrupt {
-                    block_index,
-                    offset: section_offset + *position as u64,
-                    reason: "v0.5 static sequence tables need a dictionary, not a standalone frame",
-                })
-            }
+            2 => return Err(Error::Corrupt {
+                block_index,
+                offset: section_offset + *position as u64,
+                reason:
+                    "v0.5/v0.6 static sequence tables need an earlier table, not a standalone frame",
+            }),
             3 => Kind::Fse,
             _ => unreachable!("sequence table type is two bits"),
         },
     };
 
     match kind {
-        Kind::Raw => Ok(SymbolTable::Raw { bits: raw_bits }),
+        Kind::Raw => match params.raw_sequence_table {
+            RawSequenceTable::FixedBits => Ok(SymbolTable::Raw { bits: raw_bits }),
+            RawSequenceTable::DefaultNorm => {
+                let (accuracy_log, probabilities) = v06_default_norm(table_index);
+                let mut table = FSETable::new(max_symbol);
+                table.build_from_probabilities(accuracy_log, probabilities)?;
+                Ok(SymbolTable::Fse(table))
+            }
+        },
         Kind::Rle => {
             if *position >= source.len() {
                 return Err(Error::Corrupt {
@@ -1600,13 +2048,24 @@ fn read_symbol_table(
             }
             let symbol = source[*position];
             *position += 1;
-            // The reference masks the offset table's RLE symbol with `MaxOff`; the other two
-            // tables are used as stored.
-            Ok(SymbolTable::Rle(if table_index == 1 {
-                symbol & MAX_OFFSET_CODE
+            let symbol = if params.raw_sequence_table == RawSequenceTable::DefaultNorm {
+                // v0.6 rejects a symbol above that table's `Max*` before building its RLE table.
+                if symbol > max_symbol {
+                    return Err(Error::Corrupt {
+                        block_index,
+                        offset: section_offset + *position as u64 - 1,
+                        reason: "RLE sequence-table symbol exceeds this version's maximum",
+                    });
+                }
+                symbol
+            } else if table_index == 1 {
+                // v0.2-v0.5 mask the offset table's RLE symbol with `MaxOff`; the other two
+                // tables are used as stored.
+                symbol & max_symbol
             } else {
                 symbol
-            }))
+            };
+            Ok(SymbolTable::Rle(symbol))
         }
         Kind::Fse => {
             let mut table = FSETable::new(max_symbol);

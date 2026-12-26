@@ -155,8 +155,10 @@ pub struct NumericLevel(i32);
 
 impl NumericLevel {
     /// Lowest level the reference accepts: `ZSTD_minCLevel()`, which is `-ZSTD_TARGETLENGTH_MAX`
-    /// and therefore -999.
-    pub const MIN: i32 = -999;
+    /// (`lib/zstd.h:1377`), and `ZSTD_TARGETLENGTH_MAX` is `ZSTD_BLOCKSIZE_MAX` = 131072. The
+    /// 999 this used to carry was the legacy 0.7 format's limit
+    /// (`lib/legacy/zstd_v07.c:57`), not this one's.
+    pub const MIN: i32 = -131_072;
     /// Highest level `ZSTD_defaultCParameters` tabulates: `ZSTD_MAX_CLEVEL`, 22.
     ///
     /// Every level in `MIN..=MAX` resolves to a row and to a set of parameters, and every row
@@ -166,7 +168,7 @@ impl NumericLevel {
     /// parameters, not about the number.
     pub const MAX: i32 = 22;
 
-    /// The level, or `None` when it is outside -999..=22.
+    /// The level, or `None` when it is outside -131072..=22.
     pub const fn new(level: i32) -> Option<Self> {
         if level >= Self::MIN && level <= Self::MAX {
             Some(Self(level))
@@ -175,7 +177,7 @@ impl NumericLevel {
         }
     }
 
-    /// The number, -999 to 22.
+    /// The number, -131072 to 22.
     pub const fn get(self) -> i32 {
         self.0
     }
@@ -263,13 +265,13 @@ pub enum CompressionLevel {
     /// or below 16 KiB but `dfast` in the other two; level 5 is `lazy` only at or below 16 KiB.
     /// `min_match` and the window follow the same row.
     ///
-    /// Construct it through [`CompressionLevel::numeric`], which panics outside -999..=22, or
+    /// Construct it through [`CompressionLevel::numeric`], which panics outside -131072..=22, or
     /// `NumericLevel::try_from`, which reports the refused number.
     Numeric(NumericLevel),
 }
 
 impl CompressionLevel {
-    /// The reference's level `level`, panicking when it is outside -999..=22.
+    /// The reference's level `level`, panicking when it is outside -131072..=22.
     ///
     /// A panic, not a fallback to a nearby level or to the default. A caller that asks for
     /// level 23 has made a mistake, and quietly compressing at some other level would make a
@@ -344,6 +346,15 @@ pub trait Matcher {
     fn start_matching(&mut self, handle_sequence: impl for<'a> FnMut(Sequence<'a>));
     /// Reset this matcher so it can be used for the next new frame
     fn reset(&mut self, level: CompressionLevel);
+
+    /// Seed the matcher's repeat-offset history before a block.
+    ///
+    /// `ZSTD_buildSeqStore` runs every block's matcher with `nextCBlock->rep`, copied from
+    /// `prevCBlock->rep` - the *decoder's* history, which a block stored raw does not advance.
+    /// A matcher that keeps its own history across blocks must therefore be re-seeded from the
+    /// writer's, or a repeat code after a raw block names an offset the decoder never had. The
+    /// default does nothing, for matchers that emit only full offsets.
+    fn set_rep_offsets(&mut self, _rep: [u32; 3]) {}
 
     /// Reset for explicit parameters instead of a level.
     ///

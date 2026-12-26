@@ -202,32 +202,18 @@ pub const SUPPORT: &[Support] = &[
     ok("--size-hint"),
     ok("--compress-literals"),
     ok("--no-compress-literals"),
-    no(
-        "--adapt",
-        Effect::Frame,
-        "adaptive level changes the frame per block, and is not implemented",
-    ),
-    no(
-        "-T",
-        Effect::None,
-        "single-threaded: the frame is that of one thread, which is a legal reading of -T, and the \
-         speed is not",
-    ),
-    no(
-        "-B",
-        Effect::Frame,
-        "job size changes block boundaries, and is not implemented",
-    ),
-    no(
-        "--single-thread",
-        Effect::None,
-        "already single-threaded",
-    ),
-    no(
-        "--rsyncable",
-        Effect::Frame,
-        "rsync-friendly block boundaries are not implemented",
-    ),
+    // `--adapt`: validated and clamped like the no-MT reference, which never reaches the
+    // adaptation loop - it sits in the worker's job handler, so a single-threaded frame is the
+    // one without the flag. `docs/cli-parity.md` records this against `compression/adapt.sh`.
+    ok("--adapt"),
+    // The threading and job-size keys are accepted the way a reference build without
+    // `ZSTD_MULTITHREAD` accepts them: the frame is single-threaded, `-T` above zero says so at
+    // display level 2, and a job size in single-thread mode is ignored with the reference's own
+    // note. `--rsyncable` only conflicts with an explicitly single-threaded run.
+    ok("-T"),
+    ok("-B"),
+    ok("--single-thread"),
+    ok("--rsyncable"),
     no(
         "--exclude-compressed",
         Effect::Result,
@@ -475,8 +461,27 @@ pub struct Options {
     /// this in the frame parameters (`fParams.dictIDFlag`), which is why it is a separate field
     /// from `dict_id`, the training run's chosen id.
     pub no_dict_id: bool,
-    /// `-B`/`--block-size`: the chunk size for `--bench` and, in a training run, `--split`'s twin.
+    /// `-B`/`--jobsize`/`--block-size`: the reference's one `chunkSize` variable. It is the job
+    /// size on a compressing run (where a build without threads ignores it) and `--split`'s twin in
+    /// a training run.
     pub block_size: Option<u64>,
+    /// `-T#`/`--threads`: the requested worker count, or `None` when only the reference's default
+    /// applies. A build without `ZSTD_MULTITHREAD` still accepts the number; this port does the same.
+    pub threads: Option<u32>,
+    /// Whether `-T`/`--threads` last asked for a count other than one. `--single-thread` also stores
+    /// zero in [`Self::threads`] but does not set this: the reference's decompression warning keys
+    /// on `setThreads_non1`, which only the two thread-count spellings touch.
+    pub threads_non1: bool,
+    /// `--rsyncable`: accepted when workers were asked for, refused verbatim when the run is
+    /// explicitly single-threaded, exactly as `FIO_setRsyncable` does.
+    pub rsyncable: bool,
+    /// `--adapt[=min=#,max=#]`: the clamped adaptation range, `None` when the flag is absent.
+    ///
+    /// A build without `ZSTD_MULTITHREAD` accepts the flag and changes nothing: the adaptation
+    /// loop is inside the worker's job handler (`fileio.c:1935-2022`, under
+    /// `zfp.currentJobID > 1`, "only possible if nbWorkers >= 1"), so the frame is byte-identical
+    /// to a run without it. The range is kept because `-vvvv` prints it.
+    pub adapt: Option<(i32, i32)>,
     /// `--row-match-finder` / `--no-row-match-finder`: `ZSTD_c_useRowMatchFinder`.
     ///
     /// `None` is the reference's `ZSTD_ps_auto`, which is what every level normally runs: the row
@@ -507,6 +512,19 @@ pub struct Options {
     /// run that ends in a usage error should not have opened anything, and the reference reads the
     /// dictionary in `FIO_loadDecompressDictionary` after the arguments are settled.
     pub dictionary: Option<PathBuf>,
+    /// `--patch-from=FILE` / `--patch-apply=FILE`: the reference file the encoder uses as a
+    /// prefix, or the decoder as its history.
+    ///
+    /// One field for both spellings because the reference keeps one variable
+    /// (`patchFromDictFileName`) and gives it to the same machinery in both directions; the
+    /// spelling decides the direction (`--patch-apply` is `-d`) and the decoder's memory ceiling,
+    /// both settled at parse time.
+    ///
+    /// This is deliberately *not* [`Self::dictionary`]: `-D` loads a dictionary (a formatted file
+    /// has its header parsed and its id used), while a patch is a verbatim prefix - its bytes are
+    /// history, no header is read and the frame names no id. The two are also mutually exclusive,
+    /// which the reference states after the argument loop.
+    pub patch_from: Option<PathBuf>,
     /// `-q` count.
     pub quiet: u8,
     /// `--[no-]progress`.
@@ -575,6 +593,10 @@ impl Default for Options {
             dict_id: None,
             no_dict_id: false,
             block_size: None,
+            threads: None,
+            threads_non1: false,
+            rsyncable: false,
+            adapt: None,
             row_match_finder: None,
             to_stdout: false,
             output: None,
@@ -587,6 +609,7 @@ impl Default for Options {
             fake_stderr_is_console: false,
             file_count: 0,
             dictionary: None,
+            patch_from: None,
             output_dir: None,
             gzip_name: false,
             stdout_rm_note: false,
@@ -604,9 +627,21 @@ impl Default for Options {
 }
 
 impl Options {
+    /// The worker count the run behaves as if it had. The reference's build without
+    /// `ZSTD_MULTITHREAD` defaults `init_nbWorkers` to 1 and stores whatever `-T` asked for, so an
+    /// unset count is one worker and only an explicit 0 (`-T0`, `--single-thread`) means none.
+    pub fn effective_threads(&self) -> u32 {
+        self.threads.unwrap_or(1)
+    }
+
+    /// Whether `--rsyncable` names the one combination `FIO_setRsyncable` refuses.
+    pub fn rsyncable_conflict(&self) -> bool {
+        self.rsyncable && self.effective_threads() == 0
+    }
+
     /// The frame-changing refusals, which have to be raised before any file is touched.
     pub fn refusals(&self) -> Vec<(&'static str, Effect, &'static str)> {
-        let mut refusals: Vec<_> = self
+        let refusals: Vec<_> = self
             .unsupported
             .iter()
             .copied()
@@ -614,18 +649,6 @@ impl Options {
             .collect();
         // `-D FILE` is honoured on both directions now: the decoder reads dictionaries with `add_dict`,
         // and the encoder seeds its window with the content and names the id in the header.
-        // `-B#` is `--bench`'s chunk size everywhere except a training run, where it is `--split`.
-        // The two places cannot be told apart while reading the key, so the answer is decided here,
-        // once the whole command line is known.
-        if self.mode == Mode::Train {
-            refusals.retain(|(key, _, _)| *key != "-B");
-        } else if self.block_size.is_some() && !refusals.iter().any(|(key, _, _)| *key == "-B") {
-            refusals.push((
-                "-B",
-                Effect::Result,
-                "benchmarking is not in this binary; only `--train` reads a block size",
-            ));
-        }
         refusals
     }
 
@@ -773,8 +796,9 @@ pub fn parse_named<I: IntoIterator<Item = std::ffi::OsString>>(
 /// `zstd` does not reject a level that is too high: it prints `Warning : compression level higher
 /// than max, reduced to 19` and carries on (`-99` works, `tests/playTests.sh` says so). It does
 /// reject a number that does not fit (`-5000000000`: `numeric value overflows 32-bit unsigned
-/// int`), and `--fast=200000` is accepted and clamped to 999. Reproducing the corrections keeps a
-/// script that asks for `-99` working; inventing refusals would not.
+/// int`), and `--fast=200000` is accepted and clamped to `(U32)-ZSTD_minCLevel()` = 131072
+/// (`zstdcli.c:1179-1183`). Reproducing the corrections keeps a script that asks for `-99`
+/// working; inventing refusals would not.
 impl Options {
     /// `passThrough = prefs->overwrite && !strcmp(dstFileName, stdoutmark)` when the flag was not
     /// given: the reference passes a non-frame through only when it would have written to standard
@@ -831,10 +855,32 @@ pub fn resolve(options: &mut Options) {
             ));
         }
         // The reference clamps the acceleration silently: `--fast=2000` prints nothing.
-        Level::Fast(acceleration) if acceleration > 999 => {
-            options.level = Level::Fast(999);
+        // `maxFast` is `(U32)-ZSTD_minCLevel()` (`zstdcli.c:1179`), and in 1.6.0 that is
+        // `ZSTD_TARGETLENGTH_MAX` = `ZSTD_BLOCKSIZE_MAX` = 131072 (`lib/zstd.h:1377`), not the
+        // legacy format's 999.
+        Level::Fast(acceleration) if acceleration > -ruzstd::encoding::NumericLevel::MIN => {
+            options.level = Level::Fast(-ruzstd::encoding::NumericLevel::MIN);
         }
         _ => {}
+    }
+    // `zstdcli.c:1649-1650`: the level itself is pulled into the clamped adaptation range
+    // (`if (adaptMin > cLevel) cLevel = adaptMin; if (adaptMax < cLevel) cLevel = adaptMax;`),
+    // so `--adapt=min=1,max=5 -19` compresses at 5 even though a single-threaded run never
+    // adapts. Measured against the no-MT reference on 2 MB: `--adapt=min=1,max=5 -19` and `-5`
+    // are byte-identical, and `-19` alone is not.
+    //
+    // The floor is `ZSTD_minCLevel()` = -131072, which is now the fast axis's floor too
+    // (`NumericLevel::MIN`), so a range below it is pulled to -131072 exactly as the reference's
+    // `if (adaptMax < cLevel) cLevel = adaptMax` does after `parseAdaptParameters` clamped both
+    // bounds. What `--adapt` puts in the frame is the window (see the note in `compress_file`);
+    // the level only decides the frame's contents.
+    if let Some((min, max)) = options.adapt {
+        let level = options.level.number();
+        let floor = ruzstd::encoding::NumericLevel::MIN;
+        let clamped = level.clamp(min.max(floor), max.max(floor));
+        if clamped != level {
+            options.level = Level::Numeric(clamped);
+        }
     }
 
     // `--long` is accepted only where this build can honour it. Both refusals below are by name and
@@ -933,10 +979,6 @@ fn apply_long(
             });
             options.ultra = true;
         }
-        // `parseAdaptParameters` in `zstdcli.c` accepts `min=` and `max=` and refuses anything else,
-        // so `--adapt=min=1,maxx=2` is an `Incorrect parameter` there rather than a key with no
-        // effect. Validating the spelling here keeps that answer; actually adapting the level per
-        // block is a separate question, recorded as an unsupported key.
         // `FIO_setPassThroughFlag`: `--pass-through` copies an input that is not a frame as-is,
         // `--no-pass-through` refuses it. The default is resolved in `Options::passes_through_to`.
         // `--memory` and its two aliases: the number carries the reference's suffixes, so `32LB`
@@ -982,12 +1024,16 @@ fn apply_long(
         }
         "pass-through" => options.pass_through = Some(true),
         "no-pass-through" => options.pass_through = Some(false),
+        // `--adapt[=min=#,max=#]`: a build without `ZSTD_MULTITHREAD` accepts the flag and
+        // validates the bounds exactly as `parseAdaptParameters` does, but the adaptation itself
+        // lives in the worker's job handler (`fileio.c:1935-2022`, guarded by
+        // `zfp.currentJobID > 1`), which a single-threaded run never enters. So the clamped bounds
+        // are kept - they are what `-vvvv` reports - and the frame is the one without the flag.
         "adapt" => {
-            if let Some(raw) = &value {
-                check_adapt_parameters(raw)
-                    .map_err(|()| ParseError::Incorrect(whole.to_string()))?;
-            }
-            record(options, "--adapt");
+            options.adapt = Some(match &value {
+                Some(raw) => parse_adapt_parameters(raw, whole)?,
+                None => (MIN_ADAPT_LEVEL, MAX_ADAPT_LEVEL),
+            });
         }
         // `ZSTD_c_useRowMatchFinder`, both spellings. Not `record`ed: the choice is real in this
         // port - the row finder and the hash chain are both implemented and already swap on the
@@ -996,8 +1042,31 @@ fn apply_long(
         "no-content-size" => options.content_size = Some(false),
         "row-match-finder" => options.row_match_finder = Some(true),
         "no-row-match-finder" => options.row_match_finder = Some(false),
-        "single-thread" => record(options, "--single-thread"),
-        "rsyncable" => record(options, "--rsyncable"),
+        "single-thread" => options.threads = Some(0),
+        "rsyncable" => options.rsyncable = true,
+        "threads" => {
+            let raw = match &value {
+                Some(raw) => raw.clone(),
+                None => value_or_next(rest, "--threads")?,
+            };
+            let threads = read_u32("--threads", &raw)?;
+            options.threads = Some(threads);
+            options.threads_non1 = threads != 1;
+        }
+        "jobsize" => {
+            let raw = match &value {
+                Some(raw) => raw.clone(),
+                None => value_or_next(rest, "--jobsize")?,
+            };
+            options.block_size = Some(u64::from(read_size("--jobsize", &raw)?));
+        }
+        // The reference accepts any field here and only `logical` changes a choice; with
+        // multithreading compiled out that choice is never read, so the field is parsed and dropped.
+        "auto-threads" => {
+            if value.is_none() {
+                value_or_next(rest, "--auto-threads")?;
+            }
+        }
         "asyncio" => record(options, "--asyncio"),
         "no-asyncio" => record(options, "--no-asyncio"),
         "no-dictID" => options.no_dict_id = true,
@@ -1140,6 +1209,30 @@ fn apply_long(
             };
             options.block_size = Some(u64::from(read_size(&format!("--{name}"), &raw)?));
         }
+        // `--patch-from=FILE` and `--patch-apply=FILE` (`zstdcli.c:1153-1154`). The first raises
+        // the level ceiling as `--ultra` does, because a patch is usually asked for at the top
+        // levels. The second is the decompressing spelling and raises the decoder's memory ceiling
+        // to `ZSTD_WINDOWLOG_MAX`, since the frame may name a window the default limit refuses.
+        "patch-from" => {
+            let raw = match &value {
+                Some(raw) => raw.clone(),
+                None => value_or_next(rest, "--patch-from")?,
+            };
+            options.patch_from = Some(PathBuf::from(raw));
+            options.ultra = true;
+        }
+        "patch-apply" => {
+            let raw = match &value {
+                Some(raw) => raw.clone(),
+                None => value_or_next(rest, "--patch-apply")?,
+            };
+            options.patch_from = Some(PathBuf::from(raw));
+            options.mode = Mode::Decompress;
+            // `memLimit = 1U << ZSTD_WINDOWLOG_MAX`, which is 2^31 on every platform the
+            // reference builds for. A later `-M` still wins, because the reference assigns both
+            // while walking the arguments.
+            options.memory_limit = Some(1u32 << 31);
+        }
         "filelist" => record(options, "--filelist"),
         _other => return Err(ParseError::Incorrect(whole.to_string())),
     }
@@ -1211,13 +1304,14 @@ fn apply_short(
             'D' => options.dictionary = Some(PathBuf::from(take_value(rest)?)),
             'T' => {
                 let threads = take_value(rest)?;
-                read_number("-T", &threads)?;
-                record(options, "-T");
+                let threads = read_u32("-T", &threads)?;
+                options.threads = Some(threads);
+                options.threads_non1 = threads != 1;
             }
             'B' => {
-                // `--bench`'s chunk size, or `--split`'s twin in a training run. Which of the two it
-                // is cannot be known here - `-B1 --train` and `--train -B1` are the same request -
-                // so the number is stored and the run decides.
+                // `-B` is the reference's hidden spelling of `--jobsize` (`zstdcli.c:1302`) and,
+                // in a training run, of `--split`: both are its one `chunkSize` variable, so the
+                // number is stored once and the run decides which meaning applies.
                 let size = take_value(rest)?;
                 options.block_size = Some(u64::from(read_size("-B", &size)?));
             }
@@ -1294,19 +1388,108 @@ fn check_cover_parameters(raw: &str, fast: bool) -> Result<(), ()> {
     Ok(())
 }
 
-/// `parseAdaptParameters`: `min=<n>` and `max=<n>`, comma-separated, nothing else.
+/// `MINCLEVEL` and `MAXCLEVEL` (`zstdcli.c:613-617`) for a build with the compression library:
+/// `ZSTD_minCLevel()` is `-(1 << 17)` and `ZSTD_maxCLevel()` is 22. Measured, not guessed: the
+/// no-MT reference prints `--adapt=min=-131072,max=22` for a bare `--adapt`, and clamps both
+/// bounds to this range.
+const MIN_ADAPT_LEVEL: i32 = -131_072;
+const MAX_ADAPT_LEVEL: i32 = 22;
+
+/// `errorOut`'s sentence from `readIntFromChar`, trailing space included.
+const OVERFLOW_INT: &str = "numeric value overflows 32-bit int ";
+
+/// `parseAdaptParameters` (`zstdcli.c:627-647`): `min=<n>` and `max=<n>`, comma-separated,
+/// nothing else. Each bound is clamped to `[MIN_ADAPT_LEVEL, MAX_ADAPT_LEVEL]` on its own and
+/// only then compared, so `min=200000` alone becomes 22 rather than an incoherent range.
 ///
-/// Returns `Err(())` for a spelling the reference would refuse - an unknown key such as `maxx`, a
-/// missing `=`, or a value that is not a number.
-fn check_adapt_parameters(raw: &str) -> Result<(), ()> {
-    for part in raw.split(',') {
-        let rest = part
-            .strip_prefix("min=")
-            .or_else(|| part.strip_prefix("max="))
-            .ok_or(())?;
-        rest.parse::<i32>().map_err(|_| ())?;
+/// A value past `INT_MAX` is `readIntFromChar`'s own sentence, not a bad usage: the reference
+/// exits from the reader before `parseAdaptParameters` sees it.
+fn parse_adapt_parameters(raw: &str, whole: &str) -> Result<(i32, i32), ParseError> {
+    let bad_usage = || ParseError::Incorrect(whole.to_string());
+    let mut min = MIN_ADAPT_LEVEL;
+    let mut max = MAX_ADAPT_LEVEL;
+    let mut rest = raw;
+    loop {
+        let (slot, after) = if let Some(after) = rest.strip_prefix("min=") {
+            (&mut min, after)
+        } else if let Some(after) = rest.strip_prefix("max=") {
+            (&mut max, after)
+        } else {
+            return Err(bad_usage());
+        };
+        let (value, used) = read_int_from_char(after)?;
+        *slot = value;
+        rest = &after[used..];
+        match rest.strip_prefix(',') {
+            Some(after) => rest = after,
+            None => break,
+        }
     }
-    Ok(())
+    if !rest.is_empty() {
+        return Err(bad_usage());
+    }
+    min = min.clamp(MIN_ADAPT_LEVEL, MAX_ADAPT_LEVEL);
+    max = max.clamp(MIN_ADAPT_LEVEL, MAX_ADAPT_LEVEL);
+    if min > max {
+        return Err(bad_usage());
+    }
+    Ok((min, max))
+}
+
+/// `readIntFromChar` (`zstdcli.c:403-417`): an optional `-`, then `readU32FromCharChecked`, then a
+/// range check against `INT_MAX`. Returns the value and how many bytes it consumed.
+fn read_int_from_char(raw: &str) -> Result<(i32, usize), ParseError> {
+    let (sign, offset) = match raw.as_bytes().first() {
+        Some(b'-') => (-1i32, 1usize),
+        _ => (1i32, 0usize),
+    };
+    let (value, used) = read_u32_from_char(&raw[offset..])?;
+    if value > i32::MAX as u32 {
+        return Err(ParseError::Fatal(OVERFLOW_INT.to_string()));
+    }
+    Ok((value as i32 * sign, offset + used))
+}
+
+/// `readU32FromCharChecked` (`zstdcli.c:300-330`): digits, then an optional `K`/`M`/`G` suffix
+/// with an optional `i` and an optional `B`, each step checked for overflow. Returns the value and
+/// how many bytes it consumed; a byte it does not understand simply ends the number, the way the
+/// reference leaves `stringPtr` on it.
+fn read_u32_from_char(raw: &str) -> Result<(u32, usize), ParseError> {
+    let bytes = raw.as_bytes();
+    let mut at = 0;
+    let mut result: u32 = 0;
+    while at < bytes.len() && bytes[at].is_ascii_digit() {
+        let last = result;
+        if result > u32::MAX / 10 {
+            return Err(ParseError::Fatal(OVERFLOW_INT.to_string()));
+        }
+        result *= 10;
+        result += u32::from(bytes[at] - b'0');
+        if result < last {
+            return Err(ParseError::Fatal(OVERFLOW_INT.to_string()));
+        }
+        at += 1;
+    }
+    let shift = match bytes.get(at) {
+        Some(b'K') => 10,
+        Some(b'M') => 20,
+        Some(b'G') => 30,
+        _ => 0,
+    };
+    if shift != 0 {
+        if result > (u32::MAX >> shift) {
+            return Err(ParseError::Fatal(OVERFLOW_INT.to_string()));
+        }
+        result <<= shift;
+        at += 1;
+        if bytes.get(at) == Some(&b'i') {
+            at += 1;
+        }
+        if bytes.get(at) == Some(&b'B') {
+            at += 1;
+        }
+    }
+    Ok((result, at))
 }
 
 /// `NEXT_UINT32`'s own message when the suffix is not one of the accepted spellings.
@@ -1352,6 +1535,17 @@ fn read_size(flag: &str, raw: &str) -> Result<u32, ParseError> {
     }
     let _ = flag;
     Ok(value)
+}
+
+/// The reference's `readU32FromChar` for the thread count: a non-negative decimal, with the same
+/// `Incorrect parameter` answer as any other malformed key.
+fn read_u32(flag: &str, raw: &str) -> Result<u32, ParseError> {
+    raw.parse::<u32>().map_err(|error| match error.kind() {
+        std::num::IntErrorKind::PosOverflow => {
+            ParseError::Fatal("numeric value overflows 32-bit unsigned int ".to_string())
+        }
+        _ => ParseError::Incorrect(format!("{flag}{raw}")),
+    })
 }
 
 fn read_number(flag: &str, raw: &str) -> Result<i32, ParseError> {

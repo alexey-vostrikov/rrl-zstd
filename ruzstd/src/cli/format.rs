@@ -65,19 +65,52 @@ pub fn fmt_duration(duration: std::time::Duration) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{fmt_duration, fmt_size};
+    use super::{fmt_duration, human_size, size_field};
     use std::time::Duration;
 
+    /// The scaling rule, case by case from `UTIL_makeHumanReadableSize`. The expectations are what
+    /// the reference prints, not what looks tidy: exactly 1024 bytes is `1.000 KiB` while 2048 is
+    /// `2.00 KiB`, because the precision test is `value > 1` and 1.0 is not greater than one.
     #[test]
-    fn human_readable_filesize() {
-        // Bytes
-        assert_eq!(&fmt_size(100.0), "100B");
-        // Kibibytes
-        assert_eq!(&fmt_size(12.0 * 2.0_f64.powi(10)), "12.00KiB");
-        // Mebibytes
-        assert_eq!(&fmt_size(7.0 * 2.0_f64.powi(20)), "7.00MiB");
-        // Gibibytes
-        assert_eq!(&fmt_size(123.0 * 2.0_f64.powi(30)), "123.00GiB");
+    fn sizes_scale_as_the_reference_scales_them() {
+        assert_eq!(human_size(0, false).suffix, " B");
+        assert_eq!(human_size(1023, false).precision, 0);
+        assert_eq!(
+            human_size(1024, false),
+            super::HumanSize {
+                value: 1.0,
+                precision: 3,
+                suffix: " KiB"
+            }
+        );
+        assert_eq!(human_size(1536, false).value, 1.5);
+        assert_eq!(human_size(1536, false).precision, 2);
+        assert_eq!(human_size(2048, false).precision, 2);
+        // 10 KiB and up to 100 KiB: one decimal.
+        assert_eq!(human_size(10 * 1024, false).precision, 1);
+        // 100 KiB and up: none at all.
+        assert_eq!(human_size(100 * 1024, false).precision, 0);
+    }
+
+    /// Above `-v` the size is not scaled at all, which is what makes `-v` output show byte counts.
+    #[test]
+    fn a_verbose_run_shows_bytes() {
+        let human = human_size(1536, true);
+        assert_eq!(human.suffix, " B");
+        assert_eq!(human.precision, 0);
+        assert_eq!(human.value, 1536.0);
+    }
+
+    /// `%6.*f%s`: six columns, suffix attached. The two shapes the summaries use are pinned here so
+    /// that a change to one cannot quietly change the other.
+    #[test]
+    fn the_size_field_is_six_columns_wide() {
+        assert_eq!(size_field(10, false), "    10 B");
+        assert_eq!(size_field(23, false), "    23 B");
+        assert_eq!(size_field(1024, false), " 1.000 KiB");
+        assert_eq!(size_field(2048, false), "  2.00 KiB");
+        assert_eq!(size_field(10 * 1024, false), "  10.0 KiB");
+        assert_eq!(size_field(100 * 1024, false), "   100 KiB");
     }
 
     #[test]
@@ -92,15 +125,5 @@ mod tests {
             &fmt_duration(Duration::from_secs(60 * 60 + 20 * 60 + 30)),
             "1h 20m 30s"
         );
-    }
-
-    /// The reference's closing line prints raw byte counts; this build prints the same numbers in
-    /// units a person reads. The pair is one tested function each, so the line cannot show "0B" for
-    /// an empty file and "1.00KiB" for 1024 bytes without a test failing.
-    #[test]
-    fn sizes_read_as_units_not_digits() {
-        assert_eq!(fmt_size(0.0), "0B");
-        assert_eq!(fmt_size(1024.0), "1.00KiB");
-        assert_eq!(fmt_size(1023.0), "1023B");
     }
 }

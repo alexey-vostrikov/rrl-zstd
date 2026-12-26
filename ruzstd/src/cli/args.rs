@@ -1027,6 +1027,24 @@ mod tests {
         );
     }
 
+    /// A cluster keeps going after its digits. `-7f` is level seven with `--force` - the reference
+    /// walks the characters of a short argument and takes a level as one of them, so the level does
+    /// not have to be alone. `compression/row-match-finder.sh` writes exactly that.
+    #[test]
+    fn a_level_does_not_have_to_be_the_whole_cluster() {
+        let options = parsed(&["-7f", "file"]);
+        assert_eq!(Level::Numeric(7), options.level);
+        assert!(options.force);
+
+        // Several digits, then a key: `-19q`.
+        let options = parsed(&["-19q", "file"]);
+        assert_eq!(Level::Numeric(19), options.level);
+        assert_eq!(1, options.quiet);
+
+        // And the level is not mistaken for the head of a longer number when a key follows at once.
+        assert_eq!(Level::Numeric(1), parsed(&["-1q", "file"]).level);
+    }
+
     #[test]
     fn double_dash_stops_option_parsing() {
         let options = parsed(&["-d", "--", "-19", "--fast"]);

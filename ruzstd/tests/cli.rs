@@ -499,3 +499,305 @@ fn an_unknown_key_is_an_error_not_a_silent_pass() {
         stderr(&output)
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// `-r`: the directory walk the reference does before any file work (`UTIL_expandFNT`)
+// ---------------------------------------------------------------------------------------------
+
+/// A tree with two files at different depths, plus a directory that holds nothing.
+fn tree(scratch: &Scratch) -> PathBuf {
+    let root = scratch.file("tree");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::create_dir_all(root.join("empty")).unwrap();
+    fs::write(root.join("a.txt"), b"first file\n").unwrap();
+    fs::write(root.join("sub/b.txt"), b"second file\n").unwrap();
+    root
+}
+
+/// `zstd -r dir` compresses every file under `dir` and nothing else: the outputs land next to the
+/// inputs, in subdirectories included, and each frame decodes back to its file.
+#[test]
+fn recursive_compression_walks_the_whole_tree() {
+    let scratch = Scratch::new("recursive-compress");
+    let root = tree(&scratch);
+
+    assert_eq!(
+        0,
+        code(&run(&scratch, &[RUNNABLE_LEVEL, "-q", "-r", "tree"]))
+    );
+
+    for (relative, payload) in [("a.txt", "first file\n"), ("sub/b.txt", "second file\n")] {
+        let frame = root.join(format!("{relative}.zst"));
+        assert!(frame.is_file(), "{} was not compressed", relative);
+        let decoded = run(&scratch, &["-d", "-c", frame.to_str().unwrap()]);
+        assert_eq!(0, code(&decoded), "{}", stderr(&decoded));
+        assert_eq!(payload.as_bytes(), decoded.stdout.as_slice());
+    }
+    // A directory with no files in it produces no output, and is not an error.
+    assert!(!root.join("empty").read_dir().unwrap().any(|entry| entry
+        .map(|entry| entry.path().extension().is_some_and(|ext| ext == "zst"))
+        .unwrap_or(false)));
+}
+
+/// The other direction: `-r -d` over the tree returns both files to their contents, so the walk is
+/// applied to the frame names the same way.
+#[test]
+fn recursive_decompression_returns_the_tree() {
+    let scratch = Scratch::new("recursive-decompress");
+    let root = tree(&scratch);
+    assert_eq!(
+        0,
+        code(&run(&scratch, &[RUNNABLE_LEVEL, "-q", "-r", "tree"]))
+    );
+
+    fs::remove_file(root.join("a.txt")).unwrap();
+    fs::remove_file(root.join("sub/b.txt")).unwrap();
+    assert_eq!(0, code(&run(&scratch, &["-q", "-r", "-d", "tree"])));
+
+    assert_eq!(
+        b"first file\n",
+        fs::read(root.join("a.txt")).unwrap().as_slice()
+    );
+    assert_eq!(
+        b"second file\n",
+        fs::read(root.join("sub/b.txt")).unwrap().as_slice()
+    );
+}
+
+/// Without `-r` a directory is refused by name - `FIO_decompressSrcFile`'s own line, which has no
+/// `path: ` prefix - and the run counts as failed rather than silently doing nothing.
+#[test]
+fn a_directory_without_r_is_ignored_by_name() {
+    let scratch = Scratch::new("directory-ignored");
+    tree(&scratch);
+    let output = run(&scratch, &[RUNNABLE_LEVEL, "tree"]);
+    assert_eq!(1, code(&output));
+    assert!(
+        stderr(&output).contains("zstd: tree is a directory -- ignored"),
+        "unexpected message: {}",
+        stderr(&output)
+    );
+}
+
+/// A symbolic link inside the tree is skipped, with the reference's warning. The link test comes
+/// before the directory test, so a link to a directory is skipped as well.
+#[test]
+#[cfg(unix)]
+fn a_symlink_inside_the_tree_is_skipped() {
+    let scratch = Scratch::new("recursive-symlink");
+    let root = tree(&scratch);
+    std::os::unix::fs::symlink("a.txt", root.join("link.txt")).unwrap();
+    std::os::unix::fs::symlink("sub", root.join("linkdir")).unwrap();
+
+    let output = run(&scratch, &[RUNNABLE_LEVEL, "-r", "tree"]);
+    assert_eq!(0, code(&output), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("Warning : tree/link.txt is a symbolic link, ignoring"),
+        "unexpected message: {}",
+        stderr(&output)
+    );
+    assert!(stderr(&output).contains("tree/linkdir is a symbolic link, ignoring"));
+    assert!(!root.join("link.txt.zst").exists());
+    assert!(!root.join("linkdir.zst").exists());
+}
+
+/// `-f` is the switch that sets `followLinks` in the reference, so the link is compressed under its
+/// own name - the target is not replaced, which is what "follow" means here.
+#[test]
+#[cfg(unix)]
+fn force_follows_links_inside_the_tree() {
+    let scratch = Scratch::new("recursive-follow");
+    let root = tree(&scratch);
+    std::os::unix::fs::symlink("a.txt", root.join("link.txt")).unwrap();
+
+    let output = run(&scratch, &[RUNNABLE_LEVEL, "-q", "-f", "-r", "tree"]);
+    assert_eq!(0, code(&output), "{}", stderr(&output));
+    assert!(root.join("link.txt.zst").is_file());
+    let decoded = run(&scratch, &["-d", "-c", "tree/link.txt.zst"]);
+    assert_eq!(b"first file\n", decoded.stdout.as_slice());
+}
+
+/// `--exclude-compressed` is applied after the walk, so an already-compressed file inside the tree
+/// is left alone instead of becoming `x.zst.zst`.
+#[test]
+fn exclude_compressed_applies_to_the_walked_files() {
+    let scratch = Scratch::new("recursive-exclude");
+    let root = tree(&scratch);
+    assert_eq!(
+        0,
+        code(&run(&scratch, &[RUNNABLE_LEVEL, "-q", "-r", "tree"]))
+    );
+    // The rule is the *name*, not the content: `UTIL_isCompressedFile` compares the extension.
+    // Both halves are pinned, because "skip already-compressed files" reads like a content check and
+    // is not one - a frame called `copy.bin` is compressed again, and the reference does the same.
+    fs::copy(root.join("a.txt.zst"), root.join("already-frame.bin")).unwrap();
+
+    let again = run(
+        &scratch,
+        &[RUNNABLE_LEVEL, "-f", "-r", "--exclude-compressed", "tree"],
+    );
+    assert_eq!(0, code(&again), "{}", stderr(&again));
+    assert!(!root.join("a.txt.zst.zst").exists());
+    assert!(!root.join("sub/b.txt.zst.zst").exists());
+    assert!(
+        root.join("already-frame.bin.zst").exists(),
+        "a frame without the suffix is compressed again, as the reference does"
+    );
+}
+// ---------------------------------------------------------------------------------------------
+// The decompression entry point: `FIO_determineCompressedFormat`
+// ---------------------------------------------------------------------------------------------
+
+/// An input with no magic this build knows is `unsupported format` - the reference's wording and
+/// its trailing space - and not a decoder's complaint about a bad magic number.
+#[test]
+fn a_file_that_is_not_a_frame_is_an_unsupported_format() {
+    let scratch = Scratch::new("unsupported-format");
+    fs::write(scratch.file("plain"), b"plain text, not a frame\n").unwrap();
+    let output = run(&scratch, &["-d", "-c", "plain"]);
+    assert_eq!(1, code(&output));
+    assert_eq!("zstd: plain: unsupported format \n", stderr(&output));
+}
+
+/// Standard input is named `/*stdin*\` in the reference's messages, not `-`: a script that matches
+/// the message sees the same token whichever way the bytes arrived.
+#[test]
+fn standard_input_is_named_as_the_reference_names_it() {
+    let scratch = Scratch::new("stdin-name");
+    let payload = b"not a frame either\n";
+    let output = run_in(&scratch.path, &["-d", "-c"], Some(payload));
+    assert_eq!(1, code(&output));
+    assert!(
+        stderr(&output).starts_with("zstd: /*stdin*\\: unsupported format "),
+        "unexpected message: {}",
+        stderr(&output)
+    );
+}
+
+/// Fewer than four bytes cannot be a magic, and the reference says `unknown header` rather than
+/// guessing at a format - a different sentence from `unsupported format`, with its own trailing
+/// space, because it is a different finding.
+#[test]
+fn a_header_too_short_for_a_magic_is_unknown() {
+    let scratch = Scratch::new("unknown-header");
+    fs::write(scratch.file("two"), b"ab").unwrap();
+    let output = run(&scratch, &["-d", "-c", "two"]);
+    assert_eq!(1, code(&output));
+    assert_eq!("zstd: two: unknown header \n", stderr(&output));
+}
+
+/// xz and lzma are recognised - the reference links liblzma and decodes them - and this crate has no
+/// LZMA2 codec, so the answer names the format and the way out instead of claiming the file is not
+/// compressed.
+#[test]
+fn an_xz_file_is_named_rather_than_mistaken_for_zstd() {
+    let scratch = Scratch::new("xz-refusal");
+    // The first two bytes are what `FIO_determineCompressedFormat` matches; the rest need not be a
+    // valid stream for the dispatch to be the thing under test.
+    fs::write(
+        scratch.file("a.xz"),
+        [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x01, 0x02],
+    )
+    .unwrap();
+    let output = run(&scratch, &["-d", "-c", "a.xz"]);
+    assert_eq!(1, code(&output));
+    let message = stderr(&output);
+    assert!(
+        message.contains("LZMA2"),
+        "the codec must be named: {}",
+        message
+    );
+    assert!(
+        message.contains("xz"),
+        "the way out must be named: {}",
+        message
+    );
+    assert!(
+        !message.contains("BadMagicNumber"),
+        "a recognised format must not be reported as a bad magic: {}",
+        message
+    );
+}
+
+/// `-f` with output on standard output is what enables pass-through (`overwrite && dst == stdout`),
+/// and an input of `-` writes to standard output by default - so `-df < plain` copies the file even
+/// without `-c`. `--no-pass-through` still refuses it.
+#[test]
+fn pass_through_covers_standard_input() {
+    let scratch = Scratch::new("pass-through-stdin");
+    let payload = b"copied as is\n";
+    let copied = run_in(&scratch.path, &["-d", "-f"], Some(payload));
+    assert_eq!(0, code(&copied), "{}", stderr(&copied));
+    assert_eq!(payload.as_slice(), copied.stdout.as_slice());
+
+    let refused = run_in(
+        &scratch.path,
+        &["-d", "-f", "--no-pass-through"],
+        Some(payload),
+    );
+    assert_eq!(1, code(&refused));
+    assert!(stderr(&refused).contains("unsupported format "));
+}
+
+/// A skippable frame is a length and that many bytes to ignore: it is walked past, it is not an
+/// error, and a frame after it is still decoded.
+#[test]
+fn a_skippable_frame_is_stepped_over() {
+    let scratch = Scratch::new("skippable");
+    // Skippable frame with a four-byte payload ("meta"), then an empty zstd frame.
+    let mut stream = vec![0x50, 0x2a, 0x4d, 0x18, 4, 0, 0, 0];
+    stream.extend_from_slice(b"meta");
+    // An empty frame: header magic, frame header descriptor 0x20, a single zero byte.
+    stream.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x00, 0x01, 0x00, 0x00]);
+    fs::write(scratch.file("skip.zst"), &stream).unwrap();
+
+    let output = run(&scratch, &["-d", "-c", "skip.zst"]);
+    assert_eq!(0, code(&output), "{}", stderr(&output));
+    assert!(
+        output.stdout.is_empty(),
+        "the frame after the skip is empty"
+    );
+
+    // A payload the file does not hold is a truncated frame, and says so.
+    fs::write(
+        scratch.file("short.zst"),
+        [0x50, 0x2a, 0x4d, 0x18, 9, 0, 0, 0, b'x'],
+    )
+    .unwrap();
+    let short = run(&scratch, &["-d", "-c", "short.zst"]);
+    assert_eq!(1, code(&short));
+    assert!(stderr(&short).contains("skippable"), "{}", stderr(&short));
+}
+
+/// The summary lines, byte for byte: `%-20s :%6.2f%%   (%6.*f%s => %6.*f%s, %s) ` for compression
+/// and `%-20s: %llu bytes ` for decompression. A space in the wrong place is the whole difference
+/// between our output and the reference's, so it is pinned rather than eyeballed.
+#[test]
+fn the_summary_lines_match_the_reference() {
+    let scratch = Scratch::new("summary");
+    // Ten bytes of text: 10 B in, and the frame's own size out.
+    fs::write(scratch.file("file"), b"some data\n").unwrap();
+    let compressed = run(&scratch, &["-q", "file"]);
+    assert_eq!(0, code(&compressed), "{}", stderr(&compressed));
+
+    let loud = run(&scratch, &["-f", "file"]);
+    assert_eq!(0, code(&loud), "{}", stderr(&loud));
+    let message = stderr(&loud);
+    assert!(
+        message.starts_with("file                 :230.00%   (    10 B =>     23 B, file.zst) "),
+        "compression summary: {:?}",
+        message
+    );
+
+    let restored = scratch.file("out.bin");
+    let decompressed = run(
+        &scratch,
+        &["-f", "-d", "file.zst", "-o", restored.to_str().unwrap()],
+    );
+    assert_eq!(0, code(&decompressed), "{}", stderr(&decompressed));
+    assert_eq!(
+        "file.zst            : 10 bytes \n",
+        stderr(&decompressed),
+        "decompression summary"
+    );
+}

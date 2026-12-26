@@ -699,6 +699,8 @@ mod table_choice {
         default_log: u8,
         codes: &[SeqCode],
         max_log: u8,
+        compare_costs: bool,
+        dynamic_mult: usize,
     ) -> FseTableMode<'a> {
         let mut counts = [0u32; 256];
         let mut most_frequent = 0;
@@ -716,9 +718,10 @@ mod table_choice {
                 counts: &counts,
                 most_frequent,
                 first,
-                pick: |c| c.ll,
             },
             max_log,
+            compare_costs,
+            dynamic_mult,
         )
     }
 
@@ -726,7 +729,7 @@ mod table_choice {
     #[test]
     fn one_symbol_chooses_rle() {
         let codes = codes(&[7u8; 500]);
-        match choose_ll(None, None, 6, &codes, 9) {
+        match choose_ll(None, None, 6, &codes, 9, true, 9) {
             FseTableMode::Rle(symbol) => assert_eq!(symbol, 7),
             _ => panic!("expected an RLE table for a single-symbol stream"),
         }
@@ -739,7 +742,7 @@ mod table_choice {
         let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
         let codes = codes(&[1u8, 2, 3, 1, 2, 3, 1, 2]);
         assert!(matches!(
-            choose_ll(None, Some(&default), 6, &codes, 9),
+            choose_ll(None, Some(&default), 6, &codes, 9, false, 9),
             FseTableMode::Predefined(_)
         ));
     }
@@ -750,7 +753,7 @@ mod table_choice {
         let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
         let codes = codes(&(0..300).map(|i| (i % 5) as u8).collect::<Vec<u8>>());
         assert!(matches!(
-            choose_ll(None, Some(&default), 6, &codes, 9),
+            choose_ll(None, Some(&default), 6, &codes, 9, false, 9),
             FseTableMode::Encoded(_)
         ));
     }
@@ -763,9 +766,38 @@ mod table_choice {
         let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
         let codes = codes(&[1u8, 2, 3, 1, 2, 3]);
         assert!(matches!(
-            choose_ll(Some(&previous), Some(&default), 6, &codes, 9),
+            choose_ll(Some(&previous), Some(&default), 6, &codes, 9, true, 9),
             FseTableMode::RepeateLast(_)
         ));
+    }
+
+    /// `ZSTD_lazy` and below never repeat a table in a plain frame, and this is the
+    /// branch that says so: the reference only offers `set_repeat` there when
+    /// `repeatMode` is `FSE_repeat_valid`, and in 1.4.8 only a dictionary can set that
+    /// (`ZSTD_dictNCountRepeat`). A block whose symbols the previous table could encode
+    /// perfectly still builds a new one, which is what level 3 does on `log.txt`.
+    #[test]
+    fn a_repeatable_stream_builds_a_table_when_repeat_is_closed() {
+        let previous = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 9, false);
+        let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
+        // Long enough that the `dynamicFse_nbSeq_min` heuristic cannot send the block to the
+        // default table: 300 sequences against a floor of 72 at `defaultNormLog` 6 and
+        // multiplier 9.
+        let codes = codes(&(0..300).map(|i| [1u8, 2, 3][i % 3]).collect::<Vec<u8>>());
+        assert!(
+            matches!(
+                choose_ll(Some(&previous), Some(&default), 6, &codes, 9, true, 9),
+                FseTableMode::RepeateLast(_)
+            ),
+            "with an open repeat the table must repeat"
+        );
+        assert!(
+            matches!(
+                choose_ll(Some(&previous), Some(&default), 6, &codes, 9, false, 9),
+                FseTableMode::Encoded(_)
+            ),
+            "with a closed repeat the table must be rebuilt"
+        );
     }
 
     /// Repeating a table that never saw a symbol in this block would look up an
@@ -776,7 +808,7 @@ mod table_choice {
         let default = build_table_from_data([1u8, 1, 2, 3].iter().copied(), 6, false);
         let codes = codes(&(0..300).map(|i| [1u8, 2, 9][i % 3]).collect::<Vec<u8>>());
         assert!(matches!(
-            choose_ll(Some(&previous), Some(&default), 6, &codes, 9),
+            choose_ll(Some(&previous), Some(&default), 6, &codes, 9, false, 9),
             FseTableMode::Encoded(_)
         ));
     }

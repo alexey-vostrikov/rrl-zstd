@@ -3763,8 +3763,13 @@ mod lazy_strategy {
     /// decode to the same bytes - so the witness is the sequence list:
     ///
     /// - the sequences of the whole grid hash to one digest, pinned below;
-    /// - dfast and fast disagree on 28 of the 91 inputs;
-    /// - dfast continues a match through the second repeat offset with no literals on 9 of them;
+    /// - dfast and fast disagree on 29 of the 91 inputs;
+    /// - dfast continues a match through the second repeat offset with no literals on 10 of them;
+    /// - a **four-byte** repeat is a sequence like any other, which is what the reference's
+    ///   `ZSTD_storeSeq(..., 0, mLength-MINMATCH)` does with no length test. On
+    ///   `aaaaabaaaaabaaaaabaaaaab` the stream used to be one 18-byte match at offset 6; it is now
+    ///   `(7, 4, 1)` followed by the same 13-byte tail at offset 6, because the repeat at the
+    ///   initial offset 1 wins the one-byte-ahead check the way it does in `zstd_double_fast.c`;
     /// - `ABCDExxxABCDEQQQABCDEZZZyyyy` is a match only the *short* table finds: the eight-byte
     ///   keys of the two occurrences differ at the seventh byte, and fast (whose key is `mls`
     ///   bytes, 6 or 7) misses it entirely while dfast emits a five-byte match at offset 8;
@@ -3796,15 +3801,15 @@ mod lazy_strategy {
 
         assert_eq!(91, all.len(), "the input grid changed");
         assert_eq!(
-            17_408_222_788_298_527_144u64, acc,
+            6_273_303_994_544_268_635u64, acc,
             "dfast sequences over the grid changed"
         );
         assert_eq!(
-            28, differ,
+            29, differ,
             "dfast and fast now diverge on a different number of inputs"
         );
         assert_eq!(
-            9, continuations,
+            10, continuations,
             "dfast stopped extending the match via the second repeat offset"
         );
 
@@ -3945,5 +3950,133 @@ mod window_eviction {
             "after writing 200 bytes, it and one previous remain"
         );
         assert_eq!(300, generator.window_size);
+    }
+
+    /// The reference columns reach the state the loops read.
+    ///
+    /// A parameter that is carried but never applied is worse than a missing one: it makes a
+    /// report say "hashLog 17" about a table that is 1 << 14. These assertions are on the state
+    /// the loops index with, not on the parameter struct, so a `reset_with` that forgot to pass
+    /// the value on fails here even though the struct is right.
+    #[test]
+    fn hash_log_and_chain_log_size_the_windows_and_search_log_sets_the_walk() {
+        // Level 1 above 256 KiB: fast, hashLog 14, minMatch 7.
+        let level1 = CompressionParameters::for_size(CompressionLevel::numeric(1), Some(8_600_000));
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, level1.window_blocks);
+        driver.reset_with(&level1);
+        let fast = driver
+            .match_generator
+            .fast
+            .as_ref()
+            .expect("level 1 above 256 KiB is fast");
+        assert_eq!(14, fast.hlog, "level 1 hashLog");
+        assert_eq!(7, fast.mls, "level 1 minMatch is also its key length");
+        assert!(fast.fixed_mls, "the row's minMatch must not be re-derived");
+        assert_eq!(1 << 14, fast.table.len(), "the table is 1 << hlog");
+
+        // Level 2 below 256 KiB: still fast, but the <= 128 KiB row's hashLog 15 and minMatch 5.
+        let level2 = CompressionParameters::for_size(CompressionLevel::numeric(2), Some(100_000));
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, level2.window_blocks);
+        driver.reset_with(&level2);
+        let fast = driver
+            .match_generator
+            .fast
+            .as_ref()
+            .expect("level 2 below 256 KiB is fast");
+        assert_eq!(15, fast.hlog, "level 2 hashLog");
+        assert_eq!(5, fast.mls, "level 2 minMatch");
+
+        // Level 3 above 256 KiB: dfast, hashLog 17 (long) and chainLog 16 (short).
+        let level3 = CompressionParameters::for_size(CompressionLevel::numeric(3), Some(8_600_000));
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, level3.window_blocks);
+        driver.reset_with(&level3);
+        let dfast = driver
+            .match_generator
+            .dfast
+            .as_ref()
+            .expect("level 3 above 256 KiB is dfast");
+        assert_eq!((17, 16), (dfast.hbits_l, dfast.hbits_s), "level 3 tables");
+        assert_eq!(1 << 17, dfast.table_long.len());
+        assert_eq!(1 << 16, dfast.table_short.len());
+
+        // Level 9 above 256 KiB: lazy2 with searchLog 4, i.e. a walk of 15 older entries.
+        let level9 = CompressionParameters::for_size(CompressionLevel::numeric(9), Some(8_600_000));
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, level9.window_blocks);
+        driver.reset_with(&level9);
+        assert_eq!(
+            15, driver.match_generator.chain_depth,
+            "level 9 searchLog 4"
+        );
+        assert_eq!(2, driver.match_generator.lazy_depth, "level 9 is lazy2");
+
+        // The named levels keep their measured values, not the reference's numbers: DoubleFast
+        // is still the level-3 constants, and Fastest still lets the window derive `mls`.
+        let named = CompressionParameters::from_level(CompressionLevel::DoubleFast);
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, named.window_blocks);
+        driver.reset_with(&named);
+        let dfast = driver.match_generator.dfast.as_ref().expect("dfast");
+        assert_eq!((17, 16), (dfast.hbits_l, dfast.hbits_s));
+        let named = CompressionParameters::from_level(CompressionLevel::Fastest);
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, named.window_blocks);
+        driver.reset_with(&named);
+        let fast = driver.match_generator.fast.as_ref().expect("fast");
+        assert_eq!(14, fast.hlog);
+        assert!(!fast.fixed_mls, "the named level keeps the block-size rule");
+    }
+}
+#[cfg(test)]
+mod dfast_short_repeat {
+    use super::fast_strategy::sequences_at;
+    use crate::encoding::{compress_to_vec, CompressionLevel};
+
+    /// A repeat-offset match is stored whatever its length, and that is not a size knob.
+    ///
+    /// `zstd_double_fast.c` opens its loop with one word comparison at `ip+1` against
+    /// `offset_1` and stores the result with `ZSTD_storeSeq(..., 0, mLength-MINMATCH)`: four
+    /// equal bytes are already a sequence, with no test against `minMatch`. Our port asked for
+    /// `min_emit` (five bytes on the level-3 row) first, so the four-byte repeats became
+    /// literals - and that was not "one byte less than a match" but a different search
+    /// trajectory: the loop then stepped, and the candidate the tables offered next could be a
+    /// far, five-byte one. On `log.txt` at a two-megabyte window the two trajectories land
+    /// `+16.7 %` apart (50 148 -> 42 896 bytes), while the same input at a one-megabyte window,
+    /// where those far candidates are out of reach, barely moves (42 955 -> 42 880). With the
+    /// test gone the sequence stream matches the reference's exactly: 44 222 sequences,
+    /// 4 167 literal bytes, mean match length 194.4, identical offsets, at both window sizes.
+    ///
+    /// The witness is the sequence list, not the round trip: both streams decode to the same
+    /// bytes, so only the list can tell them apart.
+    #[test]
+    fn the_four_byte_repeat_offset_is_a_sequence() {
+        // The 16-byte alphabet twice: a 16-byte match at offset 16, which leaves `rep[0]` at 16.
+        // `qr` breaks the run, then the four bytes of the window's second..sixth come back - four
+        // equal bytes at the repeat offset with the fifth different, so nothing but the repeat
+        // check can find them.
+        let data = b"ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOPqrCDEF!ABCDEFGHIJKLMNOP";
+        assert_eq!(55, data.len());
+        assert_eq!(
+            &[(16, 16, 16), (2, 4, 16), (1, 16, 23)],
+            sequences_at(data, CompressionLevel::DoubleFast).as_slice(),
+            "the four-byte repeat offset stopped being a sequence"
+        );
+    }
+
+    /// The same rule seen from the outside: on this input dfast used to come out no better than
+    /// fast (45 bytes, the same frame), and now it is strictly smaller.
+    ///
+    /// This is the smallest reproduction of the defect found. The full one is `log.txt` at a
+    /// two-megabyte window, where the rule is worth 7 252 bytes; the effect needs a megabyte of
+    /// history for the far candidates to exist, so nothing shorter than the real input carries
+    /// the whole 16.7 %, and this pins the rule itself.
+    #[test]
+    fn the_short_repeat_makes_dfast_beat_fast() {
+        let data = b"ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOPqrCDEF!ABCDEFGHIJKLMNOP";
+        let dfast = compress_to_vec(data.as_slice(), CompressionLevel::DoubleFast);
+        let fast = compress_to_vec(data.as_slice(), CompressionLevel::Fastest);
+        assert!(
+            dfast.len() < fast.len(),
+            "dfast {} B is not better than fast {} B: the four-byte repeat offset was not preserved",
+            dfast.len(),
+            fast.len()
+        );
     }
 }

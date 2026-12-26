@@ -133,6 +133,7 @@ pub mod counters {
 
     /// One turn of a match loop, whatever the strategy: a position was examined.
     pub static ITERATIONS: AtomicU64 = AtomicU64::new(0);
+    pub static FAST_PROBES: AtomicU64 = AtomicU64::new(0);
     /// Positions at which a candidate was looked for, i.e. a hash lookup happened.
     pub static PROBES: AtomicU64 = AtomicU64::new(0);
     /// Positions written into the suffix store (levels with a chain only).
@@ -184,9 +185,14 @@ pub mod counters {
     }
 
     /// Print what a search returned, when the tracer is armed for this position.
-    pub fn trace(at: usize, what: &str) {
+    ///
+    /// The message is a closure on purpose. It used to be `&alloc::format!(...)`, which built the
+    /// string for every searched position whether or not the tracer was armed - and the no-op form
+    /// below cannot remove an argument the caller has already evaluated. On a 4 068-byte input at
+    /// level 5 that was 624 761 instructions, 18.6% of the run, in `alloc::fmt::format`.
+    pub fn trace(at: usize, what: impl FnOnce() -> alloc::string::String) {
         if trace_pos() == Some(at) {
-            std::eprintln!("TRACE {} {}", at, what);
+            std::eprintln!("TRACE {} {}", at, what());
         }
     }
 
@@ -194,6 +200,7 @@ pub mod counters {
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub struct Snapshot {
         pub iterations: u64,
+        pub fast_probes: u64,
         pub probes: u64,
         pub suffix_inserts: u64,
         pub skipped: u64,
@@ -219,6 +226,7 @@ pub mod counters {
     pub fn snapshot() -> Snapshot {
         Snapshot {
             iterations: ITERATIONS.load(Ordering::Relaxed),
+            fast_probes: FAST_PROBES.load(Ordering::Relaxed),
             probes: PROBES.load(Ordering::Relaxed),
             suffix_inserts: SUFFIX_INSERTS.load(Ordering::Relaxed),
             skipped: SKIPPED.load(Ordering::Relaxed),
@@ -244,6 +252,7 @@ pub mod counters {
 
     pub fn reset() {
         ITERATIONS.store(0, Ordering::Relaxed);
+        FAST_PROBES.store(0, Ordering::Relaxed);
         PROBES.store(0, Ordering::Relaxed);
         SUFFIX_INSERTS.store(0, Ordering::Relaxed);
         SKIPPED.store(0, Ordering::Relaxed);
@@ -260,6 +269,16 @@ pub mod counters {
         TREE_CATCHUP.store(0, Ordering::Relaxed);
         TREE_AHEAD.store(0, Ordering::Relaxed);
         TREE_CATCHUP_CALLS.store(0, Ordering::Relaxed);
+    }
+
+    /// One iteration of the fast strategy's outer loop, before the match decision.
+    ///
+    /// `iteration()` only counts positions where a match was *stored*, so on data where most
+    /// positions are literals it says nothing about how much work the loop did. This one is per
+    /// step of the cursor.
+    #[inline(always)]
+    pub fn fast_probe() {
+        FAST_PROBES.fetch_add(1, Ordering::Relaxed);
     }
 
     /// One call into the cross-entry match count.
@@ -388,6 +407,7 @@ pub mod counters {
     #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
     pub struct Snapshot {
         pub iterations: u64,
+        pub fast_probes: u64,
         pub probes: u64,
         pub suffix_inserts: u64,
         pub skipped: u64,
@@ -465,10 +485,13 @@ pub mod counters {
     pub fn tree_backwards() {}
 
     #[inline(always)]
-    pub fn trace(_at: usize, _what: &str) {}
+    pub fn trace(_at: usize, _what: impl FnOnce() -> alloc::string::String) {}
 
     #[inline(always)]
     pub fn iteration() {}
+
+    #[inline(always)]
+    pub fn fast_probe() {}
 
     #[inline(always)]
     pub fn probe() {}
@@ -1440,8 +1463,11 @@ impl BtTree {
         // reference's 65 536, so the descent reached a candidate at offset 75 716 that the reference
         // cuts off at `btLow = 11 556`.
         let nodes = 1usize << (self.chain_log.saturating_sub(1));
-        if self.nodes.len() != 2 * nodes {
-            self.nodes = alloc::vec![0; 2 * nodes];
+        // One element past the ring is a scratch slot, written and never read. It stands in for the
+        // reference's `dummy32`: `descend` redirects the pointer that still has to be nullified to
+        // it instead of carrying an `Option` it would have to test on every visited node.
+        if self.nodes.len() != 2 * nodes + 1 {
+            self.nodes = alloc::vec![0; 2 * nodes + 1];
             self.mask = nodes - 1;
         } else {
             self.nodes.fill(0);
@@ -1528,13 +1554,21 @@ impl BtTree {
         bt_low: usize,
     ) -> (usize, usize) {
         let iend = self.base + data.len();
+        // The loop reads these every visit; copied out so it does not reload `self` from the stack.
+        // The ring itself is bound after `lowest_match_index`, which needs `&self`.
+        let base = self.base;
+        let mask = self.mask;
+        let scratch = 2 * (mask + 1);
+
         let mut match_index = match_index_in;
         let mut common_smaller = 0usize;
         let mut common_larger = 0usize;
-        // A slot is `(array, index)`: `None` stands for the reference's `dummy32`, the scratch slot
-        // its pointers are redirected to when the descent stops on `btLow`.
-        let mut smaller_ptr = Some((false, curr & self.mask));
-        let mut larger_ptr = Some((true, curr & self.mask));
+        // Slots are plain indices into `nodes`, the way the reference's two `U32*` are plain
+        // pointers. When the descent has to stop writing (it reached `btLow`) the pointer is
+        // redirected to the scratch element past the ring, which is written and never read.
+        // Carrying an `Option` instead cost a tag test on every visited node.
+        let mut smaller_ptr = 2 * (curr & mask);
+        let mut larger_ptr = smaller_ptr + 1;
         let mut match_end_idx = curr + 8 + 1;
         let mut best_length = 8usize;
         // The reference's two bounds, kept apart because they answer different questions.
@@ -1556,6 +1590,11 @@ impl BtTree {
         // (`zstd_opt.c:626`, `:730`): inclusive, and floored because 0 is the tables' empty value.
         let window_low = self.lowest_match_index(curr).max(1);
 
+        // Bound once, after the last `&self` call: borrowing the ring for the descent is what made
+        // the loop keep `self` on the stack.
+        let nodes: &mut [u32] = &mut self.nodes[..];
+        let s: &[u8] = &data[..iend - base];
+
         let mut budget = nb_compares;
         while budget > 0 && match_index >= window_low {
             // A sorted tree only ever points backwards, to strictly older positions. Anything else
@@ -1567,14 +1606,14 @@ impl BtTree {
             }
             budget -= 1;
             counters::tree_node();
-            let node = match_index & self.mask;
+            let node = match_index & mask;
             let mut match_length = common_smaller.min(common_larger);
             let counted = count_forward(
-                data,
-                self.base,
+                s,
+                0,
                 curr + match_length,
                 match_index + match_length,
-                iend,
+                iend - base,
             );
             counters::tree_compared(counted);
             match_length += counted;
@@ -1591,39 +1630,30 @@ impl BtTree {
                 break;
             }
 
-            if data[match_index + match_length - self.base] < data[curr + match_length - self.base]
-            {
-                if let Some(slot) = smaller_ptr {
-                    self.set(slot, match_index as u32);
-                }
+            if s[match_index + match_length - base] < s[curr + match_length - base] {
+                nodes[smaller_ptr] = match_index as u32;
                 common_smaller = match_length;
                 if match_index <= bt_low {
-                    smaller_ptr = None;
+                    smaller_ptr = scratch;
                     break;
                 }
                 // The next candidate is larger than `match` and closer to `curr`, so it is linked
                 // into the *larger* slot of the node just visited.
-                smaller_ptr = Some((true, node));
-                match_index = self.nodes[2 * node + 1] as usize;
+                smaller_ptr = 2 * node + 1;
+                match_index = nodes[2 * node + 1] as usize;
             } else {
-                if let Some(slot) = larger_ptr {
-                    self.set(slot, match_index as u32);
-                }
+                nodes[larger_ptr] = match_index as u32;
                 common_larger = match_length;
                 if match_index <= bt_low {
-                    larger_ptr = None;
+                    larger_ptr = scratch;
                     break;
                 }
-                larger_ptr = Some((false, node));
-                match_index = self.nodes[2 * node] as usize;
+                larger_ptr = 2 * node;
+                match_index = nodes[2 * node] as usize;
             }
         }
-        if let Some(slot) = smaller_ptr {
-            self.set(slot, 0);
-        }
-        if let Some(slot) = larger_ptr {
-            self.set(slot, 0);
-        }
+        nodes[smaller_ptr] = 0;
+        nodes[larger_ptr] = 0;
         (best_length, match_end_idx)
     }
 
@@ -2433,6 +2463,12 @@ impl MatchGeneratorDriver {
             } else {
                 None
             };
+        // Decided here, once, because the three structures above are fixed for the life of the
+        // compressor: `candidate_at` and `hashed_candidate_at` dispatch to them in that order and
+        // only fall through to the suffix store when all three are absent.
+        self.match_generator.suffix_store_searched = self.match_generator.bt.is_none()
+            && self.match_generator.row.is_none()
+            && self.match_generator.hc.is_none();
     }
 }
 
@@ -2458,8 +2494,10 @@ impl Matcher for MatchGeneratorDriver {
     #[cfg(feature = "instrumentation")]
     fn debug_dump_tree(&self, path: &str) {
         if let Some(tree) = self.match_generator.bt.as_ref() {
-            let mut bytes = alloc::vec![0u8; tree.nodes.len() * 4];
-            for (index, &node) in tree.nodes.iter().enumerate() {
+            // `len() - 1`: the last element is the scratch slot `descend` writes when it stops, and
+            // it is not part of the tree the reference dumps.
+            let mut bytes = alloc::vec![0u8; (tree.nodes.len() - 1) * 4];
+            for (index, &node) in tree.nodes.iter().take(tree.nodes.len() - 1).enumerate() {
                 bytes[index * 4..index * 4 + 4].copy_from_slice(&node.to_le_bytes());
             }
             std::fs::write(path, &bytes).unwrap();
@@ -2686,11 +2724,25 @@ impl HashChain {
         const PRIME4: u32 = 2_654_435_761;
         const PRIME5: u64 = 889_523_592_379;
         const PRIME6: u64 = 227_718_039_650_203;
-        let word = |n: usize| -> u64 {
-            let mut buf = [0u8; 8];
-            let take = n.min(data.len().saturating_sub(idx));
-            buf[..take].copy_from_slice(&data[idx..idx + take]);
-            u64::from_le_bytes(buf)
+        // `ZSTD_hash4Ptr`/`hash5Ptr`/`hash6Ptr` are one `MEM_read32` or `MEM_read64` each. Here the
+        // word used to be assembled into a `[u8; 8]` through `min`/`saturating_sub`/
+        // `copy_from_slice`, once per position the catch-up inserts - that is per input byte - and
+        // it was 10.3% of a level-5 run on a 4 068-byte descriptor. The fast path is the reference's
+        // single load; the buffer survives only for the last few bytes of a block, where four or
+        // eight bytes are not there to read.
+        //
+        // Reading eight bytes for the four-byte case is safe for the same reason: `word(4) as u32`
+        // kept the low four anyway, and the short tail still takes what it took.
+        let word = |_n: usize| -> u64 {
+            match data.get(idx..).and_then(|tail| tail.first_chunk::<8>()) {
+                Some(chunk) => u64::from_le_bytes(*chunk),
+                None => {
+                    let mut buf = [0u8; 8];
+                    let take = 8.min(data.len().saturating_sub(idx));
+                    buf[..take].copy_from_slice(&data[idx..idx + take]);
+                    u64::from_le_bytes(buf)
+                }
+            }
         };
         match mls {
             4 => {
@@ -2773,18 +2825,24 @@ impl HashChain {
         while match_index >= low_limit && attempts > 0 {
             let match_pos = match_index;
             let current_ml = if match_pos < curr {
-                let read = |at: usize| -> u32 {
-                    let mut buf = [0u8; 4];
-                    let take = 4.min(iend.saturating_sub(at));
-                    buf[..take].copy_from_slice(&data[at - base..at - base + take]);
-                    u32::from_le_bytes(buf)
-                };
                 // `MEM_read32(match + ml - 3) == MEM_read32(ip + ml - 3)`: a four-byte window
                 // ending at `ml`, which is exactly the byte the candidate must improve on.
-                if read(match_pos + ml - 3) == read(ip + ml - 3) {
-                    count_forward(data, base, ip, match_pos, iend)
-                } else {
-                    0
+                //
+                // Read as one `first_chunk`, not through a buffer: the previous form allocated a
+                // `[u8; 4]`, clamped with `saturating_sub`/`min` and copied into it, twice per
+                // chain step, in the hot loop of `lazy`/`lazy2` - 12.8% of a 4 068-byte level-5
+                // run was in `hc_candidate_at` and the read that follows it. `first_chunk` is one
+                // length check and one four-byte load.
+                let word = |at: usize| -> Option<[u8; 4]> {
+                    data.get(at - base..)
+                        .and_then(|s| s.first_chunk::<4>())
+                        .copied()
+                };
+                match (word(ip + ml - 3), word(match_pos + ml - 3)) {
+                    (Some(ip_word), Some(match_word)) if ip_word == match_word => {
+                        count_forward(data, base, ip, match_pos, iend)
+                    }
+                    _ => 0,
                 }
             } else {
                 0
@@ -2922,6 +2980,17 @@ pub(crate) struct MatchGenerator {
     /// Mutually exclusive with `bt`: levels 5..12 use rows and never allocate the chain, levels
     /// 13..15 use the tree, and the fast levels use neither.
     row: Option<RowFinder>,
+    /// Whether any search reads the suffix store, decided once per compressor.
+    ///
+    /// The suffix store answers exactly one question - [`Self::hash_candidate_at`] - and every
+    /// level that searches through a tree, a row finder or a hash chain asks its own structure
+    /// instead. On those levels `register_upto` used to fill the store anyway, one slot per input
+    /// position, for a table nothing would ever read. Measured on `periodic-016k.bin` at level 5
+    /// that was 41.6% of the whole run (`store_match`, 572 057 of 1 375 073 instructions).
+    ///
+    /// Cached rather than recomputed per position: three `Option` tests per call is real work on
+    /// the path that does need the store.
+    suffix_store_searched: bool,
     /// The optimal parser's price model, for `btopt`/`btultra`/`btultra2`.
     ///
     /// It persists across blocks by design: the reference downscales these statistics instead of
@@ -2991,6 +3060,10 @@ impl MatchGenerator {
             dfast: None,
             bt: None,
             hc: None,
+            // Conservative default for the paths that never call the setup below: filling the
+            // store is what the code did before the flag existed, and a store nobody reads costs
+            // time, not correctness. The setup sets it properly.
+            suffix_store_searched: true,
             bt_buf: Vec::new(),
             search_log: 0,
             window_log: 21,
@@ -3541,7 +3614,7 @@ impl MatchGenerator {
         // searched the wrong places - 8.6 MB at level 9 came out at 621 954 bytes against 488 591.
         let absolute = finder.base + (buf_len - block_len) + pos;
         let found = finder.search(buf, absolute, 1u32 << *search_log, *lazy_skipping);
-        counters::trace(*suffix_idx, &alloc::format!("row {:?}", found));
+        counters::trace(*suffix_idx, || alloc::format!("row {:?}", found));
         let _ = min_match;
         found
     }
@@ -3562,7 +3635,7 @@ impl MatchGenerator {
         // `GEN_ZSTD_BT_SEARCH_FN` asserts `MAX(4, MIN(6, minMatch)) == mls`: the tree's key is at
         // most six bytes wide even when a row asks for seven.
         let found = tree.best_match(bt_buf, absolute, nb_compares, self.min_match.min(6));
-        counters::trace(pos, &alloc::format!("tree {:?}", found));
+        counters::trace(pos, || alloc::format!("tree {:?}", found));
         found
     }
 
@@ -3760,7 +3833,7 @@ impl MatchGenerator {
             return None;
         }
         let len = self.count_match_back_at(pos, offset);
-        counters::trace(pos, &alloc::format!("rep1 off={} len={}", offset, len));
+        counters::trace(pos, || alloc::format!("rep1 off={} len={}", offset, len));
         (len >= MATCH_ACCEPT_LEN).then_some((offset, len))
     }
 
@@ -4005,20 +4078,24 @@ impl MatchGenerator {
         let a = &a[..limit];
         let b = &b[..limit];
 
-        // One index and one bound instead of two iterators advanced together: `while let (Some,
-        // Some)` makes the compiler prove both `next()` calls each turn, and this loop runs for
-        // every byte a match claims - 903 million bytes on the 8.6 MB log at level 13.
+        // Compare whole eight-byte chunks and load them only when they differ.
+        //
+        // The previous version built two `u64`s from every chunk, xor'ed them and looked at
+        // `trailing_zeros` - correct, but it loads and converts on every iteration when the usual
+        // case is a chunk that matches. `chunks_exact(8)` also removes the index arithmetic and the
+        // bounds check the old `while offset + 8 <= limit` needed to prove.
+        //
+        // This loop runs for every byte a match claims, so the per-chunk cost is the whole story:
+        // 903 million bytes on the 8.6 MB log at level 13 in the earlier measurement, and 3.5% of a
+        // 65 520-byte level-1 run where it does not get inlined.
         let mut offset = 0;
-        while offset + 8 <= limit {
-            let xw = u64::from_le_bytes(
-                <[u8; 8]>::try_from(&a[offset..offset + 8]).expect("chunk of eight"),
-            );
-            let yw = u64::from_le_bytes(
-                <[u8; 8]>::try_from(&b[offset..offset + 8]).expect("chunk of eight"),
-            );
-            let diff = xw ^ yw;
-            if diff != 0 {
-                return offset + (diff.trailing_zeros() as usize / 8);
+        for (x, y) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+            // Slice equality of two eight-byte slices compiles to one eight-byte compare, and the
+            // common case stops here.
+            if x != y {
+                let xw = u64::from_le_bytes(<[u8; 8]>::try_from(x).expect("chunk of eight"));
+                let yw = u64::from_le_bytes(<[u8; 8]>::try_from(y).expect("chunk of eight"));
+                return offset + ((xw ^ yw).trailing_zeros() as usize / 8);
             }
             offset += 8;
         }
@@ -4695,6 +4772,7 @@ impl MatchGenerator {
                 let mut match_raw = table[hash0] as usize;
 
                 loop {
+                    counters::fast_probe();
                     // The reference writes `hash0` back before it compares anything, every turn
                     // of the loop: with two rotations per turn this is what registers every
                     // position, not only the ones that go on to a match.
@@ -5283,8 +5361,11 @@ impl MatchGenerator {
             return;
         }
         // The row finder inserts as it searches - that is its lifecycle in the reference - so the
-        // suffix store must not also be filled for it, or every position is written twice.
-        if self.row.is_some() {
+        // suffix store must not also be filled for it, or every position is written twice. The
+        // same holds for the hash chain and the tree, which are searched instead of the store and
+        // not as well as it: filling it for them was one slot per input position that nothing
+        // read. See [`Self::suffix_store_searched`].
+        if !self.suffix_store_searched {
             self.insert_idx = end;
             return;
         }

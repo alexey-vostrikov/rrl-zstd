@@ -23,7 +23,10 @@ pub enum Mode {
     Test,
     /// `-l`: print frame information.
     List,
+    /// `-h`: the short usage block, the one an `Incorrect parameter` is followed by.
     Help,
+    /// `-H`/`--help`: the full help text.
+    FullHelp,
     Version,
 }
 
@@ -55,6 +58,36 @@ impl Default for Level {
     /// The reference's default is level 3.
     fn default() -> Self {
         Level::Numeric(3)
+    }
+}
+
+/// How a parse failure is reported.
+///
+/// The reference distinguishes two: a key it does not accept prints `Incorrect parameter: <argv> `
+/// and then the short usage block, while a key that is right but has no argument prints
+/// `error: missing command argument ` and nothing else. A script can tell them apart by the shape of
+/// stderr, so they are separate variants rather than one string.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ParseError {
+    /// `Incorrect parameter: <arg>` followed by the usage block; exit code 1.
+    Incorrect(String),
+    /// `error: <message>` alone; exit code 1.
+    Fatal(String),
+}
+
+impl ParseError {
+    /// The line the reference prints, trailing space included.
+    pub fn message(&self) -> String {
+        match self {
+            ParseError::Incorrect(argument) => format!("Incorrect parameter: {argument} "),
+            ParseError::Fatal(message) => format!("error: {message}"),
+        }
+    }
+}
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
     }
 }
 
@@ -95,12 +128,9 @@ const fn no(key: &'static str, effect: Effect, why: &'static str) -> Support {
 /// The order follows the reference's help text so a reader can walk the two side by side.
 pub const SUPPORT: &[Support] = &[
     // Usage
-    no(
-        "-#",
-        Effect::Frame,
-        "levels 16..=22 need the optimal parsers this crate does not implement; 1..=15 work, \
-         20..=22 need --ultra as in the reference",
-    ),
+    // The optimal parsers arrived with the `btopt`/`btultra`/`btultra2` work, so the whole axis
+    // runs: 1..=22, with 20..=22 needing `--ultra` exactly as in the reference.
+    ok("-#"),
     ok("-d"),
     no(
         "-D",
@@ -138,19 +168,19 @@ pub const SUPPORT: &[Support] = &[
         "not implemented; the output path is <input>.zst next to the input",
     ),
     ok("--check"),
-    no(
-        "--no-check",
-        Effect::Frame,
-        "the XXH64 checksum is part of the frame this build writes (the `hash` feature); dropping \
-         it would be a different frame",
-    ),
+    ok("--no-check"),
     ok("--"),
     // Compression
     ok("--ultra"),
     no(
         "--long",
         Effect::Frame,
-        "long-distance matching changes the window and the parameters, and is not implemented",
+        "--long is not the window alone: it also sets ldmFlag, the reference's long-distance \
+         matcher, and raises the level ceiling as --ultra does. With the window pinned and no LDM \
+         the frame matches the reference only while the input fits the window (verified on 64 KiB, \
+         which is why this is a refusal rather than a wrong frame); above that, LDM finds matches \
+         outside it and the frames diverge - 1 243 243 vs 1 243 525 bytes at level 3 on 8 MB of \
+         text. The window this crate can build also stops at 16 blocks, 2 MiB",
     ),
     ok("--fast"),
     no(
@@ -222,11 +252,7 @@ pub const SUPPORT: &[Support] = &[
     // Decompression
     ok("-l"),
     ok("--test"),
-    no(
-        "-M",
-        Effect::None,
-        "the memory limit is not enforced; a frame needing more already fails on allocation",
-    ),
+    ok("-M"),
     no(
         "--sparse",
         Effect::None,
@@ -299,8 +325,22 @@ pub struct Options {
     pub force: bool,
     /// `--rm`.
     pub remove_source: bool,
+    /// `--[no-]check` and `-C`: whether the frame carries the XXH64 checksum. `None` keeps the
+    /// build's default, which is on when the `hash` feature is compiled in.
+    pub checksum_flag: Option<bool>,
+    /// `--[no-]pass-through`, `None` means "not given", and then the reference's default applies:
+    /// pass-through is on when writing to standard output with `-f`, which is what makes
+    /// `zstdcat file-without-a-frame` print the file unchanged.
+    pub pass_through: Option<bool>,
     /// `-q` count.
     pub quiet: u8,
+    /// `--output-dir-flat`: every output goes into this directory, without the input's own path.
+    pub output_dir: Option<PathBuf>,
+    /// `--exclude-compressed`: skip an input that is already a zstd file.
+    pub exclude_compressed: bool,
+    /// `-M`, `--memory`, `--memlimit*`: the memory ceiling, in bytes, resolved from a 32-bit
+    /// number with the reference's suffixes (`K`, `KB`, `KiB`, `M`, `MB`, `MiB`, `G`, `GB`, `GiB`).
+    pub memory_limit: Option<u32>,
     /// `-v` count.
     pub verbose: u8,
     /// `-r`.
@@ -309,6 +349,9 @@ pub struct Options {
     pub files: Vec<PathBuf>,
     /// Keys accepted with no effect, already worded for the user.
     pub notes: Vec<String>,
+    /// `Warning :` lines, one per key whose value had to be corrected. Kept apart from `notes`
+    /// because the reference gives them a different prefix and a different severity.
+    pub warnings: Vec<String>,
     /// Keys whose effect cannot be delivered, with the effect and the reason.
     pub unsupported: Vec<(&'static str, Effect, &'static str)>,
 }
@@ -323,11 +366,17 @@ impl Default for Options {
             output: None,
             force: false,
             remove_source: false,
+            checksum_flag: None,
+            pass_through: None,
             quiet: 0,
+            output_dir: None,
+            exclude_compressed: false,
+            memory_limit: None,
             verbose: 0,
             recursive: false,
             files: Vec::new(),
             notes: Vec::new(),
+            warnings: Vec::new(),
             unsupported: Vec::new(),
         }
     }
@@ -344,15 +393,51 @@ impl Options {
     }
 }
 
-/// Parse `argv` (without the program name), the way `zstdcli.c` does.
-pub fn parse<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Result<Options, String> {
-    #[cfg(test)]
-    pub fn parse<I: IntoIterator<Item = std::ffi::OsString>>(
-        args: I,
-    ) -> Result<Options, ParseError> {
-        parse_named(std::ffi::OsStr::new("zstd"), args)
+/// The presets the reference applies from its own name, before any argument is read.
+///
+/// `zstdcli.c` does this with `exeNameMatch(programName, ZSTD_ZCAT)` and friends, so a symlink named
+/// `zstdcat` decompresses to standard output without being told to. Scripts and `cli-tests` rely on
+/// it: `zstd-symlinks/zstdcat.sh` invokes the binary by that name and expects the data on stdout.
+///
+/// `unzstd` decompresses and nothing more; `zstdcat`/`zcat`/`gzcat` decompress to stdout, overwrite,
+/// follow links and lower the display level to 1, which is the reference's own preset.
+pub fn apply_name_presets(options: &mut Options, program: &std::ffi::OsStr) {
+    let name = std::path::Path::new(program)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // `exeNameMatch` ignores a trailing `.exe`, which is what makes this work on Windows builds.
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    match name {
+        "unzstd" => options.mode = Mode::Decompress,
+        "zstdcat" | "zcat" | "gzcat" => {
+            options.mode = Mode::Decompress;
+            options.to_stdout = true;
+            options.force = true;
+            // `zstdcat` also enables pass-through, so a file that is not a frame is copied
+            // unchanged instead of being refused.
+            options.pass_through = Some(true);
+            // The reference sets its display level to 1 here, which is one `-q`.
+            options.quiet = options.quiet.max(1);
+        }
+        _ => {}
     }
+}
+
+/// Parse `argv` (without the program name), the way `zstdcli.c` does.
+#[cfg(test)]
+pub fn parse<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Result<Options, ParseError> {
+    parse_named(std::ffi::OsStr::new("zstd"), args)
+}
+
+/// The same parse, with the presets of `program` applied first - the reference's order, where
+/// `exeNameMatch` runs before the argument loop so an explicit argument still wins.
+pub fn parse_named<I: IntoIterator<Item = std::ffi::OsString>>(
+    program: &std::ffi::OsStr,
+    args: I,
+) -> Result<Options, ParseError> {
     let mut options = Options::default();
+    apply_name_presets(&mut options, program);
     let mut args: Vec<std::ffi::OsString> = args.into_iter().collect();
     args.reverse();
     // A stack, so `-o` can take the next argument without an index to thread through.
@@ -392,29 +477,41 @@ pub fn parse<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Result<Opti
 /// reject a number that does not fit (`-5000000000`: `numeric value overflows 32-bit unsigned
 /// int`), and `--fast=200000` is accepted and clamped to 999. Reproducing the corrections keeps a
 /// script that asks for `-99` working; inventing refusals would not.
-fn resolve(options: &mut Options) {
+impl Options {
+    /// `passThrough = prefs->overwrite && !strcmp(dstFileName, stdoutmark)` when the flag was not
+    /// given: the reference passes a non-frame through only when it would have written to standard
+    /// output and is allowed to overwrite.
+    pub fn passes_through(&self) -> bool {
+        self.pass_through.unwrap_or(self.force && self.to_stdout)
+    }
+}
+
+pub fn resolve(options: &mut Options) {
     // The ceilings are checked from the top of the axis down, and `--ultra` decides which one
     // applies: without it 19 is the maximum even if the number says 22 or 99.
+    // The second sentence is the reference's, verbatim, including its trailing space. It is printed
+    // with the `Warning : ` prefix - the odd space before the colon is the reference's too.
+    const SENTENCE: &str =
+        "Specify --ultra to raise the limit to 22 and use --long=31 for maximum \
+        compression. Note that this requires high amounts of memory, and the resulting data might \
+        be rejected by third-party decoders and is therefore only recommended for archival \
+        purposes.";
     match options.level {
         Level::Numeric(level) if level > 19 && !options.ultra => {
             options.level = Level::Numeric(19);
-            note(
-                options,
-                "-#",
-                "compression level higher than max, reduced to 19",
-            );
+            options.warnings.push(format!(
+                "compression level higher than max, reduced to 19. {SENTENCE}"
+            ));
         }
         Level::Numeric(level) if level > 22 => {
             options.level = Level::Numeric(22);
-            note(
-                options,
-                "-#",
-                "compression level higher than max, reduced to 22",
-            );
+            options.warnings.push(format!(
+                "compression level higher than max, reduced to 22. {SENTENCE}"
+            ));
         }
+        // The reference clamps the acceleration silently: `--fast=2000` prints nothing.
         Level::Fast(acceleration) if acceleration > 999 => {
             options.level = Level::Fast(999);
-            note(options, "--fast", "acceleration over 999, reduced to 999");
         }
         _ => {}
     }
@@ -426,16 +523,16 @@ fn apply_long(
     body: &str,
     whole: &str,
     rest: &mut Vec<std::ffi::OsString>,
-) -> Result<(), String> {
+) -> Result<(), ParseError> {
     let (name, value) = match body.split_once('=') {
         Some((name, value)) => (name, Some(value.to_string())),
         None => (body, None),
     };
     let value_or_next =
-        |rest: &mut Vec<std::ffi::OsString>, flag: &str| -> Result<String, String> {
+        |rest: &mut Vec<std::ffi::OsString>, _flag: &str| -> Result<String, ParseError> {
             match rest.pop() {
                 Some(next) => Ok(next.to_string_lossy().into_owned()),
-                None => Err(format!("{flag} needs an argument")),
+                None => Err(ParseError::Fatal("missing command argument ".to_string())),
             }
         };
 
@@ -451,27 +548,81 @@ fn apply_long(
         "verbose" => options.verbose = options.verbose.saturating_add(1),
         "recursive" => options.recursive = true,
         "version" => options.mode = Mode::Version,
-        "help" => options.mode = Mode::Help,
+        "help" => options.mode = Mode::FullHelp,
         "fast" => {
             let acceleration = match &value {
                 Some(raw) => read_number("--fast", raw)?,
                 None => 1,
             };
             if acceleration < 1 {
-                return Err("--fast=0: the acceleration is at least 1".to_string());
+                return Err(ParseError::Incorrect("--fast=0".to_string()));
             }
             options.level = Level::Fast(acceleration);
         }
         "ultra" => options.ultra = true,
         "rm" => options.remove_source = true,
-        "check" => note(options, "--check", "the frame carries an XXH64 checksum"),
-        "no-check" => record(options, "--no-check"),
+        "check" => options.checksum_flag = Some(true),
+        "no-check" => options.checksum_flag = Some(false),
         "test" => options.mode = Mode::Test,
         "long" => record(options, "--long"),
-        "adapt" => record(options, "--adapt"),
+        // `parseAdaptParameters` in `zstdcli.c` accepts `min=` and `max=` and refuses anything else,
+        // so `--adapt=min=1,maxx=2` is an `Incorrect parameter` there rather than a key with no
+        // effect. Validating the spelling here keeps that answer; actually adapting the level per
+        // block is a separate question, recorded as an unsupported key.
+        // `FIO_setPassThroughFlag`: `--pass-through` copies an input that is not a frame as-is,
+        // `--no-pass-through` refuses it. The default is resolved in `Options::passes_through`.
+        // `--memory` and its two aliases: the number carries the reference's suffixes, so `32LB`
+        // is an incorrect parameter and `4G` overflows a 32-bit unsigned int.
+        // `--output-dir-flat`: the reference refuses an empty name with this exact sentence, and
+        // uses the directory for every input without keeping the input's own path.
+        "output-dir-flat" => {
+            let raw = match &value {
+                Some(raw) => raw.clone(),
+                None => value_or_next(rest, "")?,
+            };
+            if raw.is_empty() {
+                return Err(ParseError::Fatal(
+                    "output dir cannot be empty string (did you mean to pass '.' instead?)"
+                        .to_string(),
+                ));
+            }
+            options.output_dir = Some(PathBuf::from(raw));
+        }
+        // Only the refusal of an empty name is reproduced: mirroring the input tree is a separate
+        // behaviour, and a non-empty value stays recorded as unsupported rather than silently
+        // writing files flat.
+        "output-dir-mirror" => {
+            let raw = match &value {
+                Some(raw) => raw.clone(),
+                None => value_or_next(rest, "")?,
+            };
+            if raw.is_empty() {
+                return Err(ParseError::Fatal(
+                    "output dir cannot be empty string (did you mean to pass '.' instead?)"
+                        .to_string(),
+                ));
+            }
+            record(options, "--output-dir-mirror");
+        }
+        "exclude-compressed" => options.exclude_compressed = true,
+        "memory" | "memlimit" | "memlimit-decompress" => {
+            let raw = match &value {
+                Some(raw) => raw.clone(),
+                None => value_or_next(rest, "")?,
+            };
+            options.memory_limit = Some(read_size(&format!("--{name}"), &raw)?);
+        }
+        "pass-through" => options.pass_through = Some(true),
+        "no-pass-through" => options.pass_through = Some(false),
+        "adapt" => {
+            if let Some(raw) = &value {
+                check_adapt_parameters(raw)
+                    .map_err(|()| ParseError::Incorrect(whole.to_string()))?;
+            }
+            record(options, "--adapt");
+        }
         "single-thread" => record(options, "--single-thread"),
         "rsyncable" => record(options, "--rsyncable"),
-        "exclude-compressed" => record(options, "--exclude-compressed"),
         "no-dictID" => record(options, "--no-dictID"),
         "compress-literals" => record(options, "--compress-literals"),
         "no-compress-literals" => record(options, "--no-compress-literals"),
@@ -505,9 +656,19 @@ fn apply_long(
                 record(options, "--format");
             }
         }
-        "filelist" | "output-dir-flat" | "output-dir-mirror" | "train" | "train-cover"
-        | "train-fastcover" | "train-legacy" => record(options, &format!("--{name}")),
-        other => return Err(format!("unknown option --{other}")),
+        // `parseCoverParameters` / `parseFastCoverParameters` accept `k=`, `d=`, `steps=`, `split=`,
+        // `shrink[=#]` (plus `f=` and `accel=` for the fast variant) and refuse anything else, so
+        // `steps32` - a missing `=` - is an `Incorrect parameter` there.
+        "train-cover" | "train-fastcover" => {
+            if let Some(raw) = &value {
+                let fast = name == "train-fastcover";
+                check_cover_parameters(raw, fast)
+                    .map_err(|()| ParseError::Incorrect(whole.to_string()))?;
+            }
+            record(options, &format!("--{name}"));
+        }
+        "filelist" | "train" | "train-legacy" => record(options, &format!("--{name}")),
+        _other => return Err(ParseError::Incorrect(whole.to_string())),
     }
     Ok(())
 }
@@ -516,9 +677,9 @@ fn apply_long(
 fn apply_short(
     options: &mut Options,
     body: &str,
-    whole: &str,
+    _whole: &str,
     rest: &mut Vec<std::ffi::OsString>,
-) -> Result<(), String> {
+) -> Result<(), ParseError> {
     // `-#`: the reference treats a leading digit as the level and nothing else follows.
     if body.starts_with(|c: char| c.is_ascii_digit()) {
         // No range check here: the reference reduces a level that is too high rather than refusing
@@ -530,7 +691,7 @@ fn apply_short(
     let mut chars = body.char_indices().peekable();
     while let Some((index, letter)) = chars.next() {
         // The argument of a key that takes one: the rest of this cluster, or the next argument.
-        let mut take_value = |rest: &mut Vec<std::ffi::OsString>| -> Result<String, String> {
+        let mut take_value = |rest: &mut Vec<std::ffi::OsString>| -> Result<String, ParseError> {
             let tail: String = body[index + letter.len_utf8()..].to_string();
             if !tail.is_empty() {
                 // Consume the cluster: the argument is the rest of it.
@@ -539,13 +700,15 @@ fn apply_short(
             }
             match rest.pop() {
                 Some(next) => Ok(next.to_string_lossy().into_owned()),
-                None => Err(format!("-{letter} needs an argument")),
+                None => Err(ParseError::Fatal("missing command argument ".to_string())),
             }
         };
         match letter {
             'd' => options.mode = Mode::Decompress,
             'z' => options.mode = Mode::Compress,
             'c' => options.to_stdout = true,
+            // `-C` is the reference's short spelling of `--check`; `-c` above is stdout.
+            'C' => options.checksum_flag = Some(true),
             'f' => options.force = true,
             'k' => (), // preserve the source: our behaviour already
             'q' => options.quiet = options.quiet.saturating_add(1),
@@ -556,7 +719,8 @@ fn apply_short(
                 // `-t` is the test mode; `-T#` is the thread count, which is upper case.
                 options.mode = Mode::Test;
             }
-            'h' | 'H' => options.mode = Mode::Help,
+            'h' => options.mode = Mode::Help,
+            'H' => options.mode = Mode::FullHelp,
             'V' => options.mode = Mode::Version,
             'o' => options.output = Some(PathBuf::from(take_value(rest)?)),
             'D' => {
@@ -575,8 +739,7 @@ fn apply_short(
             }
             'M' => {
                 let limit = take_value(rest)?;
-                read_number("-M", &limit)?;
-                record(options, "-M");
+                options.memory_limit = Some(read_size("-M", &limit)?);
             }
             'b' | 'e' | 'i' => {
                 if chars.peek().is_some() {
@@ -587,7 +750,7 @@ fn apply_short(
             }
             'S' => record(options, "-S"),
             'p' => record(options, "--priority"),
-            other => return Err(format!("unknown option -{other} in '{whole}'")),
+            other => return Err(ParseError::Incorrect(format!("-{other}"))),
         }
     }
     Ok(())
@@ -623,14 +786,100 @@ fn note(options: &mut Options, key: &str, what: &str) {
     }
 }
 
-fn read_number(flag: &str, raw: &str) -> Result<i32, String> {
+/// `parseCoverParameters`: `k=`, `d=`, `steps=`, `split=`, `shrink[=#]`, and for the fast variant
+/// `f=` and `accel=`; comma-separated, nothing else.
+fn check_cover_parameters(raw: &str, fast: bool) -> Result<(), ()> {
+    for part in raw.split(',') {
+        if part == "shrink" {
+            continue;
+        }
+        let mut keys: &[&str] = &["k=", "d=", "steps=", "split="];
+        if fast {
+            keys = &["k=", "d=", "f=", "steps=", "split=", "accel="];
+        }
+        if let Some(rest) = part.strip_prefix("shrink=") {
+            rest.parse::<u32>().map_err(|_| ())?;
+            continue;
+        }
+        let rest = keys
+            .iter()
+            .find_map(|key| part.strip_prefix(key))
+            .ok_or(())?;
+        rest.parse::<u32>().map_err(|_| ())?;
+    }
+    Ok(())
+}
+
+/// `parseAdaptParameters`: `min=<n>` and `max=<n>`, comma-separated, nothing else.
+///
+/// Returns `Err(())` for a spelling the reference would refuse - an unknown key such as `maxx`, a
+/// missing `=`, or a value that is not a number.
+fn check_adapt_parameters(raw: &str) -> Result<(), ()> {
+    for part in raw.split(',') {
+        let rest = part
+            .strip_prefix("min=")
+            .or_else(|| part.strip_prefix("max="))
+            .ok_or(())?;
+        rest.parse::<i32>().map_err(|_| ())?;
+    }
+    Ok(())
+}
+
+/// `NEXT_UINT32`'s own message when the suffix is not one of the accepted spellings.
+const SUFFIX_MESSAGE: &str =
+    "only numeric values with optional suffixes K, KB, KiB, M, MB, MiB, G, GB, GiB are allowed ";
+
+/// `readU32FromCharChecked`, suffix rules included: `K`, `KB`, `KiB`, `M`, `MB`, `MiB`, `G`, `GB`,
+/// `GiB`, and nothing else. Uppercase only - the reference does not accept `kb` or `Kb`.
+///
+/// Overflow of the 32-bit accumulator is fatal (`numeric value overflows 32-bit unsigned int`);
+/// a bad suffix is an `Incorrect parameter`. `4G` is the former: 4 << 30 does not fit.
+fn read_size(flag: &str, raw: &str) -> Result<u32, ParseError> {
+    let digits_end = raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
+    let (digits, suffix) = raw.split_at(digits_end);
+    // No digits at all is zero, not an overflow: `readU32FromCharChecked` leaves the accumulator
+    // at zero and lets the suffix check produce the message, so `--memory=hello` is a suffix error.
+    let mut value: u32 = if digits.is_empty() {
+        0
+    } else {
+        digits.parse().map_err(|_| {
+            ParseError::Fatal("numeric value overflows 32-bit unsigned int ".to_string())
+        })?
+    };
+    if !suffix.is_empty() {
+        let (shift, rest) = match suffix.as_bytes()[0] {
+            b'K' => (10, &suffix[1..]),
+            b'M' => (20, &suffix[1..]),
+            b'G' => (30, &suffix[1..]),
+            _ => return Err(ParseError::Fatal(SUFFIX_MESSAGE.to_string())),
+        };
+        // `KiB`, `KB` and the bare letter; `i` may only be followed by `B`, `B` must end it.
+        let rest = rest.strip_prefix('i').unwrap_or(rest);
+        let rest = rest.strip_prefix('B').unwrap_or(rest);
+        if !rest.is_empty() {
+            return Err(ParseError::Fatal(SUFFIX_MESSAGE.to_string()));
+        }
+        if value > (u32::MAX >> shift) {
+            return Err(ParseError::Fatal(
+                "numeric value overflows 32-bit unsigned int ".to_string(),
+            ));
+        }
+        value <<= shift;
+    }
+    let _ = flag;
+    Ok(value)
+}
+
+fn read_number(flag: &str, raw: &str) -> Result<i32, ParseError> {
     // The reference's `readU32FromChar` accepts digits only, and reports an overflow with its own
     // sentence; a suffix like `-19MB` would be a different key there too, so it is not guessed at.
     raw.parse::<i32>().map_err(|error| match error.kind() {
         std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
-            "numeric value overflows 32-bit unsigned int".to_string()
+            ParseError::Fatal("numeric value overflows 32-bit unsigned int ".to_string())
         }
-        _ => format!("{flag}{raw}: expected a number"),
+        // The reference reports a malformed number the way it reports any key it does not accept:
+        // the whole argument, then the usage block.
+        _ => ParseError::Incorrect(format!("{flag}{raw}")),
     })
 }
 

@@ -156,12 +156,7 @@ pub const SUPPORT: &[Support] = &[
     // runs: 1..=22, with 20..=22 needing `--ultra` exactly as in the reference.
     ok("-#"),
     ok("-d"),
-    no(
-        "-D",
-        Effect::Frame,
-        "no dictionary path: the encoder cannot attach one, so a dictionary-compressed frame \
-         would differ",
-    ),
+    ok("-D"),
     ok("-o"),
     ok("-f"),
     ok("--rm"),
@@ -457,6 +452,13 @@ pub struct Options {
     /// pass-through is on when writing to standard output with `-f`, which is what makes
     /// `zstdcat file-without-a-frame` print the file unchanged.
     pub pass_through: Option<bool>,
+    /// `-D FILE`: the dictionary to decompress with. `None` is no dictionary, which the reference
+    /// spells as an absent `dictFileName`.
+    ///
+    /// Kept as a path rather than a loaded `Dictionary` because parsing must not touch the file: a
+    /// run that ends in a usage error should not have opened anything, and the reference reads the
+    /// dictionary in `FIO_loadDecompressDictionary` after the arguments are settled.
+    pub dictionary: Option<PathBuf>,
     /// `-q` count.
     pub quiet: u8,
     /// `--[no-]progress`.
@@ -471,6 +473,9 @@ pub struct Options {
     pub fake_stderr_is_console: bool,
     /// `--output-dir-flat`: every output goes into this directory, without the input's own path.
     pub output_dir: Option<PathBuf>,
+    /// `--output-dir-mirror`: the input's own path is reproduced under this root, so `a/b/x`
+    /// becomes `ROOT/a/b/x.zst`.
+    pub output_dir_mirror: Option<PathBuf>,
     /// `--exclude-compressed`: skip an input that is already a zstd file.
     pub exclude_compressed: bool,
     /// `-M`, `--memory`, `--memlimit*`: the memory ceiling, in bytes, resolved from a 32-bit
@@ -519,7 +524,9 @@ impl Default for Options {
             progress: ProgressSetting::Auto,
             fake_stderr_is_console: false,
             file_count: 0,
+            dictionary: None,
             output_dir: None,
+            output_dir_mirror: None,
             exclude_compressed: false,
             memory_limit: None,
             verbose: 0,
@@ -541,6 +548,8 @@ impl Options {
             .copied()
             .filter(|(_, effect, _)| *effect != Effect::None)
             .collect();
+        // `-D FILE` is honoured on both directions now: the decoder reads dictionaries with `add_dict`,
+        // and the encoder seeds its window with the content and names the id in the header.
         // `-B#` is `--bench`'s chunk size everywhere except a training run, where it is `--split`.
         // The two places cannot be told apart while reading the key, so the answer is decided here,
         // once the whole command line is known.
@@ -812,9 +821,9 @@ fn apply_long(
             }
             options.output_dir = Some(PathBuf::from(raw));
         }
-        // Only the refusal of an empty name is reproduced: mirroring the input tree is a separate
-        // behaviour, and a non-empty value stays recorded as unsupported rather than silently
-        // writing files flat.
+        // `--output-dir-mirror`: the input's own path is reproduced under this root, so `a/b/x`
+        // becomes `ROOT/a/b/x.zst`. The empty name is refused with the same sentence as
+        // `--output-dir-flat`, because both go through `FIO_setOutputDir`.
         "output-dir-mirror" => {
             let raw = match &value {
                 Some(raw) => raw.clone(),
@@ -826,7 +835,7 @@ fn apply_long(
                         .to_string(),
                 ));
             }
-            record(options, "--output-dir-mirror");
+            options.output_dir_mirror = Some(PathBuf::from(raw));
         }
         "exclude-compressed" => options.exclude_compressed = true,
         "memory" | "memlimit" | "memlimit-decompress" => {
@@ -1060,10 +1069,7 @@ fn apply_short(
             'H' => options.mode = Mode::FullHelp,
             'V' => options.mode = Mode::Version,
             'o' => options.output = Some(PathBuf::from(take_value(rest)?)),
-            'D' => {
-                take_value(rest)?;
-                record(options, "-D");
-            }
+            'D' => options.dictionary = Some(PathBuf::from(take_value(rest)?)),
             'T' => {
                 let threads = take_value(rest)?;
                 read_number("-T", &threads)?;

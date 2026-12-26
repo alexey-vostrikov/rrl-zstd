@@ -361,6 +361,12 @@ pub trait Matcher {
     ///
     /// May change after a call to reset with a different compression level
     fn window_size(&self) -> u64;
+
+    /// `ZSTD_loadDictionaryContent`: put a dictionary into the match state as history.
+    ///
+    /// Called once, right after a reset and before the first block, so the first block can find
+    /// matches inside the dictionary. A matcher with no search of its own has nothing to seed.
+    fn seed_dictionary(&mut self, _content: &[u8]) {}
 }
 
 #[derive(PartialEq, Eq, Debug)]

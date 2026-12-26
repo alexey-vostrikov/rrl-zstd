@@ -5,8 +5,13 @@ use crate::decoding::errors::HuffmanTableError;
 use crate::fse::{FSEDecoder, FSETable};
 use alloc::vec::Vec;
 
-/// The Zstandard specification limits the maximum length of a code to 11 bits.
-pub(crate) const MAX_MAX_NUM_BITS: u8 = 11;
+/// `HUF_TABLELOG_MAX` (`lib/common/huf.h:37`): the deepest Huffman table a decoder must accept.
+///
+/// Twelve, not eleven. The *frame* limit for a table we write is 11 - `HUF_TABLELOG_DEFAULT` - but
+/// the reference's decoder accepts up to `HUF_TABLELOG_MAX`, and a dictionary it built can carry a
+/// twelve-deep table. Capping reading at eleven made `dictionaries/golden.sh` fail on
+/// `http-dict-missing-symbols` with `MaxBitsTooHigh { got: 12 }`: a valid dictionary refused.
+pub(crate) const MAX_MAX_NUM_BITS: u8 = 12;
 
 pub struct HuffmanDecoder<'table> {
     table: &'table HuffmanTable,

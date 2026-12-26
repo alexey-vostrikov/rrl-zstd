@@ -348,7 +348,11 @@ impl LdmParams {
         }
         if self.min_match_length == 0 {
             // `ZSTD_btultra` and above halve it: the optimal parser can use shorter long matches.
-            self.min_match_length = if strategy >= 7 {
+            // The threshold is 8, not 7 - `btopt` is 7 and keeps the full length, which is what
+            // `cParams->strategy >= ZSTD_btultra` says. Reading it as "any optimal parser" made
+            // level 16's candidates 32 bytes long where the reference's are 64, and shifted the
+            // frame by 331 bytes on an 8 MiB input.
+            self.min_match_length = if strategy >= 8 {
                 LDM_MIN_MATCH_LENGTH / 2
             } else {
                 LDM_MIN_MATCH_LENGTH

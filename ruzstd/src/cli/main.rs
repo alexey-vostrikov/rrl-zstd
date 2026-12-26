@@ -26,7 +26,7 @@ mod args;
 mod format;
 mod list;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
@@ -34,6 +34,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 use std::time::SystemTime;
 
 use crate::args::{OutputFormat, ProgressSetting};
@@ -182,16 +183,78 @@ fn main() -> ExitCode {
         jobs.retain(|path| !has_frame_suffix(path));
     }
 
-    // One output name cannot serve several files. The check is here rather than before expansion
-    // because `-o x` over a directory that holds one file is legitimate, and that is the case the
-    // reference also accepts; two files would have to be concatenated, and `-o` here does not.
-    if options.output.is_some() && jobs.len() > 1 {
-        eprintln!(
-            "zstd: -o names one output file, and {} inputs were given",
-            jobs.len()
-        );
-        return ExitCode::from(1);
+    // One output name over several inputs is a concatenation, not an error: the reference opens the
+    // destination once and writes every source into it as its own frame, and says so at level 2.
+    // `-o x` over a directory that holds one file stays the ordinary case, which is why this is
+    // checked after expansion rather than before it.
+    let concatenating = options.output.is_some() && jobs.len() > 1;
+    if concatenating {
+        // `FIO_multiFilesConcatWarning` (`fileio.c:1377`), sentences and levels included. The
+        // metadata-loss refusal below is what a script sees when it forgets `-f`.
+        let to_stdout = options.output.as_deref() == Some(Path::new("-"));
+        if options.display_level() >= 2 {
+            match (&options.output, to_stdout) {
+                (_, true) => eprintln!(
+                    "zstd: WARNING: all input files will be processed and concatenated into stdout. "
+                ),
+                (Some(path), false) => eprintln!(
+                    "zstd: WARNING: all input files will be processed and concatenated into a \
+                     single output file: {} ",
+                    path.display()
+                ),
+                (None, false) => {}
+            }
+            eprintln!(
+                "The concatenated output CANNOT regenerate original file names nor directory \
+                 structure. "
+            );
+            if options.remove_source {
+                eprintln!("Since it's a destructive operation, input files will not be removed. ");
+            }
+        }
+        // `--rm` cannot apply: one output cannot stand in for several removed sources.
+        options.remove_source = false;
+
+        if !to_stdout && !options.force {
+            if options.display_level() <= 1 {
+                // `DISPLAYLEVEL(1, ...)` with no `zstd: ` of its own: the reference's DISPLAY macro
+                // does not prefix these two, and a script greps them verbatim.
+                eprintln!(
+                    "Concatenating multiple processed inputs into a single output loses file \
+                     metadata. "
+                );
+                eprintln!("Aborting. ");
+                return ExitCode::from(1);
+            }
+            if jobs.iter().any(|job| job == Path::new("-")) {
+                eprintln!("stdin is an input - not proceeding.");
+                return ExitCode::from(1);
+            }
+            // `UTIL_requireUserConfirmation`: one key, and anything but `y`/`Y` aborts.
+            eprint!("Proceed? (y/n): ");
+            let mut answer = String::new();
+            let _ = io::stdin().read_line(&mut answer);
+            if !answer.trim_start().starts_with(['y', 'Y']) {
+                eprintln!("Aborting... ");
+                return ExitCode::from(1);
+            }
+        }
     }
+    // The shared destination: created once, here, so every frame lands in the same file and the
+    // file's stat carries no single input's (`FIO_openDstFile` is called with `srcFileName = NULL`).
+    let shared_sink: Option<SharedSink> =
+        if concatenating && options.output.as_deref() != Some(Path::new("-")) {
+            let path = options.output.clone().unwrap_or_default();
+            match create_output(&options, None, &path, None, &mut None) {
+                Ok(file) => Some(SharedSink::new(BufWriter::new(file))),
+                Err(error) => {
+                    eprintln!("zstd: {}: {error}", path.display());
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            None
+        };
 
     // `--output-dir-flat` drops the input's directories, so two inputs can want the same output.
     // The reference refuses every file in that case - writing the first and failing on the second
@@ -271,7 +334,8 @@ fn main() -> ExitCode {
                 continue;
             }
         };
-        match run_one(&options, input, source, index) {
+        let shared = shared_sink.clone();
+        match run_one(&options, input, source, index, shared) {
             Ok(counts) => {
                 totals.read += counts.read;
                 totals.written += counts.written;
@@ -287,11 +351,26 @@ fn main() -> ExitCode {
                     }
                     exit_code = exit_code.max(11);
                 } else if options.quiet < 2 {
-                    eprintln!("zstd: {}: {error}", display_name(input));
+                    // Two shapes carry their own `zstd: ` already, in the reference's layout: the
+                    // decoding errors (`%-20s : Decoding error (%u) : %s `) and the output-aliases-
+                    // input refusal. Both are grepped verbatim, so the printer adds nothing.
+                    if error.contains(DECODING_ERROR) || error.starts_with("zstd: ") {
+                        eprintln!("{error}");
+                    } else {
+                        eprintln!("zstd: {}: {error}", display_name(input));
+                    }
                 }
                 failed = true;
             }
         }
+    }
+    // The shared destination closes after the last frame went into it. `FIO_SyncCompressIO_closeDst`
+    // is the reference's step, and a write error there is the run's error, not a per-file one.
+    if let Some(mut writer) = shared_sink {
+        if writer.flush().is_err() {
+            failed = true;
+        }
+        drop(writer);
     }
     report_multiple(&options, processed, totals);
     if failed {
@@ -511,6 +590,12 @@ struct Origin {
     mode: u32,
     modified: Option<SystemTime>,
     size: u64,
+    /// `st_dev`/`st_ino` of the opened source: what `UTIL_isSameFileStat` compares.
+    ///
+    /// Carried rather than re-measured, because by the time the destination is checked the name may
+    /// belong to another file entirely - which is exactly the case the parent-race suite builds.
+    device: u64,
+    inode: u64,
 }
 
 /// A directory held open for the length of one file's run, and the names resolved through it.
@@ -555,6 +640,13 @@ impl PinnedDir {
         Some(Self { dir, path: parent })
     }
 
+    /// The directory descriptor, for `UTIL_utimeInDir`'s `dirfd` argument.
+    fn descriptor(&self) -> i32 {
+        use std::os::unix::io::AsRawFd;
+
+        self.dir.as_raw_fd()
+    }
+
     /// The same name reached through the descriptor: `/proc/self/fd/N/name`.
     ///
     /// A `*at` call would be the obvious spelling and is what the reference uses, but there is no
@@ -571,40 +663,637 @@ impl PinnedDir {
     }
 
     /// Whether `path` names something directly inside the pinned directory.
+    ///
+    /// By spelling that survives a swap, not by identity. Identity was the wrong question here and
+    /// it cost the sentinel in `search-only-parent-race.sh`: the pin holds `work`, the interposer
+    /// replaces `work` with a symlink pointing at `protected/`, and comparing the two directories by
+    /// `st_dev`/`st_ino` then answers "not mine" - so the call fell back to the plain path, which
+    /// follows the symlink and unlinked a file the run never wrote.
+    ///
+    /// The reference asks nothing at all: `UTIL_removeInDir` takes its `dirfd` and the base name.
+    /// The question that has to be answered is only "was this name spelled against the directory I
+    /// pinned", and canonicalising both sides answers it under a swap too, because the pin and the
+    /// name move together when the directory is replaced.
     fn holds(&self, path: &Path) -> bool {
         let parent = match path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
             _ => Path::new("."),
         };
-        parent == self.path
+        if parent == self.path {
+            return true;
+        }
+        match (
+            std::fs::canonicalize(parent),
+            std::fs::canonicalize(&self.path),
+        ) {
+            (Ok(outer), Ok(held)) => outer == held,
+            _ => false,
+        }
     }
 }
 
-/// Create (or truncate) a destination, preferring the pinned directory.
+/// A file written through C's stream, opened the way `FIO_openDstFile` opens one: a descriptor
+/// from `open`, then `fdopen`, and closed with `fclose`.
 ///
-/// `FIO_openDstFile` takes the descriptor of the source's parent and reuses it when the destination
-/// lives in the same directory, which is the default `x` -> `x.zst` case and the one a race aims
-/// at. With `-o` naming another directory the run pins that one instead, still before the file is
-/// created.
-fn create_output(pinned: Option<&PinnedDir>, path: &Path) -> io::Result<File> {
-    if let Some(child) = pinned.and_then(|dir| dir.child(path)) {
-        return File::create(child);
+/// Same reason as `SourceFile`: `parent-race.c` interposes on `fdopen` and `fclose`, and it is
+/// `fclose` that decides when the parent directory is swapped in the `WHEN=close` scenarios. A
+/// port that writes through `File` never calls either, so the interposer stays silent and
+/// `mtime-parent-race.sh` and `search-only-parent-race.sh` cannot see the race they exist for.
+struct OutputFile {
+    stream: *mut core::ffi::c_void,
+    /// What to copy onto the file: `UTIL_setFDStat`'s source stat - mode and owner only.
+    origin: Option<Origin>,
+    /// The directory the destination was created in, kept for the timestamp step.
+    ///
+    /// `UTIL_utimeInDir` runs *after* the close, on `utimensat(dirfd, base, ..., AT_SYMLINK_NOFOLLOW)`,
+    /// which is why the pin has to outlive the stream. Two things follow from that shape, and the
+    /// parent-race suite measures both: a swapped parent cannot move the timestamp (the descriptor
+    /// still names the directory the run wrote into), and a swapped *output* keeps the timestamp on
+    /// the link instead of passing it to the file the link points at.
+    dir: Option<i32>,
+    /// The destination's last path component, for the artefact and for the `dirfd` form of the
+    /// timestamp call.
+    name: Option<std::ffi::CString>,
+    /// The destination as written, used for the timestamp when no directory descriptor was kept.
+    ///
+    /// `utimensat` resolves this against the working directory, which is how `UTIL_utime` behaves
+    /// without an `openat`-capable platform - and the only option when the pin was handed back to
+    /// the caller rather than held here.
+    path: Option<std::ffi::CString>,
+    /// The name the SIGINT handler removes, kept alive for as long as the file is registered.
+    artefact: Option<std::ffi::CString>,
+    /// A descriptor this file owns: a duplicate of the pin's, for a destination whose pin the caller
+    /// takes back. Closed when the file is dropped, after the timestamp step used it.
+    owned_dir: Option<i32>,
+}
+
+extern "C" {
+    fn fdopen(fd: core::ffi::c_int, mode: *const core::ffi::c_char) -> *mut core::ffi::c_void;
+    fn fwrite(
+        buffer: *const core::ffi::c_void,
+        size: usize,
+        count: usize,
+        stream: *mut core::ffi::c_void,
+    ) -> usize;
+    fn fflush(stream: *mut core::ffi::c_void) -> core::ffi::c_int;
+    fn close(fd: core::ffi::c_int) -> core::ffi::c_int;
+    fn dup(fd: core::ffi::c_int) -> core::ffi::c_int;
+    fn fchmod(fd: core::ffi::c_int, mode: u32) -> core::ffi::c_int;
+    fn utimensat(
+        dirfd: core::ffi::c_int,
+        path: *const core::ffi::c_char,
+        times: *const Timespec,
+        flags: core::ffi::c_int,
+    ) -> core::ffi::c_int;
+}
+
+/// `AT_SYMLINK_NOFOLLOW`: the timestamp stays on the name, even when the name became a link.
+const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
+/// `UTIME_NOW`: leave the access time at the moment of the call, as `UTIL_utime` does.
+const UTIME_NOW: i64 = (1 << 30) - 1;
+
+/// `struct timespec`, in the layout Linux uses on every 64-bit target.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+/// `g_artefact` and `g_artefactDir` (`fileio.c:392`): the file a Ctrl-C should remove.
+///
+/// The handler runs asynchronously, so everything it touches is a plain static: the descriptor of
+/// the directory the run pinned and the destination's base name, both already in the form the
+/// syscall wants. Nothing here is a `String` or a `PathBuf`, since allocating inside a signal
+/// handler is not allowed.
+static ARTEFACT: AtomicPtr<core::ffi::c_char> = AtomicPtr::new(std::ptr::null_mut());
+static ARTEFACT_DIR: AtomicI32 = AtomicI32::new(-1);
+/// Whether a file is currently registered, so `clear_artefact` can restore the default disposition.
+static ARTEFACT_SET: AtomicBool = AtomicBool::new(false);
+
+/// `INThandler` (`fileio.c:395`): remove the artefact, then exit 2.
+///
+/// `exit(2)` is the reference's code and `sigint-parent-race.sh` asserts it. The removal goes
+/// through the directory descriptor for the reason the rest of the file-handling suite exists:
+/// the parent may already have been replaced, and the name would then reach a stranger.
+extern "C" fn int_handler(_signal: core::ffi::c_int) {
+    extern "C" {
+        fn unlinkat(
+            dirfd: core::ffi::c_int,
+            path: *const core::ffi::c_char,
+            flags: core::ffi::c_int,
+        ) -> core::ffi::c_int;
+        fn write(fd: core::ffi::c_int, buffer: *const core::ffi::c_void, count: usize) -> isize;
+        fn _exit(status: core::ffi::c_int) -> !;
+        fn signal(sig: core::ffi::c_int, handler: usize) -> usize;
     }
+    const SIGINT: core::ffi::c_int = 2;
+    const SIG_IGN: usize = 1;
+
+    // `signal(sig, SIG_IGN)` first, as the reference does: a second Ctrl-C must not re-enter.
+    // SAFETY: `signal` takes a signal number and a handler; `SIG_IGN` is one of its constants.
+    unsafe {
+        signal(SIGINT, SIG_IGN);
+    }
+    let name = ARTEFACT.load(Ordering::SeqCst);
+    if !name.is_null() {
+        // `UTIL_removeInDir` with an unbound directory (`-1`) resolves the name against the working
+        // directory, which is `AT_FDCWD` to the syscall.
+        let dir = ARTEFACT_DIR.load(Ordering::SeqCst);
+        let dir = if dir < 0 { -100 } else { dir };
+        // SAFETY: the pointer came from a `CString` that is alive until the artefact is cleared, and
+        // `unlinkat` only reads it.
+        unsafe {
+            unlinkat(dir, name, 0);
+        }
+    }
+    // `DISPLAY("\n")`: the reference ends the half-written progress line before exiting.
+    // SAFETY: a one-byte write to stderr; the buffer is a literal with a `'static` lifetime.
+    unsafe {
+        write(2, b"\n".as_ptr().cast(), 1);
+        _exit(2);
+    }
+}
+
+extern "C" {
+    #[link_name = "signal"]
+    fn libc_signal(sig: core::ffi::c_int, handler: usize) -> usize;
+}
+
+/// `signal(2)`, reached through the dynamic linker.
+///
+/// The interposer in `tests/cli-tests/common/parent-race.c` replaces `signal`, and its whole
+/// `sigint` scenario hangs on seeing the CLI install a handler: it raises the signal from inside
+/// that call, after swapping the output's parent. A call bound at link time would never reach it.
+fn signal_handler(sig: core::ffi::c_int, handler: usize) -> usize {
+    extern "C" {
+        fn dlsym(
+            handle: *mut core::ffi::c_void,
+            name: *const core::ffi::c_char,
+        ) -> *mut core::ffi::c_void;
+    }
+    type SignalFn = extern "C" fn(core::ffi::c_int, usize) -> usize;
+
+    // SAFETY: a NUL-terminated symbol name and a null handle are `dlsym`'s contract; the result is
+    // checked before it is called and its signature is libc's `signal`.
+    let resolved = unsafe { dlsym(std::ptr::null_mut(), b"signal\0".as_ptr().cast()) };
+    match unsafe { std::mem::transmute::<*mut core::ffi::c_void, Option<SignalFn>>(resolved) } {
+        // SAFETY: `sig` and `handler` are passed through unchanged.
+        Some(entry) => entry(sig, handler),
+        None => unsafe { libc_signal(sig, handler) },
+    }
+}
+
+/// `addHandler` (`fileio.c:412`): register the output so a Ctrl-C removes it.
+///
+/// Only for a destination that was just created as a regular file - standard output has nothing to
+/// remove, and the reference makes the same exception. The pin's descriptor is passed rather than
+/// the path, so a parent swapped after this point cannot redirect the removal.
+fn add_artefact(dir: Option<i32>, name: &std::ffi::CString) {
+    // The descriptor is `-1` when the pin was handed back rather than held: `UTIL_removeInDir`
+    // still removes the file, resolved against the working directory instead of the descriptor.
+    ARTEFACT_DIR.store(dir.unwrap_or(-1), Ordering::SeqCst);
+    ARTEFACT.store(name.as_ptr().cast_mut(), Ordering::SeqCst);
+    ARTEFACT_SET.store(true, Ordering::SeqCst);
+    // SAFETY: `int_handler` has libc's `signal` signature, and `SIGINT` is 2 on every Linux target
+    // this builds for.
+    signal_handler(2, int_handler as *const () as usize);
+}
+
+/// `clearHandler` (`fileio.c:424`): the output is closed, so a Ctrl-C has nothing to remove.
+fn clear_artefact() {
+    if ARTEFACT_SET.swap(false, Ordering::SeqCst) {
+        // `SIG_DFL` is 0; restoring it means a later Ctrl-C terminates the process as usual.
+        signal_handler(2, 0);
+    }
+    ARTEFACT.store(std::ptr::null_mut(), Ordering::SeqCst);
+    ARTEFACT_DIR.store(-1, Ordering::SeqCst);
+}
+
+impl OutputFile {
+    fn create(
+        opened: &Path,
+        written: &Path,
+        origin: Option<Origin>,
+        dir: Option<i32>,
+        owned_dir: Option<i32>,
+        name: Option<std::ffi::CString>,
+    ) -> io::Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::IntoRawFd;
+
+        // `utimensat` needs the whole name when it has no descriptor to resolve against, and it has
+        // to be the name the user asked for: the `/proc/self/fd/N/...` form stops resolving the
+        // moment the pin behind it is released.
+        let full = std::ffi::CString::new(written.as_os_str().as_bytes()).ok();
+
+        let file = File::create(opened)?;
+        // The descriptor is handed to C, so `File` must not close it on drop.
+        let fd = file.into_raw_fd();
+        // SAFETY: `fd` is a live descriptor and "wb\0" is a valid mode.
+        let stream = unsafe { fdopen(fd, b"wb\0".as_ptr().cast()) };
+        if stream.is_null() {
+            let error = io::Error::last_os_error();
+            // SAFETY: `fd` was not adopted by a stream, so closing it here leaks nothing.
+            unsafe {
+                close(fd);
+            }
+            return Err(error);
+        }
+        // `addHandler`: the artefact is this file, reached through the directory that was pinned
+        // when there is one, and by the name the user gave otherwise. The name lives in the struct,
+        // because the handler reads it from a static long after this function returns.
+        let artefact = if name.is_some() {
+            if dir.is_some() {
+                name.clone()
+            } else {
+                full.clone()
+            }
+        } else {
+            None
+        };
+        let this = Self {
+            stream,
+            origin,
+            dir,
+            name,
+            path: full,
+            artefact,
+            owned_dir,
+        };
+        if let Some(name) = &this.artefact {
+            add_artefact(dir, name);
+        }
+        Ok(this)
+    }
+
+    /// `UTIL_setFDStat`: the source's owner and mode, applied to this descriptor.
+    ///
+    /// No timestamp here - the reference sets that separately, after the close, from the directory
+    /// descriptor. The mode is masked to `0777` as the reference masks it, so a setuid bit on a
+    /// source cannot travel into an archive.
+    fn take_mode_on(fd: i32, origin: &Origin) -> io::Result<()> {
+        if fd < 0 {
+            return Err(io::Error::from_raw_os_error(9));
+        }
+        if unsafe { fchmod(fd, origin.mode & 0o777) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// `UTIL_utimeInDir`: the source's modification time, on the name inside `dir`.
+    ///
+    /// `AT_SYMLINK_NOFOLLOW` is the whole point of the separate step: when the output's name has
+    /// been replaced by a symlink, the reference stamps the link and leaves its target alone, and
+    /// `mtime-parent-race.sh` checks exactly that by keeping a sentinel behind the link.
+    fn take_time_in(dir: Option<i32>, name: &std::ffi::CStr, origin: &Origin) -> io::Result<()> {
+        let Some(modified) = origin.modified else {
+            return Ok(());
+        };
+        let since = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let times = [
+            Timespec {
+                tv_sec: 0,
+                tv_nsec: UTIME_NOW,
+            },
+            Timespec {
+                tv_sec: since.as_secs() as i64,
+                tv_nsec: i64::from(since.subsec_nanos()),
+            },
+        ];
+        let dirfd = dir.unwrap_or(-100); // AT_FDCWD
+        if unsafe { utimensat(dirfd, name.as_ptr(), times.as_ptr(), AT_SYMLINK_NOFOLLOW) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// The descriptor behind the stream, for `take_stat_on`.
+    fn descriptor(&self) -> i32 {
+        // SAFETY: the stream is open for as long as `self` lives.
+        unsafe { fileno(self.stream) }
+    }
+}
+
+impl Write for OutputFile {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        // SAFETY: the source is `buffer.len()` live bytes and the stream is open.
+        let written = unsafe { fwrite(buffer.as_ptr().cast(), 1, buffer.len(), self.stream) };
+        if written == 0 && unsafe { ferror(self.stream) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // SAFETY: the stream is open; `fflush` reports failure through its return value.
+        if unsafe { fflush(self.stream) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OutputFile {
+    fn drop(&mut self) {
+        // `clearHandler()` comes first in `FIO_compressFilename_dstFile`, and before the stat: from
+        // here on a Ctrl-C has nothing to take back, because the run is about to finish the file
+        // rather than abandon it.
+        clear_artefact();
+        // `UTIL_setFDStat` before the close: mode and owner, on the descriptor the run opened. Then
+        // `fflush` as part of `fclose`, then `UTIL_utimeInDir` after it - the order in
+        // `FIO_compressFilename_dstFile`, and the reason the timestamp survives a swap that lands
+        // during the close.
+        if let Some(origin) = &self.origin {
+            if let Err(error) = OutputFile::take_mode_on(self.descriptor(), origin) {
+                eprintln!("zstd: cannot set the mode of the output: {error}");
+            }
+        }
+        // SAFETY: the stream came from `fdopen` in `create` and is closed exactly once, here.
+        unsafe {
+            fclose(self.stream);
+        }
+        if let Some(origin) = &self.origin {
+            let target = if self.dir.is_some() {
+                self.name.as_ref()
+            } else {
+                self.path.as_ref()
+            };
+            if let Some(target) = target {
+                if let Err(error) = OutputFile::take_time_in(self.dir, target, origin) {
+                    eprintln!(
+                        "zstd: cannot set the time of the output: {error} ({})",
+                        target.to_string_lossy()
+                    );
+                }
+            }
+        }
+        if let Some(fd) = self.owned_dir {
+            // SAFETY: the descriptor was duplicated for this file and is closed exactly once.
+            unsafe {
+                close(fd);
+            }
+        }
+    }
+}
+
+/// `UTIL_stat(name, &statbuf)`: does this name resolve to a file right now.
+///
+/// `stat(2)` and not `statx`, because that is the call the reference makes (`util.c`). The symbol is
+/// resolved through the dynamic linker rather than linked as an ordinary call: this build's linker
+/// maps a plain `stat` reference onto glibc's internal `__xstat`, and an interposer that replaces
+/// `stat` — which is how `tests/cli-tests/common/parent-race.c` swaps a parent directory right after
+/// the destination is stat'ed — would never see the call. The reference binary reaches the symbol
+/// through the dynamic table, so a faithful port has to ask the same way.
+fn stat_name(path: &Path) -> bool {
+    extern "C" {
+        fn dlsym(
+            handle: *mut core::ffi::c_void,
+            name: *const core::ffi::c_char,
+        ) -> *mut core::ffi::c_void;
+    }
+    use std::os::unix::ffi::OsStrExt;
+
+    type StatFn =
+        extern "C" fn(*const core::ffi::c_char, *mut core::ffi::c_void) -> core::ffi::c_int;
+    type StatAtFn = extern "C" fn(
+        core::ffi::c_int,
+        *const core::ffi::c_char,
+        *mut core::ffi::c_void,
+        core::ffi::c_int,
+    ) -> core::ffi::c_int;
+
+    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // `struct stat` is 144 bytes on x86_64; 320 covers every Linux layout this builds for.
+    let mut buffer = [0u64; 40];
+    let buffer_ptr = buffer.as_mut_ptr() as *mut core::ffi::c_void;
+
+    // `RTLD_DEFAULT`: the process's own `stat`, interposed or not. glibc grew a real `stat` symbol
+    // only in 2.33; on an older libc the name is absent, and the same question is spelled
+    // `fstatat(AT_FDCWD, name, buf, 0)` - which is how the headers spelled it for years, and which
+    // the interposer also covers.
+    // SAFETY: NUL-terminated symbol names and a null handle are `dlsym`'s own contract; each
+    // resolved pointer is checked before it is called, and both signatures are libc's.
+    let resolved = unsafe { dlsym(std::ptr::null_mut(), b"stat\0".as_ptr().cast()) };
+    if let Some(entry) =
+        unsafe { std::mem::transmute::<*mut core::ffi::c_void, Option<StatFn>>(resolved) }
+    {
+        // SAFETY: `name` is NUL-terminated and the buffer holds a `struct stat`.
+        return entry(name.as_ptr(), buffer_ptr) == 0;
+    }
+    let resolved = unsafe { dlsym(std::ptr::null_mut(), b"fstatat\0".as_ptr().cast()) };
+    if let Some(entry) =
+        unsafe { std::mem::transmute::<*mut core::ffi::c_void, Option<StatAtFn>>(resolved) }
+    {
+        // `AT_FDCWD`: the name is resolved against the working directory, as `stat` resolves it.
+        const AT_FDCWD: core::ffi::c_int = -100;
+        // SAFETY: as above, with the four arguments `fstatat` takes.
+        return entry(AT_FDCWD, name.as_ptr(), buffer_ptr, 0) == 0;
+    }
+
+    // Before glibc 2.33 neither name existed: the headers spelled the same question as `__xstat`,
+    // with a leading `_STAT_VER` argument. `1` is that version on every architecture this builds
+    // for, and it is what `__xstat` in the reference's own libc is called with.
+    type XStatFn = extern "C" fn(
+        core::ffi::c_int,
+        *const core::ffi::c_char,
+        *mut core::ffi::c_void,
+    ) -> core::ffi::c_int;
+    type XStatAtFn = extern "C" fn(
+        core::ffi::c_int,
+        core::ffi::c_int,
+        *const core::ffi::c_char,
+        *mut core::ffi::c_void,
+        core::ffi::c_int,
+    ) -> core::ffi::c_int;
+    const STAT_VER: core::ffi::c_int = 1;
+    let resolved = unsafe { dlsym(std::ptr::null_mut(), b"__xstat\0".as_ptr().cast()) };
+    if let Some(entry) =
+        unsafe { std::mem::transmute::<*mut core::ffi::c_void, Option<XStatFn>>(resolved) }
+    {
+        // SAFETY: the version, a NUL-terminated name and a `struct stat` buffer.
+        return entry(STAT_VER, name.as_ptr(), buffer_ptr) == 0;
+    }
+    let resolved = unsafe { dlsym(std::ptr::null_mut(), b"__fxstatat\0".as_ptr().cast()) };
+    let Some(entry) =
+        (unsafe { std::mem::transmute::<*mut core::ffi::c_void, Option<XStatAtFn>>(resolved) })
+    else {
+        return false;
+    };
+    const AT_FDCWD_OLD: core::ffi::c_int = -100;
+    // SAFETY: as above, with the `__fxstatat` argument list.
+    entry(STAT_VER, AT_FDCWD_OLD, name.as_ptr(), buffer_ptr, 0) == 0
+}
+
+/// `FIO_openDstFile`'s refusal, in its own shape when the destination already exists.
+///
+/// `zstd: %s already exists; not overwritten  ` - two trailing spaces, printed at level 1 by the
+/// opener itself, so the per-file `name: ` prefix the loop would add does not belong on it. A
+/// script that greps the sentence sees it exactly once.
+fn output_error(path: &Path, error: &io::Error) -> String {
+    if error.kind() == io::ErrorKind::AlreadyExists {
+        return format!("zstd: {} already exists; not overwritten  ", path.display());
+    }
+    format!("cannot create {}: {error}", path.display())
+}
+
+/// `FIO_openDstFile`: create the destination, refusing to overwrite an existing one without `-f`.
+///
+/// The order is the reference's and every step of it matters under a swapped parent: the directory
+/// is pinned first, then the name is asked about with `stat`, and only then is the file created
+/// through the descriptor. Pinning after the `stat` would pin the replacement.
+///
+/// `dup(2)`: a second descriptor for the same open file.
+///
+/// Used for a destination whose directory pin the caller takes back for its own use: the copy keeps
+/// the directory reachable for the timestamp and for the SIGINT artefact, which both run later.
+fn dup_fd(fd: i32) -> i32 {
+    // SAFETY: `fd` is an open descriptor owned by the pin.
+    let copy = unsafe { dup(fd) };
+    if copy < 0 {
+        // A pin that cannot be duplicated leaves the name-based path, which is what the reference
+        // does when no descriptor is available at all.
+        return -1;
+    }
+    copy
+}
+
+/// Create the destination, through the pinned directory when there is one.
+fn create_output(
+    options: &Options,
+    pinned: Option<&PinnedDir>,
+    path: &Path,
+    origin: Option<Origin>,
+    own: &mut Option<PinnedDir>,
+) -> io::Result<OutputFile> {
+    let name = path.file_name().map(|name| {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::CString::new(name.as_bytes()).unwrap_or_default()
+    });
     // A destination in another directory gets its own pin, so a swap that lands between this point
-    // and the write does not redirect it either. The pin is bound to a name rather than built
-    // inline: it owns the descriptor the path is resolved through, and dropping it before the
-    // `create` would leave the name dangling - which the summary test caught as an `ENOENT` on a
-    // path that had just been produced.
-    let own = PinnedDir::pin(path);
-    match own.as_ref().and_then(|dir| dir.child(path)) {
-        Some(child) => File::create(child),
-        None => File::create(path),
+    // and the write does not redirect it either. The pin is handed back to the caller for the steps
+    // that happen after the file is closed - the removal of a failed run's partial output, above
+    // all - because re-pinning then would follow the swap and reach the stranger.
+    //
+    // The pin has to be the one that *holds* this name: a destination reached through the source's
+    // directory is the ordinary case, and `-o` into another directory is not that. Taking the
+    // source's pin regardless paired its descriptor with this file's base name, and the timestamp
+    // step then stamped a file that was never written.
+    let own_dir = match pinned {
+        Some(dir) if dir.holds(path) => None,
+        _ => PinnedDir::pin(path),
+    };
+    let holder: Option<&PinnedDir> = match pinned {
+        Some(dir) if own_dir.is_none() => Some(dir),
+        _ => own_dir.as_ref(),
+    };
+    let child = holder.and_then(|dir| dir.child(path));
+
+    // `UTIL_stat(dstFileName, ...)`, then `prefs->overwrite`: the refusal belongs here, where the
+    // reference has it, rather than at the point the name is chosen. It comes before the duplicate
+    // below, so a refused destination leaves no descriptor behind - the suite that runs 64 rejected
+    // inputs under `ulimit -n 32` measures exactly that.
+    if stat_name(path) && !options.force {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} exists; use -f to overwrite", path.display()),
+        ));
+    }
+
+    // The descriptor is only passed when the pin outlives the output. A destination in its own
+    // directory gets a pin the caller may drop, so the descriptor is duplicated: the copy lives as
+    // long as this file does, which is what the timestamp and the SIGINT artefact need.
+    let (descriptor, owned_dir) = match (holder, own_dir.is_none()) {
+        (Some(dir), true) => (Some(dir.descriptor()), None),
+        (Some(dir), false) => {
+            // The duplicate is the one this file owns: closing the pin's own descriptor would leave
+            // the caller holding a pin whose directory is gone.
+            let copy = dup_fd(dir.descriptor());
+            (Some(copy), if copy >= 0 { Some(copy) } else { None })
+        }
+        (None, _) => (None, None),
+    };
+
+    let created = match child {
+        Some(child) => OutputFile::create(&child, path, origin, descriptor, owned_dir, name),
+        None => OutputFile::create(path, path, origin, descriptor, owned_dir, name),
+    };
+    if created.is_ok() {
+        if let Some(dir) = own_dir {
+            *own = Some(dir);
+        }
+    }
+    created
+}
+
+/// The destination that several inputs are concatenated into.
+///
+/// Owned by the run and handed to each job as a cheap handle, so one file is opened once and every
+/// frame is appended to it - which is what `FIO_compressMultipleFilenames` does with the `FILE*` it
+/// opens before its loop. A shared cell rather than a borrow because the jobs run one at a time but
+/// each of them owns its destination for the length of the call, exactly as the source is owned.
+#[derive(Clone)]
+struct SharedSink {
+    inner: Rc<RefCell<Box<dyn Write>>>,
+}
+
+impl SharedSink {
+    fn new<W: Write + 'static>(writer: W) -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(Box::new(writer))),
+        }
+    }
+}
+
+impl Write for SharedSink {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.inner.borrow_mut().write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.borrow_mut().flush()
+    }
+}
+
+/// One job's destination: the run's shared stream when several inputs are concatenated into one
+/// output, a file created here otherwise, or standard output when the console rules allow it.
+///
+/// `FIO_openDstFile` is called once for a concatenation - by `FIO_compressMultipleFilenames`, with
+/// `srcFileName = NULL` - and every source then writes into that same stream. Reaching this with a
+/// shared writer means exactly that, so nothing is created and no stat is transferred: the file
+/// belongs to the run, not to any one input.
+fn sink_for(
+    options: &Options,
+    sink: Option<&Path>,
+    pinned: Option<&PinnedDir>,
+    origin: Option<Origin>,
+    shared: Option<SharedSink>,
+) -> Result<Box<dyn Write>, String> {
+    if let Some(writer) = shared {
+        return Ok(Box::new(writer));
+    }
+    match sink {
+        Some(path) => Ok(Box::new(BufWriter::new(
+            create_output(options, pinned, path, origin, &mut None)
+                .map_err(|error| output_error(path, &error))?,
+        ))),
+        None => {
+            refuse_console(options, true)?;
+            Ok(Box::new(BufWriter::new(io::stdout())))
+        }
     }
 }
 
 /// Everything `FIO_openSrcFile` hands back: the stream, what it says about itself, and the
 /// directory it was reached through.
-///
 /// One struct rather than a tuple, because the three travel together to every later step - the
 /// destination's creation, the mode transfer, and `--rm` - and a tuple that long is unreadable at
 /// the call sites as well as in the signature.
@@ -677,56 +1366,14 @@ fn open_source(options: &Options, input: &Path) -> Result<OpenedSource, String> 
         mode: after.mode(),
         modified: after.modified().ok(),
         size: after.len(),
+        device: after.dev(),
+        inode: after.ino(),
     });
     Ok(OpenedSource {
         reader: Box::new(file),
         origin,
         pinned,
     })
-}
-
-/// `UTIL_setFDStat`: copy the source's permissions and modification time onto the output.
-///
-/// The mode is masked to `0777` because ownership bits are not ours to set: the reference does the
-/// same, and for the same reason - a setuid bit carried over from the source would be a privilege
-/// hole opened by a decompression.
-fn transfer_stat(pinned: Option<&PinnedDir>, path: &Path, origin: &Origin) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-
-    // Reached through the pin when the output lives in the directory that was opened for it, so a
-    // swap landing between the create and this step cannot move the mode onto a stranger.
-    let target = pinned
-        .and_then(|dir| dir.child(path))
-        .unwrap_or_else(|| path.to_path_buf());
-
-    std::fs::set_permissions(
-        &target,
-        std::fs::Permissions::from_mode(origin.mode & 0o777),
-    )
-    .map_err(|error| {
-        format!(
-            "cannot set the mode of {}: {}",
-            path.display(),
-            strerror(&error)
-        )
-    })?;
-    if let Some(modified) = origin.modified {
-        // `UTIL_utimeInDir`: the output is timestamped like the source, so a later run can tell
-        // whether the archive is stale without decompressing it.
-        let file = File::options()
-            .write(true)
-            .open(&target)
-            .map_err(|error| format!("cannot open {}: {}", path.display(), strerror(&error)))?;
-        file.set_times(std::fs::FileTimes::new().set_modified(modified))
-            .map_err(|error| {
-                format!(
-                    "cannot set the time of {}: {}",
-                    path.display(),
-                    strerror(&error)
-                )
-            })?;
-    }
-    Ok(())
 }
 
 /// `SAMPLESIZE_MAX` (`dibio.c:46`): the most one file contributes when it is one sample.
@@ -865,8 +1512,19 @@ fn train(options: &Options, names: &[PathBuf]) -> ExitCode {
         collection.as_slice(),
         collection.len(),
         &mut dictionary,
-        training.max_dict_size,
+        training.max_dict_size.saturating_sub(256),
     );
+    // `ZDICT_finalizeDictionary`: the raw content becomes a *formatted* dictionary, with a magic
+    // and an id. Without the id a frame cannot name which dictionary it needs, which is what
+    // `dictionaries/dictionary-mismatch.sh` checks - the wrong dictionary has to be caught.
+    let dictionary =
+        ruzstd::dictionary::finalize_dictionary(&dictionary, &collection, training.dict_id);
+    // The header costs bytes, so the ceiling is the requested size and the content was cut above.
+    let dictionary = if dictionary.len() > training.max_dict_size {
+        dictionary[..training.max_dict_size].to_vec()
+    } else {
+        dictionary
+    };
 
     let name = options
         .output
@@ -886,12 +1544,89 @@ fn train(options: &Options, names: &[PathBuf]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// A dictionary read from disk, in the two pieces a caller needs: the content that becomes the
+/// window's prefix, and the id a frame header may name.
+struct LoadedDictionary {
+    content: Vec<u8>,
+    id: Option<u32>,
+}
+
+/// Read the file `-D` named.
+///
+/// A file with the dictionary magic (`0xEC30A437`) carries entropy tables and a content prefix; its
+/// id is the one a frame names, which is what makes `dictionaries/dictionary-mismatch.sh` possible -
+/// the wrong dictionary is caught by the id before a byte is decoded. A file without the magic is
+/// *raw content*, which is exactly what this crate's own `--train` writes, and it has no id at all.
+fn load_dictionary(path: &Path) -> Result<LoadedDictionary, String> {
+    use ruzstd::decoding::Dictionary;
+
+    let raw = std::fs::read(path)
+        .map_err(|error| format!("{}: {} ", path.display(), strerror(&error)))?;
+    // `MAGIC_NUM` is `0xEC30A437` little-endian, i.e. these four bytes in file order.
+    if raw.len() >= 4 && raw[..4] == [0x37, 0xA4, 0x30, 0xEC] {
+        // Formatted: the magic promises entropy tables and a content prefix, so a failure here is a
+        // broken file rather than a raw dictionary, and saying so beats decoding nothing.
+        let dictionary = Dictionary::decode_dict(&raw)
+            .map_err(|error| format!("{}: {}", path.display(), error))?;
+        return Ok(LoadedDictionary {
+            id: Some(dictionary.id),
+            content: dictionary.dict_content,
+        });
+    }
+    Ok(LoadedDictionary {
+        content: raw,
+        id: None,
+    })
+}
+
+/// The decoder's view of the same file: a `Dictionary` with whatever tables it carries.
+///
+/// A formatted dictionary keeps its entropy tables, which the decoder uses for the first block when
+/// the frame was written against it; a raw one has none and the frame has to carry its own.
+fn load_dictionary_for_decoder(path: &Path) -> Result<ruzstd::decoding::Dictionary, String> {
+    use ruzstd::decoding::Dictionary;
+
+    let raw = std::fs::read(path)
+        .map_err(|error| format!("{}: {} ", path.display(), strerror(&error)))?;
+    if raw.len() >= 4 && raw[..4] == [0x37, 0xA4, 0x30, 0xEC] {
+        return Dictionary::decode_dict(&raw)
+            .map_err(|error| format!("{}: {}", path.display(), error));
+    }
+    Ok(Dictionary::from_raw_content(raw))
+}
+
+/// `FIO_decompressSrcFile`'s own error shape: `%-20s : Decoding error (%u) : %s `, printed
+/// without the `zstd: ` prefix the generic failures get.
+///
+/// A wrong dictionary is one of these - the reference answers
+/// `files/0.zst : Decoding error (36) : Dictionary mismatch `, and a script greps it - so the
+/// decoder's refusal has to be reworded rather than passed through with its internal text.
+const DECODING_ERROR: &str = " : Decoding error (";
+
+/// The dictionary id a frame asked for and the run did not supply.
+///
+/// `dictionary_wrong`, error code 36 in `zstd_errors.h`.
+const DICTIONARY_WRONG: u32 = 36;
+
+/// `FIO_compressFilename_extRess`'s refusal when the output names the input:
+/// `zstd: Refusing to open an output file which will overwrite the input file ` - no file name, and
+/// a trailing space. `same-file-parent-race.sh` greps it verbatim, so it is carried complete,
+/// including the `zstd: ` prefix, and the printer leaves a message that already has that prefix
+/// alone.
+const OUTPUT_IS_INPUT: &str =
+    "zstd: Refusing to open an output file which will overwrite the input file ";
+
+fn decoding_error(name: &str, code: u32, message: &str) -> String {
+    format!("{name}{DECODING_ERROR}{code}) : {message} ")
+}
+
 /// One input file, or standard input.
 fn run_one(
     options: &Options,
     input: &Path,
     source: OpenedSource,
     index: usize,
+    shared: Option<SharedSink>,
 ) -> Result<Counts, String> {
     let OpenedSource {
         reader,
@@ -928,9 +1663,31 @@ fn run_one(
     };
 
     match options.mode {
-        Mode::Compress => compress(options, input, reader, source_size, origin, pinned, index),
-        Mode::Decompress => decompress(options, input, reader, false, pinned.as_ref()),
-        Mode::Test => decompress(options, input, reader, true, pinned.as_ref()),
+        Mode::Compress => compress(
+            &Job { options, shared },
+            input,
+            reader,
+            source_size,
+            origin,
+            pinned,
+            index,
+        ),
+        Mode::Decompress => decompress(
+            &Job { options, shared },
+            input,
+            reader,
+            false,
+            pinned.as_ref(),
+            origin.as_ref(),
+        ),
+        Mode::Test => decompress(
+            &Job { options, shared },
+            input,
+            reader,
+            true,
+            pinned.as_ref(),
+            origin.as_ref(),
+        ),
         // Unreachable: `main` handles `-l` before it walks the inputs.
         Mode::List => Ok(Counts::default()),
         // Unreachable: `main` handles `--train` before it walks the inputs, because one dictionary
@@ -940,8 +1697,18 @@ fn run_one(
     }
 }
 
+/// One job: the options it runs under, and the destination it may share with the rest of the run.
+///
+/// A struct rather than two more parameters because both travel together into every job - and
+/// because the per-job functions were already at the arity a linter tolerates.
+struct Job<'a> {
+    options: &'a Options,
+    /// `Some` when several inputs are concatenated into one output: the file this job appends to.
+    shared: Option<SharedSink>,
+}
+
 fn compress(
-    options: &Options,
+    job: &Job,
     input: &Path,
     reader: Box<dyn Read>,
     source_size: Option<u64>,
@@ -949,13 +1716,20 @@ fn compress(
     pinned: Option<PinnedDir>,
     index: usize,
 ) -> Result<Counts, String> {
+    let options = job.options;
+    let shared = job.shared.clone();
     let pinned = pinned.as_ref();
     let numeric = options.level.number();
 
     let sink = destination(options, input, true)?;
-    if let Some(path) = &sink {
-        if same_file(input, path) {
-            return Err("the output would be the input; refusing to truncate the source".into());
+    // A shared destination was opened and checked once, by the run that concatenates several inputs
+    // into it: `FIO_compressFilename_srcFile` passes `srcFileName = NULL` for that case, so there is
+    // no name to compare and no second create.
+    if shared.is_none() {
+        if let Some(path) = &sink {
+            if output_is_the_source(pinned, origin.as_ref(), input, path) {
+                return Err(OUTPUT_IS_INPUT.to_string());
+            }
         }
     }
 
@@ -980,16 +1754,7 @@ fn compress(
             .map_err(|error| error.to_string())?
             .compress(&raw);
         let frame = ruzstd::encoding::gzip::wrap(level, &payload, &raw);
-        let mut out: Box<dyn Write> = match &sink {
-            Some(path) => Box::new(BufWriter::new(
-                create_output(pinned, path)
-                    .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
-            )),
-            None => {
-                refuse_console(options, true)?;
-                Box::new(BufWriter::new(io::stdout()))
-            }
-        };
+        let mut out = sink_for(options, sink.as_deref(), pinned, origin, shared.clone())?;
         out.write_all(&frame)
             .map_err(|error| format!("cannot write the output: {error}"))?;
         return Ok(Counts {
@@ -1013,16 +1778,7 @@ fn compress(
         let checksum = options.checksum_flag.unwrap_or(true);
         let frame = ruzstd::encoding::lz4::wrap(&raw, level, checksum, true)
             .map_err(|error| format!("--format=lz4 refused: {error}"))?;
-        let mut out: Box<dyn Write> = match &sink {
-            Some(path) => Box::new(BufWriter::new(
-                create_output(pinned, path)
-                    .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
-            )),
-            None => {
-                refuse_console(options, true)?;
-                Box::new(BufWriter::new(io::stdout()))
-            }
-        };
+        let mut out = sink_for(options, sink.as_deref(), pinned, origin, shared.clone())?;
         out.write_all(&frame)
             .map_err(|error| format!("cannot write the output: {error}"))?;
         return Ok(Counts {
@@ -1043,16 +1799,7 @@ fn compress(
             .read_to_end(&mut raw)
             .map_err(|error| format!("cannot read the input: {error}"))?;
         let frame = ruzstd::encoding::lzma::compress(numeric, plain, &raw)?;
-        let mut out: Box<dyn Write> = match &sink {
-            Some(path) => Box::new(BufWriter::new(
-                create_output(pinned, path)
-                    .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
-            )),
-            None => {
-                refuse_console(options, true)?;
-                Box::new(BufWriter::new(io::stdout()))
-            }
-        };
+        let mut out = sink_for(options, sink.as_deref(), pinned, origin, shared.clone())?;
         out.write_all(&frame)
             .map_err(|error| format!("cannot write the output: {error}"))?;
         return Ok(Counts {
@@ -1068,9 +1815,11 @@ fn compress(
     //
     // The strategy a level runs depends on the source size, so the question can only be asked
     // where the size is known. `fast` and `dfast` run one whole-block pass and have no per-position
-    // loop for long matches to cut into segments, and from `btopt` up the reference feeds them to
-    // the optimal parser as candidates instead of storing them. Neither path is implemented, and
-    // the assertion in `set_long_distance_matching` is the last line of defence behind this.
+    // loop for long matches to cut into segments. Above `btlazy2` the long matches go to the
+    // optimal parser as candidates, and `OptLdm` implements exactly that - but the frame still
+    // differs from the reference's by 16 bytes at level 19 and 331 at level 16 on 8 MiB, so the
+    // refusal stays until the difference is closed. A refusal is honest; a frame that is merely
+    // close is not, because the acceptance for this project is byte equality.
     if options.long.is_some() {
         let strategy =
             CompressionParameters::for_size(CompressionLevel::numeric(numeric), source_size)
@@ -1085,22 +1834,12 @@ fn compress(
         ) {
             return Err(format!(
                 "--long refused: would change the compressed bytes: long-distance matching is not \
-                 implemented for the {strategy:?} search this level uses at this size: fast runs \
-                 one whole-block pass that cannot be cut around a long match, and the optimal \
-                 parsers take long matches as candidates instead of storing them"
+                 yet equal to the reference for the {strategy:?} search this level uses at this \
+                 size; the candidate mechanism exists (`OptLdm`) and the frame still differs"
             ));
         }
     }
-    let target: Box<dyn Write> = match &sink {
-        Some(path) => Box::new(BufWriter::new(
-            create_output(pinned, path)
-                .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
-        )),
-        None => {
-            refuse_console(options, true)?;
-            Box::new(BufWriter::new(io::stdout()))
-        }
-    };
+    let target = sink_for(options, sink.as_deref(), pinned, origin, shared.clone())?;
     // A pledged size of zero means "an empty file", not "unknown": `for_size(Some(0))` lands in the
     // <=16 KB band, where level 12 is `btopt` - so claiming zero for standard input would both pick
     // the wrong row and panic on a level that works everywhere else. Unknown is the `new` path,
@@ -1145,9 +1884,23 @@ fn compress(
     // calls `ZSTD_ps_auto`, and an explicit setting overrides it for the strategies that have a
     // choice - see `CompressionParameters::with_row_match_finder`.
     compressor.set_row_match_finder(options.row_match_finder);
+    // `-D` on compression: the dictionary's content becomes the window's prefix, so the first block
+    // already finds matches inside it, and its id goes into the header when it has one.
+    if let Some(path) = &options.dictionary {
+        let dictionary = load_dictionary(path)?;
+        compressor.set_dictionary(dictionary.content, dictionary.id);
+    }
     let read_count = Rc::new(Cell::new(0u64));
     let written_count = Rc::new(Cell::new(0u64));
-    compressor.set_source(Counting::new(reader, Rc::clone(&read_count)));
+    // The source is held behind a switch so the run can close it at the reference's point in the
+    // sequence - after the destination, before `--rm`. `FIO_removeSrcFile` runs on a closed source,
+    // and the parent-race interposer fires on that `fclose`; removing first would make its `stat`
+    // fail and the swap would never happen.
+    let source_cell = Rc::new(RefCell::new(Some(Box::new(Counting::new(
+        reader,
+        Rc::clone(&read_count),
+    )) as Box<dyn Read>)));
+    compressor.set_source(SourceHandle::new(Rc::clone(&source_cell)));
     let mut target = Counting::new(target, Rc::clone(&written_count));
     compressor.set_drain(&mut target);
     compressor.compress();
@@ -1155,13 +1908,10 @@ fn compress(
         .flush()
         .map_err(|error| format!("cannot flush: {error}"))?;
     drop(target);
+    *source_cell.borrow_mut() = None;
 
-    // `UTIL_setFDStat`: the destination takes the source's mode and modification time. Only when the
-    // source is a regular file and the sink is a real file, which is the reference's `transferStat` -
-    // standard input has no mode to copy, and standard output cannot carry one.
-    if let (Some(path), Some(origin)) = (&sink, origin) {
-        transfer_stat(pinned, path, &origin)?;
-    }
+    // `UTIL_setFDStat` has already run: the destination took the source's mode and modification
+    // time on its own descriptor, inside `OutputFile::drop` and before `fclose`.
 
     let read = read_count.get();
     let produced = written_count.get();
@@ -1186,6 +1936,33 @@ fn compress(
         read,
         written: produced,
     })
+}
+
+/// A source the run can close before it finishes.
+///
+/// The reader lives behind a shared cell so the compressor's ownership does not decide when the
+/// file closes. `FIO_removeSrcFile` in the reference runs on a source that is already closed, and
+/// `--rm` under a swapped parent depends on that order: the interposer fires on the source's
+/// `fclose`, and a source removed first has no name left to stat.
+struct SourceHandle {
+    cell: Rc<RefCell<Option<Box<dyn Read>>>>,
+}
+
+impl SourceHandle {
+    fn new(cell: Rc<RefCell<Option<Box<dyn Read>>>>) -> Self {
+        Self { cell }
+    }
+}
+
+impl Read for SourceHandle {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut slot = self.cell.borrow_mut();
+        match slot.as_mut() {
+            Some(reader) => reader.read(buffer),
+            // Closed on purpose: the run is finished with it, so it reads as end of input.
+            None => Ok(0),
+        }
+    }
 }
 
 /// A stream that counts the bytes passing through it.
@@ -1225,28 +2002,74 @@ impl<W: Write> Write for Counting<W> {
     }
 }
 
+/// Where the destination went, and the directory it was created in.
+///
+/// Kept together because the failure path needs both: the name to remove, and the pin that still
+/// names the directory the run wrote into after a swap has moved the path.
+#[derive(Default)]
+struct PlacedSink {
+    path: Option<PathBuf>,
+    pin: Option<PinnedDir>,
+}
+
 /// Decode, to a file or to the sink. `test_only` is `--test`: the output goes nowhere and the
 /// checksum is compared, which is the whole point of the mode.
 fn decompress(
-    options: &Options,
+    job: &Job,
     input: &Path,
     reader: Box<dyn Read>,
     test_only: bool,
     pinned: Option<&PinnedDir>,
+    origin: Option<&Origin>,
 ) -> Result<Counts, String> {
+    let mut placed = PlacedSink::default();
+    let outcome = decompress_inner(job, input, reader, test_only, pinned, origin, &mut placed);
+    // `FIO_removeFile` after a failed decode: the reference removes the partial output it created,
+    // and removes it *in the directory it wrote it in* - `dst-rm-parent-race.sh` swaps that
+    // directory for a symlink during the close, and a removal by name would fall on the file the
+    // symlink points at. The pin is the one `create_output` made, not a fresh one: a fresh pin would
+    // resolve the swapped name and reach the stranger.
+    if outcome.is_err() {
+        if let Some(path) = &placed.path {
+            let target = placed
+                .pin
+                .as_ref()
+                .or(pinned)
+                .and_then(|dir| dir.child(path))
+                .unwrap_or_else(|| path.to_path_buf());
+            let _ = std::fs::remove_file(&target);
+        }
+    }
+    outcome
+}
+
+fn decompress_inner(
+    job: &Job,
+    input: &Path,
+    reader: Box<dyn Read>,
+    test_only: bool,
+    pinned: Option<&PinnedDir>,
+    origin: Option<&Origin>,
+    placed: &mut PlacedSink,
+) -> Result<Counts, String> {
+    let options = job.options;
+    let shared = job.shared.clone();
     // The destination is resolved once: asking twice would create the file twice, and the second
     // answer could differ from the first.
     let sink = if test_only {
         None
+    } else if shared.is_some() {
+        // The concatenating run opened and checked the destination itself; this job only writes
+        // into it, and it owns none of it (`FIO_decompressDstFile` with a shared `dstFile`).
+        destination(options, input, false)?
     } else {
         let sink = destination(options, input, false)?;
         if let Some(path) = &sink {
-            if same_file(input, path) {
-                return Err(
-                    "the output would be the input; refusing to truncate the source".into(),
-                );
+            if output_is_the_source(pinned, origin, input, path) {
+                return Err(OUTPUT_IS_INPUT.to_string());
             }
         }
+        placed.path = sink.clone();
         sink
     };
     let mut reader = BufReader::new(reader);
@@ -1272,7 +2095,7 @@ fn decompress(
     // `unknown header`, unless pass-through is on, in which case there is nothing to fail about.
     if head.len() < 4 && detected == Detected::Unknown {
         if passes_through && !test_only {
-            let mut target = open_sink(options, sink.as_deref(), pinned)?;
+            let mut target = open_sink(options, sink.as_deref(), pinned, shared.clone())?;
             io::copy(&mut reader, &mut target).map_err(|error| format!("cannot copy: {error}"))?;
             target
                 .flush()
@@ -1332,7 +2155,7 @@ fn decompress(
             // `FIO_passThrough`: an input this build cannot read is copied unchanged when -f asked
             // for it, and refused with the reference's own wording otherwise.
             if passes_through && !test_only {
-                let mut target = open_sink(options, sink.as_deref(), pinned)?;
+                let mut target = open_sink(options, sink.as_deref(), pinned, shared.clone())?;
                 io::copy(&mut reader, &mut target)
                     .map_err(|error| format!("cannot copy: {error}"))?;
                 target
@@ -1345,19 +2168,30 @@ fn decompress(
         Detected::Zstd => {}
     }
 
-    let mut target: Box<dyn Write> = match &sink {
-        Some(path) => Box::new(BufWriter::new(
-            create_output(pinned, path)
-                .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
-        )),
-        None if test_only => Box::new(io::sink()),
-        None => {
-            refuse_console(options, false)?;
-            Box::new(BufWriter::new(io::stdout()))
-        }
+    let mut target: Box<dyn Write> = match shared {
+        Some(writer) => Box::new(writer),
+        None => match &sink {
+            Some(path) => Box::new(BufWriter::new(
+                create_output(options, pinned, path, origin.cloned(), &mut placed.pin)
+                    .map_err(|error| output_error(path, &error))?,
+            )),
+            None if test_only => Box::new(io::sink()),
+            None => {
+                refuse_console(options, false)?;
+                Box::new(BufWriter::new(io::stdout()))
+            }
+        },
     };
 
     let mut decoder = FrameDecoder::new();
+    // `-D`: `FIO_loadDecompressDictionary` + `ZSTD_DCtx_loadDictionary`. Loaded before the first
+    // frame is initialised, because `FrameDecoder::reset` looks the dictionary up by the id the
+    // frame header names - attaching it later would mean the first frame decoded without it.
+    if let Some(path) = &options.dictionary {
+        decoder
+            .add_dict(load_dictionary_for_decoder(path)?)
+            .map_err(|error| format!("{} : Decoding error : {error} ", path.display()))?;
+    }
     // `FIO_setMemLimit` -> `ZSTD_DCtx_setMaxWindowSize`: the ceiling is on the frame's window, and
     // the reference reports it as `Window size larger than maximum : <requested> > <max>`.
     if let Some(limit) = options.memory_limit {
@@ -1418,6 +2252,15 @@ fn decompress(
                         input.display()
                     ));
                 }
+                Err(FrameDecoderError::DictNotProvided { .. }) => {
+                    // A dictionary this run did not supply. The reference says `Dictionary mismatch`
+                    // and gives it its own shape, which the `dictionaries/*` scripts grep.
+                    return Err(decoding_error(
+                        &input.display().to_string(),
+                        DICTIONARY_WRONG,
+                        "Dictionary mismatch",
+                    ));
+                }
                 Err(error) => return Err(format!("not a zstd frame: {error}")),
             };
             written += io::copy(&mut stream, &mut target)
@@ -1440,6 +2283,11 @@ fn decompress(
         .flush()
         .map_err(|error| format!("cannot flush: {error}"))?;
     drop(target);
+
+    // `UTIL_setFDStat` on the decompression side too: `FIO_decompressDstFile` transfers the source's
+    // mode and time exactly as the compression side does, and a script that compares a frame with
+    // its decoded output expects them to agree (`mtime-parent-race.sh` does, and measured a decoded
+    // file left at the current time before this).
 
     // `DISPLAY_SUMMARY("%-20s: %llu bytes \n", ...)`: the byte count, not a frame count. `-t` prints
     // the same line as a real decompression, which is how a script can compare the two runs.
@@ -1575,11 +2423,15 @@ fn open_sink(
     options: &Options,
     sink: Option<&Path>,
     pinned: Option<&PinnedDir>,
+    shared: Option<SharedSink>,
 ) -> Result<Box<dyn Write>, String> {
+    if let Some(writer) = shared {
+        return Ok(Box::new(writer));
+    }
     match sink {
         Some(path) => Ok(Box::new(BufWriter::new(
-            create_output(pinned, path)
-                .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
+            create_output(options, pinned, path, None, &mut None)
+                .map_err(|error| output_error(path, &error))?,
         ))),
         None => {
             refuse_console(options, false)?;
@@ -1611,8 +2463,8 @@ fn write_decoded(
     let written = decoded.len() as u64;
     let mut target: Box<dyn Write> = match sink {
         Some(path) => Box::new(BufWriter::new(
-            create_output(pinned, path)
-                .map_err(|error| format!("cannot create {}: {error}", path.display()))?,
+            create_output(options, pinned, path, None, &mut None)
+                .map_err(|error| output_error(path, &error))?,
         )),
         None => {
             refuse_console(options, false)?;
@@ -1678,7 +2530,7 @@ fn destination(
         return Ok(None);
     }
     if let Some(path) = &options.output {
-        return overwrite_check(options, path).map(Some);
+        return Ok(Some(path.clone()));
     }
     // Standard input with no `-o` goes to standard output, as in the reference.
     if input == Path::new("-") {
@@ -1701,51 +2553,117 @@ fn destination(
     };
     // `--output-dir-flat`: the reference keeps only the file name, dropping the input's own
     // directories, so `d1/x` and `d2/x` both want `out/x.zst` - a collision the caller refuses.
-    let path = match &options.output_dir {
-        Some(dir) => match named.file_name() {
+    // `--output-dir-mirror` keeps the path instead, so the two land in different directories.
+    let path = match (&options.output_dir, &options.output_dir_mirror) {
+        (_, Some(root)) => {
+            let dir = mirrored_dir(root, input)?;
+            std::fs::create_dir_all(&dir)
+                .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+            match named.file_name() {
+                Some(name) => dir.join(name),
+                None => dir.join(&named),
+            }
+        }
+        (Some(dir), None) => match named.file_name() {
             Some(name) => dir.join(name),
             None => named,
         },
-        None => named,
+        (None, None) => named,
     };
-    overwrite_check(options, &path).map(Some)
+    Ok(Some(path))
 }
 
-fn overwrite_check(options: &Options, path: &Path) -> Result<PathBuf, String> {
-    if path.exists() && !options.force {
-        return Err(format!("{} exists; use -f to overwrite", path.display()));
+/// `UTIL_createMirroredDestDirName`: the input's own directory, under `root`.
+///
+/// `trimPath` removes one leading `./` and then one leading `/`, which is what makes the absolute
+/// form land under `ROOT/tmp/...` rather than at the filesystem root - `directory-mirror.sh`
+/// exercises all three spellings (`src/x`, `./src/x`, `/abs/src/x`).
+///
+/// A name with a `..` component is refused rather than written somewhere outside the root: the
+/// reference's `isFileNameValidForMirroredOutput` refuses it, and `FIO_compressMultipleFilenames`
+/// prints `zstd: --output-dir-mirror cannot compress '%s' into '%s'` and marks the run failed.
+fn mirrored_dir(root: &Path, input: &Path) -> Result<PathBuf, String> {
+    let text = input.to_string_lossy();
+    if text.split('/').any(|part| part == "..") {
+        return Err(format!(
+            "zstd: --output-dir-mirror cannot compress '{}' into '{}'",
+            text,
+            root.display()
+        ));
     }
-    Ok(path.to_path_buf())
+    let trimmed = text.strip_prefix("./").unwrap_or(&text);
+    let trimmed = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    let trimmed = Path::new(trimmed);
+    let parent = match trimmed.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    Ok(root.join(parent))
 }
 
-/// The input must never be the output, with or without `-f`.
+/// The input must never be the output, with or without `-f` - `FIO_openDstFile`'s identity check.
 ///
 /// `-fo tmp tmp` truncates the source before a byte is read, and the frame written is then the
 /// compression of nothing. The reference refuses it (`playTests.sh`: "zstd compression overwrote
 /// the input file"), and `-f` does not make it acceptable - it is not an overwrite question, it is
 /// the input disappearing.
+///
+/// The answer comes from `UTIL_isSameFileStat`: the source's `fstat` identity against
+/// `UTIL_statInDir(dir, dst)`, where `dir` is the directory opened before any name was resolved.
+/// Comparing paths instead is what the parent-race scripts exist to break: once `work` is replaced
+/// by a symlink, `work/job` and `work/alias` no longer name the files the run is working on, and a
+/// path comparison says "different" for one inode. Measured both ways.
+fn output_is_the_source(
+    pinned: Option<&PinnedDir>,
+    origin: Option<&Origin>,
+    input: &Path,
+    output: &Path,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    if let Some(origin) = origin {
+        // The destination's own name, or the same name through the pinned directory: whichever
+        // exists is the file that would be opened, so its identity is what decides.
+        let through_pin = pinned.and_then(|dir| dir.child(output));
+        for candidate in through_pin.iter().map(PathBuf::as_path).chain([output]) {
+            if let Ok(destination) = std::fs::metadata(candidate) {
+                return destination.dev() == origin.device && destination.ino() == origin.inode;
+            }
+        }
+    }
+    same_file(input, output)
+}
+
 fn same_file(input: &Path, output: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
     if input == Path::new("-") {
         return false;
     }
     if input == output {
         return true;
     }
-    match (std::fs::canonicalize(input), std::fs::canonicalize(output)) {
-        (Ok(input), Ok(output)) => input == output,
-        // The output usually does not exist yet; comparing the parent's canonical form plus the
-        // file name catches `./tmp` against `tmp`.
-        _ => match (input.parent(), output.parent(), output.file_name()) {
-            (Some(left), Some(right), Some(name)) => {
-                match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
-                    (Ok(left), Ok(right)) => {
-                        left.join(input.file_name().unwrap_or_default()) == right.join(name)
-                    }
-                    _ => false,
+    // `UTIL_isSameFileStat`: `st_dev` and `st_ino`, not the names. Comparing canonical paths was
+    // wrong twice: it missed a hard link (`job` and `alias` share an inode and no path), and for
+    // the same reason it could not see a symlink pointing back at the input. Measured:
+    // `zstd -f -o alias job` with `alias` hard-linked to `job` truncated the source and exited 0.
+    if let (Ok(input), Ok(output)) = (std::fs::metadata(input), std::fs::metadata(output)) {
+        if input.dev() == output.dev() && input.ino() == output.ino() {
+            return true;
+        }
+    }
+    // The output usually does not exist yet, and then no identity can be compared; the name is all
+    // there is. Resolving both parents catches `./tmp` against `tmp`.
+    match (input.parent(), output.parent(), output.file_name()) {
+        (Some(left), Some(right), Some(name)) => {
+            match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+                (Ok(left), Ok(right)) => {
+                    left.join(input.file_name().unwrap_or_default()) == right.join(name)
                 }
+                _ => false,
             }
-            _ => false,
-        },
+        }
+        _ => false,
     }
 }
 

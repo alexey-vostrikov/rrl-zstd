@@ -1461,6 +1461,44 @@ mod tests {
         assert_eq!(row.with_overrides(&three, Some(100_000)).min_match, 3);
     }
 
+    /// The clamp follows the strategy the user asked for, not the one the level's row names.
+    ///
+    /// `ZSTD_getCParamsFromCCtxParams` pastes every override over the row and each match finder
+    /// clamps `minMatch` when it runs, so the effective bound always belongs to the final
+    /// strategy. Applying our clamp before the `strategy` override read level 3's `dfast` row
+    /// (4..=7) and let a requested 7 through to `btopt`, which hashes six bytes.
+    ///
+    /// Measured on 1 MiB of `datagen -s3` at the default level: the reference writes 314 783
+    /// bytes for both `--zstd=mml=7,strategy=7` and `--zstd=mml=6,strategy=7` (byte-identical
+    /// frames), while this port wrote 312 733 for the first before the reorder.
+    #[test]
+    fn min_match_is_clamped_by_the_overridden_strategy() {
+        let level_three =
+            CompressionParameters::for_size(CompressionLevel::numeric(3), Some(1 << 20));
+        assert_eq!(level_three.strategy, Strategy::DFast);
+        let opt = CompressionParameterOverrides {
+            min_match: Some(7),
+            strategy: Some(7),
+            ..CompressionParameterOverrides::default()
+        };
+        let resolved = level_three.with_overrides(&opt, Some(1 << 20));
+        assert_eq!(resolved.strategy, Strategy::BtOpt);
+        assert_eq!(resolved.min_match, 6);
+
+        // And the other direction: an optimal row moved onto `fast` keeps the 7 its finder reads.
+        let level_sixteen =
+            CompressionParameters::for_size(CompressionLevel::numeric(16), Some(1 << 20));
+        assert_eq!(level_sixteen.strategy, Strategy::BtOpt);
+        let fast = CompressionParameterOverrides {
+            min_match: Some(7),
+            strategy: Some(1),
+            ..CompressionParameterOverrides::default()
+        };
+        let resolved = level_sixteen.with_overrides(&fast, Some(1 << 20));
+        assert_eq!(resolved.strategy, Strategy::Fast);
+        assert_eq!(resolved.min_match, 7);
+    }
+
     /// `fast` and `dfast` use `minMatch` as their hash key length and accept the whole 4..=7
     /// range: `-3 --zstd=mml=7` is 32 931 bytes against 31 762 at the row's 5.
     #[test]
@@ -1476,6 +1514,84 @@ mod tests {
             ..CompressionParameterOverrides::default()
         };
         assert_eq!(row.with_overrides(&short, Some(100_000)).min_match, 4);
+    }
+
+    /// `--show-default-cparams`'s numbers, against the reference's own output.
+    ///
+    /// Captured with `/ref/build-mt/zstd --show-default-cparams` on `datagen -g1000000 -s3` (and
+    /// a 70 000-byte dictionary for the last case), which is the only oracle for this diagnostic:
+    /// the crate's `window_log` is counted in 128 KiB blocks and reports 17 for a source the
+    /// reference answers with 16, so reusing it here would print a different table.
+    #[test]
+    fn default_cparams_match_the_reference() {
+        let level_three = default_parameters(3, Some(1_000_000), 0);
+        assert_eq!(
+            level_three,
+            DefaultParameters {
+                window_log: 20,
+                chain_log: 16,
+                hash_log: 17,
+                search_log: 1,
+                min_match: 5,
+                target_length: 0,
+                strategy: 2,
+            }
+        );
+        let level_nineteen = default_parameters(19, Some(1_000_000), 0);
+        assert_eq!(
+            level_nineteen,
+            DefaultParameters {
+                window_log: 20,
+                chain_log: 21,
+                hash_log: 21,
+                search_log: 7,
+                min_match: 3,
+                target_length: 256,
+                strategy: 9,
+            }
+        );
+        // A dictionary moves the window to the log of source plus dictionary, but not the band:
+        // 1 070 000 bytes is still the "default" row, whose 21-bit window now just fits.
+        assert_eq!(
+            default_parameters(3, Some(1_000_000), 70_000),
+            DefaultParameters {
+                window_log: 21,
+                chain_log: 16,
+                hash_log: 17,
+                search_log: 1,
+                min_match: 5,
+                target_length: 0,
+                strategy: 2,
+            }
+        );
+        // Unknown size keeps the row's window and tables: `zstd --show-default-cparams -` prints
+        // 21/16/17/1/5/0/dfast.
+        assert_eq!(
+            default_parameters(3, None, 0),
+            DefaultParameters {
+                window_log: 21,
+                chain_log: 16,
+                hash_log: 17,
+                search_log: 1,
+                min_match: 5,
+                target_length: 0,
+                strategy: 2,
+            }
+        );
+        // A 70 000-byte file is the <=128 KB row, window 17 above the 16 the block count reports.
+        assert_eq!(
+            default_parameters(3, Some(70_000), 0),
+            DefaultParameters {
+                window_log: 17,
+                chain_log: 15,
+                hash_log: 16,
+                search_log: 2,
+                min_match: 5,
+                target_length: 0,
+                strategy: 2,
+            }
+        );
+        assert_eq!(level_three.strategy_name(), "ZSTD_dfast");
     }
 
     /// The table, spelled out. `from_level` is a transcription of what the encoder did before this

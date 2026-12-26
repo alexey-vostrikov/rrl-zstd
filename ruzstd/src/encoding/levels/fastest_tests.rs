@@ -69,6 +69,28 @@ fn block_types_are_chosen_per_block() {
     assert_eq!(decoded, data, "the frame does not decode to its input");
 }
 
+#[test]
+fn the_block_splitter_still_chooses_rle_for_a_zero_run() {
+    let block = 128 * 1024;
+    // One byte past two blocks: the frame must not end on a block boundary here, or the empty
+    // trailing block would be the thing under test instead of the RLE decision.
+    let data = core::iter::repeat_n(0u8, 2 * block + 1).collect::<Vec<_>>();
+    let frame = compress_to_vec(data.as_slice(), CompressionLevel::numeric(19));
+    let kinds = block_types(&frame);
+
+    assert_eq!(
+        kinds,
+        [BlockKind::Compressed, BlockKind::Rle, BlockKind::Raw],
+        "the first block stays compressed, the zero run after it is RLE, and the one-byte tail is raw"
+    );
+
+    extern crate std;
+    use std::io::Read;
+    let mut decoded = Vec::new();
+    let mut decoder = crate::decoding::StreamingDecoder::new(frame.as_slice()).unwrap();
+    decoder.read_to_end(&mut decoded).unwrap();
+    assert_eq!(decoded, data, "the frame does not decode to its input");
+}
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum BlockKind {
     Raw,
@@ -165,5 +187,18 @@ fn an_all_equal_block_below_seven_bytes_is_raw() {
             Some(&BlockKind::Rle),
             "a {tail}-byte equal tail must be RLE, got {kinds:?}"
         );
+    }
+}
+#[test]
+fn the_rle_check_agrees_with_bytewise_over_every_length_and_position() {
+    for len in 0..=40usize {
+        let equal = alloc::vec![7u8; len];
+        assert!(is_rle(&equal), "length {} of one byte is RLE", len);
+        for at in 0..len {
+            let mut broken = equal.clone();
+            broken[at] = broken[at].wrapping_add(1);
+            let bytewise = broken.iter().all(|&byte| byte == broken[0]);
+            assert_eq!(is_rle(&broken), bytewise, "length {}, byte {}", len, at);
+        }
     }
 }

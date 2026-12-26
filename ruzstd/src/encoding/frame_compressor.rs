@@ -334,17 +334,34 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         {
             self.hasher = XxHash64::with_seed(0);
         }
+        // The reference: `singleSegment = contentSizeFlag && (windowSize >= pledgedSrcSize)`, and
+        // then the window descriptor is omitted because the window *is* the content. For a small
+        // input that is a shorter header and, more to the point, the same header the reference
+        // writes - ours differed on every source smaller than its own window.
+        let single_segment = self
+            .state
+            .src_size
+            .is_some_and(|size| size <= self.state.matcher.window_size());
         let source = self.uncompressed_data.as_mut().unwrap();
         let drain = self.compressed_data.as_mut().unwrap();
         // As the frame is compressed, it's stored here
         let output: &mut Vec<u8> = &mut Vec::with_capacity(1024 * 130);
         // First write the frame header
         let header = FrameHeader {
-            frame_content_size: None,
-            single_segment: false,
+            // The pledged size, when the caller gave one. Leaving it out was wrong twice over: a
+            // decoder cannot size its output buffer from the header, and the frame differed from
+            // the reference's in its very first field - the reference writes `0x84` (a four-byte
+            // content size) where this wrote `0x04`. Streaming callers still get no field, because
+            // they genuinely do not know the size.
+            frame_content_size: self.state.src_size,
+            single_segment,
             content_checksum: cfg!(feature = "hash"),
             dictionary_id: None,
-            window_size: Some(self.state.matcher.window_size()),
+            window_size: if single_segment {
+                None
+            } else {
+                Some(self.state.matcher.window_size())
+            },
         };
         header.serialize(output);
         // Now compress block by block

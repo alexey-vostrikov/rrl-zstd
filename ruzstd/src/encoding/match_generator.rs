@@ -19,6 +19,17 @@ use super::Sequence;
 /// it rather than repeating the number.
 pub(crate) const MIN_MATCH_LEN: usize = 5;
 
+/// Shortest match the lazy loops accept, whatever `minMatch` the row carries.
+///
+/// The reference separates the two ideas: `minMatch` (`mls`) is the length of the hash key, while
+/// the loop's own floor is four - `if (matchLength < 4) { ip += ...; continue; }` in
+/// `ZSTD_compressBlock_lazy_generic`, with `MINMATCH` 3 as the format's own minimum. This port used
+/// `minMatch` for both, so at the tree levels - where the row's `minMatch` is 5 - it rejected every
+/// four-byte match the reference takes. Measured on a 4 MB log at level 13: the first divergence
+/// between the two sequence streams is exactly such a match, the reference emitting
+/// `3 literals, offset 271, len 4` where this emits eleven literals and skips it.
+const MATCH_ACCEPT_LEN: usize = 4;
+
 /// The largest window the built-in matcher will build: sixteen blocks, i.e. a 2 MiB
 /// window (`windowLog = 21`).
 ///
@@ -66,17 +77,393 @@ pub(crate) mod probe_stats {
 
 const MAX_MATCH_LEN: usize = 131074;
 
+/// Counters for the matcher's inner loops, behind the `instrumentation` feature.
+///
+/// Why they exist: the question "is the reference's step of 8 cheaper than ours of 13" cannot be
+/// answered by timing on a shared machine - the same binary measured 79 to 112 ms on the same input
+/// in fifteen consecutive runs (see `ZSTD-1.26.6`). Loop iterations, probes and suffix inserts are
+/// integers, identical on every run, and they are what the step and the insert density actually
+/// change. A counter that does not move cannot be blamed for a speed difference.
+#[cfg(feature = "instrumentation")]
+pub mod counters {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    /// One turn of a match loop, whatever the strategy: a position was examined.
+    pub static ITERATIONS: AtomicU64 = AtomicU64::new(0);
+    /// Positions at which a candidate was looked for, i.e. a hash lookup happened.
+    pub static PROBES: AtomicU64 = AtomicU64::new(0);
+    /// Positions written into the suffix store (levels with a chain only).
+    pub static SUFFIX_INSERTS: AtomicU64 = AtomicU64::new(0);
+    /// Positions the fast loop skipped over by its growing step, i.e. never examined.
+    pub static SKIPPED: AtomicU64 = AtomicU64::new(0);
+    /// Calls into the cross-entry match count.
+    pub static BACK_SCANS: AtomicU64 = AtomicU64::new(0);
+    /// Window entries examined while locating the entry a scan starts in.
+    pub static BACK_LOCATE_STEPS: AtomicU64 = AtomicU64::new(0);
+    /// Bytes actually counted by those calls, i.e. the answer, summed.
+    pub static BACK_SCAN_BYTES: AtomicU64 = AtomicU64::new(0);
+    /// Positions added to the binary tree, one `insert_one` each.
+    pub static TREE_INSERTS: AtomicU64 = AtomicU64::new(0);
+    /// Tree nodes visited during descents, insertions and searches together.
+    pub static TREE_NODES: AtomicU64 = AtomicU64::new(0);
+    /// Calls asking the tree for a best match at a position.
+    pub static TREE_SEARCHES: AtomicU64 = AtomicU64::new(0);
+    /// Bytes compared inside tree descents, which is what a repetitive input makes expensive.
+    pub static TREE_COMPARED: AtomicU64 = AtomicU64::new(0);
+    /// Times the tree buffer was trimmed, each of which throws the whole tree away.
+    pub static TREE_TRIMS: AtomicU64 = AtomicU64::new(0);
+    /// Positions re-inserted after a trim, i.e. work that a stable buffer would not have done.
+    pub static TREE_REINSERTS: AtomicU64 = AtomicU64::new(0);
+    /// Times a search found its position already inside the tree and returned without looking -
+    /// the reference's `ip < base + nextToUpdate` shortcut.
+    pub static TREE_SKIPS: AtomicU64 = AtomicU64::new(0);
+    /// Positions the tree had to be caught up over, summed across `update_tree` calls.
+    pub static TREE_CATCHUP: AtomicU64 = AtomicU64::new(0);
+    /// Positions skipped because the tree ran ahead of the cursor - the reference's saving.
+    pub static TREE_AHEAD: AtomicU64 = AtomicU64::new(0);
+    /// Calls to `update_tree`, to divide the catch-up by.
+    pub static TREE_CATCHUP_CALLS: AtomicU64 = AtomicU64::new(0);
+    /// Repeat candidates that beat a hashed candidate, and the bytes they gave up doing so.
+    pub static REP_OVER_TREE: AtomicU64 = AtomicU64::new(0);
+    pub static REP_OVER_TREE_LOST: AtomicU64 = AtomicU64::new(0);
+    /// Hashed candidates that beat a repeat one.
+    pub static TREE_OVER_REP: AtomicU64 = AtomicU64::new(0);
+    /// Times a descent met a candidate at or after the position it started from - impossible in a
+    /// sorted tree, and a sign that a node still holds a chain link or a stale pointer.
+    pub static TREE_BACKWARDS: AtomicU64 = AtomicU64::new(0);
+
+    /// Diagnostic tracer for one position, driven by `TRACE_POS`. Read once, so the hot loop pays a
+    /// relaxed load of an `Option<usize>` rather than an environment lookup.
+    static TRACE_POS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+
+    pub fn trace_pos() -> Option<usize> {
+        *TRACE_POS.get_or_init(|| std::env::var("TRACE_POS").ok().and_then(|v| v.parse().ok()))
+    }
+
+    /// Print what a search returned, when the tracer is armed for this position.
+    pub fn trace(at: usize, what: &str) {
+        if trace_pos() == Some(at) {
+            std::eprintln!("TRACE {} {}", at, what);
+        }
+    }
+
+    /// A reading of all four, in the order they are declared.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct Snapshot {
+        pub iterations: u64,
+        pub probes: u64,
+        pub suffix_inserts: u64,
+        pub skipped: u64,
+        pub back_scans: u64,
+        pub back_locate_steps: u64,
+        pub back_scan_bytes: u64,
+        pub tree_inserts: u64,
+        pub tree_nodes: u64,
+        pub tree_searches: u64,
+        pub tree_compared: u64,
+        pub tree_trims: u64,
+        pub tree_reinserts: u64,
+        pub tree_skips: u64,
+        pub tree_catchup: u64,
+        pub tree_catchup_calls: u64,
+        pub tree_ahead: u64,
+        pub rep_over_tree: u64,
+        pub rep_over_tree_lost: u64,
+        pub tree_over_rep: u64,
+        pub tree_backwards: u64,
+    }
+
+    pub fn snapshot() -> Snapshot {
+        Snapshot {
+            iterations: ITERATIONS.load(Ordering::Relaxed),
+            probes: PROBES.load(Ordering::Relaxed),
+            suffix_inserts: SUFFIX_INSERTS.load(Ordering::Relaxed),
+            skipped: SKIPPED.load(Ordering::Relaxed),
+            back_scans: BACK_SCANS.load(Ordering::Relaxed),
+            back_locate_steps: BACK_LOCATE_STEPS.load(Ordering::Relaxed),
+            back_scan_bytes: BACK_SCAN_BYTES.load(Ordering::Relaxed),
+            tree_inserts: TREE_INSERTS.load(Ordering::Relaxed),
+            tree_nodes: TREE_NODES.load(Ordering::Relaxed),
+            tree_searches: TREE_SEARCHES.load(Ordering::Relaxed),
+            tree_compared: TREE_COMPARED.load(Ordering::Relaxed),
+            tree_trims: TREE_TRIMS.load(Ordering::Relaxed),
+            tree_reinserts: TREE_REINSERTS.load(Ordering::Relaxed),
+            tree_skips: TREE_SKIPS.load(Ordering::Relaxed),
+            tree_catchup: TREE_CATCHUP.load(Ordering::Relaxed),
+            tree_catchup_calls: TREE_CATCHUP_CALLS.load(Ordering::Relaxed),
+            tree_ahead: TREE_AHEAD.load(Ordering::Relaxed),
+            rep_over_tree: REP_OVER_TREE.load(Ordering::Relaxed),
+            rep_over_tree_lost: REP_OVER_TREE_LOST.load(Ordering::Relaxed),
+            tree_over_rep: TREE_OVER_REP.load(Ordering::Relaxed),
+            tree_backwards: TREE_BACKWARDS.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn reset() {
+        ITERATIONS.store(0, Ordering::Relaxed);
+        PROBES.store(0, Ordering::Relaxed);
+        SUFFIX_INSERTS.store(0, Ordering::Relaxed);
+        SKIPPED.store(0, Ordering::Relaxed);
+        BACK_SCANS.store(0, Ordering::Relaxed);
+        BACK_LOCATE_STEPS.store(0, Ordering::Relaxed);
+        BACK_SCAN_BYTES.store(0, Ordering::Relaxed);
+        TREE_INSERTS.store(0, Ordering::Relaxed);
+        TREE_NODES.store(0, Ordering::Relaxed);
+        TREE_SEARCHES.store(0, Ordering::Relaxed);
+        TREE_COMPARED.store(0, Ordering::Relaxed);
+        TREE_TRIMS.store(0, Ordering::Relaxed);
+        TREE_REINSERTS.store(0, Ordering::Relaxed);
+        TREE_SKIPS.store(0, Ordering::Relaxed);
+        TREE_CATCHUP.store(0, Ordering::Relaxed);
+        TREE_AHEAD.store(0, Ordering::Relaxed);
+        TREE_CATCHUP_CALLS.store(0, Ordering::Relaxed);
+    }
+
+    /// One call into the cross-entry match count.
+    #[inline(always)]
+    pub fn back_scan() {
+        BACK_SCANS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One window entry examined while locating where a scan starts.
+    #[inline(always)]
+    pub fn back_locate_step() {
+        BACK_LOCATE_STEPS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Bytes one scan actually counted.
+    #[inline(always)]
+    pub fn back_scan_bytes(n: usize) {
+        BACK_SCAN_BYTES.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn tree_insert() {
+        TREE_INSERTS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn tree_node() {
+        TREE_NODES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn tree_search() {
+        TREE_SEARCHES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn tree_compared(n: usize) {
+        TREE_COMPARED.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn tree_trim() {
+        TREE_TRIMS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn tree_reinsert() {
+        TREE_REINSERTS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Positions that a trim threw out of the tree and the next blocks will add back.
+    #[inline(always)]
+    pub fn tree_reinsert_many(n: usize) {
+        TREE_REINSERTS.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    /// A search returned early because its position was already inside the tree.
+    #[inline(always)]
+    pub fn tree_skip() {
+        TREE_SKIPS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One `update_tree` call's span.
+    #[inline(always)]
+    pub fn tree_catchup(n: usize) {
+        TREE_CATCHUP_CALLS.fetch_add(1, Ordering::Relaxed);
+        TREE_CATCHUP.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    /// How far the tree ran ahead of the cursor at one search.
+    #[inline(always)]
+    pub fn tree_ahead(n: usize) {
+        TREE_AHEAD.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    /// A repeat candidate won, and this is how many bytes the hashed candidate had on it.
+    #[inline(always)]
+    pub fn rep_over_tree(lost: usize) {
+        REP_OVER_TREE.fetch_add(1, Ordering::Relaxed);
+        REP_OVER_TREE_LOST.fetch_add(lost as u64, Ordering::Relaxed);
+    }
+
+    /// A hashed candidate won over a repeat one.
+    #[inline(always)]
+    pub fn tree_over_rep() {
+        TREE_OVER_REP.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A descent met a candidate at or after its own position.
+    #[inline(always)]
+    pub fn tree_backwards() {
+        TREE_BACKWARDS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One turn of the loop.
+    #[inline(always)]
+    pub fn iteration() {
+        ITERATIONS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One candidate search.
+    #[inline(always)]
+    pub fn probe() {
+        PROBES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One position written to the suffix store.
+    #[inline(always)]
+    pub fn suffix_insert() {
+        SUFFIX_INSERTS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `n` positions passed over without being examined.
+    #[inline(always)]
+    pub fn skipped(n: usize) {
+        SKIPPED.fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+
+/// The same calls, compiled away when the feature is off.
+///
+/// A module rather than `#[cfg]` at every call site: the hot loops then read the same whether the
+/// counters are compiled in or not, and a change to what is counted is one edit rather than a dozen.
+#[cfg(not(feature = "instrumentation"))]
+pub mod counters {
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+    pub struct Snapshot {
+        pub iterations: u64,
+        pub probes: u64,
+        pub suffix_inserts: u64,
+        pub skipped: u64,
+        pub back_scans: u64,
+        pub back_locate_steps: u64,
+        pub back_scan_bytes: u64,
+        pub tree_inserts: u64,
+        pub tree_nodes: u64,
+        pub tree_searches: u64,
+        pub tree_compared: u64,
+        pub tree_trims: u64,
+        pub tree_reinserts: u64,
+        pub tree_skips: u64,
+        pub tree_catchup: u64,
+        pub tree_catchup_calls: u64,
+        pub tree_ahead: u64,
+        pub rep_over_tree: u64,
+        pub rep_over_tree_lost: u64,
+        pub tree_over_rep: u64,
+        pub tree_backwards: u64,
+    }
+
+    pub fn snapshot() -> Snapshot {
+        Snapshot::default()
+    }
+
+    pub fn reset() {}
+
+    #[inline(always)]
+    pub fn back_scan() {}
+
+    #[inline(always)]
+    pub fn back_locate_step() {}
+
+    #[inline(always)]
+    pub fn back_scan_bytes(_n: usize) {}
+
+    #[inline(always)]
+    pub fn tree_insert() {}
+
+    #[inline(always)]
+    pub fn tree_node() {}
+
+    #[inline(always)]
+    pub fn tree_search() {}
+
+    #[inline(always)]
+    pub fn tree_compared(_n: usize) {}
+
+    #[inline(always)]
+    pub fn tree_trim() {}
+
+    #[inline(always)]
+    pub fn tree_reinsert() {}
+
+    #[inline(always)]
+    pub fn tree_reinsert_many(_n: usize) {}
+
+    #[inline(always)]
+    pub fn tree_skip() {}
+
+    #[inline(always)]
+    pub fn tree_catchup(_n: usize) {}
+
+    #[inline(always)]
+    pub fn tree_ahead(_n: usize) {}
+
+    #[inline(always)]
+    pub fn rep_over_tree(_lost: usize) {}
+
+    #[inline(always)]
+    pub fn tree_over_rep() {}
+
+    #[inline(always)]
+    pub fn tree_backwards() {}
+
+    #[inline(always)]
+    pub fn trace(_at: usize, _what: &str) {}
+
+    #[inline(always)]
+    pub fn iteration() {}
+
+    #[inline(always)]
+    pub fn probe() {}
+
+    #[inline(always)]
+    pub fn suffix_insert() {}
+
+    #[inline(always)]
+    pub fn skipped(_n: usize) {}
+}
+
 /// Bytes the hash function reads, the reference's `HASH_READ_SIZE`.
 const FAST_HASH_READ: usize = 8;
 
 /// How fast the search step grows with the distance from the last match: the step is
 /// `(distance >> FAST_STEP_SHIFT) + 2`.
 ///
-/// The reference uses a shift of 7, which after 256 bytes of literals is already
-/// stepping by four. On our data that costs size for speed we do not need - the loop
-/// here is cheap enough that scanning nearly every position is affordable. 13 keeps the
-/// step at two bytes for the first 8 KiB after a match, i.e. effectively every position,
-/// since each iteration probes two adjacent ones.
+/// How fast the search step grows with the distance from the last match: the step is
+/// `(distance >> FAST_STEP_SHIFT) + 2`.
+///
+/// The reference uses `kSearchStrength` 8, which after 256 bytes of literals is already stepping
+/// by four. This crate used 13 - two bytes for the first 8 KiB after a match, i.e. nearly every
+/// position, since each iteration probes two adjacent ones - on the theory that denser searching
+/// buys size. It does not: `docs/fast-step.md` has the measurement across nine inputs, where the
+/// frames are byte-identical on seven and the dense step costs up to 13x the loop iterations on
+/// incompressible data. The reference's 8 is the default now, and 13 is one feature flag away.
+#[cfg(not(feature = "fast-step-13"))]
+const FAST_STEP_SHIFT: usize = 8;
+
+/// This crate's original step, selectable for comparison and for anyone who prefers it.
+///
+/// It was the default until `ZSTD-1.26.6` was measured. The premise for choosing 13 - "we search
+/// more densely and get a smaller frame" - turned out to be false: across nine inputs at levels 1
+/// and 2 the two steps produce identical sizes on seven, and the two that differ do so by 4430 and
+/// 440 bytes on 6.3 MB and 130 KB (the total at step 8 is 6899 bytes *smaller*, not larger). What
+/// the dense step does cost is loop iterations, and on incompressible input that is 13x: 1 279 040
+/// against 95 488 on `random.bin`, for a byte-identical frame. See `docs/fast-step.md`.
+#[cfg(feature = "fast-step-13")]
 const FAST_STEP_SHIFT: usize = 13;
 
 /// The reference's fast-loop step from `targetLength`: `targetLength + !(targetLength) + 1`.
@@ -160,23 +547,21 @@ fn read64(buf: &[u8], at: usize) -> u64 {
 /// not exist yet.
 #[inline(always)]
 fn count_forward(buf: &[u8], a: usize, b: usize, end: usize) -> usize {
-    let limit = end - a.max(b);
-    let mut matched = 0;
-    while matched + 8 <= limit {
-        let x =
-            u64::from_le_bytes(<[u8; 8]>::try_from(&buf[a + matched..a + matched + 8]).unwrap());
-        let y =
-            u64::from_le_bytes(<[u8; 8]>::try_from(&buf[b + matched..b + matched + 8]).unwrap());
-        let diff = x ^ y;
-        if diff != 0 {
-            return matched + diff.trailing_zeros() as usize / 8;
-        }
-        matched += 8;
+    // `saturating_sub`, not `-`: a tree descent can reach a position whose guaranteed common length
+    // carries it to or past `end`, and the reference's `ZSTD_count` clamps there with a pointer
+    // comparison (`pIn < pInLimit`) rather than trusting its caller. Subtracting instead panics in
+    // debug and wraps in release - which is how a harness feeding blocks straight through the
+    // matcher hit "attempt to subtract with overflow" at this line.
+    let limit = end.saturating_sub(a.max(b));
+    if limit == 0 {
+        return 0;
     }
-    while matched < limit && buf[a + matched] == buf[b + matched] {
-        matched += 1;
-    }
-    matched
+    // Both ranges are sliced once and handed to the word-at-a-time counter, whose `chunks_exact`
+    // loop the compiler turns into bare 8-byte loads with no check per iteration. Slicing at
+    // `a + matched` inside the loop instead, as this did, put a bounds check and a length check on
+    // every eight bytes compared - in the hottest loop there is: level 13 on `log.txt` compares 903
+    // million bytes here, and the tree is 86 % of that level's running time.
+    MatchGenerator::common_prefix_len(&buf[a..a + limit], &buf[b..b + limit])
 }
 
 /// The reference's fast strategy, ported: `ZSTD_compressBlock_fast_generic` together
@@ -415,13 +800,32 @@ struct BtTree {
     /// candidate either way - the reference's finders bound the descent with `matchLow`
     /// (`windowLow ? windowLow : 1`), which excludes it on the first block too.
     hash: Vec<u32>,
-    /// `chainTable`'s even slot: the child holding the *smaller* suffix at each node.
-    smaller: Vec<u32>,
-    /// `chainTable`'s odd slot: the child holding the larger suffix.
-    larger: Vec<u32>,
+    /// `chainTable`: the two children of every node, interleaved - even slot is the *smaller*
+    /// suffix, odd slot the larger, exactly as the reference lays it out (`bt + 2*(curr&btMask)`
+    /// with `largerPtr = smallerPtr + 1`).
+    ///
+    /// Two separate arrays held the same data until this was measured, and the split is what made
+    /// the descent expensive: a node visit touched two cache lines in two arrays 8 MB apart instead
+    /// of one line holding both children. The tree is 86 % of the time at level 13 on `log.txt`
+    /// (8.7 s against 1.2 s with the tree disabled), so halving the misses per visit is not a
+    /// micro-optimisation.
+    nodes: Vec<u32>,
+    /// One bit per node: set when the node holds a chain link whose order is not established yet
+    /// (`ZSTD_DUBT_UNSORTED_MARK`). A bitmap rather than a sentinel in the odd slot, for the reason
+    /// spelled out above the `DUBT_UNSORTED_MARK` note.
+    unsorted: Vec<u64>,
     /// `btMask`: `nodes - 1`, the reference's `(1 << (chainLog - 1)) - 1` widened to the whole node
     /// array (see the type's comment).
     mask: usize,
+    /// How far back a candidate may sit, i.e. `min(btMask, window - 1)`.
+    ///
+    /// The node array is a ring of `1 << chainLog` nodes, so `btMask` alone allows a reach of
+    /// `1 << chainLog` positions - twice the row's window, since `windowLog = chainLog - 1` for the
+    /// tree rows. At level 13 that is still inside the frame's window and harmless; at level 15,
+    /// where `chainLog = 23` against a 4 MB window, the search returned matches 8 MB back and the
+    /// frame would not decode (measured: 472 018 bytes, DECODE-FAIL). Bounding the descent by the
+    /// window keeps the ring size (and so the collision behaviour) and fixes the reach.
+    reach: usize,
     /// `ms->nextToUpdate`: first position not yet in the tree. Positions below it are inserted by
     /// whichever probe comes next, exactly like `ZSTD_updateTree_internal`.
     next_to_update: usize,
@@ -431,35 +835,59 @@ struct BtTree {
 /// can use one - `ZSTD_insertBtAndGetAllMatches` breaks on the same constant.
 const BT_SUFFICIENT_LEN: usize = 1 << 12;
 
+// The reference marks an unsorted node by writing `ZSTD_DUBT_UNSORTED_MARK` (the value 1) into its
+// odd slot, and accepts the ambiguity: "it's still possible to have nextPtr[1] ==
+// ZSTD_DUBT_UNSORTED_MARK when a real index has the same value". It can afford to, because its
+// `btLow` is never below `windowLow ? windowLow : 1`, so a descent that reads the mark as position 1
+// stops there. Ours could not: `bt_low` is 0 for the first window's worth of positions, position 1
+// is then a legal candidate, and a descent through a mark found a match at position 1 instead - a
+// frame that would not decode. Measured, not guessed: with the mark as 1 the 8.6 MB log produced
+// 467 291 bytes and DECODE-FAIL; with the mark as `u32::MAX` it panicked on a slice index of
+// 2^32 + 2228226... So the flag lives in its own bitmap here, and the odd slot of an unsorted node
+// holds 0 - a descent through it ends, which is what the reference relies on.
+
 impl BtTree {
     /// Configured for a row, with the tables allocated on the first [`Self::prepare`].
-    fn new(hash_log: u32, chain_log: u32) -> Self {
+    fn new(hash_log: u32, chain_log: u32, window_bytes: usize) -> Self {
         Self {
             hash_log,
             chain_log,
             hash: Vec::new(),
-            smaller: Vec::new(),
-            larger: Vec::new(),
+            nodes: Vec::new(),
+            unsorted: Vec::new(),
             mask: 0,
+            reach: window_bytes.saturating_sub(1),
             next_to_update: 0,
         }
     }
 
-    /// A tree for one block, with the tables sized from the row and the block length.
+    /// The tables, sized from the row for the **whole window** rather than for one block.
     ///
-    /// The node array is `max(1 << chain_log, next_power_of_two(len))` slots: a node array shorter
-    /// than the block would alias positions, and the reference avoids that by raising `chainLog`
-    /// with `windowLog` in `ZSTD_adjustCParams_internal`. Ours is derived the same way, so the
-    /// raise only fires for a block larger than the row's window.
-    fn prepare(&mut self, len: usize) {
-        let nodes = (1usize << self.chain_log).max(len.next_power_of_two());
-        if self.smaller.len() != nodes {
-            self.smaller = alloc::vec![0; nodes];
-            self.larger = alloc::vec![0; nodes];
+    /// The node array is a ring of `max(1 << chain_log, block)` slots. It used to be sized for the
+    /// current block and rebuilt on every block, which made the tree forget everything before the
+    /// block it was searching - harmless while `btlazy2` was only reachable for sources of one block
+    /// or less, and wrong for levels 13..=15, whose window is many blocks (see `ZSTD-1.26.11`).
+    ///
+    /// The ring is the reference's own arrangement: `chainTable` is `1 << chainLog` nodes indexed by
+    /// `position & btMask`, and the descent stops at `btLow`, which is the same mask expressed as a
+    /// distance. A shorter node array than one block would alias positions inside the block, so the
+    /// block length is a floor here as well.
+    fn prepare(&mut self) {
+        let nodes = (1usize << self.chain_log).max(SLICE_SIZE.next_power_of_two());
+        if self.nodes.len() != 2 * nodes {
+            self.nodes = alloc::vec![0; 2 * nodes];
             self.mask = nodes - 1;
         } else {
-            self.smaller.fill(0);
-            self.larger.fill(0);
+            self.nodes.fill(0);
+        }
+        // The ring may be larger than the window (`windowLog = chainLog - 1` for the tree rows), and
+        // a descent must not run past the frame's window even though the ring would allow it.
+        self.reach = self.reach.min(self.mask);
+        let words = nodes.div_ceil(64);
+        if self.unsorted.len() != words {
+            self.unsorted = alloc::vec![0; words];
+        } else {
+            self.unsorted.fill(0);
         }
         let buckets = 1usize << self.hash_log;
         if self.hash.len() != buckets {
@@ -470,24 +898,33 @@ impl BtTree {
         self.next_to_update = 0;
     }
 
-    /// `ZSTD_insertBt1`: add the position `curr` to the tree and report how many positions the
-    /// caller may skip.
+    /// Empty the tree without resizing it, for a window that has been rebased.
     ///
-    /// `nb_compares` is the reference's `cutValue` (`1 << searchLog`): the descent gives up after
-    /// that many nodes. The return value is the reference's `MAX(positions, matchEndIdx - (curr +
-    /// 8))` - at least one, and more when the match found covered a repetitive run, so that
-    /// `ZSTD_updateTree_internal` can jump over positions whose tree would say nothing new.
-    fn insert_one(&mut self, data: &[u8], curr: usize, nb_compares: u32) -> usize {
-        let iend = data.len();
-        // The reference asserts `ip <= iend - 8`: the hash reads eight bytes. A block shorter than
-        // that has no tree to speak of, and nothing to insert.
-        if curr + 8 > iend {
-            return 1;
-        }
-        let h = fast_hash(data, curr, MIN_MATCH_LEN, self.hash_log);
-        let mut match_index = self.hash[h] as usize;
-        self.hash[h] = curr as u32;
+    /// The ring is addressed by positions inside one contiguous buffer. When that buffer is trimmed
+    /// its indices move, so every stored position becomes meaningless at once - and the reference
+    /// avoids the problem by never reindexing, because its window buffer is the frame's own. Here
+    /// the buffer is ours, so the tree is restarted at the trim instead of carrying stale indices.
+    fn reset(&mut self) {
+        self.nodes.fill(0);
+        self.unsorted.fill(0);
+        self.hash.fill(0);
+        self.next_to_update = 0;
+    }
 
+    /// The descent shared by [`Self::insert_one`] and [`Self::insert_dubt1`].
+    ///
+    /// Links `curr` into the tree starting from `match_index`, and reports the best length found
+    /// with how far that run reached. `insert_one` turns the second number into a skip for
+    /// `ZSTD_updateTree_internal`; `insert_dubt1` wants only the links and ignores both.
+    fn descend(
+        &mut self,
+        data: &[u8],
+        curr: usize,
+        match_index_in: usize,
+        nb_compares: u32,
+    ) -> (usize, usize) {
+        let iend = data.len();
+        let mut match_index = match_index_in;
         let mut common_smaller = 0usize;
         let mut common_larger = 0usize;
         // A slot is `(array, index)`: `None` stands for the reference's `dummy32`, the scratch slot
@@ -497,15 +934,25 @@ impl BtTree {
         let mut match_end_idx = curr + 8 + 1;
         let mut best_length = 8usize;
         // The reference's `btLow`: nodes further back than the node array are out of reach.
-        let bt_low = curr.saturating_sub(self.mask);
+        let bt_low = curr.saturating_sub(self.reach);
 
         let mut budget = nb_compares;
         while budget > 0 && match_index > bt_low {
+            // A sorted tree only ever points backwards, to strictly older positions. Anything else
+            // is a chain link read as a tree child, or a pointer left behind by a reuse of the ring
+            // slot; following it would return a match with a negative distance.
+            if match_index >= curr {
+                counters::tree_backwards();
+                break;
+            }
             budget -= 1;
+            counters::tree_node();
             let node = match_index & self.mask;
             let mut match_length = common_smaller.min(common_larger);
-            match_length +=
+            let counted =
                 count_forward(data, curr + match_length, match_index + match_length, iend);
+            counters::tree_compared(counted);
+            match_length += counted;
 
             if match_length > best_length {
                 best_length = match_length;
@@ -531,7 +978,7 @@ impl BtTree {
                 // The next candidate is larger than `match` and closer to `curr`, so it is linked
                 // into the *larger* slot of the node just visited.
                 smaller_ptr = Some((true, node));
-                match_index = self.larger[node] as usize;
+                match_index = self.nodes[2 * node + 1] as usize;
             } else {
                 if let Some(slot) = larger_ptr {
                     self.set(slot, match_index as u32);
@@ -542,7 +989,7 @@ impl BtTree {
                     break;
                 }
                 larger_ptr = Some((false, node));
-                match_index = self.smaller[node] as usize;
+                match_index = self.nodes[2 * node] as usize;
             }
         }
         if let Some(slot) = smaller_ptr {
@@ -551,6 +998,34 @@ impl BtTree {
         if let Some(slot) = larger_ptr {
             self.set(slot, 0);
         }
+        (best_length, match_end_idx)
+    }
+
+    /// `ZSTD_insertBt1`: add the position `curr` to the tree and report how many positions the
+    /// caller may skip.
+    ///
+    /// `nb_compares` is the reference's `cutValue` (`1 << searchLog`): the descent gives up after
+    /// that many nodes. The return value is the reference's `MAX(positions, matchEndIdx - (curr +
+    /// 8))` - at least one, and more when the match found covered a repetitive run, so that
+    /// `ZSTD_updateTree_internal` can jump over positions whose tree would say nothing new.
+    ///
+    /// This is the *optimal parser's* insertion, a full descent per position. `btlazy2` does not
+    /// use it: see [`Self::update_dubt`] for what it does instead and why the difference is worth
+    /// 12 node visits per position.
+    #[cfg(test)]
+    fn insert_one(&mut self, data: &[u8], curr: usize, nb_compares: u32) -> usize {
+        let iend = data.len();
+        // The reference asserts `ip <= iend - 8`: the hash reads eight bytes. A block shorter than
+        // that has no tree to speak of, and nothing to insert.
+        if curr + 8 > iend {
+            return 1;
+        }
+        let h = fast_hash(data, curr, MIN_MATCH_LEN, self.hash_log);
+        let match_index = self.hash[h] as usize;
+        self.hash[h] = curr as u32;
+
+        counters::tree_insert();
+        let (best_length, match_end_idx) = self.descend(data, curr, match_index, nb_compares);
 
         let positions = if best_length > 384 {
             192.min(best_length - 384)
@@ -560,16 +1035,77 @@ impl BtTree {
         positions.max(match_end_idx - (curr + 8))
     }
 
+    /// `ZSTD_updateDUBT`: put every position up to `target` into the tree **without sorting it**.
+    ///
+    /// One hash write and two node writes per position, and no descent at all. The node's odd slot
+    /// is set to [`DUBT_UNSORTED_MARK`], meaning "this is a chain link, the order is not known yet";
+    /// [`Self::best_match`] orders the ones it actually walks to.
+    ///
+    /// This is the whole difference between `btlazy2` here and the same level in the reference, and
+    /// it is worth more than the search itself. With a full descent per insertion (`insert_one`)
+    /// level 13 on an 8.6 MB log made 12 047 577 insertions and 145 865 387 node visits - 12.1 per
+    /// insertion - for 550 747 searches, so more than 95 % of the sorting work was spent on
+    /// positions no search would ever ask about.
+    fn update_dubt(&mut self, data: &[u8], target: usize) {
+        counters::tree_catchup(target.saturating_sub(self.next_to_update));
+        let iend = data.len();
+        let mut idx = self.next_to_update;
+        while idx < target {
+            // The hash reads eight bytes; the reference asserts `ip <= iend - 8` and never asks
+            // for these. Positions that close to the end are not searched either.
+            if idx + 8 > iend {
+                break;
+            }
+            let h = fast_hash(data, idx, MIN_MATCH_LEN, self.hash_log);
+            let match_index = self.hash[h];
+            self.hash[h] = idx as u32;
+            let node = idx & self.mask;
+            self.nodes[2 * node] = match_index;
+            self.nodes[2 * node + 1] = 0;
+            self.unsorted[node / 64] |= 1 << (node % 64);
+            counters::tree_insert();
+            idx += 1;
+        }
+        // `target` unconditionally, like the reference. The loop can stop up to eight bytes early
+        // because the hash reads eight, but that only happens near the end of the buffer, where no
+        // later block will extend it; writing `idx` instead was measured to change no byte.
+        self.next_to_update = target;
+    }
+
+    /// `ZSTD_insertDUBT1`: sort one already-inserted position.
+    ///
+    /// The first candidate is the chain link [`Self::update_dubt`] left in the node's *smaller*
+    /// slot, not a hash lookup: the hash already points at the newest position of the bucket.
+    fn insert_dubt1(&mut self, data: &[u8], curr: usize, nb_compares: u32) {
+        let match_index = self.nodes[2 * (curr & self.mask)] as usize;
+        self.mark_sorted(curr);
+        self.descend(data, curr, match_index, nb_compares);
+    }
+
+    /// Whether a node holds a chain link whose order is not established yet.
+    #[inline(always)]
+    fn is_unsorted(&self, index: usize) -> bool {
+        let node = index & self.mask;
+        self.unsorted[node / 64] & (1 << (node % 64)) != 0
+    }
+
+    /// Clear that mark once the node has been sorted.
+    #[inline(always)]
+    fn mark_sorted(&mut self, index: usize) {
+        let node = index & self.mask;
+        self.unsorted[node / 64] &= !(1 << (node % 64));
+    }
+
     #[inline(always)]
     fn set(&mut self, slot: (bool, usize), value: u32) {
-        if slot.0 {
-            self.larger[slot.1] = value;
-        } else {
-            self.smaller[slot.1] = value;
-        }
+        self.nodes[2 * slot.1 + slot.0 as usize] = value;
     }
 
     /// `ZSTD_updateTree_internal`: catch the tree up to `target` (exclusive).
+    ///
+    /// Kept for the tests that pin [`Self::insert_one`]'s skip arithmetic; the `btlazy2` path uses
+    /// [`Self::update_dubt`] instead.
+    #[cfg(test)]
     fn update_tree(&mut self, data: &[u8], target: usize, nb_compares: u32) {
         let mut idx = self.next_to_update;
         while idx < target {
@@ -590,27 +1126,62 @@ impl BtTree {
     /// The reference's own repeat-offset tests are not repeated here: the caller has already asked
     /// [`MatchGenerator::repeat_candidate_at`] at the same position and combines the two answers
     /// with [`MatchGenerator::combine`], which is where `lazy2` gets them from too.
-    fn best_match(
-        &mut self,
-        data: &[u8],
-        pos: usize,
-        min_match: usize,
-        nb_compares: u32,
-    ) -> Option<(usize, usize)> {
+    fn best_match(&mut self, data: &[u8], pos: usize, nb_compares: u32) -> Option<(usize, usize)> {
         // `ZSTD_BtGetAllMatches`: `if (ip < base + nextToUpdate) return 0` - a position already
         // inside the tree is not searched again. It happens after the cursor is pulled back over
         // a match's leading bytes, and re-inserting would link the node to itself.
         if pos < self.next_to_update {
+            counters::tree_skip();
+            counters::tree_ahead(self.next_to_update - pos);
             return None;
         }
-        self.update_tree(data, pos, nb_compares);
+        counters::tree_search();
+        // `ZSTD_updateDUBT` rather than a full descent per position: see [`Self::update_dubt`].
+        self.update_dubt(data, pos);
 
         let iend = data.len();
         if pos + MIN_MATCH_LEN > iend {
             return None;
         }
         let h = fast_hash(data, pos, MIN_MATCH_LEN, self.hash_log);
-        let mut match_index = self.hash[h] as usize;
+        let head = self.hash[h] as usize;
+        let bt_low = pos.saturating_sub(self.reach);
+
+        // 1. Walk to the far end of the run of unsorted candidates that share this bucket, leaving
+        //    a reversed chain behind in their odd slots so step 3 can sort them oldest-first.
+        //    `ZSTD_DUBT_findBestMatch` does exactly this, and the `nb_candidates > 1` guard is the
+        //    reference's: the walk is bounded by the same budget as the search that follows.
+        let mut match_index = head;
+        let mut nb_candidates = nb_compares;
+        let mut previous_candidate = 0usize;
+        while match_index > bt_low && self.is_unsorted(match_index) && nb_candidates > 1 {
+            let node = match_index & self.mask;
+            self.nodes[2 * node + 1] = previous_candidate as u32;
+            previous_candidate = match_index;
+            match_index = self.nodes[2 * node] as usize;
+            nb_candidates -= 1;
+            counters::tree_node();
+        }
+        // 2. Whatever is still unsorted at the end of the run is dropped rather than sorted: the
+        //    reference calls this "detrimental to compression ratio, beneficial for speed", and it
+        //    is the tail of a run the budget was about to cut off anyway.
+        if match_index > bt_low && self.is_unsorted(match_index) {
+            let node = match_index & self.mask;
+            self.nodes[2 * node] = 0;
+            self.nodes[2 * node + 1] = 0;
+        }
+        // 3. Sort the stack, oldest first. The budget grows by one per position so that the oldest
+        //    keeps the smallest allowance - it is the one that pays for the whole run.
+        match_index = previous_candidate;
+        while match_index != 0 {
+            let next_candidate = self.nodes[2 * (match_index & self.mask) + 1] as usize;
+            self.insert_dubt1(data, match_index, nb_candidates);
+            match_index = next_candidate;
+            nb_candidates += 1;
+        }
+
+        // 4. The ordinary descent, from the bucket head the unsorted walk started at.
+        let mut match_index = head;
         self.hash[h] = pos as u32;
 
         let mut common_smaller = 0usize;
@@ -618,17 +1189,24 @@ impl BtTree {
         let mut smaller_ptr = Some((false, pos & self.mask));
         let mut larger_ptr = Some((true, pos & self.mask));
         let mut match_end_idx = pos + 8 + 1;
-        let mut best_length = min_match - 1;
+        let mut best_length = MATCH_ACCEPT_LEN - 1;
         let mut best: Option<(usize, usize)> = None;
-        let bt_low = pos.saturating_sub(self.mask);
 
         let mut budget = nb_compares;
         while budget > 0 && match_index > bt_low {
+            // The same forward check as `descend_within`: a tree points at strictly older
+            // positions, and `pos - match_index` below would underflow on anything else.
+            if match_index >= pos {
+                counters::tree_backwards();
+                break;
+            }
             budget -= 1;
+            counters::tree_node();
             let node = match_index & self.mask;
             let mut match_length = common_smaller.min(common_larger);
-            match_length +=
-                count_forward(data, pos + match_length, match_index + match_length, iend);
+            let counted = count_forward(data, pos + match_length, match_index + match_length, iend);
+            counters::tree_compared(counted);
+            match_length += counted;
 
             if match_length > best_length {
                 if match_length > match_end_idx - match_index {
@@ -657,7 +1235,7 @@ impl BtTree {
                     break;
                 }
                 smaller_ptr = Some((true, node));
-                match_index = self.larger[node] as usize;
+                match_index = self.nodes[2 * node + 1] as usize;
             } else {
                 if let Some(slot) = larger_ptr {
                     self.set(slot, match_index as u32);
@@ -668,7 +1246,7 @@ impl BtTree {
                     break;
                 }
                 larger_ptr = Some((false, node));
-                match_index = self.smaller[node] as usize;
+                match_index = self.nodes[2 * node] as usize;
             }
         }
         if let Some(slot) = smaller_ptr {
@@ -684,7 +1262,7 @@ impl BtTree {
         // cheaper: on repetitive data it is what stops the search from re-finding the same run
         // from eight different alignments and emitting it as a chain of short matches.
         debug_assert!(match_end_idx > pos + 8);
-        self.next_to_update = (match_end_idx - 8).max(pos + 1);
+        self.next_to_update = (match_end_idx.saturating_sub(8)).max(pos + 1);
         best
     }
 }
@@ -850,14 +1428,21 @@ impl MatchGeneratorDriver {
         self.match_generator.search_log = parameters.search_log.unwrap_or(0);
         // The tree's tables are the row's `hashLog` and `chainLog`; the node array is sized for a
         // block in `add_data`, which is when the block's length is known.
+        // A new frame starts a new window: the tree's positions refer to `bt_buf`, and keeping
+        // either across a `reset_with` would point at bytes from the previous frame.
+        self.match_generator.bt_buf.clear();
         self.match_generator.bt = if parameters.strategy.uses_bt_tree() {
             Some(BtTree::new(
                 parameters.hash_log.unwrap_or(0),
                 parameters.chain_log.unwrap_or(0),
+                parameters.window_blocks * SLICE_SIZE,
             ))
         } else {
             None
         };
+        if let Some(tree) = self.match_generator.bt.as_mut() {
+            tree.prepare();
+        }
     }
 }
 
@@ -1130,6 +1715,12 @@ pub(crate) struct MatchGenerator {
     /// `Lazy { depth: 2 }` and differs only in where a candidate comes from, so the state lives
     /// beside the suffix store rather than inside a second loop.
     bt: Option<BtTree>,
+    /// The window's bytes, contiguous, for the tree to address.
+    ///
+    /// [`Self::window`] keeps the blocks apart, and the tree needs them joined: a descent compares
+    /// bytes at two positions that may sit in different blocks, and a `&[u8]` per block cannot
+    /// answer that. Empty unless the strategy uses a tree.
+    bt_buf: Vec<u8>,
     /// The reference's `searchLog`: how many nodes a tree descent may visit (`1 << search_log`,
     /// the reference's `nbCompares` and `cutValue`). Not read by the chain walk, which derives its
     /// own depth in the parameters; `0` when the row has no `searchLog`.
@@ -1156,6 +1747,7 @@ impl MatchGenerator {
             fast: None,
             dfast: None,
             bt: None,
+            bt_buf: Vec::new(),
             search_log: 0,
         }
     }
@@ -1319,7 +1911,7 @@ impl MatchGenerator {
                         // search would have examined, and on repetitive input that position is
                         // where the long match lives - measured on `log.txt` it cost 19 331
                         // literal bytes at level 8 against the reference's 4 283.
-                        if let Some((ro, rl)) = self.repeat_candidate_at::<false>(ip, lits) {
+                        if let Some((ro, rl)) = self.first_repeat_candidate_at(ip, lits) {
                             let gain2: i64 = (rl * 3) as i64;
                             let gain1: i64 = (len * 3) as i64 - cur_hb as i64 + 1;
                             if rl >= 4 && gain2 > gain1 {
@@ -1349,7 +1941,7 @@ impl MatchGenerator {
                             let lits = ip - self.last_idx_in_sequence;
                             let cur_hb = if hashed { hb(off) } else { 0 };
                             // Same rule as the first level: update, do not continue.
-                            if let Some((ro, rl)) = self.repeat_candidate_at::<false>(ip, lits) {
+                            if let Some((ro, rl)) = self.first_repeat_candidate_at(ip, lits) {
                                 let gain2: i64 = (rl * 4) as i64;
                                 let gain1: i64 = (len * 4) as i64 - cur_hb as i64 + 1;
                                 if rl >= 4 && gain2 > gain1 {
@@ -1555,10 +2147,14 @@ impl MatchGenerator {
     ) -> Option<(usize, usize, bool)> {
         match (repeat_candidate, hashed_candidate) {
             (Some(repeat), Some(hashed)) if repeat.1 + REP_MATCH_SLACK >= hashed.1 => {
+                counters::rep_over_tree(hashed.1.saturating_sub(repeat.1));
                 Some((repeat.0, repeat.1, false))
             }
             (Some(repeat), None) => Some((repeat.0, repeat.1, false)),
-            (Some(_), Some(hashed)) => Some((hashed.0, hashed.1, true)),
+            (Some(_), Some(hashed)) => {
+                counters::tree_over_rep();
+                Some((hashed.0, hashed.1, true))
+            }
             (None, Some(hashed)) => Some((hashed.0, hashed.1, true)),
             (None, None) => None,
         }
@@ -1570,11 +2166,17 @@ impl MatchGenerator {
     /// entry only; the repeat offsets above still reach older entries, as they do for `lazy2`.
     fn bt_candidate_at(&mut self, pos: usize) -> Option<(usize, usize)> {
         let nb_compares = 1u32 << self.search_log;
-        let min_match = self.min_match;
-        let Self { bt, window, .. } = self;
+        let Self {
+            bt, window, bt_buf, ..
+        } = self;
         let tree = bt.as_mut()?;
-        let data = &window.last()?.data;
-        tree.best_match(data, pos, min_match, nb_compares)
+        // The position is an index into the block; the tree addresses the whole window, which is
+        // `bt_buf`. Everything before this block is history the tree may point into.
+        let block_start = bt_buf.len().checked_sub(window.last()?.data.len())?;
+        counters::probe();
+        let found = tree.best_match(bt_buf, block_start + pos, nb_compares);
+        counters::trace(pos, &alloc::format!("tree {:?}", found));
+        found
     }
 
     /// The search this level runs at an arbitrary position of the lookahead.
@@ -1589,6 +2191,7 @@ impl MatchGenerator {
     }
 
     fn hash_candidate_at<const SIMPLE: bool>(&self, pos: usize) -> Option<(usize, usize)> {
+        counters::probe();
         let last_idx = self.window.len() - 1;
         let last = &self.window[last_idx];
         // The key bytes always come from the cursor in the current entry; older
@@ -1644,7 +2247,7 @@ impl MatchGenerator {
                     // actually verified is the one from the comparison, not the
                     // key length - a candidate that cannot state the minimum match
                     // verified bytes is no candidate at all.
-                    if evaluated.1 >= self.min_match {
+                    if evaluated.1 >= MATCH_ACCEPT_LEN {
                         // The window holds several entries and the walk may see one
                         // candidate from each, so the comparison stays even on the
                         // simple path: the older entry is examined too, and skipping it
@@ -1704,6 +2307,27 @@ impl MatchGenerator {
         (len >= 4).then_some(len)
     }
 
+    /// The first repeat offset's match at `pos`, which is the only one the reference's lazy loop
+    /// tests.
+    ///
+    /// `ZSTD_compressBlock_lazy_generic` looks at `offset_1` and nothing else, both in the `ip + 1`
+    /// pre-test and in the lookahead: `(offset_1>0) & (MEM_read32(ip) == MEM_read32(ip - offset_1))`.
+    /// This port asked [`Self::repeat_candidate_at`], which walks all three history entries and
+    /// keeps the best - a different question, and a worse one. On a 400 KB log at level 13 it made
+    /// the loop abandon a five-byte tree match to take a four-byte match through the *third*
+    /// repeat offset two bytes later, which the reference never considers: the two streams diverge
+    /// there and 1 613 sequence lines apart thereafter.
+    fn first_repeat_candidate_at(&self, pos: usize, literals_len: usize) -> Option<(usize, usize)> {
+        let offset = crate::encoding::offset_history::repeat_offsets(self.rep, literals_len as u32)
+            [0] as usize;
+        if offset == 0 || offset > pos {
+            return None;
+        }
+        let len = self.count_match_back_at(pos, offset);
+        counters::trace(pos, &alloc::format!("rep1 off={} len={}", offset, len));
+        (len >= MATCH_ACCEPT_LEN).then_some((offset, len))
+    }
+
     /// Best match that can be written as a repeat code.
     ///
     /// `of` 1..=3 address the history directly only when the literal run is not
@@ -1738,7 +2362,8 @@ impl MatchGenerator {
             seen[seen_len] = offset;
             seen_len += 1;
             let match_len = self.count_match_back_at(pos, offset);
-            if match_len >= self.min_match {
+            counters::trace(pos, &alloc::format!("rep off={} len={}", offset, match_len));
+            if match_len >= MATCH_ACCEPT_LEN {
                 candidate = Self::better(candidate, (offset, match_len));
             }
         }
@@ -1847,7 +2472,7 @@ impl MatchGenerator {
             return None;
         }
         let match_len = self.match_len_back_at(pos, offset);
-        if match_len < self.min_match {
+        if match_len < MATCH_ACCEPT_LEN {
             return None;
         }
         Some((offset, match_len))
@@ -1910,6 +2535,7 @@ impl MatchGenerator {
     /// The result is bounded by the end of the current entry only: a repeat may
     /// be longer than its offset, the decoder reproduces the tail byte by byte.
     fn count_match_back_at(&self, pos: usize, offset: usize) -> usize {
+        counters::back_scan();
         if offset == 0 {
             return 0;
         }
@@ -1938,14 +2564,40 @@ impl MatchGenerator {
                     return 0;
                 }
             } else {
-                // The source starts in an older entry: follow the entries byte by
-                // byte, as the boundary logic below does.
-                for (i, &target) in cursor[..pre].iter().enumerate() {
-                    let Some(source) = self.source_byte_at(pos, offset - i) else {
+                // The source starts in an older entry. Locate it once and compare a slice, the
+                // way the whole count below does, rather than resolving each byte separately:
+                // `source_byte_at` walks the window, so per-byte resolution paid that walk up to
+                // `pre` times for one answer.
+                //
+                // Only when the pre-check range straddles an entry boundary does it fall back to
+                // per-byte resolution, and that cannot change an answer: the bytes compared are
+                // the same either way.
+                let located = self
+                    .window
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(idx, entry)| {
+                        let index = (entry.base_offset + pos) as isize - offset as isize;
+                        (index >= 0 && (index as usize) < entry.data.len())
+                            .then_some((idx, index as usize))
+                    });
+                let Some((entry_idx, index)) = located else {
+                    return 0;
+                };
+                let entry = &self.window[entry_idx];
+                if index + pre <= entry.data.len() {
+                    if !Self::short_eq(&cursor[..pre], &entry.data[index..index + pre]) {
                         return 0;
-                    };
-                    if target != source {
-                        return 0;
+                    }
+                } else {
+                    for (i, &target) in cursor[..pre].iter().enumerate() {
+                        let Some(source) = self.source_byte_at(pos, offset - i) else {
+                            return 0;
+                        };
+                        if target != source {
+                            return 0;
+                        }
                     }
                 }
             }
@@ -1954,12 +2606,20 @@ impl MatchGenerator {
         // The window entries are contiguous: an entry holding data at distance
         // `base_offset + pos` from the cursor. Find the one that starts at
         // the byte we are interested in.
+        //
+        // A partition point over `base_offset` looked like the obvious win here - the entries are
+        // ordered, and the scan examined 7.8 of them per call on `data.xml` at level 7. It measured
+        // worse: 142.7 G instructions in this function against 121.8 G, and 205.9 G for the run
+        // against 184.9 G. With sixteen entries the binary search's branches cost more than the
+        // linear scan it replaces, which is also why the reference does not search here at all -
+        // it compares against a contiguous buffer. The scan stays (see docs/match-count.md).
         let start = self
             .window
             .iter()
             .enumerate()
             .rev()
             .find_map(|(idx, entry)| {
+                counters::back_locate_step();
                 let index = (entry.base_offset + pos) as isize - offset as isize;
                 (index >= 0 && (index as usize) < entry.data.len()).then_some((idx, index as usize))
             });
@@ -1982,6 +2642,7 @@ impl MatchGenerator {
             entry_idx += 1;
             index = 0;
         }
+        counters::back_scan_bytes(matched);
         matched
     }
 
@@ -2185,6 +2846,7 @@ impl MatchGenerator {
 
                 // 2. The two hash probes: the position itself, then one byte on.
                 if matched.is_none() {
+                    counters::probe();
                     // `table` holds absolute positions; everything else here is a
                     // buffer index, so convert once and keep the rest relative.
                     let mut found = None;
@@ -2222,9 +2884,12 @@ impl MatchGenerator {
                     }
                 }
 
+                counters::iteration();
                 let Some((at, offset, len)) = matched else {
                     // Nothing here: step, further the longer the literal run gets.
-                    ip += ((ip - anchor) >> FAST_STEP_SHIFT) + step_size;
+                    let step = ((ip - anchor) >> FAST_STEP_SHIFT) + step_size;
+                    counters::skipped(step - 1);
+                    ip += step;
                     continue;
                 };
 
@@ -2471,11 +3136,14 @@ impl MatchGenerator {
                     }
                 }
 
+                counters::iteration();
                 let Some((match_start, offset, len)) = found else {
                     // 4. Nothing: step, further the longer the literal run has grown. The
                     // reference's `((ip-anchor) >> kSearchStrength) + 1`, and nothing else - the
                     // dfast loop does not read `targetLength`, which its rows carry as zero.
-                    ip += ((ip - anchor) >> DFAST_STEP_SHIFT) + 1;
+                    let step = ((ip - anchor) >> DFAST_STEP_SHIFT) + 1;
+                    counters::skipped(step - 1);
+                    ip += step;
                     continue;
                 };
 
@@ -2566,6 +3234,7 @@ impl MatchGenerator {
         let mut index = start;
         while index + MIN_MATCH_LEN <= idx {
             suffixes.insert(&data[index..], index, self.chain_depth > 0);
+            counters::suffix_insert();
             index += 1;
         }
     }
@@ -2648,9 +3317,30 @@ impl MatchGenerator {
         }
 
         let len = data.len();
-        // The tree is per block: its indices are positions in this entry.
+        // The tree spans the whole window, not this block: its positions index `bt_buf`, which holds
+        // the blocks joined. Levels 13..=15 have a window of many blocks, and a tree rebuilt per
+        // block searched only inside the block it was standing in - twice the frame size on
+        // `log.txt` (ZSTD-1.26.11).
         if let Some(tree) = self.bt.as_mut() {
-            tree.prepare(len);
+            self.bt_buf.extend_from_slice(&data);
+            // Trimmed lazily - two windows of slack, then cut back to one - and the ring is
+            // restarted with the trim rather than rebased.
+            //
+            // The slack is two windows and not one block for a measured reason: restarting the ring
+            // clears `1 << chainLog` nodes and `1 << hashLog` buckets, which at level 13 is 8
+            // million words. With one block of slack that happened on *every* block - the buffer is
+            // over the limit as soon as the block is appended - and level 13 on a 20 MB file went
+            // from seconds to minutes. Once per window's worth of input it is a fraction of a
+            // percent of the work.
+            let limit = 2 * self.max_window_size;
+            if self.bt_buf.len() > limit {
+                let excess = self.bt_buf.len() - self.max_window_size;
+                self.bt_buf.drain(..excess);
+                tree.reset();
+                counters::tree_trim();
+                // Every surviving position is gone from the tree and must be added again.
+                counters::tree_reinsert_many(self.bt_buf.len());
+            }
         }
         self.window.push(WindowEntry {
             data,
@@ -3048,6 +3738,48 @@ fn a_match_longer_than_the_length_code_is_split_and_round_trips() {
         total_match,
         "all bytes except the first must go into matches rather than inflating literals"
     );
+}
+
+#[cfg(test)]
+#[cfg(test)]
+mod dubt {
+    use super::BtTree;
+
+    /// A link that points forward must not become a match with a negative distance.
+    ///
+    /// A descent walks node children that a correct tree only ever points backwards with. When one
+    /// of them does point at or past the cursor - a chain link read as a tree child, which is what
+    /// a long run of unsorted candidates produces - the distance `pos - match_index` underflows and
+    /// the frame cannot be decoded. The corrupt link is written by hand here because it is a state
+    /// the encoder only reaches after megabytes of input; the guard that rejects it is what this
+    /// pins, and the reference states the same invariant as `assert(matchIndex < curr)`.
+    #[test]
+    fn a_forward_link_cannot_become_a_negative_distance() {
+        let data = b"0123456".repeat(5_000);
+        let pos = 5_000;
+        let mut tree = BtTree::new(10, 14, 1 << 16);
+        tree.prepare();
+        tree.update_dubt(&data, pos);
+
+        // The bucket head now points seven bytes ahead of the cursor, and that node holds an older
+        // position so the walk has somewhere to go if it is not stopped.
+        let bucket = super::fast_hash(&data, pos, super::MIN_MATCH_LEN, 10);
+        tree.nodes[2 * ((pos + 7) & tree.mask)] = (pos - 16) as u32;
+        tree.hash[bucket] = (pos + 7) as u32;
+
+        match tree.best_match(&data, pos, 32) {
+            None => {}
+            Some((offset, len)) => {
+                assert!(
+                    offset >= 1 && offset <= pos,
+                    "offset {} at {}: not a distance inside the buffer",
+                    offset,
+                    pos
+                );
+                assert!(len >= super::MIN_MATCH_LEN, "len {}", len);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4223,7 +4955,7 @@ mod lazy_strategy {
         let all = inputs();
         let expected: [u64; 91] = [
             8968897823674875979,
-            1518957881788236721,
+            5174142651110581123,
             6632152193894783158,
             283625988550580351,
             9984079830129138123,
@@ -4269,7 +5001,7 @@ mod lazy_strategy {
             3615289334694769772,
             4632979170189182871,
             6555077963385049690,
-            9361151007424298395,
+            354014808022977913,
             1673693688308495103,
             9174686443634792645,
             9891187926323694497,
@@ -4298,14 +5030,14 @@ mod lazy_strategy {
             4055644376251734672,
             5452166708108925337,
             15984126536478929666,
-            8067464498975055173,
+            16809095645870831537,
             12375347140294547078,
-            7280651916326247401,
-            10837279225483886139,
+            931519051117919111,
+            16142959066107418504,
             7801306236697433686,
             13940018054987131042,
             16288606683250889084,
-            17809658178231075871,
+            12036522342035325620,
             7801306236697433686,
             14664213713420787696,
             1405063809628411971,
@@ -4371,7 +5103,7 @@ mod lazy_strategy {
             "greedy sequences over the grid changed"
         );
         assert_eq!(
-            7, differ,
+            6, differ,
             "greedy and lazy2 now diverge on a different number of inputs"
         );
         assert_eq!(
@@ -4481,22 +5213,22 @@ mod lazy_strategy {
             (
                 "392-byte descriptor",
                 include_bytes!("../../tests/fixtures/fast-delegated-012.bin"),
-                14788293210172875344,
+                11973629946534509964,
             ),
             (
                 "624-byte descriptor",
                 include_bytes!("../../tests/fixtures/fast-delegated-020.bin"),
-                10479253704501200376,
+                885715453956777315,
             ),
             (
                 "1508-byte descriptor",
                 include_bytes!("../../tests/fixtures/fast-delegated-050.bin"),
-                17078387986630209668,
+                6378007192159306750,
             ),
             (
                 "GPO template",
                 include_bytes!("../../tests/fixtures/fast-gpttmpl.inf"),
-                17441891992879107883,
+                13189828514978909655,
             ),
         ];
         for (name, bytes, expected) in cases {
@@ -4731,8 +5463,8 @@ mod bt_tree {
     #[test]
     fn the_insert_reports_the_reference_skip() {
         let data = alloc::vec![b'x'; 4096];
-        let mut tree = BtTree::new(6, 6);
-        tree.prepare(data.len());
+        let mut tree = BtTree::new(6, 6, 1 << 16);
+        tree.prepare();
 
         // Position 0 is never a candidate - the descent stops at index 0, as the reference's does -
         // so the first two inserts find an empty tree and advance by one.
@@ -4753,6 +5485,58 @@ mod bt_tree {
         );
     }
 
+    /// The tree reaches back into the block before the one it is searching.
+    ///
+    /// This is what `ZSTD-1.26.11` was about. The tree used to be rebuilt for every block, so a
+    /// match that started in an earlier block of the window was invisible to it: levels 13..=15,
+    /// whose window is many blocks, produced a frame twice the reference's size. The check needs no
+    /// tree internals - two identical blocks, and the second one must be one match of the first.
+    #[test]
+    fn the_tree_reaches_into_the_previous_block() {
+        // Periodic enough for the tree to have a bucket to descend, varied enough that the match
+        // is the whole block and not a longer run.
+        let block: alloc::vec::Vec<u8> = (0..2000usize)
+            .map(|i| ((i % 97) as u8).wrapping_add(((i / 97) % 5) as u8))
+            .collect();
+
+        let parameters = CompressionParameters {
+            window_blocks: 2,
+            min_match: 5,
+            chain_depth: 31,
+            strategy: Strategy::BtLazy2,
+            hash_log: Some(16),
+            chain_log: Some(17),
+            search_log: Some(5),
+            target_length: Some(0),
+        };
+        let mut driver = MatchGeneratorDriver::new(SLICE_SIZE, parameters.window_blocks);
+        driver.reset_with(&parameters);
+
+        let mut sequences: alloc::vec::Vec<Seq> = alloc::vec::Vec::new();
+        for _ in 0..2 {
+            let mut space = driver.get_next_space();
+            space.clear();
+            space.extend_from_slice(&block);
+            driver.commit_space(space);
+            sequences.clear();
+            driver.start_matching(|sequence| match sequence {
+                Sequence::Triple {
+                    offset, match_len, ..
+                } => sequences.push((0, match_len, offset)),
+                Sequence::Literals { literals } => sequences.push((literals.len(), 0, 0)),
+            });
+        }
+
+        let found = sequences
+            .iter()
+            .find(|(_, length, offset)| *offset == block.len() && *length >= block.len() / 2);
+        assert!(
+            found.is_some(),
+            "the second block must match the first at its own length; sequences: {:?}",
+            sequences
+        );
+    }
+
     /// A search descends from the newest occupant of the bucket to an older position with the
     /// same five bytes, which is the whole point of the tree.
     ///
@@ -4766,13 +5550,13 @@ mod bt_tree {
         data.extend_from_slice(&unit);
         assert_eq!(81, data.len(), "the input the number was taken on");
 
-        let mut tree = BtTree::new(8, 8);
-        tree.prepare(data.len());
+        let mut tree = BtTree::new(8, 8, 1 << 16);
+        tree.prepare();
         tree.update_tree(&data, 41, 8);
 
         assert_eq!(
             Some((40, 40)),
-            tree.best_match(&data, 41, MIN_MATCH_LEN, 8),
+            tree.best_match(&data, 41, 8),
             "the second repetition of a one in full"
         );
     }

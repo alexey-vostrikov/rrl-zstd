@@ -54,9 +54,40 @@ impl FrameHeader {
             output.extend(minify_val(id));
         }
 
-        if let Some(frame_content_size) = self.frame_content_size {
-            output.extend(minify_val_fcs(frame_content_size));
+        if let (Some(frame_content_size), Some(width)) =
+            (self.frame_content_size, self.fcs_field_size())
+        {
+            output.extend(fcs_bytes(frame_content_size, width));
         }
+    }
+
+    /// How many bytes the content-size field takes, or `None` when there is no field to write.
+    ///
+    /// The width depends on `single_segment`, and getting that wrong made our own decoder reject
+    /// our own frames: with `single_segment = false` the format has no one-byte form - flag 0 means
+    /// "field absent" - so a source under 256 bytes needs the four-byte form. Writing one byte
+    /// there left the decoder reading a block header where the size was, and it reported
+    /// `UnexpectedEof` on a frame this encoder had just produced.
+    fn fcs_field_size(&self) -> Option<usize> {
+        let size = self.frame_content_size?;
+        // The reference's `fcsCode`: one bit per threshold, so the widths are 1, 2, 4 and 8 bytes.
+        // The thresholds are its own, `256`, `65536 + 256` and `0xFFFFFFFF` - note the second one is
+        // 256 higher than the smallest size a two-byte field could carry, because that form stores
+        // the value minus 256. Choosing the width by "smallest that fits" instead differed from the
+        // reference for every source between 65 536 and 65 791 bytes.
+        let code = usize::from(size >= 256)
+            + usize::from(size >= 65536 + 256)
+            + usize::from(size >= 0xFFFF_FFFF);
+        let width = [1usize, 2, 4, 8][code];
+        // Without `single_segment` the format has no one-byte form - flag 0 means "absent" - so a
+        // caller that sets a content size on a single-segment frame is the only one that can use
+        // it. Kept as a guard rather than an assumption: writing one byte where the decoder expects
+        // none left the decoder eating a block header, which is how this was found.
+        Some(if self.single_segment || width != 1 {
+            width
+        } else {
+            4
+        })
     }
 
     /// Generate a serialized frame header descriptor for the frame header.
@@ -126,8 +157,7 @@ impl FrameHeader {
             bw.write_bits(0u8, 1);
         }
 
-        if let Some(frame_content_size) = self.frame_content_size {
-            let field_size = find_min_size(frame_content_size);
+        if let Some(field_size) = self.fcs_field_size() {
             // `Frame_Content_Size_flag` names the width, it is not the width: 1, 2, 4 and 8
             // bytes are flags 0, 1, 2 and 3. Writing the width itself put 8 into a two-bit
             // field, so a frame for content of 4 GiB or more hit the catch-all and panicked -
@@ -155,13 +185,12 @@ impl FrameHeader {
 /// > When FCS_Field_Size is 1, 4 or 8 bytes, the value is read directly. When FCS_Field_Size is 2, the offset of 256 is added.
 ///
 /// https://github.com/facebook/zstd/blob/dev/doc/zstd_compression_format.md#frame_content_size
-fn minify_val_fcs(val: u64) -> Vec<u8> {
-    let new_size = find_min_size(val);
+fn fcs_bytes(val: u64, width: usize) -> Vec<u8> {
     let mut val = val;
-    if new_size == 2 {
+    if width == 2 {
         val -= 256;
     }
-    val.to_le_bytes()[0..new_size].to_vec()
+    val.to_le_bytes()[0..width].to_vec()
 }
 
 #[cfg(test)]

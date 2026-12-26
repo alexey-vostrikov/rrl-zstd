@@ -1523,6 +1523,11 @@ impl FastWindow {
         // block, and a repeat that lands in that gap is not merely missed - the data is gone, so
         // the probe cannot be attempted at all. Trim once the slack exceeds a window, which keeps
         // the copy amortised.
+        // A valid dictionary is kept whole, as the reference keeps it: its first byte stays the
+        // window's low limit while its end is within one window of the block's end.
+        if self.dict_end != 0 {
+            return;
+        }
         let block_start_abs = self.dropped + self.buf.len() - data.len();
         let keep_from = block_start_abs.saturating_sub(window_size);
         if keep_from > self.dropped + window_size {
@@ -1726,6 +1731,10 @@ impl DFastWindow {
         // data.len()` bytes of history, a block short: measured at level 3 on the 512 KiB fixture,
         // the reference matched five bytes at offset 237 382 through a table entry this trim had
         // already dropped.
+        // Same rule as `FastWindow::append`: keep a valid dictionary whole.
+        if self.dict_end != 0 {
+            return;
+        }
         let limit = window_size + data.len();
         if self.buf.len() > limit {
             let excess = self.buf.len() - limit;
@@ -2989,6 +2998,14 @@ impl MatchGeneratorDriver {
         };
         self.match_generator.search_log = parameters.search_log.unwrap_or(0);
         self.match_generator.window_log = parameters.window_log;
+        // `ZSTD_loadDictionaryContent`'s `maxDictSize`. Named levels leave the tables' widths
+        // implicit, and for those the whole dictionary stays indexed, as it did before.
+        self.match_generator.dict_table_cap = match (parameters.hash_log, parameters.chain_log) {
+            (Some(hash_log), Some(chain_log)) => {
+                1usize << (hash_log + 3).max(chain_log + 1).min(31)
+            }
+            _ => usize::MAX,
+        };
         // The tree's tables are the row's `hashLog` and `chainLog`; the node array is sized for a
         // block in `add_data`, which is when the block's length is known.
         // A new frame starts a new window: the tree's positions refer to `bt_buf`, and keeping
@@ -3130,6 +3147,14 @@ impl Matcher for MatchGeneratorDriver {
         self.match_generator.max_window_size as u64
     }
 
+    fn job_ldm_applies(&self) -> bool {
+        MatchGeneratorDriver::job_ldm_applies(self)
+    }
+
+    fn precompute_job_ldm(&mut self, input: &[u8]) {
+        MatchGeneratorDriver::precompute_job_ldm(self, input);
+    }
+
     /// `min(128 KiB, window)`, the reference's `blockSize`.
     ///
     /// A decoder sizes its window from the frame header and rejects a block larger than that window
@@ -3218,13 +3243,21 @@ impl Matcher for MatchGeneratorDriver {
         // and it is exactly what a narrow window exposed when the search still saw 128 KiB of
         // history (`--size-hint` 16384 and below produced frames this crate could not decode).
         let window = self.match_generator.max_window_size;
+        // A loaded dictionary is history the decoder is given outside the window, so an offset
+        // into it may exceed the window the header declares; the reference emits exactly that.
+        // Without one the window is the whole reach.
+        let reach = window.saturating_add(
+            self.match_generator
+                .dictionary_end
+                .saturating_sub(self.match_generator.dictionary_start),
+        );
         let mut checked = move |sequence: Sequence<'_>| {
             if let Sequence::Triple { offset, .. } = sequence {
                 debug_assert!(
-                    offset <= window,
-                    "sequence offset {} exceeds the {}-byte window",
+                    offset <= reach,
+                    "sequence offset {} exceeds the {}-byte reach",
                     offset,
-                    window
+                    reach
                 );
             }
             handle_sequence(sequence);
@@ -3232,7 +3265,7 @@ impl Matcher for MatchGeneratorDriver {
         // `--long`: the reference's `ZSTD_ldm_blockCompress`. Routed before the per-strategy
         // dispatch because the long matches cut the block into segments, and every strategy has to
         // see those boundaries.
-        if self.match_generator.ldm_applies() {
+        if self.match_generator.ldm_applies() && !self.job_ldm_exhausted() {
             self.match_generator.start_matching_with_ldm(&mut checked);
             return;
         }
@@ -3273,6 +3306,58 @@ impl MatchGeneratorDriver {
         self.match_generator.ldm.as_ref().map(|state| state.params)
     }
 
+    /// Generate the LDM sequences for a whole multithreaded job.
+    ///
+    /// The reference's serial LDM thread does this before any block of the job is compressed
+    /// (`ZSTDMT_serialState_genSequences`), then hands the same store to
+    /// `ZSTD_ldm_blockCompress` per block. Doing it per block instead is not the same finder: a
+    /// match can start in one block and run into the next, and the job's 1 MiB chunks reset the
+    /// rolling hash at different points. Measured on an 8 MiB patch and a 2 MiB source at level 5:
+    /// the reference finds the dictionary match in the first block through a split 212 027 bytes
+    /// into the job, ours only from the next block - 286 bytes against 39 043.
+    ///
+    /// The optimal parser keeps its per-block candidate path: it consumes the store differently
+    /// (`ZSTD_ldm_skipRawSeqStoreBytes`, candidates rather than stored sequences), and that path
+    /// is not what this call changes.
+    /// Whether the job-wide LDM store applies to the configured strategy.
+    ///
+    /// The optimal parser consumes the store as candidates and skips it by byte count; that path
+    /// is unchanged here and keeps its per-block generation.
+    pub(crate) fn job_ldm_applies(&self) -> bool {
+        self.match_generator.ldm_applies()
+    }
+
+    /// Whether a precomputed job store exists and has already been fully consumed.
+    fn job_ldm_exhausted(&self) -> bool {
+        self.match_generator
+            .job_ldm
+            .as_ref()
+            .is_some_and(|store| store.is_exhausted())
+    }
+
+    pub(crate) fn precompute_job_ldm(&mut self, input: &[u8]) {
+        let Some(mut ldm) = self.match_generator.ldm.take() else {
+            return;
+        };
+        let generator = &mut self.match_generator;
+        let (buffered, base, start) = if let Some(fast) = generator.fast.as_ref() {
+            (fast.buf.clone(), fast.dropped, fast.buf.len())
+        } else if let Some(dfast) = generator.dfast.as_ref() {
+            (dfast.buf.clone(), dfast.dropped, dfast.buf.len())
+        } else {
+            (
+                generator.flat.clone(),
+                generator.flat_dropped,
+                generator.flat.len(),
+            )
+        };
+        let mut window = buffered;
+        window.extend_from_slice(input);
+        let seqs = ldm.generate_job(&window, base, start, start + input.len());
+        generator.ldm = Some(ldm);
+        generator.job_ldm = Some(crate::encoding::ldm::RawSeqStore::new(seqs));
+    }
+
     /// `ZSTD_loadDictionaryContent`: put the dictionary into the match state as history.
     ///
     /// Deliberately not `add_data`: that path ends by treating what it appended as the *current*
@@ -3292,7 +3377,32 @@ impl MatchGeneratorDriver {
         space.clear();
         space.extend_from_slice(content);
         let len = space.len();
+        // Announced before the commit: `reserve` has to know that this one entry may be larger
+        // than the window, and the seed is the entry it is protecting. The measured positions
+        // below overwrite this prediction.
+        if as_dictionary {
+            let base = if let Some(fast) = self.match_generator.fast.as_ref() {
+                fast.dropped
+            } else if let Some(dfast) = self.match_generator.dfast.as_ref() {
+                dfast.dropped
+            } else {
+                self.match_generator.flat_dropped
+            };
+            self.match_generator.dictionary_start = base + WINDOW_START_INDEX;
+            self.match_generator.dictionary_end = base + WINDOW_START_INDEX + len;
+            // The source begins right after the seeded history; that is the origin the streaming
+            // buffer's refill period is measured from (see `source_start`). Kept even after
+            // `dictionary_end` is invalidated, because it describes where the frame's own bytes
+            // begin, not how far back a match may reach.
+            self.match_generator.source_start = base + WINDOW_START_INDEX + len;
+        }
         self.commit_space(space);
+        // The span announced before the commit stays as it was. Deriving it again from
+        // `flat_dropped` would be wrong: the flat trim may have dropped the frame's two reserved
+        // bytes during that commit, so the dictionary's first byte can now sit at index zero while
+        // its absolute position is still two. Adding `WINDOW_START_INDEX` to the advanced
+        // `flat_dropped` placed the dictionary two bytes late - exactly the two literals a
+        // 125-byte prefix match lost before this was fixed.
         // `ZSTD_loadDictionaryContent` loads the whole dictionary into the LDM table as well
         // (`if (loadLdmDict) { ZSTD_ldm_fillHashTable(ls, ip, iend, ...); }`), so a long match can
         // reach into it from the first block. Without this the LDM table only holds positions of
@@ -3341,6 +3451,15 @@ impl MatchGeneratorDriver {
                 _ => 0,
             };
             if let Some(mut fast) = self.match_generator.fast.take() {
+                // `ZSTD_loadDictionaryContent` indexes only the dictionary suffix its tables can
+                // address: `maxDictSize = 1 << MIN(MAX(hashLog + 3, chainLog + 1), 31)`, and
+                // `ms->nextToUpdate = ip - base` is moved to `iend - maxDictSize` before the fill.
+                // The window still holds the whole dictionary, so a position in front of that
+                // suffix is reachable by offset but invisible to the search. Indexing the whole
+                // 2 MiB prefix at level 1 put entries in the table the reference never writes.
+                fast.next_to_update = end_abs
+                    .saturating_sub(self.match_generator.dict_table_cap)
+                    .max(fast.dropped + WINDOW_START_INDEX);
                 MatchGenerator::fast_fill_in(&mut fast, end_abs);
                 // The whole dictionary is reachable while it is valid: see
                 // [`FastWindow::dict_low`]. The cursor ends past the dictionary, exactly the
@@ -3352,6 +3471,9 @@ impl MatchGeneratorDriver {
                 fast.next_to_update = end_abs;
                 self.match_generator.fast = Some(fast);
             } else if let Some(mut dfast) = self.match_generator.dfast.take() {
+                dfast.next_to_update = end_abs
+                    .saturating_sub(self.match_generator.dict_table_cap)
+                    .max(dfast.dropped + WINDOW_START_INDEX);
                 MatchGenerator::dfast_fill_in(&mut dfast, end_abs);
                 if as_dictionary {
                     dfast.dict_low = dfast.dropped + WINDOW_START_INDEX;
@@ -3385,12 +3507,22 @@ impl MatchGeneratorDriver {
                 .map(|finder| finder.base + generator.row_buf.len());
             if let Some(end_abs) = row_end {
                 let finder = generator.row.as_mut().expect("just measured");
-                finder.update_full(&generator.row_buf, fill_end(end_abs));
-                finder.next_to_insert = end_abs;
+                // The dictionary span has to be visible to the fill, not set after it: the tree's
+                // descent asks `ZSTD_getLowestMatchIndex` and answers the dictionary's first byte
+                // only while `loadedDictEnd` is set. Setting it afterwards built a tree whose links
+                // stopped at the window, and a 4 MiB dictionary was searchable only in its last
+                // 2 MiB - measured at level 19 on a 300-byte source, where the reference matched
+                // the dictionary's first bytes and this port found nothing there.
                 if as_dictionary {
                     finder.dict_low = finder.base + WINDOW_START_INDEX;
                     finder.dict_end = end_abs;
+                    // Only the suffix the row's `hashLog`/`chainLog` can address is indexed.
+                    finder.next_to_insert = end_abs
+                        .saturating_sub(generator.dict_table_cap)
+                        .max(WINDOW_START_INDEX);
                 }
+                finder.update_full(&generator.row_buf, fill_end(end_abs));
+                finder.next_to_insert = end_abs;
             }
             let tree_end = generator
                 .bt
@@ -3398,6 +3530,14 @@ impl MatchGeneratorDriver {
                 .map(|tree| tree.base + generator.bt_buf.len());
             if let Some(end_abs) = tree_end {
                 let tree = generator.bt.as_mut().expect("just measured");
+                // Before the fill, for the reason given at the row finder above.
+                if as_dictionary {
+                    tree.dict_low = tree.base + WINDOW_START_INDEX;
+                    tree.dict_end = end_abs;
+                    tree.next_to_update = end_abs
+                        .saturating_sub(generator.dict_table_cap)
+                        .max(WINDOW_START_INDEX);
+                }
                 tree.update_tree(
                     &generator.bt_buf,
                     fill_end(end_abs),
@@ -3406,10 +3546,6 @@ impl MatchGeneratorDriver {
                     end_abs,
                 );
                 tree.next_to_update = end_abs;
-                if as_dictionary {
-                    tree.dict_low = tree.base + WINDOW_START_INDEX;
-                    tree.dict_end = end_abs;
-                }
             }
             let chain_end = generator
                 .hc
@@ -3417,6 +3553,13 @@ impl MatchGeneratorDriver {
                 .map(|_| generator.flat_dropped + generator.flat.len());
             if let Some(end_abs) = chain_end {
                 let chain = generator.hc.as_mut().expect("just measured");
+                if as_dictionary {
+                    chain.dict_low = generator.dictionary_start;
+                    chain.dict_end = end_abs;
+                    chain.next_to_update = end_abs
+                        .saturating_sub(generator.dict_table_cap)
+                        .max(WINDOW_START_INDEX) as u32;
+                }
                 chain.insert_range(
                     &generator.flat,
                     generator.flat_dropped,
@@ -3424,10 +3567,6 @@ impl MatchGeneratorDriver {
                     mls.min(6),
                 );
                 chain.next_to_update = end_abs as u32;
-                if as_dictionary {
-                    chain.dict_low = generator.flat_dropped + WINDOW_START_INDEX;
-                    chain.dict_end = end_abs;
-                }
             }
         }
         // After history, not before it: the search for the first block starts here, and every
@@ -4044,6 +4183,44 @@ pub(crate) struct MatchGenerator {
     search_log: u32,
     /// The row's `windowLog`, for the hash chain's `lowLimit` bound.
     window_log: u32,
+    /// Absolute first byte of the loaded dictionary or prefix, or zero when the frame has none.
+    ///
+    /// The reference keeps a dictionary in external memory for as long as its end stays within
+    /// one window of the current chunk end (`ZSTD_checkDictValidity`), and
+    /// `ZSTD_getLowestPrefixIndex` then answers `window.dictLimit` - the dictionary's first byte.
+    /// A dictionary larger than the window is therefore reachable *in full*, and a match into its
+    /// front half may carry an offset larger than the window the frame declares. The flat mirror
+    /// and the window entries have to keep those bytes while this is set; `dictionary_end` is
+    /// cleared at the same point the reference clears `loadedDictEnd`.
+    dictionary_start: usize,
+    /// Absolute end of that dictionary, or zero when none is loaded.
+    dictionary_end: usize,
+    /// Absolute position of the frame's first *source* byte, i.e. where the streaming input buffer
+    /// starts. `WINDOW_START_INDEX` for a frame with no history, and the dictionary's end when one
+    /// was seeded.
+    ///
+    /// The reference refills its `window + blockSize` input buffer once per that period of
+    /// *source* bytes. Measuring the period from the frame's first byte instead put the boundary
+    /// `dictSize` bytes early: with an 8 MiB patch and a 512 KiB window, source block 1 landed on
+    /// an exact multiple of `window + block` and the matcher reset its insertion cursor as if the
+    /// buffer had slid. That dropped the last positions of the previous block from the row table -
+    /// the reference's `ilimit` leaves them for the next block's catch-up - and changed two offsets
+    /// at level 5 (77674 bytes on both sides, different bytes).
+    source_start: usize,
+    /// A job's LDM sequences, when the multithreaded layout generated them before its blocks.
+    ///
+    /// The reference runs a serial LDM pass over the whole job (`ZSTDMT_serialState_genSequences`)
+    /// and hands that store to every block. `None` is the single-threaded path, where each block
+    /// generates its own list.
+    job_ldm: Option<crate::encoding::ldm::RawSeqStore>,
+    /// `ZSTD_loadDictionaryContent`'s `maxDictSize`: the dictionary suffix the ordinary match
+    /// tables index, `1 << MIN(MAX(hashLog + 3, chainLog + 1), 31)`.
+    ///
+    /// The long matcher indexes the whole dictionary; the level's own tables do not. With an 8 MiB
+    /// patch and a 1 MiB source at level 5 the reference's row table reaches only the last 4 MiB,
+    /// while indexing all eight found a long match the reference never takes - a frame of 424 bytes
+    /// against its 154 900.
+    dict_table_cap: usize,
     /// Whether the reference's streaming input buffer is allowed to slide.
     ///
     /// The CLI's single-threaded path feeds a `window + blockSize` buffer that is refilled, so a
@@ -4117,6 +4294,11 @@ impl MatchGenerator {
             search_log: 0,
             window_log: 21,
             streaming_slides: true,
+            dictionary_start: 0,
+            dictionary_end: 0,
+            source_start: WINDOW_START_INDEX,
+            job_ldm: None,
+            dict_table_cap: usize::MAX,
         }
     }
 
@@ -4142,6 +4324,11 @@ impl MatchGenerator {
         self.prefix_segment_start = None;
         self.window_low_limit = WINDOW_START_INDEX;
         self.window_dict_limit = WINDOW_START_INDEX;
+        self.dictionary_start = 0;
+        self.dictionary_end = 0;
+        self.source_start = WINDOW_START_INDEX;
+        self.job_ldm = None;
+        self.dict_table_cap = usize::MAX;
         self.rep = crate::encoding::offset_history::INITIAL_REP_OFFSETS;
         self.fast = None;
         self.dfast = None;
@@ -5040,6 +5227,15 @@ impl MatchGenerator {
             .max(WINDOW_START_INDEX);
         let floor_abs = if source_start_abs >= dict_limit {
             dict_limit
+        } else if self.dictionary_end != 0 && self.dictionary_start != 0 {
+            // A match whose source lies in a valid dictionary has the dictionary's own first byte
+            // as its floor, however far back it sits. The window bound belongs to the prefix; the
+            // reference's extDict loop takes `dictStart = getLowestMatchIndex` for exactly this
+            // case, and that answers the dictionary's first byte while `loadedDictEnd` is set.
+            // Using the window's low limit here stopped the catch-up at the window edge: with an
+            // 8 MiB patch and a 256 KiB source every dictionary match that could absorb one byte
+            // kept a literal instead - a frame 10 bytes larger at level 5.
+            self.dictionary_start.max(WINDOW_START_INDEX)
         } else {
             dict_start
         };
@@ -5306,9 +5502,14 @@ impl MatchGenerator {
         // The sequences come from the contiguous mirror, which carries the history the long
         // matches reach into. `base` keeps the table's positions absolute across a trim.
         let base = self.flat_dropped;
-        let mut ldm = self.ldm.take().expect("ldm_applies checked this");
-        let seqs = ldm.generate(&self.flat, base, flat_start, flat_start + block_len);
-        self.ldm = Some(ldm);
+        let seqs = if let Some(store) = self.job_ldm.as_mut() {
+            store.take_block(block_len, self.min_match)
+        } else {
+            let mut ldm = self.ldm.take().expect("ldm_applies checked this");
+            let issued = ldm.generate(&self.flat, base, flat_start, flat_start + block_len);
+            self.ldm = Some(ldm);
+            issued
+        };
 
         let mut ip = 0;
         for raw in seqs {
@@ -5380,11 +5581,15 @@ impl MatchGenerator {
         handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>),
     ) {
         let mut ldm = self.ldm.take().expect("ldm_applies checked this");
+        let mut job = self.job_ldm.take();
+        let min_match = self.min_match;
         let mut rep = self.rep;
         let cursor = if let Some(mut fast) = self.fast.take() {
             let cursor = Self::ldm_over_flat(
                 &mut FlatWindow::Fast(&mut fast),
                 &mut ldm,
+                &mut job,
+                min_match,
                 &mut rep,
                 handle_sequence,
             );
@@ -5394,6 +5599,8 @@ impl MatchGenerator {
             let cursor = Self::ldm_over_flat(
                 &mut FlatWindow::DFast(&mut dfast),
                 &mut ldm,
+                &mut job,
+                min_match,
                 &mut rep,
                 handle_sequence,
             );
@@ -5401,9 +5608,11 @@ impl MatchGenerator {
             cursor
         } else {
             self.ldm = Some(ldm);
+            self.job_ldm = job;
             return;
         };
         self.ldm = Some(ldm);
+        self.job_ldm = job;
         self.rep = rep;
         self.suffix_idx = cursor;
         self.last_idx_in_sequence = cursor;
@@ -5414,13 +5623,19 @@ impl MatchGenerator {
     fn ldm_over_flat(
         flat: &mut FlatWindow<'_>,
         ldm: &mut crate::encoding::ldm::LdmState,
+        job: &mut Option<crate::encoding::ldm::RawSeqStore>,
+        min_match: usize,
         rep: &mut [u32; 3],
         handle_sequence: &mut impl for<'a> FnMut(Sequence<'a>),
     ) -> usize {
         let block_len = flat.cur_len();
         let block_start = flat.block_start();
         let base = flat.base();
-        let seqs = ldm.generate(flat.buf(), base, block_start, block_start + block_len);
+        let seqs = if let Some(store) = job.as_mut() {
+            store.take_block(block_len, min_match)
+        } else {
+            ldm.generate(flat.buf(), base, block_start, block_start + block_len)
+        };
 
         let mut ip = 0usize;
         for raw in seqs {
@@ -6059,11 +6274,11 @@ impl MatchGenerator {
         // source's first block too, at an arbitrary offset: the prefix is its extDict, so
         // `dictLimit` is this block's first byte and `lowLimit` is the prefix's. The slide test
         // alone misses it, and level 13/19 frames stayed a byte short at 20 KB and 50 KB.
+        let source_start = self.source_start;
         let opens_segment = self.block_opens_segment
             || (self.streaming_slides
-                && abs_block_start > WINDOW_START_INDEX
-                && (abs_block_start - WINDOW_START_INDEX)
-                    .is_multiple_of(window_bytes + block_bytes));
+                && abs_block_start > source_start
+                && (abs_block_start - source_start).is_multiple_of(window_bytes + block_bytes));
         if opens_segment && abs_block_start > WINDOW_START_INDEX {
             ip = 1;
         }
@@ -6477,14 +6692,27 @@ impl MatchGenerator {
                 //
                 // `curr` counts from the frame's start, hence `dropped`: using the in-buffer index
                 // alone puts the bound a whole trimmed prefix short.
-                let max_rep = match ed_prefix {
-                    // `U32 const maxRep = curr - dictStartIndex;` with `dictStartIndex =
-                    // ZSTD_getLowestMatchIndex(ms, endIndex, windowLog)`, i.e. from the end of the
-                    // block (or of the literal segment, under LDM), not its start.
-                    Some(_) => (ip0 + window).saturating_sub(iend),
-                    // `ZSTD_getLowestPrefixIndex(ms, curr, ...)` at the block's start:
-                    // `curr - windowLow`, where `windowLow` is the same block-end-derived bound.
-                    None => (dropped + ip0).saturating_sub(window_low_abs),
+                let max_rep = if dict_end != 0 {
+                    // With a loaded dictionary `ZSTD_getLowestMatchIndex` answers
+                    // `window.lowLimit` - the dictionary's first byte - rather than
+                    // `endIndex - maxDistance`. The repeat may therefore reach the whole
+                    // dictionary, exactly as an ordinary hash candidate does. Bounding it by the
+                    // window instead zeroed the very offset the LDM had stored on the previous
+                    // block: on an 8 MiB patch and a 2 MiB source at level 1, every block whose
+                    // LDM store came out empty lost the 128 KiB repeat and fell back to the
+                    // ordinary search (215 165 bytes against the reference's 286).
+                    (dropped + ip0).saturating_sub(window_low_abs)
+                } else {
+                    match ed_prefix {
+                        // `U32 const maxRep = curr - dictStartIndex;` with `dictStartIndex =
+                        // ZSTD_getLowestMatchIndex(ms, endIndex, windowLog)`, i.e. from the end
+                        // of the block (or of the literal segment, under LDM), not its start.
+                        Some(_) => (ip0 + window).saturating_sub(iend),
+                        // `ZSTD_getLowestPrefixIndex(ms, curr, ...)` at the block's start:
+                        // `curr - windowLow`, where `windowLow` is the same block-end-derived
+                        // bound.
+                        None => (dropped + ip0).saturating_sub(window_low_abs),
+                    }
                 };
                 // The extDict variant tests `>=`, the noDict one `>` (`zstd_fast.c:767-769`
                 // against `:244-245`).
@@ -7613,9 +7841,8 @@ impl MatchGenerator {
     /// blocks. At such a boundary `ZSTD_window_update` reports the new block as non-contiguous and
     /// the insertion cursor is reset to `dictLimit` - the block's own start. Only the LDM path can
     /// observe this: without `--long` nothing reads the cursor the reset moves.
-    fn slides_at(block_start: usize, window: usize, block: usize) -> bool {
-        let offset =
-            block_start.saturating_sub(crate::encoding::match_generator::WINDOW_START_INDEX);
+    fn slides_at(block_start: usize, source_start: usize, window: usize, block: usize) -> bool {
+        let offset = block_start.saturating_sub(source_start);
         let period = window + block;
         offset > 0 && period > 0 && offset.is_multiple_of(period)
     }
@@ -7624,10 +7851,11 @@ impl MatchGenerator {
     fn slides_at_now(
         streaming_slides: bool,
         block_start: usize,
+        source_start: usize,
         window: usize,
         block: usize,
     ) -> bool {
-        streaming_slides && Self::slides_at(block_start, window, block)
+        streaming_slides && Self::slides_at(block_start, source_start, window, block)
     }
 
     /// Hand a block to whichever flat-window strategy is running, which needs no window entry and
@@ -7635,6 +7863,7 @@ impl MatchGenerator {
     fn commit_flat_window(&mut self, data: &[u8]) {
         let streaming_slides = self.streaming_slides;
         let window = self.max_window_size;
+        let source_start = self.source_start;
         if let Some(fast) = self.fast.as_mut() {
             fast.append(data, window);
             fast.cur_len = data.len();
@@ -7663,6 +7892,7 @@ impl MatchGenerator {
                 if Self::slides_at_now(
                     streaming_slides,
                     block_start,
+                    source_start,
                     window,
                     core::cmp::min(SLICE_SIZE, window),
                 ) {
@@ -7696,7 +7926,13 @@ impl MatchGenerator {
             let block_start = dfast.dropped + dfast.buf.len() - data.len();
             let block_bytes = SLICE_SIZE.min(window);
             if window > block_bytes
-                && Self::slides_at_now(streaming_slides, block_start, window, block_bytes)
+                && Self::slides_at_now(
+                    streaming_slides,
+                    block_start,
+                    source_start,
+                    window,
+                    block_bytes,
+                )
             {
                 dfast.segment_start = block_start;
             }
@@ -7720,6 +7956,7 @@ impl MatchGenerator {
                 if Self::slides_at_now(
                     streaming_slides,
                     block_start,
+                    source_start,
                     window,
                     core::cmp::min(SLICE_SIZE, window),
                 ) {
@@ -7798,10 +8035,17 @@ impl MatchGenerator {
         // `windowLog - (block_len - p)`, one block short at the start of every block: on the 8.6 MB
         // log at level 9 that hid a 15-byte repeat through offset 4 177 135 at 14 128 bytes into a
         // 32 KiB block, and the block came out three bytes long.
-        let history = self.flat.len() - data.len();
-        let keep = self.max_window_size;
-        if history > keep {
-            let excess = history - keep;
+        // While a dictionary is valid the mirror keeps everything from its first byte; past that
+        // point a window of history is all the search can reach. The reference gets the first
+        // case for free because its dictionary is external memory.
+        let block_start_abs = self.flat_dropped + self.flat.len() - data.len();
+        let keep_from_abs = if self.dictionary_end != 0 {
+            self.dictionary_start.max(WINDOW_START_INDEX)
+        } else {
+            block_start_abs.saturating_sub(self.max_window_size)
+        };
+        if keep_from_abs > self.flat_dropped {
+            let excess = keep_from_abs - self.flat_dropped;
             self.flat.drain(..excess);
             self.flat_dropped += excess;
             // The mirror moved; every structure that indexes it has to know. The row finder and
@@ -7809,6 +8053,17 @@ impl MatchGenerator {
             if let Some(chain) = self.hc.as_mut() {
                 chain.trim_front(self.flat_dropped);
             }
+        }
+
+        // `ZSTD_checkDictValidity`: the dictionary is valid for the *next* block only while this
+        // block's end stays within one window of the dictionary's end. Cleared after the block, as
+        // the reference does, so the block that crosses the boundary still sees it.
+        let block_end_abs = self.flat_dropped + self.flat.len();
+        if self.dictionary_end != 0
+            && block_end_abs > self.dictionary_end.saturating_add(self.max_window_size)
+        {
+            self.dictionary_start = 0;
+            self.dictionary_end = 0;
         }
 
         if let Some(last_len) = self.window.last().map(|last| last.data.len()) {
@@ -7845,7 +8100,11 @@ impl MatchGenerator {
             // data only carried 4 123 147 bytes back. The reference found a 6-byte match through
             // offset 4 133 616 there; we could not see it and emitted two literals plus a 5-byte
             // match instead.
-            let limit = 2 * self.max_window_size + data.len();
+            let limit = if self.dictionary_end != 0 {
+                usize::MAX
+            } else {
+                2 * self.max_window_size + data.len()
+            };
             if self.row_buf.len() > limit {
                 let excess = self.row_buf.len() - self.max_window_size - data.len();
                 self.row_buf.drain(..excess);
@@ -7867,6 +8126,7 @@ impl MatchGenerator {
                 if Self::slides_at_now(
                     streaming_slides,
                     block_start,
+                    self.source_start,
                     self.max_window_size,
                     SLICE_SIZE.min(self.max_window_size),
                 ) {
@@ -7902,7 +8162,11 @@ impl MatchGenerator {
             // everything the tree had learned about the window it was still allowed to search.
             // Same rule as the row buffer: the window is history before the block, so the block in
             // progress is kept on top of it rather than counted inside it.
-            let limit = 2 * self.max_window_size + data.len();
+            let limit = if self.dictionary_end != 0 {
+                usize::MAX
+            } else {
+                2 * self.max_window_size + data.len()
+            };
             if self.bt_buf.len() > limit {
                 let excess = self.bt_buf.len() - self.max_window_size - data.len();
                 // Never cut into the frame's reserved prefix: positions below
@@ -7931,6 +8195,7 @@ impl MatchGenerator {
                 if Self::slides_at_now(
                     streaming_slides,
                     block_start,
+                    self.source_start,
                     self.max_window_size,
                     SLICE_SIZE.min(self.max_window_size),
                 ) {
@@ -7991,6 +8256,7 @@ impl MatchGenerator {
         let segment_opens = Self::slides_at_now(
             streaming_slides,
             block_start,
+            self.source_start,
             self.max_window_size,
             block_bytes,
         );
@@ -8059,8 +8325,20 @@ impl MatchGenerator {
     /// Reserve space for a new window entry
     /// If any resources are released by pushing the new entry they are returned via the callback
     fn reserve(&mut self, amount: usize, mut reuse_space: impl FnMut(Vec<u8>, SuffixStore)) {
-        assert!(self.max_window_size >= amount);
+        // A dictionary may be larger than the window, and the reference keeps it whole while it
+        // is valid. The entry that holds it must survive the window's trim for the same reason;
+        // otherwise `max_window_size >= amount` would either panic on the seed or drop the
+        // dictionary on the first source block. The source processed while a dictionary is valid
+        // is at most one window, so the memory is dictionary + window - the same two runs the
+        // reference holds.
+        assert!(
+            self.max_window_size >= amount || self.dictionary_end != 0,
+            "a window entry larger than the window needs a loaded dictionary"
+        );
         while self.window_size + amount > self.max_window_size {
+            if self.dictionary_end != 0 {
+                break;
+            }
             let removed = self.window.remove(0);
             self.last_entry_len = self.window.last().map_or(0, |entry| entry.data.len());
             self.window_size -= removed.data.len();
@@ -8802,15 +9080,57 @@ mod window_and_store {
         let block = SLICE_SIZE;
         assert!(!super::MatchGenerator::slides_at(
             WINDOW_START_INDEX,
+            WINDOW_START_INDEX,
             window,
             block
         ));
         // 131 074 is the start of block 1; the buffer still holds it.
-        assert!(!super::MatchGenerator::slides_at(131_074, window, block));
+        assert!(!super::MatchGenerator::slides_at(
+            131_074,
+            WINDOW_START_INDEX,
+            window,
+            block
+        ));
         // 393 218 is block 3: the first non-contiguous one.
-        assert!(super::MatchGenerator::slides_at(393_218, window, block));
-        assert!(!super::MatchGenerator::slides_at(524_290, window, block));
-        assert!(super::MatchGenerator::slides_at(786_434, window, block));
+        assert!(super::MatchGenerator::slides_at(
+            393_218,
+            WINDOW_START_INDEX,
+            window,
+            block
+        ));
+        assert!(!super::MatchGenerator::slides_at(
+            524_290,
+            WINDOW_START_INDEX,
+            window,
+            block
+        ));
+        assert!(super::MatchGenerator::slides_at(
+            786_434,
+            WINDOW_START_INDEX,
+            window,
+            block
+        ));
+        // With history the period starts at the source, not at the frame's first byte. An 8 MiB
+        // prefix shifts every absolute position by 8 388 610, and at a 512 KiB window the source
+        // position 131 072 is not a refill - but the *absolute* position is exactly 13 periods, so
+        // measuring from the frame called it one and reset the insertion cursor. That dropped the
+        // last positions of the previous block from the row table: on the 8 MiB/256 KiB level 5
+        // cell it changed two offsets while the frame stayed the same size.
+        let wide = 512 * 1024;
+        let origin = WINDOW_START_INDEX + 8 * 1024 * 1024;
+        assert!(!super::MatchGenerator::slides_at(
+            origin + 131_072,
+            origin,
+            wide,
+            block
+        ));
+        // The source's own period still fires.
+        assert!(super::MatchGenerator::slides_at(
+            origin + wide + block,
+            origin,
+            wide,
+            block
+        ));
     }
 
     /// `set_window_blocks` multiplies the block count by `slice_size`; a division there gives a
@@ -10971,6 +11291,64 @@ mod window_equals_block {
             key.len() - 1,
             match_len,
             "the shifted copy matches four bytes and differs after"
+        );
+    }
+}
+
+#[cfg(test)]
+mod dictionary_repeat {
+    use super::{FastWindow, MatchGenerator, Sequence, WINDOW_START_INDEX};
+
+    /// A repeat into a loaded dictionary is not bounded by the window.
+    ///
+    /// `ZSTD_getLowestMatchIndex` answers `window.lowLimit` - the dictionary's first byte - while
+    /// `loadedDictEnd` is set, so the fast extDict loop's `maxRep = curr - dictStartIndex` admits an
+    /// offset wider than the window. This port derived the bound from the block's end instead,
+    /// which zeroed the offset the LDM had just stored: on an 8 MiB patch and a 2 MiB source at
+    /// level 1, every block whose long-distance store came out empty fell back to the ordinary
+    /// search and the frame was 215 165 bytes against the reference's 286.
+    #[test]
+    fn a_repeat_into_a_loaded_dictionary_is_not_bounded_by_the_window() {
+        const W: usize = 64 * 1024;
+        const B: usize = 16 * 1024;
+        // Further back than the window, still inside the dictionary.
+        const OFFSET: usize = W + B;
+
+        let mut state = 0x9e37_79b9u32;
+        let mut dictionary = alloc::vec::Vec::with_capacity(2 * W);
+        for _ in 0..2 * W {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            dictionary.push((state >> 16) as u8);
+        }
+        let from = 2 * W - OFFSET;
+        let source = dictionary[from..from + B].to_vec();
+
+        let mut fast = FastWindow::new(W, 7);
+        fast.append(&dictionary, W);
+        // `ZSTD_loadDictionaryContent`: the whole dictionary is reachable while valid. No table
+        // entry is written, so only the repeat offset can produce a match.
+        fast.dict_low = fast.dropped + WINDOW_START_INDEX;
+        fast.dict_end = fast.dropped + fast.buf.len();
+        fast.append(&source, W);
+        fast.cur_len = source.len();
+
+        let start = fast.buf.len() - fast.cur_len;
+        let iend = fast.buf.len();
+        let mut rep = [OFFSET as u32, 0, 0];
+        let mut matched = 0usize;
+        MatchGenerator::fast_range_in(&mut fast, &mut rep, start, iend, &mut |sequence| {
+            if let Sequence::Triple { match_len, .. } = sequence {
+                matched += match_len;
+            }
+        });
+
+        assert!(
+            matched + 16 >= B,
+            "the repeat into the dictionary was dropped: {} of {} bytes matched",
+            matched,
+            B
         );
     }
 }

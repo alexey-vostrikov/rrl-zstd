@@ -90,3 +90,60 @@ fn without_the_matcher_the_frame_is_smaller_and_different() {
     );
     assert_ne!(compress_with_ldm(18), out);
 }
+
+/// A `--patch-from` dictionary larger than the window is searchable in full.
+///
+/// The reference keeps a prefix in external memory while `loadedDictEnd` is set and
+/// `ZSTD_getLowestPrefixIndex` answers the dictionary's first byte, so a match into it may carry
+/// an offset wider than the window the frame declares. Truncating the prefix to the window - what
+/// this port did - leaves the match unfound: 256 KiB of source that is a verbatim slice of a
+/// 1 MiB dictionary came out as ~256 KiB of literals instead of one match.
+#[test]
+fn a_patch_dictionary_larger_than_the_window_is_matched() {
+    use ruzstd::decoding::{Dictionary, FrameDecoder, StreamingDecoder};
+    use std::io::Read;
+
+    // One megabyte with no repeat worth finding inside it, so the only long match is the copy
+    // of its first half into the source.
+    let mut state: u32 = 0x1234_5678;
+    let mut dictionary = Vec::with_capacity(1 << 20);
+    for _ in 0..1 << 20 {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        dictionary.push((state >> 16) as u8);
+    }
+    // The source copies a region from the dictionary's first half. Its distance is larger than
+    // the 19-bit window below, so only a dictionary kept whole can reach it.
+    let source = dictionary[10_000..10_000 + (1 << 18)].to_vec();
+
+    let level = CompressionLevel::Numeric(NumericLevel::new(9).expect("level 9 is on the axis"));
+    let parameters = ruzstd::encoding::CompressionParameters::for_size(
+        level,
+        Some((dictionary.len() + source.len()) as u64),
+    );
+    let mut compressor = FrameCompressor::with_parameters(parameters, Some(source.len() as u64));
+    compressor.set_long_distance_matching(19);
+    compressor.set_window_log(19);
+    compressor.set_prefix(dictionary.clone());
+    let mut out = Vec::new();
+    compressor.set_source(source.as_slice());
+    compressor.set_drain(&mut out);
+    compressor.compress();
+
+    assert!(
+        out.len() < 1024,
+        "the copied region should be one long match, got {} bytes",
+        out.len()
+    );
+
+    let mut decoder = FrameDecoder::new();
+    decoder
+        .add_dict(Dictionary::from_raw_content(dictionary))
+        .expect("attach the prefix");
+    let mut streaming =
+        StreamingDecoder::new_with_decoder(out.as_slice(), decoder).expect("frame header");
+    let mut decoded = Vec::new();
+    streaming.read_to_end(&mut decoded).expect("decode");
+    assert_eq!(source, decoded, "the frame decodes to the source");
+}

@@ -2540,6 +2540,8 @@ mod section_direct {
             history: None,
             dictionary_id: None,
             dictionary_table_hash_log: None,
+            dictionary_table_chain_log: None,
+            dictionary_parameters: None,
             blocks_written: 0,
             target_c_block_size: 0,
             ldm_hash_log: 0,

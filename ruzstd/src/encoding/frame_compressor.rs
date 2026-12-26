@@ -2627,7 +2627,10 @@ mod tests {
         compressor.set_drain(output);
         compressor.begin_frame().unwrap();
         let mut lengths = Vec::new();
+        let mut calls = 0usize;
         while let Some((uncompressed, last)) = compressor.read_block(true).unwrap() {
+            calls += 1;
+            assert!(calls < 10_000, "read_block loop must terminate");
             lengths.push(uncompressed.len());
             if compressor.encode_block(uncompressed, last).unwrap() {
                 break;
@@ -4437,7 +4440,10 @@ mod tests {
             let mut frame_hasher = crate::xxhash64::XxHash64::with_seed(0);
             frame_hasher.write(&data);
             let checksum = frame_hasher.finish() as u32;
+            let mut job_calls = 0usize;
             loop {
+                job_calls += 1;
+                assert!(job_calls < 10_000, "job assembly loop must terminate");
                 let len = (size - offset).min(job_size);
                 let last = offset + len == size;
                 let prefix = if first || overlap == 0 {
@@ -5208,5 +5214,323 @@ mod tests {
         assert_eq!(BLOCK, block.len());
         assert!(last, "no actual cut must leave the last flag set");
         assert!(c.frame.carried.is_empty());
+    }
+
+    /// Deadline wrapper for a mutation that turns a progress loop into a spin. A timeout exits
+    /// the test process instead of hanging the suite until cargo-mutants' 300 s cap.
+    fn with_deadline<T, F>(what: &'static str, seconds: u64, f: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            let _ = sender.send(result);
+        });
+        match receiver.recv_timeout(std::time::Duration::from_secs(seconds)) {
+            Ok(Ok(value)) => value,
+            Ok(Err(payload)) => std::panic::resume_unwind(payload),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                std::eprintln!("{what}: did not finish within {seconds} s (deadline)");
+                std::process::exit(101);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("{}: worker thread did not send a result", what)
+            }
+        }
+    }
+
+    #[test]
+    fn debt_set_prefix_replaces_the_dictionary_and_clears_its_identity() {
+        use super::History;
+        use crate::encoding::match_generator::MatchGeneratorDriver;
+
+        let level = CompressionLevel::numeric(1);
+        let mut c: FrameCompressor<&'static [u8], Vec<u8>, MatchGeneratorDriver> =
+            FrameCompressor::with_source_size(level, 100);
+        c.set_dictionary(vec![3u8; 32], Some(0x1234));
+        assert_eq!(Some(0x1234), c.state.dictionary_id);
+        assert!(c.state.dictionary_table_hash_log.is_some());
+        assert!(c.state.dictionary_table_chain_log.is_some());
+        assert!(c.state.dictionary_parameters.is_some());
+
+        let prefix = vec![9u8; 16];
+        c.set_prefix(prefix.clone());
+        match &c.state.history {
+            Some(History::Prefix(content)) => assert_eq!(&prefix, content),
+            _ => panic!("set_prefix must put the prefix into history"),
+        }
+        assert_eq!(None, c.state.dictionary_id);
+        assert_eq!(None, c.state.dictionary_table_hash_log);
+        assert_eq!(None, c.state.dictionary_table_chain_log);
+        assert_eq!(None, c.state.dictionary_parameters);
+    }
+
+    #[test]
+    fn debt_set_window_log_sets_the_matcher_window_parameters_and_ldm() {
+        use crate::encoding::match_generator::MatchGeneratorDriver;
+
+        let level = CompressionLevel::numeric(1);
+        let mut c: FrameCompressor<&'static [u8], Vec<u8>, MatchGeneratorDriver> =
+            FrameCompressor::new(level);
+        c.set_window_log(3);
+        assert_eq!(10, c.parameters().window_log, "lower clamp of windowLog");
+        assert_eq!(
+            1usize << 10,
+            c.state.matcher.window_size() as usize,
+            "matcher window after clamping"
+        );
+        c.set_window_log(17);
+        assert_eq!(17, c.parameters().window_log);
+        assert_eq!(1usize << 17, c.state.matcher.window_size() as usize);
+
+        let mut with_dict: FrameCompressor<&'static [u8], Vec<u8>, MatchGeneratorDriver> =
+            FrameCompressor::new(level);
+        with_dict.set_dictionary(vec![0u8; 5000], None);
+        with_dict.set_window_log(12);
+        assert_eq!(12, with_dict.parameters().window_log);
+        assert_eq!(1usize << 12, with_dict.state.matcher.window_size() as usize);
+
+        let mut ldm: FrameCompressor<&'static [u8], Vec<u8>, MatchGeneratorDriver> =
+            FrameCompressor::new(level);
+        ldm.set_ldm_parameters(20, 33, 5, 7);
+        ldm.set_long_distance_matching(18);
+        ldm.set_window_log(11);
+        assert_eq!(11, ldm.parameters().window_log);
+        assert_eq!(
+            Some(11),
+            ldm.state
+                .matcher
+                .ldm_params()
+                .map(|params| params.window_log),
+            "LDM parameters must follow the new window"
+        );
+    }
+
+    #[test]
+    fn debt_set_literal_compression_writes_the_state_flag() {
+        use crate::encoding::match_generator::MatchGeneratorDriver;
+
+        let mut c: FrameCompressor<&'static [u8], Vec<u8>, MatchGeneratorDriver> =
+            FrameCompressor::new(CompressionLevel::numeric(1));
+        assert!(
+            c.state.compressed_literals,
+            "literals are compressed by default"
+        );
+        c.set_literal_compression(false);
+        assert!(!c.state.compressed_literals);
+        c.set_literal_compression(true);
+        assert!(c.state.compressed_literals);
+    }
+
+    #[test]
+    fn debt_set_source_size_sets_and_clears_the_pledge() {
+        use crate::encoding::match_generator::MatchGeneratorDriver;
+
+        let mut c: FrameCompressor<&'static [u8], Vec<u8>, MatchGeneratorDriver> =
+            FrameCompressor::new(CompressionLevel::numeric(1));
+        assert_eq!(None, c.pledged_size());
+        c.set_source_size(Some(123));
+        assert_eq!(Some(123), c.pledged_size());
+        c.set_source_size(None);
+        assert_eq!(None, c.pledged_size());
+    }
+
+    #[test]
+    fn debt_content_checksum_enabled_follows_the_flag() {
+        use crate::encoding::match_generator::MatchGeneratorDriver;
+
+        let mut c: FrameCompressor<&'static [u8], Vec<u8>, MatchGeneratorDriver> =
+            FrameCompressor::new(CompressionLevel::numeric(1));
+        assert!(
+            c.content_checksum_enabled(),
+            "checksum is enabled by default"
+        );
+        c.set_content_checksum(false);
+        assert!(!c.content_checksum_enabled());
+        c.set_content_checksum(true);
+        assert!(c.content_checksum_enabled());
+    }
+
+    #[test]
+    fn debt_drain_mut_exposes_the_drain_for_writing() {
+        use crate::encoding::match_generator::MatchGeneratorDriver;
+
+        let mut c: FrameCompressor<&'static [u8], Vec<u8>, MatchGeneratorDriver> =
+            FrameCompressor::new(CompressionLevel::Uncompressed);
+        assert!(c.drain_mut().is_none());
+        c.set_drain(Vec::new());
+        c.drain_mut()
+            .expect("drain after set_drain")
+            .extend_from_slice(&[1, 2, 3]);
+        assert_eq!(vec![1, 2, 3], c.take_drain().expect("drain"));
+    }
+
+    #[test]
+    fn debt_pledged_source_shorter_than_pledge_after_a_block_is_refused() {
+        use crate::encoding::match_generator::{MatchGeneratorDriver, SLICE_SIZE};
+        use crate::encoding::EncodingError;
+
+        let data = vec![0u8; SLICE_SIZE + 10];
+        let level = CompressionLevel::numeric(1);
+        let mut c: FrameCompressor<&[u8], Vec<u8>, MatchGeneratorDriver> =
+            FrameCompressor::with_source_size(level, (SLICE_SIZE + 100) as u64);
+        c.set_source(data.as_slice());
+        c.set_drain(Vec::new());
+        let error = c
+            .try_compress()
+            .expect_err("short source after a full block must be rejected");
+        assert!(
+            matches!(error, EncodingError::SourceSize(_)),
+            "unexpected error: {:?}",
+            error
+        );
+    }
+
+    #[test]
+    fn debt_mt_job_plan_always_advances_under_deadline() {
+        use crate::encoding::match_generator::MatchGeneratorDriver;
+
+        with_deadline("mt_job_plan progress", 30, || {
+            let c: FrameCompressor<&'static [u8], Vec<u8>, MatchGeneratorDriver> =
+                FrameCompressor::with_source_size(CompressionLevel::numeric(1), 600_000);
+            let mut covered = 0usize;
+            while covered < 600_000 {
+                let (job_size, _) = c.mt_job_plan();
+                covered += job_size;
+            }
+        });
+    }
+
+    #[test]
+    fn debt_try_compress_mt_terminates_under_deadline() {
+        use crate::encoding::match_generator::MatchGeneratorDriver;
+
+        with_deadline("try_compress_mt termination", 30, || {
+            let data = mt_input(600_000);
+            let mut c: FrameCompressor<&[u8], Vec<u8>, MatchGeneratorDriver> =
+                FrameCompressor::with_source_size(CompressionLevel::numeric(1), data.len() as u64);
+            c.set_mt_layout(true);
+            c.set_job_size(512 * 1024);
+            c.set_source(data.as_slice());
+            c.set_drain(Vec::new());
+            c.try_compress().expect("MT frame");
+            assert!(
+                !c.take_drain().expect("drain").is_empty(),
+                "MT frame must be non-empty"
+            );
+        });
+    }
+
+    #[test]
+    fn debt_stream_end_loop_terminates_under_deadline() {
+        use crate::encoding::stream::{CompressStream, EndDirective};
+
+        with_deadline("stream End remaining loop", 30, || {
+            let mut encoder = CompressStream::new(CompressionLevel::Uncompressed);
+            let mut out = [0u8; 256];
+            let mut progress = encoder
+                .compress_chunk(b"hello", &mut out, EndDirective::End)
+                .expect("End of the first frame");
+            let mut total = progress.written;
+            while progress.remaining != 0 {
+                progress = encoder
+                    .compress_chunk(&[], &mut out, EndDirective::End)
+                    .expect("End drain");
+                total += progress.written;
+            }
+            assert!(total > 0, "End must push out the frame");
+        });
+    }
+
+    #[test]
+    fn debt_stream_block_position_advances_under_deadline() {
+        with_deadline("read_block_from stream_pos progress", 30, || {
+            let mut c = recording_compressor(CompressionLevel::Uncompressed, 1 << 18, 8);
+            c.frame.stream_mode = true;
+            c.frame.stream_in = vec![1u8; 8];
+            c.frame.stream_pos = 0;
+            let mut position = 0usize;
+            let mut blocks = 0usize;
+            loop {
+                match c
+                    .read_block_from(false, false, None, &mut position)
+                    .expect("read_block_from")
+                {
+                    Some((block, last)) => {
+                        assert_eq!(8, block.len());
+                        assert!(!last);
+                        blocks += 1;
+                    }
+                    None => break,
+                }
+            }
+            assert_eq!(1, blocks);
+        });
+    }
+
+    #[test]
+    fn debt_non_stream_read_block_loop_terminates_under_deadline() {
+        with_deadline("read_block_from non-stream loop", 30, || {
+            let mut c = recording_compressor(CompressionLevel::Uncompressed, 1 << 18, 8);
+            static DATA: &[u8] = b"abcdefghij";
+            c.set_source(DATA);
+            let mut position = 0usize;
+            let mut blocks = 0usize;
+            let mut total = 0usize;
+            loop {
+                let (block, last) = c
+                    .read_block_from(true, true, None, &mut position)
+                    .expect("read_block_from")
+                    .expect("blocking read always yields a block");
+                blocks += 1;
+                total += block.len();
+                if last {
+                    break;
+                }
+            }
+            assert_eq!((2, 10), (blocks, total));
+        });
+    }
+
+    #[test]
+    fn debt_non_stream_partial_final_read_terminates_under_deadline() {
+        with_deadline("read_block_from EOF loop", 30, || {
+            let mut c = recording_compressor(CompressionLevel::Uncompressed, 1 << 18, 8);
+            static DATA: &[u8] = b"";
+            c.set_source(DATA);
+            let mut position = 0usize;
+            let (block, last) = c
+                .read_block_from(true, true, None, &mut position)
+                .expect("read_block_from")
+                .expect("empty EOF block must be returned");
+            assert!(block.is_empty());
+            assert!(last);
+        });
+    }
+
+    #[test]
+    fn debt_pledge_last_block_terminates_under_deadline() {
+        with_deadline("read_block_from pledge last loop", 30, || {
+            let mut c = recording_compressor(CompressionLevel::Uncompressed, 1 << 18, 8);
+            static DATA: &[u8] = b"abcdefgh";
+            c.set_source(DATA);
+            c.frame.remaining = Some(8);
+            let mut position = 0usize;
+            let mut calls = 0usize;
+            loop {
+                let (block, last) = c
+                    .read_block_from(true, true, None, &mut position)
+                    .expect("read_block_from")
+                    .expect("block must be returned");
+                calls += 1;
+                assert_eq!(8, block.len());
+                if last {
+                    break;
+                }
+            }
+            assert_eq!(1, calls);
+        });
     }
 }

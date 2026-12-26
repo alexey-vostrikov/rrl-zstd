@@ -303,6 +303,66 @@ fn the_output_budget_is_enforced_exactly() {
     );
 }
 
+/// `wrap` gives each block the budget `srcSize - 1`, so a block whose compressed form is no
+/// smaller is stored raw. `ABCDABCDEFGHIJKL` (16 bytes) has a single 4-byte match at offset 4
+/// whose encoding is exactly 16 bytes (`1` token + `4` literals + `2` offset bytes + `1`
+/// trailing token + `8` trailing literals): the `len - 1` budget rejects it, while `len` would
+/// accept a compressed block that saves nothing and flip the block header from raw to compressed.
+#[test]
+fn a_block_that_compresses_to_its_own_size_is_stored_raw() {
+    let input = b"ABCDABCDEFGHIJKL";
+    let compressed = Fast::new()
+        .compress(&[], input, input.len(), 1)
+        .expect("the uncompressed budget fits the block");
+    assert_eq!(compressed.len(), input.len(), "the block saves no bytes");
+
+    let frame = wrap(input, 1, true, true).unwrap();
+    let blocks = blocks_of(&frame);
+    assert_eq!(blocks.len(), 1);
+    assert!(
+        blocks[0].raw,
+        "a block that does not shrink must be stored raw"
+    );
+    assert_eq!(blocks[0].payload, input);
+}
+
+/// A run long enough to extend a match must finish: the match-length loop advances one byte at
+/// a time, and a broken step would spin forever instead of returning. The deadline turns that
+/// non-termination into a test failure.
+#[test]
+fn a_long_match_compresses_to_completion() {
+    let input = vec![b'a'; 64];
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut fast = Fast::new();
+        let result = fast.compress(&[], &input, input.len() - 1, 1);
+        let _ = sender.send(result);
+    });
+    let result = receiver
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("Fast::compress did not terminate on a long match");
+    assert!(result.is_some(), "a run of identical bytes compresses");
+}
+
+/// `wrap` walks the input one block per iteration; the loop must advance for a non-empty input.
+/// The deadline catches a missing progress step as a failure instead of hanging the suite.
+#[test]
+fn wrapping_a_small_input_terminates() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = wrap(b"x", 1, true, true);
+        let _ = sender.send(result);
+    });
+    let frame = receiver
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("wrap did not terminate on a small input")
+        .unwrap();
+    let blocks = blocks_of(&frame);
+    assert_eq!(blocks.len(), 1);
+    assert!(blocks[0].raw, "one byte cannot compress");
+    assert_eq!(blocks[0].payload, b"x");
+}
+
 /// Incompressible input: every block is stored raw, which is what the high bit of the block size
 /// says, and the frame is then larger than the input by just the header and the checksum.
 #[test]

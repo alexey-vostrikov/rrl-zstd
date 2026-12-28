@@ -8,7 +8,7 @@
 //! Run with:
 //!
 //! ```sh
-//! cargo test --features cli -p ruzstd --test cli
+//! cargo test --features cli,lzma,lz4,zlib -p ruzstd --test cli
 //! ```
 //!
 //! The binary path comes from `CARGO_BIN_EXE_zstd`, which cargo sets for an integration test in the

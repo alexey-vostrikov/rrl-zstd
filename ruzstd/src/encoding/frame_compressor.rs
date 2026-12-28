@@ -5075,7 +5075,7 @@ mod tests {
             },
         )
     }
-
+    #[cfg(feature = "std")]
     #[test]
     fn debt_read_block_non_stream_reads_partial_sources_and_marks_eof_last() {
         with_deadline(

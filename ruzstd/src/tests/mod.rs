@@ -52,7 +52,7 @@ where
 #[cfg(test)]
 pub(crate) fn decode_streaming_guarded(input: Vec<u8>) -> Vec<u8> {
     with_watchdog("StreamingDecoder::read_to_end", move || {
-        use std::io::Read;
+        use crate::io::Read;
         let mut decoder = crate::decoding::StreamingDecoder::new(input.as_slice())
             .unwrap_or_else(|e| panic!("frame cannot be read: {:?}", e));
         let mut out = Vec::new();
@@ -69,7 +69,7 @@ pub(crate) fn decode_streaming_capture(
     input: Vec<u8>,
 ) -> (Result<(), alloc::string::String>, Vec<u8>) {
     with_watchdog("StreamingDecoder::read_to_end", move || {
-        use std::io::Read;
+        use crate::io::Read;
         let mut decoder = match crate::decoding::StreamingDecoder::new(input.as_slice()) {
             Ok(decoder) => decoder,
             Err(error) => return (Err(alloc::format!("{error:?}")), Vec::new()),
@@ -1077,6 +1077,7 @@ fn verbose_disabled() {
 /// corpus never takes: every file there decodes, so a frame that fails halfway was never tried.
 /// The accessors are not busywork - they are the only way for a caller to get the reader back
 /// without dropping the decoder, and a wrapper that returns the wrong field is invisible.
+#[cfg(feature = "std")]
 #[test]
 fn streaming_decoder_accessors_and_the_error_path() {
     use std::fs;
@@ -3315,10 +3316,9 @@ fn window_size_follows_the_descriptor_formula_and_its_bounds() {
 /// rather than one - a single-block frame cannot tell "counts blocks" apart from "counts one".
 #[test]
 fn the_block_counter_tracks_blocks_and_an_uninitialised_decoder_is_empty() {
-    extern crate std;
     use crate::decoding::{BlockDecodingStrategy, FrameDecoder};
     use crate::encoding::{CompressionLevel, FrameCompressor};
-    use std::io::Read;
+    use crate::io::Read;
 
     // 400 KiB of a counter-derived sequence: no long matches, so it lands in several blocks.
     let source: alloc::vec::Vec<u8> = (0..400 * 1024u32)
@@ -3707,6 +3707,7 @@ fn noise(len: usize, seed: u64) -> alloc::vec::Vec<u8> {
 ///
 /// A level that starts finding matches in noise - a broken hash, or a skip that never fires - moves
 /// this size, so the test catches the skip being removed as well as the framing being broken.
+#[cfg(feature = "std")]
 #[test]
 fn incompressible_input_is_stored_raw_at_every_level() {
     use crate::encoding::{CompressionLevel, FrameCompressor};
@@ -4184,6 +4185,7 @@ fn the_checksum_has_room_at_the_end_of_the_frame() {
 ///
 /// Both paths are asserted: the value from `try_compress`, and that the old entry point still
 /// refuses rather than swallowing the error.
+#[cfg(feature = "std")]
 #[test]
 fn a_full_destination_is_reported_and_never_truncates() {
     use crate::encoding::{CompressionLevel, EncodingError};

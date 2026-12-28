@@ -47,6 +47,12 @@ zstd = "0.13.2"
 
 # The dump exists to diff this encoder's stream against the reference's; without the counters it
 # has nothing to print, so it is not built at all rather than built dead.
+# The benchmark harness reads its input from the host and decodes with `std::io::Cursor`,
+# so it is only built when the crate has `std`.
+[[example]]
+name = "bench"
+required-features = ["std"]
+
 [[example]]
 name = "seqdump"
 required-features = ["instrumentation"]
@@ -118,10 +124,14 @@ required-features = ["cli"]
 # binary does - and a build that unified `cli` in from another workspace member could run them
 # against a binary built with a different feature set. Measured: `--features dict_builder` through
 # the workspace gave 38 passed and one failure, on the xz message a build without `lzma` prints.
+# The suite also covers the side containers (`--format=gzip|lz4|xz|lzma`, the `gzip`/`xz`/`lz4`
+# name presets), so it is built only when every one of them is compiled in: without them those
+# assertions check a refusal the test does not expect. The feature-powerset CI then skips the
+# suite for subsets that lack a codec instead of failing on it.
 [[test]]
 name = "cli"
 path = "tests/cli.rs"
-required-features = ["cli"]
+required-features = ["cli", "zlib", "lz4", "lzma"]
 
 # The MT-layout comparison drives the `zstd` binary and two reference builds, so it belongs to
 # the same feature as the CLI. Without this entry a plain `cargo test` compiles it anyway and

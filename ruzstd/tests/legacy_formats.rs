@@ -4,6 +4,7 @@
 //! `scripts/legacy-fixtures-parity.sh`; they are not hand-written bytes. v0.8 is deliberately
 //! absent from the version table: its magic is `0xFD2FB528`, exactly the v1.x magic, so it is
 //! decoded by the v1.x path (and must stay so).
+#![cfg(feature = "std")]
 
 use std::io::Cursor;
 

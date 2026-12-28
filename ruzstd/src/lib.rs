@@ -17,6 +17,12 @@
 #[cfg(feature = "std")]
 extern crate std;
 
+// The test harness links `std` even when the crate is built without its `std` feature, and the
+// unit tests reach for `std::` directly. Without this declaration a `--no-default-features` test
+// build of the library fails on every `std::` path.
+#[cfg(all(test, not(feature = "std")))]
+extern crate std;
+
 #[cfg(not(feature = "rustc-dep-of-std"))]
 extern crate alloc;
 

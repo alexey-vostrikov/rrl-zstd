@@ -13,6 +13,7 @@
 //! The oracle has no choice but to be C: the reference CLI has no
 //! `--format=zstd1-magicless` (`--help` and `strings` both say so), and `ZSTD_c_format` lives
 //! behind `ZSTD_STATIC_LINKING_ONLY`.
+#![cfg(feature = "std")]
 
 use std::io::Cursor;
 use std::io::Read;

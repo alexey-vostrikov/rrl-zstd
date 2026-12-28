@@ -159,6 +159,14 @@ where
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
         (*self).read(buf)
     }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), Error> {
+        (*self).read_exact(buf)
+    }
+
+    fn read_to_end(&mut self, output: &mut alloc::vec::Vec<u8>) -> Result<(), Error> {
+        (*self).read_to_end(output)
+    }
 }
 
 pub struct Take<R: Read> {

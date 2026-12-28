@@ -4,6 +4,7 @@
 //! with four bytes of a twelve-byte stream. These tests pin both halves of the fix: the chunk API
 //! decodes the chain without a whole-frame input, and the `Read` wrapper no longer reports a clean
 //! end while bytes remain.
+#![cfg(feature = "std")]
 
 use std::io::Read;
 

@@ -11,6 +11,7 @@
 //! every 100 024 bytes, well beyond what level 9's chains walk to, so the reference finds it only
 //! through LDM - which is exactly what the flag does or does not add: without it the same input
 //! gives 1 073 bytes, with it 1 075.
+#![cfg(feature = "std")]
 
 use ruzstd::encoding::{CompressionLevel, FrameCompressor, NumericLevel};
 

@@ -13,7 +13,7 @@
 //! what the frame actually contains.
 
 use alloc::vec::Vec;
-use std::sync::Mutex;
+use std::cell::RefCell;
 
 /// One recorded sequence: `(start position, literal length, offset, match length)`.
 ///
@@ -24,14 +24,16 @@ use std::sync::Mutex;
 /// fixture that drift is 595 bytes over 87 blocks, which is larger than any divergence being hunted.
 type Recorded = (u32, u32, u32, u32);
 
-static SEQUENCES: Mutex<Vec<Recorded>> = Mutex::new(Vec::new());
+// Per thread for the same reason as the encoder's `seqdump`: parallel tests decoding other frames
+// must not land in the log a dump test is about to drain.
+std::thread_local! {
+    static SEQUENCES: RefCell<Vec<Recorded>> = const { RefCell::new(Vec::new()) };
+}
 
 /// `(position, literal_length, offset, match_length)` in the order the frame stores them, with the
 /// offset already resolved through the repeat-offset history.
 pub fn record(pos: u32, literals: u32, offset: u32, match_len: u32) {
-    if let Ok(mut guard) = SEQUENCES.lock() {
-        guard.push((pos, literals, offset, match_len));
-    }
+    SEQUENCES.with(|guard| guard.borrow_mut().push((pos, literals, offset, match_len)));
 }
 
 /// The literals a block ends with, which are not part of any sequence.
@@ -40,15 +42,10 @@ pub fn record(pos: u32, literals: u32, offset: u32, match_len: u32) {
 /// sequences is missing them - and it is missing exactly the bytes a comparison needs when the
 /// question is "which of us wrote a sequence the other wrote as literals".
 pub fn record_tail(pos: u32, literals: u32) {
-    if let Ok(mut guard) = SEQUENCES.lock() {
-        guard.push((pos, 0, 0, literals));
-    }
+    SEQUENCES.with(|guard| guard.borrow_mut().push((pos, 0, 0, literals)));
 }
 
 /// Drain what was recorded, leaving the buffer empty for the next frame.
 pub fn take() -> Vec<Recorded> {
-    match SEQUENCES.lock() {
-        Ok(mut guard) => core::mem::take(&mut *guard),
-        Err(_) => Vec::new(),
-    }
+    SEQUENCES.with(|guard| core::mem::take(&mut *guard.borrow_mut()))
 }

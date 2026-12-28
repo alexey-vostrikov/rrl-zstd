@@ -3903,7 +3903,6 @@ mod tests {
     fn legacy_decode_error_messages_are_frozen() {
         use crate::decoding::errors::{FSETableError, HuffmanTableError};
         use alloc::format;
-        use alloc::string::ToString;
 
         let read = || crate::io::Error::from(crate::io::ErrorKind::UnexpectedEof);
         let cases: Vec<(Error, &str)> = vec![
@@ -3980,6 +3979,7 @@ mod tests {
             let source = {
                 #[cfg(feature = "std")]
                 {
+                    use alloc::string::ToString;
                     use std::error::Error as StdError;
                     StdError::source(&error).map(ToString::to_string)
                 }

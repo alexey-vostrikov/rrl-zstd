@@ -22,27 +22,28 @@ use crate::{
 #[cfg(feature = "instrumentation")]
 pub mod seqdump {
     use alloc::vec::Vec;
-    use std::sync::Mutex;
+    use std::cell::RefCell;
 
-    /// `(literals, offset, match_len, rep)`, in emission order.
-    ///
-    /// `rep` is the `offBase` when it names a repcode and 0 when it is a full offset - the same
-    /// convention `ZSTD_Sequence.rep` uses, so the reference's own dump compares column for column.
-    /// Without it a port can report an identical offset and length stream while coding a third of
-    /// the offset symbols differently; that is exactly how a repcode divergence stayed invisible.
-    pub static SEQS: Mutex<Vec<(u32, u32, u32, u32)>> = Mutex::new(Vec::new());
+    // `(literals, offset, match_len, rep)`, in emission order.
+    //
+    // `rep` is the `offBase` when it names a repcode and 0 when it is a full offset - the same
+    // convention `ZSTD_Sequence.rep` uses, so the reference's own dump compares column for column.
+    // Without it a port can report an identical offset and length stream while coding a third of
+    // the offset symbols differently; that is exactly how a repcode divergence stayed invisible.
+    //
+    // Per thread: the crate's own tests compress in parallel, and a shared log meant the
+    // `seqdump` tests saw sequences pushed by every other test in the binary.
+    std::thread_local! {
+        static SEQS: RefCell<Vec<(u32, u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
+    }
 
     pub fn push(literals: u32, offset: u32, match_len: u32, rep: u32) {
-        if let Ok(mut seqs) = SEQS.lock() {
-            seqs.push((literals, offset, match_len, rep));
-        }
+        SEQS.with(|seqs| seqs.borrow_mut().push((literals, offset, match_len, rep)));
     }
 
     #[must_use]
     pub fn take() -> Vec<(u32, u32, u32, u32)> {
-        SEQS.lock()
-            .map(|mut seqs| core::mem::take(&mut *seqs))
-            .unwrap_or_default()
+        SEQS.with(|seqs| core::mem::take(&mut *seqs.borrow_mut()))
     }
 }
 
@@ -1194,7 +1195,7 @@ fn encode_sequences(
     write_state(ll_table, ll_state, writer);
 
     #[cfg(feature = "instrumentation")]
-    {
+    if std::env::var_os("EST_TRACE").is_some() {
         std::eprintln!(
             "EST nbSeq={} ll_log={} ml_log={} of_log={} llv={:?} mlv={:?} ofv={:?} at_bit={}",
             codes.len(),

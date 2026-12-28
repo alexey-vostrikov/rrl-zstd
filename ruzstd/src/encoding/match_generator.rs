@@ -29000,7 +29000,7 @@ mod mutation_debt {
             }
         })
     }
-
+    #[cfg(feature = "std")]
     #[test]
     fn round9_probe_stats_roundtrip() {
         with_deadline("round9_probe_stats_roundtrip", 90, move || {

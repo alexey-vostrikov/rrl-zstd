@@ -8,8 +8,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::{
-    content_checksum, CompressionLevel, ContentChecksum, EncodingError, MatchGeneratorDriver,
-    Matcher, Sequence,
+    content_checksum, CompressionLevel, ContentChecksum, MatchGeneratorDriver, Matcher, Sequence,
 };
 use crate::encoding::parameters::CompressionParameters;
 
@@ -243,6 +242,7 @@ fn content_checksum_update_and_finish_are_exact_and_incremental() {
 #[cfg(feature = "std")]
 #[test]
 fn encoding_error_source_returns_the_destination_error() {
+    use super::EncodingError;
     use alloc::string::ToString;
     use std::error::Error;
 

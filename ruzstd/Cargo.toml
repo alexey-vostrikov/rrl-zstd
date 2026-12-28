@@ -47,6 +47,12 @@ zstd = "0.13.2"
 
 # The dump exists to diff this encoder's stream against the reference's; without the counters it
 # has nothing to print, so it is not built at all rather than built dead.
+# The benchmark harness reads its input from the host and decodes with `std::io::Cursor`,
+# so it is only built when the crate has `std`.
+[[example]]
+name = "bench"
+required-features = ["std"]
+
 [[example]]
 name = "seqdump"
 required-features = ["instrumentation"]

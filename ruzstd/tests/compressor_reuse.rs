@@ -7,6 +7,7 @@
 //! has never seen anything would write. This test pins that for the dfast row (level 3), on the
 //! same input twice and then on a different input, whose separator positions must not be reused
 //! from the first frame's history.
+#![cfg(feature = "std")]
 
 use std::io::Cursor;
 

@@ -165,8 +165,7 @@ fn block_types_are_chosen_per_block() {
     );
 
     // And the frame still describes the input exactly.
-    extern crate std;
-    use std::io::Read;
+    use crate::io::Read;
     let mut decoded = Vec::new();
     let mut decoder = crate::decoding::StreamingDecoder::new(frame.as_slice()).unwrap();
     decoder.read_to_end(&mut decoded).unwrap();
@@ -197,8 +196,7 @@ fn the_block_splitter_still_chooses_rle_for_a_zero_run() {
         "the first block stays compressed, the zero run after it is RLE, and the one-byte tail is raw"
     );
 
-    extern crate std;
-    use std::io::Read;
+    use crate::io::Read;
     let mut decoded = Vec::new();
     let mut decoder = crate::decoding::StreamingDecoder::new(frame.as_slice()).unwrap();
     decoder.read_to_end(&mut decoded).unwrap();

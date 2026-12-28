@@ -14,6 +14,7 @@
 //!
 //! `source()` is in the same table because half of `errors.rs` is that method, and a swapped
 //! arm there is invisible to `Display`.
+#![cfg(feature = "std")]
 #![allow(clippy::redundant_closure_call)]
 
 use crate::bit_io::GetBitsError;

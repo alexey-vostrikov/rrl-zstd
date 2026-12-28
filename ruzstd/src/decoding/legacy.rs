@@ -3989,7 +3989,11 @@ mod tests {
                 }
             };
             if matches!(error, Error::Read { .. }) {
+                #[cfg(feature = "std")]
                 assert_eq!(source.as_deref(), Some("unexpected end of file"));
+                // Without `std` the error chain is not exposed through `Error::source`.
+                #[cfg(not(feature = "std"))]
+                assert_eq!(source, None);
             } else {
                 assert_eq!(source, None);
             }

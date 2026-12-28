@@ -22,8 +22,12 @@ jobs:
           run: cargo hack check --workspace --feature-powerset --exclude-features rustc-dep-of-std
         - name: cargo hack clippy
           run: cargo hack clippy --workspace --feature-powerset --exclude-features rustc-dep-of-std
+        # The feature powerset of the workspace is 401 test builds: the accumulated
+        # artifacts fill the runner disk and the matrix outruns the job timeout.
+        # Testing two features at a time still covers every pair, and cleaning the
+        # package's artifacts before each run keeps the target directory small.
         - name: cargo hack test
-          run: cargo hack test --workspace --feature-powerset --exclude-features rustc-dep-of-std
+          run: cargo hack test --workspace --feature-powerset --exclude-features rustc-dep-of-std --depth 2 --clean-per-run
         - name: Verify MSRV (cli)
           run: cargo msrv verify --path cli/
         - name: Verify MSRV (lib)

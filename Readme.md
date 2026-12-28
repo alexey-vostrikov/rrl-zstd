@@ -97,8 +97,8 @@ the reference the adaptation lives in the worker job handler, which this port do
 
 The reference's own CLI test suite (`tests/cli-tests`, unmodified) passes 54 of the 55 scripts.
 The one failure is `compression/adapt.sh`, which greps for a line that only a build compiled with
-`ZSTD_MULTITHREAD` prints. `cargo test --features cli -p ruzstd --test cli` runs the checks ported
-from the reference's `tests/playTests.sh`.
+`ZSTD_MULTITHREAD` prints. `cargo test --features cli,zlib,lz4,lzma -p ruzstd --test cli` runs the checks
+ported from the reference's `tests/playTests.sh`.
 
 ## Dictionary Generation
 When the `dict_builder` feature is enabled, the `dictionary` module

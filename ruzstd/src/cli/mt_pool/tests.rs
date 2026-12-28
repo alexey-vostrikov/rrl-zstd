@@ -416,6 +416,21 @@ fn live_pool_threads() -> usize {
         .count()
 }
 
+/// Wait until no pool thread is listed in `/proc/self/task`.
+///
+/// `thread::scope` joins every worker before `compress_mt` returns, but a joined thread can stay
+/// in the pid table for a moment after the join wakes: the kernel clears the futex word a joiner
+/// waits on before it removes the task. Sampling straight after a run therefore counted one
+/// thread of the previous, already joined pool as a fifth live worker under CI load. Waiting for
+/// the slate to clear makes the sample below count the pool it is about to start.
+#[cfg(target_os = "linux")]
+fn wait_for_no_pool_threads() {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while live_pool_threads() != 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// `testThreadReduction`, the half that is observable without a resize: the pool creates exactly
 /// `MtOptions.workers` threads. The reference observes peak concurrency from inside the job; our
 /// jobs are encoder calls with no hook, but the thread names make the pool's width visible from
@@ -427,6 +442,7 @@ fn the_pool_has_exactly_the_requested_workers() {
     let len = 16 * JOB;
     let src = source(len);
     for workers in [1, 2, 4] {
+        wait_for_no_pool_threads();
         let source = src.clone();
         let (seen, result) = within("pool width", 30, move || {
             let config = job_config(len, false);
@@ -1044,6 +1060,7 @@ fn compress_inline_walks_every_job_with_checksum_and_matches_the_frame() {
 #[test]
 fn a_known_single_job_source_stays_inline_without_worker_threads() {
     let _guard = pool_lock();
+    wait_for_no_pool_threads();
     for len in [JOB - 1, JOB] {
         for frame_checksum in [false, true] {
             let src = source(len);

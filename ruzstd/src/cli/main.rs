@@ -1397,6 +1397,7 @@ fn dup_fd(fd: i32) -> i32 {
 /// flush and `finish_source` - so `gzip file` with the source-removal preset left `file` behind and
 /// `--rm` did nothing at all in those modes. Measured with a `gzip` symlink: the source survived
 /// every run.
+#[cfg(any(feature = "zlib", feature = "lz4", feature = "lzma"))]
 fn finish_side_format<W: Write>(
     mut out: W,
     options: &Options,
